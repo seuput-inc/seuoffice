@@ -1,15 +1,18 @@
-import type { CollabAdapter, CollabSession, CollabStatus } from '@seuoffice/collab/client'
+import type { CollabAdapter, CollabSession, CollabStatus, Json } from '@seuoffice/collab/client'
 import { collabLink, reportCollabStatus } from './collab-link'
 import { editMode } from './document-store'
 import {
   holdOpened,
+  hostHistory,
   onHostExportRequest,
   onHostSaveRequest,
+  reply,
   reportDirty,
   reportError,
   saveToHost,
   type SaveReason,
 } from './embed-channel'
+import { presenceMarks, type PresenceMark } from './presence'
 
 export interface PageCollab<Handles> {
   /** the bytes the editor must open: the epoch base, which may be a peer's file rather than the host's */
@@ -23,6 +26,8 @@ export interface PageCollab<Handles> {
   save(how: { reason: SaveReason; skipWhenSaved?: boolean }): Promise<void>
   /** this page as the session names it (the host's display name for this user); null before the attach */
   self(): { client: string; name: string } | null
+  /** The renderer unmounted. Stop the session and refuse later requests for this editor. */
+  dispose?(): void
 }
 
 declare global {
@@ -74,6 +79,14 @@ export async function joinPageCollab<Handles, Op>(options: {
   adapter(handles: Handles): CollabAdapter<Op> | Promise<CollabAdapter<Op>>
   /** hears the session's status once the editor attached and on every change, for an editor that shows it */
   status?(status: CollabStatus): void
+  /** Attach selection listeners only to a live editor, never to a history replay. */
+  presence?(
+    handles: Handles,
+    publish: () => void,
+  ): {
+    read(): Json
+    draw(peers: readonly PresenceMark[]): void
+  }
   /**
    * How a host save request runs; `save` is the session's save. An editor passes its own flow
    * here so that what a person still has open (a text box, a comment being typed) is committed
@@ -93,6 +106,67 @@ export async function joinPageCollab<Handles, Op>(options: {
    */
   inputBeforeAttach?(target: EventTarget | null): boolean
 }): Promise<PageCollab<Handles> | null> {
+  const history = hostHistory()
+  if (history) {
+    // Ordinary viewers must not load the collaboration engine.
+    const { replayHistory, HistoryError } = await import('@seuoffice/collab/client')
+    const answer = { type: 'history_done', requestId: history.requestId }
+    let finished = false
+    let attaching: Promise<void> | undefined
+    const fail = (message: string, code = 'unsupported'): void => {
+      if (finished) return
+      finished = true
+      releaseInput()
+      reply({ ...answer, ok: false, code, message })
+    }
+    const attach = (handles: Handles): Promise<void> =>
+      (attaching ??= (async () => {
+        if (finished) return
+        try {
+          const adapter = await options.adapter(handles)
+          if (finished) return
+          const result = await replayHistory(
+            adapter,
+            options.format,
+            options.bytes,
+            history.request,
+          )
+          if (finished) return
+          const { bytes, fileName, compensation } = result
+          const buffer =
+            bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength
+              ? bytes.buffer
+              : new Uint8Array(bytes).buffer
+          reply({ ...answer, ok: true, fileName, bytes: buffer, compensation }, [buffer])
+          finished = true
+          releaseInput()
+        } catch (error) {
+          fail(
+            error instanceof Error ? error.message : String(error),
+            error instanceof HistoryError ? error.code : 'unsupported',
+          )
+        }
+      })())
+    window.seuCollab = {
+      attach: (handles) => attach(handles as Handles),
+      fail,
+      unsaved: () => false,
+    }
+    const releaseInput = holdInput()
+    const owner = window.seuCollab
+    return {
+      baseBytes: options.bytes,
+      attach,
+      save: async () => {
+        throw new Error('a history render cannot save')
+      },
+      self: () => null,
+      dispose() {
+        fail('the history editor was closed')
+        if (window.seuCollab === owner) delete window.seuCollab
+      },
+    }
+  }
   const link = collabLink()
   if (!link) return null
   // pages that never co-edit never load the engine
@@ -114,6 +188,8 @@ export async function joinPageCollab<Handles, Op>(options: {
     },
     fail: (reason) => leave(reason),
   }
+  const owner = window.seuCollab
+  let stopStatus: (() => void) | undefined
   const releaseInput = holdInput(options.inputBeforeAttach)
 
   /** never edit a document the log cannot follow: leave the session and let the host reopen */
@@ -127,13 +203,15 @@ export async function joinPageCollab<Handles, Op>(options: {
   }
 
   const save = async (how: { reason: SaveReason; skipWhenSaved?: boolean }): Promise<void> => {
-    if (!session) throw new Error('the document is not open yet')
-    const status = session.status()
+    const active = session
+    if (!active) throw new Error('the document is not open yet')
+    const status = active.status()
     // the app's own repeated saves (its autosave) store nothing new
     if (how.skipWhenSaved && status.version === status.saved && status.unconfirmed === 0) return
-    const saved = await session.save()
+    const saved = await active.save()
+    if (session !== active) throw new Error('the editor was closed')
     await saveToHost(options.fileName, saved.bytes, how.reason, { version: saved.version })
-    session.reportSaved(saved.version)
+    if (session === active) active.reportSaved(saved.version)
   }
   // a viewer's host never stores a save, so a save request finds no handler
   if (editMode()) {
@@ -143,9 +221,11 @@ export async function joinPageCollab<Handles, Op>(options: {
     )
   }
   onHostExportRequest(async () => {
-    if (!session) throw new Error('the document is not open yet')
-    if (session.status().phase !== 'failed') await options.commitDrafts?.()
-    return session.exportLocal()
+    const active = session
+    if (!active) throw new Error('the document is not open yet')
+    if (active.status().phase !== 'failed') await options.commitDrafts?.()
+    if (session !== active) throw new Error('the editor was closed')
+    return active.exportLocal()
   })
 
   const attach = (handles: Handles): Promise<void> => {
@@ -164,13 +244,47 @@ export async function joinPageCollab<Handles, Op>(options: {
       const joined = join.attach(adapter)
       session = joined
       releaseInput()
+      let displayedVersion: number | null = null
+      let buffered = false
+      let queued = false
+      // Selection events can fire inside integrate(), before the engine confirms the edit.
+      const publish = (): void => {
+        if (queued || session !== joined) return
+        queued = true
+        queueMicrotask(() => {
+          queued = false
+          if (session !== joined) return
+          const status = joined.status()
+          if (buffered) joined.setPresence(null)
+          else if (presence && status.phase === 'live' && !status.unconfirmed)
+            joined.setPresence(presence.read())
+        })
+      }
+      const presence = options.presence?.(handles, publish)
+      const draw = (status: CollabStatus): void => {
+        if (!presence || session !== joined) return
+        const version =
+          !buffered && status.phase === 'live' && !status.unconfirmed ? status.version : null
+        if (version !== null && version !== displayedVersion) publish()
+        displayedVersion = version
+        presence.draw(buffered ? [] : presenceMarks(status))
+      }
+      if (presence)
+        adapter.observeLocalBuffer?.((next) => {
+          if (buffered === next) return
+          buffered = next
+          if (buffered) publish()
+          // A burst can end inside integrate(), before the new version is visible.
+          queueMicrotask(() => draw(joined.status()))
+        })
       const report = (status: CollabStatus): void => {
         reportCollabStatus(status)
         // unsaved means the log holds edits no stored file has
         reportDirty(status.version > status.saved)
         options.status?.(status)
+        draw(status)
       }
-      joined.subscribe(report)
+      stopStatus = joined.subscribe(report)
       // opened first: a host that sets its title on opened must not overwrite the dirty state
       // a late joiner reports straight away
       releaseOpened(true)
@@ -183,6 +297,18 @@ export async function joinPageCollab<Handles, Op>(options: {
     attach,
     save,
     self: () => session?.status().self ?? null,
+    dispose() {
+      if (stage === 'waiting') leave('the editor was closed')
+      stage = 'left'
+      stopStatus?.()
+      const active = session
+      session = null
+      active?.close()
+      if (window.seuCollab === owner) {
+        releaseOpened(false)
+        delete window.seuCollab
+      }
+    },
   }
 }
 

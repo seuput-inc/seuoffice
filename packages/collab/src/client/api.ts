@@ -22,12 +22,21 @@ export interface CollabAdapter<Op> {
   decode(json: Json): Op
   /** report every local edit, in order, already applied to the editor. Returns unsubscribe. */
   listen(emit: (ops: Op[]) => void): () => void
+  /** Report edits on screen not yet handed to `emit`, now and on changes, until `listen` unsubscribes. */
+  observeLocalBuffer?(changed: (buffered: boolean) => void): void
   /**
    * Apply `remote` (confirmed, in server order) to the editor, which currently shows the confirmed
    * state plus `local` (this client's unconfirmed ops, in order). Return `local` rewritten so that
    * it applies on top of `remote`. Synchronous; must not call `emit`.
    */
   integrate(remote: Op[], local: Op[]): Op[]
+  /**
+   * In an isolated history editor, capture the state just before `op`. At the requested head,
+   * plan new ops that undo just that edit while retaining every independent later edit.
+   * Neither call mutates the editor. Return null for a conflict; throw HistoryError('unsupported')
+   * for an op this adapter cannot invert. `later` includes the rest of the target's change.
+   */
+  captureUndo?(op: Op): (later: readonly Op[]) => readonly Op[] | null
   /** this client's ops became confirmed (for adapters that keep a confirmed copy) */
   confirmed?(ops: Op[]): void
   /**
@@ -73,6 +82,11 @@ export interface CollabSession {
    * version and the server never hears of it: a way to keep work a failed or offline session holds.
    */
   exportLocal(): Promise<{ fileName: string; bytes: Uint8Array }>
+  /**
+   * Publish a selection in the confirmed view (viewers included). Null or an oversized selection
+   * clears an earlier mark. After the version changes, read the selection from the editor again.
+   */
+  setPresence(at: Json): void
   status(): CollabStatus
   subscribe(handler: (status: CollabStatus) => void): () => void
   close(): void
@@ -86,11 +100,15 @@ export interface CollabOptions {
 export type CollabStatus = {
   phase: 'joining' | 'live' | 'offline' | 'failed'
   failure?: 'schema_mismatch' | 'reset' | 'diverged' | 'superseded' | 'forbidden' | 'adapter'
+  /** why the session failed, when the server said: a sentence for people, in English */
+  detail?: string
   canEdit: boolean
   version: number
   saved: number
   unconfirmed: number
   peers: { client: string; name: string }[]
+  /** Remote selections in the current confirmed view, keyed by client id. */
+  presences: Record<string, { v: number; at: Json }>
   /** this page as the others see it among `peers`; null before the first welcome */
   self: { client: string; name: string } | null
 }

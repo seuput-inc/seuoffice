@@ -697,7 +697,7 @@ import { ExcelShell, type SelectedShapeRibbon } from './ExcelShell'
 import { ChangeWorkbookPasswordDialog } from './ChangeWorkbookPasswordDialog'
 import { odsConversionNoticeOf, type OdsConversionNotice } from './ods-import'
 import { ToastHost } from './toast'
-import { showToast } from './toast-bus'
+import { setNoticeEmitter, showToast, type NoticeData } from './toast-bus'
 import { AdvancedFilterDialog, type AdvancedFilterColumn } from './AdvancedFilterDialog'
 import { EquationDialog } from './EquationDialog'
 import { IconsDialog } from './IconsDialog'
@@ -1069,12 +1069,19 @@ export function App({
       stopWriteNow?.()
     }
   }, [])
-  /// A password workbook keeps no recovery copy: main says so once per tab.
-  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null)
-  useEffect(
-    () => window.desktopApi?.onRecoveryNotice?.((text) => setRecoveryNotice(text)) ?? undefined,
-    [],
-  )
+  /// Notices that stay until each is closed: main says once per tab that a password workbook
+  /// keeps no recovery copy, and co-editing says when it cancelled an entry (web/collab-join.ts).
+  /// Each cancelled entry keeps its own notice, so the text of none is lost.
+  const [notices, setNotices] = useState<readonly NoticeData[]>([])
+  useEffect(() => {
+    const add = (notice: NoticeData) => setNotices((shown) => [...shown, notice])
+    setNoticeEmitter(add)
+    const unsubscribe = window.desktopApi?.onRecoveryNotice?.((text) => add({ text }))
+    return () => {
+      setNoticeEmitter(null)
+      unsubscribe?.()
+    }
+  }, [])
   /// Streaming-mode filter gate: the filter panel builds
   /// value counts from whatever happens to be loaded and the apply command is
   /// cancelled, so instead of a silent no-op the user gets an explicit offer
@@ -6844,8 +6851,8 @@ export function App({
         odsNotice={odsNotice}
         onOpenWorkbook={() => void handleInspectWorkbook()}
         onDismissEmptyCsvNotice={() => setEmptyCsvNotice(false)}
-        recoveryNotice={recoveryNotice}
-        onDismissRecoveryNotice={() => setRecoveryNotice(null)}
+        notices={notices}
+        onDismissNotice={(closed) => setNotices((shown) => shown.filter((n) => n !== closed))}
         aiBusy={aiBusy}
         {...(sessionUsage !== undefined ? { sessionUsage } : {})}
         aiSubscription={{

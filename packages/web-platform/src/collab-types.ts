@@ -15,15 +15,20 @@ export interface CollabLink {
 export type CollabLinkEvent =
   { type: 'open' } | { type: 'close' } | { type: 'frame'; frame: string | Uint8Array }
 
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
+
 /** Structurally identical to `CollabStatus` of `@seuoffice/collab/client`, which owns it */
 export type CollabStatus = {
   phase: 'joining' | 'live' | 'offline' | 'failed'
   failure?: 'schema_mismatch' | 'reset' | 'diverged' | 'superseded' | 'forbidden' | 'adapter'
+  /** why the session failed, when the server said: a sentence for people, in English */
+  detail?: string
   canEdit: boolean
   version: number
   saved: number
   unconfirmed: number
   peers: { client: string; name: string }[]
+  presences: Record<string, { v: number; at: Json }>
   /** this page as the others see it among `peers`; null before the first welcome */
   self: { client: string; name: string } | null
 }

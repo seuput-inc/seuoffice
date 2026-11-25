@@ -328,7 +328,7 @@ export type ReadUrlResult =
 
 export interface HwpApi {
   /** path queued for this view when its tab was created; null for a view opened without a file */
-  consumePending(): Promise<string | null>
+  consumePending(signal?: AbortSignal): Promise<string | null>
   consumeRecovery?(): Promise<{ path: string; token: string } | null>
   recoveryInitialized?(token: string, result: { ok: boolean; error?: string }): Promise<void>
   /** the pending path is an untitled copy (a skill template's): its name and format; null otherwise */

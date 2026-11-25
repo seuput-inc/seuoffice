@@ -162,6 +162,7 @@ import {
 import { SHEET_ZOOM_MAX, SHEET_ZOOM_MIN, clampZoomPercent } from './zoom-range'
 import { ZoomDialog } from './ZoomDialog'
 import { blockEditingInput } from './web-view-input'
+import type { NoticeData } from './toast-bus'
 
 /** the web embed opened the page only to read: no ribbon, and the AI panel stays closed at start */
 const WEB_VIEW = webViewMode()
@@ -367,9 +368,9 @@ interface ExcelShellProps {
   readonly odsNotice?: OdsConversionNotice | null
   readonly onOpenWorkbook: () => void
   readonly onDismissEmptyCsvNotice: () => void
-  /// The open workbook keeps no recovery copy (password protected): shown once per tab.
-  readonly recoveryNotice?: string | null
-  readonly onDismissRecoveryNotice?: () => void
+  /// Notices that stay until each is closed, with an optional button that copies `copy`.
+  readonly notices?: readonly NoticeData[]
+  readonly onDismissNotice?: (notice: NoticeData) => void
   /// Zoom of the active sheet in percent, echoed by the status-bar slider.
   readonly zoomPercent: number
   /// Aggregates ticked in the status bar's right-click menu (Excel parity).
@@ -638,8 +639,8 @@ export function ExcelShell({
   odsNotice,
   onOpenWorkbook,
   onDismissEmptyCsvNotice,
-  recoveryNotice,
-  onDismissRecoveryNotice,
+  notices = [],
+  onDismissNotice,
   zoomPercent,
   statusBarFuncs,
   onToggleStatusBarFunc,
@@ -1242,17 +1243,24 @@ export function ExcelShell({
                 </button>
               </div>
             )}
-            {recoveryNotice && (
-              <div className="csv-empty-notice" role="status">
-                <span>{recoveryNotice}</span>
-                <button
-                  type="button"
-                  className="csv-empty-notice-close"
-                  aria-label={t('appClose')}
-                  onClick={onDismissRecoveryNotice}
-                >
-                  ×
-                </button>
+            {notices.length > 0 && (
+              <div className="sheet-notices">
+                {notices.map((notice, index) => (
+                  <div key={index} className="csv-empty-notice" role="status">
+                    <span>{notice.text}</span>
+                    {notice.copy !== undefined && (
+                      <CopyButton key={notice.copy} text={notice.copy} />
+                    )}
+                    <button
+                      type="button"
+                      className="csv-empty-notice-close"
+                      aria-label={t('appClose')}
+                      onClick={() => onDismissNotice?.(notice)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </section>
@@ -4988,4 +4996,45 @@ function queryConnectionHost(source: string): string {
   } catch {
     return source
   }
+}
+
+/**
+ * Copies `text` on a press. An embedding page that does not delegate `clipboard-write` to the
+ * iframe makes the async clipboard refuse even then; a selected textarea and the copy command
+ * need only the press. The label says when neither worked, and the text stays selectable.
+ */
+function CopyButton({ text }: { readonly text: string }): React.JSX.Element {
+  const { t } = useI18n()
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const copyBySelection = (): boolean => {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.cssText = 'position:fixed;opacity:0'
+    document.body.append(area)
+    area.select()
+    try {
+      return document.execCommand('copy')
+    } catch {
+      return false
+    } finally {
+      area.remove()
+    }
+  }
+  const copy = (): void => {
+    // undefined on a page that is not a secure context (plain http)
+    const written = navigator.clipboard?.writeText(text)
+    // the press's activation outlasts the refusal, so the copy command still counts as the person's
+    const copied = written
+      ? written.then(
+          () => true,
+          () => copyBySelection(),
+        )
+      : Promise.resolve(copyBySelection())
+    void copied.then((done) => setState(done ? 'copied' : 'failed'))
+  }
+  return (
+    <button type="button" onClick={copy}>
+      {t(state === 'copied' ? 'appCopied' : state === 'failed' ? 'appCopyFailed' : 'appCopy')}
+    </button>
+  )
 }

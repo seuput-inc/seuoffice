@@ -33,7 +33,12 @@
  * this page's undo history is emptied when someone else's change could make
  * an undo take that change back.
  */
-import { type CollabAdapter, type Json, MAX_CHANGE_BYTES } from '@seuoffice/collab/client'
+import {
+  type CollabAdapter,
+  HistoryError,
+  type Json,
+  MAX_CHANGE_BYTES,
+} from '@seuoffice/collab/client'
 import {
   CommandType,
   CustomCommandExecutionError,
@@ -49,6 +54,7 @@ import {
 import { FormulaDataModel, IDefinedNamesService } from '@univerjs/engine-formula'
 import { journalSuppression } from '../renderer/univer-state'
 import { fingerprintText, hashText } from './collab-fingerprint'
+import { captureCellUndo } from './collab-history'
 import type { JournalRevert } from './collab-journal'
 import {
   classify,
@@ -195,6 +201,8 @@ export interface SheetsCollabHandles {
   readonly unitId: string
   /** the file of exactly the workbook on screen; must not reopen or change anything */
   produceFile(): Promise<{ fileName: string; bytes: Uint8Array }>
+  /** The file may hold formulas that the grid installs as cached values. */
+  fileAllowsCellUndo(): boolean
   /**
    * The app's save journal records every mutation that runs. Called right
    * before a local mutation runs; the result puts the journal back to that
@@ -229,6 +237,17 @@ export interface SheetsCollabOptions {
   readonly onBlocked?: (mutationId: string, reason: BlockReason) => void
   /** the largest op to report, in bytes of its JSON; the engine's limit for one change by default */
   readonly maxChangeBytes?: number
+  /**
+   * Called during `integrate` just before each mutation of someone else's runs here (local
+   * form), after this page's unconfirmed edits are taken back and before they run again.
+   */
+  readonly beforeRemote?: (mutation: Mutation) => void
+  /**
+   * Called during `integrate` just before each of this page's unconfirmed ops is taken back
+   * (`'revert'`, newest first) and just before it runs again (`'replay'`, oldest first). `index`
+   * is the op's place in `local`, oldest first; the edit in progress, if any, comes last.
+   */
+  readonly beforeLocal?: (step: 'revert' | 'replay', index: number) => void
 }
 
 /** What takes local mutations back: `undo` runs in order, then `journal` in order (newest mark first) */
@@ -436,6 +455,7 @@ export function sheetsCollabAdapter(
   let emit: ((ops: SheetOp[]) => void) | null = null
   let editable = true
   let burst: Burst | null = null
+  let bufferChanged: ((buffered: boolean) => void) | undefined
   let flushTimer: ReturnType<typeof setTimeout> | null = null
   /** set while integrate runs mutations; anything else that writes then is a stray */
   let applying = false
@@ -494,8 +514,11 @@ export function sheetsCollabAdapter(
    * runs before the first journal step, so each step finds the journal as the
    * mutations after its own left it.
    */
-  function revert(reverts: readonly Revert[]): boolean {
-    for (const { undo } of reverts) if (!run(undo)) return false
+  function revert(reverts: readonly Revert[], before?: (at: number) => void): boolean {
+    for (const [at, { undo }] of reverts.entries()) {
+      before?.(at)
+      if (!run(undo)) return false
+    }
     for (const { journal } of reverts) for (const step of journal) step()
     return true
   }
@@ -619,7 +642,10 @@ export function sheetsCollabAdapter(
     burst.undo = burst.undo.slice(undone)
     burst.journal = burst.journal.slice(marks)
     burst.mutations = burst.mutations.slice(0, from.mutations)
-    if (burst.mutations.length === 0) burst = null
+    if (burst.mutations.length === 0) {
+      burst = null
+      bufferChanged?.(false)
+    }
     // the command may have left an undo entry for what is no longer there
     if (undone > 0) clearHistory()
   }
@@ -776,7 +802,10 @@ export function sheetsCollabAdapter(
         undoable.set(sheet, own)
       }
     }
-    burst ??= { mutations: [], undo: [], journal: [], work: 0 }
+    if (!burst) {
+      burst = { mutations: [], undo: [], journal: [], work: 0 }
+      bufferChanged?.(true)
+    }
     burst.work += taken.work
     burst.mutations.push(wire)
     burst.undo = taken.undo.concat(burst.undo)
@@ -828,6 +857,7 @@ export function sheetsCollabAdapter(
     burst = null
     resetMarks()
     emit([op])
+    bufferChanged?.(burst !== null)
     return true
   }
 
@@ -1024,7 +1054,10 @@ export function sheetsCollabAdapter(
         reverts.push(taken)
         undoOf.delete(op)
       }
-      if (!revert(reverts)) throw new Error('co-editing could not revert its unconfirmed edits')
+      // `reverts` holds the edit in progress first, then `local` newest first
+      const step = (at: number) => options.beforeLocal?.('revert', reverts.length - 1 - at)
+      if (!revert(reverts, step))
+        throw new Error('co-editing could not revert its unconfirmed edits')
 
       const changes: Change[] = []
       for (const op of remote) {
@@ -1046,8 +1079,9 @@ export function sheetsCollabAdapter(
           const nameBefore = names.nameOf(sheet)
           const change: AxisChange | null = axisChangeOf(mutation)
           // A confirmed edit that does not run here leaves this page without it for good
-          if (!run([fromWire(workbook!, withLocalNameId(mutation))]))
-            throw new Error(`co-editing could not apply ${mutation.id}`)
+          const ran = fromWire(workbook!, withLocalNameId(mutation))
+          options.beforeRemote?.(ran)
+          if (!run([ran])) throw new Error(`co-editing could not apply ${mutation.id}`)
           if (change)
             changes.push(nameBefore === undefined ? change : { ...change, name: nameBefore })
           else if (mutation.id === SET_SHEET_NAME && nameBefore !== undefined)
@@ -1068,6 +1102,7 @@ export function sheetsCollabAdapter(
       const rebased = rebaseMutations(queued, changes, names)
       const rebuilt: SheetOp[] = []
       rebased.forEach((wires, index) => {
+        options.beforeLocal?.('replay', index)
         const replayed = replayOp(wires)
         if (index < local.length) {
           const op: SheetOp = { id: local[index]!.id, mutations: replayed.mutations }
@@ -1075,6 +1110,7 @@ export function sheetsCollabAdapter(
           rebuilt.push(op)
         } else {
           burst = replayed.mutations.length > 0 ? replayed : null
+          if (!burst) bufferChanged?.(false)
         }
       })
       resetMarks()
@@ -1122,13 +1158,25 @@ export function sheetsCollabAdapter(
       if (typeof id !== 'string' || !Array.isArray(m)) throw new Error('not a sheet op')
       return { id, mutations: m.map(decodeMutation) }
     },
+    observeLocalBuffer(changed) {
+      bufferChanged = changed
+      changed(burst !== null)
+    },
     listen(handler) {
       emit = handler
       return () => {
-        if (emit === handler) emit = null
+        if (emit === handler) {
+          emit = null
+          bufferChanged = undefined
+        }
       }
     },
     integrate,
+    captureUndo(op) {
+      if (broken) throw broken
+      if (!handles.fileAllowsCellUndo()) throw new HistoryError('unsupported')
+      return captureCellUndo(workbook, op)
+    },
     confirmed(ops) {
       for (const op of ops) undoOf.delete(op)
     },
@@ -1160,6 +1208,7 @@ export function sheetsCollabAdapter(
       ended.dispose()
       clearTimeout(flushTimer ?? undefined)
       emit = null
+      bufferChanged = undefined
     },
   }
 
