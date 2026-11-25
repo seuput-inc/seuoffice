@@ -479,13 +479,17 @@ fn real_file(file: File, path: &str) -> R<File> {
 
 impl Directory {
     pub(super) fn open(path: &str, follow_final_alias: bool) -> R<Self> {
+        Self::open_shared(path, follow_final_alias, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    }
+
+    fn open_shared(path: &str, follow_final_alias: bool, share: u32) -> R<Self> {
         let name = wide(path)?;
         // SAFETY: name is NUL terminated; no optional security/template pointers are supplied.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
                 FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                share,
                 ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS
@@ -516,7 +520,13 @@ impl Directory {
     }
 
     pub(super) fn matches_path(&self, path: &str, follow_final_alias: bool) -> R<bool> {
-        let current = Self::open(path, follow_final_alias)?;
+        // A probe, not a pin: the private stage directory is held with DELETE
+        // access, and an open that does not share delete is refused while it is.
+        let current = Self::open_shared(
+            path,
+            follow_final_alias,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )?;
         Ok(same_identity(
             &information(&self.file, path)?,
             &information(&current.file, path)?,
