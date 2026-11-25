@@ -75,8 +75,11 @@ pub(super) fn open_existing_dir(path: &str) -> Result<File, NodeError> {
     open_dir(path, FILE_READ_ATTRIBUTES, true)
 }
 
+/// The parent a folder is created in. CreateDirectoryW asks the parent for no
+/// right but the one the creation itself checks, so the handle asks for no more
+/// than reading its attributes (a parent that grants only that still works).
 pub(super) fn open_create_parent(path: &str) -> Result<File, NodeError> {
-    open_dir(path, FILE_READ_ATTRIBUTES | FILE_TRAVERSE, false)
+    open_dir(path, FILE_READ_ATTRIBUTES, false)
 }
 
 fn open_child(
