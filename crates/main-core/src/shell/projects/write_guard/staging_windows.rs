@@ -7,8 +7,9 @@ use std::ptr;
 use crate::node_fs::{NodeError, namespaced, node_error, node_error_named};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
@@ -124,6 +125,11 @@ fn open_child(
     let mut handle = ptr::null_mut();
     let mut status_block = IO_STATUS_BLOCK::default();
     let kind = match directory {
+        // CreateDirectoryW (Node's mkdir) creates with backup intent, so a caller
+        // holding the restore privilege makes the folder the same as it does
+        Some(true) if disposition == FILE_CREATE => {
+            FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT
+        }
         Some(true) => FILE_DIRECTORY_FILE,
         Some(false) => FILE_NON_DIRECTORY_FILE,
         None => 0,
