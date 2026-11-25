@@ -244,9 +244,10 @@ mod tests {
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).unwrap();
             let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            let path = std::env::temp_dir().join(format!("seuoffice-new-document-{suffix}"));
+            let path = crate::shell::projects::write_guard::real_temp_dir()
+                .join(format!("seuoffice-new-document-{suffix}"));
             fs::create_dir(&path).unwrap();
-            Self(fs::canonicalize(path).unwrap())
+            Self(path)
         }
         fn text(&self) -> &str {
             self.0.to_str().unwrap()

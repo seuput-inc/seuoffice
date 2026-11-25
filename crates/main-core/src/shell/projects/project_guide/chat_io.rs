@@ -743,10 +743,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("chat-guide-{}-{serial}", std::process::id()));
+        let base = crate::shell::projects::write_guard::real_temp_dir()
+            .join(format!("chat-guide-{}-{serial}", std::process::id()));
         let root = base.join("project");
         std::fs::create_dir_all(&root).unwrap();
-        let root = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let root = root.to_string_lossy().into_owned();
         let path = base.join("settings.json").to_string_lossy().into_owned();
         let platform = process_platform().to_owned();
         let mut settings = crate::shell::app_settings::normalize_projects_settings(None);
