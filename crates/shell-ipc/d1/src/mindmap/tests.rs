@@ -485,9 +485,13 @@ fn an_export_without_a_granted_path_asks_with_its_own_dialog() {
         fs::read_to_string(&out).unwrap(),
         format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{svg}")
     );
+    // the log holds the dialog's Debug form, which escapes a Windows path's backslashes
     let dialog_log = h.kit.take_log().join("\n");
     assert!(
-        dialog_log.contains(&path_str(&file.parent().unwrap().join("sheet.svg"))),
+        dialog_log.contains(&format!(
+            "{:?}",
+            path_str(&file.parent().unwrap().join("sheet.svg"))
+        )),
         "{dialog_log}"
     );
 
@@ -1484,7 +1488,7 @@ fn an_imported_freemind_map_is_read_and_never_written() {
     h.ok("mindmap:save", vec![save_request("XMIND-1", "save")]);
     let dialog_log = h.kit.take_log().join("\n");
     assert!(
-        dialog_log.contains(&path_str(&h.dir.join("Ideas.xmind"))),
+        dialog_log.contains(&format!("{:?}", path_str(&h.dir.join("Ideas.xmind")))),
         "{dialog_log}"
     );
     assert_eq!(fs::read_to_string(&mm).unwrap(), "<map/>");
