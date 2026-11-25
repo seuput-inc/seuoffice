@@ -598,16 +598,19 @@ impl UpdaterHost for ShellUpdater {
         &mut self,
         file: &str,
         args: &[String],
-        _options: &SpawnOptions,
+        options: &SpawnOptions,
     ) -> Result<Box<dyn SwapChild>, String> {
         // detached, no stdio: it outlives the app it waits for
-        let child = std::process::Command::new(file)
+        let mut command = std::process::Command::new(file);
+        command
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .stderr(std::process::Stdio::null());
+        for name in options.env_omit {
+            command.env_remove(name);
+        }
+        let child = command.spawn().map_err(|e| e.to_string())?;
         Ok(Box::new(Spawned(child.id())))
     }
 }

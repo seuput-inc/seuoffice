@@ -294,7 +294,11 @@ fn start_mac_swap(args: &[Value], cx: &mut Context) -> Answer {
             json!("spawn"),
             json!(file),
             json!(argv),
-            json!({ "detached": options.detached, "stdio": options.stdio }),
+            json!({
+                "detached": options.detached,
+                "stdio": options.stdio,
+                "envOmits": options.env_omit,
+            }),
         ]);
         if let Some(e) = string_of("throws") {
             return Err(e);

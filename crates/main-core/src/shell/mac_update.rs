@@ -316,6 +316,8 @@ pub struct SpawnOptions {
     pub detached: bool,
     /// `'ignore'`
     pub stdio: &'static str,
+    /// `env`: this process's environment without these names
+    pub env_omit: &'static [&'static str],
 }
 
 /// The `ChildProcess` methods `startMacSwap` calls.
@@ -363,6 +365,9 @@ pub fn start_mac_swap(options: &StartMacSwap, spawn: &mut SpawnProgram<'_>) -> b
             &SpawnOptions {
                 detached: true,
                 stdio: "ignore",
+                // `open` hands its environment to the app it starts; the engine
+                // file this version named for its workers is not the next one's
+                env_omit: &["SEUOFFICE_WASM"],
             },
         )?;
         child.on_error_ignore()?;

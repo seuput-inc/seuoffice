@@ -34,6 +34,9 @@ impl CliRunner for BundledCli {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command.env("ELECTRON_RUN_AS_NODE", "1");
+        // the CLI prefers a named engine file to its bundled one; a name this
+        // process inherited (a previous version's) is not the bundled CLI's
+        command.env_remove("SEUOFFICE_WASM");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
