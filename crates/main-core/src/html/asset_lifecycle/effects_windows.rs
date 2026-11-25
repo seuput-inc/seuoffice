@@ -36,10 +36,15 @@ fn wide(path: &str) -> R<Vec<u16>> {
     if path.contains('\0') {
         return Err(node_error_named("EINVAL", "open", path));
     }
-    Ok(namespaced(path)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect())
+    // A verbatim path (std's canonical form, GetFinalPathNameByHandleW's answer)
+    // already names its object; Node's resolve would read the root folder
+    // `\\?\D:\` as the volume `\\?\D:`.
+    let full = if path.starts_with(r"\\?\") {
+        path.to_owned()
+    } else {
+        namespaced(path)
+    };
+    Ok(full.encode_utf16().chain(std::iter::once(0)).collect())
 }
 
 pub(super) fn information(file: &File, path: &str) -> R<BY_HANDLE_FILE_INFORMATION> {
