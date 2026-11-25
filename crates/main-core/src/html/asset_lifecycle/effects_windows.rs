@@ -262,7 +262,7 @@ unsafe extern "system" fn copy_progress(
     _transferred: i64,
     _size: i64,
     _stream_transferred: i64,
-    _stream: u32,
+    stream: u32,
     reason: u32,
     source: windows_sys::Win32::Foundation::HANDLE,
     destination: windows_sys::Win32::Foundation::HANDLE,
@@ -284,8 +284,13 @@ unsafe extern "system" fn copy_progress(
                 &context.source.source_input,
             ));
         }
+        // The handles of a named stream (stream 2 on) are opened on the same file
+        // with only the access the copy needs, without FILE_READ_ATTRIBUTES; the
+        // destination file's identity is checked at the unnamed stream, stream 1.
         // SAFETY: callback handles are valid for this invocation and outputs are writable.
-        if unsafe { GetFileInformationByHandle(destination, &mut destination_info) } == 0 {
+        if stream == 1
+            && unsafe { GetFileInformationByHandle(destination, &mut destination_info) } == 0
+        {
             return Err(node_error(
                 &io::Error::last_os_error(),
                 "fstat",
@@ -309,6 +314,9 @@ unsafe extern "system" fn copy_progress(
                 code: None,
                 message: "asset staging directory changed".into(),
             });
+        }
+        if stream != 1 {
+            return Ok(());
         }
         let target = jscompat::node_path::host::join(&[&context.destination.path, context.name]);
         let expected = child(
