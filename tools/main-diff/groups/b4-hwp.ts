@@ -1410,6 +1410,10 @@ export const group: Group = {
       },
       { args: [hex(FIELDS_ENGINE), [[KEPT[0]![0], 0]], 'exact'], note: 'kind zero' },
       {
+        args: [hex(FIELDS_ENGINE), [[KEPT[0]![0], UNKNOWN_FIELD]], 'exact'],
+        note: 'a kept kind that is the unknown kind itself: nothing to write',
+      },
+      {
         args: [hex(FIELDS_ENGINE), [[KEPT[0]![0], -1]], 'exact'],
         note: 'a kind below zero: the write throws',
       },

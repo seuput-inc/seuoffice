@@ -141,7 +141,7 @@ fn restore_inner<'a>(saved: &'a [u8], kept: &FieldKinds) -> Res<RestoredKinds<'a
             let Some(kind) = kind else {
                 continue;
             };
-            if field.kind != UNKNOWN_FIELD {
+            if field.kind != UNKNOWN_FIELD || kind == f64::from(field.kind) {
                 continue;
             }
             write_u32_f64(&mut data, kind, field.at)?;
