@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, test, type Browser, type FrameLocator } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import {
+  edited,
   nameBox,
   openCoEdited,
   selectCell as select,
@@ -91,13 +92,15 @@ async function typeInto(editor: CoEditor, cell: string, text: string): Promise<v
   }).toPass({ timeout: 30_000 })
 }
 
-/** Insert one row above `row` (1-based): select a cell of that row, then the ribbon's insert-row button */
-async function insertRowAbove(editor: CoEditor, row: number): Promise<void> {
+/** Select a cell of `row` (1-based), then press the ribbon's `button` for rows */
+async function onRow(editor: CoEditor, row: number, button: '행 삽입' | '행 삭제'): Promise<void> {
   const before = await ownEdits(editor)
   await select(editor, `A${row}`)
-  await editor.frame.getByRole('button', { name: '행 삽입', exact: true }).first().click()
+  await editor.frame.getByRole('button', { name: button, exact: true }).first().click()
   await expect.poll(() => ownEdits(editor), { timeout: 10_000 }).toBeGreaterThan(before)
 }
+
+const insertRowAbove = (editor: CoEditor, row: number) => onRow(editor, row, '행 삽입')
 
 /**
  * Hold (or release, in order) the frames the host page sends on its co-editing
@@ -559,6 +562,380 @@ test('a save before anyone has edited stores the workbook as it is', async ({ br
   const second = await savedBook(alice, saved)
   expect(second.version).toBe(version)
   expect(firstSheet(second).get('H2')).toBe('after-the-save')
+})
+
+test('a cell someone else changes while this page types in it keeps what this page typed, and says so', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  // a page that just went live drops keys at first: one committed edit makes sure it takes them
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+  await select(typist, 'H9')
+  await expect(typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
+  await typist.page.keyboard.type('mine')
+
+  // the other edit to the same cell reaches the typist while its cell editor is open
+  await typeInto(writer, 'H9', 'theirs')
+  await settled([writer, typist])
+  await expect(typist.frame.locator('.app-toast.error')).toBeVisible()
+
+  // the typist's commit is the later edit: everyone ends with what the typist typed
+  const before = await ownEdits(typist)
+  await typist.page.keyboard.press('Enter')
+  await expect.poll(() => ownEdits(typist)).toBeGreaterThan(before)
+  const version = await settled([writer, typist])
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  expect(firstSheet(saved).get('H8')).toBe('ready')
+  expect(firstSheet(saved).get('H9')).toBe('mine')
+})
+
+test('a value someone else moves into the cell this page types in leaves what this page typed, and says so', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typeInto(writer, 'B12', 'moved')
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+  await select(typist, 'H9')
+  await expect(typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
+  await typist.page.keyboard.type('mine')
+
+  // drag B12 by its selection border onto the cell the typist is in: one move of the range.
+  // Each page shows the other's selection, on a grid laid out alike: the writer's border on the
+  // typist's page gives B12's box, the typist's border on the writer's page H9's.
+  const box = async (page: CoEditor, peer: string) => {
+    const border = page.frame
+      .locator('[data-presence-client]')
+      .filter({ hasText: new RegExp(`^${peer}$`) })
+      .locator('..')
+    await expect(border).toBeVisible()
+    return (await border.boundingBox())!
+  }
+  await select(writer, 'B12')
+  const h9 = await box(writer, 'typist')
+  // the writer's border reaches the typist's page a moment after its selection moves to B12
+  let b12 = await box(typist, 'writer')
+  await expect(async () => {
+    b12 = await box(typist, 'writer')
+    expect(Math.abs(b12.y - (h9.y + 3 * h9.height))).toBeLessThan(h9.height / 2)
+  }).toPass({ timeout: 10_000 })
+  const y = b12.y + b12.height / 2
+  const canvasCursor = () =>
+    writer.frame.locator('canvas').evaluateAll((all) => all.map((c) => c.style.cursor).join(' '))
+  // the handle straddles the border; the grip must be inside B12, and the drop as far inside H9
+  let grab: number | null = null
+  for (const dx of [1, 2, 3]) {
+    await writer.page.mouse.move(b12.x + dx, y)
+    if ((await canvasCursor()).includes('move')) {
+      grab = dx
+      break
+    }
+  }
+  if (grab === null) throw new Error("no move handle on B12's left border")
+  await edited(writer, async () => {
+    await writer.page.mouse.down()
+    await writer.page.mouse.move(h9.x + grab!, h9.y + h9.height / 2, { steps: 10 })
+    await writer.page.mouse.up()
+  })
+  await settled([writer, typist])
+  await expect(typist.frame.locator('.app-toast.error')).toBeVisible()
+
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  const version = await settled([writer, typist])
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  const cells = firstSheet(saved)
+  expect(cells.get('H9'), JSON.stringify([...cells])).toBe('mine')
+  expect(cells.get('B12'), JSON.stringify([...cells])).toBeUndefined()
+})
+
+test('an edit that arrives under an unconfirmed row insert of this page says so only for the cell being typed in', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+  const toast = typist.frame.locator('.app-toast.error')
+  const received = async (act: () => Promise<void>) => {
+    const before = (await typist.status()).version
+    await act()
+    await expect.poll(async () => (await typist.status()).version).toBeGreaterThan(before)
+    // the toast would show a frame after the edit runs
+    await typist.page.waitForTimeout(500)
+  }
+
+  // the insert stays unconfirmed: each edit that arrives takes it back, runs, and runs it again
+  await holdOutgoing(typist, true)
+  await insertRowAbove(typist, 5)
+  await select(typist, 'H10')
+  await expect(typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
+  await typist.page.keyboard.type('mine')
+
+  // the writer's H10 is the cell below the one being typed in (H9 before the insert)
+  await received(() => typeInto(writer, 'H10', 'below'))
+  await expect(toast).toHaveCount(0)
+  await received(() => typeInto(writer, 'H9', 'theirs'))
+  await expect(toast).toBeVisible()
+
+  await holdOutgoing(typist, false)
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  const version = await settled([writer, typist])
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  const cells = firstSheet(saved)
+  const shown = JSON.stringify([...cells])
+  expect(cells.get('H10'), shown).toBe('mine')
+  expect(cells.get('H11'), shown).toBe('below')
+})
+
+test('an entry in a row this page inserted and the others have not confirmed survives an edit that arrives', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+
+  // each edit that arrives takes the insert back, removing the row being typed in, and runs it again
+  await holdOutgoing(typist, true)
+  await insertRowAbove(typist, 5)
+  await select(typist, 'H5')
+  await expect(typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
+  await typist.page.keyboard.type('new')
+  const notice = typist.frame.getByRole('status').filter({ hasText: 'new' })
+  const received = async (act: () => Promise<void>) => {
+    const before = (await typist.status()).version
+    await act()
+    await expect.poll(async () => (await typist.status()).version).toBeGreaterThan(before)
+    // the notice would show a frame after the edit runs
+    await typist.page.waitForTimeout(500)
+    await expect(notice).toHaveCount(0)
+  }
+  await received(() => typeInto(writer, 'B2', 'other'))
+  // a row inserted above by the writer: the typist's row comes back one lower, at 6
+  await received(() => insertRowAbove(writer, 2))
+
+  await holdOutgoing(typist, false)
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  const version = await settled([writer, typist])
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  const cells = firstSheet(saved)
+  const shown = JSON.stringify([...cells])
+  expect(cells.get('H6'), shown).toBe('new')
+  expect(cells.get('H10'), shown).toBe('ready')
+  expect(cells.get('B3'), shown).toBe('other')
+  expect(
+    [...cells.values()].filter((text) => text === 'new'),
+    shown,
+  ).toHaveLength(1)
+})
+
+test('an entry in the second of two rows this page inserted goes back to that row, not the first', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+
+  // two unconfirmed inserts, the first row 5, the second row 6 right under it: each edit that
+  // arrives takes both back and runs the first again before the second
+  await holdOutgoing(typist, true)
+  await insertRowAbove(typist, 5)
+  await insertRowAbove(typist, 6)
+  await select(typist, 'H6')
+  await expect(typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
+  await typist.page.keyboard.type('new')
+  const notice = typist.frame.getByRole('status').filter({ hasText: 'new' })
+  const received = async (act: () => Promise<void>) => {
+    const before = (await typist.status()).version
+    await act()
+    await expect.poll(async () => (await typist.status()).version).toBeGreaterThan(before)
+    // the notice would show a frame after the edit runs
+    await typist.page.waitForTimeout(500)
+    await expect(notice).toHaveCount(0)
+  }
+  await received(() => typeInto(writer, 'B2', 'other'))
+  // a row the writer inserts above its row 6, under both of the typist's rows once they are in
+  await received(() => insertRowAbove(writer, 6))
+
+  await holdOutgoing(typist, false)
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  const version = await settled([writer, typist])
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  const cells = firstSheet(saved)
+  const shown = JSON.stringify([...cells])
+  expect(cells.get('H6'), shown).toBe('new')
+  expect(cells.get('H5'), shown).toBeUndefined()
+  expect(cells.get('H11'), shown).toBe('ready')
+  expect(cells.get('B2'), shown).toBe('other')
+  expect(
+    [...cells.values()].filter((text) => text === 'new'),
+    shown,
+  ).toHaveLength(1)
+})
+
+test('an entry in a row this page inserted follows the row when the others insert one at the same place first', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+
+  await holdOutgoing(typist, true)
+  await insertRowAbove(typist, 5)
+  await select(typist, 'H5')
+  await expect(typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
+  await typist.page.keyboard.type('new')
+  // the writer's row above 5 is confirmed first, so the typist's row goes under it, at 6
+  const before = (await typist.status()).version
+  await insertRowAbove(writer, 5)
+  await expect.poll(async () => (await typist.status()).version).toBeGreaterThan(before)
+  // the notice would show a frame after the edit runs
+  await typist.page.waitForTimeout(500)
+  await expect(typist.frame.getByRole('status').filter({ hasText: 'new' })).toHaveCount(0)
+
+  await holdOutgoing(typist, false)
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  const version = await settled([writer, typist])
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  const cells = firstSheet(saved)
+  const shown = JSON.stringify([...cells])
+  expect(cells.get('H6'), shown).toBe('new')
+  expect(cells.get('H10'), shown).toBe('ready')
+  expect(
+    [...cells.values()].filter((text) => text === 'new'),
+    shown,
+  ).toHaveLength(1)
+})
+
+test('entries cancelled one after another each keep their notice, copied even where the async clipboard is missing', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typist.page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await typeInto(typist, 'H8', 'ready')
+  await settled([writer, typist])
+  const editor = typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')
+  for (const text of ['first', 'second']) {
+    await select(typist, 'H12')
+    await expect(editor).toBeFocused()
+    await typist.page.keyboard.type(text)
+    await onRow(writer, 12, '행 삭제')
+    await settled([writer, typist])
+  }
+  const first = typist.frame.getByRole('status').filter({ hasText: 'first' })
+  await expect(first).toBeVisible()
+  await expect(typist.frame.getByRole('status').filter({ hasText: 'second' })).toBeVisible()
+
+  // as on a plain http page: no navigator.clipboard at all
+  await typist.page.evaluate(() => navigator.clipboard.writeText('before'))
+  await typist.page
+    .locator('#viewer iframe')
+    .evaluate((iframe: HTMLIFrameElement) =>
+      Object.defineProperty(iframe.contentWindow!.navigator, 'clipboard', { value: undefined }),
+    )
+  await first.getByRole('button', { name: '복사', exact: true }).click()
+  await expect(first.getByRole('button', { name: '복사됨', exact: true })).toBeVisible()
+  expect(await typist.page.evaluate(() => navigator.clipboard.readText())).toBe('first')
+})
+
+test('a cell that moves or goes away while this page types in it is never written over', async ({
+  browser,
+}) => {
+  const documentId = freshDocument()
+  const writer = await open(browser, documentId, 'writer')
+  const typist = await open(browser, documentId, 'typist')
+  await typist.page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  for (const [cell, text] of [
+    ['H9', 'h9'],
+    ['H10', 'h10'],
+    ['H12', 'h12'],
+  ])
+    await typeInto(writer, cell, text)
+  await typeInto(typist, 'G1', 'ready')
+  await settled([writer, typist])
+  const editor = typist.frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')
+
+  // a row inserted above: the text goes into the cell where it moved, H9 to H10
+  await select(typist, 'H9')
+  await expect(editor).toBeFocused()
+  await typist.page.keyboard.type('moved')
+  await insertRowAbove(writer, 5)
+  await settled([writer, typist])
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  await settled([writer, typist])
+
+  // its row removed: nothing is written over h12, which moves up into the removed row's place,
+  // and a notice that stays until it is closed shows the text and copies it on a press
+  await select(typist, 'H12')
+  await expect(editor).toBeFocused()
+  await typist.page.keyboard.type('gone')
+  await onRow(writer, 12, '행 삭제')
+  await settled([writer, typist])
+  const notice = typist.frame.getByRole('status').filter({ hasText: 'gone' })
+  await expect(notice).toBeVisible()
+  await typist.page.keyboard.press('Enter')
+  await settled([writer, typist])
+  // longer than any toast stays
+  await typist.page.waitForTimeout(6_000)
+  await expect(notice).toBeVisible()
+  // as in a page that embeds this one without delegating clipboard-write: the async clipboard refuses
+  await typist.page.evaluate(() => navigator.clipboard.writeText('before'))
+  await typist.page.locator('#viewer iframe').evaluate((iframe: HTMLIFrameElement) =>
+    Object.defineProperty(iframe.contentWindow!.navigator.clipboard, 'writeText', {
+      value: () => Promise.reject(new DOMException('not allowed', 'NotAllowedError')),
+    }),
+  )
+  await notice.getByRole('button', { name: '복사', exact: true }).click()
+  await expect(notice.getByRole('button', { name: '복사됨', exact: true })).toBeVisible()
+  expect(await typist.page.evaluate(() => navigator.clipboard.readText())).toBe('gone')
+  await notice.getByRole('button', { name: '닫기', exact: true }).click()
+  await expect(notice).toHaveCount(0)
+
+  // the row just above removed: the text goes one row up, H15 to H14
+  await select(typist, 'H15')
+  await expect(editor).toBeFocused()
+  await typist.page.keyboard.type('up')
+  await onRow(writer, 14, '행 삭제')
+  await settled([writer, typist])
+  await edited(typist, () => typist.page.keyboard.press('Enter'))
+  const version = await settled([writer, typist])
+
+  await writer.page.locator('#save').click()
+  const saved = await savedBook(writer)
+  expect(saved.version).toBe(version)
+  const cells = firstSheet(saved)
+  const shown = JSON.stringify([...cells])
+  expect(cells.get('H10'), shown).toBe('moved')
+  expect(cells.get('H11'), shown).toBe('h10')
+  // H12 then H13 after the insert, back at H12 after the removal
+  expect(cells.get('H12'), shown).toBe('h12')
+  expect(cells.get('H14'), shown).toBe('up')
+  expect([...cells.values()], shown).not.toContain('gone')
 })
 
 const QUIET: Array<{ label: string; file: string }> = [

@@ -4,6 +4,7 @@
  * person reads when the session refuses a change.
  */
 import {
+  historyMode,
   joinPageCollab,
   webLanguage,
   type CollabStatus,
@@ -14,11 +15,13 @@ import { flushSync } from 'react-dom'
 import type { PageSize } from '../renderer/view-config'
 import type { PdfHost, Refusal } from './collab-adapter'
 import type { PdfOp } from './collab-model'
+import { pdfPresence, type PdfPresenceHost } from './collab-presence'
 
 /** What the renderer hands over (`window.seuCollab.attach`) once the opened document is on screen */
-export interface PdfCollabHandles extends PdfHost {
+export interface PdfCollabHandles extends PdfHost, PdfPresenceHost {
   /** the opened file's pages, unrotated */
   pageSizes: readonly PageSize[]
+  historySourceReady: boolean
   /** the open password of a protected file */
   password(): string | null
   /** the App's notice line */
@@ -102,6 +105,7 @@ export const sessionUnsaved = (status: CollabStatus): boolean =>
 export function joinPdfCollab(doc: WebDocument): Promise<PageCollab<PdfCollabHandles> | null> {
   let app: PdfCollabHandles | null = null
   return joinPageCollab<PdfCollabHandles, PdfOp>({
+    presence: pdfPresence,
     status: (status) => app?.unsaved(sessionUnsaved(status)),
     // the host's save takes what the person is still typing, as the App's own save does
     hostSave: async (save) => {
@@ -116,6 +120,9 @@ export function joinPdfCollab(doc: WebDocument): Promise<PageCollab<PdfCollabHan
     fileName: doc.fileName,
     bytes: doc.bytes,
     adapter: async (handles) => {
+      if (historyMode() && !handles.historySourceReady) {
+        throw new Error('Cannot replay history on an incomplete or read-only PDF')
+      }
       app = handles
       // a page that never co-edits never loads these
       const [{ MAX_CHANGE_BYTES }, { createPdfAdapter }, { produceCoEditedFile }] =

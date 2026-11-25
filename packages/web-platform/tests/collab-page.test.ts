@@ -99,11 +99,11 @@ const statuses = (): CollabStatus[] =>
     .filter((message) => message.type === 'collab_status')
     .map((message) => message.status as CollabStatus)
 
-function join(editors: ToyEditor<MapOp>[]) {
+function join(editors: ToyEditor<MapOp>[], bytes = toyMap.file()) {
   return page.joinPageCollab<{ bytes: Uint8Array }, MapOp>({
     format: toyMap.format,
     fileName: 'memo.toy',
-    bytes: toyMap.file(),
+    bytes,
     adapter: ({ bytes }) => {
       const editor = toyMap.open(bytes)
       editors.push(editor)
@@ -141,6 +141,91 @@ afterEach(async () => {
   document.body.replaceChildren()
 })
 
+describe('rendering retained history', () => {
+  const request = {
+    epoch: 'first',
+    format: toyMap.format,
+    // SHA-256 of the empty toy file ("[]").
+    baseHash: '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
+    version: 1,
+    changes: [
+      { v: 1, client: 'alice', author: 'Alice', seq: 1, ops: [{ id: '1', key: 'a', value: 7 }] },
+    ],
+  }
+  function openHistory(extra: Record<string, unknown> = {}) {
+    channel.registerCollabCapable({ history: true })
+    const opening = channel.receiveOpen()
+    fromHost({
+      type: 'open',
+      fileName: 'toy.json',
+      bytes: new Uint8Array(toyMap.file()).buffer,
+      history: request,
+      requestId: 'r1',
+      autoSave: false,
+      ai: false,
+      collab: false,
+      ...extra,
+    })
+    return opening
+  }
+
+  it('produces the file after attach without joining, saving, or releasing input early', async () => {
+    const { stored } = playHost({ canEdit: true })
+    history.replaceState(null, '', '/?mode=view')
+    const bytes = new Uint8Array(new TextEncoder().encode('[["b",3]]'))
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+    const baseHash = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const opened = await openHistory({ bytes: bytes.buffer, history: { ...request, baseHash } })
+    const editors: ToyEditor<MapOp>[] = []
+    const collab = (await join(editors, new Uint8Array(opened!.bytes)))!
+    expect(window.dispatchEvent(new Event('keydown', { cancelable: true }))).toBe(false)
+    expect(sent.some((message) => message.type === 'history_done')).toBe(false)
+    await collab.attach({ bytes: collab.baseBytes })
+    await collab.attach({ bytes: collab.baseBytes })
+    const answers = sent.filter((message) => message.type === 'history_done')
+    expect(answers).toHaveLength(1)
+    expect(answers[0], String(answers[0]?.message)).toMatchObject({
+      requestId: 'r1',
+      fileName: 'toy.json',
+      ok: true,
+    })
+    expect(new TextDecoder().decode(answers[0]!.bytes as ArrayBuffer)).toBe('[["a",7],["b",3]]')
+    expect(editors).toHaveLength(1)
+    expect(editors[0]!.editable).toBe(false)
+    fromHost({ type: 'request_save', requestId: 2 })
+    await expect(collab.save({ reason: 'host' })).rejects.toThrow()
+    await expect(channel.saveToHost('toy.json', toyMap.file(), 'user')).rejects.toThrow()
+    expect(stored).toEqual([])
+    expect(sent.some((message) => String(message.type).startsWith('collab_'))).toBe(false)
+  })
+
+  it.each([
+    ['edit', false],
+    ['view', true],
+  ] as const)('refuses a history open with mode=%s and collab=%s', async (mode, collab) => {
+    playHost({ canEdit: true })
+    history.replaceState(null, '', `/?mode=${mode}`)
+    await expect(openHistory({ collab })).resolves.toBeNull()
+    expect(channel.historyMode()).toBe(false)
+    expect(sent).toContainEqual(expect.objectContaining({ type: 'error', code: 'unsupported' }))
+  })
+
+  it('returns no bytes if the renderer refuses a protected body', async () => {
+    playHost({ canEdit: false })
+    history.replaceState(null, '', '/?mode=view')
+    await openHistory()
+    const editors: ToyEditor<MapOp>[] = []
+    const collab = (await join(editors))!
+    window.seuCollab!.fail!('protected document')
+    await collab.attach({ bytes: collab.baseBytes })
+    expect(editors).toEqual([])
+    const answers = sent.filter((message) => message.type === 'history_done')
+    expect(answers).toHaveLength(1)
+    expect(answers[0]).toMatchObject({ requestId: 'r1', ok: false, code: 'unsupported' })
+    expect(answers[0]).not.toHaveProperty('bytes')
+  })
+})
+
 describe('joining a co-edited page', () => {
   it('is null and loads nothing when the host did not ask for co-editing', async () => {
     playHost({ canEdit: true })
@@ -165,6 +250,29 @@ describe('joining a co-edited page', () => {
     // a second attach is the same session
     await collab.attach({ bytes: collab.baseBytes })
     expect(editors).toHaveLength(1)
+  })
+
+  it('closes a disposed editor and refuses subsequent saves and exports', async () => {
+    const { stored } = playHost({ canEdit: true })
+    await open(true)
+    const collab = (await join([]))!
+    await collab.attach({ bytes: collab.baseBytes })
+    collab.dispose!()
+    collab.dispose!()
+    expect(window.seuCollab).toBeUndefined()
+    expect(sent.filter((message) => message.type === 'collab_disconnect')).toHaveLength(1)
+    await expect(collab.save({ reason: 'user' })).rejects.toThrow()
+    fromHost({ type: 'collab_export', requestId: 'closed' })
+    await vi.waitFor(() =>
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'collab_export_done',
+          requestId: 'closed',
+          ok: false,
+        }),
+      ),
+    )
+    expect(stored).toEqual([])
   })
 
   it('answers a host save with the bytes of one exact version and reports it stored', async () => {
@@ -215,6 +323,88 @@ describe('joining a co-edited page', () => {
     fromHost({ type: 'request_save', requestId: 1 })
     await vi.waitFor(() => expect(heard.at(-1)).toMatchObject({ version: 1, saved: 1 }))
     expect(heard).toEqual(statuses())
+  })
+
+  it('publishes the current selection after a version change and hides older anchors', async () => {
+    playHost({ canEdit: true })
+    await open(true)
+    const file = { format: toyMap.format, bytes: toyMap.file() }
+    const other = await joinCollab(directLink('Other'), file)
+    const remoteEditor = toyMap.open(other.baseBytes)
+    const remote = other.attach(remoteEditor)
+    const draw = vi.fn()
+    let caret = 3
+    const collab = (await page.joinPageCollab<null, MapOp>({
+      ...file,
+      fileName: 'memo.toy',
+      adapter: () => toyMap.open(file.bytes),
+      presence: () => ({ read: () => caret, draw }),
+    }))!
+    await collab.attach(null)
+    const client = collab.self()!.client
+    await vi.waitFor(() => expect(remote.status().presences[client]).toEqual({ v: 0, at: 3 }))
+    remote.setPresence({ anchor: 1 })
+    await vi.waitFor(() =>
+      expect(draw).toHaveBeenLastCalledWith([
+        { ...remote.status().self, color: expect.any(String), at: { anchor: 1 } },
+      ]),
+    )
+    caret = 4
+    remoteEditor.perform({ id: 'a', key: 'a', value: 1 })
+    await vi.waitFor(() => expect(remote.status().presences[client]).toEqual({ v: 1, at: 4 }))
+    expect(draw).toHaveBeenLastCalledWith([])
+    remote.close()
+  })
+
+  it('hides both selections when an edit is buffered and restores them after confirmation', async () => {
+    playHost({ canEdit: true })
+    await open(true)
+    const file = { format: toyMap.format, bytes: toyMap.file() }
+    const remote = (await joinCollab(directLink('Other'), file)).attach(toyMap.open(file.bytes))
+    const local = toyMap.open(file.bytes)
+    const draw = vi.fn()
+    let bufferChanged: ((buffered: boolean) => void) | undefined
+    let caret = 3
+    const collab = (await page.joinPageCollab<null, MapOp>({
+      ...file,
+      fileName: 'memo.toy',
+      adapter: () => ({
+        ...local,
+        observeLocalBuffer: (changed) => {
+          bufferChanged = changed
+          changed(false)
+        },
+      }),
+      presence: () => ({ read: () => caret, draw }),
+    }))!
+    await collab.attach(null)
+    const client = collab.self()!.client
+    remote.setPresence(2)
+    await vi.waitFor(() => {
+      expect(draw).toHaveBeenLastCalledWith([expect.objectContaining({ at: 2 })])
+      expect(remote.status().presences[client]).toEqual({ v: 0, at: 3 })
+    })
+
+    caret = 4
+    bufferChanged?.(true)
+    await vi.waitFor(() => {
+      expect(draw).toHaveBeenLastCalledWith([])
+      expect(remote.status().presences[client]).toBeUndefined()
+    })
+    remote.setPresence(1)
+    await vi.waitFor(() =>
+      expect(statuses().at(-1)?.presences[remote.status().self!.client]).toEqual({ v: 0, at: 1 }),
+    )
+    expect(draw).toHaveBeenLastCalledWith([])
+
+    local.perform({ id: 'a', key: 'a', value: 1 })
+    bufferChanged?.(false)
+    await vi.waitFor(() => expect(remote.status().presences[client]).toEqual({ v: 1, at: 4 }))
+    remote.setPresence(5)
+    await vi.waitFor(() =>
+      expect(draw).toHaveBeenLastCalledWith([expect.objectContaining({ at: 5 })]),
+    )
+    remote.close()
   })
 
   it('refuses a host save before the renderer attached', async () => {

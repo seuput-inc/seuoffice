@@ -1,6 +1,6 @@
 {
   "name": "@rhwp/core",
-  "version": "0.9.0-ieum.26",
+  "version": "0.9.0-ieum.37",
   "description": "rhwp v0.9.0 HWP/HWPX engine (WebAssembly) rebuilt with the patches in ./patches",
   "private": true,
   "type": "module",
@@ -51,9 +51,24 @@
       "0042-structure-edit-moves-tac-host-row.patch",
       "0043-batch-lays-out-format-edits-once.patch",
       "0044-cmap-range-entries-across-lines.patch",
-      "0045-memo-date-local-offset-hook.patch"
+      "0045-memo-date-local-offset-hook.patch",
+      "0046-memo-authored-time.patch",
+      "0047-keep-unmodelled-paragraph-records.patch",
+      "0048-authored-table-height.patch",
+      "0049-collab-range-certification.patch",
+      "0050-authored-model-fingerprint.patch",
+      "0051-collab-source-proof.patch",
+      "0052-collab-text-position.patch",
+      "0053-collab-confirmed-model.patch",
+      "0054-collab-commands.patch",
+      "0055-collab-text-undo.patch",
+      "0056-collab-control-relocation.patch",
+      "0057-collab-trailing-slots.patch",
+      "0058-lenient-reader-keeps-streams.patch",
+      "0059-save-keeps-widths-ids-strikeout.patch",
+      "0060-hancom-empty-run-after-section-head.patch"
     ],
     "wasmPack": "0.15.0",
-    "wasmSha256": "110aa4a365d1bd8f27f42ad679f66fe351f744a77a79db0ebfb67944041aa977"
+    "wasmSha256": "087bb8bd377cc816e1e63e4214d12d636387fd9edddc1fd0e48eda8fb7dda51d"
   }
 }
