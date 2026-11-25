@@ -306,9 +306,11 @@ pub(super) fn inspect_data_target(
 }
 
 pub(super) struct DataReadFile {
-    file: File,
+    /// Open until the witness is read. The identity it observed is the witness;
+    /// a handle kept past that would make Windows refuse the replacing rename
+    /// (`fs.rename` in Electron never holds one there).
+    file: Option<File>,
     observed: Option<BY_HANDLE_FILE_INFORMATION>,
-    attempted: bool,
     display_path: String,
 }
 pub(super) enum DataReadTarget {
@@ -350,9 +352,8 @@ pub(super) fn open_data_read_target(
         return Ok(DataReadTarget::Directory);
     }
     Ok(DataReadTarget::File(DataReadFile {
-        file,
+        file: Some(file),
         observed: None,
-        attempted: false,
         display_path: root.to_owned(),
     }))
 }
@@ -368,19 +369,16 @@ fn same_version(left: &BY_HANDLE_FILE_INFORMATION, right: &BY_HANDLE_FILE_INFORM
 
 /// Read only on a worker, not inside the owner gate.
 pub(super) fn read_data_target(target: &mut DataReadFile) -> Result<String, NodeError> {
-    if target.attempted {
+    let Some(mut file) = target.file.take() else {
         return Err(NodeError {
             code: None,
             message: "project data witness was already read".into(),
         });
-    }
-    target.attempted = true;
+    };
     let mut bytes = Vec::new();
-    target
-        .file
-        .read_to_end(&mut bytes)
+    file.read_to_end(&mut bytes)
         .map_err(|error| crate::node_fs::node_error_fd(&error, "read"))?;
-    let after = information(&target.file, &target.display_path)?;
+    let after = information(&file, &target.display_path)?;
     target.observed = Some(after);
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
