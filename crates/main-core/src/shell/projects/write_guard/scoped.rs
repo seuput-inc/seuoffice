@@ -559,12 +559,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::shell::projects::write_guard::real_temp_dir().join(format!(
             "project-chats-scope-{}-{serial}",
             std::process::id()
         ));
         fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
         let scope = ProjectWriteGuard::new(std::env::consts::OS)
             .chats_directory(root.to_str().unwrap(), None, true, &mut |effect| effect())
             .unwrap()

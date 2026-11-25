@@ -680,12 +680,10 @@ mod owned_write_tests {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).unwrap();
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let folder = std::env::temp_dir().join(format!("seuoffice-placement-{suffix}"));
+        let folder = crate::shell::projects::write_guard::real_temp_dir()
+            .join(format!("seuoffice-placement-{suffix}"));
         std::fs::create_dir(&folder).unwrap();
-        let root = std::fs::canonicalize(&folder)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let root = folder.to_string_lossy().into_owned();
         let write = NewDocumentWrite::new(
             NewDocumentPlacement {
                 project_id: "project".into(),

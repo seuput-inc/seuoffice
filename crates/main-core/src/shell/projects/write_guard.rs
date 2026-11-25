@@ -587,6 +587,17 @@ fn realpath(path: &str) -> Result<String, NodeError> {
     Ok(text)
 }
 
+/// The temp folder as `realpath` names it. A root the guard is given must be
+/// its own realpath, and std names the temp folder neither way on a hosted
+/// Windows runner: `temp_dir` keeps the 8.3 short name (`RUNNER~1`) and
+/// `canonicalize` answers the verbatim `\\?\` form.
+#[cfg(test)]
+pub(crate) fn real_temp_dir() -> std::path::PathBuf {
+    realpath(&std::env::temp_dir().to_string_lossy())
+        .unwrap()
+        .into()
+}
+
 /// `mkdir(path)`
 fn mkdir(path: &str) -> Result<(), NodeError> {
     fs::create_dir(namespaced(path)).map_err(|e| node_error(&e, "mkdir", path))

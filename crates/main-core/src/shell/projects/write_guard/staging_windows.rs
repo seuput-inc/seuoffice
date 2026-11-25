@@ -1072,7 +1072,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let base = std::env::temp_dir().join(unique);
+        let base = crate::shell::projects::write_guard::real_temp_dir().join(unique);
         std::fs::create_dir(&base).unwrap();
         for mask in [0x00000004u32, 0x00000084, 0x001000a4, 0x00000080] {
             let parent = base.join(format!("{mask:x}"));
@@ -1156,7 +1156,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let base = std::env::temp_dir().join(unique);
+        let base = crate::shell::projects::write_guard::real_temp_dir().join(unique);
         let real = base.join("real");
         let directory = real.join("data");
         std::fs::create_dir_all(&directory).unwrap();
@@ -1274,7 +1274,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let base = std::env::temp_dir().join(unique);
+        let base = crate::shell::projects::write_guard::real_temp_dir().join(unique);
         std::fs::create_dir(&base).unwrap();
         let parent = open_create_parent(base.to_str().unwrap()).unwrap();
         let control = base.join("control");
