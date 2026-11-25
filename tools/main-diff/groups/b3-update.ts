@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
+import type { SpawnOptions } from 'node:child_process'
 import { join } from 'node:path'
 import {
   MAC_SWAP_SCRIPT,
@@ -1072,28 +1073,39 @@ export const group: Group = {
         onThrows?: string
         unrefThrows?: string
       }
-      return startMacSwap({
-        pid: o.pid,
-        bundle: o.bundle,
-        staged: o.staged,
-        logFile: o.logFile,
-        opener: o.opener ?? undefined,
-        spawnProgram: ((file: string, args: string[], options: unknown) => {
-          cx.log('spawn', file, args, options)
-          if (s.throws !== undefined) throw new Error(s.throws)
-          return {
-            pid: s.pid ?? undefined,
-            on: () => {
-              cx.log('on', 'error')
-              if (s.onThrows !== undefined) throw new Error(s.onThrows)
-            },
-            unref: () => {
-              cx.log('unref')
-              if (s.unrefThrows !== undefined) throw new Error(s.unrefThrows)
-            },
-          }
-        }) as never,
-      })
+      // a version names its engine file for its workers; the swap must not hand it on
+      const named = process.env.SEUOFFICE_WASM
+      process.env.SEUOFFICE_WASM = '/Applications/Seu.app/engine.wasm'
+      try {
+        return startMacSwap({
+          pid: o.pid,
+          bundle: o.bundle,
+          staged: o.staged,
+          logFile: o.logFile,
+          opener: o.opener ?? undefined,
+          spawnProgram: ((file: string, args: string[], options: SpawnOptions) => {
+            const { env, ...rest } = options
+            // the names of this process's environment the child is not given
+            const envOmits = env ? Object.keys(process.env).filter((name) => !(name in env)) : []
+            cx.log('spawn', file, args, { ...rest, envOmits })
+            if (s.throws !== undefined) throw new Error(s.throws)
+            return {
+              pid: s.pid ?? undefined,
+              on: () => {
+                cx.log('on', 'error')
+                if (s.onThrows !== undefined) throw new Error(s.onThrows)
+              },
+              unref: () => {
+                cx.log('unref')
+                if (s.unrefThrows !== undefined) throw new Error(s.unrefThrows)
+              },
+            }
+          }) as never,
+        })
+      } finally {
+        if (named === undefined) delete process.env.SEUOFFICE_WASM
+        else process.env.SEUOFFICE_WASM = named
+      }
     },
     cases: [
       {
