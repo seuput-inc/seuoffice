@@ -1353,15 +1353,15 @@ stepRule(
 stepRule(
   'P7.2',
   'app-404',
-  'a main document the shell’s own handler answers with 404 is reported as a successful load (so a synthetic NavigationFailed from the handler is needed)',
-  `${P7}; browser.rs report_navigation_failure (no caller yet)`,
+  'a main document the shell’s own handler answers with 404 is reported as a successful load, as Electron reports it (its browser client has no HTTP error pages, so Chromium commits the answer and did-finish-load follows)',
+  `${P7}; electron_browser_client.cc keeps ContentBrowserClient::HasErrorPage false`,
   (s) => {
     const failed = s.events.find((rec) => kindOf(rec) === 'NavigationFailed')
     const finished = s.events.find((rec) => kindOf(rec) === 'LoadFinished')
     if (failed)
       return bad(
         failed,
-        'the platform itself fails a 404 main document; the synthetic report would be redundant',
+        'the 404 main document was reported as a failure; Electron reports a finished load',
       )
     return finished?.ok === true
       ? ok(finished, 'LoadFinished ok:true for a 404 page')
