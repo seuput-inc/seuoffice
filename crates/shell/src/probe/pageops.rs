@@ -185,7 +185,7 @@ fn evaluate_suite(ctx: &Ctx) -> Result<(), String> {
         ctx,
         label,
         "eval.metrics",
-        "[innerWidth, innerHeight, devicePixelRatio, document.documentElement.scrollHeight]",
+        "[innerWidth, innerHeight, devicePixelRatio, document.documentElement.scrollHeight, document.documentElement.clientWidth]",
     );
     with_page(ctx, label, "run_script.set", |page| {
         unit(page.blocking(Duration::from_secs(30), |done| {

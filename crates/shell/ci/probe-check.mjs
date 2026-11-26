@@ -1033,19 +1033,25 @@ pageOpsRule(
         )
   },
 )
+// The width is the document's, without a scrollbar: Chromium's full-page capture (the
+// captureBeyondViewport clip of html2docx's Electron and Playwright drivers) is the content size.
 pageOpsRule(
   'PO.8',
-  'a full-page capture is as tall as the page (3000 css px)',
-  'S1m: resize to scrollHeight; S1w: captureBeyondViewport',
+  'a full-page capture is as tall as the page (3000 css px) and as wide as its content (no scrollbar)',
+  'S1m: resize to scrollHeight; S1w: captureBeyondViewport; packages/html2docx/src/drivers/playwright.ts',
   (R) => {
     const shot = pngOf(R, 'fullpage')
     const metrics = value(R, 'eval.metrics')
     if (shot.none || !metrics?.ok) return none(shot.none ?? 'no page metrics')
     if (shot.error) return none(shot.error)
-    const [width, , , scrollHeight] = metrics.value
-    return near(shot.png.height, scrollHeight, 1) && near(shot.png.width, width, 1)
+    const [, , , scrollHeight, clientWidth] = metrics.value
+    if (clientWidth === undefined) return none('the metrics have no content width')
+    return near(shot.png.height, scrollHeight, 1) && near(shot.png.width, clientWidth, 1)
       ? ok(shot.rec, `${shot.png.width}x${shot.png.height}`)
-      : bad(shot.rec, `${shot.png.width}x${shot.png.height}, page is ${width}x${scrollHeight}`)
+      : bad(
+          shot.rec,
+          `${shot.png.width}x${shot.png.height}, page content is ${clientWidth}x${scrollHeight}`,
+        )
   },
 )
 pageOpsRule(
