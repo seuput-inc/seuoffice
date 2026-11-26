@@ -18,10 +18,11 @@ const BLOCKED_STATUS: i32 = 403;
 
 impl PolicyOps for Platform {
     /// A request the policy refuses is answered with a 403, so the page sees a failed fetch
-    /// rather than a hang; an allowed request is left alone. A refused request that the
-    /// shell's own scheme handler (wry) answers asynchronously could be overwritten by that
-    /// later answer; the allow lists never refuse the shell's own scheme, and the `on_navigation`
-    /// hook refuses main-frame navigations before they start.
+    /// rather than a hang; an allowed request is left alone. The shell's own schemes are
+    /// answered by wry from this same event, asynchronously, and that later answer would
+    /// replace the 403, so their handlers judge the request again before answering
+    /// (`scheme::register_policed`). The `on_navigation` hook refuses main-frame
+    /// navigations before they start.
     ///
     /// WebView2 cannot say which frame a document request belongs to, so these requests are
     /// `top_level` (the document class) but never `main_frame`: the navigation hook judged the

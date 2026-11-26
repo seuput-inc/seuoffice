@@ -339,6 +339,94 @@ impl Accepted {
     }
 }
 
+/// Registers a shell scheme whose requests the issuing browser's policy judges first.
+///
+/// On Windows the policy refuses a request in `WebResourceRequested` with a 403, but wry
+/// answers the shell's own schemes from the same event, later and asynchronously, and its
+/// answer replaces the refusal. So the handler is not reached for a request the policy
+/// refuses: the request is judged again here, with the inputs the WebView2 filter used
+/// (`policy.rs` under `platform/windows`), and answered with the same 403. macOS refuses by
+/// content rule before a request reaches any scheme handler, and never judges one request.
+pub fn register_policed<H>(
+    builder: tauri::Builder<tauri::Wry>,
+    name: &str,
+    handler: H,
+) -> tauri::Builder<tauri::Wry>
+where
+    H: Fn(
+            tauri::UriSchemeContext<'_, tauri::Wry>,
+            tauri::http::Request<Vec<u8>>,
+            UriSchemeResponder,
+        ) + Send
+        + Sync
+        + 'static,
+{
+    builder.register_asynchronous_uri_scheme_protocol(name, move |ctx, request, responder| {
+        if refused_by_policy(&ctx, &request) {
+            let mut refusal = Response::new(Cow::Borrowed(&[][..]));
+            *refusal.status_mut() = tauri::http::StatusCode::FORBIDDEN;
+            responder.respond(refusal);
+            return;
+        }
+        handler(ctx, request, responder);
+    })
+}
+
+#[cfg(windows)]
+fn refused_by_policy(
+    ctx: &tauri::UriSchemeContext<'_, tauri::Wry>,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> bool {
+    use tauri::Manager;
+    let Some(browser) = ctx
+        .app_handle()
+        .try_state::<Native>()
+        .and_then(|native| native.browser(ctx.webview_label()))
+    else {
+        return false;
+    };
+    let Some(policy) = browser.policy() else {
+        return false;
+    };
+    let url = webview2_url(request.uri());
+    let Ok(parsed) = tauri::Url::parse(&url) else {
+        return true;
+    };
+    // WebView2's document context, which the filter calls top level, is a frame's document
+    let top_level = request
+        .headers()
+        .get("sec-fetch-dest")
+        .and_then(|dest| dest.to_str().ok())
+        .is_some_and(|dest| matches!(dest, "document" | "iframe" | "frame"));
+    !policy.allows(&super::PolicyRequest {
+        url: &url,
+        bound_scheme: super::platform::tauri_public::bound_scheme(&parsed),
+        top_level,
+        main_frame: false,
+    })
+}
+
+#[cfg(not(windows))]
+fn refused_by_policy(
+    _ctx: &tauri::UriSchemeContext<'_, tauri::Wry>,
+    _request: &tauri::http::Request<Vec<u8>>,
+) -> bool {
+    false
+}
+
+/// The URL WebView2 reported for a request a scheme handler received: wry hands the handler
+/// `<scheme>://localhost/...` for the page's `http://<scheme>.localhost/...`.
+#[cfg(any(windows, test))]
+fn webview2_url(uri: &tauri::http::Uri) -> String {
+    match uri.scheme_str() {
+        None | Some("http" | "https") => uri.to_string(),
+        Some(scheme) => format!(
+            "http://{scheme}.localhost{}",
+            uri.path_and_query().map_or("/", |path| path.as_str())
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +546,22 @@ mod tests {
         assert!(raced.accept().is_ok());
         raced.cancel();
         assert!(!raced.submit(), "nothing is sent for a cancelled request");
+    }
+
+    #[test]
+    fn a_handler_request_is_judged_at_the_url_webview2_reported() {
+        let uri = |text: &str| text.parse::<tauri::http::Uri>().unwrap();
+        assert_eq!(
+            webview2_url(&uri("html-asset://localhost/slow?ms=600&id=refused")),
+            "http://html-asset.localhost/slow?ms=600&id=refused"
+        );
+        assert_eq!(
+            webview2_url(&uri("genoffice-app-shell://localhost/")),
+            "http://genoffice-app-shell.localhost/"
+        );
+        assert_eq!(
+            webview2_url(&uri("http://md-asset.localhost/a.png")),
+            "http://md-asset.localhost/a.png"
+        );
     }
 }

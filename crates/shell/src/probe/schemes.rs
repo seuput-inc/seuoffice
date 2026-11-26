@@ -39,8 +39,11 @@ pub fn install(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
     let mut builder = builder
         .register_asynchronous_uri_scheme_protocol(SINK, sink)
         .register_asynchronous_uri_scheme_protocol(crate::ipc::sync::SCHEME, ipc_recorder);
+    // the stand-ins replace the shell's handlers, so they are registered the way those are,
+    // behind the browser's policy
     for name in STANDINS {
-        builder = builder.register_asynchronous_uri_scheme_protocol(
+        builder = crate::native::scheme::register_policed(
+            builder,
             name,
             move |ctx, request, responder| {
                 standin(name, ctx, request, responder);
