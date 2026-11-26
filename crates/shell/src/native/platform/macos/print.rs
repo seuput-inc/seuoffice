@@ -19,8 +19,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSPaperOrientation, NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintSaveJob,
-    NSPrintingPaginationMode, NSWindow,
+    NSButton, NSModalResponseCancel, NSPaperOrientation, NSPrintInfo, NSPrintJobSavingURL,
+    NSPrintOperation, NSPrintSaveJob, NSPrintingPaginationMode, NSView, NSWindow,
 };
 use objc2_foundation::{NSCopying, NSObject, NSPoint, NSRect, NSSize, NSURL};
 use objc2_web_kit::{WKPreferences, WKUserContentController, WKWebView};
@@ -585,6 +585,81 @@ fn run_modal(
     }
 }
 
+/// The sheet attached to the window behind `pointer` (an `NSWindow`), on the UI thread.
+fn attached_sheet(pointer: *mut c_void) -> Option<Retained<NSWindow>> {
+    // SAFETY: `pointer` is the live window of a web view, read inside `with_webview`.
+    let window = unsafe { pointer.cast::<NSWindow>().as_ref() }?;
+    window.attachedSheet()
+}
+
+/// The button of `view` (or of a view inside it) that Escape presses: a panel's Cancel.
+fn escape_button(view: &NSView) -> Option<Retained<NSButton>> {
+    if let Some(button) = view.downcast_ref::<NSButton>()
+        && button.keyEquivalent().to_string() == "\u{1b}"
+    {
+        return Some(button.retain());
+    }
+    view.subviews()
+        .to_vec()
+        .iter()
+        .find_map(|child| escape_button(child))
+}
+
+/// `--e2e` only: the print panel AppKit attaches to the window is described to the run and,
+/// once the scenario's `dialog` step answers, closed with its own Cancel button. The panel
+/// cannot be shown headless otherwise, and a run must never wait on it. The answer is awaited
+/// on a thread of its own; the panel is only touched on the UI thread.
+fn e2e_answer_panel(webview: &Webview) {
+    if crate::e2e::request().is_none() {
+        return;
+    }
+    let webview = webview.clone();
+    std::thread::spawn(move || {
+        let mut shown = serde_json::json!({ "sheet": null });
+        for _ in 0..100 {
+            let (send, receive) = std::sync::mpsc::channel();
+            let asked = webview.with_webview(move |platform| {
+                let found = attached_sheet(platform.ns_window()).map(|sheet| {
+                    serde_json::json!({
+                        "sheet": sheet.class().name().to_string_lossy(),
+                        "title": sheet.title().to_string(),
+                    })
+                });
+                let _ = send.send(found);
+            });
+            if asked.is_err() {
+                break;
+            }
+            if let Ok(Some(found)) = receive.recv_timeout(std::time::Duration::from_secs(2)) {
+                shown = found;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if crate::e2e::dialog::intercept_print_panel(&shown).is_none() {
+            return;
+        }
+        let _ = webview.with_webview(|platform| {
+            let pointer = platform.ns_window();
+            let Some(sheet) = attached_sheet(pointer) else {
+                return;
+            };
+            match sheet.contentView().as_deref().and_then(escape_button) {
+                Some(cancel) => {
+                    // SAFETY: a plain button press on the UI thread, as a click would make it.
+                    unsafe { cancel.performClick(None) }
+                }
+                None => {
+                    // SAFETY: as above; the window is the sheet's parent.
+                    if let Some(window) = unsafe { pointer.cast::<NSWindow>().as_ref() } {
+                        window.endSheet_returnCode(&sheet, NSModalResponseCancel);
+                    }
+                }
+            }
+        });
+    });
+}
+
 impl PrintOps for Platform {
     fn print_dialog(webview: &Webview, done: Done<PrintOutcome>) {
         run(webview, done, |surface, done| {
@@ -610,6 +685,7 @@ impl PrintOps for Platform {
                 }),
             );
         });
+        e2e_answer_panel(webview);
     }
 }
 

@@ -52,6 +52,25 @@ and the app's time within 110% of the baseline's. The baseline does not count th
 Electron's utility process; the app's time counts the page drawing the result, so the comparison
 leans against the app.
 
+## Print
+
+A scenario may name an `os` (`macOS` or `Windows`, as `RUNNER_OS` spells it): the job runs it
+there only, and the checker (`--os`) leaves it out elsewhere.
+
+- `docs-print-win` prints through the real system dialog. The scenario opens Docs' print preview
+  with the print shortcut, picks the preview's last printer entry (the system dialog;
+  `prep-system-dialog` sets the select, the one write of a page control in a `prep-*` read) and
+  clicks Print. Its `printTo` makes the job start `print-to-pdf.ps1` beside the app: from outside,
+  through UI Automation, it picks "Microsoft Print to PDF", presses Print and saves to
+  `work/<printTo>`, logging each step to `out/print-driver.log` (and the dialog's controls when a
+  step fails). It fails first, saying so, when the runner has no such printer. The checker reads
+  that PDF's pages and text.
+- `docs-print-mac` does not drive the macOS print panel (gate doc, G3). With `--e2e`, the shell
+  waits for the sheet AppKit attaches to the window, logs it to `e2e-dialogs.jsonl` once the
+  scenario's `dialog` step answers `cancel`, and presses the sheet's own Cancel button. The checker
+  asks for that log entry, the document unchanged and taking input afterwards, and the print
+  path's PDF from `saveAsOwned` with the text.
+
 ## Co-editing
 
 Co-editing is a feature of the web bundle. The Electron desktop app the first release replaces

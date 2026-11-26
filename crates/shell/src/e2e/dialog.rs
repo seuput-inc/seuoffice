@@ -242,6 +242,32 @@ pub(crate) fn intercept_error(title: &str, content: &str) -> bool {
     true
 }
 
+/// The system print panel the shell showed, as AppKit attached it: `shown` describes the sheet
+/// (or says there was none). It waits for the `dialog` answer, so it must run off the UI
+/// thread. `Some(Ok(()))` means close the panel with its Cancel button; a print that goes on
+/// cannot be answered here (`save` and paths do not fit), and no answer cancels too. `None`
+/// when `--e2e` is not active.
+#[cfg(target_os = "macos")]
+pub(crate) fn intercept_print_panel(shown: &Value) -> Option<Result<(), String>> {
+    super::request()?;
+    let answer = QUEUE.take(UNANSWERED_WAIT);
+    let result = match &answer {
+        Some(Answer::Cancel) | None => Ok(()),
+        Some(other) => Err(format!(
+            "the answer {} does not fit the print panel, which the e2e run can only cancel",
+            other.label()
+        )),
+    };
+    log(&json!({
+        "dialog": "print",
+        "shown": shown,
+        "answer": answer_json(answer.as_ref()),
+        "unanswered": answer.is_none(),
+        "error": result.as_ref().err(),
+    }));
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

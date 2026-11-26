@@ -389,6 +389,39 @@ describe('the OCR job against the Electron code path', () => {
   })
 })
 
+describe('the macOS print panel', () => {
+  const checks = CHECKS.filter((check) => check.kind === 'printPanel')
+  const run = async (dialogs) => {
+    const dir = layout('docs-print-mac', { steps: [], records: [] })
+    if (dialogs) {
+      fs.writeFileSync(
+        path.join(dir, 'out', 'e2e-dialogs.jsonl'),
+        dialogs.map((entry) => JSON.stringify(entry)).join('\n'),
+      )
+    }
+    const rows = await runChecks({ root, scenarios: ['docs-print-mac'], io: realIo, checks })
+    return rowsOf(rows)['docs-print-mac/printPanel']
+  }
+  const shown = { sheet: 'NSPrintPanelSheet', title: 'Print' }
+
+  it('passes a panel that was attached and cancelled', async () => {
+    const row = await run([{ dialog: 'message' }, { dialog: 'print', shown, answer: 'cancel' }])
+    expect(row.status).toBe('PASS')
+    expect(row.evidence).toMatch(/NSPrintPanelSheet "Print" shown and cancelled/)
+  })
+
+  it('fails no panel, no sheet, an unfit answer, or no answer', async () => {
+    expect((await run(undefined)).evidence).toMatch(/never reached/)
+    expect((await run([{ dialog: 'message' }])).evidence).toMatch(/never reached the shell/)
+    const none = await run([{ dialog: 'print', shown: { sheet: null }, answer: 'cancel' }])
+    expect(none.evidence).toMatch(/no sheet/)
+    const unfit = await run([{ dialog: 'print', shown, answer: 'save', error: 'does not fit' }])
+    expect(unfit.evidence).toMatch(/did not fit/)
+    const unanswered = await run([{ dialog: 'print', shown, answer: null, unanswered: true }])
+    expect(unanswered.status).toBe('FAIL')
+  })
+})
+
 describe('numbers and values inside a query', () => {
   const steps = [
     { op: 'waitReady', timeoutMs: 1 },
