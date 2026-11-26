@@ -589,7 +589,8 @@ fn main() {
             ipc::ipc_listen,
             engine_host::engine_host_ready,
             engine_host::engine_host_reply,
-            engine_host::engine_host_callback
+            engine_host::engine_host_callback,
+            measure::measure_echo_raw
         ]);
     builder = native::install(builder)
         .register_asynchronous_uri_scheme_protocol(ipc::sync::SCHEME, ipc::sync::handle);

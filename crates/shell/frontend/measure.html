@@ -146,6 +146,22 @@
             echo[name] = { ...stats(times), bytes: size, intact }
           }
 
+          // The prototype's echo (decision 0029): the same 10 MB back as the Tauri command's own
+          // answer, without the outbox. Timed in this run, it is the baseline of P10.3, so the
+          // runner's speed is the same on both sides.
+          say('echo 10MB without the outbox')
+          {
+            const size = 10 * 1024 * 1024
+            const payload = new Uint8Array(size)
+            for (let i = 0; i < size; i += 4096) payload[i] = i & 0xff
+            let intact = true
+            const times = await roundTrips(15, async () => {
+              const back = new Uint8Array(await internals.invoke('measure_echo_raw', payload))
+              if (back.length !== size || back[4096] !== payload[4096]) intact = false
+            })
+            echo['10MB-direct'] = { ...stats(times), bytes: size, intact }
+          }
+
           say('sendSync')
           const sync = { n: 0 }
           try {

@@ -189,3 +189,21 @@ impl Measure {
         }
     }
 }
+
+/// The prototype's echo (decision 0029): the page's bytes back as this command's own answer,
+/// without the outbox. The page times it in the same run as `measure:echo`, as the baseline of
+/// P10.3. Only `--measure-dialog` answers it.
+#[tauri::command]
+pub async fn measure_echo_raw(
+    request: tauri::ipc::Request<'_>,
+    ipc: tauri::State<'_, Ipc>,
+) -> Result<tauri::ipc::Response, String> {
+    if ipc.measure.is_none() {
+        return Err("measure_echo_raw answers only in --measure-dialog".into());
+    }
+    ipc.note_call();
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(tauri::ipc::Response::new(bytes.clone())),
+        tauri::ipc::InvokeBody::Json(_) => Err("measure_echo_raw takes a raw body".into()),
+    }
+}
