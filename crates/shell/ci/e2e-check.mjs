@@ -290,6 +290,23 @@ export const CHECKS = [
   }),
   screenshot('pdf-view', 'pdf-page3', 'the window shows page 3'),
 
+  // The PDF structure job recognises a scanned PDF with the native OCR helper; the Electron
+  // app's code path runs on the same PDF and helper in the same job (e2e/ocr-baseline.mts)
+  query('pdf-ocr', 'ocr-text', 'the structure job shows the text OCR recovered from page 1', {
+    path: 'text',
+    contains: 'SEUOFFICE OCR CHECK',
+  }),
+  {
+    scenario: 'pdf-ocr',
+    kind: 'ocrBaseline',
+    as: 'ocr-text',
+    file: 'electron.json',
+    ratio: 1.1,
+    title:
+      "the structure job recovers the same page 1 text as the Electron app's code path, within 110% of its time",
+  },
+  screenshot('pdf-ocr', 'pdf-ocr', 'the window shows the page and its recovered text'),
+
   {
     scenario: '*',
     kind: 'coedit',
@@ -570,6 +587,43 @@ function evalStepMs(run, check) {
       )
 }
 
+/** Whitespace does not count: the two sides lay the same words out in their own lines. */
+const compact = (text) => nfc(text).replace(/\s+/g, '')
+
+/**
+ * The structure job against the Electron app's code path on the same PDF (`<dir>/<file>`, which
+ * the workflow writes from e2e/ocr-baseline.mts): that path must have recovered every page
+ * (status `ocr`), both must show the same page 1 text, and the app's time from the click to the
+ * text must be within `ratio` of the baseline's.
+ */
+function evalOcrBaseline(run, check, io) {
+  const found = recordFor(run, (step) => step.op === 'query' && step.as === check.as)
+  if (found.problem) return fail(`query ${check.as}: ${found.problem}`)
+  const app = found.record.value
+  const file = path.join(run.dir, check.file)
+  if (!io.exists(file)) return fail(`no ${check.file}: the Electron code path did not run`)
+  let baseline
+  try {
+    baseline = JSON.parse(io.readText(file))
+  } catch (error) {
+    return fail(`${check.file} is not JSON: ${error.message}`)
+  }
+  if (baseline.error) return fail(`the Electron code path did not run: ${baseline.error}`)
+  const statuses = baseline.statuses ?? []
+  if (statuses.length === 0 || statuses.some((status) => status !== 'ocr'))
+    return fail(`the Electron code path did not recover every page: ${statuses.join(', ')}`)
+  if (typeof app?.text !== 'string' || typeof app?.ms !== 'number')
+    return fail(`query ${check.as} has no text and time: ${clip(asText(app))}`)
+  if (compact(app.text) !== compact(baseline.text)) {
+    return fail(
+      `page 1 text differs: app ${JSON.stringify(clip(app.text))}, Electron path ${JSON.stringify(clip(baseline.text))}`,
+    )
+  }
+  const bound = baseline.ms * check.ratio
+  const times = `app ${Math.round(app.ms)} ms from the click to the text, Electron path ${Math.round(baseline.ms)} ms, bound ${Math.round(bound)} ms`
+  return app.ms <= bound ? pass(`same text; ${times}`) : fail(`same text; ${times}`)
+}
+
 // ---------------------------------------------------------------------------------- co-editing
 
 const SOURCE_FILE = /\.(?:ts|tsx|mjs|js|rs)$/
@@ -701,6 +755,8 @@ async function evaluate(run, check, io) {
       return evalScreenshot(run, check, io)
     case 'stepMs':
       return evalStepMs(run, check)
+    case 'ocrBaseline':
+      return evalOcrBaseline(run, check, io)
     default:
       return fail(`unknown check kind ${check.kind}`)
   }
