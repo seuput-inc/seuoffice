@@ -1046,7 +1046,7 @@ pageOpsRule(
     if (shot.error) return none(shot.error)
     const [, , , scrollHeight, clientWidth] = metrics.value
     if (clientWidth === undefined) return none('the metrics have no content width')
-    return near(shot.png.height, scrollHeight, 1) && near(shot.png.width, clientWidth, 1)
+    return near(shot.png.height, scrollHeight, 1) && shot.png.width === clientWidth
       ? ok(shot.rec, `${shot.png.width}x${shot.png.height}`)
       : bad(
           shot.rec,
