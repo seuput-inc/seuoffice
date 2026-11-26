@@ -1,7 +1,8 @@
 import { extractImages, extractStructure } from './structure'
+import { withAnsweredOcr } from './structure-ocr'
 import { blankPages, pageFingerprints } from './pdfium-text'
 import { sha256Hex } from '../../../../packages/pdf-structure/src/tree/hash'
-import type { OcrEngine, OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
+import type { OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
 
 interface Request {
   operation: 'tree' | 'fingerprints' | 'blankPages' | 'images'
@@ -11,57 +12,60 @@ interface Request {
   minImagePx?: number
   ocrAvailable: boolean
 }
-interface OcrRequest {
-  type: 'ocr'
+interface OcrReply {
+  type: 'ocr-reply'
   requestId: number
-  png: ArrayBuffer
-  page: { widthPt: number; heightPt: number }
-  response: SharedArrayBuffer
+  ok: boolean
+  result?: unknown
 }
+type Page = { widthPt: number; heightPt: number }
 
 const worker = self as unknown as {
-  onmessage: ((event: MessageEvent<Request>) => void) | null
+  onmessage: ((event: MessageEvent<Request | OcrReply>) => void) | null
   postMessage(message: unknown, transfer?: Transferable[]): void
 }
-const MAX_RESPONSE = 64 * 1024 * 1024
 let nextOcr = 0
+const pendingOcr = new Map<number, (reply: OcrReply) => void>()
 
-function ocr(): OcrEngine {
-  return (png, page): OcrRecognition | null => {
-    const GrowableSharedArrayBuffer = SharedArrayBuffer as unknown as new (
-      length: number,
-      options: { maxByteLength: number },
-    ) => SharedArrayBuffer
-    const response = new GrowableSharedArrayBuffer(8, { maxByteLength: 8 + MAX_RESPONSE })
-    if (typeof (response as SharedArrayBuffer & { grow?: unknown }).grow !== 'function') {
-      throw new Error('growable SharedArrayBuffer is required for OCR')
+function recognition(value: unknown): OcrRecognition | null {
+  if (value === null) return null
+  if (!value || typeof value !== 'object' || !('lines' in value) || !Array.isArray(value.lines))
+    throw new Error('invalid native OCR response')
+  return value as OcrRecognition
+}
+
+/** One request to the page's native OCR, answered by message: no shared memory, no wait. */
+function askOcr(png: Uint8Array, page: Page): Promise<OcrRecognition | null> {
+  const requestId = ++nextOcr
+  const data = png.slice().buffer
+  const { promise, resolve, reject } = Promise.withResolvers<OcrRecognition | null>()
+  pendingOcr.set(requestId, (reply) => {
+    try {
+      if (!reply.ok) throw new Error('native OCR request failed')
+      resolve(recognition(reply.result))
+    } catch (error) {
+      reject(error)
     }
-    const control = new Int32Array(response, 0, 2)
-    const data =
-      png.byteOffset === 0 &&
-      png.byteLength === png.buffer.byteLength &&
-      png.buffer instanceof ArrayBuffer
-        ? png.buffer
-        : png.slice().buffer
-    const message: OcrRequest = { type: 'ocr', requestId: ++nextOcr, png: data, page, response }
-    worker.postMessage(message, [data])
-    Atomics.wait(control, 0, 0)
-    if (Atomics.load(control, 0) === 3) Atomics.wait(control, 0, 3)
-    if (Atomics.load(control, 0) !== 1) throw new Error('native OCR request failed')
-    const length = Atomics.load(control, 1)
-    if (
-      !Number.isSafeInteger(length) ||
-      length < 0 ||
-      length > MAX_RESPONSE ||
-      8 + length > response.byteLength
-    )
-      throw new Error('invalid native OCR response')
-    const value: unknown = JSON.parse(new TextDecoder().decode(new Uint8Array(response, 8, length)))
-    if (value === null) return null
-    if (!value || typeof value !== 'object' || !('lines' in value) || !Array.isArray(value.lines))
-      throw new Error('invalid native OCR response')
-    return value as OcrRecognition
+  })
+  worker.postMessage({ type: 'ocr', requestId, png: data, page }, [data])
+  return promise
+}
+
+type Progress = (done: number, total: number) => void
+
+function tree(request: Request, bytes: Uint8Array, onProgress: Progress) {
+  const base = {
+    bytes,
+    ...(request.password === undefined ? {} : { password: request.password }),
+    ...(request.pages === undefined ? {} : { pages: request.pages }),
+    signal: new AbortController().signal,
   }
+  if (!request.ocrAvailable) return extractStructure({ ...base, ocr: null, onProgress })
+  return withAnsweredOcr(
+    (ocr, progress) =>
+      extractStructure({ ...base, ocr, onProgress: progress ? onProgress : () => {} }),
+    askOcr,
+  )
 }
 
 function transferables(value: unknown, buffers: Set<ArrayBuffer>, seen: Set<object>): void {
@@ -79,10 +83,17 @@ function transferables(value: unknown, buffers: Set<ArrayBuffer>, seen: Set<obje
 }
 
 worker.onmessage = async (event) => {
+  const data = event.data
+  if ('type' in data && data.type === 'ocr-reply') {
+    const settle = pendingOcr.get(data.requestId)
+    pendingOcr.delete(data.requestId)
+    settle?.(data)
+    return
+  }
   try {
-    const request = event.data
+    const request = data as Request
     const bytes = new Uint8Array(request.bytes)
-    const onProgress = (done: number, total: number) =>
+    const onProgress: Progress = (done, total) =>
       worker.postMessage({ type: 'progress', done, total })
     const result =
       request.operation === 'fingerprints'
@@ -100,14 +111,7 @@ worker.onmessage = async (event) => {
                 request.minImagePx,
                 onProgress,
               )
-            : await extractStructure({
-                bytes,
-                ...(request.password === undefined ? {} : { password: request.password }),
-                ...(request.pages === undefined ? {} : { pages: request.pages }),
-                ocr: request.ocrAvailable ? ocr() : null,
-                onProgress,
-                signal: new AbortController().signal,
-              })
+            : await tree(request, bytes, onProgress)
     const buffers = new Set<ArrayBuffer>()
     transferables(result, buffers, new Set())
     worker.postMessage({ type: 'result', result }, [...buffers])

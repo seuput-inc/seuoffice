@@ -18,7 +18,8 @@ export interface StructureRunRequest {
   signal: AbortSignal
 }
 
-const MAX_RESPONSE = 64 * 1024 * 1024
+// No shared memory: the worker asks for OCR by message and the answer comes back the same way,
+// so a job runs in a page that is not cross-origin isolated (WKWebView never is, decision 0041).
 
 export async function runStructureTree(request: StructureRunRequest): Promise<unknown> {
   if (request.signal.aborted) throw new DOMException('The job was cancelled', 'AbortError')
@@ -29,21 +30,13 @@ export async function runStructureTree(request: StructureRunRequest): Promise<un
   let settled = false
   const lifetime = new AbortController()
   let lastOcr = 0
-  const waiters = new Set<SharedArrayBuffer>()
-  const ocrTimers = new Map<SharedArrayBuffer, () => void>()
-  const wakeFailed = (response: SharedArrayBuffer) => {
-    const control = new Int32Array(response, 0, 2)
-    Atomics.compareExchange(control, 0, 0, 2)
-    Atomics.notify(control, 0)
-  }
+  const ocrTimers = new Set<() => void>()
   const finish = (error?: Error, result?: unknown) => {
     if (settled) return
     settled = true
     request.signal.removeEventListener('abort', abort)
-    for (const waiter of waiters) wakeFailed(waiter)
-    for (const clear of ocrTimers.values()) clear()
+    for (const clear of ocrTimers) clear()
     ocrTimers.clear()
-    waiters.clear()
     lifetime.abort()
     worker.terminate()
     if (error) reject(error)
@@ -94,8 +87,6 @@ export async function runStructureTree(request: StructureRunRequest): Promise<un
     }
     if (
       message.type !== 'ocr' ||
-      !('response' in message) ||
-      !(message.response instanceof SharedArrayBuffer) ||
       !('requestId' in message) ||
       typeof message.requestId !== 'number' ||
       !Number.isSafeInteger(message.requestId) ||
@@ -109,56 +100,33 @@ export async function runStructureTree(request: StructureRunRequest): Promise<un
       !('heightPt' in message.page) ||
       typeof message.page.widthPt !== 'number' ||
       typeof message.page.heightPt !== 'number' ||
-      message.response.byteLength !== 8 ||
       request.ocr === null
     ) {
       finish(new Error('structure worker returned an invalid OCR request'))
       return
     }
-    lastOcr = message.requestId
-    const response = message.response
+    const requestId = message.requestId
+    lastOcr = requestId
     const nativeOcr = request.ocr
-    waiters.add(response)
     const timer = setTimeout(() => finish(new Error('native OCR request timed out')), 30_000)
-    ocrTimers.set(response, () => clearTimeout(timer))
+    const clear = () => clearTimeout(timer)
+    ocrTimers.add(clear)
     const input: NativeOcrRequest = {
-      requestId: message.requestId,
+      requestId,
       png: new Uint8Array(message.png),
       page: { widthPt: message.page.widthPt, heightPt: message.page.heightPt },
       signal: lifetime.signal,
     }
+    const reply = (ok: boolean, result?: OcrRecognition | null) => {
+      clear()
+      ocrTimers.delete(clear)
+      if (!settled) worker.postMessage({ type: 'ocr-reply', requestId, ok, result })
+    }
     void Promise.resolve()
       .then(() => nativeOcr(input))
       .then(
-        (result) => {
-          ocrTimers.get(response)?.()
-          ocrTimers.delete(response)
-          if (settled || !waiters.delete(response)) return
-          try {
-            const data = new TextEncoder().encode(JSON.stringify(result))
-            if (!Number.isSafeInteger(data.length) || data.length < 0 || data.length > MAX_RESPONSE)
-              throw new Error('OCR response is too large')
-            const control = new Int32Array(response, 0, 2)
-            if (Atomics.compareExchange(control, 0, 0, 3) !== 0) return
-            try {
-              const growable = response as SharedArrayBuffer & { grow(length: number): void }
-              growable.grow(8 + data.length)
-              new Uint8Array(response, 8, data.length).set(data)
-              Atomics.store(control, 1, data.length)
-              Atomics.store(control, 0, 1)
-            } catch {
-              Atomics.store(control, 0, 2)
-            }
-            Atomics.notify(control, 0)
-          } catch {
-            wakeFailed(response)
-          }
-        },
-        () => {
-          ocrTimers.get(response)?.()
-          ocrTimers.delete(response)
-          if (!settled && waiters.delete(response)) wakeFailed(response)
-        },
+        (result) => reply(true, result),
+        () => reply(false),
       )
   }
   const bytes =
