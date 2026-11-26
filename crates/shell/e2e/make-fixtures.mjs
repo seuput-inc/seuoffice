@@ -8,6 +8,7 @@
 // The workflow copies <dest> once per scenario into that scenario's own work folder, so a scenario
 // that saves over its file never touches the pristine set.
 
+import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,6 +17,16 @@ import { PDFDocument, StandardFonts } from 'pdf-lib'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const from = (...parts) => join(root, ...parts)
+
+/** The scanned PDF of the OCR scenario, which PDFium rasterises (`scanned-pdf.mts`, under tsx). */
+function scannedPdf(target) {
+  const made = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', 'crates/shell/e2e/scanned-pdf.mts', target],
+    { cwd: root, stdio: ['ignore', 'inherit', 'inherit'] },
+  )
+  if (made.status !== 0) throw new Error(`scanned-pdf.mts exited ${made.status}`)
+}
 
 /** Documents copied as they are: [name in the fixture folder, repo path]. */
 const COPIES = [
@@ -153,6 +164,8 @@ export async function makeFixtures(dest) {
   put('html.html', HTML)
   put('html-quit.html', HTML)
   put('epub.epub', await book())
+  scannedPdf(join(dest, 'scanned.pdf'))
+  made.push('scanned.pdf')
   return made.map((name) => `${name} (${statSync(join(dest, name)).size} bytes)`)
 }
 

@@ -345,6 +345,50 @@ describe('what is UNVERIFIED, not PASS', () => {
   })
 })
 
+describe('the OCR job against the Electron code path', () => {
+  const checks = CHECKS.filter(
+    (check) => check.scenario === 'pdf-ocr' && check.kind === 'ocrBaseline',
+  )
+  const run = async (app, baseline) => {
+    const dir = layout('pdf-ocr', {
+      steps: [{ op: 'query', as: 'ocr-text', js: '1' }],
+      records: [ok(0, 'query', { value: app })],
+    })
+    const file = path.join(dir, 'electron.json')
+    if (baseline === undefined) fs.rmSync(file, { force: true })
+    else fs.writeFileSync(file, JSON.stringify(baseline))
+    const rows = await runChecks({
+      root,
+      scenarios: ['pdf-ocr'],
+      io: realIo,
+      repoRoot: root,
+      checks,
+    })
+    return rowsOf(rows)['pdf-ocr/ocrBaseline:ocr-text']
+  }
+  const electron = { ms: 1000, statuses: ['ocr', 'ocr'], text: 'SEUOFFICE OCR CHECK\nThe fox.' }
+
+  it('passes the same text, laid out otherwise, within 110% of the time', async () => {
+    const row = await run({ text: 'SEUOFFICE OCR CHECK The fox.', ms: 1100 }, electron)
+    expect(row.status).toBe('PASS')
+    expect(row.evidence).toMatch(/app 1100 ms .* Electron path 1000 ms, bound 1100 ms/)
+  })
+
+  it('fails a slower job, other text, an unrecovered baseline page, or no baseline', async () => {
+    expect((await run({ text: 'SEUOFFICE OCR CHECK The fox.', ms: 1101 }, electron)).status).toBe(
+      'FAIL',
+    )
+    const other = await run({ text: 'SEUOFFICE OCR CHEK The fox.', ms: 500 }, electron)
+    expect(other.evidence).toMatch(/page 1 text differs/)
+    const scanned = await run(
+      { text: 'SEUOFFICE OCR CHECK The fox.', ms: 500 },
+      { ...electron, statuses: ['ocr', 'scanned'] },
+    )
+    expect(scanned.evidence).toMatch(/did not recover every page: ocr, scanned/)
+    expect((await run({ text: 'x', ms: 1 }, undefined)).evidence).toMatch(/did not run/)
+  })
+})
+
 describe('numbers and values inside a query', () => {
   const steps = [
     { op: 'waitReady', timeoutMs: 1 },

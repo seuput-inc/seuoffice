@@ -885,6 +885,12 @@ jobs:
           node e2e/make-fixtures.mjs "$fixtures" | tee "$root/fixtures.txt"
           ls -la "$SHELL_BIN"
           list="${SCENARIOS:-all}"
+          # pdf-ocr: the OCR helper the app ships, and the Electron app's code path on the same
+          # PDF (e2e/ocr-baseline.mts). One run before the scenarios loads the system's OCR
+          # models, so neither side is timed cold; the run after them is the baseline.
+          if [ "$RUNNER_OS" = Windows ]; then helper="$(dirname "$SHELL_BIN")/resources/ocr/win-ocr.exe"; else helper="$(dirname "$SHELL_BIN")/../Resources/ocr/vision-ocr"; fi
+          ocr_baseline() { (cd ../.. && node --import tsx crates/shell/e2e/ocr-baseline.mts "$fixtures/scanned.pdf" "$helper" "$1") || echo "::warning::the OCR baseline did not run"; }
+          case ",$list," in *",all,"*|*",pdf-ocr,"*) ocr_baseline "$root/ocr-warmup.json" ;; esac
           # a scenario that never reaches its own deadline (a hang before the runner starts) is killed here
           if [ "$RUNNER_OS" = Windows ]; then guard=(timeout 1200); else guard=(perl -e 'alarm shift; exec @ARGV' 1200); fi
           for file in e2e/scenarios/*.json; do
@@ -910,6 +916,7 @@ jobs:
             # the profile is not uploaded, so a cleanup that fails must not end the loop
             rm -rf "$dir/userdata" || echo "::warning::$name: the profile could not be removed"
           done
+          if [ -d "$root/pdf-ocr" ]; then ocr_baseline "$root/pdf-ocr/electron.json"; fi
 
       - name: check the records
         if: ${{ !cancelled() }}

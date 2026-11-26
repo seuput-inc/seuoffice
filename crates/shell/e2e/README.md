@@ -9,14 +9,15 @@ GitHub-hosted, every folder is below `RUNNER_TEMP`, and the app itself refuses `
 
 ## Layout
 
-| path                  | what                                                                                     |
-| --------------------- | ---------------------------------------------------------------------------------------- |
-| `scenarios/*.json`    | one scenario each: `{"deadlineMs"?, "steps": [...]}`, the ops of the `--e2e` contract    |
-| `make-fixtures.mjs`   | fixture folder: small repo documents copied, plus the big workbook, 5-page PDF, mind map |
-| `render-scenario.mjs` | replaces `${FIXTURES}` and `${WORK}` with forward-slash paths before the app runs it     |
-| `stage-resources.mjs` | the installer's resources that this runner builds, as a `--config` (macOS) or a copy     |
-| `../ci/e2e-check.mjs` | the checker; `e2e-disk.mjs` reads saved files back; `e2e-check.test.mjs` tests them      |
-| `native-host/`        | the native-only IPC channels in the real app: `specs.mjs` (the table), `run.mjs`         |
+| path                  | what                                                                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scenarios/*.json`    | one scenario each: `{"deadlineMs"?, "steps": [...]}`, the ops of the `--e2e` contract                                                       |
+| `make-fixtures.mjs`   | fixture folder: small repo documents copied, plus the big workbook, 5-page PDF, mind map, EPUB book and the scanned PDF (`scanned-pdf.mts`) |
+| `ocr-baseline.mts`    | the Electron app's code path of the PDF structure job, timed on the scanned PDF with the app's OCR helper                                   |
+| `render-scenario.mjs` | replaces `${FIXTURES}` and `${WORK}` with forward-slash paths before the app runs it                                                        |
+| `stage-resources.mjs` | the installer's resources that this runner builds, as a `--config` (macOS) or a copy                                                        |
+| `../ci/e2e-check.mjs` | the checker; `e2e-disk.mjs` reads saved files back; `e2e-check.test.mjs` tests them                                                         |
+| `native-host/`        | the native-only IPC channels in the real app: `specs.mjs` (the table), `run.mjs`                                                            |
 
 Per scenario the workflow makes `<root>/<name>/{scenario.json, out/, work/, exit-code.txt,
 run.log}`; the checker reads exactly those. Every scenario edits its own copy of the fixtures in
@@ -26,8 +27,9 @@ run.log}`; the checker reads exactly those. Every scenario edits its own copy of
 
 - `type.text`: `\n` is Return, `\t` Tab, `\u001b` Escape, `\b` Backspace; anything else is typed.
 - `query` expressions named `prep-*` only move the view (focus, `__seuofficeControl` goto, a view
-  tab click) so the next native key lands where a user would have put the caret. They change no
-  document. Every other `query` is a read the checker asserts on.
+  tab click) so the next native key lands where a user would have put the caret, or mark the
+  element the next native `click` aims at (`data-e2e-target`) and note when it is pressed. They
+  change no document. Every other `query` is a read the checker asserts on.
 - Reads, per editor: docs and markdown `.ProseMirror` text; sheets and PDF
   `window.__seuofficeControl` (`selection` / `goto`, the CLI's hook); slides the text editor
   `me-tpc` topics; HWP the studio frame's `ieum-agent` plugin `findText`. The draw.io editor is a
@@ -36,6 +38,19 @@ run.log}`; the checker reads exactly those. Every scenario edits its own copy of
 - Saved files are checked on disk twice: a plain zip/XML/OLE reader in `ci/e2e-disk.mjs`, and the
   repo's own parser (`@seuoffice/file-parse` through the wasm engine, run under tsx). Disagreement
   is a FAIL; a parser that cannot run is named in the evidence.
+
+## The PDF structure job and OCR
+
+`pdf-ocr` opens a ten-page scanned PDF (printed English text rasterised by PDFium, no text
+layer) and presses View → Translation side by side, which runs the structure job: the engine
+host's worker asks the shell's native OCR helper for each page. The read waits for page 1's text
+in the side-by-side column and records the time from the click to it. The workflow runs
+`ocr-baseline.mts` with the same helper on the same PDF twice: once before the scenarios, so the
+system's OCR models are loaded for both sides, and once after, as the baseline. The checker asks
+for every baseline page recovered by OCR, the same page 1 text on both sides (whitespace aside),
+and the app's time within 110% of the baseline's. The baseline does not count the start of
+Electron's utility process; the app's time counts the page drawing the result, so the comparison
+leans against the app.
 
 ## Co-editing
 

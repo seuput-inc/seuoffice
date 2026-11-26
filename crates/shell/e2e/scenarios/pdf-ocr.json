@@ -1,0 +1,29 @@
+{
+  "deadlineMs": 300000,
+  "steps": [
+    { "op": "open", "path": "${WORK}/scanned.pdf" },
+    { "op": "waitReady", "timeoutMs": 60000 },
+    { "op": "wait", "ms": 1000 },
+    {
+      "op": "query",
+      "as": "prep-view-tab",
+      "timeoutMs": 30000,
+      "js": "(() => { const tab = document.querySelectorAll('.ribbon-tabs .ribbon-tab')[4]; if (!tab) return false; tab.click(); return true })()"
+    },
+    { "op": "wait", "ms": 500 },
+    {
+      "op": "query",
+      "as": "prep-mark-toggle",
+      "timeoutMs": 30000,
+      "js": "(() => { const labels = ['Translation side by side', '번역 나란히']; const button = [...document.querySelectorAll('button.rb-big')].find((b) => labels.includes(b.textContent.trim())); if (!button) return false; button.setAttribute('data-e2e-target', 'bilingual'); if (!window.__ocrClickAt) window.addEventListener('pointerdown', (e) => { if (e.target instanceof Element && e.target.closest('[data-e2e-target=bilingual]')) window.__ocrClickAt = performance.now() }, true); return true })()"
+    },
+    { "op": "click", "selector": "[data-e2e-target=bilingual]" },
+    {
+      "op": "query",
+      "as": "ocr-text",
+      "timeoutMs": 200000,
+      "js": "(async () => { const read = () => [...document.querySelectorAll('.bl-col[data-bl-page=\"1\"] .bl-col-body [data-bl-id]')].map((item) => { const copy = item.cloneNode(true); copy.querySelectorAll('button').forEach((b) => b.remove()); return copy.textContent.trim() }).filter(Boolean).join(' '); let text = ''; let seen = 0; let stable = 0; const end = performance.now() + 180000; while (performance.now() < end) { const now = read(); if (now && now === text) { if (performance.now() - stable >= 500) break } else { text = now; stable = performance.now(); if (now) seen = performance.now() } await new Promise((r) => setTimeout(r, 50)) } return { text, ms: window.__ocrClickAt && seen ? seen - window.__ocrClickAt : null, clicked: Boolean(window.__ocrClickAt) } })()"
+    },
+    { "op": "screenshot", "name": "pdf-ocr" }
+  ]
+}
