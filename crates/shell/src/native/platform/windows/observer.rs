@@ -125,31 +125,42 @@ fn describe(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
     }
 }
 
-/// The load outcome a completed navigation reports, as Electron reports it, or `None` when
-/// Electron reports none.
-fn outcome(
-    success: bool,
-    status: COREWEBVIEW2_WEB_ERROR_STATUS,
-    http_status: i32,
-) -> Option<Result<(), LoadError>> {
+/// What a completed navigation reports.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Now(Result<(), LoadError>),
+    /// A failure that may be the replacement of the navigation by the next one: reported
+    /// after [`SUPERSEDE_WINDOW`] unless a navigation was admitted since.
+    UnlessSuperseded(LoadError),
+}
+
+/// How long after an aborted completion the navigation that replaced it is admitted: WebView2
+/// ends the old one before the new one's `NavigationStarting` (6 ms apart in probe
+/// 45771449429).
+const SUPERSEDE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The load outcome a completed navigation reports, as Electron reports it.
+fn outcome(success: bool, status: COREWEBVIEW2_WEB_ERROR_STATUS, http_status: i32) -> Outcome {
     if success {
-        return Some(Ok(()));
-    }
-    // WebView2 gives Chromium's ERR_ABORTED this status: the navigation was replaced or
-    // stopped. Electron emits no did-fail-load for ERR_ABORTED; the replacement reports its
-    // own load.
-    if status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED {
-        return None;
+        return Outcome::Now(Ok(()));
     }
     // An HTTP error status that no network error came with: WebView2 counts the navigation
     // failed, Electron (whose browser client has no HTTP error pages) loaded.
     if status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN && http_status >= 400 {
-        return Some(Ok(()));
+        return Outcome::Now(Ok(()));
     }
-    Some(Err(LoadError {
+    let error = LoadError {
         code: Some(status.0),
         description: describe(status).to_owned(),
-    }))
+    };
+    // WebView2 gives Chromium's ERR_ABORTED this status, for a navigation the next one
+    // replaced, which Electron does not report as failed, but also for one that failed with
+    // nothing after it (an unhandled scheme), which fails.
+    if status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED {
+        Outcome::UnlessSuperseded(error)
+    } else {
+        Outcome::Now(Err(error))
+    }
 }
 
 /// The failures that end the web content of the browser. A helper process (GPU, utility,
@@ -306,8 +317,18 @@ impl Observe for Platform {
                     args.HttpStatusCode(&mut http_status)?;
                 }
             }
-            if let Some(outcome) = outcome(success.as_bool(), status, http_status) {
-                identity.observe_load(outcome);
+            match outcome(success.as_bool(), status, http_status) {
+                Outcome::Now(outcome) => identity.observe_load(outcome),
+                Outcome::UnlessSuperseded(error) => match identity.navigation() {
+                    Some(navigation) => {
+                        let identity = identity.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(SUPERSEDE_WINDOW);
+                            identity.observe_load_of(navigation.id, Err(error));
+                        });
+                    }
+                    None => identity.observe_load(Err(error)),
+                },
             }
             Ok(())
         }));
@@ -503,25 +524,28 @@ mod tests {
     }
 
     #[test]
-    fn http_error_statuses_load_and_aborted_navigations_report_nothing_as_in_electron() {
+    fn http_error_statuses_load_and_an_abort_waits_to_see_if_it_was_superseded() {
         let unknown = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-        assert_eq!(outcome(true, unknown, 200), Some(Ok(())));
-        assert_eq!(outcome(false, unknown, 404), Some(Ok(())));
-        assert_eq!(outcome(false, unknown, 500), Some(Ok(())));
+        assert_eq!(outcome(true, unknown, 200), Outcome::Now(Ok(())));
+        assert_eq!(outcome(false, unknown, 404), Outcome::Now(Ok(())));
+        assert_eq!(outcome(false, unknown, 500), Outcome::Now(Ok(())));
         assert_eq!(
             outcome(false, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, 0),
-            None
+            Outcome::UnlessSuperseded(LoadError {
+                code: Some(COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED.0),
+                description: "the connection was aborted".to_owned(),
+            })
         );
         assert_eq!(
             outcome(false, unknown, 0),
-            Some(Err(LoadError {
+            Outcome::Now(Err(LoadError {
                 code: Some(0),
                 description: "the navigation failed".to_owned(),
             }))
         );
         assert_eq!(
             outcome(false, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT, 0),
-            Some(Err(LoadError {
+            Outcome::Now(Err(LoadError {
                 code: Some(COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT.0),
                 description: "the connection could not be made".to_owned(),
             }))

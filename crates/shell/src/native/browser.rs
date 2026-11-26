@@ -324,6 +324,12 @@ impl BrowserIdentity {
         self.core.finish_load(outcome);
     }
 
+    /// The load of `navigation` ended, if no navigation was admitted after it.
+    #[cfg(windows)]
+    pub(crate) fn observe_load_of(&self, navigation: NavigationId, outcome: Result<(), LoadError>) {
+        self.core.finish(Some(navigation), outcome);
+    }
+
     /// History-API address change.
     pub(crate) fn observe_address(&self, url: &Url) {
         self.core.address_changed(url);
@@ -841,6 +847,11 @@ impl BrowserCore {
     /// The load of the latest navigation ended, successfully or not. Reported once per
     /// navigation; the first report wins.
     pub(crate) fn finish_load(self: &Arc<Self>, outcome: Result<(), LoadError>) {
+        self.finish(None, outcome);
+    }
+
+    /// As `finish_load`, when `only` (if given) is still the latest navigation.
+    fn finish(self: &Arc<Self>, only: Option<NavigationId>, outcome: Result<(), LoadError>) {
         let (navigation, url, reload, observed) = {
             let mut state = self.lock();
             if state.closed {
@@ -860,7 +871,9 @@ impl BrowserCore {
                 }
                 return;
             };
-            if state.finished == Some(navigation.id) {
+            if state.finished == Some(navigation.id)
+                || only.is_some_and(|only| only != navigation.id)
+            {
                 return;
             }
             state.finished = Some(navigation.id);
@@ -1324,6 +1337,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_late_outcome_ends_its_own_navigation_only() {
+        let (browser, events) =
+            browser_with_events("nav-late", FakeControl::new(), NavigationStart::Automatic);
+        let aborted = LoadError {
+            code: Some(9),
+            description: "the connection was aborted".to_owned(),
+        };
+        assert!(
+            browser
+                .core
+                .admit_navigation(&url("https://example.test/a"))
+        );
+        let first = browser.navigation().unwrap().id;
+        assert!(
+            browser
+                .core
+                .admit_navigation(&url("https://example.test/b"))
+        );
+        events.lock().unwrap().clear();
+        browser.core.finish(Some(first), Err(aborted.clone()));
+        assert!(
+            kinds(&events).is_empty(),
+            "the replaced navigation ends nothing"
+        );
+
+        let second = browser.navigation().unwrap().id;
+        browser.core.finish(Some(second), Err(aborted));
+        assert_eq!(kinds(&events), ["failed", "load-failed"]);
     }
 
     #[test]
