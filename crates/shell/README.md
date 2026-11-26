@@ -120,7 +120,7 @@ Electron 판은 `genoffice-app://<host>/<파일>`로 내줬고 처리기들(`mai
 계약 3절의 "알려진 차이"가 묻는 것이다. 모달 대화 상자가 떠 있는 동안 코어 스레드는 `run_on(ui, …)`에서 선다. 그동안 다른 창의 IPC 답이 얼마나 늦는지 잰다. 측정 페이지(`frontend/measure.html`)는 진짜 브리지가 있는 뷰에서 열리고, 같은 앱 스킴 길(`genoffice-app://shell/measure.html`)로 내준다.
 
 - `idle`: 등록된 값싼 채널(`quick-look:get-settings`)을 순서대로 200번 부른 왕복(ms).
-- `echo`: 1 KB와 10 MB를 진짜 프레임으로 되받는 왕복. `measure:echo`는 표에 없는 시험용 채널이고, 명령 → 코어 스레드 → 출력 흐름의 같은 길을 지난다. 시제품의 값은 Mac 1.3 / 64.6 ms, Windows 1.4 / 55.8 ms(결정 0029)였다.
+- `echo`: 1 KB와 10 MB를 진짜 프레임으로 되받는 왕복. `measure:echo`는 표에 없는 시험용 채널이고, 명령 → 코어 스레드 → 출력 흐름의 같은 길을 지난다. 시제품의 값은 Mac 1.3 / 64.6 ms, Windows 1.4 / 55.8 ms(결정 0029)였다. `10MB-direct`는 시제품의 길(같은 10 MB를 Tauri 명령 `measure_echo_raw`의 답으로 바로 되받음, 출력 흐름 없음)을 같은 실행에서 잰 값이고, 프로브 P10.3은 `10MB`를 이것과 견준다. `measure_echo_raw`는 `--measure-dialog`에서만 답한다.
 - `sync`: 동기 XHR 100번.
 - `dialog.ui`와 `dialog.core`: 20 ms마다 한 번씩 쉬지 않고 호출을 보내다가, 1초 뒤 코어 스레드를 2초 세운다. 호출을 **보낸 때**로 `before`(세우기 전), `during`(2초 동안), `after`(그 뒤 1.5초)로 나누어 `p50`, `p95`, `max`를 적는다. `ui`는 코어 스레드가 `run_on(ui, …)`로 기다리고 UI 스레드 일도 2초 잡고 있다(모달 대화 상자가 코어 스레드에 하는 일의 최악 경우. 진짜 대화 상자는 UI 스레드의 이벤트를 계속 돌리지만 이 일은 돌리지 않는다). `core`는 코어 스레드만 세우고 UI 스레드는 돈다. 두 값의 차이가 "코어가 서는 탓"과 "UI도 서는 탓"을 가른다.
 - `environment`: OS, 아키텍처, 판, 프로필. 페이지의 `userAgent`도 들어 있다.

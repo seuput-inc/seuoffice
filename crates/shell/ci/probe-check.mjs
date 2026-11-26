@@ -1852,6 +1852,8 @@ assertion(
 
 // ----------------------------------------------------------------------------------- P10
 
+// The prototype's 10 MB echo in decision 0029, on the runners of that day. P10.3 compares with
+// the same echo timed in this run (`10MB-direct`), so the runner's speed cancels out.
 const REFERENCE = { macos: 64.6, windows: 55.8 }
 const P10 = 'README.md measurement; decision 0029; design 0.5 P10'
 const dialog = (R) => R.report
@@ -1884,17 +1886,18 @@ assertion(
 assertion(
   'p10',
   'P10.3',
-  `the 10 MB echo p50 is within ${P10_RATIO}x of the prototype value (macOS 64.6 ms, Windows 55.8 ms)`,
-  `${P10}; the ratio is this checker’s choice (--p10-ratio), the outbox adds a hop the prototype did not have`,
+  `the 10 MB echo p50 through the outbox is within ${P10_RATIO}x of the prototype's echo (the Tauri command's own answer) timed in the same run`,
+  `${P10}; the ratio is this checker’s choice (--p10-ratio), the outbox adds a hop the prototype did not have; a fixed prototype value swung 153-318 ms for one commit across Windows runners`,
   (R) => {
-    const report = dialog(R)
-    const reference = REFERENCE[R.platform]
-    if (!report?.echo?.['10MB'] || !reference) return none('no 10MB echo or unknown OS')
-    const p50 = report.echo['10MB'].p50
-    const ratio = p50 / reference
-    return ratio <= P10_RATIO
-      ? ok(undefined, `p50 ${p50.toFixed(1)} ms = ${ratio.toFixed(2)}x of ${reference} ms`)
-      : bad(undefined, `p50 ${p50.toFixed(1)} ms = ${ratio.toFixed(2)}x of ${reference} ms`)
+    const echo = dialog(R)?.echo
+    const outbox = echo?.['10MB']
+    const direct = echo?.['10MB-direct']
+    if (!outbox || !direct) return none('no 10MB or 10MB-direct echo')
+    if (!direct.intact)
+      return bad(undefined, `the direct echo was not intact: ${JSON.stringify(direct)}`)
+    const ratio = outbox.p50 / direct.p50
+    const note = `outbox p50 ${outbox.p50.toFixed(1)} ms = ${ratio.toFixed(2)}x of direct ${direct.p50.toFixed(1)} ms (decision 0029 prototype: ${REFERENCE[R.platform] ?? '?'} ms)`
+    return ratio <= P10_RATIO ? ok(undefined, note) : bad(undefined, note)
   },
 )
 assertion(
