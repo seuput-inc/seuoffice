@@ -753,6 +753,10 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
+    # the co-editing check reads the web job of the seuoffice workflow on this commit
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         shell: bash
@@ -911,12 +915,24 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           SCENARIOS: ${{ inputs.scenarios }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           base="$RUNNER_TEMP"
           if [ "$RUNNER_OS" = Windows ]; then base=$(cygpath -m "$RUNNER_TEMP"); fi
           root="$base/e2e"
-          node ci/e2e-check.mjs --root "$root" --scenarios e2e/scenarios --only "${SCENARIOS:-all}" --json "$root/report.json" --markdown "$root/report.md" | tee "$root/report.txt"
+          # Co-editing is a web-bundle feature (gate doc, G3): its evidence is the web job of the
+          # seuoffice workflow on this very commit, the newest run of it that finished.
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow seuoffice.yml --commit "$GITHUB_SHA" --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$run" ]; then
+            conclusion=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs --jq '[.jobs[] | select(.name == "web")][0].conclusion // "missing"')
+            printf '{"sha":"%s","run":%s,"conclusion":"%s"}\n' "$GITHUB_SHA" "$run" "$conclusion" > "$root/web-job.json"
+          else
+            echo null > "$root/web-job.json"
+          fi
+          cat "$root/web-job.json"
+          # --strict: a check left UNVERIFIED fails the G3 verdict too
+          node ci/e2e-check.mjs --root "$root" --scenarios e2e/scenarios --only "${SCENARIOS:-all}" --web-job "$root/web-job.json" --strict --json "$root/report.json" --markdown "$root/report.md" | tee "$root/report.txt"
           status=${PIPESTATUS[0]}
           { echo "### Real-app tests on $RUNNER_OS"; cat "$root/report.md"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

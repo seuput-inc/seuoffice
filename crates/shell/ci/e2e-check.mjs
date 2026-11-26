@@ -19,7 +19,10 @@
 // UNVERIFIED lines are left and --strict is given.
 //
 //   node e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--json out.json]
-//                      [--markdown out.md] [--strict]
+//                      [--markdown out.md] [--web-job web.json] [--strict]
+//
+// --web-job names a JSON file `{ sha, run, conclusion }`: the web job of the seuoffice
+// workflow on this commit, which the co-editing check asks for (null JSON: none ran).
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -105,6 +108,20 @@ export const CHECKS = [
     'quitting with a dirty document and answering save writes it',
     'SEU-E2E-quit',
   ),
+  ...[
+    ['sheets', 'sheets-quit.xlsx'],
+    ['slides', 'slides-quit.pptx'],
+    ['hwp', 'hwp-quit.hwp'],
+    ['markdown', 'markdown-quit.md'],
+    ['html', 'html-quit.html'],
+  ].map(([kind, file]) =>
+    disk(
+      `${kind}-quit`,
+      file,
+      `quitting with a dirty ${kind} document and answering save writes it`,
+      `SEU-E2E-quit-${kind}`,
+    ),
+  ),
 
   typed('sheets-edit', 'sheets-before', 'SEU-E2E-sheets'),
   reopen('sheets-edit', 'sheets-after', 'SEU-E2E-sheets'),
@@ -122,6 +139,20 @@ export const CHECKS = [
     'the composed 한글 is in the cell after save and reopen',
   ),
   disk('sheets-ime', 'sheets-ime.xlsx', 'the saved .xlsx holds 한글', '한글'),
+
+  query('sheets-paste', 'paste-cell', 'pasted clipboard text lands in the cell', {
+    contains: 'SEU-E2E-PASTE-CELL',
+  }),
+  query('sheets-paste', 'paste-block', 'a pasted tab-separated block fills C1:D2', {
+    contains: 'SEU-E2E-D2',
+  }),
+  reopen('sheets-paste', 'paste-after', 'SEU-E2E-D2', 'D2 holds the pasted value after reopen'),
+  disk(
+    'sheets-paste',
+    'sheets-paste.xlsx',
+    'the saved .xlsx holds the pasted cell',
+    'SEU-E2E-PASTE-CELL',
+  ),
 
   typed('sheets-big', 'big-before', 'SEU-E2E-big'),
   reopen(
@@ -164,6 +195,17 @@ export const CHECKS = [
   ...exported('slides-edit', 'slides-export.pdf', 'slides export', 'SEU-E2E-slides'),
   screenshot('slides-edit', 'slides-after', 'the window shows the deck'),
 
+  query('slides-ime', 'ime-before', 'Korean 2-Set keys gksrmf compose 한글 in the title shape', {
+    contains: '한글',
+  }),
+  reopen(
+    'slides-ime',
+    'ime-after',
+    '한글',
+    'the composed 한글 is in the shape after save and reopen',
+  ),
+  disk('slides-ime', 'slides-ime.pptx', 'the saved .pptx holds 한글', '한글'),
+
   query('hwp-edit', 'prep-caret', 'the opened HWP document accepts caret placement', {
     equals: true,
   }),
@@ -175,6 +217,19 @@ export const CHECKS = [
   disk('hwp-edit', 'hwp.hwp', 'the saved .hwp body holds the text', 'SEU-E2E-hwp'),
   ...exported('hwp-edit', 'hwp-export.pdf', 'hwp export', 'SEU-E2E-hwp'),
   screenshot('hwp-edit', 'hwp-after', 'the window shows the HWP document'),
+
+  query('hwp-ime', 'prep-caret', 'the opened HWP document accepts caret placement', {
+    equals: true,
+  }),
+  query('hwp-ime', 'ime-before', 'Korean 2-Set keys gksrmf compose 한글 in the HWP document', {
+    path: 'count',
+    min: 1,
+  }),
+  query('hwp-ime', 'ime-after', 'the HWP editor finds 한글 after save and reopen', {
+    path: 'count',
+    min: 1,
+  }),
+  disk('hwp-ime', 'hwp-ime.hwp', 'the saved .hwp body holds 한글', '한글'),
 
   query('hwpx-edit', 'prep-caret', 'the opened HWPX document accepts caret placement', {
     equals: true,
@@ -188,6 +243,7 @@ export const CHECKS = [
     min: 1,
   }),
   disk('hwpx-edit', 'hwpx.hwpx', 'the saved .hwpx section holds the text', 'SEU-E2E-hwpx'),
+  ...exported('hwpx-edit', 'hwpx-export.pdf', 'hwpx export', 'SEU-E2E-hwpx'),
 
   typed('markdown-edit', 'markdown-before', 'SEU-E2E-markdown'),
   reopen('markdown-edit', 'markdown-after', 'SEU-E2E-markdown'),
@@ -204,15 +260,18 @@ export const CHECKS = [
   typed('mindmap-edit', 'mindmap-before', 'SEU-E2E-mindmap'),
   reopen('mindmap-edit', 'mindmap-after', 'SEU-E2E-mindmap'),
   disk('mindmap-edit', 'mindmap.xmind', 'the saved .xmind holds the topic', 'SEU-E2E-mindmap'),
+  ...exported('mindmap-edit', 'mindmap-export.pdf', 'mindmap export', 'SEU-E2E-mindmap'),
 
-  {
-    scenario: 'diagram-edit',
-    kind: 'unverified',
-    title: 'the diagram editor shows the label',
-    reason:
-      'the draw.io editor runs in a cross-origin frame (the drawio scheme), so the host page cannot read its label; the saved file is checked instead',
-  },
+  // the draw.io editor is a cross-origin frame: the page asks it for its XML by draw.io's
+  // own embed export message, which the diagram app uses too
+  reopen(
+    'diagram-edit',
+    'diagram-after',
+    'SEU-E2E-diagram',
+    'the diagram editor holds the label after reopen',
+  ),
   disk('diagram-edit', 'diagram.drawio', 'the saved .drawio holds the label', 'SEU-E2E-diagram'),
+  ...exported('diagram-edit', 'diagram-export.pdf', 'diagram export', 'SEU-E2E-diagram'),
   screenshot('diagram-edit', 'diagram-after', 'the window shows the diagram'),
 
   query('pdf-view', 'pdf-pages', 'the PDF viewer reports 5 pages', {
@@ -226,7 +285,11 @@ export const CHECKS = [
   }),
   screenshot('pdf-view', 'pdf-page3', 'the window shows page 3'),
 
-  { scenario: '*', kind: 'coedit', title: 'co-editing in the desktop app' },
+  {
+    scenario: '*',
+    kind: 'coedit',
+    title: 'co-editing is a web-bundle feature, tested on this commit',
+  },
 ]
 
 // ---------------------------------------------------------------------------------------- io
@@ -522,11 +585,14 @@ function* walk(dir) {
 }
 
 /**
- * Whether the desktop app co-edits, read from the sources: the editors reach a session only
- * through `window.seuCollab`, which one web-platform module installs. A desktop source that
- * mentions it (or the collab package) means a desktop scenario is owed.
+ * Co-editing is a feature of the web bundle: the desktop app the first release replaces had
+ * none, and the editors reach a session only through `window.seuCollab`, which one web-platform
+ * module installs. G3 therefore asks that no desktop source reaches a session (else a desktop
+ * scenario is owed) and that the web job of the `seuoffice` workflow, which runs the collab
+ * specs, passed on the same commit. `web` is that job as the workflow found it:
+ * `{ sha, run, conclusion }`, or null when no run of it exists for the commit.
  */
-export function coeditCheck(repoRoot) {
+export function coeditCheck(repoRoot, web) {
   const definition = path.join(repoRoot, 'packages/web-platform/src/collab-page.ts')
   const definesIt =
     fs.existsSync(definition) && fs.readFileSync(definition, 'utf8').includes('window.seuCollab =')
@@ -568,9 +634,18 @@ export function coeditCheck(repoRoot) {
       'packages/web-platform/src/collab-page.ts does not install window.seuCollab here, so the claim that co-editing is web-only could not be established',
     )
   }
-  return unverified(
-    `no desktop scenario: co-editing is web-only. window.seuCollab is installed only by packages/web-platform/src/collab-page.ts and none of ${scanned} desktop sources (apps/shell, crates/shell, every app's main and preload) mentions it. The web tests are the evidence: apps/web/tests/collab-*.spec.ts (${webSpecs.length} files), packages/collab/tests (${packageTests.length} files), packages/embed/tests/collab*.test.ts and packages/web-platform/tests/collab-*.test.ts, run by the web job of .github/workflows/seuoffice.yml`,
-  )
+  const tests = `apps/web/tests/collab-*.spec.ts (${webSpecs.length} files), packages/collab/tests (${packageTests.length} files), packages/embed/tests/collab*.test.ts, packages/web-platform/tests/collab-*.test.ts`
+  const scope = `co-editing is a web-bundle feature: none of ${scanned} desktop sources (apps/shell, crates/shell, every app's main and preload) reaches window.seuCollab`
+  if (!web) {
+    return fail(
+      `${scope}, and no run of the seuoffice workflow's web job (${tests}) was found for this commit: run it on the same commit first`,
+    )
+  }
+  return web.conclusion === 'success'
+    ? pass(`${scope}; the web job of seuoffice run ${web.run} passed on ${web.sha} (${tests})`)
+    : fail(
+        `${scope}; the web job of seuoffice run ${web.run} on ${web.sha} ended ${web.conclusion}`,
+      )
 }
 
 // ------------------------------------------------------------------------------------ the run
@@ -582,6 +657,8 @@ export async function runChecks({
   io = realIo,
   repoRoot = REPO_ROOT,
   checks = CHECKS,
+  webJob = null,
+  coedit = true,
 }) {
   const rows = []
   const add = (scenario, id, title, result) => rows.push({ scenario, id, title, ...result })
@@ -589,16 +666,12 @@ export async function runChecks({
     const run = loadRun(root, name, io)
     add(name, `${name}/run`, 'every step ran and succeeded', runCheck(run))
     for (const check of checks.filter((candidate) => candidate.scenario === name)) {
-      const result = run.missing
-        ? fail('the scenario was not run')
-        : check.kind === 'unverified'
-          ? unverified(check.reason)
-          : await evaluate(run, check, io)
+      const result = run.missing ? fail('the scenario was not run') : await evaluate(run, check, io)
       add(name, checkId(check), check.title, result)
     }
   }
-  for (const check of checks.filter((candidate) => candidate.kind === 'coedit')) {
-    add('coedit', 'coedit', check.title, coeditCheck(repoRoot))
+  for (const check of checks.filter((candidate) => coedit && candidate.kind === 'coedit')) {
+    add('coedit', 'coedit', check.title, coeditCheck(repoRoot, webJob))
   }
   return rows
 }
@@ -664,7 +737,7 @@ async function main(argv) {
   const root = option('--root')
   if (!root) {
     console.error(
-      'usage: e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--json out.json] [--markdown out.md] [--strict]',
+      'usage: e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--json out.json] [--markdown out.md] [--web-job web.json] [--strict]',
     )
     return 64
   }
@@ -681,7 +754,13 @@ async function main(argv) {
     .map((file) => file.slice(0, -5))
     .sort()
   const scenarios = only && !only.includes('all') ? all.filter((name) => only.includes(name)) : all
-  const rows = await runChecks({ root, scenarios })
+  // the web job of the seuoffice workflow on this commit, as the workflow looked it up
+  const webFile = option('--web-job')
+  const webJob =
+    webFile && fs.existsSync(webFile) ? JSON.parse(fs.readFileSync(webFile, 'utf8')) : null
+  // a narrowed run (--only some scenarios) leaves the co-editing check to the full one
+  const coedit = !only || only.includes('all') || only.includes('coedit')
+  const rows = await runChecks({ root, scenarios, webJob, coedit })
   for (const row of rows) console.log(formatRow(row))
   console.log(summary(rows))
   if (option('--json')) fs.writeFileSync(option('--json'), `${JSON.stringify(rows, null, 2)}\n`)

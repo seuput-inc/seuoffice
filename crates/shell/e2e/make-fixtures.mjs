@@ -25,8 +25,14 @@ const COPIES = [
   ['docs-quit.docx', 'fixtures/generated/simple.docx'],
   ['sheets.xlsx', 'apps/shell/build/shell-new/blank.xlsx'],
   ['sheets-ime.xlsx', 'apps/shell/build/shell-new/blank.xlsx'],
+  ['sheets-paste.xlsx', 'apps/shell/build/shell-new/blank.xlsx'],
+  ['sheets-quit.xlsx', 'apps/shell/build/shell-new/blank.xlsx'],
   ['slides.pptx', 'packages/pptx-engine/tests/fixtures/01_standard_business.pptx'],
+  ['slides-ime.pptx', 'packages/pptx-engine/tests/fixtures/01_standard_business.pptx'],
+  ['slides-quit.pptx', 'packages/pptx-engine/tests/fixtures/01_standard_business.pptx'],
   ['hwp.hwp', 'apps/hwp/src/renderer/assets/blank.hwp'],
+  ['hwp-ime.hwp', 'apps/hwp/src/renderer/assets/blank.hwp'],
+  ['hwp-quit.hwp', 'apps/hwp/src/renderer/assets/blank.hwp'],
   ['hwpx.hwpx', 'apps/hwp/tests/fixtures/page-number-pages.hwpx'],
   ['diagram.drawio', 'e2e/assets/diagram/sample.drawio'],
 ]
@@ -119,7 +125,9 @@ export async function makeFixtures(dest) {
   put('multipage.pdf', await multiPagePdf())
   put('mindmap.xmind', await mindMap())
   put('markdown.md', MARKDOWN)
+  put('markdown-quit.md', MARKDOWN)
   put('html.html', HTML)
+  put('html-quit.html', HTML)
   return made.map((name) => `${name} (${statSync(join(dest, name)).size} bytes)`)
 }
 
