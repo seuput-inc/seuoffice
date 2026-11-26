@@ -595,9 +595,8 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol(ipc::sync::SCHEME, ipc::sync::handle);
     let drawio_assets =
         Arc::new(OnceLock::<Result<Arc<drawio_scheme::DrawioAssets>, String>>::new());
-    builder = builder.register_asynchronous_uri_scheme_protocol(
-        "drawio-app",
-        move |ctx, request, responder| {
+    builder =
+        native::scheme::register_policed(builder, "drawio-app", move |ctx, request, responder| {
             let assets = drawio_assets.get_or_init(|| {
                 drawio_scheme::DrawioAssets::new(
                     paths::resources_path(ctx.app_handle()),
@@ -620,8 +619,7 @@ fn main() {
                     responder.respond(response);
                 }
             }
-        },
-    );
+        });
     for (name, scheme) in [
         ("seuoffice-docx-media", host::asset_protocol::Scheme::Docx),
         ("html-asset", host::asset_protocol::Scheme::Html),
@@ -635,9 +633,8 @@ fn main() {
     ] {
         let scheme_views = views.clone();
         let scheme_core = core_thread.clone();
-        builder = builder.register_asynchronous_uri_scheme_protocol(
-            name,
-            move |ctx, request, responder| {
+        builder =
+            native::scheme::register_policed(builder, name, move |ctx, request, responder| {
                 let origin = native::SchemeRequestContext::capture(
                     &ctx.app_handle().state::<native::Native>(),
                     ctx.webview_label(),
@@ -652,15 +649,15 @@ fn main() {
                     request,
                     responder,
                 );
-            },
-        );
+            });
     }
 
     // one scheme per renderer host: one origin each, as Electron's were
     let measure_page = options.measure.is_some();
     for host in app_scheme::hosts() {
-        builder = builder.register_asynchronous_uri_scheme_protocol(
-            app_scheme::scheme_of(host),
+        builder = native::scheme::register_policed(
+            builder,
+            &app_scheme::scheme_of(host),
             move |ctx, request, responder| {
                 let roots = ROOTS.get_or_init(|| {
                     app_scheme::roots(paths::resources_path(ctx.app_handle()), measure_page)
