@@ -174,12 +174,6 @@ fn standin(
             "text/html; charset=utf-8",
             &b"<!doctype html><meta charset=utf-8><title>slow document</title><p>slow document</p>"[..],
         ),
-        "redirect" => http::Response::builder()
-            .status(StatusCode::FOUND)
-            .header(http::header::LOCATION, param(&query, "to").unwrap_or_default())
-            .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(Cow::Borrowed(&b""[..]))
-            .expect("a response of fixed parts"),
         other => match other.strip_prefix("status/").and_then(|code| code.parse::<u16>().ok()) {
             Some(code) => reply(
                 StatusCode::from_u16(code).unwrap_or(StatusCode::IM_A_TEAPOT),
