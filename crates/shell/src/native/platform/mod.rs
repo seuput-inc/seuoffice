@@ -24,7 +24,7 @@ use std::cell::Cell;
 
 use serde_json::Value;
 use tauri::webview::PlatformWebview;
-use tauri::{AppHandle, Webview, Window};
+use tauri::{AppHandle, Url, Webview, Window};
 
 use super::browser::BrowserIdentity;
 use super::page::{CaptureSpec, Done, EditCommand, KeyChord, PdfSpec, QuietSpec, Viewport};
@@ -53,10 +53,11 @@ pub(crate) use self::windows::Platform as Current;
 /// `didFailNavigation`, WebView2 `NavigationCompleted` with `IsSuccess == false`).
 pub(crate) trait Observe {
     /// True when `WebviewBuilder::on_navigation` fires for main-frame navigations only
-    /// (WebView2). On WKWebView it fires for every frame, so the adapter reports main-frame
-    /// admission itself, from its chained navigation delegate, with
-    /// `BrowserIdentity::observe_navigation_allowed` after the shell policy said yes and
-    /// `observe_navigation_refused` after it said no.
+    /// (WebView2). The hook then admits main-frame navigations until the adapter says it
+    /// admits them itself ([`Observe::hook_allowed`]). On WKWebView it fires for every frame,
+    /// so the adapter reports main-frame admission itself, from its chained navigation
+    /// delegate, with `BrowserIdentity::observe_navigation_allowed` after the shell policy
+    /// said yes and `observe_navigation_refused` after it said no.
     const NAVIGATION_HOOK_IS_MAIN_FRAME: bool;
 
     /// True when the adapter reports the outcome of every load itself (`observe_load` for
@@ -73,6 +74,11 @@ pub(crate) trait Observe {
     /// `didCommitNavigation`-independent failure and termination callbacks. Windows registers
     /// `NavigationCompleted`, `ProcessFailed`, `SourceChanged` and the controller focus events.
     fn attach(platform: &PlatformWebview, browser: BrowserIdentity) -> Result<(), String>;
+
+    /// The hook allowed a main-frame navigation of a browser whose adapter admits navigations
+    /// itself (`BrowserIdentity::observe_adapter_admits`). The adapter's start handler runs
+    /// next, on the same thread, and admits it unless it is a redirect.
+    fn hook_allowed(_url: &Url) {}
 }
 
 /// The typed replacement of the CDP surface. Every operation completes `done` exactly once, on

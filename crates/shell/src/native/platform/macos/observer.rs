@@ -269,6 +269,22 @@ fn describe(action: &WKNavigationAction) -> (bool, Option<Url>) {
     }
 }
 
+/// Whether WebKit asks about a server redirect of the provisional navigation rather than a new
+/// navigation. Only the SPI `-[WKNavigationAction _isRedirect]` says so; without it every
+/// decision counts as new.
+fn is_redirect(action: &WKNavigationAction) -> bool {
+    // SAFETY: `respondsToSelector:` is understood by every object; `_isRedirect` is a BOOL
+    // getter without arguments where it exists.
+    unsafe {
+        let responds: bool = msg_send![action, respondsToSelector: sel!(_isRedirect)];
+        if !responds {
+            return false;
+        }
+        let redirect: bool = msg_send![action, _isRedirect];
+        redirect
+    }
+}
+
 /// Report a main-frame decision to the browser: `Allow` admits the navigation (which revokes
 /// the current document) and may still refuse it; `Cancel` is a refusal.
 fn admit(
@@ -305,11 +321,14 @@ impl Decision {
         } = self;
         let chain = delegate.ivars();
         let (main_frame, url) = describe(&action);
+        // A redirect stays the navigation it redirects: the policy judges its URL, and a
+        // refusal fails that navigation, but nothing new is admitted.
+        let admits = main_frame && !is_redirect(&action);
         let browser = delegate.browser();
         let (Some(browser), Some(wry), true) = (browser.clone(), chain.wry.load(), open) else {
             let refused = WKNavigationActionPolicy::Cancel;
             let policy = match &browser {
-                Some(browser) => admit(browser, main_frame, url.as_ref(), refused),
+                Some(browser) => admit(browser, admits, url.as_ref(), refused),
                 None => refused,
             };
             handler.call((policy, NonNull::from(&*preferences)));
@@ -321,7 +340,7 @@ impl Decision {
         }
         let reply: RcBlock<dyn Fn(WKNavigationActionPolicy)> =
             RcBlock::new(move |policy: WKNavigationActionPolicy| {
-                let policy = admit(&browser, main_frame, url.as_ref(), policy);
+                let policy = admit(&browser, admits, url.as_ref(), policy);
                 handler.call((policy, NonNull::from(&*preferences)));
             });
         // SAFETY: `respondsToSelector:` is understood by every object; wry's delegate gets the
