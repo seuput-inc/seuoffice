@@ -114,6 +114,8 @@ export async function independentText(path) {
       return zipXmlText(path, /^Contents\/section\d+\.xml$/)
     case 'hwp':
       return hwpBinaryText(readFileSync(path))
+    case 'epub':
+      return zipXmlText(path, /\.x?html?$/)
     case 'xmind': {
       const parts = await zipParts(path, /^content\.json$/)
       if (parts.length === 0) throw new Error('no content.json in the mind map')
