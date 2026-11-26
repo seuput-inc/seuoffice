@@ -9487,6 +9487,7 @@ dependencies = [
  "base64 0.22.1",
  "calamine",
  "cfb 0.15.0",
+ "flate2",
  "ironcalc",
  "quick-xml 0.38.4",
  "roxmltree 0.21.2",
