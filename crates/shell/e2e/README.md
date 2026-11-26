@@ -30,22 +30,26 @@ run.log}`; the checker reads exactly those. Every scenario edits its own copy of
   document. Every other `query` is a read the checker asserts on.
 - Reads, per editor: docs and markdown `.ProseMirror` text; sheets and PDF
   `window.__seuofficeControl` (`selection` / `goto`, the CLI's hook); slides the text editor
-  overlay `.slide-text-editor` after Tab and Enter; HTML the CodeMirror source pane; mind map the
   `me-tpc` topics; HWP the studio frame's `ieum-agent` plugin `findText`. The draw.io editor is a
-  cross-origin frame, so its label is only checked on disk.
+  cross-origin frame: the page asks it for its XML with draw.io's own embed `export` message, the
+  one the diagram app uses, and the label is checked there and on disk.
 - Saved files are checked on disk twice: a plain zip/XML/OLE reader in `ci/e2e-disk.mjs`, and the
   repo's own parser (`@seuoffice/file-parse` through the wasm engine, run under tsx). Disagreement
   is a FAIL; a parser that cannot run is named in the evidence.
 
 ## Co-editing
 
-The desktop app has no co-editing. The editors reach a session only through `window.seuCollab`,
-which `packages/web-platform/src/collab-page.ts` installs for the web build; no source of
-`apps/shell`, `crates/shell` or any app's `main`/`preload` mentions it (the checker re-scans this
-on every run and FAILs if that changes, asking for a desktop scenario). The evidence for the item
-is the web tests: `apps/web/tests/collab-*.spec.ts`, `packages/collab/tests`,
-`packages/embed/tests/collab*.test.ts` and `packages/web-platform/tests/collab-*.test.ts`, run by
-the `web` job of `.github/workflows/seuoffice.yml`.
+Co-editing is a feature of the web bundle. The Electron desktop app the first release replaces
+had none, and the editors reach a session only through `window.seuCollab`, which
+`packages/web-platform/src/collab-page.ts` installs for the web build; no source of `apps/shell`,
+`crates/shell` or any app's `main`/`preload` mentions it. The checker re-scans this on every full
+run and FAILs if that changes, asking for a desktop scenario. Its evidence is the `web` job of
+`.github/workflows/seuoffice.yml` on the same commit (`apps/web/tests/collab-*.spec.ts`,
+`packages/collab/tests`, `packages/embed/tests/collab*.test.ts`,
+`packages/web-platform/tests/collab-*.test.ts`): the job looks it up with `gh` and hands it to the
+checker (`--web-job`), which FAILs when that job did not run on the commit or did not pass. A run
+narrowed with `scenarios` leaves this check out. The verdict runs with `--strict`, so a check
+left UNVERIFIED fails too.
 
 ## Adding a scenario
 

@@ -1,0 +1,53 @@
+{
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/slides-quit.pptx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-blur",
+      "js": "(() => { document.activeElement?.blur?.(); return document.activeElement === document.body })()"
+    },
+    {
+      "op": "type",
+      "text": "\t"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "type",
+      "text": "\n"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "type",
+      "text": "SEU-E2E-quit-slides\u001b"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "shortcut",
+      "name": "quit"
+    },
+    {
+      "op": "dialog",
+      "answer": "save"
+    }
+  ]
+}

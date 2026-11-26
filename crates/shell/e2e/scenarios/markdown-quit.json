@@ -1,0 +1,41 @@
+{
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/markdown-quit.md"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-focus",
+      "js": "(() => { const e = document.querySelector('.ProseMirror'); if (!e || e.textContent.length === 0) return false; e.focus(); return true })()"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "type",
+      "text": "SEU-E2E-quit-markdown"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "shortcut",
+      "name": "quit"
+    },
+    {
+      "op": "dialog",
+      "answer": "save"
+    }
+  ]
+}

@@ -343,28 +343,6 @@ describe('what is UNVERIFIED, not PASS', () => {
     expect(exitCodeOf(rows)).toBe(0)
     expect(exitCodeOf(rows, true)).toBe(2)
   })
-
-  it('a reader that does not exist', async () => {
-    layout('diagram-edit', {
-      steps: [{ op: 'open', path: 'x' }],
-      records: [ok(0, 'open')],
-      files: {
-        'diagram.drawio':
-          '<mxfile><diagram><mxGraphModel><root><mxCell value="SEU-E2E-diagram"/></root></mxGraphModel></diagram></mxfile>',
-      },
-      shots: { 'diagram-after.png': png(300, 300, 9) },
-    })
-    const rows = await runChecks({
-      root,
-      scenarios: ['diagram-edit'],
-      io: { ...realIo, engineText: engineFinds('SEU-E2E-diagram') },
-      repoRoot: root,
-    })
-    const byId = rowsOf(rows)
-    expect(byId['diagram-edit/unverified'].status).toBe('UNVERIFIED')
-    expect(byId['diagram-edit/unverified'].evidence).toMatch(/cross-origin/)
-    expect(byId['diagram-edit/disk:diagram.drawio'].status).toBe('PASS')
-  })
 })
 
 describe('numbers and values inside a query', () => {
@@ -423,38 +401,48 @@ describe('numbers and values inside a query', () => {
 })
 
 describe('co-editing', () => {
-  it('is UNVERIFIED with the web tests as evidence when only the web platform installs it', () => {
-    const write = (file, text) => {
-      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
-      fs.writeFileSync(path.join(root, file), text)
-    }
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
+    fs.writeFileSync(path.join(root, file), text)
+  }
+  const webOnly = () => {
     write('packages/web-platform/src/collab-page.ts', 'window.seuCollab = {}')
     write('apps/shell/src/main/index.ts', 'export {}')
     write('apps/web/tests/collab-docs.spec.ts', '')
     write('packages/collab/tests/server.test.ts', '')
-    const result = coeditCheck(root)
-    expect(result.status).toBe('UNVERIFIED')
-    expect(result.evidence).toMatch(/web-only.*apps\/web\/tests\/collab-\*\.spec\.ts \(1 files\)/)
+  }
+
+  it('passes for a web-bundle feature when the web job passed on the commit', () => {
+    webOnly()
+    const result = coeditCheck(root, { sha: 'abc', run: 7, conclusion: 'success' })
+    expect(result.status).toBe('PASS')
+    expect(result.evidence).toMatch(/web-bundle feature.*seuoffice run 7 passed on abc/)
+    expect(result.evidence).toMatch(/apps\/web\/tests\/collab-\*\.spec\.ts \(1 files\)/)
   })
 
-  it('FAILs when a desktop source reaches the session', () => {
-    fs.mkdirSync(path.join(root, 'apps/docs/src/preload'), { recursive: true })
-    fs.writeFileSync(
-      path.join(root, 'apps/docs/src/preload/index.ts'),
-      "import '@seuoffice/collab/client'",
-    )
-    fs.mkdirSync(path.join(root, 'packages/web-platform/src'), { recursive: true })
-    fs.writeFileSync(
-      path.join(root, 'packages/web-platform/src/collab-page.ts'),
-      'window.seuCollab = {}',
-    )
-    expect(coeditCheck(root).status).toBe('FAIL')
+  it('FAILs when the web job did not run on the commit, or did not pass', () => {
+    webOnly()
+    expect(coeditCheck(root, null).status).toBe('FAIL')
+    expect(coeditCheck(root, null).evidence).toMatch(/run it on the same commit first/)
+    const failed = coeditCheck(root, { sha: 'abc', run: 7, conclusion: 'failure' })
+    expect(failed.status).toBe('FAIL')
+    expect(failed.evidence).toMatch(/ended failure/)
+  })
+
+  it('FAILs when a desktop source reaches the session, whatever the web job did', () => {
+    write('apps/docs/src/preload/index.ts', "import '@seuoffice/collab/client'")
+    write('packages/web-platform/src/collab-page.ts', 'window.seuCollab = {}')
+    expect(coeditCheck(root, { sha: 'abc', run: 7, conclusion: 'success' }).status).toBe('FAIL')
   })
 
   it('holds for this repository', () => {
-    const result = coeditCheck(path.resolve(import.meta.dirname, '../../..'))
+    const result = coeditCheck(path.resolve(import.meta.dirname, '../../..'), {
+      sha: 'abc',
+      run: 7,
+      conclusion: 'success',
+    })
     expect(result.evidence).not.toMatch(/reference co-editing/)
-    expect(result.status).toBe('UNVERIFIED')
+    expect(result.status).toBe('PASS')
   })
 })
 

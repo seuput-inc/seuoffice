@@ -64,6 +64,24 @@
       "op": "query",
       "as": "hwp-after",
       "js": "(async () => { const s = document.querySelector('.hwp-editor-host iframe')?.contentWindow?.rhwpStudio; if (!s) return null; await s.plugins.load('ieum-agent'); const r = await s.plugins.invoke('ieum-agent', 'findText', ['SEU-E2E-hwpx']); return { count: r.count } })()"
+    },
+    {
+      "op": "exportPdf",
+      "path": "${WORK}/hwpx-export.pdf"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "query",
+      "as": "export-status",
+      "js": "document.body.innerText.split('\\n').filter((line) => /export.*fail|fail.*export/i.test(line)).slice(0, 3).join(' | ')"
+    },
+    {
+      "op": "query",
+      "as": "export-tab",
+      "js": "location.href"
     }
   ]
 }
