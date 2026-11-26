@@ -1,0 +1,61 @@
+{
+  "os": "Windows",
+  "printTo": "docs-printed.pdf",
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/docs.docx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "type",
+      "text": "SEU-E2E-print"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "shortcut",
+      "name": "print"
+    },
+    {
+      "op": "wait",
+      "ms": 4000
+    },
+    {
+      "op": "query",
+      "as": "prep-system-dialog",
+      "js": "(() => { const select = document.querySelector('.print-dialog select.print-select'); if (!select) return { open: false }; const last = select.options.length - 1; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, select.options[last].value); select.dispatchEvent(new Event('change', { bubbles: true })); return { open: true, chosen: select.selectedIndex === last, label: select.options[last].text } })()"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "query",
+      "as": "print-preview",
+      "js": "(() => ({ open: Boolean(document.querySelector('.print-dialog')), device: document.querySelector('.print-dialog select.print-select')?.selectedIndex ?? null, last: (document.querySelector('.print-dialog select.print-select')?.options.length ?? 0) - 1, ready: document.querySelector('.print-dialog button.primary')?.disabled === false }))()"
+    },
+    {
+      "op": "click",
+      "selector": ".print-dialog button.primary"
+    },
+    {
+      "op": "wait",
+      "ms": 45000
+    },
+    {
+      "op": "query",
+      "as": "print-after",
+      "js": "({ previewOpen: Boolean(document.querySelector('.print-dialog')), errors: window.__e2eErrors || [] })"
+    }
+  ]
+}

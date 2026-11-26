@@ -896,11 +896,22 @@ jobs:
           for file in e2e/scenarios/*.json; do
             name=$(basename "$file" .json)
             case ",$list," in *",all,"*|*",$name,"*) ;; *) echo "skip $name"; continue ;; esac
+            field() { node -p "JSON.parse(require('fs').readFileSync('$file', 'utf8')).$1 ?? ''"; }
+            os=$(field os)
+            if [ -n "$os" ] && [ "$os" != "$RUNNER_OS" ]; then echo "skip $name: it is a $os scenario"; continue; fi
             dir="$root/$name"
             mkdir -p "$dir/out" "$dir/work" "$dir/userdata"
             cp -R "$fixtures/." "$dir/work/"
             : > "$dir/userdata/.seuoffice-e2e-profile"
             node e2e/render-scenario.mjs "$file" "$dir/scenario.json" "$fixtures" "$dir/work"
+            # printTo: the system print dialog this scenario opens is driven from outside the
+            # app, as a person would, and prints to that file of the work folder
+            print_to=$(field printTo)
+            driver=
+            if [ -n "$print_to" ]; then
+              pwsh -NoProfile -File e2e/print-to-pdf.ps1 -Out "$dir/work/$print_to" -Log "$dir/out/print-driver.log" &
+              driver=$!
+            fi
             set +e
             SEUOFFICE_USER_DATA="$dir/userdata" SEUOFFICE_E2E_FIXTURES="$fixtures" SEUOFFICE_E2E_WORK="$dir/work" \
               SEUOFFICE_SHELL_TRACE=1 \
@@ -910,6 +921,10 @@ jobs:
             echo "$status" > "$dir/exit-code.txt"
             echo "$name exit $status" | tee -a "$root/exit-codes.txt"
             tail -n 15 "$dir/run.log" || true
+            if [ -n "$driver" ]; then
+              wait "$driver" || echo "::warning::$name: the print dialog driver failed"
+              cat "$dir/out/print-driver.log" || true
+            fi
             # the next scenario starts from no app at all
             if [ "$RUNNER_OS" = Windows ]; then taskkill //F //T //IM SeuOffice.exe > /dev/null 2>&1 || true; else pkill -x SeuOffice || true; fi
             # WebView2's helpers can hold the profile's files a moment after the app is gone;
@@ -939,7 +954,7 @@ jobs:
           fi
           cat "$root/web-job.json"
           # --strict: a check left UNVERIFIED fails the G3 verdict too
-          node ci/e2e-check.mjs --root "$root" --scenarios e2e/scenarios --only "${SCENARIOS:-all}" --web-job "$root/web-job.json" --strict --json "$root/report.json" --markdown "$root/report.md" | tee "$root/report.txt"
+          node ci/e2e-check.mjs --root "$root" --scenarios e2e/scenarios --only "${SCENARIOS:-all}" --os "$RUNNER_OS" --web-job "$root/web-job.json" --strict --json "$root/report.json" --markdown "$root/report.md" | tee "$root/report.txt"
           status=${PIPESTATUS[0]}
           { echo "### Real-app tests on $RUNNER_OS"; cat "$root/report.md"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

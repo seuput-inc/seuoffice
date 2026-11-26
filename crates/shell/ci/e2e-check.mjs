@@ -18,8 +18,8 @@
 // Exit status: 1 when anything FAILs (a missing step included), 0 otherwise; 2 when only
 // UNVERIFIED lines are left and --strict is given.
 //
-//   node e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--json out.json]
-//                      [--markdown out.md] [--web-job web.json] [--strict]
+//   node e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--os macOS|Windows]
+//                      [--json out.json] [--markdown out.md] [--web-job web.json] [--strict]
 //
 // --web-job names a JSON file `{ sha, run, conclusion }`: the web job of the seuoffice
 // workflow on this commit, which the co-editing check asks for (null JSON: none ran).
@@ -122,6 +122,60 @@ export const CHECKS = [
       `SEU-E2E-quit-${kind}`,
     ),
   ),
+
+  // Print (gate doc, G3). macOS: the print command reaches the system print panel, which the
+  // run closes with its Cancel button; the document stays as it was and takes input, and the
+  // print path's PDF (the page's own Save As) carries the text. Windows: the real system dialog
+  // prints to "Microsoft Print to PDF", driven from outside the app (e2e/print-to-pdf.ps1).
+  query('docs-print-mac', 'print-preview', 'the print command opens the print preview', {
+    path: 'ready',
+    equals: true,
+  }),
+  {
+    scenario: 'docs-print-mac',
+    kind: 'printPanel',
+    title: 'printing shows the system print panel, and its Cancel closes it',
+  },
+  query('docs-print-mac', 'print-after-cancel', 'a cancelled print leaves the document unchanged', {
+    path: 'same',
+    equals: true,
+  }),
+  query('docs-print-mac', 'print-usable', 'the document takes input after the cancelled print', {
+    path: 'text',
+    contains: 'SEU-E2E-print-after',
+  }),
+  {
+    scenario: 'docs-print-mac',
+    kind: 'pdf',
+    file: 'docs-print.pdf',
+    title: 'the print path writes a PDF of at least one page',
+    minPages: 1,
+  },
+  {
+    scenario: 'docs-print-mac',
+    kind: 'pdfText',
+    file: 'docs-print.pdf',
+    title: "the print path's PDF carries the text",
+    contains: 'SEU-E2E-print-after',
+  },
+  query('docs-print-win', 'print-preview', 'the print preview offers the system dialog', {
+    path: 'ready',
+    equals: true,
+  }),
+  {
+    scenario: 'docs-print-win',
+    kind: 'pdf',
+    file: 'docs-printed.pdf',
+    title: 'the system dialog prints to Microsoft Print to PDF: a PDF of at least one page',
+    minPages: 1,
+  },
+  {
+    scenario: 'docs-print-win',
+    kind: 'pdfText',
+    file: 'docs-printed.pdf',
+    title: 'the printed PDF carries the text',
+    contains: 'SEU-E2E-print',
+  },
 
   typed('sheets-edit', 'sheets-before', 'SEU-E2E-sheets'),
   reopen('sheets-edit', 'sheets-after', 'SEU-E2E-sheets'),
@@ -590,6 +644,18 @@ function evalStepMs(run, check) {
 /** Whitespace does not count: the two sides lay the same words out in their own lines. */
 const compact = (text) => nfc(text).replace(/\s+/g, '')
 
+/** The print panel the macOS shell showed, as its e2e hook logged it to e2e-dialogs.jsonl. */
+function evalPrintPanel(run, io) {
+  const file = path.join(run.outDir, 'e2e-dialogs.jsonl')
+  if (!io.exists(file)) return fail('no e2e-dialogs.jsonl: the print panel was never reached')
+  const entry = parseJsonl(io.readText(file)).records.find((record) => record.dialog === 'print')
+  if (!entry) return fail('the dialog log has no print panel: the print never reached the shell')
+  if (!entry.shown?.sheet) return fail(`no sheet was attached to the window: ${asText(entry)}`)
+  if (entry.error) return fail(`the panel's answer did not fit: ${entry.error}`)
+  if (entry.answer !== 'cancel') return fail(`the panel was not answered: ${asText(entry)}`)
+  return pass(`${entry.shown.sheet} "${entry.shown.title ?? ''}" shown and cancelled`)
+}
+
 /**
  * The structure job against the Electron app's code path on the same PDF (`<dir>/<file>`, which
  * the workflow writes from e2e/ocr-baseline.mts): that path must have recovered every page
@@ -757,6 +823,8 @@ async function evaluate(run, check, io) {
       return evalStepMs(run, check)
     case 'ocrBaseline':
       return evalOcrBaseline(run, check, io)
+    case 'printPanel':
+      return evalPrintPanel(run, io)
     default:
       return fail(`unknown check kind ${check.kind}`)
   }
@@ -798,7 +866,7 @@ async function main(argv) {
   const root = option('--root')
   if (!root) {
     console.error(
-      'usage: e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--json out.json] [--markdown out.md] [--web-job web.json] [--strict]',
+      'usage: e2e-check.mjs --root <dir> [--scenarios <dir>] [--only a,b] [--os macOS|Windows] [--json out.json] [--markdown out.md] [--web-job web.json] [--strict]',
     )
     return 64
   }
@@ -809,9 +877,15 @@ async function main(argv) {
     ?.split(',')
     .map((name) => name.trim())
     .filter(Boolean)
+  // a scenario with an `os` runs on that runner OS only, so it is not missed on the other
+  const os = option('--os')
   const all = fs
     .readdirSync(scenariosDir)
     .filter((file) => file.endsWith('.json'))
+    .filter((file) => {
+      const scenarioOs = JSON.parse(fs.readFileSync(path.join(scenariosDir, file), 'utf8')).os
+      return !os || !scenarioOs || scenarioOs === os
+    })
     .map((file) => file.slice(0, -5))
     .sort()
   const scenarios = only && !only.includes('all') ? all.filter((name) => only.includes(name)) : all
