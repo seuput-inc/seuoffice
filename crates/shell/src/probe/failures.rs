@@ -37,6 +37,17 @@ fn serve() -> Result<u16, String> {
     Ok(port)
 }
 
+/// A loopback port nothing listens on: one the OS handed out and that was closed again. (Port
+/// 9 is on both engines' restricted-port lists, a different refusal: WebView2 committed an
+/// error page, WKWebView a blank page that loaded.)
+fn refused_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|error| error.to_string())
+}
+
 fn answer(mut stream: TcpStream) {
     let mut buffer = [0u8; 2048];
     let read = stream.read(&mut buffer).unwrap_or(0);
@@ -147,7 +158,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         ctx,
         &opened,
         "connection-refused",
-        "http://127.0.0.1:9/",
+        &format!("http://127.0.0.1:{}/", refused_port()?),
         1500,
     );
     step(
