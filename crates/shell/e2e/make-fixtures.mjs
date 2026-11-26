@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Builds the fixture folder of the real-app tests (gate=e2e): small documents the repo already
 // carries, copied under the names the scenarios use, plus the few the repo has no small copy of
-// (a large workbook, a multi-page PDF, a mind map, a Markdown and an HTML file).
+// (a large workbook, a multi-page PDF, a mind map, a Markdown and an HTML file, an EPUB book).
 //
 //   node crates/shell/e2e/make-fixtures.mjs <dest>
 //
@@ -110,6 +110,30 @@ export async function mindMap() {
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
 }
 
+/** An EPUB 3 book of one chapter with one paragraph, the smallest the editor opens. */
+export async function book() {
+  const zip = new JSZip()
+  // the mimetype entry comes first and is stored, as the format requires
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' })
+  zip.file(
+    'META-INF/container.xml',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>\n',
+  )
+  zip.file(
+    'OEBPS/content.opf',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:5e00ff1c-e2e0-4000-8000-000000000001</dc:identifier><dc:title>SeuOffice e2e</dc:title><dc:language>en</dc:language><meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/></spine></package>\n',
+  )
+  zip.file(
+    'OEBPS/nav.xhtml',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="one.xhtml">One</a></li></ol></nav></body></html>\n',
+  )
+  zip.file(
+    'OEBPS/one.xhtml',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body><h1>SeuOffice e2e</h1><p>A paragraph the test types into.</p></body></html>\n',
+  )
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+}
+
 export async function makeFixtures(dest) {
   mkdirSync(dest, { recursive: true })
   const made = []
@@ -128,6 +152,7 @@ export async function makeFixtures(dest) {
   put('markdown-quit.md', MARKDOWN)
   put('html.html', HTML)
   put('html-quit.html', HTML)
+  put('epub.epub', await book())
   return made.map((name) => `${name} (${statSync(join(dest, name)).size} bytes)`)
 }
 

@@ -274,6 +274,11 @@ export const CHECKS = [
   ...exported('diagram-edit', 'diagram-export.pdf', 'diagram export', 'SEU-E2E-diagram'),
   screenshot('diagram-edit', 'diagram-after', 'the window shows the diagram'),
 
+  typed('epub-edit', 'epub-before', 'SEU-E2E-epub'),
+  reopen('epub-edit', 'epub-after', 'SEU-E2E-epub'),
+  disk('epub-edit', 'epub.epub', 'the saved .epub chapter holds the text', 'SEU-E2E-epub'),
+  screenshot('epub-edit', 'epub-after', 'the window shows the book'),
+
   query('pdf-view', 'pdf-pages', 'the PDF viewer reports 5 pages', {
     path: 'error.detail.valid_range',
     equals: '1-5',
