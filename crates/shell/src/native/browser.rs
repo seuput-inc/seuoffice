@@ -116,6 +116,9 @@ struct BrowserLive {
     url: Option<Url>,
     doc: DocSlot,
     attached: bool,
+    /// The adapter's own start handler admits main-frame navigations the hook allowed, and
+    /// knows a redirect from a new navigation (Windows, once its observers are attached).
+    adapter_admits: bool,
     initial_loaded: bool,
     /// The request policy is enforced by the OS webview (true from the start without one).
     policy_ready: bool,
@@ -301,6 +304,17 @@ impl BrowserIdentity {
         self.core.navigation_refused(url);
     }
 
+    /// From now on the adapter admits the main-frame navigations the hook allows (see
+    /// `tauri_public::on_navigation`).
+    #[cfg(windows)]
+    pub(crate) fn observe_adapter_admits(&self) {
+        self.core.lock().adapter_admits = true;
+    }
+
+    pub(crate) fn adapter_admits(&self) -> bool {
+        self.core.lock().adapter_admits
+    }
+
     pub(crate) fn observe_commit(&self, url: &Url) {
         self.core.commit(url);
     }
@@ -382,6 +396,7 @@ impl BrowserCore {
                 url: None,
                 doc: DocSlot::None,
                 attached: false,
+                adapter_admits: false,
                 initial_loaded: false,
                 policy_ready: config_without_policy,
                 held_navigation: None,

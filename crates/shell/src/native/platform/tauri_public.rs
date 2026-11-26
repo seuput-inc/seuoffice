@@ -58,10 +58,15 @@ pub(crate) fn on_navigation(browser: &BrowserIdentity, url: &Url) -> bool {
             return false;
         }
     }
-    if Current::NAVIGATION_HOOK_IS_MAIN_FRAME {
-        browser.observe_navigation_allowed(url)
-    } else {
+    if !Current::NAVIGATION_HOOK_IS_MAIN_FRAME {
+        return true;
+    }
+    // The hook cannot tell a redirect from a new navigation; an adapter that can admits it.
+    if browser.adapter_admits() {
+        Current::hook_allowed(url);
         true
+    } else {
+        browser.observe_navigation_allowed(url)
     }
 }
 

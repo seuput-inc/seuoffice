@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -61,9 +61,34 @@ impl Tracked {
         }
     }
 
+    /// A `NavigationStarting` after the hook. A redirect stays the navigation it redirects
+    /// (WebView2 keeps its id), so it is neither admitted nor tracked anew: a refused redirect
+    /// ends that navigation, and its outcome is still reported. Anything else the hook did not
+    /// cancel is admitted. Returns whether the navigation must be cancelled now.
+    fn starting(
+        &self,
+        id: u64,
+        cancelled: bool,
+        redirected: bool,
+        admit: impl FnOnce() -> bool,
+    ) -> bool {
+        if redirected {
+            return false;
+        }
+        let refused = !cancelled && !admit();
+        self.started(id, cancelled || refused);
+        refused
+    }
+
     fn reports(&self, id: u64) -> bool {
         self.cancelled.get() != Some(id) && self.latest.get().is_none_or(|latest| latest == id)
     }
+}
+
+thread_local! {
+    /// The main-frame URL the hook allowed, from wry's `NavigationStarting` handler to this
+    /// adapter's, which runs next for the same event.
+    static HOOK_ALLOWED: RefCell<Option<Url>> = const { RefCell::new(None) };
 }
 
 fn describe(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
@@ -203,6 +228,8 @@ impl Observe for Platform {
 
     /// The document commit is wry's `ContentLoading`, reported by `tauri_public` as `Started`;
     /// registering a second `ContentLoading` handler here would commit every document twice.
+    /// Once attached, this adapter admits main-frame navigations from its own
+    /// `NavigationStarting` handler, which runs after wry's and sees `IsRedirected`.
     fn attach(platform: &PlatformWebview, browser: BrowserIdentity) -> Result<(), String> {
         let controller = platform.controller();
         // SAFETY: called on the UI thread, inside `Webview::with_webview`; every COM call below
@@ -214,30 +241,41 @@ impl Observe for Platform {
         let tracked = Rc::new(Tracked::default());
 
         let started = tracked.clone();
+        let admitting = browser.clone();
         let label = browser.label().to_owned();
         let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else {
                 return Ok(());
             };
-            let (mut id, mut cancelled) = (0u64, BOOL::default());
+            let allowed = HOOK_ALLOWED.with(|slot| slot.borrow_mut().take());
+            let (mut id, mut cancelled, mut redirected) = (0u64, BOOL::default(), BOOL::default());
             // SAFETY: `args` is live for this callback.
             unsafe {
                 args.NavigationId(&mut id)?;
                 // wry's handler ran first and cancels what the shell policy refused.
                 args.Cancel(&mut cancelled)?;
+                args.IsRedirected(&mut redirected)?;
             }
             crate::trace::trace!(
                 "nav",
-                "'{label}': navigation {id} starting (cancelled: {})",
-                cancelled.as_bool()
+                "'{label}': navigation {id} starting (cancelled: {}, redirected: {})",
+                cancelled.as_bool(),
+                redirected.as_bool()
             );
-            started.started(id, cancelled.as_bool());
+            let refused = started.starting(id, cancelled.as_bool(), redirected.as_bool(), || {
+                allowed.is_none_or(|url| admitting.observe_navigation_allowed(&url))
+            });
+            if refused {
+                // SAFETY: as above.
+                unsafe { args.SetCancel(true)? };
+            }
             Ok(())
         }));
         // SAFETY: as above; `token` is written once per call.
         registered("NavigationStarting", unsafe {
             core.add_NavigationStarting(&handler, &mut token)
         })?;
+        browser.observe_adapter_admits();
 
         let identity = browser.clone();
         let completed = tracked;
@@ -400,6 +438,10 @@ impl Observe for Platform {
 
         Ok(())
     }
+
+    fn hook_allowed(url: &Url) {
+        HOOK_ALLOWED.with(|slot| *slot.borrow_mut() = Some(url.clone()));
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +470,36 @@ mod tests {
             "a navigation the policy cancelled has no outcome"
         );
         assert!(tracked.reports(2));
+    }
+
+    #[test]
+    fn a_redirect_stays_its_navigation_and_anything_else_is_admitted() {
+        let tracked = Tracked::default();
+        assert!(!tracked.starting(1, false, false, || true));
+        assert!(tracked.reports(1));
+
+        let admitted = Cell::new(false);
+        let redirect = tracked.starting(1, false, true, || {
+            admitted.set(true);
+            true
+        });
+        assert!(
+            !redirect && !admitted.get(),
+            "a redirect is not admitted again"
+        );
+        assert!(!tracked.starting(1, true, true, || true));
+        assert!(
+            tracked.reports(1),
+            "a refused redirect ends its navigation, whose outcome is reported"
+        );
+
+        assert!(
+            tracked.starting(2, false, false, || false),
+            "the browser refused it"
+        );
+        assert!(!tracked.reports(2));
+        assert!(!tracked.starting(3, true, false, || unreachable!()));
+        assert!(!tracked.reports(3), "the hook cancelled it");
     }
 
     #[test]
