@@ -99,14 +99,15 @@ impl Drop for DocumentEvaluation {
 }
 
 /// The script the webview runs: the bridge check first, then the source as an expression
-/// whose value (awaited when it is a promise) is the result.
+/// whose value (awaited when it is a promise) is the result. The check is awaited: a document
+/// still reading its registration answers once it has it.
 ///
 /// The source is embedded, never passed through `eval` or `Function`: the shell's pages carry
 /// a CSP without `unsafe-eval`, which an `eval` in the page's world would hit. It is therefore
 /// one expression; several statements go in an IIFE.
 pub(crate) fn wrap_script(document: DocumentId, source: &str) -> String {
     format!(
-        "(async()=>{{if(!window.__seuofficeCheck?.({}))throw new Error(\"{STALE_MARKER}\");\
+        "(async()=>{{if(!(await window.__seuofficeCheck?.({})))throw new Error(\"{STALE_MARKER}\");\
          return await (\n{source}\n);}})()",
         document.get()
     )

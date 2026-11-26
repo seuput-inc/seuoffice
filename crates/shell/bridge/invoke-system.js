@@ -141,7 +141,7 @@
   const startRegistration = () => {
     const current = { nonce: freshNonce(), document: undefined, bridge: undefined }
     state = current
-    return new NativePromise((resolve, reject) => {
+    const registered = new NativePromise((resolve, reject) => {
       if (window.location.protocol === 'about:') {
         reject(new NativeError(UNAVAILABLE))
         return
@@ -171,6 +171,9 @@
       // after every initialization script of this document has run
       later(attempt, 0)
     })
+    // the document check of an evaluation that came before the answer waits for it
+    current.registered = registered
+    return registered
   }
 
   /** `ipc_render_ready`: loaded, fonts ready, one macrotask (no requestAnimationFrame). */
@@ -281,7 +284,18 @@
   }
 
   const define = (name, value) => Object.defineProperty(window, name, { value })
-  define('__seuofficeCheck', (id) => state.document !== undefined && id === state.document)
+  // Rust reports a document registered when it accepts `ipc_register`, before the page reads
+  // the answer: a check in that gap waits for the answer instead of calling the document stale.
+  define('__seuofficeCheck', (id) => {
+    const current = state
+    if (current.document !== undefined) return id === current.document
+    if (!current.registered) return false
+    return then(
+      current.registered,
+      (done) => done === state && id === done.document,
+      () => false,
+    )
+  })
   define('__seuofficeWake', (id) => {
     if (state.document !== undefined && id === state.document) pull(state)
   })

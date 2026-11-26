@@ -141,6 +141,26 @@ function setup({
 const nonceOf = (request) => request.headers.get('x-seuoffice-doc')
 const commands = (requests) => requests.map((request) => request.url.split('/').pop())
 
+it('waits for its registration answer before checking the document id', async () => {
+  const held = Promise.withResolvers()
+  const { window, requests } = setup({
+    route: {
+      fetch: (url) =>
+        url.endsWith('ipc_register')
+          ? held.promise.then(() => answer({ document: 11, bridge: 'preload' }))
+          : undefined,
+    },
+  })
+  await vi.waitFor(() => expect(commands(requests)).toContain('ipc_register'))
+  // Rust has accepted the registration and an evaluation of document 11 runs now
+  const current = window.__seuofficeCheck(11)
+  const other = window.__seuofficeCheck(12)
+  held.resolve()
+  expect(await current).toBe(true)
+  expect(await other).toBe(false)
+  expect(window.__seuofficeCheck(11)).toBe(true)
+})
+
 it('does nothing in a subframe, whose nonce would revoke the top document', async () => {
   const { requests } = setup({ subframe: true })
   await new Promise((resolve) => setTimeout(resolve, 50))
