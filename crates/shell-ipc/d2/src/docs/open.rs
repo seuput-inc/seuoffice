@@ -203,6 +203,31 @@ fn read_pinned_source(
     cancel: &shell_contract::runtime::CancelToken,
 ) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
+    {
+        read_pinned_at(file, path, cancel)
+    }
+    // Windows' positional read moves the cursor as well, so it is put back
+    #[cfg(windows)]
+    {
+        use std::io::Seek;
+        let mut cursor = file;
+        let start = cursor
+            .stream_position()
+            .map_err(|error| super::fs_error(&error, "read", path).message)?;
+        let result = read_pinned_at(file, path, cancel);
+        cursor
+            .seek(std::io::SeekFrom::Start(start))
+            .map_err(|error| super::fs_error(&error, "read", path).message)?;
+        result
+    }
+}
+
+fn read_pinned_at(
+    file: &std::fs::File,
+    path: &str,
+    cancel: &shell_contract::runtime::CancelToken,
+) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
     use std::os::unix::fs::FileExt;
     #[cfg(windows)]
     use std::os::windows::fs::FileExt;
