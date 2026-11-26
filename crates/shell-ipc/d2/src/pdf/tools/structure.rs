@@ -1991,9 +1991,11 @@ mod tests {
         let HostCall::Save(_, dialog) = t.rt.script().calls.last().cloned().unwrap() else {
             panic!()
         };
+        // Electron's handler takes `basename` of node:path, which on Windows reads
+        // `a:` as a drive (apps/shell/src/main/pdf-structure/handlers.ts)
         assert_eq!(
             dialog.default_path.unwrap().file_name().unwrap(),
-            "a_b.epub"
+            if cfg!(windows) { "b.epub" } else { "a_b.epub" }
         );
         assert_eq!(
             j(&t.call("pdf:structure-convert", pdf, vec![req(&out)])),
