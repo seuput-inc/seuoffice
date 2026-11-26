@@ -25,7 +25,8 @@ documents.
   structure worker (`/pdf/structure-worker.js`) on `p3-scanned.pdf` and answers
   its OCR request by message with a fixed recognition (P3.4, decision 0041).
   `p3-scanned.pdf` is one 300×200 pt page covered by `pixel.png`, written with
-  pdf-lib for the probe; it is not shipped.
+  pdf-lib for the probe; it is not shipped, and `tools/asset-licenses.json`
+  records it because its checker reads every PDF outside test folders.
 
 ## Running
 
