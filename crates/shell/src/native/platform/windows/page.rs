@@ -127,10 +127,26 @@ impl PageDriver for Platform {
         });
     }
 
+    /// The same in-page detector as macOS (`page::quiet_body`), awaited through
+    /// `Runtime.evaluate`: WebView2's network events miss a request sent before they were
+    /// enabled and do not end the shell's own scheme requests.
     fn wait_quiet(webview: &Webview, spec: QuietSpec, done: Done<()>) {
-        let owner = webview.clone();
+        let script = format!(
+            "(async () => {{\n{}\n}})()",
+            crate::native::page::quiet_body(spec)
+        );
         on_core(webview, done, move |core, done| {
-            super::cdp::wait_quiet(&owner, Cdp::new(core), spec, done);
+            Cdp::new(core).evaluate(
+                script,
+                true,
+                Box::new(move |outcome| {
+                    done(match outcome {
+                        Ok(Value::String(state)) if state == "quiet" => Ok(()),
+                        Ok(_) => Err(PageError::Timeout),
+                        Err(error) => Err(error),
+                    })
+                }),
+            );
         });
     }
 
