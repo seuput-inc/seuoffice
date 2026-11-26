@@ -50,7 +50,8 @@ fn vault(rt: &Rt) -> PathBuf {
 }
 
 fn note(rt: &Rt, rel: &str, text: &str) -> String {
-    let path = vault(rt).join(rel);
+    // one component at a time, so the path has the separators the product answers with
+    let path = rel.split('/').fold(vault(rt), |path, part| path.join(part));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, text).unwrap();
     path.to_string_lossy().into_owned()
