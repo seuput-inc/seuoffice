@@ -25,9 +25,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED,
     COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
-    COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR,
+    COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
     COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
     COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED,
+    ICoreWebView2NavigationCompletedEventArgs2,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, FocusChangedEventHandler, NavigationCompletedEventHandler,
@@ -35,7 +36,7 @@ use webview2_com::{
     take_pwstr,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Interface, PWSTR};
 
 use super::Platform;
 use crate::native::browser::BrowserIdentity;
@@ -97,6 +98,33 @@ fn describe(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
         }
         _ => "the navigation failed",
     }
+}
+
+/// The load outcome a completed navigation reports, as Electron reports it, or `None` when
+/// Electron reports none.
+fn outcome(
+    success: bool,
+    status: COREWEBVIEW2_WEB_ERROR_STATUS,
+    http_status: i32,
+) -> Option<Result<(), LoadError>> {
+    if success {
+        return Some(Ok(()));
+    }
+    // WebView2 gives Chromium's ERR_ABORTED this status: the navigation was replaced or
+    // stopped. Electron emits no did-fail-load for ERR_ABORTED; the replacement reports its
+    // own load.
+    if status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED {
+        return None;
+    }
+    // An HTTP error status that no network error came with: WebView2 counts the navigation
+    // failed, Electron (whose browser client has no HTTP error pages) loaded.
+    if status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN && http_status >= 400 {
+        return Some(Ok(()));
+    }
+    Some(Err(LoadError {
+        code: Some(status.0),
+        description: describe(status).to_owned(),
+    }))
 }
 
 /// The failures that end the web content of the browser. A helper process (GPU, utility,
@@ -231,18 +259,17 @@ impl Observe for Platform {
             }
             let mut success = BOOL::default();
             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            let mut http_status = 0i32;
             // SAFETY: as above.
             unsafe {
                 args.IsSuccess(&mut success)?;
                 args.WebErrorStatus(&mut status)?;
+                if let Ok(args) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    args.HttpStatusCode(&mut http_status)?;
+                }
             }
-            if success.as_bool() {
-                identity.observe_load(Ok(()));
-            } else {
-                identity.observe_load(Err(LoadError {
-                    code: Some(status.0),
-                    description: describe(status).to_owned(),
-                }));
+            if let Some(outcome) = outcome(success.as_bool(), status, http_status) {
+                identity.observe_load(outcome);
             }
             Ok(())
         }));
@@ -401,6 +428,32 @@ mod tests {
             "a navigation the policy cancelled has no outcome"
         );
         assert!(tracked.reports(2));
+    }
+
+    #[test]
+    fn http_error_statuses_load_and_aborted_navigations_report_nothing_as_in_electron() {
+        let unknown = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        assert_eq!(outcome(true, unknown, 200), Some(Ok(())));
+        assert_eq!(outcome(false, unknown, 404), Some(Ok(())));
+        assert_eq!(outcome(false, unknown, 500), Some(Ok(())));
+        assert_eq!(
+            outcome(false, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, 0),
+            None
+        );
+        assert_eq!(
+            outcome(false, unknown, 0),
+            Some(Err(LoadError {
+                code: Some(0),
+                description: "the navigation failed".to_owned(),
+            }))
+        );
+        assert_eq!(
+            outcome(false, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT, 0),
+            Some(Err(LoadError {
+                code: Some(COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT.0),
+                description: "the connection could not be made".to_owned(),
+            }))
+        );
     }
 
     #[test]
