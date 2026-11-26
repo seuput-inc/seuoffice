@@ -94,6 +94,8 @@ macro_rules! install_hooks {
         let loading = $identity.clone();
         let reservation = $submission;
         let builder = $builder
+            // the quiet wait of page operations counts the page's requests from its start
+            .initialization_script(crate::native::page::INFLIGHT_TRACKER)
             .on_navigation(move |url| {
                 let _reservation = &reservation;
                 tauri_public::on_navigation(&navigating, url)

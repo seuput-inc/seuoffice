@@ -221,6 +221,110 @@ pub struct QuietSpec {
     pub timeout_ms: u32,
 }
 
+/// Installed at document start in every native browser: counts the page's fetch and XHR
+/// requests from start to answer, so the quiet wait sees a request already in flight when it
+/// is called. Resource Timing lists finished requests only (WKWebView), and WebView2's
+/// network events miss requests sent before the wait enabled them. The bridge's own transport
+/// (Tauri's `ipc` scheme and `seuoffice-ipc`) is not counted: its pulls would never let a page
+/// be quiet.
+pub(crate) const INFLIGHT_TRACKER: &str = r"(() => {
+  if (Object.prototype.hasOwnProperty.call(window, '__seuofficeInflight')) return
+  let pending = 0
+  const counted = (url) =>
+    !/^(ipc:|https?:\/\/ipc\.localhost\/|seuoffice-ipc:|https?:\/\/seuoffice-ipc\.localhost\/)/.test(
+      String(url),
+    )
+  const start = () => {
+    pending += 1
+    let ended = false
+    return () => {
+      if (!ended) {
+        ended = true
+        pending -= 1
+      }
+    }
+  }
+  const nativeFetch = window.fetch
+  if (typeof nativeFetch === 'function') {
+    window.fetch = function (input, init) {
+      const url = input && typeof input === 'object' && 'url' in input ? input.url : input
+      if (!counted(url)) return Reflect.apply(nativeFetch, this, arguments)
+      const end = start()
+      try {
+        const answer = Reflect.apply(nativeFetch, this, arguments)
+        answer.then(end, end)
+        return answer
+      } catch (error) {
+        end()
+        throw error
+      }
+    }
+  }
+  const proto = window.XMLHttpRequest && window.XMLHttpRequest.prototype
+  if (proto) {
+    const open = proto.open
+    const send = proto.send
+    const urls = new WeakMap()
+    proto.open = function (method, url) {
+      urls.set(this, url)
+      return Reflect.apply(open, this, arguments)
+    }
+    proto.send = function () {
+      if (counted(urls.get(this))) {
+        const end = start()
+        this.addEventListener('loadend', end, { once: true })
+        try {
+          return Reflect.apply(send, this, arguments)
+        } catch (error) {
+          end()
+          throw error
+        }
+      }
+      return Reflect.apply(send, this, arguments)
+    }
+  }
+  Object.defineProperty(window, '__seuofficeInflight', { value: () => pending })
+})()";
+
+/// The body of an async function that answers `'quiet'` once the page has loaded, its fonts
+/// are ready, no image is loading, no counted request is in flight and no resource finished
+/// for `quiet_ms`; `'timeout'` after `timeout_ms`. Both OSes run it.
+pub(crate) fn quiet_body(spec: QuietSpec) -> String {
+    format!(
+        r"const quiet = {quiet};
+const limit = {limit};
+let over = false;
+let last = performance.now();
+let observer = null;
+try {{
+  observer = new PerformanceObserver(() => {{ last = performance.now(); }});
+  observer.observe({{ type: 'resource' }});
+}} catch (_) {{}}
+const inflight = () => (typeof window.__seuofficeInflight === 'function' ? window.__seuofficeInflight() : 0);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const settled = (async () => {{
+  if (document.readyState !== 'complete') {{
+    await new Promise((resolve) => window.addEventListener('load', resolve, {{ once: true }}));
+  }}
+  try {{ await document.fonts.ready; }} catch (_) {{}}
+  last = performance.now();
+  while (!over) {{
+    const loading = inflight() > 0 || Array.from(document.images).some((image) => !image.complete);
+    if (loading) last = performance.now();
+    else if (performance.now() - last >= quiet) return 'quiet';
+    await pause(Math.max(10, Math.min(quiet / 4, 100)));
+  }}
+  return 'timeout';
+}})();
+const outcome = await Promise.race([settled, pause(limit).then(() => 'timeout')]);
+over = true;
+if (observer) observer.disconnect();
+return outcome;",
+        quiet = spec.quiet_ms,
+        limit = spec.timeout_ms,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditCommand {
     Cut,

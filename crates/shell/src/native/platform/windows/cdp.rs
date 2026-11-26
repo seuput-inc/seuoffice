@@ -1,27 +1,18 @@
-//! The WebView2 DevTools protocol bridge: one method call, protocol events, and the page
-//! operations built on them. Everything here runs on the UI thread; only a [`Done`] crosses
-//! threads, and the quiet timer thread touches nothing but shared plain data.
+//! The WebView2 DevTools protocol bridge: one method call and the page operations built on
+//! it. Everything here runs on the UI thread.
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tauri::Webview;
-use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceiver,
-};
-use webview2_com::{
-    CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    take_pwstr,
-};
-use windows::core::{HSTRING, PWSTR};
+use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+use windows::core::HSTRING;
 
-use crate::native::page::{CaptureSpec, Done, KeyChord, PageError, PdfSpec, QuietSpec, Viewport};
+use crate::native::page::{CaptureSpec, KeyChord, PageError, PdfSpec, Viewport};
 
 /// A completion that runs on the UI thread.
 pub(super) type Reply<T> = Box<dyn FnOnce(Result<T, PageError>)>;
@@ -47,42 +38,6 @@ impl<T> Pending<T> {
         if let Some(reply) = reply {
             reply(result);
         }
-    }
-}
-
-/// A value that is only ever touched on the UI thread, carried across a thread hop that
-/// ends on the UI thread again (`Webview::with_webview`).
-pub(super) struct UiBound<T>(T);
-
-// SAFETY: every use of the inner value is inside a `Webview::with_webview` closure, which
-// runs on the UI thread that created it; the wrapper only moves the box between threads.
-unsafe impl<T> Send for UiBound<T> {}
-
-impl<T> UiBound<T> {
-    pub(super) fn new(value: T) -> Self {
-        Self(value)
-    }
-
-    /// By value, so a closure captures the whole wrapper rather than its non-`Send` field.
-    pub(super) fn into_inner(self) -> T {
-        self.0
-    }
-}
-
-/// A registered protocol event handler.
-pub(super) struct Subscription {
-    receiver: ICoreWebView2DevToolsProtocolEventReceiver,
-    token: i64,
-}
-
-impl Subscription {
-    pub(super) fn cancel(self) {
-        // SAFETY: UI thread. A failure means the webview is already gone, which removed
-        // the handler with it.
-        let _ = unsafe {
-            self.receiver
-                .remove_DevToolsProtocolEventReceived(self.token)
-        };
     }
 }
 
@@ -302,40 +257,6 @@ impl Cdp {
         );
     }
 
-    pub(super) fn subscribe(
-        &self,
-        event: &str,
-        mut handle: impl FnMut(&Value) + 'static,
-    ) -> Result<Subscription, PageError> {
-        let fail = |error: windows::core::Error| {
-            PageError::Platform(format!("subscribing to {event} failed: {error}"))
-        };
-        // SAFETY: UI thread; the receiver outlives the registration it owns.
-        let receiver = unsafe {
-            self.core
-                .GetDevToolsProtocolEventReceiver(&HSTRING::from(event))
-        }
-        .map_err(fail)?;
-        let handler =
-            DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                let mut parameters = PWSTR::null();
-                // SAFETY: `args` is live for this callback; the string is taken once.
-                unsafe { args.ParameterObjectAsJson(&mut parameters)? };
-                if let Ok(value) = serde_json::from_str::<Value>(&take_pwstr(parameters)) {
-                    handle(&value);
-                }
-                Ok(())
-            }));
-        let mut token = 0i64;
-        // SAFETY: UI thread; `token` is written once by the call.
-        unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }
-            .map_err(fail)?;
-        Ok(Subscription { receiver, token })
-    }
-
     pub(super) fn evaluate(&self, expression: String, await_promise: bool, done: Reply<Value>) {
         let params = json!({
             "expression": expression,
@@ -490,158 +411,6 @@ impl Cdp {
                 done(result.and_then(|answer| data_bytes("Page.captureScreenshot", &answer)))
             }),
         );
-    }
-}
-
-/// What the quiet timer reads and the protocol events write.
-struct Quiet {
-    /// The setup calls (`Page.enable`, `Network.enable`, the `readyState` check) finished.
-    armed: bool,
-    loaded: bool,
-    active: HashSet<String>,
-    changed: Instant,
-    /// A setup step failed; the timer thread answers with it.
-    failed: Option<PageError>,
-}
-
-type Shared = Arc<(Mutex<Quiet>, Condvar)>;
-
-fn locked(shared: &Shared) -> MutexGuard<'_, Quiet> {
-    shared.0.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-fn touch(shared: &Shared, change: impl FnOnce(&mut Quiet)) {
-    let mut state = locked(shared);
-    change(&mut state);
-    state.changed = Instant::now();
-    drop(state);
-    shared.1.notify_all();
-}
-
-fn request_id(params: &Value) -> Option<String> {
-    params
-        .get("requestId")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-/// Waits until the page is loaded and no request has been in flight for `spec.quiet_ms`,
-/// within `spec.timeout_ms`. Events are subscribed before `Network.enable`; requests that
-/// started before this call are not counted (`document.readyState` seeds `loaded`).
-pub(super) fn wait_quiet(webview: &Webview, cdp: Cdp, spec: QuietSpec, done: Done<()>) {
-    let started = Instant::now();
-    let shared: Shared = Arc::new((
-        Mutex::new(Quiet {
-            armed: false,
-            loaded: false,
-            active: HashSet::new(),
-            changed: started,
-            failed: None,
-        }),
-        Condvar::new(),
-    ));
-    let mut subscriptions = Vec::new();
-    for event in [
-        "Network.requestWillBeSent",
-        "Network.loadingFinished",
-        "Network.loadingFailed",
-        "Page.loadEventFired",
-    ] {
-        let sink = shared.clone();
-        let subscribed = cdp.subscribe(event, move |params| match event {
-            "Network.requestWillBeSent" => {
-                if let Some(id) = request_id(params) {
-                    touch(&sink, |state| {
-                        state.active.insert(id);
-                    });
-                }
-            }
-            "Network.loadingFinished" | "Network.loadingFailed" => {
-                if let Some(id) = request_id(params) {
-                    touch(&sink, |state| {
-                        state.active.remove(&id);
-                    });
-                }
-            }
-            _ => touch(&sink, |state| state.loaded = true),
-        });
-        match subscribed {
-            Ok(subscription) => subscriptions.push(subscription),
-            Err(error) => {
-                subscriptions.into_iter().for_each(Subscription::cancel);
-                return done(Err(error));
-            }
-        }
-    }
-
-    let cleanup = UiBound::new((cdp.clone(), subscriptions));
-    let owner = webview.clone();
-    let timer_state = shared.clone();
-    let spawned = std::thread::Builder::new()
-        .name("webview-quiet".into())
-        .spawn(move || {
-            let result = await_quiet(&timer_state, started, spec);
-            // The handlers and the protocol domains are released on the UI thread.
-            let _ = owner.with_webview(move |_| {
-                let (cdp, subscriptions) = cleanup.into_inner();
-                subscriptions.into_iter().for_each(Subscription::cancel);
-                cdp.call("Network.disable", &json!({}), Box::new(|_| ()));
-            });
-            done(result);
-        });
-    if let Err(error) = spawned {
-        // The closure (and with it `done`) is gone; the caller sees `Cancelled`.
-        eprintln!("shell: the page quiet timer could not start: {error}");
-        return;
-    }
-
-    let armed = shared.clone();
-    let failed = shared;
-    let probe = cdp.clone();
-    cdp.steps(
-        VecDeque::from([("Page.enable", json!({})), ("Network.enable", json!({}))]),
-        Box::new(move |result| match result {
-            Err(error) => touch(&failed, |state| state.failed = Some(error)),
-            Ok(()) => probe.evaluate(
-                "document.readyState".into(),
-                false,
-                Box::new(move |state| match state {
-                    Ok(state) => touch(&armed, |quiet| {
-                        quiet.loaded |= state.as_str() == Some("complete");
-                        quiet.armed = true;
-                    }),
-                    Err(error) => touch(&armed, |quiet| quiet.failed = Some(error)),
-                }),
-            ),
-        }),
-    );
-}
-
-fn await_quiet(shared: &Shared, started: Instant, spec: QuietSpec) -> Result<(), PageError> {
-    let quiet = Duration::from_millis(u64::from(spec.quiet_ms));
-    let deadline = started + Duration::from_millis(u64::from(spec.timeout_ms));
-    let mut state = locked(shared);
-    loop {
-        if let Some(error) = state.failed.take() {
-            return Err(error);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(PageError::Timeout);
-        }
-        let mut wait = deadline - now;
-        if state.armed && state.loaded && state.active.is_empty() {
-            let idle = now.duration_since(state.changed);
-            if idle >= quiet {
-                return Ok(());
-            }
-            wait = wait.min(quiet - idle);
-        }
-        state = shared
-            .1
-            .wait_timeout(state, wait.max(Duration::from_millis(1)))
-            .unwrap_or_else(|error| error.into_inner())
-            .0;
     }
 }
 

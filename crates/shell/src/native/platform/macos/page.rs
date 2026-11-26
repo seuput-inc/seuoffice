@@ -441,43 +441,6 @@ fn resize(surface: &Surface<'_>, viewport: Viewport) -> Result<(), PageError> {
     Ok(())
 }
 
-/// The in-page quiet detector: the document loaded, its fonts and images settled, and no
-/// resource finished loading for `quiet_ms`. Resource timing only reports finished requests,
-/// so a request still in flight for longer than the quiet window is not seen.
-fn quiet_script(spec: QuietSpec) -> String {
-    format!(
-        r"const quiet = {quiet};
-const limit = {limit};
-let over = false;
-let last = performance.now();
-let observer = null;
-try {{
-  observer = new PerformanceObserver(() => {{ last = performance.now(); }});
-  observer.observe({{ type: 'resource' }});
-}} catch (_) {{}}
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const settled = (async () => {{
-  if (document.readyState !== 'complete') {{
-    await new Promise((resolve) => window.addEventListener('load', resolve, {{ once: true }}));
-  }}
-  try {{ await document.fonts.ready; }} catch (_) {{}}
-  last = performance.now();
-  while (!over) {{
-    const loading = Array.from(document.images).some((image) => !image.complete);
-    if (!loading && performance.now() - last >= quiet) return 'quiet';
-    await pause(Math.max(10, Math.min(quiet / 4, 100)));
-  }}
-  return 'timeout';
-}})();
-const outcome = await Promise.race([settled, pause(limit).then(() => 'timeout')]);
-over = true;
-if (observer) observer.disconnect();
-return outcome;",
-        quiet = spec.quiet_ms,
-        limit = spec.timeout_ms,
-    )
-}
-
 impl PageDriver for Platform {
     fn evaluate(webview: &Webview, script: String, await_promise: bool, done: Done<Value>) {
         run(webview, done, move |surface, done| {
@@ -540,13 +503,17 @@ impl PageDriver for Platform {
 
     fn wait_quiet(webview: &Webview, spec: QuietSpec, done: Done<()>) {
         run(webview, done, move |surface, done| {
-            call_async(surface, &quiet_script(spec), move |outcome| {
-                done(match outcome {
-                    Ok(Some(state)) if state == "quiet" => Ok(()),
-                    Ok(_) => Err(PageError::Timeout),
-                    Err(error) => Err(error),
-                });
-            });
+            call_async(
+                surface,
+                &crate::native::page::quiet_body(spec),
+                move |outcome| {
+                    done(match outcome {
+                        Ok(Some(state)) if state == "quiet" => Ok(()),
+                        Ok(_) => Err(PageError::Timeout),
+                        Err(error) => Err(error),
+                    });
+                },
+            );
         });
     }
 
