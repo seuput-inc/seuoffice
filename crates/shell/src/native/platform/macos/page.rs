@@ -23,7 +23,7 @@ use tauri::webview::PlatformWebview;
 
 use super::{Platform, edit, print};
 use crate::native::page::{
-    CaptureSpec, Done, EditCommand, KeyChord, PageError, PdfSpec, QuietSpec, Viewport,
+    CaptureSpec, Done, EditCommand, KeyChord, PageError, PdfSpec, QuietSpec, Rect, Viewport,
 };
 use crate::native::platform::PageDriver;
 
@@ -402,7 +402,28 @@ fn capture(surface: &Surface<'_>, spec: CaptureSpec, done: Done<Vec<u8>>) {
     }
     let mtm = surface.mtm;
     if !spec.full_page {
-        return snapshot(stage, spec, mtm, done);
+        if spec.clip.is_some() {
+            return snapshot(stage, spec, mtm, done);
+        }
+        // The view can be taller than the page's layout viewport (a titlebar inset above it):
+        // the viewport capture is the page's own `innerWidth` x `innerHeight`, as Chromium's.
+        return call_async(surface, INNER_SIZE, move |outcome| {
+            match outcome.and_then(page_size) {
+                Ok((width, height)) => {
+                    let viewport = CaptureSpec {
+                        clip: Some(Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width,
+                            height,
+                        }),
+                        ..spec
+                    };
+                    snapshot(stage, viewport, mtm, done);
+                }
+                Err(error) => done(Err(error)),
+            }
+        });
     }
     let body = "return JSON.stringify([document.documentElement.scrollWidth, \
                 document.documentElement.scrollHeight]);";
@@ -417,28 +438,44 @@ fn capture(surface: &Surface<'_>, spec: CaptureSpec, done: Done<Vec<u8>>) {
     });
 }
 
-fn resize(surface: &Surface<'_>, viewport: Viewport) -> Result<(), PageError> {
+const INNER_SIZE: &str = "return JSON.stringify([innerWidth, innerHeight]);";
+
+/// Gives the page a layout viewport of `viewport`. The view keeps whatever it covers above or
+/// beside the page (a titlebar inset), so that difference, measured before the change, is
+/// added to the frame.
+fn resize(surface: &Surface<'_>, viewport: Viewport, done: Done<()>) {
     if viewport.width == 0
         || viewport.height == 0
         || !(viewport.device_scale_factor.is_finite() && viewport.device_scale_factor > 0.0)
     {
-        return Err(PageError::Invalid(
+        return done(Err(PageError::Invalid(
             "the viewport must have a positive size".to_owned(),
-        ));
+        )));
     }
-    let window = surface
-        .window
-        .ok_or_else(|| PageError::Platform("The web view is not in a window.".to_owned()))?;
-    let size = NSSize {
-        width: f64::from(viewport.width),
-        height: f64::from(viewport.height),
+    let Some(window) = surface.window.map(Message::retain) else {
+        return done(Err(PageError::Platform(
+            "The web view is not in a window.".to_owned(),
+        )));
     };
-    window.setContentSize(size);
-    surface.view.setFrame(NSRect {
-        origin: NSPoint { x: 0.0, y: 0.0 },
-        size,
+    let view = surface.view.retain();
+    let bounds = view.bounds().size;
+    call_async(surface, INNER_SIZE, move |outcome| {
+        match outcome.and_then(page_size) {
+            Ok((inner_width, inner_height)) => {
+                let size = NSSize {
+                    width: f64::from(viewport.width) + (bounds.width - inner_width).max(0.0),
+                    height: f64::from(viewport.height) + (bounds.height - inner_height).max(0.0),
+                };
+                window.setContentSize(size);
+                view.setFrame(NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size,
+                });
+                done(Ok(()));
+            }
+            Err(error) => done(Err(error)),
+        }
     });
-    Ok(())
 }
 
 impl PageDriver for Platform {
@@ -474,7 +511,7 @@ impl PageDriver for Platform {
 
     fn set_viewport(webview: &Webview, viewport: Viewport, done: Done<()>) {
         run(webview, done, move |surface, done| {
-            done(resize(surface, viewport))
+            resize(surface, viewport, done)
         });
     }
 
