@@ -57,11 +57,17 @@ fn answer(mut stream: TcpStream) {
         "server.request",
         json!({ "line": head.lines().next().unwrap_or("") }),
     );
-    let body = "ok";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    // `/redirect` sends the main frame on to `/landing`, as a web server would.
+    let response = if head.starts_with("GET /redirect ") {
+        "HTTP/1.1 302 Found\r\nLocation: /landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_owned()
+    } else {
+        let body = "ok";
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
     let _ = stream.write_all(response.as_bytes());
 }
 
@@ -161,11 +167,13 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         &format!("http://127.0.0.1:{}/", refused_port()?),
         1500,
     );
+    // Over the probe's loopback server: WKURLSchemeHandler has no public redirect, and no
+    // shell scheme answers a redirect.
     step(
         ctx,
         &opened,
         "redirect",
-        &scheme_url("html-asset", "redirect?to=%2Fstatus%2F200"),
+        &format!("http://127.0.0.1:{port}/redirect"),
         1500,
     );
 
