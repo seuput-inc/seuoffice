@@ -308,14 +308,6 @@ impl Cdp {
         );
     }
 
-    pub(super) fn add_init_script(&self, source: String, done: Reply<()>) {
-        let params = json!({ "source": source });
-        self.steps(
-            VecDeque::from([("Page.addScriptToEvaluateOnNewDocument", params)]),
-            done,
-        );
-    }
-
     pub(super) fn key(&self, chord: &KeyChord, done: Reply<()>) {
         self.steps(key_events(chord), done);
     }

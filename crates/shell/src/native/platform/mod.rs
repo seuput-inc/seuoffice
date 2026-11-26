@@ -115,7 +115,7 @@ pub(crate) trait PageDriver {
     fn set_viewport(webview: &Webview, viewport: Viewport, done: Done<()>);
 
     /// A script that runs at the start of every document loaded next. macOS: a
-    /// `WKUserScript` at document start. Windows: CDP `Page.addScriptToEvaluateOnNewDocument`.
+    /// `WKUserScript` at document start. Windows: `AddScriptToExecuteOnDocumentCreated`.
     fn add_init_script(webview: &Webview, source: String, done: Done<()>);
 
     /// Loaded and no resource in flight for `spec.quiet_ms`, within `spec.timeout_ms`.
