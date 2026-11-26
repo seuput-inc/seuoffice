@@ -298,5 +298,11 @@
     "licence": "FSL-1.1-ALv2",
     "record": "crates/shell/probe-fixtures/README.md",
     "source": "the 8-byte header of an empty WebAssembly module, embedded in the shell by src/probe/schemes.rs"
+  },
+  {
+    "files": "crates/shell/probe-fixtures/pages/p3-scanned.pdf",
+    "licence": "FSL-1.1-ALv2",
+    "record": "crates/shell/probe-fixtures/README.md",
+    "source": "one page covered by pixel.png, written with pdf-lib for the P3.4 structure probe"
   }
 ]
