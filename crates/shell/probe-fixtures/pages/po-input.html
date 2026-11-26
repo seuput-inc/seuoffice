@@ -3,9 +3,9 @@
 <title>po input</title>
 <body>
   <textarea id="t" rows="3" cols="30">hello world</textarea>
-  <div id="ce" contenteditable="true" style="border: 1px solid #888; width: 200px; height: 40px">
-    abc
-  </div>
+  <!-- the text is exactly "abc": P5.22 reads textContent after one typed Space -->
+  <!-- prettier-ignore -->
+  <div id="ce" contenteditable="true" style="border: 1px solid #888; width: 200px; height: 40px">abc</div>
 </body>
 <script src="probe.js"></script>
 <script>
