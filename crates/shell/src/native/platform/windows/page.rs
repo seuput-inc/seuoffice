@@ -1,12 +1,15 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tauri::Webview;
+use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM,
     ICoreWebView2, ICoreWebView2_16,
 };
-use windows::core::Interface;
+use windows::core::{HSTRING, Interface};
 
 use super::Platform;
 use super::cdp::{Cdp, Reply};
@@ -121,9 +124,33 @@ impl PageDriver for Platform {
         });
     }
 
+    /// WebView2's own document-created script, as Tauri's initialization scripts are: a script
+    /// added through the DevTools session (`Page.addScriptToEvaluateOnNewDocument`) did not run
+    /// on the next document (P6.23).
     fn add_init_script(webview: &Webview, source: String, done: Done<()>) {
         on_core(webview, done, move |core, done| {
-            Cdp::new(core).add_init_script(source, done)
+            let slot = Rc::new(RefCell::new(Some(done)));
+            let handler_slot = slot.clone();
+            let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                move |status, _id| {
+                    if let Some(done) = handler_slot.borrow_mut().take() {
+                        done(status.map_err(|error| {
+                            PageError::Platform(format!("the init script was not added: {error}"))
+                        }));
+                    }
+                    Ok(())
+                },
+            ));
+            let script = HSTRING::from(source);
+            // SAFETY: UI thread; WebView2 copies the script and holds the handler it was given.
+            if let Err(error) =
+                unsafe { core.AddScriptToExecuteOnDocumentCreated(&script, &handler) }
+                && let Some(done) = slot.borrow_mut().take()
+            {
+                done(Err(PageError::Platform(format!(
+                    "the init script was not added: {error}"
+                ))));
+            }
         });
     }
 
