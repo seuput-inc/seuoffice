@@ -228,24 +228,27 @@ export interface OcrPageResult {
 }
 
 /**
- * Recognise a scanned page. A throw or a rejection is no recognition: the
- * page keeps its bitmap fallback.
+ * Recognise a scanned page: synchronously with a synchronous engine, as a
+ * promise with one that answers later. A throw or a rejection is no
+ * recognition: the page keeps its bitmap fallback.
  *
  * @param hiRender optional higher-resolution render fed to the engine only
  * (recognition quality rises with dpi; the fallback render stays as-is)
  */
-export async function recognizeScannedPage(
+export function recognizeScannedPage(
   extracted: ExtractedPage,
   engine: PageOcr,
   hiRender?: { data: Uint8Array },
-): Promise<OcrRecognition | null> {
+): OcrRecognition | null | Promise<OcrRecognition | null> {
   const render = hiRender ?? extracted.render
   if (!render) return null
+  let answer: OcrRecognition | null | Promise<OcrRecognition | null>
   try {
-    return await engine(render.data, { widthPt: extracted.widthPt, heightPt: extracted.heightPt })
+    answer = engine(render.data, { widthPt: extracted.widthPt, heightPt: extracted.heightPt })
   } catch {
     return null
   }
+  return answer instanceof Promise ? answer.catch(() => null) : answer
 }
 
 /**

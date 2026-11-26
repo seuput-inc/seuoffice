@@ -364,22 +364,19 @@ export function withPdfDocument<T>(
 }
 
 /**
- * As `withPdfDocument`, for a scope that awaits. The document stays open
- * until fn's promise settles; `open()` says whether it still is, for work fn
- * started and did not wait for.
+ * As `withPdfDocument`, for a scope that awaits: the document stays open
+ * until fn's promise settles.
  */
 export async function withPdfDocumentAsync<T>(
   m: PdfiumModule,
   bytes: Uint8Array,
-  fn: (doc: number, open: () => boolean) => Promise<T>,
+  fn: (doc: number) => Promise<T>,
   password?: string,
 ): Promise<T> {
   const { doc, release } = loadDocument(m, bytes, password)
-  let open = true
   try {
-    return await fn(doc, () => open)
+    return await fn(doc)
   } finally {
-    open = false
     release()
   }
 }

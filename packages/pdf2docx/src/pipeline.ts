@@ -19,7 +19,7 @@ import {
 import type { ExtractedPage, PdfiumModule } from './extract'
 import type { IrPage, PageBlock, PageRender, TextBlock } from './ir'
 import { coverageRatio, type Rect } from './geometry'
-import { recognizeScannedPage, tryOcrScannedPage, type OcrRecognition, type PageOcr } from './ocr'
+import { recognizeScannedPage, tryOcrScannedPage, type PageOcr } from './ocr'
 
 export interface ConvertOptions {
   /** initialized @embedpdf/pdfium module (see package header comment) */
@@ -295,41 +295,6 @@ export function isScannedDocument(pageResults: PageResult[], pages: number): boo
   return pages > 0 && scannedPages > pages / 2
 }
 
-/** Scanned pages whose recognition is in flight at once (native OCR helpers). */
-const OCR_IN_FLIGHT = 4
-
-/**
- * Ask the engine to recognise every scanned page, at most `OCR_IN_FLIGHT` at a
- * time, each from a dedicated >=3 px/pt render (~216 dpi; the scale-2 fallback
- * render costs measurable accuracy on small print). The renders are made when
- * a page's turn comes, so only the pages in flight hold one, and not after
- * the document closed. Entry i is page i's recognition, or undefined for a
- * page that is not scanned.
- */
-function recognizeScannedPages(
-  m: PdfiumModule,
-  doc: number,
-  open: () => boolean,
-  pages: ExtractedPage[],
-  engine: PageOcr,
-  scale: number,
-): (Promise<OcrRecognition | null> | undefined)[] {
-  const recognitions: (Promise<OcrRecognition | null> | undefined)[] = []
-  const asked: Promise<OcrRecognition | null>[] = []
-  pages.forEach((extracted, i) => {
-    if (!extracted.scanned) return
-    const turn = asked[asked.length - OCR_IN_FLIGHT] ?? Promise.resolve(null)
-    const recognition = turn.then(() => {
-      if (!open()) return null
-      const hiRender = renderPageByIndexPng(m, doc, i, scale) ?? undefined
-      return recognizeScannedPage(extracted, engine, hiRender)
-    })
-    asked.push(recognition)
-    recognitions[i] = recognition
-  })
-  return recognitions
-}
-
 export async function extractIrDocument(
   pdf: Uint8Array,
   opts: ConvertOptions,
@@ -343,7 +308,7 @@ export async function extractIrDocument(
   await withPdfDocumentAsync(
     m,
     pdf,
-    async (doc, open) => {
+    async (doc) => {
       const total = m._FPDF_GetPageCount(doc)
       // a document that opens but exposes ZERO pages is unreadable in practice
       // (e.g. PDF 2.0 BrotliDecode page trees PDFium cannot decompress) — a
@@ -388,21 +353,6 @@ export async function extractIrDocument(
       // one ordered-list run state for the whole document: a list split by a
       // page break keeps its numbering when the run continues on the next page
       const listSeq: ListSeq = { next: 0 }
-      // OCR in the same pass: every scanned page's recognition is asked for
-      // here, the first ones before the loop starts, and awaited when the loop
-      // reaches the page, so an engine answered by message works while the
-      // other pages are analyzed
-      const recognitions = opts.ocr
-        ? recognizeScannedPages(
-            m,
-            doc,
-            open,
-            extractedPages,
-            opts.ocr,
-            Math.max(opts.renderScale ?? 2, 3),
-          )
-        : []
-      await Promise.resolve()
 
       for (let i = 0; i < total; i++) {
         const extracted = extractedPages[i]!
@@ -416,10 +366,17 @@ export async function extractIrDocument(
 
         // scanned page + an OCR engine: try to recover editable text; every
         // gate failure keeps the full-page-image fallback below unchanged.
+        // Recognition reads a dedicated >=3 px/pt render (~216 dpi) — the
+        // scale-2 fallback render costs measurable accuracy on small print.
+        // Only an engine that answers later is awaited: with a synchronous one
+        // (Electron, CLI) the conversion never yields mid-document.
         let ocrConfidence: number | undefined
-        const recognition = recognitions[i]
-        if (page.scanned && recognition) {
-          const recovered = tryOcrScannedPage(extracted, await recognition, listSeq)
+        if (page.scanned && opts.ocr) {
+          const hiRender =
+            renderPageByIndexPng(m, doc, i, Math.max(opts.renderScale ?? 2, 3)) ?? undefined
+          const answer = recognizeScannedPage(extracted, opts.ocr, hiRender)
+          const recognition = answer instanceof Promise ? await answer : answer
+          const recovered = tryOcrScannedPage(extracted, recognition, listSeq)
           if (recovered) {
             page = recovered.page
             ocrConfidence = recovered.confidence
