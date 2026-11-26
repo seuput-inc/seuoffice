@@ -186,9 +186,12 @@ fn mime_of(path: &str) -> &'static str {
     }
 }
 
+/// A bodiless refusal. It names a type WebKit can show: WebKit fails a main-frame document of
+/// no type ("Frame load interrupted"), where Chromium sniffs it and Electron finished the load.
 fn status(code: StatusCode) -> http::Response<Vec<u8>> {
     http::Response::builder()
         .status(code)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Vec::new())
         .expect("a response of fixed parts")
 }
