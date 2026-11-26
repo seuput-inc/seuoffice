@@ -220,6 +220,22 @@ it('fails when the second pass asks for other renders than the first', async () 
   )
 })
 
+it('keeps the job when native OCR fails for one page, whose fallback the pipeline keeps', async () => {
+  const run = async (ocr: OcrEngine) =>
+    [0, 1].map((i) => {
+      try {
+        return ocr(new Uint8Array([i]), { widthPt: 1, heightPt: 1 })?.lines[0]?.text ?? null
+      } catch {
+        return 'fallback'
+      }
+    })
+  const result = await withAnsweredOcr(run, async (png) => {
+    if (png[0] === 0) throw new Error('native OCR request failed')
+    return line('ocr 1')
+  })
+  expect(result).toEqual(['fallback', 'ocr 1'])
+})
+
 it('fills a real scanned page with the text native OCR gave by message', async () => {
   const { extractDocumentTree } =
     await import('../../../../packages/pdf-structure/src/tree/extract')

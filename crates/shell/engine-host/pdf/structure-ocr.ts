@@ -7,8 +7,9 @@ type Page = { widthPt: number; heightPt: number }
  * synchronously, and native OCR answers by message, so the pipeline runs twice: the first pass
  * collects the renders it asks to recognise, they are recognised, and the second pass is answered
  * from those results, in the same order and for the same renders. A first pass that asks nothing
- * is the result. The renders are deterministic; a second pass that asks for anything else fails
- * the job rather than mixing results.
+ * is the result. A page whose recognition failed throws in the second pass, where the pipeline
+ * keeps that page's fallback as it does for a failing engine. The renders are deterministic; a
+ * second pass that asks for anything else fails the job rather than mixing results.
  *
  * `run` gets the engine for one pass; `progress` is false for the second.
  */
@@ -22,8 +23,14 @@ export async function withAnsweredOcr<T>(
     return null
   }, true)
   if (asked.length === 0) return first
-  const answers: (OcrRecognition | null)[] = []
-  for (const { png, page } of asked) answers.push(await ask(png, page))
+  const answers: ({ ok: true; value: OcrRecognition | null } | { ok: false; error: unknown })[] = []
+  for (const { png, page } of asked) {
+    try {
+      answers.push({ ok: true, value: await ask(png, page) })
+    } catch (error) {
+      answers.push({ ok: false, error })
+    }
+  }
   let next = 0
   let diverged = false
   const second = await run((png, page) => {
@@ -39,7 +46,10 @@ export async function withAnsweredOcr<T>(
       diverged = true
       return null
     }
-    return answers[call] ?? null
+    const answer = answers[call]
+    if (!answer) return null
+    if (!answer.ok) throw answer.error
+    return answer.value
   }, false)
   // the pipeline swallows an engine's throw, so a divergence is reported here
   if (diverged || next !== asked.length) throw new Error('the OCR pass did not repeat its pages')
