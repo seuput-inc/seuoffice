@@ -5,7 +5,7 @@ import {
 } from '../../../../packages/pdf-structure/src/tree/extract'
 import { sha256Hex } from '../../../../packages/pdf-structure/src/tree/hash'
 import type { PdfiumModule } from '../../../../packages/pdf2docx/src/extract/pdfium'
-import type { OcrEngine } from '../../../../packages/pdf2docx/src/ocr'
+import type { PageOcr } from '../../../../packages/pdf2docx/src/ocr'
 import {
   extractEmbeddedImages,
   type EmbeddedImage,
@@ -17,7 +17,7 @@ export interface StructureTreeRequest {
   bytes: Uint8Array
   password?: string
   pages?: number[]
-  ocr: OcrEngine | null
+  ocr: PageOcr | null
   onProgress: (done: number, total: number) => void
   signal: AbortSignal
 }

@@ -312,18 +312,12 @@ function classifyLoadError(err: number): PdfLoadErrorCode {
   return 'unsupported' // FPDF_ERR_SECURITY (unsupported handler) and anything new
 }
 
-/**
- * Load a PDF from bytes, run fn, always close + free. PDFium itself retries
- * an owner-locked file with the empty user password when `password` is
- * omitted, so those convert normally; a real user password lands here as
- * FPDF_ERR_PASSWORD → PdfLoadError('password-required').
- */
-export function withPdfDocument<T>(
+/** Load a PDF from bytes; `release` closes it and frees its memory. */
+function loadDocument(
   m: PdfiumModule,
   bytes: Uint8Array,
-  fn: (doc: number) => T,
-  password?: string,
-): T {
+  password: string | undefined,
+): { doc: number; release: () => void } {
   const ptr = m._malloc(bytes.length)
   m.HEAPU8.set(bytes, ptr)
   let pwPtr = 0
@@ -339,11 +333,53 @@ export function withPdfDocument<T>(
     const err = m._FPDF_GetLastError()
     throw new PdfLoadError(classifyLoadError(err), err)
   }
+  return {
+    doc,
+    release: () => {
+      m._FPDF_CloseDocument(doc)
+      if (pwPtr) m._free(pwPtr)
+      m._free(ptr)
+    },
+  }
+}
+
+/**
+ * Load a PDF from bytes, run fn, always close + free. PDFium itself retries
+ * an owner-locked file with the empty user password when `password` is
+ * omitted, so those convert normally; a real user password lands here as
+ * FPDF_ERR_PASSWORD → PdfLoadError('password-required').
+ */
+export function withPdfDocument<T>(
+  m: PdfiumModule,
+  bytes: Uint8Array,
+  fn: (doc: number) => T,
+  password?: string,
+): T {
+  const { doc, release } = loadDocument(m, bytes, password)
   try {
     return fn(doc)
   } finally {
-    m._FPDF_CloseDocument(doc)
-    if (pwPtr) m._free(pwPtr)
-    m._free(ptr)
+    release()
+  }
+}
+
+/**
+ * As `withPdfDocument`, for a scope that awaits. The document stays open
+ * until fn's promise settles; `open()` says whether it still is, for work fn
+ * started and did not wait for.
+ */
+export async function withPdfDocumentAsync<T>(
+  m: PdfiumModule,
+  bytes: Uint8Array,
+  fn: (doc: number, open: () => boolean) => Promise<T>,
+  password?: string,
+): Promise<T> {
+  const { doc, release } = loadDocument(m, bytes, password)
+  let open = true
+  try {
+    return await fn(doc, () => open)
+  } finally {
+    open = false
+    release()
   }
 }

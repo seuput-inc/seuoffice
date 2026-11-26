@@ -1,7 +1,10 @@
+import { PDFDocument } from 'pdf-lib'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runStructureTree, type NativeOcrRequest } from './structure-runner'
-import { withAnsweredOcr } from './structure-ocr'
-import type { OcrEngine, OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
+import type { OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
+import { extractDocumentTree } from '../../../../packages/pdf-structure/src/tree/extract'
+import { buildScannedPdf } from '../../../../packages/pdf2docx/tests/helpers/fixtures'
+import { loadPdfium } from '../../../../packages/pdf2docx/tests/helpers/wasm'
 import { pdfStructureService } from '../pdf'
 
 class FakeWorker {
@@ -168,103 +171,41 @@ it('serializes result bytes and waits for native progress before replying', asyn
   expect(callback).toHaveBeenCalledWith('progress', { done: 1, total: 2 })
 })
 
-// A stand-in pipeline: page i is scanned when `scanned` says so, and its text is what the OCR
-// engine recognised, as the real pipeline calls its engine (synchronously, per scanned page).
-function pipeline(scanned: boolean[]) {
-  const runs: boolean[] = []
-  const run = async (ocr: OcrEngine, progress: boolean) => {
-    runs.push(progress)
-    return scanned.map((isScanned, i) =>
-      isScanned
-        ? (ocr(new Uint8Array([i, 7]), { widthPt: 100 + i, heightPt: 200 })?.lines[0]?.text ?? null)
-        : `text ${i}`,
-    )
-  }
-  return { run, runs }
-}
-const line = (text: string): OcrRecognition => ({
-  lines: [{ text, confidence: 1, box: { x0: 0, y0: 0, x1: 1, y1: 1 } }],
-})
-
-it('recognises the scanned pages by message and fills them in a second pass', async () => {
-  const { run, runs } = pipeline([false, true, false, true])
-  const asked: [number[], number][] = []
-  const result = await withAnsweredOcr(run, async (png, page) => {
-    asked.push([[...png], page.widthPt])
-    return line(`ocr ${png[0]}`)
-  })
-  expect(result).toEqual(['text 0', 'ocr 1', 'text 2', 'ocr 3'])
-  expect(asked).toEqual([
-    [[1, 7], 101],
-    [[3, 7], 103],
-  ])
-  expect(runs).toEqual([true, false])
-})
-
-it('runs once when no page asks for OCR', async () => {
-  const { run, runs } = pipeline([false, false])
-  const ask = vi.fn()
-  expect(await withAnsweredOcr(run, ask)).toEqual(['text 0', 'text 1'])
-  expect(ask).not.toHaveBeenCalled()
-  expect(runs).toEqual([true])
-})
-
-it('fails when the second pass asks for other renders than the first', async () => {
-  let pass = 0
-  const run = async (ocr: OcrEngine) => {
-    pass++
-    return ocr(new Uint8Array([pass]), { widthPt: 1, heightPt: 1 })
-  }
-  await expect(withAnsweredOcr(run, async () => line('x'))).rejects.toThrow(
-    'the OCR pass did not repeat its pages',
-  )
-})
-
-it('keeps the job when native OCR fails for one page, whose fallback the pipeline keeps', async () => {
-  const run = async (ocr: OcrEngine) =>
-    [0, 1].map((i) => {
-      try {
-        return ocr(new Uint8Array([i]), { widthPt: 1, heightPt: 1 })?.lines[0]?.text ?? null
-      } catch {
-        return 'fallback'
-      }
-    })
-  const result = await withAnsweredOcr(run, async (png) => {
-    if (png[0] === 0) throw new Error('native OCR request failed')
-    return line('ocr 1')
-  })
-  expect(result).toEqual(['fallback', 'ocr 1'])
-})
-
-it('fills a real scanned page with the text native OCR gave by message', async () => {
-  const { extractDocumentTree } =
-    await import('../../../../packages/pdf-structure/src/tree/extract')
-  const { buildScannedPdf } = await import('../../../../packages/pdf2docx/tests/helpers/fixtures')
-  const { loadPdfium } = await import('../../../../packages/pdf2docx/tests/helpers/wasm')
-  const pdfium = await loadPdfium()
-  const pdf = await buildScannedPdf()
-  const asked: number[] = []
-  const { tree } = await withAnsweredOcr(
-    (ocr) => extractDocumentTree(pdf, { pdfium, ocr }),
-    async (png) => {
-      asked.push(png.length)
-      return {
-        lines: [
-          {
-            text: 'Recovered scan text line one',
-            confidence: 0.95,
-            box: { x0: 0.1, y0: 0.8, x1: 0.7, y1: 0.82 },
-          },
-          {
-            text: 'and its second line follows',
-            confidence: 0.95,
-            box: { x0: 0.1, y0: 0.77, x1: 0.68, y1: 0.79 },
-          },
-        ],
-      }
+const recovered: OcrRecognition = {
+  lines: [
+    {
+      text: 'Recovered scan text line one',
+      confidence: 0.95,
+      box: { x0: 0.1, y0: 0.8, x1: 0.7, y1: 0.82 },
     },
-  )
-  expect(asked).toHaveLength(1)
-  expect(tree.pages[0]!.status).toBe('ocr')
+    {
+      text: 'and its second line follows',
+      confidence: 0.95,
+      box: { x0: 0.1, y0: 0.77, x1: 0.68, y1: 0.79 },
+    },
+  ],
+}
+
+async function scannedPdf(pages: number) {
+  const scan = await PDFDocument.load(await buildScannedPdf())
+  const doc = await PDFDocument.create()
+  for (let i = 0; i < pages; i++) doc.addPage((await doc.copyPages(scan, [0]))[0]!)
+  return doc.save()
+}
+
+it('fills real scanned pages in one pass from OCR answered later; a failed page keeps its image', async () => {
+  const pdfium = await loadPdfium()
+  let asked = 0
+  const { tree } = await extractDocumentTree(await scannedPdf(2), {
+    pdfium,
+    ocr: async () => {
+      const call = ++asked
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      if (call === 1) throw new Error('native OCR request failed')
+      return recovered
+    },
+  })
+  expect(asked).toBe(2)
+  expect(tree.pages.map((page) => page.status)).toEqual(['scanned', 'ocr'])
   expect(JSON.stringify(tree.blocks)).toContain('Recovered scan text')
 })

@@ -25,7 +25,7 @@ export * as analyze from './analyze'
 export * as rebuild from './rebuild'
 export type { ConvertOptions, PageResult, IrDocument } from './pipeline'
 export { extractIrDocument } from './pipeline'
-export type { OcrEngine, OcrLine, OcrChar } from './ocr'
+export type { OcrEngine, OcrLine, OcrChar, PageOcr } from './ocr'
 export { convertPdfToPptx, type ConvertPptxResult } from './rebuild-pptx'
 export { convertPdfToXlsx, type ConvertXlsxResult } from './rebuild-xlsx'
 
@@ -44,7 +44,7 @@ export async function convertPdfToDocx(
   pdf: Uint8Array,
   opts: ConvertOptions,
 ): Promise<ConvertResult> {
-  const { irPages, warnings, pageResults, furnitureHf } = extractIrDocument(pdf, opts)
+  const { irPages, warnings, pageResults, furnitureHf } = await extractIrDocument(pdf, opts)
   const docx = await rebuildDocx(irPages, { furnitureHf })
   return {
     docx,

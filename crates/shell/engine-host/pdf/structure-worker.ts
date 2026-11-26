@@ -1,5 +1,4 @@
 import { extractImages, extractStructure } from './structure'
-import { withAnsweredOcr } from './structure-ocr'
 import { blankPages, pageFingerprints } from './pdfium-text'
 import { sha256Hex } from '../../../../packages/pdf-structure/src/tree/hash'
 import type { OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
@@ -54,18 +53,14 @@ function askOcr(png: Uint8Array, page: Page): Promise<OcrRecognition | null> {
 type Progress = (done: number, total: number) => void
 
 function tree(request: Request, bytes: Uint8Array, onProgress: Progress) {
-  const base = {
+  return extractStructure({
     bytes,
     ...(request.password === undefined ? {} : { password: request.password }),
     ...(request.pages === undefined ? {} : { pages: request.pages }),
     signal: new AbortController().signal,
-  }
-  if (!request.ocrAvailable) return extractStructure({ ...base, ocr: null, onProgress })
-  return withAnsweredOcr(
-    (ocr, progress) =>
-      extractStructure({ ...base, ocr, onProgress: progress ? onProgress : () => {} }),
-    askOcr,
-  )
+    ocr: request.ocrAvailable ? askOcr : null,
+    onProgress,
+  })
 }
 
 function transferables(value: unknown, buffers: Set<ArrayBuffer>, seen: Set<object>): void {
