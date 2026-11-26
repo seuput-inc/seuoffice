@@ -9,7 +9,7 @@
 import { PDFDocument } from 'pdf-lib'
 import { PdfLoadError, withPdfDocument } from '../../../pdf2docx/src/extract'
 import type { PdfiumModule } from '../../../pdf2docx/src/extract/pdfium'
-import type { OcrEngine } from '../../../pdf2docx/src/ocr'
+import type { PageOcr } from '../../../pdf2docx/src/ocr'
 import { extractIrDocument } from '../../../pdf2docx/src/pipeline'
 import { buildDocumentTree } from './build'
 import { planFigures, type FigurePlan } from './figures'
@@ -32,8 +32,8 @@ export interface ExtractTreeOptions {
   password?: string
   /** 1-based page numbers to analyze; absent = every page */
   pages?: number[]
-  /** local OCR engine for scanned pages (pdf2docx OcrEngine) */
-  ocr?: OcrEngine
+  /** OCR for scanned pages: a pdf2docx OcrEngine, or one answered later */
+  ocr?: PageOcr
   /** raster scale for page-image fallbacks (pixels per point), default 2 */
   renderScale?: number
   /** called after each analyzed page */
@@ -135,7 +135,7 @@ export async function extractDocumentTree(
     checkAbort(signal)
   }
 
-  const ir = extractIrDocument(analyzed, {
+  const ir = await extractIrDocument(analyzed, {
     pdfium: m,
     ...(password !== undefined ? { password } : {}),
     ...(opts.ocr ? { ocr: opts.ocr } : {}),

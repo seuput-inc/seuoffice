@@ -539,7 +539,7 @@ assertion(
   'p3',
   'P3.4',
   'the engine host’s PDF structure job with OCR finishes in the engine host page: the real worker asks for OCR by message and the recognised text is in its tree',
-  'decision 0041; structure-runner.ts, structure-ocr.ts',
+  'decision 0041; structure-runner.ts, structure-worker.ts askOcr, pdf2docx pipeline.ts',
   (R) => {
     const rec = firstOf(R, 'p3.structure')
     if (!rec) return none('no p3.structure record')

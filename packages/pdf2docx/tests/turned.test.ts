@@ -32,7 +32,7 @@ async function pageWith(
   const page = doc.addPage([612, 792])
   const font = await doc.embedFont(StandardFonts.Helvetica)
   draw(page, font)
-  const ir = extractIrDocument(await doc.save(), { pdfium: await loadPdfium() })
+  const ir = await extractIrDocument(await doc.save(), { pdfium: await loadPdfium() })
   return ir.irPages[0]!
 }
 
