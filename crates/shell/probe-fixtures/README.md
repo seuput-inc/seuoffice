@@ -21,6 +21,11 @@ documents.
   `pages/pixel.png` (one pixel) and `pages/tiny.wasm` (the 8-byte header of an
   empty module) are written for the probes and ship inside the shell binary
   (`tools/asset-licenses.json`).
+- `p3-structure.html` runs on the engine host only: it starts the real PDF
+  structure worker (`/pdf/structure-worker.js`) on `p3-scanned.pdf` and answers
+  its OCR request by message with a fixed recognition (P3.4, decision 0041).
+  `p3-scanned.pdf` is one 300×200 pt page covered by `pixel.png`, written with
+  pdf-lib for the probe; it is not shipped.
 
 ## Running
 

@@ -18,16 +18,20 @@ use super::schemes::STANDINS;
 use crate::app_scheme;
 
 pub fn run(ctx: &Ctx) -> Result<(), String> {
-    let engine = format!(
-        "{}/probe/p3-context.html",
-        app_scheme::native_origin(crate::engine_host::SCHEME_HOST)
-    );
+    let engine = |page: &str| {
+        format!(
+            "{}/probe/{page}",
+            app_scheme::native_origin(crate::engine_host::SCHEME_HOST)
+        )
+    };
     let mut targets: Vec<(String, String)> = vec![
         ("app-shell".into(), app_url("shell", "p3-context.html")),
         ("app-docs".into(), app_url("docs", "p3-context.html")),
         // after docs: its `localStorage` must not hold docs' value
         ("app-sheets".into(), app_url("sheets", "p3-context.html")),
-        ("app-engine".into(), engine),
+        ("app-engine".into(), engine("p3-context.html")),
+        // the PDF structure job with OCR, run by the real worker (decision 0041)
+        ("app-engine-structure".into(), engine("p3-structure.html")),
     ];
     for scheme in STANDINS {
         targets.push((scheme.to_owned(), scheme_url(scheme, "p3/page.html")));

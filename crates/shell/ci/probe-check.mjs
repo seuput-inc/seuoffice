@@ -491,7 +491,7 @@ assertion(
 
 // ------------------------------------------------------------------------------------ P3
 
-const P3_APPS = ['app-shell', 'app-docs', 'app-sheets', 'app-engine']
+const P3_APPS = ['app-shell', 'app-docs', 'app-sheets', 'app-engine', 'app-engine-structure']
 const P3_SCHEMES = [
   'seuoffice-docx-media',
   'md-asset',
@@ -531,15 +531,77 @@ p3Rule(
   P3,
   (rec) => ({ ok: rec.wasm === 'ok', note: rec.wasm }),
 )
-p3Rule(
+// The engine host is served COOP/COEP, and WebView2 isolates it, but WKWebView never isolates a
+// document from a custom scheme handler (decision 0041). What the app relies on is that its
+// engine jobs run there, so the contract is the job and the absence of shared memory, not the
+// isolation.
+assertion(
+  'p3',
   'P3.4',
-  'the engine host (served COOP/COEP) is cross-origin isolated with SharedArrayBuffer',
-  `${P3}; app_scheme.rs engine host headers`,
-  (rec) => ({
-    ok: rec.isolated === true && rec.sab === 'function',
-    note: `crossOriginIsolated=${rec.isolated} SharedArrayBuffer=${rec.sab}`,
-  }),
-  (name) => name === 'app-engine',
+  'the engine host’s PDF structure job with OCR finishes in the engine host page: the real worker asks for OCR by message and the recognised text is in its tree',
+  'decision 0041; structure-runner.ts, structure-ocr.ts',
+  (R) => {
+    const rec = firstOf(R, 'p3.structure')
+    if (!rec) return none('no p3.structure record')
+    const note = `ocr requests ${rec.ocrRequests}, recognised ${rec.recognised}, crossOriginIsolated=${rec.isolated} SharedArrayBuffer=${rec.sab}`
+    return rec.ok && rec.ocrRequests >= 1 && rec.recognised === true
+      ? ok(rec, note)
+      : bad(rec, rec.error ?? note)
+  },
+)
+// Code that runs in a webview and that a page cannot do without when it is not isolated.
+// Node-only files that sleep with Atomics.wait are listed with where they run.
+const ISOLATION_USE =
+  /new SharedArrayBuffer|SharedArrayBuffer as unknown|instanceof SharedArrayBuffer|Atomics\.(wait|notify|waitAsync)\(|crossOriginIsolated/
+const NODE_ONLY = new Map([
+  ['packages/cli/src/fs.ts', 'the CLI, a Node process'],
+  ['packages/electron-utils/src/atomic-write.ts', 'the Electron main process'],
+  ['crates/shell/engine-host/boot.ts', 'reads crossOriginIsolated for its startup log only'],
+])
+const WEBVIEW_ROOTS = ['crates/shell/engine-host', 'apps', 'packages']
+function isolationUses() {
+  const repo = path.resolve(import.meta.dirname, '../../..')
+  const found = []
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      const rel = path.relative(repo, full).split(path.sep).join('/')
+      if (entry.isDirectory()) {
+        if (
+          !['node_modules', 'dist', 'out', 'build', 'tests', 'target', 'native'].includes(
+            entry.name,
+          )
+        )
+          walk(full)
+        continue
+      }
+      if (!/\.(ts|tsx|js|mjs)$/.test(entry.name) || /\.test\.|\.d\.ts$/.test(entry.name)) continue
+      // the Electron main process and Node-side code have shared memory without isolation
+      if (/^apps\/[^/]+\/src\/main\//.test(rel) || NODE_ONLY.has(rel)) continue
+      fs.readFileSync(full, 'utf8')
+        .split('\n')
+        .forEach((line, index) => {
+          const code = line.trim()
+          if (code.startsWith('//') || code.startsWith('*')) return
+          if (ISOLATION_USE.test(code)) found.push(`${rel}:${index + 1}`)
+        })
+    }
+  }
+  for (const root of WEBVIEW_ROOTS) walk(path.join(repo, root))
+  return found
+}
+assertion(
+  'p3',
+  'P3.11',
+  'no code that runs in a webview needs cross-origin isolation (SharedArrayBuffer, Atomics.wait/notify, crossOriginIsolated)',
+  'decision 0041',
+  (R) => {
+    const uses = isolationUses()
+    const rec = firstOf(R, 'p3.structure') ?? R.recs[0]
+    return uses.length
+      ? bad(rec, `used at ${uses.join(', ')}`)
+      : ok(rec, `scanned ${WEBVIEW_ROOTS.join(', ')}`)
+  },
 )
 p3Rule('P3.5', 'localStorage and IndexedDB work in every scheme document', P3, (rec) => ({
   ok: rec.lsAfter === rec.origin && !rec.lsError && rec.idb === 'ok',
