@@ -20,12 +20,64 @@ export interface StructureRunRequest {
 
 // No shared memory: the worker asks for OCR by message and the answer comes back the same way,
 // so a job runs in a page that is not cross-origin isolated (WKWebView never is, decision 0041).
+//
+// Keep one idle worker warm so the first PDF structure/OCR job does not pay the cold script parse
+// and PDFium WebAssembly compilation cost on click. Any aborted, timed-out, or failed job still
+// terminates its worker so cancellation remains immediate and isolated.
+
+let idleWorker: Worker | null = null
+
+function spawnStructureWorker(): Worker {
+  return new Worker(new URL('./pdf/structure-worker.js', document.baseURI), {
+    type: 'module',
+  })
+}
+
+function parkIdleWorker(worker: Worker): void {
+  if (idleWorker !== null) {
+    worker.terminate()
+    return
+  }
+  const drop = () => {
+    if (idleWorker === worker) idleWorker = null
+    worker.onerror = null
+    worker.onmessageerror = null
+    worker.onmessage = null
+    worker.terminate()
+  }
+  worker.onerror = drop
+  worker.onmessageerror = drop
+  worker.onmessage = null
+  idleWorker = worker
+}
+
+/** Pre-starts the idle structure worker and warms its PDFium WebAssembly module in the background. */
+export function warmStructureWorker(): void {
+  if (idleWorker !== null || typeof Worker !== 'function') return
+  const worker = spawnStructureWorker()
+  parkIdleWorker(worker)
+  try {
+    worker.postMessage({ type: 'warmup' })
+  } catch {
+    resetStructureWorker()
+  }
+}
+
+/** Terminates any parked idle structure worker (used on page teardown and in tests). */
+export function resetStructureWorker(): void {
+  const worker = idleWorker
+  idleWorker = null
+  if (!worker) return
+  worker.onerror = null
+  worker.onmessageerror = null
+  worker.onmessage = null
+  worker.terminate()
+}
 
 export async function runStructureTree(request: StructureRunRequest): Promise<unknown> {
   if (request.signal.aborted) throw new DOMException('The job was cancelled', 'AbortError')
-  const worker = new Worker(new URL('./pdf/structure-worker.js', document.baseURI), {
-    type: 'module',
-  })
+  const worker = idleWorker ?? spawnStructureWorker()
+  if (idleWorker === worker) idleWorker = null
   const { promise, resolve, reject } = Promise.withResolvers<unknown>()
   let settled = false
   const lifetime = new AbortController()
@@ -38,9 +90,16 @@ export async function runStructureTree(request: StructureRunRequest): Promise<un
     for (const clear of ocrTimers) clear()
     ocrTimers.clear()
     lifetime.abort()
-    worker.terminate()
-    if (error) reject(error)
-    else resolve(result)
+    worker.onerror = null
+    worker.onmessageerror = null
+    worker.onmessage = null
+    if (error) {
+      worker.terminate()
+      reject(error)
+    } else {
+      parkIdleWorker(worker)
+      resolve(result)
+    }
   }
   const abort = () => finish(new DOMException('The job was cancelled', 'AbortError'))
   request.signal.addEventListener('abort', abort, { once: true })
