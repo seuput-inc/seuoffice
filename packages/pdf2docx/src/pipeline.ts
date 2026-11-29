@@ -14,12 +14,12 @@ import {
   readDocMetadata,
   renderPageByIndexPng,
   renderPageWithoutTextPng,
-  withPdfDocument,
+  withPdfDocumentAsync,
 } from './extract'
 import type { ExtractedPage, PdfiumModule } from './extract'
 import type { IrPage, PageBlock, PageRender, TextBlock } from './ir'
 import { coverageRatio, type Rect } from './geometry'
-import { tryOcrScannedPage, type OcrEngine } from './ocr'
+import { recognizeScannedPage, tryOcrScannedPage, type PageOcr } from './ocr'
 
 export interface ConvertOptions {
   /** initialized @embedpdf/pdfium module (see package header comment) */
@@ -34,7 +34,7 @@ export interface ConvertOptions {
    * Only pages with NO usable text layer enter the OCR path; every gate
    * failure keeps today's full-page-image fallback.
    */
-  ocr?: OcrEngine
+  ocr?: PageOcr
   /**
    * cell-data mode (xlsx exporter): the output carries data rows, not a page
    * facsimile, so bitmap fallbacks are pure loss. Keeps text covered by
@@ -295,17 +295,20 @@ export function isScannedDocument(pageResults: PageResult[], pages: number): boo
   return pages > 0 && scannedPages > pages / 2
 }
 
-export function extractIrDocument(pdf: Uint8Array, opts: ConvertOptions): IrDocument {
+export async function extractIrDocument(
+  pdf: Uint8Array,
+  opts: ConvertOptions,
+): Promise<IrDocument> {
   const m = opts.pdfium
   const irPages: IrPage[] = []
   const warnings: string[] = []
   const pageResults: PageResult[] = []
   let furnitureHf: FurnitureHf[] = []
 
-  withPdfDocument(
+  await withPdfDocumentAsync(
     m,
     pdf,
-    (doc) => {
+    async (doc) => {
       const total = m._FPDF_GetPageCount(doc)
       // a document that opens but exposes ZERO pages is unreadable in practice
       // (e.g. PDF 2.0 BrotliDecode page trees PDFium cannot decompress) — a
@@ -365,11 +368,15 @@ export function extractIrDocument(pdf: Uint8Array, opts: ConvertOptions): IrDocu
         // gate failure keeps the full-page-image fallback below unchanged.
         // Recognition reads a dedicated >=3 px/pt render (~216 dpi) — the
         // scale-2 fallback render costs measurable accuracy on small print.
+        // Only an engine that answers later is awaited: with a synchronous one
+        // (Electron, CLI) the conversion never yields mid-document.
         let ocrConfidence: number | undefined
         if (page.scanned && opts.ocr) {
           const hiRender =
             renderPageByIndexPng(m, doc, i, Math.max(opts.renderScale ?? 2, 3)) ?? undefined
-          const recovered = tryOcrScannedPage(extracted, opts.ocr, hiRender, listSeq)
+          const answer = recognizeScannedPage(extracted, opts.ocr, hiRender)
+          const recognition = answer instanceof Promise ? await answer : answer
+          const recovered = tryOcrScannedPage(extracted, recognition, listSeq)
           if (recovered) {
             page = recovered.page
             ocrConfidence = recovered.confidence
