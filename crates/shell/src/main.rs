@@ -720,6 +720,9 @@ fn main() {
                     ipc.views.remove_window(id);
                 }
             }
+            if let WindowEvent::Destroyed = event {
+                host::quit::on_window_destroyed(window.app_handle(), window.label());
+            }
         })
         .on_page_load(|webview, payload| {
             // `did-finish-load`: the stored interface scale goes into every page
