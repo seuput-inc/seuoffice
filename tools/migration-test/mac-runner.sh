@@ -377,14 +377,22 @@ fi
 [ -z "$quit_failed" ] || exit 1
 result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
 result passed
-node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" <<'NODE'
+node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "${TO_YML:-}" "${NEXT_YML:-}" <<'NODE'
 const fs = require('node:fs')
-const [output, from, to, next, toPath, nextPath, notesPath, adhocCleared] = process.argv.slice(2)
+const [output, from, to, next, toPath, nextPath, notesPath, adhocCleared, toYml, nextYml] = process.argv.slice(2)
 const receipt = (file) => file ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
 const notes = fs.readFileSync(notesPath, 'utf8').split('\n').filter(Boolean)
   .map((line) => { const [label, version, note] = line.split('\t'); return { label, version, note } })
+const feedRewritten = true
+const resigned = true
+const originalChannelYmlUsed = Boolean(toYml) && (!next || Boolean(nextYml))
+const unmodifiedCandidate = !feedRewritten && !resigned && originalChannelYmlUsed
 fs.writeFileSync(output, JSON.stringify({
   from, to, next, passed: true,
+  feedRewritten,
+  resigned,
+  originalChannelYmlUsed,
+  unmodifiedCandidate,
   toReceipt: receipt(toPath), nextReceipt: receipt(nextPath),
   checks: [
     'profile-initially-absent', 'seeded', 'candidate-ui-data',

@@ -50,7 +50,14 @@ if (-not $roaming -or -not $env:APPDATA -or
 }
 $ud = Join-Path $roaming 'seuoffice'
 $env:SEUOFFICE_USER_DATA = $ud
-$result = [ordered]@{ from = $From; to = $ToVersion; next = $NextVersion; fault = $Fault; steps = @() }
+$result = [ordered]@{
+  from = $From; to = $ToVersion; next = $NextVersion; fault = $Fault
+  feedRewritten = $false
+  resigned = $false
+  originalChannelYmlUsed = ([bool]$ToYml -and ((-not $Next) -or [bool]$NextYml))
+  unmodifiedCandidate = $false
+  steps = @()
+}
 if ($ToReceipt) { $result.toReceipt = Get-Content -Raw $ToReceipt | ConvertFrom-Json }
 if ($NextReceipt) { $result.nextReceipt = Get-Content -Raw $NextReceipt | ConvertFrom-Json }
 
@@ -89,6 +96,14 @@ function InstallDir {
     if ($dir) { return $dir }
   }
   Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
+}
+function UninstallKeyMatches([string]$expectedVersion) {
+  $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+    Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -like 'SeuOffice*' })
+  if ($entries.Count -ne 1) { return $false }
+  $props = Get-ItemProperty $entries[0].PSPath -ErrorAction SilentlyContinue
+  if (-not $props -or ($props.DisplayVersion -replace '\.0$', '') -ne $expectedVersion) { return $false }
+  return $true
 }
 function Exe { Join-Path (InstallDir) 'SeuOffice.exe' }
 function ExeVersion {
@@ -129,6 +144,7 @@ function Feed($installer, $version, $yml, $previousInstaller = $null) {
   if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
   $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
     -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Out "feed-$version.log")
+  $script:result.feedRewritten = $true
   & node (Join-Path $here 'feed.mjs') point --resources (Join-Path (InstallDir) 'resources') --url "http://127.0.0.1:$FeedPort/" |
     Out-Null
 }
@@ -283,17 +299,31 @@ try {
     $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
     $command = (Get-ItemProperty $runOnce -ErrorAction SilentlyContinue).SeuOfficeRestorePrevious
     $script = Join-Path $env:LOCALAPPDATA 'seuoffice-restore-previous.cmd'
-    $recovery = [ordered]@{ registered = [bool]$command; command = $command; script = (Test-Path $script) }
+    $recovery = [ordered]@{
+      registered = [bool]$command
+      runOnceRegistered = [bool]$command
+      command = $command
+      script = (Test-Path $script)
+      runOnceExitCode = $null
+      previousAppRestored = $false
+      uninstallKeyRestored = $false
+    }
     if ($command) {
       Remove-ItemProperty $runOnce -Name SeuOfficeRestorePrevious
       & cmd.exe /c $script
       $recovery.exit = $LASTEXITCODE
+      $recovery.runOnceExitCode = $LASTEXITCODE
       $recovery.scriptLeft = Test-Path $script
       $recovery.previousLeft = Test-Path "$(InstallDir).previous"
+      $recovery.previousAppRestored = ((ExeVersion) -eq $fromVersion)
+      $recovery.uninstallKeyRestored = (UninstallKeyMatches $fromVersion)
     }
     Step 'sign-in-recovery' $recovery
-    if ($command -and ($recovery.scriptLeft -or $recovery.previousLeft)) {
-      Fail 'the sign-in recovery did not put the previous version back'
+    if (-not $command) {
+      Fail 'kill-installer did not register RunOnce recovery'
+    }
+    if ($recovery.runOnceExitCode -ne 0 -or $recovery.scriptLeft -or $recovery.previousLeft -or -not $recovery.previousAppRestored -or -not $recovery.uninstallKeyRestored) {
+      Fail 'the sign-in recovery did not put the previous version and Uninstall key back'
     }
   } elseif ($installer) {
     # an update waits up to 90 s for the new app's start mark; 10 min is a hang
@@ -315,17 +345,28 @@ try {
   StopApp
   $version = ExeVersion
   $files = if (Test-Path (InstallDir)) { @(Get-ChildItem (InstallDir) | ForEach-Object Name) } else { @() }
+  $uninstallRestored = (UninstallKeyMatches $fromVersion)
   Step 'after-install' @{
-    version = $version; appStartedByInstaller = $started; seconds = $t.Elapsed.TotalSeconds
+    version = $version; appStartedByInstaller = $started; autoRestarted = $started
+    previousAppRestored = ($version -eq $fromVersion)
+    uninstallKeyRestored = $uninstallRestored
+    seconds = $t.Elapsed.TotalSeconds
     installDir = (InstallDir); installDirFiles = $files
   }
 
+  if ($Fault -eq 'block-start') {
+    if (-not $installer) { Fail 'no installer started' }
+    if ($installer.ExitCode -ne 3) { Fail "block-start installer ended with $($installer.ExitCode), expected 3 (rolled back)" }
+    if (-not $started) { Fail 'block-start rollback did not automatically restart the previous version' }
+    if (-not $uninstallRestored) { Fail 'block-start rollback did not restore the previous Uninstall key' }
+  }
   if ($Fault -eq 'lock-file') {
     # hooks.nsh: nothing written, exit code 5, the installed version started again
     if (-not $installer) { Fail 'no installer started' }
     if ($installer.ExitCode -ne 5) { Fail "the installer ended with $($installer.ExitCode), expected 5 (kept the installed version)" }
     if ($answered.Count -eq 0) { Fail 'the installer did not say it kept the installed version' }
     if (-not $started) { Fail 'the installed version was not started again' }
+    if (-not $uninstallRestored) { Fail 'lock-file did not preserve the previous Uninstall key' }
   }
 
   # 4. the data, read by the app now installed
@@ -346,16 +387,19 @@ try {
     & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
     if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }
     $downloadSeconds = $t.Elapsed.TotalSeconds
-    # what the updater took from the feed: block-map ranges, or the whole file
+    # what the updater took from the feed: actual HTTP 200/206 blockmap and range requests
     $name = Split-Path -Leaf $Next
-    $log = @(Get-Content (Join-Path $Out "feed-$NextVersion.log") | Where-Object { $_ -match [regex]::Escape("/$name ") })
+    $feedLogLines = @(Get-Content (Join-Path $Out "feed-$NextVersion.log"))
+    $log = @($feedLogLines | Where-Object { $_ -match ('^(GET|HEAD)\s+' + [regex]::Escape("/$name") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
     $ranges = @($log | Where-Object { $_ -match ' range ' })
+    $blockMapRequests = @($feedLogLines | Where-Object { $_ -match ('^(GET|HEAD)\s+' + [regex]::Escape("/$name.blockmap") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
     $download = @{
       seconds = $downloadSeconds; installerBytes = (Get-Item $Next).Length
       rangeRequests = $ranges.Count
       rangeBytes = ($ranges | ForEach-Object { [long]($_ -split ' ')[-1] } | Measure-Object -Sum).Sum
       wholeFile = [bool]($log | Where-Object { $_ -notmatch ' range ' })
-      blockMap = Test-Path "$Next.blockmap"
+      blockMapRequests = $blockMapRequests.Count
+      blockMap = ($blockMapRequests.Count -gt 0)
     }
     Step 'second-update-download' $download
     for ($i = 0; $i -lt 180 -and (ExeVersion) -ne $NextVersion; $i++) { Start-Sleep 1 }
@@ -370,6 +414,7 @@ try {
     StopApp
     Step 'second-update' @{ version = (ExeVersion) }
   }
+  $result.unmodifiedCandidate = (-not $result.feedRewritten) -and (-not $result.resigned) -and $result.originalChannelYmlUsed
   $result.passed = $true
 } finally {
   if ($Fault -eq 'block-start' -and (Test-Path $ifeo)) { Remove-Item -Force -Path $ifeo }
