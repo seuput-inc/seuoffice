@@ -1,4 +1,4 @@
-# The migration acceptance test of decision 0029 on Windows: a real desktop
+﻿# The migration acceptance test of decision 0029 on Windows: a real desktop
 # (by hand, docs/seuoffice/3단계-넘어가기-시험.md) or a runner
 # (.github/workflows/seuoffice-migration.yml). One run is one path:
 #
@@ -116,13 +116,16 @@ function Hashes($name) {
     ForEach-Object { '{0} {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash, $_.FullName.Substring($ud.Length) } |
     Sort-Object | Set-Content (Join-Path $Out "userdata-$name.txt")
 }
-function Feed($installer, $version, $yml) {
+function Feed($installer, $version, $yml, $previousInstaller = $null) {
   $dir = Join-Path $Out "feed-$version"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $make = @('make', '--file', $installer, '--version', $version, '--out', $dir)
   if ($yml) { $make += @('--yml', $yml) }
   & node (Join-Path $here 'feed.mjs') @make | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "feed for $version does not match the release files" }
+  if ($previousInstaller -and (Test-Path "$previousInstaller.blockmap")) {
+    Copy-Item -LiteralPath "$previousInstaller.blockmap" -Destination (Join-Path $dir "$(Split-Path -Leaf $previousInstaller).blockmap") -Force
+  }
   if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
   $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
     -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Out "feed-$version.log")
@@ -337,7 +340,7 @@ try {
 
   # 5. the new build updates itself from the same feed
   if ($Fault -eq 'none' -and $Next) {
-    Feed $Next $NextVersion $NextYml
+    Feed $Next $NextVersion $NextYml $To
     StartApp @()
     $t = [Diagnostics.Stopwatch]::StartNew()
     & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion

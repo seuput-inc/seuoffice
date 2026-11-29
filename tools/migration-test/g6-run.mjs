@@ -58,7 +58,7 @@ export function initialReport(platform, channel) {
   }
 }
 
-export function recordArrival(report, plan, evidence, observed) {
+export function recordArrival(report, plan, evidence, observed, stats) {
   const hop = report.hops.find((h) => h.status === 'RUNNING')
   if (
     !hop ||
@@ -66,6 +66,7 @@ export function recordArrival(report, plan, evidence, observed) {
     evidence.version !== plan[hop.to].version ||
     !observed(hop.to) ||
     evidence.recent !== true ||
+    (evidence.localStorageImport !== undefined && evidence.localStorageImport !== true) ||
     typeof evidence.profile !== 'string' ||
     !evidence.profile ||
     !/^[a-f0-9]{64}$/.test(evidence.document)
@@ -83,6 +84,8 @@ export function recordArrival(report, plan, evidence, observed) {
     profile: evidence.profile,
     document: evidence.document,
     recent: true,
+    ...(evidence.localStorageImport === true ? { localStorageImport: true } : {}),
+    ...(stats ? { download: stats(hop.to) } : {}),
   })
   if (hop.to === 'first') report.hops[2].status = 'RUNNING'
 }
@@ -232,7 +235,7 @@ async function main(action) {
             continue
           }
           try {
-            recordArrival(report, plan, JSON.parse(line.slice(9)), feed.observed)
+            recordArrival(report, plan, JSON.parse(line.slice(9)), feed.observed, feed.stats)
             json(output, report)
           } catch (err) {
             invalid = err

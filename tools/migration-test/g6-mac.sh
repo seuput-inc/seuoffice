@@ -149,9 +149,13 @@ for stage in first next; do
     failed 'profile path or directory identity changed'
   lsof -nP -a -p "$pid" "$profile/shell-instance.lock" >/dev/null ||
     failed 'new Tauri process does not hold the original profile instance file'
+  ls_import="$profile/localstorage-import-v1.json"
+  [[ -f $ls_import && ! -L $ls_import ]] &&
+    node -e 'const data = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (data?.version !== 1 || !data.origins || typeof data.origins !== "object" || Array.isArray(data.origins)) process.exit(1)' "$ls_import" ||
+    failed 'new Tauri process did not produce a valid localStorage import cache'
   [[ $(pid_of_app) == "$pid" && -f $doc && ! -L $doc && $(hashfile "$doc") == "$digest" ]] ||
     failed 'new process or synthetic document changed during verification'
-  printf 'G6_EVENT {"stage":"%s","version":"%s","profile":"%s","document":"%s","recent":true}\n' \
+  printf 'G6_EVENT {"stage":"%s","version":"%s","profile":"%s","document":"%s","recent":true,"localStorageImport":true}\n' \
     "$stage" "$v" "$profile" "$digest"
   current=$stage
 done

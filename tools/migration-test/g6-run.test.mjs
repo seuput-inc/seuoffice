@@ -39,9 +39,11 @@ function feeds(t) {
       name = `example-${version}-stable.zip`
     const sub = join(dir, stage),
       installer = join(sub, name),
+      blockmap = join(sub, `${name}.blockmap`),
       yml = join(sub, 'stable-mac.yml')
     mkdirSync(sub)
     writeFileSync(installer, `payload-${stage}`)
+    writeFileSync(blockmap, `blockmap-${stage}`)
     writeFileSync(
       yml,
       `version: ${version}\nfiles:\n  - url: ${name}\n    sha512: c2hh\n    size: 12\npath: ${name}\nsha512: c2hh\n`,
@@ -51,6 +53,7 @@ function feeds(t) {
       installer,
       files: [
         { kind: 'archive', path: installer },
+        { kind: 'blockmap', path: blockmap },
         { kind: 'feed', path: yml },
       ],
     }
@@ -111,8 +114,56 @@ test('loopback offers only the staged channel and a partial payload is not an in
 test('manifests cannot escape the staged files or override a download with an external URL', (t) => {
   const plan = feeds(t)
   writeFileSync(
-    plan.first.files[1].path,
+    plan.first.files.find((file) => file.kind === 'feed').path,
     'version: 1.0.0\nfiles:\n  - url: https://example.invalid/file.exe\npath: file.exe\n',
   )
   assert.throws(() => suffixFeed(plan, () => 'first'), /nonlocal/)
+})
+
+test('next stage serves previous blockmap for differential download and tracks range telemetry', async (t) => {
+  let stage = 'next'
+  const plan = feeds(t)
+  const feed = suffixFeed(plan, () => stage)
+  feed.server.listen(0, '127.0.0.1')
+  await once(feed.server, 'listening')
+  t.after(() => {
+    feed.server.closeAllConnections()
+    feed.server.close()
+  })
+  const get = (p, init) => fetch(`http://127.0.0.1:${feed.server.address().port}/${p}`, init)
+  // Previous installer remains forbidden, while previous blockmap is served for differential update.
+  assert.equal((await get('example-1.0.0-stable.zip')).status, 404)
+  assert.equal(await (await get('example-1.0.0-stable.zip.blockmap')).text(), 'blockmap-first')
+  assert.equal(await (await get('example-1.0.1-stable.zip.blockmap')).text(), 'blockmap-next')
+  assert.match(await (await get('stable-mac.yml')).text(), /1\.0\.1/)
+  const range = await get('example-1.0.1-stable.zip', { headers: { range: 'bytes=0-3' } })
+  assert.equal(range.status, 206)
+  assert.equal(await range.text(), 'payl')
+  assert.deepEqual(feed.stats('next'), {
+    rangeRequests: 1,
+    rangeBytes: 4,
+    wholeFile: false,
+    blockMapRead: true,
+    previousBlockMapRead: true,
+  })
+
+  const result = initialReport('win32', 'stable')
+  result.hops[1].status = 'PASSED'
+  result.hops[1].profile = 'C:\\profile'
+  result.hops[1].document = 'a'.repeat(64)
+  result.hops[2].status = 'RUNNING'
+  const baseArrival = {
+    stage: 'next',
+    version: '1.0.1',
+    recent: true,
+    localStorageImport: true,
+    document: 'a'.repeat(64),
+    profile: 'C:\\profile',
+  }
+  assert.throws(() =>
+    recordArrival(result, plan, { ...baseArrival, localStorageImport: false }, feed.observed),
+  )
+  recordArrival(result, plan, baseArrival, feed.observed, feed.stats)
+  assert.equal(result.hops[2].localStorageImport, true)
+  assert.deepEqual(result.hops[2].download, feed.stats('next'))
 })

@@ -202,6 +202,7 @@ jobs:
           OTHER_MODE: ${{ inputs.bridge_provenance_only || inputs.to_tag != '' || inputs.next_tag != '' || inputs.faults != '' || inputs.from != 'oldest,previous' }}
         run: |
           test "$OTHER_MODE" = false
+          node --test tools/migration-test/g6-run.test.mjs
           node tools/migration-test/g6-run.mjs prepare
       - name: Install the QA bridge and observe two in-app updates
         env:
@@ -234,7 +235,7 @@ jobs:
       # no step here runs Electron: --ignore-scripts skips its download
       - name: Check bridge provenance rules and quit policy
         run: |
-          node --test tools/migration-test/bridge-artifact.test.mjs
+          node --test tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-run.test.mjs
           npm ci --ignore-scripts
           npx vitest run --root tools/migration-test
       - id: t
