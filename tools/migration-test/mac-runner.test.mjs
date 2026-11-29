@@ -104,3 +104,21 @@ exit 1
   )
   assert.equal(resEmpty.status, 0, resEmpty.stderr)
 })
+
+test('mac-runner.sh explicitly excludes ad-hoc/mock keychain runs from real keychain continuity evidence in receipt and summary', () => {
+  assert.match(
+    macRunner,
+    /keychain-continuity: EXCLUDED \(ad-hoc\/mock only; Developer ID signed build required/,
+    'result.txt summary must explicitly note ad-hoc/mock keychain exclusion',
+  )
+  assert.match(
+    macRunner,
+    /excludedFromRealKeychainEvidence:\s*true/,
+    'result.json must explicitly flag excludedFromRealKeychainEvidence: true',
+  )
+  assert.match(
+    macRunner,
+    /real-macos-keychain-continuity/,
+    'result.json must list real-macos-keychain-continuity in exclusions',
+  )
+})
