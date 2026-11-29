@@ -239,6 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       faults: ${{ steps.r.outputs.faults }}
+      channels: ${{ steps.r.outputs.channels }}
       real_feed: ${{ steps.r.outputs.real_feed }}
       from: ${{ steps.r.outputs.from }}
       to: ${{ steps.r.outputs.to }}
@@ -341,7 +342,13 @@ jobs:
             case "$fault" in none|kill-installer|block-start|lock-file) ;; *) fail "Unknown fault $fault" ;; esac
           done
           echo "faults=$(echo "$faults" | tr ',' '\n' | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
-          echo "from $from, to ${to:-run $TO_RUN}, next ${next:-run $NEXT_RUN}, faults $faults"
+          if [ -n "$TO_RUN" ]; then
+            channels='["latest","stable"]'
+          else
+            channels='["latest"]'
+          fi
+          echo "channels=$channels" >> "$GITHUB_OUTPUT"
+          echo "from $from, to ${to:-run $TO_RUN}, next ${next:-run $NEXT_RUN}, faults $faults, channels $channels"
 
   windows:
     needs: resolve
@@ -351,6 +358,7 @@ jobs:
       fail-fast: false
       matrix:
         from: ${{ fromJSON(needs.resolve.outputs.from) }}
+        channel: ${{ fromJSON(needs.resolve.outputs.channels) }}
         fault: ${{ fromJSON(needs.resolve.outputs.faults) }}
     steps:
       - uses: actions/checkout@v4
@@ -361,6 +369,7 @@ jobs:
         id: builds
         shell: bash
         env:
+          CHANNEL: ${{ matrix.channel }}
           TO_RUN: ${{ inputs.to_run }}
           TO_VERSION: ${{ inputs.to_version }}
           TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
@@ -375,7 +384,7 @@ jobs:
           get() {
             local prefix=$1 run=$2 version=$3 sha=$4 release=$5 dir="$RUNNER_TEMP/$1"
             if [ -n "$run" ]; then
-              node tools/migration-test/candidate.mjs win32 "$run" "$version" "$sha" "$dir" "$prefix"
+              node tools/migration-test/candidate.mjs win32 "$run" "$version" "$sha" "$dir" "$prefix" release "${CHANNEL:-latest}"
             else
               version=${release#v}
               mkdir -p "$dir"
@@ -394,7 +403,7 @@ jobs:
           }
           get to "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$TO_RELEASE"
           if [ -n "$NEXT_RUN$NEXT_RELEASE" ]; then get next "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$NEXT_RELEASE"; fi
-      - name: Update from ${{ matrix.from }} (${{ matrix.fault }})
+      - name: Update from ${{ matrix.from }} (${{ matrix.channel }}, ${{ matrix.fault }})
         shell: pwsh
         run: |
           $next = @{ Next = '${{ steps.builds.outputs.next }}'; NextVersion = '${{ steps.builds.outputs.next_version }}' }
@@ -406,7 +415,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: migration-windows-${{ matrix.from }}-${{ matrix.fault }}
+          name: migration-windows-${{ matrix.from }}-${{ matrix.channel }}-${{ matrix.fault }}
           path: ${{ runner.temp }}/migration
           if-no-files-found: ignore
 
@@ -418,6 +427,7 @@ jobs:
       fail-fast: false
       matrix:
         from: ${{ fromJSON(needs.resolve.outputs.from) }}
+        channel: ${{ fromJSON(needs.resolve.outputs.channels) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -426,6 +436,7 @@ jobs:
       - name: Candidate and next builds
         id: builds
         env:
+          CHANNEL: ${{ matrix.channel }}
           TO_RUN: ${{ inputs.to_run }}
           TO_VERSION: ${{ inputs.to_version }}
           TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
@@ -440,7 +451,7 @@ jobs:
           get() {
             local prefix=$1 run=$2 version=$3 sha=$4 release=$5 dir="$RUNNER_TEMP/$1"
             if [ -n "$run" ]; then
-              node tools/migration-test/candidate.mjs darwin "$run" "$version" "$sha" "$dir" "$prefix"
+              node tools/migration-test/candidate.mjs darwin "$run" "$version" "$sha" "$dir" "$prefix" release "${CHANNEL:-latest}"
             else
               version=${release#v}
               mkdir -p "$dir"
@@ -459,7 +470,7 @@ jobs:
           }
           get to "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$TO_RELEASE"
           if [ -n "$NEXT_RUN$NEXT_RELEASE" ]; then get next "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$NEXT_RELEASE"; fi
-      - name: Update from ${{ matrix.from }}
+      - name: Update from ${{ matrix.from }} (${{ matrix.channel }})
         env:
           TO: ${{ steps.builds.outputs.to }}
           TO_VERSION: ${{ steps.builds.outputs.to_version }}
@@ -474,101 +485,57 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: migration-mac-${{ matrix.from }}
+          name: migration-mac-${{ matrix.from }}-${{ matrix.channel }}
           path: ${{ runner.temp }}/migration
           if-no-files-found: ignore
 
-  baseline-evidence:
-    if: ${{ !inputs.bridge_provenance_only && !inputs.loopback_bridge && !inputs.produce_loopback_bundle && inputs.to_run != '' }}
+  release-receipt:
+    # Issue a promotable rust-migration-receipt ONLY after every dual-OS,
+    # dual-channel (latest + stable), and Windows rollback fault job succeeds
+    # for a non-loopback, non-baseline candidate dispatch. Never runs on
+    # loopback, bridge-provenance, tag, or partial-failure runs.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.bridge_provenance_only &&
+      !inputs.loopback_bridge &&
+      !inputs.produce_loopback_bundle &&
+      inputs.to_run != '' &&
+      inputs.to_tag == '' &&
+      inputs.next_tag == ''
     needs: [resolve, windows, mac]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/build-g6-release-receipt.mjs
+            tools/verify-rust-release.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           pattern: migration-*
           path: ${{ runner.temp }}/migration-results
-      - name: Bind the modified-install baseline to its inputs (not a release receipt)
+      - name: Verify dual-OS, dual-channel, and rollback evidence and issue rust-migration-receipt
         env:
           RESULTS: ${{ runner.temp }}/migration-results
+          OUTPUT_PATH: ${{ runner.temp }}/rust-migration-receipt.json
           FROM: ${{ needs.resolve.outputs.from }}
           OLDEST: ${{ needs.resolve.outputs.oldest }}
           PREVIOUS: ${{ needs.resolve.outputs.previous }}
+          CHANNELS: ${{ needs.resolve.outputs.channels }}
           CANDIDATE_RUN: ${{ inputs.to_run }}
           VERSION: ${{ inputs.to_version }}
           SOURCE_SHA: ${{ inputs.to_source_sha }}
           NEXT_RUN: ${{ inputs.next_run }}
           NEXT_VERSION: ${{ inputs.next_version }}
           NEXT_SOURCE_SHA: ${{ inputs.next_source_sha }}
-        run: |
-          node <<'NODE'
-          const fs = require('node:fs')
-          const path = require('node:path')
-          const env = process.env
-          const fail = (message) => { throw new Error(message) }
-          const from = JSON.parse(env.FROM)
-          const expectedOrigins = [...new Set([env.OLDEST, env.PREVIOUS])].sort()
-          if (!Array.isArray(from) || !expectedOrigins.every(Boolean) ||
-              JSON.stringify([...from].sort()) !== JSON.stringify(expectedOrigins)) fail('migration requires exactly the oldest and previous Electron origins')
-          const read = (name) => JSON.parse(fs.readFileSync(path.join(env.RESULTS, name, 'result.json'), 'utf8'))
-          const references = new Map()
-          const results = []
-          function bind(receipt, platform, next) {
-            const expected = next
-              ? { runId: env.NEXT_RUN, version: env.NEXT_VERSION, sourceSha: env.NEXT_SOURCE_SHA }
-              : { runId: env.CANDIDATE_RUN, version: env.VERSION, sourceSha: env.SOURCE_SHA }
-            const arch = platform === 'win32' ? 'x64' : 'arm64'
-            if (!receipt || receipt.platform !== platform || receipt.arch !== arch || receipt.channel !== 'latest' ||
-                receipt.artifact !== (platform === 'win32' ? 'rust-bundle-win' : 'rust-bundle-mac') ||
-                receipt.runId !== expected.runId || receipt.version !== expected.version ||
-                receipt.sourceSha !== expected.sourceSha || !/^[a-f0-9]{40}$/.test(receipt.definitionSha || '') ||
-                !Array.isArray(receipt.channels)) fail(`invalid ${platform} ${next ? 'next' : 'candidate'} receipt`)
-            const key = `${platform}:${next}`
-            const identity = JSON.stringify({ definitionSha: receipt.definitionSha, channels: receipt.channels })
-            if (references.has(key) && references.get(key).identity !== identity) fail(`inconsistent ${key} bytes`)
-            references.set(key, { identity, receipt })
-          }
-          for (const origin of from) {
-            const mac = read(`migration-mac-${origin}`)
-            if (mac.from !== origin || mac.to !== env.VERSION || mac.next !== env.NEXT_VERSION || mac.passed !== true ||
-                !['profile-initially-absent', 'seeded', 'candidate-ui-data', 'second-update-ui-data'].every((step) => mac.checks?.includes(step))) fail(`incomplete mac migration ${origin}`)
-            bind(mac.toReceipt, 'darwin', false)
-            bind(mac.nextReceipt, 'darwin', true)
-            results.push({ platform: 'darwin', result: mac })
-            for (const fault of ['none', 'kill-installer', 'block-start', 'lock-file']) {
-              const win = read(`migration-windows-${origin}-${fault}`)
-              const steps = new Set((win.steps || []).map((step) => step.step))
-              const required = ['profile', 'installed', 'seeded', 'installer-started', 'after-install', 'checked']
-              if (fault === 'none') required.push('installer-ended', 'second-update-download', 'second-update')
-              if (fault === 'kill-installer') required.push('installer-killed', 'sign-in-recovery')
-              if (fault === 'block-start') required.push('installer-ended')
-              if (fault === 'lock-file') required.push('file-held', 'installer-ended')
-              if (win.from !== origin || win.to !== env.VERSION || win.next !== env.NEXT_VERSION ||
-                  win.fault !== fault || win.passed !== true || win.skipped || win.failure ||
-                  !required.every((step) => steps.has(step)) ||
-                  (fault === 'none' && !win.steps.some((step) => step.step === 'second-update' && step.data?.version === env.NEXT_VERSION))) fail(`incomplete Windows migration ${origin}/${fault}`)
-              bind(win.toReceipt, 'win32', false)
-              bind(win.nextReceipt, 'win32', true)
-              results.push({ platform: 'win32', result: win })
-            }
-          }
-          const win = references.get('win32:false').receipt
-          const mac = references.get('darwin:false').receipt
-          const nextWin = references.get('win32:true').receipt
-          const nextMac = references.get('darwin:true').receipt
-          if (win.definitionSha !== mac.definitionSha || nextWin.definitionSha !== nextMac.definitionSha) fail('candidate workflow definitions differ')
-          const result = {
-            schema: 'seuoffice-migration-baseline/v1', g6: 'NOT_TESTED', promotable: false, sourceSha: env.SOURCE_SHA,
-            definitionSha: env.GITHUB_SHA, workflowRunId: env.GITHUB_RUN_ID,
-            candidateRunId: env.CANDIDATE_RUN, version: env.VERSION,
-            next: { runId: env.NEXT_RUN, version: env.NEXT_VERSION, sourceSha: env.NEXT_SOURCE_SHA, definitionSha: nextWin.definitionSha,
-              platforms: [nextWin, nextMac].map(({ platform, arch, channel, artifact, channels }) => ({ platform, arch, channel, artifact, channels })) },
-            origins: expectedOrigins, results,
-            platforms: [win, mac].map(({ platform, arch, channels }) => ({ platform, arch, channels })),
-          }
-          fs.writeFileSync(path.join(env.RUNNER_TEMP, 'migration-baseline.json'), JSON.stringify(result, null, 2) + '\n')
-          NODE
+        run: node scripts/build-g6-release-receipt.mjs
       - uses: actions/upload-artifact@v4
         with:
-          name: migration-baseline
-          path: ${{ runner.temp }}/migration-baseline.json
+          name: rust-migration-receipt
+          path: ${{ runner.temp }}/rust-migration-receipt.json
           if-no-files-found: error
