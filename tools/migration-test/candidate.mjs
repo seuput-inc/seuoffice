@@ -25,7 +25,13 @@ const loopback = mode === 'loopback'
 const mac = platform === 'darwin'
 const base = loopback ? 'rust-qa-loopback' : 'rust-bundle'
 const repository = process.env.GH_REPO
+const APPROVED_REPOSITORY = 'seuput-inc/seuoffice'
 const workflow = '.github/workflows/seuoffice-migration.yml'
+const APPROVED_RELEASE_WORKFLOWS = new Set([
+  '.github/workflows/seuoffice-shell.yml',
+  '.github/workflows/seuoffice-desktop.yml',
+])
+const APPROVED_RELEASE_BRANCHES = new Set(['main', 'integration/tauri-first-candidate'])
 const signerWorkflow = '.github/workflows/seuoffice-rust-bundle.yml'
 const qaBranch = 'integration/tauri-first-candidate'
 const fail = (message) => {
@@ -40,11 +46,12 @@ if (
   !/^[a-z][a-z0-9_]*$/.test(prefix || '') ||
   !['release', 'loopback'].includes(mode) ||
   !['latest', 'stable'].includes(selected) ||
-  (loopback && (repository !== 'seuput-inc/seuoffice' || process.argv.length !== 10)) ||
+  repository !== APPROVED_REPOSITORY ||
+  (loopback && process.argv.length !== 10) ||
   process.argv.length > 10
 ) {
   fail(
-    'expected platform, run id, x.y.z version, lowercase source SHA, directory, prefix, [release|loopback latest|stable]',
+    'expected platform, run id, x.y.z version, lowercase source SHA, directory, prefix, [release|loopback latest|stable] on seuput-inc/seuoffice',
   )
 }
 const artifactName = `${base}-${mac ? 'mac' : 'win'}`
@@ -68,6 +75,18 @@ if (
     run.run_attempt < 1)
 )
   fail('not a QA producer dispatch at the specified SHA')
+if (
+  !loopback &&
+  (run.repository?.full_name !== repository ||
+    run.head_repository?.full_name !== repository ||
+    !APPROVED_RELEASE_WORKFLOWS.has(run.path) ||
+    run.event !== 'workflow_dispatch' ||
+    !APPROVED_RELEASE_BRANCHES.has(run.head_branch) ||
+    run.head_sha !== sourceSha ||
+    !Number.isSafeInteger(run.run_attempt) ||
+    run.run_attempt < 1)
+)
+  fail('not an approved release candidate dispatch at the specified SHA and branch')
 const invocation = `https://github.com/${repository}/actions/runs/${runId}/attempts/${run.run_attempt}`
 const pages = JSON.parse(
   gh(
@@ -138,12 +157,14 @@ if (loopback) {
 const manifest = JSON.parse(manifestBytes)
 if (
   manifest.schema !== (loopback ? 'seuoffice-rust-qa-loopback/v1' : 'seuoffice-rust-bundle/v1') ||
+  (!loopback && (manifest.mode === 'loopback' || manifest.promotable === false)) ||
   (loopback &&
     (manifest.mode !== mode ||
       manifest.promotable !== false ||
       manifest.feedBase !== 'http://127.0.0.1:8765/' ||
       manifest.versions?.length !== 2)) ||
   manifest.sourceSha !== sourceSha ||
+  manifest.definitionSha !== sourceSha ||
   manifest.definitionSha !== run.head_sha ||
   manifest.workflowRunId !== runId ||
   manifest.platform !== platform ||
@@ -223,25 +244,27 @@ writeFileSync(
   JSON.stringify(
     {
       runId,
+      repository,
+      workflow: run.path,
+      branch: run.head_branch,
+      runAttempt: run.run_attempt,
       definitionSha: manifest.definitionSha,
       sourceSha,
       platform,
       arch: manifest.arch,
       version,
       channel: selected,
+      yml,
       ...(loopback && {
         mode,
         promotable: false,
         schema: 'seuoffice-rust-qa-selection/v1',
         feedBase: manifest.feedBase,
-        workflow,
         signerWorkflow,
-        runAttempt: run.run_attempt,
         invocation,
         manifestSha256: manifestDigest,
         artifactId: artifacts[0].id,
         reportedArchiveDigest: artifacts[0].digest,
-        yml,
       }),
       artifact: artifactName,
       file,
@@ -253,6 +276,5 @@ writeFileSync(
 )
 appendFileSync(
   process.env.GITHUB_OUTPUT,
-  `${prefix}=${file}\n${prefix}_version=${version}\n${prefix}_receipt=${receipt}\n` +
-    (loopback ? `${prefix}_yml=${yml}\n` : ''),
+  `${prefix}=${file}\n${prefix}_version=${version}\n${prefix}_receipt=${receipt}\n${prefix}_yml=${yml}\n`,
 )

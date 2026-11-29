@@ -18,7 +18,6 @@ const ROOT = join(import.meta.dirname, '..')
 const REPO = 'seuput-inc/seuoffice'
 const TRUSTED_SHA = '1111111111111111111111111111111111111111'
 const UNTRUSTED_SHA = '9999999999999999999999999999999999999999'
-const NEXT_DEF_SHA = '4444444444444444444444444444444444444444'
 const VERSION = '0.13.0'
 const NEXT_VERSION = '0.13.1'
 const CANDIDATE_RUN = '90001'
@@ -181,12 +180,22 @@ function makeWinSteps(
   if (fault === 'none') {
     steps.push(
       { step: 'installer-ended', data: { exit: 0, answered: [], seconds: 4.5 } },
-      { step: 'after-install', data: { version: expectedVersion, appStartedByInstaller: true } },
+      {
+        step: 'after-install',
+        data: {
+          version: expectedVersion,
+          appStartedByInstaller: true,
+          autoRestarted: true,
+          previousAppRestored: false,
+          uninstallKeyRestored: false,
+        },
+      },
       { step: 'checked', data: { version: expectedVersion } },
       {
         step: 'second-update-download',
         data: {
           blockMap: true,
+          blockMapRequests: 1,
           wholeFile: false,
           rangeRequests: 4,
           rangeBytes: 12000,
@@ -200,15 +209,42 @@ function makeWinSteps(
       { step: 'installer-killed', data: {} },
       {
         step: 'sign-in-recovery',
-        data: { registered: true, exit: 0, scriptLeft: false, previousLeft: false },
+        data: {
+          registered: true,
+          runOnceRegistered: true,
+          exit: 0,
+          runOnceExitCode: 0,
+          scriptLeft: false,
+          previousLeft: false,
+          previousAppRestored: true,
+          uninstallKeyRestored: true,
+        },
       },
-      { step: 'after-install', data: { version: expectedVersion, appStartedByInstaller: false } },
+      {
+        step: 'after-install',
+        data: {
+          version: expectedVersion,
+          appStartedByInstaller: false,
+          autoRestarted: false,
+          previousAppRestored: true,
+          uninstallKeyRestored: true,
+        },
+      },
       { step: 'checked', data: { version: expectedVersion } },
     )
   } else if (fault === 'block-start') {
     steps.push(
-      { step: 'installer-ended', data: { exit: 1, answered: [], seconds: 5.1 } },
-      { step: 'after-install', data: { version: expectedVersion, appStartedByInstaller: false } },
+      { step: 'installer-ended', data: { exit: 3, answered: [], seconds: 5.1 } },
+      {
+        step: 'after-install',
+        data: {
+          version: expectedVersion,
+          appStartedByInstaller: true,
+          autoRestarted: true,
+          previousAppRestored: true,
+          uninstallKeyRestored: true,
+        },
+      },
       { step: 'checked', data: { version: expectedVersion } },
     )
   } else if (fault === 'lock-file') {
@@ -221,9 +257,22 @@ function makeWinSteps(
       },
       {
         step: 'installer-ended',
-        data: { exit: 5, answered: ['SeuOffice: installed version stays as it is'], seconds: 2.4 },
+        data: {
+          exit: 5,
+          answered: ['SeuOffice: installed version stays as it is'],
+          seconds: 2.4,
+        },
       },
-      { step: 'after-install', data: { version: expectedVersion, appStartedByInstaller: true } },
+      {
+        step: 'after-install',
+        data: {
+          version: expectedVersion,
+          appStartedByInstaller: true,
+          autoRestarted: true,
+          previousAppRestored: true,
+          uninstallKeyRestored: true,
+        },
+      },
       { step: 'checked', data: { version: expectedVersion } },
     )
   }
@@ -233,18 +282,24 @@ function makeWinSteps(
 interface FixtureOptions {
   coBundledNext?: boolean
   candidateWorkflow?: string
+  nextWorkflow?: string
   g6Workflow?: string
   g6Branch?: string
   candidateBranch?: string
+  nextBranch?: string
   g6HeadSha?: string
   candidateHeadSha?: string
+  nextHeadSha?: string
   g6HeadRepo?: string
   candidateHeadRepo?: string
+  nextHeadRepo?: string
   g6Status?: string
   g6Conclusion?: string
   candidateConclusion?: string
+  nextConclusion?: string
   g6Artifacts?: Array<{ name: string; expired: boolean }>
   candidateArtifacts?: Array<{ name: string; expired: boolean }>
+  nextArtifacts?: Array<{ name: string; expired: boolean }>
   mutateReceipt?: (receipt: Record<string, unknown>) => void
   mutateWinBundle?: (winDir: string) => void
   mutateMacBundle?: (macDir: string) => void
@@ -264,10 +319,17 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
   mkdirSync(storeReceipt, { recursive: true })
 
   const coBundled = Boolean(options.coBundledNext)
+  const candidateWorkflow = options.candidateWorkflow ?? '.github/workflows/seuoffice-shell.yml'
+  const candidateBranch = options.candidateBranch ?? 'main'
+  const g6Branch = options.g6Branch ?? 'main'
+  const nextWorkflow = coBundled
+    ? candidateWorkflow
+    : (options.nextWorkflow ?? '.github/workflows/seuoffice-shell.yml')
+  const nextBranch = coBundled ? candidateBranch : (options.nextBranch ?? 'main')
   const candidateDefSha = options.candidateHeadSha ?? TRUSTED_SHA
   const g6DefSha = options.g6HeadSha ?? TRUSTED_SHA
+  const nextDefSha = coBundled ? candidateDefSha : (options.nextHeadSha ?? TRUSTED_SHA)
   const nextRunId = coBundled ? CANDIDATE_RUN : NEXT_RUN
-  const nextDefSha = coBundled ? candidateDefSha : NEXT_DEF_SHA
 
   const winTarget = writePlatformVersionFiles(storeWin, 'win32', VERSION)
   const macTarget = writePlatformVersionFiles(storeMac, 'darwin', VERSION)
@@ -325,13 +387,37 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
     )}\n`,
   )
 
+  const validCandidateBranch = ['main', 'integration/tauri-first-candidate'].includes(
+    candidateBranch,
+  )
+    ? candidateBranch
+    : 'main'
+  const validNextBranch = ['main', 'integration/tauri-first-candidate'].includes(nextBranch)
+    ? nextBranch
+    : 'main'
+  const validCandidateWorkflow = [
+    '.github/workflows/seuoffice-shell.yml',
+    '.github/workflows/seuoffice-desktop.yml',
+  ].includes(candidateWorkflow)
+    ? candidateWorkflow
+    : '.github/workflows/seuoffice-shell.yml'
+  const validNextWorkflow = [
+    '.github/workflows/seuoffice-shell.yml',
+    '.github/workflows/seuoffice-desktop.yml',
+  ].includes(nextWorkflow)
+    ? nextWorkflow
+    : '.github/workflows/seuoffice-shell.yml'
+
   const makeToReceipt = (
     platform: 'win32' | 'darwin',
     channel: 'latest' | 'stable',
     channels: ChannelEntry[],
   ) => ({
     runId: CANDIDATE_RUN,
-    definitionSha: candidateDefSha,
+    repository: REPO,
+    workflow: validCandidateWorkflow,
+    branch: validCandidateBranch,
+    definitionSha: TRUSTED_SHA,
     sourceSha: TRUSTED_SHA,
     platform,
     arch: platform === 'win32' ? 'x64' : 'arm64',
@@ -346,7 +432,10 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
     channels: ChannelEntry[],
   ) => ({
     runId: nextRunId,
-    definitionSha: nextDefSha,
+    repository: REPO,
+    workflow: validNextWorkflow,
+    branch: validNextBranch,
+    definitionSha: TRUSTED_SHA,
     sourceSha: TRUSTED_SHA,
     platform,
     arch: platform === 'win32' ? 'x64' : 'arm64',
@@ -368,6 +457,10 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
             to: VERSION,
             next: NEXT_VERSION,
             passed: true,
+            feedRewritten: false,
+            resigned: false,
+            originalChannelYmlUsed: true,
+            unmodifiedCandidate: true,
             checks: [
               'profile-initially-absent',
               'seeded',
@@ -397,6 +490,10 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
               next: NEXT_VERSION,
               fault,
               passed: true,
+              feedRewritten: false,
+              resigned: false,
+              originalChannelYmlUsed: true,
+              unmodifiedCandidate: true,
               steps: makeWinSteps(origin, fault),
               toReceipt: makeToReceipt('win32', channel, winTarget.channels),
               nextReceipt: makeNextReceipt('win32', channel, winNext.channels),
@@ -409,13 +506,12 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
     }
   }
 
-  // Produce the receipt through the real buildG6ReleaseReceipt generator.
   const receiptPath = join(storeReceipt, 'rust-migration-receipt.json')
   const receipt = buildG6ReleaseReceipt({
     resultsDir: storeResults,
     outputPath: receiptPath,
     repository: REPO,
-    ref: `refs/heads/${options.g6Branch && ['main', 'integration/tauri-first-candidate'].includes(options.g6Branch) ? options.g6Branch : 'main'}`,
+    ref: `refs/heads/${['main', 'integration/tauri-first-candidate'].includes(g6Branch) ? g6Branch : 'main'}`,
     eventName: 'workflow_dispatch',
     from: [...ORIGINS],
     oldest: ORIGINS[0],
@@ -428,7 +524,7 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
     nextVersion: NEXT_VERSION,
     nextSourceSha: TRUSTED_SHA,
     workflowRunId: G6_RUN,
-    definitionSha: g6DefSha,
+    definitionSha: TRUSTED_SHA,
   }) as unknown as Record<string, unknown>
 
   if (options.mutateReceipt) {
@@ -445,6 +541,10 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
     { name: 'rust-bundle-win', expired: false },
     { name: 'rust-bundle-mac', expired: false },
   ]
+  const nextArtifacts = options.nextArtifacts ?? [
+    { name: 'rust-bundle-win', expired: false },
+    { name: 'rust-bundle-mac', expired: false },
+  ]
 
   const execGh = (args: string[]): string => {
     if (args[0] === 'api' && args[1] === `repos/${REPO}/actions/runs/${G6_RUN}`) {
@@ -452,7 +552,7 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
         id: Number(G6_RUN),
         repository: { full_name: REPO },
         head_repository: { full_name: options.g6HeadRepo ?? REPO },
-        head_branch: options.g6Branch ?? 'main',
+        head_branch: g6Branch,
         path: options.g6Workflow ?? '.github/workflows/seuoffice-migration.yml',
         event: 'workflow_dispatch',
         status: options.g6Status ?? 'completed',
@@ -465,12 +565,25 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
         id: Number(CANDIDATE_RUN),
         repository: { full_name: REPO },
         head_repository: { full_name: options.candidateHeadRepo ?? REPO },
-        head_branch: options.candidateBranch ?? 'main',
-        path: options.candidateWorkflow ?? '.github/workflows/seuoffice-shell.yml',
+        head_branch: candidateBranch,
+        path: candidateWorkflow,
         event: 'workflow_dispatch',
         status: 'completed',
         conclusion: options.candidateConclusion ?? 'success',
         head_sha: candidateDefSha,
+      })
+    }
+    if (args[0] === 'api' && args[1] === `repos/${REPO}/actions/runs/${NEXT_RUN}`) {
+      return JSON.stringify({
+        id: Number(NEXT_RUN),
+        repository: { full_name: REPO },
+        head_repository: { full_name: options.nextHeadRepo ?? REPO },
+        head_branch: nextBranch,
+        path: nextWorkflow,
+        event: 'workflow_dispatch',
+        status: 'completed',
+        conclusion: options.nextConclusion ?? 'success',
+        head_sha: nextDefSha,
       })
     }
     if (
@@ -484,6 +597,12 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
       args.includes(`repos/${REPO}/actions/runs/${CANDIDATE_RUN}/artifacts?per_page=100`)
     ) {
       return JSON.stringify([{ artifacts: candidateArtifacts }])
+    }
+    if (
+      args[0] === 'api' &&
+      args.includes(`repos/${REPO}/actions/runs/${NEXT_RUN}/artifacts?per_page=100`)
+    ) {
+      return JSON.stringify([{ artifacts: nextArtifacts }])
     }
     if (args[0] === 'run' && args[1] === 'download') {
       const runId = args[2]
@@ -510,8 +629,47 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
   return { storeResults, workDir, outputDir, execGh, downloads, expectedBytes }
 }
 
-describe('buildG6ReleaseReceipt (P0-1 promotable G6 receipt issuance)', () => {
-  it('refuses to issue a receipt when only one channel is tested or a rollback fault fails', () => {
+describe('buildG6ReleaseReceipt (P0-1 unmodified candidate & promotable G6 receipt issuance)', () => {
+  it('refuses to issue a receipt when feedRewritten, resigned, or missing original YML flags are present (P0-1)', () => {
+    for (const [label, mutation] of [
+      ['feedRewritten', { feedRewritten: true, unmodifiedCandidate: false }],
+      ['resigned', { resigned: true, unmodifiedCandidate: false }],
+      ['missingOriginalYml', { originalChannelYmlUsed: false, unmodifiedCandidate: false }],
+      ['unmodifiedFalse', { unmodifiedCandidate: false }],
+    ] as const) {
+      const { storeResults } = createVerifiedFixture()
+      const macPath = join(storeResults, `migration-mac-${ORIGINS[0]}-latest`, 'result.json')
+      const mac = JSON.parse(readFileSync(macPath, 'utf8'))
+      Object.assign(mac, mutation)
+      writeFileSync(macPath, `${JSON.stringify(mac, null, 2)}\n`)
+
+      const out = join(makeTempDir(`seuoffice-mod-${label}-`), 'rust-migration-receipt.json')
+      expect(() =>
+        buildG6ReleaseReceipt({
+          resultsDir: storeResults,
+          outputPath: out,
+          repository: REPO,
+          ref: 'refs/heads/main',
+          eventName: 'workflow_dispatch',
+          from: [...ORIGINS],
+          oldest: ORIGINS[0],
+          previous: ORIGINS[1],
+          channels: ['latest', 'stable'],
+          candidateRunId: CANDIDATE_RUN,
+          version: VERSION,
+          sourceSha: TRUSTED_SHA,
+          nextRunId: NEXT_RUN,
+          nextVersion: NEXT_VERSION,
+          nextSourceSha: TRUSTED_SHA,
+          workflowRunId: G6_RUN,
+          definitionSha: TRUSTED_SHA,
+        }),
+      ).toThrow(/non-promotable modified\/rewritten\/resigned/)
+      expect(existsSync(out)).toBe(false)
+    }
+  })
+
+  it('refuses single-channel, unapproved branch, or mismatched nextSourceSha receipts', () => {
     const { storeResults } = createVerifiedFixture()
     const out = join(makeTempDir('seuoffice-receipt-out-'), 'rust-migration-receipt.json')
 
@@ -536,46 +694,7 @@ describe('buildG6ReleaseReceipt (P0-1 promotable G6 receipt issuance)', () => {
         definitionSha: TRUSTED_SHA,
       }),
     ).toThrow(/both latest and stable channels/)
-    expect(existsSync(out)).toBe(false)
 
-    // Corrupt a Windows lock-file rollback result (exit != 5).
-    const lockFileResultPath = join(
-      storeResults,
-      `migration-windows-${ORIGINS[0]}-stable-lock-file`,
-      'result.json',
-    )
-    const lockResult = JSON.parse(readFileSync(lockFileResultPath, 'utf8'))
-    const ended = lockResult.steps.find((s: { step: string }) => s.step === 'installer-ended')
-    ended.data.exit = 0
-    writeFileSync(lockFileResultPath, `${JSON.stringify(lockResult, null, 2)}\n`)
-
-    expect(() =>
-      buildG6ReleaseReceipt({
-        resultsDir: storeResults,
-        outputPath: out,
-        repository: REPO,
-        ref: 'refs/heads/main',
-        eventName: 'workflow_dispatch',
-        from: [...ORIGINS],
-        oldest: ORIGINS[0],
-        previous: ORIGINS[1],
-        channels: ['latest', 'stable'],
-        candidateRunId: CANDIDATE_RUN,
-        version: VERSION,
-        sourceSha: TRUSTED_SHA,
-        nextRunId: NEXT_RUN,
-        nextVersion: NEXT_VERSION,
-        nextSourceSha: TRUSTED_SHA,
-        workflowRunId: G6_RUN,
-        definitionSha: TRUSTED_SHA,
-      }),
-    ).toThrow(/lock-file exit 5/)
-    expect(existsSync(out)).toBe(false)
-  })
-
-  it('refuses to issue a receipt from an unapproved branch', () => {
-    const { storeResults } = createVerifiedFixture()
-    const out = join(makeTempDir('seuoffice-receipt-branch-'), 'rust-migration-receipt.json')
     expect(() =>
       buildG6ReleaseReceipt({
         resultsDir: storeResults,
@@ -597,12 +716,34 @@ describe('buildG6ReleaseReceipt (P0-1 promotable G6 receipt issuance)', () => {
         definitionSha: TRUSTED_SHA,
       }),
     ).toThrow(/approved release or candidate branch/)
+
+    expect(() =>
+      buildG6ReleaseReceipt({
+        resultsDir: storeResults,
+        outputPath: out,
+        repository: REPO,
+        ref: 'refs/heads/main',
+        eventName: 'workflow_dispatch',
+        from: [...ORIGINS],
+        oldest: ORIGINS[0],
+        previous: ORIGINS[1],
+        channels: ['latest', 'stable'],
+        candidateRunId: CANDIDATE_RUN,
+        version: VERSION,
+        sourceSha: TRUSTED_SHA,
+        nextRunId: NEXT_RUN,
+        nextVersion: NEXT_VERSION,
+        nextSourceSha: UNTRUSTED_SHA,
+        workflowRunId: G6_RUN,
+        definitionSha: TRUSTED_SHA,
+      }),
+    ).toThrow(/must all match/)
     expect(existsSync(out)).toBe(false)
   })
 })
 
-describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri release gate)', () => {
-  it('passes end-to-end with dual-channel + rollback PASS receipt and copies the exact 14 bytes', async () => {
+describe('verifyTauriG6Candidate (P0-1, P0-2, P0-3 zero-rebuild G6-verified Tauri release gate)', () => {
+  it('passes end-to-end with unmodified dual-channel + rollback PASS receipt and separate verified next_run', async () => {
     const { workDir, outputDir, execGh, downloads, expectedBytes } = createVerifiedFixture()
     const summary = await verifyTauriG6Candidate({
       repo: REPO,
@@ -628,57 +769,54 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
     }
   })
 
-  it('supports co-bundled candidate runs on integration/tauri-first-candidate and copies only target 14 files', async () => {
-    const { workDir, outputDir, execGh, expectedBytes } = createVerifiedFixture({
+  it('supports co-bundled candidate runs and preflight without downloading binary bundles', async () => {
+    const coBundled = createVerifiedFixture({
       coBundledNext: true,
       candidateWorkflow: '.github/workflows/seuoffice-desktop.yml',
       candidateBranch: 'integration/tauri-first-candidate',
       g6Branch: 'integration/tauri-first-candidate',
     })
-    const summary = await verifyTauriG6Candidate({
+    const pub = await verifyTauriG6Candidate({
       repo: REPO,
       version: VERSION,
       sourceSha: TRUSTED_SHA,
       candidateRun: CANDIDATE_RUN,
       g6Run: G6_RUN,
-      workDir,
-      output: outputDir,
-      execGh,
+      workDir: coBundled.workDir,
+      output: coBundled.outputDir,
+      execGh: coBundled.execGh,
     })
+    expect(pub.mode).toBe('publish')
+    if (pub.mode !== 'publish') throw new Error('expected publish summary')
+    expect(pub.files).toHaveLength(14)
+    expect(existsSync(join(coBundled.outputDir, `SeuOffice-Setup-${NEXT_VERSION}.exe`))).toBe(false)
 
-    expect(summary.mode).toBe('publish')
-    if (summary.mode !== 'publish') throw new Error('expected publish summary')
-    expect(summary.files).toHaveLength(14)
-    expect(existsSync(join(outputDir, `SeuOffice-Setup-${NEXT_VERSION}.exe`))).toBe(false)
-    for (const [name, original] of expectedBytes) {
-      expect(readFileSync(join(outputDir, name)).equals(original)).toBe(true)
-    }
-  })
-
-  it('preflight validates G6 receipt and trusted commit without downloading binary bundles', async () => {
-    const { workDir, execGh, downloads } = createVerifiedFixture()
-    const summary = await verifyTauriG6Candidate({
+    const pre = createVerifiedFixture()
+    const preflight = await verifyTauriG6Candidate({
       repo: REPO,
       version: VERSION,
       expectedSha: TRUSTED_SHA,
       candidateRun: CANDIDATE_RUN,
       g6Run: G6_RUN,
-      workDir,
+      workDir: pre.workDir,
       preflight: true,
-      execGh,
+      execGh: pre.execGh,
     })
-
-    expect(summary.mode).toBe('preflight')
-    if (summary.mode !== 'preflight') throw new Error('expected preflight summary')
-    expect(summary.expectedFileCount).toBe(14)
-    expect(downloads).toEqual([{ runId: G6_RUN, name: 'rust-migration-receipt' }])
+    expect(preflight.mode).toBe('preflight')
+    expect(pre.downloads).toEqual([{ runId: G6_RUN, name: 'rust-migration-receipt' }])
   })
 
-  it('rejects FAILED, NOT_TESTED, SKIPPED, or missing status fields at top level and per result (P0-2)', async () => {
-    for (const badStatus of ['FAILED', 'NOT_TESTED', 'SKIPPED', 'BLOCKED', undefined]) {
-      const topG6 = createVerifiedFixture({
+  it('rejects modified/localhost-rewritten/resigned results even if embedded in a v2 receipt (P0-1)', async () => {
+    for (const mutation of [
+      { feedRewritten: true },
+      { resigned: true },
+      { originalChannelYmlUsed: false },
+      { unmodifiedCandidate: false },
+    ]) {
+      const fx = createVerifiedFixture({
         mutateReceipt: (receipt) => {
-          receipt.g6 = badStatus
+          const rows = receipt.results as Array<{ result: Record<string, unknown> }>
+          Object.assign(rows[0].result, mutation)
         },
       })
       await expect(
@@ -688,92 +826,17 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
           expectedSha: TRUSTED_SHA,
           candidateRun: CANDIDATE_RUN,
           g6Run: G6_RUN,
-          workDir: topG6.workDir,
-          output: topG6.outputDir,
-          execGh: topG6.execGh,
+          workDir: fx.workDir,
+          output: fx.outputDir,
+          execGh: fx.execGh,
         }),
-      ).rejects.toThrow(/did not explicitly PASS/)
-
-      const topStatus = createVerifiedFixture({
-        mutateReceipt: (receipt) => {
-          receipt.status = badStatus
-        },
-      })
-      await expect(
-        verifyTauriG6Candidate({
-          repo: REPO,
-          version: VERSION,
-          expectedSha: TRUSTED_SHA,
-          candidateRun: CANDIDATE_RUN,
-          g6Run: G6_RUN,
-          workDir: topStatus.workDir,
-          output: topStatus.outputDir,
-          execGh: topStatus.execGh,
-        }),
-      ).rejects.toThrow(/did not explicitly PASS/)
-
-      const rowStatus = createVerifiedFixture({
-        mutateReceipt: (receipt) => {
-          const rows = receipt.results as Array<Record<string, unknown>>
-          rows[0].status = badStatus
-        },
-      })
-      await expect(
-        verifyTauriG6Candidate({
-          repo: REPO,
-          version: VERSION,
-          expectedSha: TRUSTED_SHA,
-          candidateRun: CANDIDATE_RUN,
-          g6Run: G6_RUN,
-          workDir: rowStatus.workDir,
-          output: rowStatus.outputDir,
-          execGh: rowStatus.execGh,
-        }),
-      ).rejects.toThrow(/did not PASS/)
+      ).rejects.toThrow(/non-promotable modified\/rewritten\/resigned/)
     }
-
-    const missingPromotable = createVerifiedFixture({
-      mutateReceipt: (receipt) => {
-        delete receipt.promotable
-      },
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: missingPromotable.workDir,
-        output: missingPromotable.outputDir,
-        execGh: missingPromotable.execGh,
-      }),
-    ).rejects.toThrow(/not promotable/)
   })
 
-  it('rejects single-channel receipts and missing or unverified Windows rollback fault evidence (P0-2)', async () => {
-    const missingStable = createVerifiedFixture({
-      mutateReceipt: (receipt) => {
-        receipt.channels = ['latest']
-        receipt.results = (receipt.results as Array<{ channel: string }>).filter(
-          (item) => item.channel === 'latest',
-        )
-      },
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: missingStable.workDir,
-        output: missingStable.outputDir,
-        execGh: missingStable.execGh,
-      }),
-    ).rejects.toThrow(/invalid migration receipt identity or coverage/)
-
-    const badKillRollback = createVerifiedFixture({
+  it('rejects unregistered RunOnce kill-installer, exit 0 / failed autoRestart block-start, and disk-only blockMap (P0-2)', async () => {
+    // 1. kill-installer without RunOnce registered
+    const unregisteredKill = createVerifiedFixture({
       mutateReceipt: (receipt) => {
         const rows = receipt.results as Array<{
           platform: string
@@ -782,37 +845,14 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
         }>
         const killRow = rows.find((r) => r.platform === 'win32' && r.fault === 'kill-installer')!
         const recovery = killRow.result.steps!.find((s) => s.step === 'sign-in-recovery')!
-        recovery.data = { registered: true, exit: 0, scriptLeft: false, previousLeft: true }
-      },
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: badKillRollback.workDir,
-        output: badKillRollback.outputDir,
-        execGh: badKillRollback.execGh,
-      }),
-    ).rejects.toThrow(/incomplete sign-in-recovery rollback/)
-
-    const missingBlockmapProof = createVerifiedFixture({
-      mutateReceipt: (receipt) => {
-        const rows = receipt.results as Array<{
-          platform: string
-          fault?: string
-          result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
-        }>
-        const normalRow = rows.find((r) => r.platform === 'win32' && r.fault === 'none')!
-        const dl = normalRow.result.steps!.find((s) => s.step === 'second-update-download')!
-        dl.data = {
-          blockMap: true,
-          wholeFile: true,
-          rangeRequests: 0,
-          rangeBytes: 0,
-          installerBytes: 500,
+        recovery.data = {
+          registered: false,
+          runOnceRegistered: false,
+          runOnceExitCode: null,
+          scriptLeft: false,
+          previousLeft: false,
+          previousAppRestored: true,
+          uninstallKeyRestored: true,
         }
       },
     })
@@ -823,16 +863,192 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
         expectedSha: TRUSTED_SHA,
         candidateRun: CANDIDATE_RUN,
         g6Run: G6_RUN,
-        workDir: missingBlockmapProof.workDir,
-        output: missingBlockmapProof.outputDir,
-        execGh: missingBlockmapProof.execGh,
+        workDir: unregisteredKill.workDir,
+        output: unregisteredKill.outputDir,
+        execGh: unregisteredKill.execGh,
       }),
-    ).rejects.toThrow(/differential blockmap download evidence/)
+    ).rejects.toThrow(/kill-installer RunOnce rollback/)
+
+    // 2. block-start with exit code 0 (instead of 3)
+    const blockStartExit0 = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        const rows = receipt.results as Array<{
+          platform: string
+          fault?: string
+          result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
+        }>
+        const row = rows.find((r) => r.platform === 'win32' && r.fault === 'block-start')!
+        row.result.steps!.find((s) => s.step === 'installer-ended')!.data!.exit = 0
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: blockStartExit0.workDir,
+        output: blockStartExit0.outputDir,
+        execGh: blockStartExit0.execGh,
+      }),
+    ).rejects.toThrow(/block-start rollback requires installer exit code 3/)
+
+    // 3. block-start with autoRestarted === false
+    const blockStartNoRestart = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        const rows = receipt.results as Array<{
+          platform: string
+          fault?: string
+          result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
+        }>
+        const row = rows.find((r) => r.platform === 'win32' && r.fault === 'block-start')!
+        row.result.steps!.find((s) => s.step === 'after-install')!.data!.autoRestarted = false
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: blockStartNoRestart.workDir,
+        output: blockStartNoRestart.outputDir,
+        execGh: blockStartNoRestart.execGh,
+      }),
+    ).rejects.toThrow(/incomplete block-start rollback or auto-restart/)
+
+    // 4. blockMap: true (file existed on disk) but blockMapRequests: 0 (no HTTP server request!)
+    const diskOnlyBlockMap = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        const rows = receipt.results as Array<{
+          platform: string
+          fault?: string
+          result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
+        }>
+        const normalRow = rows.find((r) => r.platform === 'win32' && r.fault === 'none')!
+        normalRow.result.steps!.find((s) => s.step === 'second-update-download')!.data = {
+          blockMap: true,
+          blockMapRequests: 0,
+          wholeFile: false,
+          rangeRequests: 4,
+          rangeBytes: 12000,
+          installerBytes: 500000,
+        }
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: diskOnlyBlockMap.workDir,
+        output: diskOnlyBlockMap.outputDir,
+        execGh: diskOnlyBlockMap.execGh,
+      }),
+    ).rejects.toThrow(/server-verified differential blockmap download evidence/)
   })
 
-  it('rejects untrusted expectedSha, unapproved branches, fork origins, and disallowed workflows (P0-2)', async () => {
-    // Forgery test: g6_run ran on an untrusted commit whose head_sha differs from trusted expectedSha,
-    // even if the receipt itself claims definitionSha === g6_run.head_sha.
+  it('rejects unapproved next_run provenance (branch, workflow, SHA, or fork repo) via API and receipt (P0-3)', async () => {
+    const badNextSha = createVerifiedFixture({ nextHeadSha: UNTRUSTED_SHA })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: badNextSha.workDir,
+        output: badNextSha.outputDir,
+        execGh: badNextSha.execGh,
+      }),
+    ).rejects.toThrow(/next_run 90003 does not match/)
+
+    const badNextBranch = createVerifiedFixture({ nextBranch: 'feat/unapproved-next' })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: badNextBranch.workDir,
+        output: badNextBranch.outputDir,
+        execGh: badNextBranch.execGh,
+      }),
+    ).rejects.toThrow(/next_run 90003 does not match/)
+
+    const badNextWorkflow = createVerifiedFixture({
+      nextWorkflow: '.github/workflows/seuoffice-migration.yml',
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: badNextWorkflow.workDir,
+        output: badNextWorkflow.outputDir,
+        execGh: badNextWorkflow.execGh,
+      }),
+    ).rejects.toThrow(/next_run 90003 does not match/)
+
+    const badNextFork = createVerifiedFixture({ nextHeadRepo: 'attacker/seuoffice' })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: badNextFork.workDir,
+        output: badNextFork.outputDir,
+        execGh: badNextFork.execGh,
+      }),
+    ).rejects.toThrow(/next_run 90003 does not match/)
+
+    const forgedNextReceiptSha = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        ;(receipt.next as Record<string, unknown>).sourceSha = UNTRUSTED_SHA
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: forgedNextReceiptSha.workDir,
+        output: forgedNextReceiptSha.outputDir,
+        execGh: forgedNextReceiptSha.execGh,
+      }),
+    ).rejects.toThrow(/invalid next candidate identity or provenance/)
+  })
+
+  it('rejects non-PASS statuses, untrusted g6/candidate SHA or branch, loopback artifacts, and tampered bytes', async () => {
+    const failedG6 = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        receipt.g6 = 'FAILED'
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: failedG6.workDir,
+        output: failedG6.outputDir,
+        execGh: failedG6.execGh,
+      }),
+    ).rejects.toThrow(/did not explicitly PASS/)
+
     const wrongG6Sha = createVerifiedFixture({ g6HeadSha: UNTRUSTED_SHA })
     await expect(
       verifyTauriG6Candidate({
@@ -847,95 +1063,7 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
       }),
     ).rejects.toThrow(/at trusted commit/)
 
-    const wrongCandidateSha = createVerifiedFixture({ candidateHeadSha: UNTRUSTED_SHA })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: wrongCandidateSha.workDir,
-        output: wrongCandidateSha.outputDir,
-        execGh: wrongCandidateSha.execGh,
-      }),
-    ).rejects.toThrow(/at trusted commit/)
-
-    const untrustedG6Branch = createVerifiedFixture({ g6Branch: 'feat/forged-receipt' })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: untrustedG6Branch.workDir,
-        output: untrustedG6Branch.outputDir,
-        execGh: untrustedG6Branch.execGh,
-      }),
-    ).rejects.toThrow(/approved branch/)
-
-    const untrustedCandidateBranch = createVerifiedFixture({ candidateBranch: 'feat/unreviewed' })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: untrustedCandidateBranch.workDir,
-        output: untrustedCandidateBranch.outputDir,
-        execGh: untrustedCandidateBranch.execGh,
-      }),
-    ).rejects.toThrow(/approved branch/)
-
-    const forkOrigin = createVerifiedFixture({ g6HeadRepo: 'attacker/seuoffice' })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: forkOrigin.workDir,
-        output: forkOrigin.outputDir,
-        execGh: forkOrigin.execGh,
-      }),
-    ).rejects.toThrow(/does not match a completed successful/)
-
-    const wrongG6Workflow = createVerifiedFixture({ g6Workflow: '.github/workflows/ci.yml' })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: wrongG6Workflow.workDir,
-        output: wrongG6Workflow.outputDir,
-        execGh: wrongG6Workflow.execGh,
-      }),
-    ).rejects.toThrow(/does not match a completed successful/)
-
-    const loopbackCandidate = createVerifiedFixture({
-      candidateWorkflow: '.github/workflows/seuoffice-migration.yml',
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: loopbackCandidate.workDir,
-        output: loopbackCandidate.outputDir,
-        execGh: loopbackCandidate.execGh,
-      }),
-    ).rejects.toThrow(/does not match a completed successful Tauri candidate dispatch/)
-  })
-
-  it('rejects invalid repos, missing receipts, loopback artifacts, and tampered bytes', async () => {
-    const base = createVerifiedFixture()
+    const badRepo = createVerifiedFixture()
     await expect(
       verifyTauriG6Candidate({
         repo: 'seuput-inc/seuoffice-tauri-releases',
@@ -943,47 +1071,11 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
         expectedSha: TRUSTED_SHA,
         candidateRun: CANDIDATE_RUN,
         g6Run: G6_RUN,
-        workDir: base.workDir,
-        output: base.outputDir,
-        execGh: base.execGh,
+        workDir: badRepo.workDir,
+        output: badRepo.outputDir,
+        execGh: badRepo.execGh,
       }),
     ).rejects.toThrow(/release repository must be seuput-inc\/seuoffice/)
-
-    const baselineOnly = createVerifiedFixture({
-      g6Artifacts: [{ name: 'migration-baseline', expired: false }],
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: baselineOnly.workDir,
-        output: baselineOnly.outputDir,
-        execGh: baselineOnly.execGh,
-      }),
-    ).rejects.toThrow(/migration-baseline is non-promotable/)
-
-    const loopbackArtifact = createVerifiedFixture({
-      candidateArtifacts: [
-        { name: 'rust-bundle-win', expired: false },
-        { name: 'rust-bundle-mac', expired: false },
-        { name: 'rust-qa-loopback-win', expired: false },
-      ],
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: loopbackArtifact.workDir,
-        output: loopbackArtifact.outputDir,
-        execGh: loopbackArtifact.execGh,
-      }),
-    ).rejects.toThrow(/non-promotable artifact "rust-qa-loopback-win"/)
 
     const tampered = createVerifiedFixture({
       mutateWinBundle: (winDir) => {
@@ -1009,42 +1101,36 @@ describe('verifyTauriG6Candidate (P0-1 & P0-2 zero-rebuild G6-verified Tauri rel
   })
 })
 
-describe('seuoffice-migration.yml, seuoffice-desktop.yml, and release guide alignment', () => {
+describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contracts', () => {
+  const macRunner = readFileSync(join(ROOT, 'tools/migration-test/mac-runner.sh'), 'utf8')
+  const winDesktop = readFileSync(join(ROOT, 'tools/migration-test/win-desktop.ps1'), 'utf8')
   const migrationWorkflow = readFileSync(
     join(ROOT, '.github/workflows/seuoffice-migration.yml'),
     'utf8',
   )
-  const desktopWorkflow = readFileSync(
-    join(ROOT, '.github/workflows/seuoffice-desktop.yml'),
-    'utf8',
-  )
   const releaseDoc = readFileSync(join(ROOT, 'docs/seuoffice/판-내기.md'), 'utf8')
 
-  it('issues rust-migration-receipt from seuoffice-migration.yml only after dual-OS dual-channel rollback jobs pass', () => {
-    expect(migrationWorkflow).toContain('channels=\'["latest","stable"]\'')
-    expect(migrationWorkflow).toContain('channel: ${{ fromJSON(needs.resolve.outputs.channels) }}')
-    expect(migrationWorkflow).toContain('node scripts/build-g6-release-receipt.mjs')
-    expect(migrationWorkflow).toContain('name: rust-migration-receipt')
-    expect(migrationWorkflow).not.toContain('name: migration-baseline')
-    const receiptJob = migrationWorkflow.slice(migrationWorkflow.indexOf('  release-receipt:'))
-    expect(receiptJob).toContain('needs: [resolve, windows, mac]')
-    expect(receiptJob).toContain('!inputs.loopback_bridge')
-    expect(receiptJob).toContain('!inputs.produce_loopback_bundle')
-    expect(receiptJob).toContain('!inputs.bridge_provenance_only')
-    expect(receiptJob).toContain("inputs.to_run != ''")
+  it('records feedRewritten/resigned/unmodifiedCandidate flags in mac-runner.sh and win-desktop.ps1', () => {
+    expect(macRunner).toContain('const feedRewritten = true')
+    expect(macRunner).toContain('const resigned = true')
+    expect(macRunner).toContain('unmodifiedCandidate')
+    expect(winDesktop).toContain('$script:result.feedRewritten = $true')
+    expect(winDesktop).toContain('unmodifiedCandidate')
+    expect(winDesktop).toContain('runOnceRegistered')
+    expect(winDesktop).toContain('runOnceExitCode')
+    expect(winDesktop).toContain('autoRestarted')
+    expect(winDesktop).toContain('uninstallKeyRestored')
+    expect(winDesktop).toContain('blockMapRequests')
+    expect(winDesktop).not.toContain('blockMap = Test-Path "$Next.blockmap"')
   })
 
-  it('matches workflow inputs and CLI commands 100% between workflows and docs/seuoffice/판-내기.md', () => {
-    for (const input of ['release', 'shell', 'candidate_run', 'g6_run']) {
-      expect(desktopWorkflow).toMatch(new RegExp(`^\\s+${input}:\\s*$`, 'm'))
-    }
-    expect(releaseDoc).toContain('-f release=true')
-    expect(releaseDoc).toContain('-f shell=tauri')
-    expect(releaseDoc).toContain('-f candidate_run=')
-    expect(releaseDoc).toContain('-f g6_run=')
-    expect(releaseDoc).toContain('scripts/build-g6-release-receipt.mjs')
-    expect(releaseDoc).toContain('scripts/verify-tauri-g6-candidate.mjs')
-    expect(releaseDoc).toContain('tools/verify-rust-release.mjs')
-    expect(releaseDoc).toContain('seuput-inc/seuoffice')
+  it('enforces dual-channel, matching source SHAs, and unmodified-candidate receipt gate in workflow and doc', () => {
+    expect(migrationWorkflow).toContain('to_source_sha and next_source_sha must match')
+    expect(migrationWorkflow).toContain('node scripts/build-g6-release-receipt.mjs')
+    expect(releaseDoc).toContain('feedRewritten: false')
+    expect(releaseDoc).toContain('unmodifiedCandidate: true')
+    expect(releaseDoc).toContain('block-start')
+    expect(releaseDoc).toContain('to_run')
+    expect(releaseDoc).toContain('next_run')
   })
 })

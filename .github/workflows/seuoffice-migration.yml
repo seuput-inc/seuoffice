@@ -286,6 +286,8 @@ jobs:
             for value in "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA"; do
               [ -n "$value" ] || fail "Both candidates require a run, exact version and source SHA"
             done
+            [[ "$TO_SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$NEXT_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || fail "Candidate source SHAs must be 40 lowercase hex characters"
+            [ "$TO_SOURCE_SHA" = "$NEXT_SOURCE_SHA" ] || fail "to_source_sha and next_source_sha must match the same trusted source commit"
             node -e 'const parse = s => { if (!/^\d+\.\d+\.\d+$/.test(s)) throw Error("Expected x.y.z versions"); return s.split(".").map(BigInt) }; const a = parse(process.env.TO_VERSION), b = parse(process.env.NEXT_VERSION); if (!(b[0] > a[0] || b[0] === a[0] && (b[1] > a[1] || b[1] === a[1] && b[2] > a[2]))) throw Error("next_version must be greater than to_version")'
           fi
           FROM=$(echo "$FROM" | tr -d ' ')
@@ -492,8 +494,10 @@ jobs:
   release-receipt:
     # Issue a promotable rust-migration-receipt ONLY after every dual-OS,
     # dual-channel (latest + stable), and Windows rollback fault job succeeds
-    # for a non-loopback, non-baseline candidate dispatch. Never runs on
-    # loopback, bridge-provenance, tag, or partial-failure runs.
+    # against unmodified candidate bytes with original channel YML feeds (never
+    # localhost feed rewrites or macOS re-signing). Modified-install baseline
+    # drivers set feedRewritten/resigned/unmodifiedCandidate=false and are
+    # rejected fail-closed by scripts/build-g6-release-receipt.mjs.
     if: >-
       github.event_name == 'workflow_dispatch' &&
       !inputs.bridge_provenance_only &&
