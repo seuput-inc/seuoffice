@@ -3,6 +3,28 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Initialize cleanup state before `try` so StrictMode never masks early failures.
+$ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SeuOffice.exe'
+$ifeoOwned = $false
+$ifeoHadKey = $false
+$ifeoHadDebugger = $false
+$ifeoPreviousDebugger = $null
+$held = $null
+
+function RestoreIfeo {
+  if (-not $script:ifeoOwned) { return }
+  if ($script:ifeoHadKey) {
+    if ($script:ifeoHadDebugger) {
+      Set-ItemProperty -LiteralPath $script:ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction SilentlyContinue
+    } else {
+      Remove-ItemProperty -LiteralPath $script:ifeo -Name Debugger -ErrorAction SilentlyContinue
+    }
+  } elseif (Test-Path -LiteralPath $script:ifeo) {
+    Remove-Item -Force -LiteralPath $script:ifeo -ErrorAction SilentlyContinue
+  }
+  $script:ifeoOwned = $false
+}
+
 function Blocked([string]$reason) { throw "BLOCKED G6 Windows: $reason" }
 
 function LocalItem([string]$path) {
@@ -91,12 +113,13 @@ function RecentOnDisk {
   return ($json.TrimStart().StartsWith('[') -and ($json | ConvertFrom-Json) -icontains $document)
 }
 
-function RecentInApp($process) {
+function RecentInApp($process, [ref]$recoveryObserved = $null) {
   $recovery = Control $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
   if ($recovery) {
     if (!(Control $process @('G6 Migration Recovery') $null $recovery)) {
       throw 'launch recovery list omitted the seeded G6 recovery copy'
     }
+    if ($null -ne $recoveryObserved) { $recoveryObserved.Value = $true }
     $later = Control $process @('Decide later', '나중에 정하기') $button $recovery
     if ($later) { Press $later; Start-Sleep -Milliseconds 500 }
   }
@@ -105,6 +128,58 @@ function RecentInApp($process) {
     if ($node.Current.Name -cin @('Recent','최근 사용')) { return $row }
     if ($node.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window) { break }
   }
+}
+
+function VerifyUninstallRegistration([string]$expectedVersion, [bool]$expectTauriKey) {
+  $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+  $tauriKey = Join-Path $uninstallRoot 'SeuOffice'
+  if ($expectTauriKey) {
+    if (!(Test-Path -LiteralPath $tauriKey)) {
+      throw "Tauri Uninstall registry key is missing after version $expectedVersion"
+    }
+    $props = Get-ItemProperty -LiteralPath $tauriKey
+    $ver = if ($null -ne $props.PSObject.Properties['DisplayVersion']) { [string]$props.DisplayVersion } else { '' }
+    $uninst = if ($null -ne $props.PSObject.Properties['UninstallString']) { [string]$props.UninstallString } else { '' }
+    if ($ver -cnotin @($expectedVersion, "$expectedVersion.0") -or -not $uninst.Trim()) {
+      throw "Tauri Uninstall registry key mismatch: DisplayVersion='$ver', expected '$expectedVersion'"
+    }
+  } else {
+    if (Test-Path -LiteralPath $tauriKey) {
+      throw 'Tauri Uninstall registry key was not cleaned up on Electron rollback'
+    }
+    $electronEntry = @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue | Where-Object {
+      $_.PSChildName -ine 'SeuOffice' -and $_.GetValue('DisplayName', '') -like 'SeuOffice*'
+    })
+    if ($electronEntry.Count -eq 0) {
+      throw 'Electron Uninstall registry key is missing after rollback'
+    }
+  }
+}
+
+function FindRelaunchedApp([datetime]$since) {
+  foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name = 'SeuOffice.exe'")) {
+    if ($proc.ExecutablePath -ine $exe -or $proc.CreationDate.ToUniversalTime() -lt $since -or
+        $proc.CommandLine -notmatch '(?:^|\s)"?--updated"?(?:\s|$)' -or $proc.CommandLine -match '(?:^|\s)--type=') { continue }
+    $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $identity.User.Value) { throw 'relaunched under another account' }
+    return (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue)
+  }
+}
+
+function ReadDpapiKeyHex([string]$profilePath) {
+  $localState = Join-Path $profilePath 'Local State'
+  if (!(Test-Path -LiteralPath $localState -PathType Leaf)) { return $null }
+  $parsed = [IO.File]::ReadAllText((LocalItem $localState).FullName) | ConvertFrom-Json
+  if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['os_crypt']) { return $null }
+  $osCrypt = $parsed.os_crypt
+  if ($null -eq $osCrypt -or $null -eq $osCrypt.PSObject.Properties['encrypted_key']) { return $null }
+  $enc = [Convert]::FromBase64String([string]$osCrypt.encrypted_key)
+  if ($enc.Length -le 5 -or [Text.Encoding]::ASCII.GetString($enc, 0, 5) -cne 'DPAPI') { return $null }
+  Add-Type -AssemblyName System.Security
+  $blob = New-Object byte[] ($enc.Length - 5)
+  [Array]::Copy($enc, 5, $blob, 0, $blob.Length)
+  $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
 }
 
 function IsAdmin {
@@ -227,14 +302,16 @@ try {
   if (Get-Process -Name SeuOffice -ErrorAction SilentlyContinue) { Blocked 'app already running' }
 
   $fault = if ($env:G6_FAULT) { $env:G6_FAULT } else { 'none' }
+  $faultStage = if ($env:G6_FAULT_STAGE) { $env:G6_FAULT_STAGE } else { 'first' }
   if ($fault -cnotin @('none', 'kill-installer', 'block-start', 'lock-file')) {
     Blocked "unknown fault $fault"
+  }
+  if ($faultStage -cnotin @('first', 'next')) {
+    Blocked "unknown fault stage $faultStage"
   }
   if ($fault -eq 'block-start' -and -not (IsAdmin)) {
     Blocked 'block-start requires an administrator (Image File Execution Options)'
   }
-  $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SeuOffice.exe'
-  $held = $null
   $profileFixture = Join-Path $out 'g6-fixture.json'
   $projectDir = Join-Path $out 'g6-project'
 
@@ -283,7 +360,7 @@ try {
         Press $check
       }
     }
-    if ($stage -eq 'first' -and $fault -eq 'lock-file') {
+    if ($stage -eq $faultStage -and $fault -eq 'lock-file') {
       $lockTarget = Get-ChildItem -LiteralPath $install -Recurse -File |
         Where-Object { $_.Name -ne 'SeuOffice.exe' } | Select-Object -First 1
       if (-not $lockTarget) { throw 'no non-exe file found to lock inside install directory' }
@@ -311,24 +388,67 @@ try {
         }
       }
     }
-    if ($stage -eq 'first' -and $fault -ne 'none') {
+    if ($stage -eq $faultStage -and $fault -ne 'none') {
+      $rollbackVersion = if ($stage -eq 'first') { $plan.bridge.version } else { $plan.first.version }
+      $expectTauriUninstall = ($stage -eq 'next')
+      $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+      $restoreScript = Join-Path $local 'seuoffice-restore-previous.cmd'
+      $uninstallBackup = Join-Path $local 'seuoffice-uninstall-previous.reg'
+      $autoRestarted = $false
+      $installerExitCode = $null
+      $runOnceExitCode = $null
       if ($fault -eq 'block-start') {
-        New-Item -Force -Path $ifeo | Out-Null
-        Set-ItemProperty -Path $ifeo -Name Debugger -Value 'C:\migration-test\no-such-debugger.exe'
+        $script:ifeoHadKey = Test-Path -LiteralPath $script:ifeo
+        if ($script:ifeoHadKey) {
+          $existing = Get-ItemProperty -LiteralPath $script:ifeo -Name Debugger -ErrorAction SilentlyContinue
+          if ($null -ne $existing -and $null -ne $existing.PSObject.Properties['Debugger']) {
+            $script:ifeoHadDebugger = $true
+            $script:ifeoPreviousDebugger = $existing.Debugger
+          }
+        } else {
+          New-Item -Force -Path $script:ifeo | Out-Null
+        }
+        Set-ItemProperty -LiteralPath $script:ifeo -Name Debugger -Value 'C:\migration-test\no-such-debugger.exe'
+        $script:ifeoOwned = $true
       }
       if ($fault -eq 'kill-installer') {
-        Start-Sleep 5
-        Stop-Process -Id $installer.Id -Force
-        $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
-        $cmd = (Get-ItemProperty $runOnce -ErrorAction SilentlyContinue).SeuOfficeRestorePrevious
-        $restoreScript = Join-Path $local 'seuoffice-restore-previous.cmd'
-        if ($cmd) {
-          Remove-ItemProperty $runOnce -Name SeuOfficeRestorePrevious
-          & cmd.exe /c $restoreScript
-          if ((Test-Path -LiteralPath $restoreScript) -or (Test-Path -LiteralPath "$install.previous")) {
-            throw 'sign-in recovery left restore script or .previous folder behind'
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $cmd = $null
+        while ($clock.Elapsed.TotalSeconds -lt 60) {
+          if ($installer.HasExited) {
+            throw "kill-installer did not observe RunOnce registration and .previous backup before installer exited ($($installer.ExitCode))"
           }
+          $prop = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
+          $hasCmd = ($null -ne $prop -and $null -ne $prop.PSObject.Properties['SeuOfficeRestorePrevious'] -and [string]$prop.SeuOfficeRestorePrevious)
+          $hasPrevious = Test-Path -LiteralPath (Join-Path "$install.previous" 'SeuOffice.exe') -PathType Leaf
+          $hasScript = Test-Path -LiteralPath $restoreScript -PathType Leaf
+          $hasUninstallBackup = (-not $expectTauriUninstall) -or (Test-Path -LiteralPath $uninstallBackup -PathType Leaf)
+          if ($hasCmd -and $hasPrevious -and $hasScript -and $hasUninstallBackup) {
+            $cmd = [string]$prop.SeuOfficeRestorePrevious
+            break
+          }
+          Start-Sleep -Milliseconds 100
         }
+        if (-not $cmd) {
+          Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue
+          throw 'kill-installer did not observe RunOnce registration and .previous backup within 60s'
+        }
+        Stop-Process -Id $installer.Id -Force
+        if (!$installer.WaitForExit(30000)) { throw 'killed installer did not terminate' }
+        $expectedCmd = "`"$env:SystemRoot\System32\cmd.exe`" /c `"$restoreScript`""
+        if ($cmd -ine $expectedCmd) {
+          throw "unexpected RunOnce command: $cmd (expected $expectedCmd)"
+        }
+        Remove-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious
+        $restoreProc = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c', "`"$restoreScript`"" -Wait -PassThru -NoNewWindow
+        $restoreExit = $restoreProc.ExitCode
+        if ($restoreExit -ne 0) {
+          throw "RunOnce restore command exited $restoreExit, expected 0"
+        }
+        if ((Test-Path -LiteralPath $restoreScript) -or (Test-Path -LiteralPath "$install.previous") -or (Test-Path -LiteralPath $uninstallBackup)) {
+          throw 'sign-in recovery left restore script, uninstall backup, or .previous folder behind'
+        }
+        $runOnceExitCode = $restoreExit
       } elseif ($fault -eq 'lock-file') {
         $answered = @()
         for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
@@ -338,54 +458,125 @@ try {
         if (!$installer.HasExited) { Stop-Process -Id $installer.Id -Force; throw 'locked-file installer hung' }
         if ($installer.ExitCode -ne 5) { throw "locked-file installer exited $($installer.ExitCode), expected 5" }
         if ($answered.Count -eq 0) { throw 'locked-file installer did not show the keep-installed message box' }
+        $installerExitCode = $installer.ExitCode
       } else {
+        # Wait until the new version is in place and hooks.nsh has attempted to start it into IFEO,
+        # then remove IFEO before the 90s start timeout expires so the installer's rollback relaunch runs cleanly.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $newPlaced = $false
+        while ($clock.Elapsed.TotalSeconds -lt 180 -and -not $installer.HasExited) {
+          if ((Test-Path -LiteralPath (Join-Path "$install.previous" 'SeuOffice.exe') -PathType Leaf) -and
+              (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            $ver = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+            if ($ver -cin @($target.version, "$($target.version).0")) {
+              $newPlaced = $true
+              break
+            }
+          }
+          Start-Sleep -Milliseconds 250
+        }
+        if (-not $newPlaced) {
+          RestoreIfeo
+          if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
+          throw "block-start installer never staged v$($target.version) beside .previous"
+        }
+        Start-Sleep 15
+        if (Get-Process -Name SeuOffice -ErrorAction SilentlyContinue) {
+          RestoreIfeo
+          throw 'block-start did not block new SeuOffice.exe launch'
+        }
+        RestoreIfeo
         if (!$installer.WaitForExit(600000)) { Stop-Process -Id $installer.Id -Force; throw 'block-start installer hung' }
+        if ($installer.ExitCode -ne 3) {
+          throw "block-start installer exited $($installer.ExitCode), expected 3"
+        }
+        if ((Test-Path -LiteralPath $restoreScript) -or (Test-Path -LiteralPath "$install.previous") -or (Test-Path -LiteralPath $uninstallBackup)) {
+          throw 'block-start rollback left restore script, uninstall backup, or .previous folder behind'
+        }
+        $installerExitCode = $installer.ExitCode
       }
-      if ($fault -eq 'block-start' -and (Test-Path $ifeo)) { Remove-Item -Force -Path $ifeo }
+      RestoreIfeo
       if ($held) { $held.Dispose(); $held = $null }
-      AppIdentity $plan.bridge.version
-      $restored = Get-Process -Name SeuOffice -ErrorAction SilentlyContinue | Select-Object -First 1
-      if (-not $restored) { $restored = Start-Process -FilePath $exe -PassThru }
-      $null = WaitFor 'rolled-back bridge Recent document row' 90 { RecentInApp $restored } -Control
-      & node (Join-Path $PSScriptRoot 'g6-profile.mjs') verify --profile $profileDir --fixture $profileFixture --skip-localstorage-import
+      AppIdentity $rollbackVersion
+      VerifyUninstallRegistration $rollbackVersion $expectTauriUninstall
+      if ($fault -eq 'kill-installer') {
+        $restored = Start-Process -FilePath $exe -PassThru
+      } else {
+        $restored = WaitFor "$stage rollback installer to auto-restart $rollbackVersion" 90 { FindRelaunchedApp $before }
+        $autoRestarted = $true
+      }
+      $null = WaitFor "rolled-back $rollbackVersion Recent document row" 90 { RecentInApp $restored } -Control
+      $verifyArgs = @((Join-Path $PSScriptRoot 'g6-profile.mjs'), 'verify', '--profile', $profileDir, '--fixture', $profileFixture)
+      if ($stage -eq 'first') { $verifyArgs += '--skip-localstorage-import' }
+      $dpapiHex = ReadDpapiKeyHex $profileDir
+      if ($dpapiHex) { $verifyArgs += @('--dpapi-key-hex', $dpapiHex) }
+      & node @verifyArgs
       if ($LASTEXITCODE -ne 0) { throw "rollback under $fault lost seeded §1 profile data" }
       if (!(RecentOnDisk) -or (Get-FileHash -LiteralPath $document).Hash -ine $digest) {
         throw "rollback under $fault did not preserve document or recent list"
       }
-      $rollback = [ordered]@{stage='first'; fault=$fault; rolledBackTo=$plan.bridge.version; profile=$profileDir; document=$digest; recent=$true; settings=$true; aiKey=$true; projectChat=$true; recovery=$true}
+      $rollback = [ordered]@{
+        stage = $stage
+        fault = $fault
+        rolledBackTo = $rollbackVersion
+        profile = $profileDir
+        document = $digest
+        recent = $true
+        settings = $true
+        aiKey = $true
+        projectChat = $true
+        recovery = $true
+        uninstallRestored = $true
+        autoRestarted = $autoRestarted
+      }
+      if ($stage -eq 'next') { $rollback.localStorageImport = $true }
+      if ($null -ne $installerExitCode) { $rollback.installerExitCode = $installerExitCode }
+      if ($null -ne $runOnceExitCode) { $rollback.runOnceExitCode = $runOnceExitCode }
       Write-Output ('G6_FAULT_EVENT ' + ($rollback | ConvertTo-Json -Compress))
       break
     }
     if (!$app.WaitForExit(120000)) { throw "$stage update did not exit the old process" }
     if (!$installer.WaitForExit(600000) -or $installer.ExitCode -ne 0) { throw "$stage updater installer failed" }
-    $app = WaitFor "$stage installer to start the new --updated app" 600 {
-      foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name = 'SeuOffice.exe'")) {
-        if ($proc.ExecutablePath -ine $exe -or $proc.CreationDate.ToUniversalTime() -lt $before -or
-            $proc.CommandLine -notmatch '(?:^|\s)"?--updated"?(?:\s|$)' -or $proc.CommandLine -match '(?:^|\s)--type=') { continue }
-        $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
-        if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $identity.User.Value) { throw 'relaunched under another account' }
-        return (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue)
-      }
-    }
+    $app = WaitFor "$stage installer to start the new --updated app" 600 { FindRelaunchedApp $before }
     $null = WaitFor "$stage installer commit and app start mark" 150 {
       $mark = Join-Path $profileDir 'shell-started.txt'
       (Test-Path -LiteralPath (Join-Path $install '.seuoffice-install-complete') -PathType Leaf) -and
         (Test-Path -LiteralPath $mark -PathType Leaf) -and [IO.File]::ReadAllText((LocalItem $mark).FullName).Trim() -ceq $target.version
     }
     AppIdentity $target.version
-    $null = WaitFor "$stage Recent document row in relaunched app" 90 { RecentInApp $app } -Control
-    & node (Join-Path $PSScriptRoot 'g6-profile.mjs') verify --profile $profileDir --fixture $profileFixture
+    VerifyUninstallRegistration $target.version $true
+    $recoveryObserved = $false
+    $null = WaitFor "$stage Recent document row in relaunched app" 90 { RecentInApp $app ([ref]$recoveryObserved) } -Control
+    if ($stage -eq 'first' -and -not $recoveryObserved) {
+      throw 'Hop-1 arrival did not show the launch recovery list UI for the seeded undecided copy'
+    }
+    $verifyArgs = @((Join-Path $PSScriptRoot 'g6-profile.mjs'), 'verify', '--profile', $profileDir, '--fixture', $profileFixture)
+    $dpapiHex = ReadDpapiKeyHex $profileDir
+    if ($dpapiHex) { $verifyArgs += @('--dpapi-key-hex', $dpapiHex) }
+    & node @verifyArgs
     if ($LASTEXITCODE -ne 0) {
       throw "$stage did not preserve seeded settings, AI key, project chat, recovery copy or localStorage import"
     }
     if ($app.HasExited -or !(RecentOnDisk) -or (Get-FileHash -LiteralPath $document).Hash -ine $digest) {
       throw "$stage did not preserve the document and default profile"
     }
-    $arrival = [ordered]@{stage=$stage; version=$target.version; profile=$profileDir; document=$digest; recent=$true; localStorageImport=$true; settings=$true; aiKey=$true; projectChat=$true; recovery=$true}
+    $arrival = [ordered]@{
+      stage = $stage
+      version = $target.version
+      profile = $profileDir
+      document = $digest
+      recent = $true
+      localStorageImport = $true
+      settings = $true
+      aiKey = $true
+      projectChat = $true
+      recovery = $true
+    }
+    if ($stage -eq 'first') { $arrival.recoveryListObserved = $true }
     Write-Output ('G6_EVENT ' + ($arrival | ConvertTo-Json -Compress))
   }
 } catch {
-  if ($ifeo -and (Test-Path $ifeo)) { Remove-Item -Force -Path $ifeo -ErrorAction SilentlyContinue }
+  RestoreIfeo
   if ($held) { $held.Dispose(); $held = $null }
   $message = $_.Exception.Message
   if ($message.StartsWith('BLOCKED G6')) {
