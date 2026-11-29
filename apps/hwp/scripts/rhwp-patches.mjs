@@ -182,6 +182,7 @@ import { EASY_WORDS_COMMAND, REDO_GATE, RUN_LOCK_GATE } from '../studio-plugin/a
 import { HANCOM_KEYS_MODULE, studioCommandIds } from '../studio-plugin/hancom-keys.mjs'
 import { PC_FONTS_MODULE } from '../studio-plugin/pc-fonts.mjs'
 import { READ_ONLY_MODULE } from '../studio-plugin/read-only.mjs'
+import { WEBKIT_MODELESS_IME_MODULE } from '../studio-plugin/webkit-modeless-ime.mjs'
 import { COLLAB_PASTE_PATCHES } from './collab-paste-patches.mjs'
 
 /** Must equal RENDERER_SCHEME in packages/electron-utils/src/renderer-scheme.ts. */
@@ -207,6 +208,9 @@ export { PC_FONTS_MODULE }
 
 /** Module specifier the studio-read-only-* patches import; build-studio.mjs aliases it. */
 export { READ_ONLY_MODULE }
+
+/** Module specifier the studio-webkit-modeless-ime patch imports; build-studio.mjs aliases it. */
+export { WEBKIT_MODELESS_IME_MODULE }
 export const COLLAB_INPUT_MODULE = '@seuoffice/studio-collab-input'
 const COLLAB_IMPORT = `import { studioCollab } from '${COLLAB_INPUT_MODULE}';`
 const COLLAB_TRANSACTION_IMPORT = `import { runStudioTransaction, studioCollab } from '${COLLAB_INPUT_MODULE}';`
@@ -1587,6 +1591,51 @@ const PATCHES = {
       },
     ],
   },
+  'studio-webkit-modeless-ime': {
+    file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler-text\.ts$/,
+    edits: [
+      {
+        find: "import { showConfirm } from '@/ui/confirm-dialog';",
+        replace:
+          `import { adoptWebKitModelessComposition, handleWebKitModelessInput } from '${WEBKIT_MODELESS_IME_MODULE}';\n` +
+          "import { showConfirm } from '@/ui/confirm-dialog';",
+      },
+      {
+        find: [
+          'export function onCompositionStart(this: any): void {',
+          '  this.compositionBodyLogical = false;',
+          "  if (this._cellBlockLetterImeGuard?.consume('compositionstart')) {",
+          '    clearCellBlockLetterImeFollowup.call(this);',
+          '    return;',
+          '  }',
+        ].join('\n'),
+        replace: [
+          'export function onCompositionStart(this: any): void {',
+          '  this.compositionBodyLogical = false;',
+          "  if (this._cellBlockLetterImeGuard?.consume('compositionstart')) {",
+          '    clearCellBlockLetterImeFollowup.call(this);',
+          '    return;',
+          '  }',
+          '  if (adoptWebKitModelessComposition(this)) return;',
+        ].join('\n'),
+      },
+      {
+        find: '  if (!committedComposition && this._isIOS && !this.isComposing) {',
+        replace: [
+          '  if (!committedComposition && !this.isComposing && !this._isIOS && handleWebKitModelessInput(this, e, text, charCount, (mode: string, anchor: any, inserted: string, ih: any) => {',
+          "    if (mode === 'headerFooter') {",
+          "      return new InsertTextInHeaderFooterCommand({ sectionIdx: ih.cursor.hfSectionIdx, isHeader: ih.cursor.headerFooterMode === 'header', applyTo: ih.cursor.hfApplyTo, previewPage: ih.cursor.hfPreviewPage }, ih.cursor.hfParaIdx, anchor.charOffset, inserted);",
+          '    }',
+          "    if (mode === 'footnote') {",
+          '      return new InsertTextInFootnoteCommand({ sectionIdx: ih.cursor.fnSectionIdx, paraIdx: ih.cursor.fnParaIdx, controlIdx: ih.cursor.fnControlIdx, footnoteIndex: ih.cursor.fnFootnoteIndex, pageNum: ih.cursor.fnPageNum }, ih.cursor.fnInnerParaIdx, anchor.charOffset, inserted);',
+          '    }',
+          '    return new InsertTextCommand(anchor, inserted);',
+          '  })) return;',
+          '  if (!committedComposition && this._isIOS && !this.isComposing) {',
+        ].join('\n'),
+      },
+    ],
+  },
   'studio-read-only-pointer': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler-mouse\.ts$/,
     edits: [
@@ -1799,6 +1848,7 @@ export const STUDIO_PATCHES = /** @type {const} */ ([
   'studio-collab-events',
   'studio-collab-snapshot',
   'studio-collab-commit-ime',
+  'studio-webkit-modeless-ime',
   ...Object.keys(COLLAB_PASTE_PATCHES),
   'studio-dialogs-input-handler',
   'studio-dialogs-main',

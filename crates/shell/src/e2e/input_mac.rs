@@ -274,19 +274,6 @@ unsafe impl RefEncode for CgEvent {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
 }
 
-/// Non-printable function key (`kVK_F20` / `NSF20FunctionKey`) sent through `post` before
-/// switching to Korean 2-Set so a freshly focused `WKWebView` completes its first native
-/// `keyDown:` / `NSTextInputClient` roundtrip without inserting text or moving the caret.
-fn wake_stroke() -> Stroke {
-    let key = "\u{f717}".to_owned();
-    Stroke {
-        code: 0x5a,
-        typed: key.clone(),
-        plain: key,
-        flags: NSEventModifierFlags::Function,
-    }
-}
-
 /// `kCGEventSourceStateHIDSystemState`: binds synthetic CGEvents to the live HID keyboard state.
 const CG_EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1;
 
@@ -500,13 +487,9 @@ pub(super) fn ime_ko_2set(
     prime: bool,
     _composing: &dyn Fn(bool) -> Option<bool>,
 ) -> Result<Value, String> {
-    // Ensure the window is already active and key, and complete one non-text native keyDown
-    // roundtrip before switching to Korean 2-Set: a freshly focused WKWebView that has never
-    // handled a native keyDown otherwise delivers the first Korean keystroke as `insertText`
-    // without `compositionstart`.
+    // Ensure the window is already active and key before switching the input source so the first
+    // keystroke does not race app activation.
     wait_key_window(ui, window)?;
-    send(ui, window, wake_stroke())?;
-    sleep(KEY_GAP);
     let previous =
         on_ui(ui, tis::current_id).ok_or("cannot read the current keyboard input source")?;
     on_ui(ui, || tis::select(tis::KOREAN_2SET))?;
@@ -720,14 +703,5 @@ mod tests {
         assert_eq!(stroke_of(&TypedKey::Tab).typed, "\t");
         assert_eq!(stroke_of(&TypedKey::Escape).code, 53);
         assert_eq!(stroke_of(&TypedKey::Backspace).code, 51);
-    }
-
-    #[test]
-    fn wake_stroke_is_non_printable_f20_function_key() {
-        let wake = wake_stroke();
-        assert_eq!(wake.code, 0x5a);
-        assert_eq!(wake.typed, "\u{f717}");
-        assert_eq!(wake.plain, "\u{f717}");
-        assert_eq!(wake.flags, NSEventModifierFlags::Function);
     }
 }
