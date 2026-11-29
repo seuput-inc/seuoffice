@@ -28,7 +28,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { decodePng } from './probe-media.mjs'
-import { REPO_ROOT, engineText, independentText, pdfPageCount } from './e2e-disk.mjs'
+import { REPO_ROOT, engineText, independentText, ocrPdfText, pdfPageCount } from './e2e-disk.mjs'
 
 // ------------------------------------------------------------------------------------ the checks
 
@@ -184,6 +184,7 @@ export const CHECKS = [
     file: 'docs-printed.pdf',
     title: 'the printed PDF carries the text',
     contains: 'SEU-E2E-print',
+    ocrFallback: true,
   },
 
   typed('sheets-edit', 'sheets-before', 'SEU-E2E-sheets'),
@@ -424,6 +425,7 @@ export const realIo = {
   list: (dir) => fs.readdirSync(dir),
   independentText,
   engineText,
+  ocrPdfText,
   pdfPageCount,
   decodePng,
 }
@@ -626,25 +628,46 @@ async function evalPdfText(run, check, io) {
     return unverified(
       `no text could be read from ${check.file}: ${clip(parsed.error ?? 'unknown', 160)}`,
     )
-  const text = nfc(parsed.text)
+  let text = nfc(parsed.text)
+  let source = 'text'
+  if (text.trim() === '' && check.ocrFallback && typeof io.ocrPdfText === 'function') {
+    const recognized = await io.ocrPdfText(file)
+    if (recognized.ok && nfc(recognized.text).trim() !== '') {
+      text = nfc(recognized.text)
+      source = 'OCR text'
+    }
+  }
   // A printed page wraps a long line where it likes, also inside the text (a slide title
   // breaks after a hyphen): the text is on the page, across two lines. Only line breaks are
   // taken out; a blank inside a line still makes it another text.
   const unwrapped = text.replace(/[ \t]*\r?\n[ \t]*/g, '')
+  const ocrCompact = source === 'OCR text' ? compact(text) : null
   const needles = Array.isArray(check.contains) ? check.contains : [check.contains]
   for (const raw of needles) {
     const needle = nfc(raw)
-    if (text.includes(needle) || unwrapped.includes(needle)) continue
+    if (
+      text.includes(needle) ||
+      unwrapped.includes(needle) ||
+      (ocrCompact !== null && ocrCompact.includes(compact(needle)))
+    )
+      continue
     return text.trim() === ''
       ? unverified(
           `${check.file} has no extractable text (fonts without a text map, or an image-only print)`,
         )
-      : fail(`${check.file} text lacks ${JSON.stringify(raw)}: ${clip(text.replace(/\s+/g, ' '))}`)
+      : fail(
+          `${check.file} ${source} lacks ${JSON.stringify(raw)}: ${clip(text.replace(/\s+/g, ' '))}`,
+        )
   }
   const primary = nfc(needles[0])
-  if (text.includes(primary)) return pass(`${check.file} text contains ${around(text, primary)}`)
+  if (text.includes(primary))
+    return pass(`${check.file} ${source} contains ${around(text, primary)}`)
+  if (unwrapped.includes(primary))
+    return pass(
+      `${check.file} ${source} contains ${around(unwrapped, primary)}, wrapped over a line break on the page`,
+    )
   return pass(
-    `${check.file} text contains ${around(unwrapped, primary)}, wrapped over a line break on the page`,
+    `${check.file} ${source} contains ${around(ocrCompact, compact(primary))} (OCR whitespace normalized)`,
   )
 }
 
