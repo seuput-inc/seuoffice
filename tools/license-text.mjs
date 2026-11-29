@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const OVERRIDE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'crate-license-overrides')
 const LICENSE_PATH = { electron: 'dist/LICENSE' }
 /**
  * A license or copyright file, with any suffix: LICENSE, LICENSE.md,
@@ -15,317 +15,133 @@ export const LICENSE_FILE = /^(LICEN[CS]E|COPYING|COPYRIGHT)([-._].*)?$/i
 /** source files that happen to share the name (license.js, LICENSE.rs) are not texts */
 const NOT_TEXT = /\.(m?[jt]sx?|cjs|json|map|rs|py|go|sh)$/i
 
-const STANDARD_SPDX = {
-  MIT: `MIT License
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.`,
-  'MIT-0': `MIT No Attribution
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-of the Software, and to permit persons to whom the Software is furnished to do
-so.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.`,
-  'BSD-3-Clause': `BSD 3-Clause License
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors
-   may be used to endorse or promote products derived from this software
-   without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`,
-  'BSD-2-Clause': `BSD 2-Clause License
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`,
-  ISC: `ISC License
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
-OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-PERFORMANCE OF THIS SOFTWARE.`,
-  Zlib: `zlib License
-
-This software is provided 'as-is', without any express or implied warranty.
-In no event will the authors be held liable for any damages arising from the
-use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it freely,
-subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not claim
-   that you wrote the original software. If you use this software in a product,
-   an acknowledgment in the product documentation would be appreciated but is
-   not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.`,
-  '0BSD': `BSD Zero Clause License
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
-OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-PERFORMANCE OF THIS SOFTWARE.`,
-  Unlicense: `The Unlicense
-
-This is free and unencumbered software released into the public domain.
-
-Anyone is free to copy, modify, publish, use, compile, sell, or distribute this
-software, either in source code form or as a compiled binary, for any purpose,
-commercial or non-commercial, and by any means.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.`,
-  'BSL-1.0': `Boost Software License - Version 1.0 - August 17th, 2003
-
-Permission is hereby granted, free of charge, to any person or organization
-obtaining a copy of the software and accompanying documentation covered by
-this license (the "Software") to use, reproduce, display, distribute,
-execute, and transmit the Software, and to prepare derivative works of the
-Software, and to permit third-parties to whom the Software is furnished to
-do so, all subject to the following:
-
-The copyright notices in the Software and this entire statement, including
-the above license grant, this restriction and the following disclaimer,
-must be included in all copies of the Software, in whole or in part, and
-all derivative works of the Software, unless such copies or derivative
-works are solely in the form of machine-executable object code generated by
-a source language processor.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
-SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
-FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
-ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.`,
-  'CC0-1.0': `CC0 1.0 Universal (Public Domain Dedication)
-
-To the extent possible under law, the author(s) have dedicated all copyright
-and related and neighboring rights to this software to the public domain
-worldwide. This software is distributed without any warranty.
-
-Full legal code: https://creativecommons.org/publicdomain/zero/1.0/legalcode`,
-  'Unicode-DFS-2016': `UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of the Unicode data files and any associated documentation (the "Data Files")
-or Unicode software and any associated documentation (the "Software") to deal
-in the Data Files or Software without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, and/or sell copies
-of the Data Files or Software, and to permit persons to whom the Data Files or
-Software are furnished to do so, provided that either (a) this copyright and
-permission notice appear with all copies of the Data Files or Software, or
-(b) this copyright and permission notice appear in associated Documentation.
-
-THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD
-PARTY RIGHTS. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN
-THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL
-DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
-WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
-OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA FILES OR
-SOFTWARE.`,
+const OBJC2_TRIO = {
+  spdx: 'Zlib OR Apache-2.0 OR MIT',
+  file: 'objc2-trio.txt',
+  source:
+    'https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md',
 }
 
-const SPDX_EXCEPTIONS = {
-  'LLVM-exception': `LLVM Exceptions to the Apache 2.0 License
-
-As an exception, if, as a result of your compiling your source code, portions
-of this Software are embedded into an Object form of such source code, you
-may redistribute such embedded portions in such Object form without complying
-with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
-
-In addition, if you combine or link compiled forms of this Software with
-software that is licensed under the GPLv2 ("Combined Software") and if a
-court of competent jurisdiction determines that the patent provision (Section
-3), the indemnity provision (Section 9) or other Section of the License
-conflicts with the conditions of the GPLv2, you may retroactively and
-prospectively choose to deem waived or otherwise exclude such Section(s) of
-the License, but only in their entirety and only with respect to the Combined
-Software.`,
-}
-
-const REPO_SPDX_FILES = {
-  'Apache-2.0': join(ROOT, 'LICENSE-APACHE'),
-  'Unicode-3.0': join(ROOT, 'LICENSE-UNICODE.txt'),
-}
-
-const cachedRepoTexts = new Map()
-
-function standardLicenseText(id) {
-  if (Object.hasOwn(STANDARD_SPDX, id)) return STANDARD_SPDX[id]
-  if (Object.hasOwn(REPO_SPDX_FILES, id)) {
-    if (!cachedRepoTexts.has(id)) {
-      const file = REPO_SPDX_FILES[id]
-      cachedRepoTexts.set(id, existsSync(file) ? readFileSync(file, 'utf8').trim() : null)
-    }
-    return cachedRepoTexts.get(id)
-  }
-  return null
-}
-
-function stripOuterParens(expr) {
-  let s = expr.trim()
-  while (s.startsWith('(') && s.endsWith(')')) {
-    const inner = s.slice(1, -1)
-    let depth = 0
-    let balanced = true
-    for (const ch of inner) {
-      if (ch === '(') depth++
-      else if (ch === ')') depth--
-      if (depth < 0) balanced = false
-    }
-    if (!balanced || depth !== 0) break
-    s = inner.trim()
-  }
-  return s
-}
-
-function splitTopLevel(expr, sep) {
-  const parts = []
-  let depth = 0
-  let start = 0
-  for (let i = 0; i <= expr.length - sep.length; i++) {
-    if (expr[i] === '(') depth++
-    else if (expr[i] === ')') depth--
-    else if (depth === 0 && expr.startsWith(sep, i)) {
-      parts.push(expr.slice(start, i))
-      start = i + sep.length
-      i += sep.length - 1
-    }
-  }
-  parts.push(expr.slice(start))
-  return parts
+const OBJC2_MIT = {
+  spdx: 'MIT',
+  file: 'objc2-mit.txt',
+  source:
+    'https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md',
 }
 
 /**
- * Resolves a standard permissive SPDX license expression to full license text.
- * Fails closed (returns null) for unknown, non-permissive, or empty expressions.
+ * Exact crate@version -> verified verbatim upstream license overrides for
+ * workspace subcrates whose published crates.io tarballs omit their repository
+ * root LICENSE file. Every entry is pinned to a specific crate version, exact
+ * Cargo.toml SPDX expression, and checked-in verbatim upstream license text
+ * with verified copyright holders. Any unpinned crate, version bump, or SPDX
+ * change fails closed.
  */
-export function spdxLicenseText(expr) {
-  if (!expr || typeof expr !== 'string') return null
-  const s = stripOuterParens(expr)
-  if (!s) return null
+export const VERIFIED_CRATE_OVERRIDES = Object.freeze({
+  'alloc-stdlib@0.3.0': {
+    spdx: 'BSD-3-Clause',
+    file: 'alloc-stdlib-0.3.0.txt',
+    source:
+      'https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE',
+  },
+  'block2@0.6.2': OBJC2_MIT,
+  'clipboard-win@5.4.3': {
+    spdx: 'BSL-1.0',
+    file: 'clipboard-win-5.4.3.txt',
+    source:
+      'https://github.com/DoumanAsh/clipboard-win/blob/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/LICENSE',
+  },
+  'dispatch2@0.3.1': OBJC2_TRIO,
+  'jsonschema-regex@0.61.2': {
+    spdx: 'MIT',
+    file: 'jsonschema-0.61.2.txt',
+    source:
+      'https://github.com/Stranger6667/jsonschema/blob/0e82636fde8b2afb5e712ede6c261166ea10fc17/LICENSE',
+  },
+  'jsonschema-value@0.61.2': {
+    spdx: 'MIT',
+    file: 'jsonschema-0.61.2.txt',
+    source:
+      'https://github.com/Stranger6667/jsonschema/blob/0e82636fde8b2afb5e712ede6c261166ea10fc17/LICENSE',
+  },
+  'objc2@0.6.5': OBJC2_MIT,
+  'objc2-app-kit@0.3.2': OBJC2_TRIO,
+  'objc2-av-foundation@0.3.2': OBJC2_TRIO,
+  'objc2-cloud-kit@0.3.2': OBJC2_TRIO,
+  'objc2-core-data@0.3.2': OBJC2_TRIO,
+  'objc2-core-foundation@0.3.2': OBJC2_TRIO,
+  'objc2-core-graphics@0.3.2': OBJC2_TRIO,
+  'objc2-core-image@0.3.2': OBJC2_TRIO,
+  'objc2-core-media@0.3.2': OBJC2_TRIO,
+  'objc2-core-services@0.3.2': OBJC2_TRIO,
+  'objc2-core-text@0.3.2': OBJC2_TRIO,
+  'objc2-core-video@0.3.2': OBJC2_TRIO,
+  'objc2-encode@4.1.0': OBJC2_MIT,
+  'objc2-exception-helper@0.1.1': OBJC2_TRIO,
+  'objc2-foundation@0.3.2': OBJC2_MIT,
+  'objc2-quartz-core@0.3.2': OBJC2_TRIO,
+  'objc2-web-kit@0.3.2': OBJC2_TRIO,
+  'uuid-simd@0.8.0': {
+    spdx: 'MIT',
+    file: 'simd-0.8.0.txt',
+    source: 'https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE',
+  },
+  'vsimd@0.8.0': {
+    spdx: 'MIT',
+    file: 'simd-0.8.0.txt',
+    source: 'https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE',
+  },
+  'webview2-com@0.39.1': {
+    spdx: 'MIT',
+    file: 'webview2-rs-0.39.1.txt',
+    source:
+      'https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE',
+  },
+  'webview2-com-sys@0.39.1': {
+    spdx: 'MIT',
+    file: 'webview2-rs-0.39.1.txt',
+    source:
+      'https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE',
+  },
+  'wuff@0.2.10': {
+    spdx: 'MIT',
+    file: 'wuff-0.2.10.txt',
+    source:
+      'https://github.com/nicoburns/wuff/blob/0bb77cb3448100b8f560abf796014c8b85d75e23/LICENSE',
+  },
+  'yasna@0.5.2': {
+    spdx: 'MIT OR Apache-2.0',
+    file: 'yasna-0.5.2.txt',
+    source:
+      'https://github.com/qnighy/yasna.rs/blob/b7e65f9a4c317494cce2d18ea02b3d6eaaea7985/LICENSE-MIT',
+  },
+  'zune-core@0.4.12': {
+    spdx: 'MIT OR Apache-2.0 OR Zlib',
+    file: 'zune-image.txt',
+    source:
+      'https://github.com/etemesi254/zune-image/blob/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE.md',
+  },
+  'zune-jpeg@0.4.21': {
+    spdx: 'MIT OR Apache-2.0 OR Zlib',
+    file: 'zune-image.txt',
+    source:
+      'https://github.com/etemesi254/zune-image/blob/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE.md',
+  },
+})
 
-  const orParts = splitTopLevel(s, ' OR ')
-  if (orParts.length > 1) {
-    for (const part of orParts) {
-      const text = spdxLicenseText(part)
-      if (text) return text
-    }
-    return null
+const cachedOverrides = new Map()
+
+function readOverrideFile(file) {
+  if (!cachedOverrides.has(file)) {
+    const fullPath = join(OVERRIDE_DIR, file)
+    cachedOverrides.set(
+      file,
+      existsSync(fullPath) && statSync(fullPath).isFile()
+        ? readFileSync(fullPath, 'utf8').trim() || null
+        : null,
+    )
   }
-
-  const andParts = splitTopLevel(s, ' AND ')
-  if (andParts.length > 1) {
-    const resolved = []
-    for (const part of andParts) {
-      const text = spdxLicenseText(part)
-      if (!text) return null
-      resolved.push(text)
-    }
-    return [...new Set(resolved)].join('\n\n')
-  }
-
-  const slashParts = splitTopLevel(s, '/')
-  if (slashParts.length > 1) {
-    for (const part of slashParts) {
-      const text = spdxLicenseText(part)
-      if (text) return text
-    }
-    return null
-  }
-
-  const withParts = splitTopLevel(s, ' WITH ')
-  if (withParts.length === 2) {
-    const base = standardLicenseText(withParts[0].trim())
-    const exception = SPDX_EXCEPTIONS[withParts[1].trim()]
-    return base && exception ? `${base}\n\n${exception}` : null
-  }
-  if (withParts.length > 2) return null
-
-  return standardLicenseText(s)
+  return cachedOverrides.get(file)
 }
 
 /** the license file names in a directory, in a stable (code point) order */
@@ -349,13 +165,14 @@ export function licenseText(name, dir) {
 }
 
 /**
- * Resolves license text for a Cargo crate:
+ * Resolves verified license and copyright text for a Cargo crate:
  * 1. Verbatim LICENSE/COPYING/COPYRIGHT files in the crate directory.
  * 2. Safe in-crate `license-file` path declared in Cargo.toml.
- * 3. Standard permissive SPDX text when a published crate tarball omits a
- *    standalone license file (common in multi-crate workspaces such as objc2
- *    and alloc-stdlib). Fails closed if the directory is missing or the SPDX
- *    expression is unknown/non-permissive.
+ * 3. Exact crate@version + SPDX-pinned verbatim upstream license override in
+ *    `tools/crate-license-overrides/` for textless workspace subcrates.
+ *
+ * Always fails closed (returns null) when the unpacked crate directory is
+ * missing or no verified license/copyright text exists for that exact version.
  */
 export function resolveCrateLicenseText(crate) {
   if (!crate?.dir || !existsSync(crate.dir)) return null
@@ -377,10 +194,11 @@ export function resolveCrateLicenseText(crate) {
     }
   }
 
-  const expr = crate.license ?? (crate.spdx && !crate.spdx.startsWith('see ') ? crate.spdx : null)
-  const standard = spdxLicenseText(expr)
-  if (!standard) return null
-
-  const authors = Array.isArray(crate.authors) ? crate.authors.filter(Boolean) : []
-  return authors.length > 0 ? `Copyright / Authors: ${authors.join(', ')}\n\n${standard}` : standard
+  if (!crate.name || !crate.version) return null
+  const key = `${crate.name}@${crate.version}`
+  if (!Object.hasOwn(VERIFIED_CRATE_OVERRIDES, key)) return null
+  const entry = VERIFIED_CRATE_OVERRIDES[key]
+  const declaredSpdx = crate.license ?? crate.spdx ?? null
+  if (declaredSpdx !== entry.spdx) return null
+  return readOverrideFile(entry.file)
 }

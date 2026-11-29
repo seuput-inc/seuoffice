@@ -48,7 +48,12 @@ const envFlag = (name) => !['', '0', 'false'].includes((process.env[name] ?? '')
  * when it has to regenerate; the old name is read too) every gap throws
  * instead of degrading.
  */
-const STRICT = envFlag('CI') || envFlag('SEUOFFICE_RELEASE') || envFlag(OLD_RELEASE_ENV)
+const STRICT =
+  process.argv.includes('--release') ||
+  envFlag('CI') ||
+  envFlag('SEUOFFICE_RELEASE') ||
+  envFlag(OLD_RELEASE_ENV) ||
+  envFlag('SEUOFFICE_SHELL_BUNDLE')
 
 function gap(message) {
   if (STRICT) throw new Error(`third-party notice incomplete: ${message}`)
