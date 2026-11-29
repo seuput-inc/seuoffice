@@ -274,12 +274,22 @@ unsaved_prompt() {
 }
 
 # ---- one update from the installed release to TO ----
+unmodified_mode=${UNMODIFIED_CANDIDATE:-false}
+feed_rewritten=false
+resigned=false
+if [ "$unmodified_mode" = true ]; then
+  [ -n "${TO_YML:-}" ] && { [ -z "$next_zip" ] || [ -n "${NEXT_YML:-}" ]; } || { echo "UNMODIFIED_CANDIDATE=true requires original TO_YML and NEXT_YML" >&2; exit 1; }
+fi
 install_from() {
   clear_adhoc_keychain_items
   rm -rf "$app" "$(dirname "$app")/.SeuOffice.app.update" "$(dirname "$app")/.SeuOffice.app.previous"
   ditto -x -k "$from_zip" /Applications
-  node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
-  codesign --force --deep -s - "$app"
+  if [ "$unmodified_mode" != true ]; then
+    feed_rewritten=true
+    resigned=true
+    node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
+    codesign --force --deep -s - "$app"
+  fi
 }
 wait_docs_page() { wait_until 60 bash -c "curl -fsS --max-time 5 http://127.0.0.1:$port/json/list 2>/dev/null | grep -q 'docs/index.html'"; }
 # $1 clean or unsaved, $2 the profile folder of the run
@@ -351,8 +361,12 @@ kill "$feed"
 wait "$feed" 2>/dev/null || true
 node "$here/feed.mjs" serve --dir "$out/feed-next" --port 8765 >"$out/feed-next.log" 2>&1 &
 feed=$!
-node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
-codesign --force --deep -s - "$app"
+if [ "$unmodified_mode" != true ]; then
+  feed_rewritten=true
+  resigned=true
+  node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
+  codesign --force --deep -s - "$app"
+fi
 start_app
 if ! probe update --version "$next_version"; then
   diagnose second-update
@@ -377,14 +391,14 @@ fi
 [ -z "$quit_failed" ] || exit 1
 result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
 result passed
-node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "${TO_YML:-}" "${NEXT_YML:-}" <<'NODE'
+node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "${TO_YML:-}" "${NEXT_YML:-}" "$feed_rewritten" "$resigned" <<'NODE'
 const fs = require('node:fs')
-const [output, from, to, next, toPath, nextPath, notesPath, adhocCleared, toYml, nextYml] = process.argv.slice(2)
+const [output, from, to, next, toPath, nextPath, notesPath, adhocCleared, toYml, nextYml, feedRewrittenArg, resignedArg] = process.argv.slice(2)
 const receipt = (file) => file ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
 const notes = fs.readFileSync(notesPath, 'utf8').split('\n').filter(Boolean)
   .map((line) => { const [label, version, note] = line.split('\t'); return { label, version, note } })
-const feedRewritten = true
-const resigned = true
+const feedRewritten = feedRewrittenArg === 'true'
+const resigned = resignedArg === 'true'
 const originalChannelYmlUsed = Boolean(toYml) && (!next || Boolean(nextYml))
 const unmodifiedCandidate = !feedRewritten && !resigned && originalChannelYmlUsed
 fs.writeFileSync(output, JSON.stringify({

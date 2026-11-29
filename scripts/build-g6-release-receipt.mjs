@@ -50,6 +50,7 @@ function isGreaterVersion(nextVersion, version) {
 export function buildG6ReleaseReceipt({
   resultsDir,
   outputPath,
+  artifactPrefix = 'migration-unmodified',
   repository,
   ref,
   eventName,
@@ -157,9 +158,15 @@ export function buildG6ReleaseReceipt({
     references.set(key, { identity, receipt })
   }
 
+  if (artifactPrefix !== 'migration-unmodified') {
+    fail(
+      `promotable G6 receipt requires unmodified result prefix "migration-unmodified", got "${String(artifactPrefix)}"`,
+    )
+  }
+
   for (const origin of expectedOrigins) {
     for (const channel of REQUIRED_CHANNELS) {
-      const mac = readResult(resultsDir, `migration-mac-${origin}-${channel}`)
+      const mac = readResult(resultsDir, `${artifactPrefix}-mac-${origin}-${channel}`)
       if (
         mac.from !== origin ||
         mac.to !== version ||
@@ -179,7 +186,10 @@ export function buildG6ReleaseReceipt({
       results.push({ platform: 'darwin', channel, status: 'PASS', result: mac })
 
       for (const fault of REQUIRED_WIN_FAULTS) {
-        const win = readResult(resultsDir, `migration-windows-${origin}-${channel}-${fault}`)
+        const win = readResult(
+          resultsDir,
+          `${artifactPrefix}-windows-${origin}-${channel}-${fault}`,
+        )
         if (
           win.from !== origin ||
           win.to !== version ||
@@ -275,6 +285,7 @@ if (isDirectExecution) {
   const receipt = buildG6ReleaseReceipt({
     resultsDir: env.RESULTS,
     outputPath: env.OUTPUT_PATH,
+    artifactPrefix: env.ARTIFACT_PREFIX || 'migration-unmodified',
     repository: env.GITHUB_REPOSITORY,
     ref: env.GITHUB_REF,
     eventName: env.GITHUB_EVENT_NAME,
