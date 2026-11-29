@@ -575,13 +575,13 @@ try {
     if (-not $installer) { Start-Sleep -Milliseconds 500 }
   }
   if (-not $installer) { Fail 'the update did not start an installer' }
-  Step 'installer-started' @{ path = $installer.Path; seconds = $t.Elapsed.TotalSeconds }
-  # the debugger is set here, not while the old app runs: Windows reads it for
-  # every SeuOffice.exe that starts, the old app's renderer and GPU processes
-  # included (run 43435143003: the update probe then found no page)
   $ifeoMarker = Join-Path $Out 'ifeo-blocked.json'
   $ifeoExpectedExe = [IO.Path]::GetFullPath((Exe))
   $ifeoAttempt = "hop1-$ToVersion-$([guid]::NewGuid().ToString('N'))"
+  Step 'installer-started' @{ path = $installer.Path; attempt = $ifeoAttempt; seconds = $t.Elapsed.TotalSeconds }
+  # the debugger is set here, not while the old app runs: Windows reads it for
+  # every SeuOffice.exe that starts, the old app's renderer and GPU processes
+  # included (run 43435143003: the update probe then found no page)
   if ($Fault -eq 'block-start') {
     $nodeExe = (Get-Command node -ErrorAction Stop).Source
     $ifeoBlocker = Join-Path $Out 'ifeo-blocker.mjs'

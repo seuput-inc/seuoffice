@@ -182,7 +182,14 @@ function makeWinSteps(
       },
     },
     { step: 'seeded', data: { marker: 'seed' } },
-    { step: 'installer-started', data: { path: 'C:\\temp\\SeuOffice-Setup.exe', seconds: 1.2 } },
+    {
+      step: 'installer-started',
+      data: {
+        path: 'C:\\temp\\SeuOffice-Setup.exe',
+        attempt: `hop1-${VERSION}-test`,
+        seconds: 1.2,
+      },
+    },
   ]
   if (fault === 'none') {
     steps.push(
@@ -956,6 +963,27 @@ describe('verifyTauriG6Candidate (P0-1, P0-2, P0-3 zero-rebuild G6-verified Taur
         s.data!.attempt = ''
         return steps
       },
+      // Missing installed.dir paired with another directory's SeuOffice.exe must fail.
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const installed = steps.find((x) => x.step === 'installed')!
+        delete installed.data!.dir
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.target = 'C:\\Other\\SeuOffice.exe'
+        return steps
+      },
+      // Previous-version attempt ID (even if copied into installer-started) or mismatched attempt must fail.
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const started = steps.find((x) => x.step === 'installer-started')!
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        started.data!.attempt = 'hop1-0.12.12-stale'
+        s.data!.attempt = 'hop1-0.12.12-stale'
+        return steps
+      },
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.attempt = `hop1-${VERSION}-different-attempt`
+        return steps
+      },
     ]) {
       const fx = createVerifiedFixture({
         mutateReceipt: (receipt) => {
@@ -1335,6 +1363,9 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     // P1-1: Match exact candidate exe path, version, --updated, attempt, and exclude --type= helpers.
     expect(winDesktop).toContain('ifeoExpectedExe')
     expect(winDesktop).toContain('ifeoAttempt')
+    expect(winDesktop).toContain(
+      "Step 'installer-started' @{ path = $installer.Path; attempt = $ifeoAttempt",
+    )
     expect(winDesktop).toContain('hasHelperTypeArg')
     // P1-2: Keep temporary TLS keys & macOS keychain passwords outside artifact upload dirs.
     expect(winDesktop).toContain('g6-secrets-$PID')
