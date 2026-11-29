@@ -89,16 +89,40 @@ function encodeVarint(n) {
   return Buffer.from(out)
 }
 
-function leveldbLogRecord(payload) {
+const TEST_CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i++) {
+    let c = i
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1
+    table[i] = c >>> 0
+  }
+  return table
+})()
+
+function testCrc32cMasked(bytes) {
+  let c = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) c = TEST_CRC32C_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+  const crc = (c ^ 0xffffffff) >>> 0
+  return ((((crc >>> 15) | (crc << 17)) >>> 0) + 0xa282ead8) >>> 0
+}
+
+function leveldbLogRecord(payload, { crc = null } = {}) {
+  const kind = Buffer.from([1])
   const header = Buffer.alloc(7)
-  header.writeUInt32LE(0, 0)
+  header.writeUInt32LE(crc ?? testCrc32cMasked(Buffer.concat([kind, payload])), 0)
   header.writeUInt16LE(payload.length, 4)
   header[6] = 1
   return Buffer.concat([header, payload])
 }
 
-function writeWebView2LevelDb(ebWebViewRoot, originUrl, entries) {
+function writeWebView2LevelDb(
+  ebWebViewRoot,
+  originUrl,
+  entries,
+  { corruptManifestCrc = null, corruptWalCrc = null } = {},
+) {
   const storeDir = join(ebWebViewRoot, 'Default', 'Local Storage', 'leveldb')
+  rmSync(storeDir, { recursive: true, force: true })
   mkdirSync(storeDir, { recursive: true })
   const cmpName = Buffer.from('leveldb.BytewiseComparator', 'utf8')
   const manifestEdit = Buffer.concat([
@@ -112,7 +136,10 @@ function writeWebView2LevelDb(ebWebViewRoot, originUrl, entries) {
     Buffer.from([4]),
     encodeVarint(Object.keys(entries).length), // kLastSequence
   ])
-  writeFileSync(join(storeDir, 'MANIFEST-000001'), leveldbLogRecord(manifestEdit))
+  writeFileSync(
+    join(storeDir, 'MANIFEST-000001'),
+    leveldbLogRecord(manifestEdit, { crc: corruptManifestCrc }),
+  )
   writeFileSync(join(storeDir, 'CURRENT'), 'MANIFEST-000001\n')
 
   const ops = []
@@ -138,8 +165,102 @@ function writeWebView2LevelDb(ebWebViewRoot, originUrl, entries) {
   batchHeader.writeUInt32LE(ops.length, 8)
   writeFileSync(
     join(storeDir, '000002.log'),
-    leveldbLogRecord(Buffer.concat([batchHeader, ...ops])),
+    leveldbLogRecord(Buffer.concat([batchHeader, ...ops]), { crc: corruptWalCrc }),
   )
+}
+
+function buildLevelDbBlock(pairs) {
+  const parts = []
+  for (const [k, v] of pairs) {
+    parts.push(encodeVarint(0), encodeVarint(k.length), encodeVarint(v.length), k, v)
+  }
+  const restarts = Buffer.alloc(8)
+  restarts.writeUInt32LE(0, 0)
+  restarts.writeUInt32LE(1, 4)
+  parts.push(restarts)
+  return Buffer.concat(parts)
+}
+
+function wrapTableBlock(raw, { crc = null } = {}) {
+  const compression = Buffer.from([0])
+  const trailer = Buffer.alloc(5)
+  trailer[0] = 0
+  trailer.writeUInt32LE(crc ?? testCrc32cMasked(Buffer.concat([raw, compression])), 1)
+  return Buffer.concat([raw, trailer])
+}
+
+function writeWebView2LevelDbTable(
+  ebWebViewRoot,
+  originUrl,
+  entries,
+  { corruptBlockCrc = null } = {},
+) {
+  const storeDir = join(ebWebViewRoot, 'Default', 'Local Storage', 'leveldb')
+  rmSync(storeDir, { recursive: true, force: true })
+  mkdirSync(storeDir, { recursive: true })
+
+  const rows = Object.entries(entries)
+    .map(([k, v], idx) => {
+      const userKey = Buffer.concat([
+        Buffer.from(`_${originUrl}\0`, 'utf8'),
+        Buffer.from([1]),
+        Buffer.from(k, 'latin1'),
+      ])
+      const tag = Buffer.alloc(8)
+      tag.writeBigUInt64LE((BigInt(idx + 1) << 8n) | 1n, 0)
+      const internalKey = Buffer.concat([userKey, tag])
+      const dbVal = Buffer.concat([Buffer.from([1]), Buffer.from(v, 'latin1')])
+      return [internalKey, dbVal]
+    })
+    .sort((a, b) => Buffer.compare(a[0], b[0]))
+
+  const dataRaw = buildLevelDbBlock(rows)
+  const dataWrapped = wrapTableBlock(dataRaw, { crc: corruptBlockCrc })
+  const metaRaw = buildLevelDbBlock([])
+  const metaWrapped = wrapTableBlock(metaRaw)
+  const dataHandle = Buffer.concat([encodeVarint(0), encodeVarint(dataRaw.length)])
+  const indexRaw = buildLevelDbBlock([[rows.at(-1)[0], dataHandle]])
+  const indexWrapped = wrapTableBlock(indexRaw)
+
+  const metaOffset = dataWrapped.length
+  const indexOffset = metaOffset + metaWrapped.length
+  const footer = Buffer.alloc(48)
+  const handles = Buffer.concat([
+    encodeVarint(metaOffset),
+    encodeVarint(metaRaw.length),
+    encodeVarint(indexOffset),
+    encodeVarint(indexRaw.length),
+  ])
+  handles.copy(footer, 0)
+  footer.writeBigUInt64LE(0xdb4775248b80fb57n, 40)
+
+  const tableBytes = Buffer.concat([dataWrapped, metaWrapped, indexWrapped, footer])
+  writeFileSync(join(storeDir, '000005.ldb'), tableBytes)
+
+  const cmpName = Buffer.from('leveldb.BytewiseComparator', 'utf8')
+  const smallest = rows[0][0]
+  const largest = rows.at(-1)[0]
+  const manifestEdit = Buffer.concat([
+    Buffer.from([1]),
+    encodeVarint(cmpName.length),
+    cmpName,
+    Buffer.from([2]),
+    encodeVarint(6), // kLogNumber
+    Buffer.from([3]),
+    encodeVarint(7), // kNextFileNumber
+    Buffer.from([4]),
+    encodeVarint(rows.length), // kLastSequence
+    Buffer.from([7]),
+    encodeVarint(0), // level 0
+    encodeVarint(5), // table 5
+    encodeVarint(tableBytes.length),
+    encodeVarint(smallest.length),
+    smallest,
+    encodeVarint(largest.length),
+    largest,
+  ])
+  writeFileSync(join(storeDir, 'MANIFEST-000001'), leveldbLogRecord(manifestEdit))
+  writeFileSync(join(storeDir, 'CURRENT'), 'MANIFEST-000001\n')
 }
 
 test('seedProfile requires platform sealing, forbids plaintext AI keys, and does not hack LevelDB files', (t) => {
@@ -502,7 +623,8 @@ test('CLI rejects secrets passed on argv and supports stdin / 0600 secret files'
   )
   assert.equal(verifiedStdin.status, 0, verifiedStdin.stderr)
 
-  // World-readable secret file is rejected on POSIX; 0600 secret file succeeds.
+  // World-readable secret file is rejected on POSIX; 0600 secret file succeeds on POSIX,
+  // while Windows explicitly refuses secret files and requires stdin-only input.
   const secretFile = join(root, 'secret.txt')
   writeFileSync(secretFile, `${pw}\n`)
   if (process.platform !== 'win32') {
@@ -527,8 +649,36 @@ test('CLI rejects secrets passed on argv and supports stdin / 0600 secret files'
     )
     assert.notEqual(badPerm.status, 0, 'non-0600 secret file must be rejected')
     chmodSync(secretFile, 0o600)
+    const verifiedFile = spawnSync(
+      process.execPath,
+      [
+        scriptPath,
+        'verify',
+        '--profile',
+        profile,
+        '--fixture',
+        fixturePath,
+        '--macos-keychain-password-file',
+        secretFile,
+        '--tauri-storage-dir',
+        webKitRoot,
+        '--platform',
+        'darwin',
+      ],
+      { encoding: 'utf8' },
+    )
+    assert.equal(verifiedFile.status, 0, verifiedFile.stderr)
   }
-  const verifiedFile = spawnSync(
+
+  // P1-1: Windows must reject --dpapi-key-file and --macos-keychain-password-file and require stdin only.
+  const dpapiFile = join(root, 'dpapi.hex')
+  writeFileSync(dpapiFile, `${dpapiHex}\n`)
+  if (process.platform !== 'win32') chmodSync(dpapiFile, 0o600)
+  assert.throws(
+    () => profileMod.readSecretFromFile(dpapiFile, 'win32'),
+    /Windows.*stdin|Refusing secret file/i,
+  )
+  const winFileCli = spawnSync(
     process.execPath,
     [
       scriptPath,
@@ -537,16 +687,75 @@ test('CLI rejects secrets passed on argv and supports stdin / 0600 secret files'
       profile,
       '--fixture',
       fixturePath,
-      '--macos-keychain-password-file',
-      secretFile,
-      '--tauri-storage-dir',
-      webKitRoot,
+      '--dpapi-key-file',
+      dpapiFile,
       '--platform',
-      'darwin',
+      'win32',
     ],
     { encoding: 'utf8' },
   )
-  assert.equal(verifiedFile.status, 0, verifiedFile.stderr)
+  assert.notEqual(winFileCli.status, 0, 'Windows CLI must refuse --dpapi-key-file')
+  assert.match(winFileCli.stderr, /Windows.*stdin|Refusing secret file/i)
+})
+
+test('WebView2 LevelDB reader strictly verifies masked CRC32C on WAL, MANIFEST, and SSTable blocks', (t) => {
+  assert.equal(profileMod.crc32c(Buffer.from('123456789')), 0xe3069283)
+
+  const root = scratch(t)
+  const profile = join(root, 'profile')
+  const project = join(root, 'project')
+  const doc = join(root, 'sample.docx')
+  const ebWebView = join(root, 'EBWebView')
+  writeFileSync(doc, 'synthetic-docx-bytes')
+
+  const dpapiKeyHex = randomBytes(32).toString('hex')
+  const fixture = profileMod.seedProfile({
+    profileDir: profile,
+    projectDir: project,
+    docPath: doc,
+    seal: (plain) => profileMod.sealWindowsV10(plain, dpapiKeyHex),
+  })
+  const expectedOrigin = 'http://genoffice-app-shell.localhost'
+  const validEntries = {
+    __seuoffice_localstorage_import_v1: '1',
+    [fixture.localStorage.key]: fixture.localStorage.value,
+  }
+  writeFileSync(
+    join(profile, 'localstorage-import-v1.json'),
+    JSON.stringify({
+      version: 1,
+      origins: { [expectedOrigin]: { [fixture.localStorage.key]: fixture.localStorage.value } },
+    }),
+  )
+
+  const runVerify = () =>
+    profileMod.verifyProfile({
+      profileDir: profile,
+      fixture,
+      unseal: (v) => profileMod.unsealWindowsV10(v, dpapiKeyHex),
+      tauriStorageDir: ebWebView,
+      platform: 'win32',
+    })
+
+  // Valid WAL masked CRC32C passes.
+  writeWebView2LevelDb(ebWebView, expectedOrigin, validEntries)
+  assert.equal(runVerify().localStorageImport, true)
+
+  // Corrupted WAL record with CRC=0 must FAIL closed!
+  writeWebView2LevelDb(ebWebView, expectedOrigin, validEntries, { corruptWalCrc: 0 })
+  assert.throws(runVerify, /CRC32C/i, 'WAL record with CRC=0 must fail closed')
+
+  // Corrupted MANIFEST record with CRC=0 must FAIL closed!
+  writeWebView2LevelDb(ebWebView, expectedOrigin, validEntries, { corruptManifestCrc: 0 })
+  assert.throws(runVerify, /CRC32C/i, 'MANIFEST record with CRC=0 must fail closed')
+
+  // Valid SSTable (.ldb) masked CRC32C passes.
+  writeWebView2LevelDbTable(ebWebView, expectedOrigin, validEntries)
+  assert.equal(runVerify().localStorageImport, true)
+
+  // Corrupted SSTable data block with CRC=0 must FAIL closed!
+  writeWebView2LevelDbTable(ebWebView, expectedOrigin, validEntries, { corruptBlockCrc: 0 })
+  assert.throws(runVerify, /CRC32C/i, 'SSTable block with CRC=0 must fail closed')
 })
 
 test('seedElectronLocalStorage and verifyElectronLocalStorage verify real localStorage.setItem and reopen persistence', async () => {

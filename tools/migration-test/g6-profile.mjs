@@ -361,6 +361,30 @@ const LDB_BLOCK_TRAILER = 5
 const LDB_TABLE_MAGIC = 0xdb4775248b80fb57n
 const SNAPPY_MAX_EXPANSION = 32
 
+// Castagnoli CRC32C table and LevelDB masking: ((crc >> 15) | (crc << 17)) + 0xa282ead8.
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i++) {
+    let c = i
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1
+    table[i] = c >>> 0
+  }
+  return table
+})()
+
+export function crc32c(bytes) {
+  let c = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC32C_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+export function crc32cMasked(bytes) {
+  const crc = crc32c(bytes)
+  return ((((crc >>> 15) | (crc << 17)) >>> 0) + 0xa282ead8) >>> 0
+}
+
 function readVarint(buf, state) {
   let value = 0n
   let shift = 0n
@@ -394,15 +418,27 @@ function readLogRecords(data) {
       continue
     }
     if (at + LDB_LOG_HEADER > data.length) break
+    const storedCrc = data.readUInt32LE(at)
     const length = data.readUInt16LE(at + 4)
     const kind = data[at + 6]
     const start = at + LDB_LOG_HEADER
     if (kind === 0 && length === 0) {
+      if (storedCrc !== 0) {
+        throw Error(
+          `corrupt LevelDB log zero-padding header: non-zero CRC32C 0x${storedCrc.toString(16)}`,
+        )
+      }
       at += room
       continue
     }
-    if (start + length > data.length) break
     if (length > room - LDB_LOG_HEADER) throw Error('corrupt LevelDB log record crossing block')
+    if (start + length > data.length) break
+    const actualCrc = crc32cMasked(data.subarray(at + 6, start + length))
+    if (storedCrc !== actualCrc) {
+      throw Error(
+        `corrupt LevelDB log record: CRC32C mismatch (stored 0x${storedCrc.toString(16)}, expected 0x${actualCrc.toString(16)})`,
+      )
+    }
     const frag = data.subarray(start, start + length)
     if (kind === 1 && !pending) {
       records.push(Buffer.from(frag))
@@ -534,6 +570,13 @@ function readBlockHandle(buf, state) {
 function readTableBlock(data, handle) {
   const end = handle.offset + handle.size
   if (end + LDB_BLOCK_TRAILER > data.length) throw Error('LevelDB table block out of range')
+  const storedCrc = data.readUInt32LE(end + 1)
+  const actualCrc = crc32cMasked(data.subarray(handle.offset, end + 1))
+  if (storedCrc !== actualCrc) {
+    throw Error(
+      `corrupt LevelDB table block: CRC32C mismatch (stored 0x${storedCrc.toString(16)}, expected 0x${actualCrc.toString(16)})`,
+    )
+  }
   const raw = data.subarray(handle.offset, end)
   const compression = data[end]
   if (compression === 0) return raw
@@ -1123,11 +1166,16 @@ function readSecretFromStdin() {
   return raw
 }
 
-function readSecretFromFile(secretPath) {
+export function readSecretFromFile(secretPath, platform = process.platform) {
+  if (process.platform === 'win32' || platform === 'win32') {
+    throw Error(
+      'Refusing secret file input on Windows; pass secrets exclusively via stdin (--dpapi-key-stdin)',
+    )
+  }
   const full = resolve(secretPath)
   const st = lstatSync(full)
   if (!st.isFile()) throw Error(`secret path must be a regular file: ${full}`)
-  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+  if ((st.mode & 0o077) !== 0) {
     throw Error(`secret file must have 0600 permissions (no group/other access): ${full}`)
   }
   const raw = readFileSync(full, 'utf8').replace(/\r?\n$/, '')
@@ -1136,6 +1184,7 @@ function readSecretFromFile(secretPath) {
 }
 
 function resolveSecretCallbacks(values) {
+  const platform = values.platform ?? process.platform
   const modes = [
     values['dpapi-key-stdin'] ? 'dpapi-stdin' : null,
     values['dpapi-key-file'] ? 'dpapi-file' : null,
@@ -1149,7 +1198,9 @@ function resolveSecretCallbacks(values) {
   const mode = modes[0]
   if (mode === 'dpapi-stdin' || mode === 'dpapi-file') {
     const hex =
-      mode === 'dpapi-stdin' ? readSecretFromStdin() : readSecretFromFile(values['dpapi-key-file'])
+      mode === 'dpapi-stdin'
+        ? readSecretFromStdin()
+        : readSecretFromFile(values['dpapi-key-file'], platform)
     return {
       seal: (plain) => sealWindowsV10(plain, hex),
       unseal: (sealed) => unsealWindowsV10(sealed, hex),
@@ -1158,7 +1209,7 @@ function resolveSecretCallbacks(values) {
   const pw =
     mode === 'mac-stdin'
       ? readSecretFromStdin()
-      : readSecretFromFile(values['macos-keychain-password-file'])
+      : readSecretFromFile(values['macos-keychain-password-file'], platform)
   return {
     seal: (plain) => sealMacosV10(plain, pw),
     unseal: (sealed) => unsealMacosV10(sealed, pw),
