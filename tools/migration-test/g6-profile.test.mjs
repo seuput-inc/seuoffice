@@ -193,7 +193,7 @@ function writeWebView2LevelDbTable(
   ebWebViewRoot,
   originUrl,
   entries,
-  { corruptBlockCrc = null } = {},
+  { corruptBlockCrc = null, corruptMetaindexCrc = null, corruptFilterCrc = null } = {},
 ) {
   const storeDir = join(ebWebViewRoot, 'Default', 'Local Storage', 'leveldb')
   rmSync(storeDir, { recursive: true, force: true })
@@ -216,13 +216,19 @@ function writeWebView2LevelDbTable(
 
   const dataRaw = buildLevelDbBlock(rows)
   const dataWrapped = wrapTableBlock(dataRaw, { crc: corruptBlockCrc })
-  const metaRaw = buildLevelDbBlock([])
-  const metaWrapped = wrapTableBlock(metaRaw)
+  const filterRaw = Buffer.from([0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x0b])
+  const filterWrapped = wrapTableBlock(filterRaw, { crc: corruptFilterCrc })
+  const filterOffset = dataWrapped.length
+  const filterHandle = Buffer.concat([encodeVarint(filterOffset), encodeVarint(filterRaw.length)])
+  const metaRaw = buildLevelDbBlock([
+    [Buffer.from('filter.leveldb.BuiltinBloomFilter2', 'utf8'), filterHandle],
+  ])
+  const metaWrapped = wrapTableBlock(metaRaw, { crc: corruptMetaindexCrc })
   const dataHandle = Buffer.concat([encodeVarint(0), encodeVarint(dataRaw.length)])
   const indexRaw = buildLevelDbBlock([[rows.at(-1)[0], dataHandle]])
   const indexWrapped = wrapTableBlock(indexRaw)
 
-  const metaOffset = dataWrapped.length
+  const metaOffset = filterOffset + filterWrapped.length
   const indexOffset = metaOffset + metaWrapped.length
   const footer = Buffer.alloc(48)
   const handles = Buffer.concat([
@@ -234,7 +240,7 @@ function writeWebView2LevelDbTable(
   handles.copy(footer, 0)
   footer.writeBigUInt64LE(0xdb4775248b80fb57n, 40)
 
-  const tableBytes = Buffer.concat([dataWrapped, metaWrapped, indexWrapped, footer])
+  const tableBytes = Buffer.concat([dataWrapped, filterWrapped, metaWrapped, indexWrapped, footer])
   writeFileSync(join(storeDir, '000005.ldb'), tableBytes)
 
   const cmpName = Buffer.from('leveldb.BytewiseComparator', 'utf8')
@@ -756,6 +762,14 @@ test('WebView2 LevelDB reader strictly verifies masked CRC32C on WAL, MANIFEST, 
   // Corrupted SSTable data block with CRC=0 must FAIL closed!
   writeWebView2LevelDbTable(ebWebView, expectedOrigin, validEntries, { corruptBlockCrc: 0 })
   assert.throws(runVerify, /CRC32C/i, 'SSTable block with CRC=0 must fail closed')
+
+  // Corrupted SSTable metaindex block with CRC=0 must FAIL closed!
+  writeWebView2LevelDbTable(ebWebView, expectedOrigin, validEntries, { corruptMetaindexCrc: 0 })
+  assert.throws(runVerify, /CRC32C/i, 'SSTable metaindex block with CRC=0 must fail closed')
+
+  // Corrupted SSTable filter/meta block referenced by metaindex with CRC=0 must FAIL closed!
+  writeWebView2LevelDbTable(ebWebView, expectedOrigin, validEntries, { corruptFilterCrc: 0 })
+  assert.throws(runVerify, /CRC32C/i, 'SSTable filter block with CRC=0 must fail closed')
 })
 
 test('seedElectronLocalStorage and verifyElectronLocalStorage verify real localStorage.setItem and reopen persistence', async () => {
