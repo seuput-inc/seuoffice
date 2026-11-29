@@ -2,17 +2,20 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  APPROVED_BRANCHES,
+  APPROVED_CANDIDATE_WORKFLOWS,
+  APPROVED_REPOSITORY,
   REQUIRED_CHANNELS,
   REQUIRED_MAC_CHECKS,
   REQUIRED_PLATFORMS,
   REQUIRED_ROLLBACK_FAULTS,
   REQUIRED_WIN_FAULTS,
   assertCleanReleaseChannels,
+  validateUnmodifiedCandidateResult,
   validateWinResultEvidence,
 } from '../tools/verify-rust-release.mjs'
 
-const ALLOWED_REPOSITORY = 'seuput-inc/seuoffice'
-const APPROVED_REFS = new Set(['refs/heads/main', 'refs/heads/integration/tauri-first-candidate'])
+const APPROVED_REFS = new Set([...APPROVED_BRANCHES].map((branch) => `refs/heads/${branch}`))
 const POSITIVE_INT_RE = /^[1-9]\d*$/
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 const SHA40_RE = /^[a-f0-9]{40}$/
@@ -39,7 +42,9 @@ function isGreaterVersion(nextVersion, version) {
 /**
  * Build a promotable G6 release receipt (`rust-migration-receipt.json`) from
  * completed dual-OS (`win32` + `darwin`), dual-channel (`latest` + `stable`),
- * and full Windows rollback fault (`kill-installer`, `block-start`, `lock-file`)
+ * unmodified candidate (`feedRewritten: false`, `resigned: false`,
+ * `originalChannelYmlUsed: true`, `unmodifiedCandidate: true`), and full
+ * Windows rollback fault (`kill-installer`, `block-start`, `lock-file`)
  * migration results. Throws without writing any file if any requirement fails.
  */
 export function buildG6ReleaseReceipt({
@@ -61,8 +66,8 @@ export function buildG6ReleaseReceipt({
   workflowRunId,
   definitionSha,
 }) {
-  if (repository !== ALLOWED_REPOSITORY) {
-    fail(`repository must be ${ALLOWED_REPOSITORY}, got ${String(repository)}`)
+  if (repository !== APPROVED_REPOSITORY) {
+    fail(`repository must be ${APPROVED_REPOSITORY}, got ${String(repository)}`)
   }
   if (!APPROVED_REFS.has(ref)) {
     fail(`ref must be an approved release or candidate branch, got ${String(ref)}`)
@@ -83,6 +88,11 @@ export function buildG6ReleaseReceipt({
     !SHA40_RE.test(definitionSha || '')
   ) {
     fail('invalid or missing G6 run identity inputs')
+  }
+  if (sourceSha !== definitionSha || nextSourceSha !== sourceSha) {
+    fail(
+      `candidate sourceSha (${sourceSha}), nextSourceSha (${nextSourceSha}), and G6 definitionSha (${definitionSha}) must all match`,
+    )
   }
   if (!isGreaterVersion(nextVersion, version)) {
     fail(`nextVersion (${nextVersion}) must be strictly greater than version (${version})`)
@@ -117,6 +127,9 @@ export function buildG6ReleaseReceipt({
       !receipt ||
       receipt.mode === 'loopback' ||
       receipt.promotable === false ||
+      receipt.repository !== APPROVED_REPOSITORY ||
+      !APPROVED_CANDIDATE_WORKFLOWS.has(receipt.workflow) ||
+      !APPROVED_BRANCHES.has(receipt.branch) ||
       receipt.platform !== platform ||
       receipt.arch !== arch ||
       receipt.channel !== channel ||
@@ -124,7 +137,7 @@ export function buildG6ReleaseReceipt({
       receipt.runId !== expected.runId ||
       receipt.version !== expected.version ||
       receipt.sourceSha !== expected.sourceSha ||
-      !SHA40_RE.test(receipt.definitionSha || '') ||
+      receipt.definitionSha !== expected.sourceSha ||
       !Array.isArray(receipt.channels)
     ) {
       fail(`invalid ${platform}/${channel} ${isNext ? 'next' : 'candidate'} receipt`)
@@ -132,11 +145,14 @@ export function buildG6ReleaseReceipt({
     assertCleanReleaseChannels(receipt.channels, `${platform}/${channel}`)
     const key = `${platform}:${isNext}`
     const identity = JSON.stringify({
+      repository: receipt.repository,
+      workflow: receipt.workflow,
+      branch: receipt.branch,
       definitionSha: receipt.definitionSha,
       channels: receipt.channels,
     })
     if (references.has(key) && references.get(key).identity !== identity) {
-      fail(`inconsistent ${key} candidate bytes across channels or origins`)
+      fail(`inconsistent ${key} candidate bytes or provenance across channels or origins`)
     }
     references.set(key, { identity, receipt })
   }
@@ -157,6 +173,7 @@ export function buildG6ReleaseReceipt({
       ) {
         fail(`incomplete or failed mac migration ${origin}/${channel}`)
       }
+      validateUnmodifiedCandidateResult(mac, `${origin}/${channel}/darwin`)
       bind(mac.toReceipt, 'darwin', channel, false)
       bind(mac.nextReceipt, 'darwin', channel, true)
       results.push({ platform: 'darwin', channel, status: 'PASS', result: mac })
@@ -175,6 +192,7 @@ export function buildG6ReleaseReceipt({
         ) {
           fail(`failed or skipped Windows migration ${origin}/${channel}/${fault}`)
         }
+        validateUnmodifiedCandidateResult(win, `${origin}/${channel}/win32/${fault}`)
         validateWinResultEvidence(win, {
           origin,
           version,
@@ -196,8 +214,15 @@ export function buildG6ReleaseReceipt({
   if (!win || !mac || !nextWin || !nextMac) {
     fail('missing platform receipts for candidate or next build')
   }
-  if (win.definitionSha !== mac.definitionSha || nextWin.definitionSha !== nextMac.definitionSha) {
-    fail('candidate workflow definitions differ across platforms')
+  if (
+    win.definitionSha !== mac.definitionSha ||
+    win.workflow !== mac.workflow ||
+    win.branch !== mac.branch ||
+    nextWin.definitionSha !== nextMac.definitionSha ||
+    nextWin.workflow !== nextMac.workflow ||
+    nextWin.branch !== nextMac.branch
+  ) {
+    fail('candidate workflow definitions or provenance differ across platforms')
   }
 
   const receipt = {
@@ -218,6 +243,9 @@ export function buildG6ReleaseReceipt({
       version: nextVersion,
       sourceSha: nextSourceSha,
       definitionSha: nextWin.definitionSha,
+      repository: nextWin.repository,
+      workflow: nextWin.workflow,
+      branch: nextWin.branch,
       platforms: [nextWin, nextMac].map(({ platform, arch, artifact, channels: nextChannels }) => ({
         platform,
         arch,
