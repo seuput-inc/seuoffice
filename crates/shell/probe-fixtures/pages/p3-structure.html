@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>p3 structure</title>
+<script src="probe.js"></script>
+<script>
+  // P3: the engine host's PDF structure job with OCR, in the page the system webview gives the
+  // engine host (on macOS never cross-origin isolated, decision 0041). The real worker reads a
+  // one-page scan (p3-scanned.pdf, a page covered by one image) and asks this page for OCR by
+  // message; the page answers with a fixed recognition, as the shell's native OCR would.
+  ;(async () => {
+    const MARKER = 'SEUPROBEOCRTEXT'
+    const record = { isolated: self.crossOriginIsolated, sab: typeof SharedArrayBuffer }
+    try {
+      const bytes = await (await fetch('p3-scanned.pdf')).arrayBuffer()
+      const worker = new Worker('/pdf/structure-worker.js', { type: 'module' })
+      const asked = []
+      const result = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('the job did not finish in 35 s')), 35000)
+        worker.onerror = (event) => reject(new Error(event.message || 'worker error'))
+        worker.onmessage = (event) => {
+          const message = event.data
+          if (message.type === 'ocr') {
+            asked.push(message.requestId)
+            worker.postMessage({
+              type: 'ocr-reply',
+              requestId: message.requestId,
+              ok: true,
+              result: {
+                lines: [
+                  {
+                    text: MARKER,
+                    confidence: 0.99,
+                    box: { x0: 0.1, y0: 0.4, x1: 0.9, y1: 0.6 },
+                  },
+                ],
+                paperShare: 0.9,
+              },
+            })
+          } else if (message.type === 'result') {
+            clearTimeout(timer)
+            resolve(message.result)
+          } else if (message.type === 'error') {
+            clearTimeout(timer)
+            reject(new Error(message.error.message))
+          }
+        }
+        worker.postMessage({ operation: 'tree', bytes, ocrAvailable: true }, [bytes])
+      })
+      worker.terminate()
+      record.ok = true
+      record.ocrRequests = asked.length
+      record.recognised = JSON.stringify(result).includes(MARKER)
+    } catch (error) {
+      record.ok = false
+      record.error = String(error && error.message ? error.message : error)
+    }
+    P.log('p3.structure', record)
+    P.done({})
+  })()
+</script>

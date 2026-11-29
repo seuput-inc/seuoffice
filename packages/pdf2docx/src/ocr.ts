@@ -49,13 +49,21 @@ export interface OcrRecognition {
 /**
  * Synchronous recognition engine: page render PNG in, recognition out.
  * `null` means the engine is unavailable or failed — the page falls back to
- * its bitmap. Must be sync: the pipeline runs inside a sync PDFium document
- * scope (a helper-binary engine should use spawnSync).
+ * its bitmap. A helper-binary engine uses spawnSync.
  */
 export type OcrEngine = (
   png: Uint8Array,
   page: { widthPt: number; heightPt: number },
 ) => OcrRecognition | null
+
+/**
+ * The recognition the conversion pipeline awaits: a synchronous engine, or
+ * one answered later (native OCR asked by message from a worker).
+ */
+export type PageOcr = (
+  png: Uint8Array,
+  page: { widthPt: number; heightPt: number },
+) => OcrRecognition | null | Promise<OcrRecognition | null>
 
 /** below this many recognized non-space chars the "scan" is likely a photo */
 const OCR_MIN_CHARS = 8
@@ -220,27 +228,39 @@ export interface OcrPageResult {
 }
 
 /**
- * Try to recover a scanned page's text through the engine. Returns the
- * re-analyzed page, or null when any gate fails (caller keeps the bitmap
- * fallback exactly as before).
+ * Recognise a scanned page: synchronously with a synchronous engine, as a
+ * promise with one that answers later. A throw or a rejection is no
+ * recognition: the page keeps its bitmap fallback.
  *
  * @param hiRender optional higher-resolution render fed to the engine only
  * (recognition quality rises with dpi; the fallback render stays as-is)
  */
-export function tryOcrScannedPage(
+export function recognizeScannedPage(
   extracted: ExtractedPage,
-  engine: OcrEngine,
+  engine: PageOcr,
   hiRender?: { data: Uint8Array },
-  listSeq?: ListSeq,
-): OcrPageResult | null {
+): OcrRecognition | null | Promise<OcrRecognition | null> {
   const render = hiRender ?? extracted.render
   if (!render) return null
-  let recognition: OcrRecognition | null
+  let answer: OcrRecognition | null | Promise<OcrRecognition | null>
   try {
-    recognition = engine(render.data, { widthPt: extracted.widthPt, heightPt: extracted.heightPt })
+    answer = engine(render.data, { widthPt: extracted.widthPt, heightPt: extracted.heightPt })
   } catch {
     return null
   }
+  return answer instanceof Promise ? answer.catch(() => null) : answer
+}
+
+/**
+ * Recover a scanned page's text from its recognition. Returns the
+ * re-analyzed page, or null when any gate fails (caller keeps the bitmap
+ * fallback exactly as before).
+ */
+export function tryOcrScannedPage(
+  extracted: ExtractedPage,
+  recognition: OcrRecognition | null,
+  listSeq?: ListSeq,
+): OcrPageResult | null {
   if (!recognition || recognition.lines.length === 0) return null
   if (recognition.paperShare !== undefined && recognition.paperShare < OCR_MIN_PAPER_SHARE) {
     return null

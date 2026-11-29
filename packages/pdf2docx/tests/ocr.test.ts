@@ -2,10 +2,18 @@
  * the pipeline integration (src/ocr.ts). The engine itself is faked — the
  * real platform engines (Vision helper) are exercised by eval scripts. */
 import { parseDocx } from '@seuoffice/docx-engine'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { convertPdfToDocx } from '../src'
 import type { ExtractedPage } from '../src/extract'
-import { ocrLinesToChars, tryOcrScannedPage, type OcrEngine, type OcrLine } from '../src/ocr'
+import {
+  ocrLinesToChars,
+  recognizeScannedPage,
+  tryOcrScannedPage,
+  type OcrEngine,
+  type OcrLine,
+  type OcrRecognition,
+  type PageOcr,
+} from '../src/ocr'
 import { buildScannedPdf } from './helpers/fixtures'
 import { loadPdfium } from './helpers/wasm'
 
@@ -114,8 +122,10 @@ describe('ocrLinesToChars', () => {
 
 describe('tryOcrScannedPage gates', () => {
   it('recovers a page from good lines', () => {
-    const engine: OcrEngine = () => ({ lines: [CJK_LINE, LATIN_LINE], paperShare: 0.95 })
-    const result = tryOcrScannedPage(scannedExtractedPage(), engine)
+    const result = tryOcrScannedPage(scannedExtractedPage(), {
+      lines: [CJK_LINE, LATIN_LINE],
+      paperShare: 0.95,
+    })
     expect(result).not.toBeNull()
     expect(result!.page.ocrRecovered).toBe(true)
     expect(result!.page.scanned).toBe(false)
@@ -123,7 +133,7 @@ describe('tryOcrScannedPage gates', () => {
     expect(result!.confidence).toBeCloseTo(0.925, 3)
   })
 
-  it.each<[string, ReturnType<OcrEngine>]>([
+  it.each<[string, OcrRecognition | null]>([
     ['engine failure', null],
     ['no lines', { lines: [] }],
     ['low mean confidence', { lines: [{ ...CJK_LINE, confidence: 0.4 }] }],
@@ -142,27 +152,43 @@ describe('tryOcrScannedPage gates', () => {
       },
     ],
   ])('falls back to the bitmap on %s', (_name, recognition) => {
-    const engine: OcrEngine = () => recognition
-    expect(tryOcrScannedPage(scannedExtractedPage(), engine)).toBeNull()
+    expect(tryOcrScannedPage(scannedExtractedPage(), recognition)).toBeNull()
   })
 
   it('drops sub-threshold lines but keeps the rest', () => {
-    const engine: OcrEngine = () => ({ lines: [CJK_LINE, { ...LATIN_LINE, confidence: 0.1 }] })
-    const result = tryOcrScannedPage(scannedExtractedPage(), engine)
+    const result = tryOcrScannedPage(scannedExtractedPage(), {
+      lines: [CJK_LINE, { ...LATIN_LINE, confidence: 0.1 }],
+    })
     expect(result).not.toBeNull()
     expect(result!.confidence).toBeCloseTo(0.9, 3)
   })
+})
 
-  it('falls back when the engine throws', () => {
-    const engine: OcrEngine = () => {
-      throw new Error('helper crashed')
-    }
-    expect(tryOcrScannedPage(scannedExtractedPage(), engine)).toBeNull()
+describe('recognizeScannedPage', () => {
+  const good: OcrRecognition = { lines: [CJK_LINE, LATIN_LINE], paperShare: 0.95 }
+
+  it('awaits an engine answered later', async () => {
+    const engine: PageOcr = async () => good
+    expect(await recognizeScannedPage(scannedExtractedPage(), engine)).toBe(good)
   })
 
-  it('requires a page render', () => {
-    const engine: OcrEngine = () => ({ lines: [CJK_LINE, LATIN_LINE], paperShare: 0.95 })
-    expect(tryOcrScannedPage(scannedExtractedPage({ render: undefined }), engine)).toBeNull()
+  it('has no recognition when the engine throws or rejects', async () => {
+    const throws: OcrEngine = () => {
+      throw new Error('helper crashed')
+    }
+    const rejects: PageOcr = async () => {
+      throw new Error('native OCR request failed')
+    }
+    expect(await recognizeScannedPage(scannedExtractedPage(), throws)).toBeNull()
+    expect(await recognizeScannedPage(scannedExtractedPage(), rejects)).toBeNull()
+  })
+
+  it('requires a page render', async () => {
+    const engine = vi.fn<OcrEngine>(() => good)
+    expect(
+      await recognizeScannedPage(scannedExtractedPage({ render: undefined }), engine),
+    ).toBeNull()
+    expect(engine).not.toHaveBeenCalled()
   })
 })
 

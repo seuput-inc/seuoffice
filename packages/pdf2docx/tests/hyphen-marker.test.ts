@@ -48,7 +48,7 @@ describe('PDFium hyphen marker (P21 B)', () => {
 
   it('flags the soft wrap and joins the word halves without a space', async () => {
     const pdf = await bodyPdf(WRAPPED)
-    const ir = extractIrDocument(pdf, { pdfium: await loadPdfium() })
+    const ir = await extractIrDocument(pdf, { pdfium: await loadPdfium() })
     const lines = textBlocks(ir.irPages[0]!.blocks).flatMap((b) => b.lines)
     expect(lines.map((l) => l.endsWithHyphen)).toEqual([true, true, false, false])
     // the marker never reaches the text
@@ -69,7 +69,7 @@ describe('PDFium hyphen marker (P21 B)', () => {
       'sification token is used as the aggre-',
       'gate sequence representation for tasks.',
     ])
-    const ir = extractIrDocument(pdf, { pdfium: await loadPdfium() })
+    const ir = await extractIrDocument(pdf, { pdfium: await loadPdfium() })
     expect(textBlocks(ir.irPages[0]!.blocks)).toHaveLength(1)
     const text = (await docxParagraphs(pdf)).join('\n')
     expect(text).toContain('special classification token is used as the aggregate sequence')
@@ -81,7 +81,7 @@ describe('PDFium hyphen marker (P21 B)', () => {
       'English text that was collected from the open web and then',
       'filtered by hand before it was used for training the models.',
     ])
-    const ir = extractIrDocument(pdf, { pdfium: await loadPdfium() })
+    const ir = await extractIrDocument(pdf, { pdfium: await loadPdfium() })
     const lines = textBlocks(ir.irPages[0]!.blocks).flatMap((b) => b.lines)
     expect(lines[0]!.endsWithHyphen).toBe(false)
     expect(lineTexts(ir.irPages[0]!.blocks)[0]).toMatch(/non-$/)
@@ -125,7 +125,7 @@ describe('PDFium hyphen marker (P21 B)', () => {
       ops.endText(),
       ops.popGraphicsState(),
     )
-    const ir = extractIrDocument(await doc.save(), { pdfium: await loadPdfium() })
+    const ir = await extractIrDocument(await doc.save(), { pdfium: await loadPdfium() })
     const texts = lineTexts(ir.irPages[0]!.blocks)
     expect(texts).toContain('BCD')
     expect(hasControlCode(texts.join(''))).toBe(false)
