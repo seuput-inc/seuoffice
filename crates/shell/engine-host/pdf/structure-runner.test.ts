@@ -1,4 +1,6 @@
 import { PDFDocument } from 'pdf-lib'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   resetStructureWorker,
@@ -6,6 +8,7 @@ import {
   warmStructureWorker,
   type NativeOcrRequest,
 } from './structure-runner'
+import { __pdfiumTest, warmPdfium, withPdfium } from './pdfium-text'
 import type { OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
 import { extractDocumentTree } from '../../../../packages/pdf-structure/src/tree/extract'
 import { buildScannedPdf } from '../../../../packages/pdf2docx/tests/helpers/fixtures'
@@ -272,4 +275,69 @@ it('reuses a pre-warmed worker across normal jobs and terminates on abort', asyn
   expect(FakeWorker.created).toBe(2)
   FakeWorker.latest.onmessage?.({ data: { type: 'result', result: { pass: 4 } } })
   await expect(fourth).resolves.toEqual({ pass: 4 })
+})
+
+it('drops a parked idle worker on warmup-failed and spawns a fresh worker for the next job', async () => {
+  warmStructureWorker()
+  expect(FakeWorker.created).toBe(1)
+  const failedWarm = FakeWorker.latest
+
+  failedWarm.onmessage?.({ data: { type: 'warmup-failed' } })
+  expect(failedWarm.terminate).toHaveBeenCalledOnce()
+
+  const job = runStructureTree({
+    operation: 'tree',
+    bytes: new Uint8Array([1]),
+    ocr: null,
+    onProgress: () => {},
+    signal: new AbortController().signal,
+  })
+  expect(FakeWorker.created).toBe(2)
+  const fresh = FakeWorker.latest
+  // A late warmup-failed on an active worker must not fail the active job.
+  fresh.onmessage?.({ data: { type: 'warmup-failed' } })
+  fresh.onmessage?.({ data: { type: 'result', result: { recovered: true } } })
+  await expect(job).resolves.toEqual({ recovered: true })
+})
+
+it('clears a failed pdfium pre-warm promise and voids the serialization chain after each task', async () => {
+  const require = createRequire(import.meta.url)
+  const wasmBytes = readFileSync(require.resolve('@embedpdf/pdfium/pdfium.wasm'))
+  const wasmBuffer = wasmBytes.buffer.slice(
+    wasmBytes.byteOffset,
+    wasmBytes.byteOffset + wasmBytes.byteLength,
+  )
+  let attempts = 0
+  vi.stubGlobal('location', { href: 'https://engine-host/pdf/structure-worker.js' })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => {
+      attempts++
+      if (attempts === 1) return { ok: false, status: 503 }
+      return { ok: true, status: 200, arrayBuffer: async () => wasmBuffer.slice(0) }
+    }),
+  )
+  __pdfiumTest.reset()
+  try {
+    await expect(warmPdfium()).rejects.toThrow('Cannot load PDFium: 503')
+    expect(attempts).toBe(1)
+
+    // Subsequent call retries cleanly instead of replaying the cached rejection.
+    const bigTree = { docHash: 'abc', pages: new Array(10).fill('payload') }
+    const result = await withPdfium(() => bigTree)
+    expect(result).toBe(bigTree)
+    expect(attempts).toBe(2)
+
+    // The serialization chain must settle to undefined so idle workers never retain the last result.
+    await expect(__pdfiumTest.chain()).resolves.toBeUndefined()
+
+    await expect(
+      withPdfium(() => {
+        throw new Error('task boom')
+      }),
+    ).rejects.toThrow('task boom')
+    await expect(__pdfiumTest.chain()).resolves.toBeUndefined()
+  } finally {
+    __pdfiumTest.reset()
+  }
 })
