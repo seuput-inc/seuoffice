@@ -225,7 +225,7 @@ fn recognize(path: &Path, png: Vec<u8>, cancel: &CancelToken) -> Result<Value, S
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
