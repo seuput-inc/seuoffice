@@ -945,7 +945,7 @@ jobs:
           root="$base/e2e"
           # Co-editing is a web-bundle feature (gate doc, G3): its evidence is the web job of the
           # seuoffice workflow on this very commit, the newest run of it that finished.
-          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow seuoffice.yml --commit "$GITHUB_SHA" --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow seuoffice.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,status --jq '[.[] | select(.status == "completed")][0].databaseId // empty')
           if [ -n "$run" ]; then
             conclusion=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs --jq '[.jobs[] | select(.name == "web")][0].conclusion // "missing"')
             printf '{"sha":"%s","run":%s,"conclusion":"%s"}\n' "$GITHUB_SHA" "$run" "$conclusion" > "$root/web-job.json"
