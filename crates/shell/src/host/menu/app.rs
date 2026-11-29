@@ -4297,8 +4297,7 @@ mod tests {
     #[test]
     fn print_accelerator_finds_the_docs_print_item_and_routes_menu_only_editors() {
         let mut menus = menu_for(TabKind::Docs, &ctx(Os::Windows, Lang::En));
-        bind_events(TabKind::Docs, Lang::En, &mut menus);
-        let _ = number(&mut menus);
+        number(&mut menus, &AtomicU32::new(1));
         assert!(item_with_accelerator(&menus, "CmdOrCtrl+P").is_some());
         assert!(print_accelerator_uses_menu(TabKind::Docs));
         assert!(print_accelerator_uses_menu(TabKind::Sheets));
