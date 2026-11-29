@@ -1597,7 +1597,7 @@ const PATCHES = {
       {
         find: "import { showConfirm } from '@/ui/confirm-dialog';",
         replace:
-          `import { adoptWebKitModelessComposition, handleWebKitModelessInput, isMacWebKit } from '${WEBKIT_MODELESS_IME_MODULE}';\n` +
+          `import { adoptWebKitModelessComposition, finishWebKitModelessComposition, handleWebKitModelessInput, isMacWebKit } from '${WEBKIT_MODELESS_IME_MODULE}';\n` +
           "import { showConfirm } from '@/ui/confirm-dialog';",
       },
       {
@@ -1618,6 +1618,13 @@ const PATCHES = {
           '  }',
           '  if (adoptWebKitModelessComposition(this)) return;',
         ].join('\n'),
+      },
+      {
+        find: '  if (anchor && finalLength > 0 && !headerFooterSelectionComposition) {',
+        replace:
+          '  if (finishWebKitModelessComposition(this, anchor, finalLength, fragmentId)) {\n' +
+          '    // Selection replacement already recorded as a single snapshot undo entry.\n' +
+          '  } else if (anchor && finalLength > 0 && !headerFooterSelectionComposition) {',
       },
       {
         find: '  if (!committedComposition && this._isIOS && !this.isComposing) {',

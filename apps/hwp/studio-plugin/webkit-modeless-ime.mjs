@@ -10,7 +10,10 @@
  *
  * Keeping the textarea value intact across a modeless Hangul run lets macOS Korean IME replace the
  * pending syllable in place via `insertReplacementText` (or transition into `compositionstart`),
- * while mirroring each live update into the document and recording a single undo command on commit.
+ * while mirroring each live update into the document and recording a single undo entry on commit.
+ * Selection replacements use a pre-delete WASM snapshot with `deleteSelection({ deferRecord: true })`
+ * so the whole delete + composition commits as one atomic undo entry and any failure or refusal
+ * restores the document without touching the existing undo or redo stacks.
  */
 
 export const WEBKIT_MODELESS_IME_MODULE = '@seuoffice/studio-webkit-modeless-ime'
@@ -43,6 +46,14 @@ export function isModelessHangulStart(text, inputType) {
 
 function navigatorOf(ih) {
   return ih?.textarea?.ownerDocument?.defaultView?.navigator ?? globalThis.navigator
+}
+
+function canSnapshot(ih) {
+  return (
+    typeof ih?.wasm?.saveSnapshot === 'function' &&
+    typeof ih?.wasm?.restoreSnapshot === 'function' &&
+    typeof ih?.wasm?.discardSnapshot === 'function'
+  )
 }
 
 function currentMode(ih) {
@@ -157,24 +168,95 @@ function discardFragment(ih, fragmentId) {
   }
 }
 
-function rollbackSelectionDelete(ih) {
-  if (typeof ih.handleUndo === 'function') {
-    ih.handleUndo()
-    return
+function restorePreSelectionState(ih, beforeSnapshotId, cursorBefore, selectionBefore) {
+  if (beforeSnapshotId !== null && beforeSnapshotId !== undefined) {
+    try {
+      ih.wasm.restoreSnapshot(beforeSnapshotId)
+    } finally {
+      ih.wasm.discardSnapshot(beforeSnapshotId)
+    }
   }
-  if (typeof ih.undo === 'function') {
-    ih.undo()
-    return
+  if (cursorBefore) {
+    ih.cursor.moveTo({ ...cursorBefore })
   }
-  if (typeof ih.history?.undo === 'function') {
-    ih.history.undo(ih.wasm)
-    ih.afterEdit?.()
+  if (selectionBefore?.anchor && selectionBefore?.focus) {
+    ih.cursor.selectRange?.(
+      { ...selectionBefore.anchor },
+      { ...selectionBefore.focus },
+      selectionBefore.blockPhase ?? null,
+    )
+  }
+  ih.afterEdit?.()
+}
+
+/**
+ * Single-entry snapshot EditCommand matching rhwp-studio's SnapshotCommand contract
+ * (lazy after-snapshot on undo, single snapshot slot while on undo stack, clean discard).
+ */
+class PreCapturedSnapshotCommand {
+  constructor(operationType, beforeId, cursorBefore, cursorAfter, undoSelection = null) {
+    this.type = `snapshot:${operationType}`
+    this.timestamp = Date.now()
+    this.beforeId = beforeId
+    this.afterId = null
+    this.redoUnavailable = false
+    this.cursorBefore = { ...cursorBefore }
+    this.cursorAfter = { ...cursorAfter }
+    this.undoSelection = undoSelection
+  }
+
+  selectionBefore() {
+    return this.undoSelection
+  }
+
+  execute(wasm) {
+    if (this.redoUnavailable || this.afterId === null) {
+      throw new Error(`${this.type} redo unavailable: after snapshot was not saved on undo`)
+    }
+    wasm.restoreSnapshot(this.afterId)
+    wasm.discardSnapshot(this.afterId)
+    this.afterId = null
+    return { ...this.cursorAfter }
+  }
+
+  undo(wasm) {
+    if (this.afterId === null && !this.redoUnavailable) {
+      try {
+        this.afterId = wasm.saveSnapshot()
+      } catch {
+        this.redoUnavailable = true
+      }
+    }
+    if (this.beforeId !== null) {
+      wasm.restoreSnapshot(this.beforeId)
+    }
+    return { ...this.cursorBefore }
+  }
+
+  mergeWith() {
+    return null
+  }
+
+  snapshotResourceCount() {
+    return (this.beforeId !== null ? 1 : 0) + (this.afterId !== null ? 1 : 0)
+  }
+
+  discard(wasm) {
+    if (this.beforeId !== null) {
+      wasm.discardSnapshot(this.beforeId)
+      this.beforeId = null
+    }
+    if (this.afterId !== null) {
+      wasm.discardSnapshot(this.afterId)
+      this.afterId = null
+    }
   }
 }
 
 /**
  * Finalizes an active modeless Hangul session: removes boundary listeners, clears the textarea,
- * and records the already-inserted text in the editor's undo history using the start-time target.
+ * and records a single undo entry (one PreCapturedSnapshotCommand when replacing a selection,
+ * or one text insert command otherwise) using the start-time target.
  */
 export function commitWebKitModelessIme(ih, createCommand) {
   const state = ih._webkitModelessIme
@@ -183,6 +265,23 @@ export function commitWebKitModelessIme(ih, createCommand) {
   ih._webkitModelessIme = null
   ih.textarea.value = ''
   ih.resetRawTextMutationEffects?.()
+
+  if (state.beforeSnapshotId !== null) {
+    discardFragment(ih, state.fragmentId)
+    const cursorAfter = {
+      ...state.anchor,
+      charOffset: state.anchor.charOffset + state.length,
+    }
+    const command = new PreCapturedSnapshotCommand(
+      'webkitModelessReplaceSelection',
+      state.beforeSnapshotId,
+      state.cursorBefore,
+      cursorAfter,
+      state.selectionBefore,
+    )
+    ih.executeOperation({ kind: 'record', command })
+    return
+  }
 
   const meta = {
     hfTarget: state.hfTarget,
@@ -267,8 +366,8 @@ function attachListeners(ih, state) {
 
 /**
  * If macOS transitions from an active modeless Hangul insertion into explicit `setMarkedText:`
- * (`compositionstart`), hand off the tracked anchor, logical-offset mode, and length so the
- * first jamo is replaced cleanly instead of being left orphaned before the composition.
+ * (`compositionstart`), hand off the tracked anchor, logical-offset mode, selection snapshot,
+ * and length so the first jamo is replaced cleanly as one undo entry.
  */
 export function adoptWebKitModelessComposition(ih) {
   const state = ih._webkitModelessIme
@@ -284,6 +383,37 @@ export function adoptWebKitModelessComposition(ih) {
   ih._compositionCovered = ''
   ih._compositionFragment = state.fragmentId
   ih._lastCompositionText = state.text
+  ih._webkitModelessSnapshot =
+    state.beforeSnapshotId !== null
+      ? {
+          beforeSnapshotId: state.beforeSnapshotId,
+          cursorBefore: state.cursorBefore,
+          selectionBefore: state.selectionBefore,
+        }
+      : null
+  return true
+}
+
+/**
+ * Completes a selection-replacement snapshot that was handed off from modeless input into
+ * explicit `compositionstart` -> `compositionend`, recording one single undo entry.
+ */
+export function finishWebKitModelessComposition(ih, anchor, finalLength, fragmentId) {
+  const snap = ih._webkitModelessSnapshot
+  if (!snap) return false
+  ih._webkitModelessSnapshot = null
+  discardFragment(ih, fragmentId)
+  const cursorAfter = anchor
+    ? { ...anchor, charOffset: anchor.charOffset + Math.max(0, finalLength) }
+    : { ...ih.cursor.getPosition() }
+  const command = new PreCapturedSnapshotCommand(
+    'webkitModelessReplaceSelection',
+    snap.beforeSnapshotId,
+    snap.cursorBefore,
+    cursorAfter,
+    snap.selectionBefore,
+  )
+  ih.executeOperation({ kind: 'record', command })
   return true
 }
 
@@ -333,37 +463,64 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
     }
   }
 
-  let deletedSelection = false
   if (!state) {
     if (!isMacWebKit(navigatorOf(ih))) return false
     // Let rhwp-studio's ghost-input guard absorb a duplicate input right after compositionend.
     if (ih._lastComposedText && text === ih._lastComposedText) return false
     if (!isModelessHangulStart(text, inputType)) return false
-    // Overwrite mode and header/footer selections use specialized composition paths; leave them alone.
+    // Overwrite mode and submode selections use specialized composition paths; leave them alone.
     if (ih.insertMode === false) return false
-    if (ih.cursor.isInHeaderFooter() && ih.getNonEmptyHeaderFooterSelection?.()) return false
-    if (!ih.cursor.isInHeaderFooter() && ih.cursor.hasSelection?.()) {
+    const initialMode = currentMode(ih)
+    if (initialMode === 'headerFooter' && ih.getNonEmptyHeaderFooterSelection?.()) return false
+    if (initialMode !== 'body' && ih.cursor.hasSelection?.()) return false
+
+    let beforeSnapshotId = null
+    let cursorBefore = null
+    let selectionBefore = null
+
+    if (initialMode === 'body' && ih.cursor.hasSelection?.()) {
+      // Atomic single-entry selection replacement requires WASM snapshot support.
+      if (!canSnapshot(ih)) return false
       if (ih.canDeleteSelectionInFormMode?.() === false) {
         ih.textarea.value = ''
         return true
       }
       // Verify the insertion target before deleting the selection so a form-mode refusal never
-      // leaves the selection deleted without inserting text.
+      // mutates the document or undo/redo history.
       const ordered = ih.cursor.getSelectionOrdered?.()
       const prospective = ordered?.start ?? currentAnchor(ih)
       if (ih.canInsertTextInFormMode?.(prospective) === false) {
         ih.textarea.value = ''
         return true
       }
-      ih.deleteSelection()
-      deletedSelection = true
+      const rawSel = ih.cursor.getSelection?.()
+      cursorBefore = { ...ih.cursor.getPosition() }
+      selectionBefore = rawSel
+        ? {
+            anchor: { ...rawSel.anchor },
+            focus: { ...rawSel.focus },
+            blockPhase: ih.cursor.blockSelectionPhase?.() ?? null,
+          }
+        : null
+      beforeSnapshotId = ih.wasm.saveSnapshot()
+      try {
+        ih.deleteSelection({ deferRecord: true })
+      } catch {
+        restorePreSelectionState(ih, beforeSnapshotId, cursorBefore, selectionBefore)
+        ih.textarea.value = ''
+        return true
+      }
     }
+
     const anchor = currentAnchor(ih)
     if (ih.canInsertTextInFormMode?.(anchor) === false) {
-      if (deletedSelection) rollbackSelectionDelete(ih)
+      if (beforeSnapshotId !== null) {
+        restorePreSelectionState(ih, beforeSnapshotId, cursorBefore, selectionBefore)
+      }
       ih.textarea.value = ''
       return true
     }
+
     const mode = currentMode(ih)
     state = {
       anchor,
@@ -374,6 +531,9 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
       fnTarget: mode === 'footnote' ? snapshotFootnoteTarget(ih) : null,
       bodyLogical: isBodyLogicalAnchor(ih, mode, anchor),
       fragmentId: null,
+      beforeSnapshotId,
+      cursorBefore,
+      selectionBefore,
       beforePageIndex: ih.cursor.getRect?.()?.pageIndex,
       createCommand,
       listeners: [],
@@ -387,31 +547,59 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
     (state.length > 0 && ih.canDeleteTextInFormMode?.(state.anchor, state.length) === false)
   ) {
     if (state.length > 0) {
-      commitWebKitModelessIme(ih, createCommand)
+      // Preserve the previous composition without mutating undo/redo stacks on refusal.
+      ih.textarea.value = state.text
+      moveCaret(ih, state.anchor, state.anchor.charOffset + state.length)
     } else {
       detachListeners(state)
       ih._webkitModelessIme = null
       discardFragment(ih, state.fragmentId)
-      if (deletedSelection) rollbackSelectionDelete(ih)
+      if (state.beforeSnapshotId !== null) {
+        restorePreSelectionState(
+          ih,
+          state.beforeSnapshotId,
+          state.cursorBefore,
+          state.selectionBefore,
+        )
+      }
       ih.textarea.value = ''
     }
     return true
   }
 
+  // Capture a pre-step snapshot so non-atomic submode replaces (header/footer/footnote delete then
+  // insert) roll back completely to the prior composition on any failure without touching history.
+  const stepSnapshotId = canSnapshot(ih) ? ih.wasm.saveSnapshot() : null
   ih.resetRawTextMutationEffects?.()
   try {
     runReplaceTextAtRaw(ih, state, text)
+    if (stepSnapshotId !== null) ih.wasm.discardSnapshot(stepSnapshotId)
   } catch {
+    if (stepSnapshotId !== null) {
+      try {
+        ih.wasm.restoreSnapshot(stepSnapshotId)
+      } finally {
+        ih.wasm.discardSnapshot(stepSnapshotId)
+      }
+    }
     if (state.length > 0) {
-      // Preserve the previous committed composition text in the document and record it in undo.
+      // Previous composition is restored in the document; keep tracking it so normal commit
+      // records it without corrupting existing undo/redo stacks on the failed step.
+      ih.textarea.value = state.text
       moveCaret(ih, state.anchor, state.anchor.charOffset + state.length)
-      commitWebKitModelessIme(ih, createCommand)
       ih.afterEdit?.()
     } else {
       detachListeners(state)
       ih._webkitModelessIme = null
       discardFragment(ih, state.fragmentId)
-      if (deletedSelection) rollbackSelectionDelete(ih)
+      if (state.beforeSnapshotId !== null) {
+        restorePreSelectionState(
+          ih,
+          state.beforeSnapshotId,
+          state.cursorBefore,
+          state.selectionBefore,
+        )
+      }
       ih.textarea.value = ''
     }
     return true
@@ -438,10 +626,14 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
   )
 
   if (nextLength === 0) {
-    detachListeners(state)
-    ih._webkitModelessIme = null
-    discardFragment(ih, state.fragmentId)
-    ih.textarea.value = ''
+    if (state.beforeSnapshotId !== null) {
+      commitWebKitModelessIme(ih, createCommand)
+    } else {
+      detachListeners(state)
+      ih._webkitModelessIme = null
+      discardFragment(ih, state.fragmentId)
+      ih.textarea.value = ''
+    }
     return true
   }
 
