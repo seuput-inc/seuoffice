@@ -46,6 +46,7 @@
 !define SEUOFFICE_RESTORE_SCRIPT "$LOCALAPPDATA\seuoffice-restore-previous.cmd"
 !define SEUOFFICE_UNINSTALL_BACKUP "$LOCALAPPDATA\seuoffice-uninstall-previous.reg"
 !define SEUOFFICE_UNINSTALL_PENDING "$LOCALAPPDATA\seuoffice-uninstall-previous.reg.pending"
+!define SEUOFFICE_UNINSTALL_PENDING_TMP "$LOCALAPPDATA\seuoffice-uninstall-previous.reg.pending.tmp"
 ; the updater's cache (app-update.yml's updaterCacheDirName): the next update
 ; copies the blocks it already has from the installer kept here
 !define SEUOFFICE_UPDATER_CACHE "$LOCALAPPDATA\seuoffice-updater"
@@ -195,6 +196,7 @@ Var SeuOfficeAttempt
       !insertmacro SeuOfficeKeepInstalled "An unrecovered uninstall restore state exists without ${SEUOFFICE_UNINSTALL_BACKUP}."
     ${EndIf}
   ${EndIf}
+  Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
   ${IfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
     Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
   ${EndIf}
@@ -253,11 +255,13 @@ Var SeuOfficeAttempt
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 ':done$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING_TMP}" >nul 2>&1$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 'del "%~f0"$\r$\n'
     FileWrite $6 'exit /b 0$\r$\n'
     FileWrite $6 ':committed$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING_TMP}" >nul 2>&1$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" del /f /q "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" >nul 2>&1$\r$\n'
     FileWrite $6 'del "%~f0"$\r$\n'
@@ -268,19 +272,38 @@ Var SeuOfficeAttempt
     FileClose $6
     WriteRegStr HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}" \
       '"$SYSDIR\cmd.exe" /c "${SEUOFFICE_RESTORE_SCRIPT}"'
-    FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING}" w
-    FileWrite $6 "$SeuOfficeAttempt$\r$\n"
-    ${If} $SeuOfficeHadUninstall == "1"
-      FileWrite $6 "backup$\r$\n"
-    ${Else}
-      FileWrite $6 "delete-only$\r$\n"
+    ; Stage both lines of .reg.pending to a temp file, verify write success, and atomically Rename
+    ; into place so a mid-write crash can never leave a partial .reg.pending without its mode line.
+    Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+    ClearErrors
+    FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" w
+    ${IfNot} ${Errors}
+      FileWrite $6 "$SeuOfficeAttempt$\r$\n"
+      ${If} $SeuOfficeHadUninstall == "1"
+        FileWrite $6 "backup$\r$\n"
+      ${Else}
+        FileWrite $6 "delete-only$\r$\n"
+      ${EndIf}
+      FileClose $6
     ${EndIf}
-    FileClose $6
-    ${IfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
+    ${If} ${Errors}
+    ${OrIfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+      Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
       DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
       Delete "${SEUOFFICE_RESTORE_SCRIPT}"
       Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be recorded."
+      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be staged."
+    ${EndIf}
+    ClearErrors
+    Rename "${SEUOFFICE_UNINSTALL_PENDING_TMP}" "${SEUOFFICE_UNINSTALL_PENDING}"
+    ${If} ${Errors}
+    ${OrIfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
+      Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
+      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be committed."
     ${EndIf}
     ClearErrors
     Rename "$INSTDIR" "$INSTDIR.previous"
