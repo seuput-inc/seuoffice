@@ -246,28 +246,38 @@ test('hooks.nsh removes the uninstall backup file after a committed install', ()
   assert.match(afterStarted, /Delete\s+"\$\{SEUOFFICE_UNINSTALL_BACKUP\}"/)
 })
 
-test('hooks.nsh crash window 1: backup created before RunOnce registration never permanently locks out retries', () => {
+test('hooks.nsh crash window 1: backup created before RunOnce registration and atomic .reg.pending staging never lock out retries', () => {
   const preinstall = hooks.slice(
     hooks.indexOf('!macro NSIS_HOOK_PREINSTALL'),
     hooks.indexOf('!macro SeuOfficeIcon'),
   )
-  // .reg.pending must NOT be created before WriteRegStr RunOnce, so a crash after reg export
-  // but before RunOnce leaves only an orphaned .reg without .reg.pending.
+  // .reg.pending must be staged to .reg.pending.tmp AFTER RunOnce registration, verified for errors,
+  // and atomically renamed to .reg.pending BEFORE Rename "$INSTDIR" "$INSTDIR.previous".
+  assert.match(hooks, /!define SEUOFFICE_UNINSTALL_PENDING_TMP\b/)
+  assert.doesNotMatch(
+    preinstall,
+    /FileOpen \$6 "\$\{SEUOFFICE_UNINSTALL_PENDING\}" w/,
+    'NSIS_HOOK_PREINSTALL must not write directly to .reg.pending; stage via .reg.pending.tmp and Rename atomically',
+  )
   const writeRunOnce = preinstall.indexOf(
     'WriteRegStr HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"',
   )
-  const createPending = preinstall.indexOf('FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING}" w')
+  const stagePendingTmp = preinstall.indexOf('FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" w')
+  const renamePending = preinstall.indexOf(
+    'Rename "${SEUOFFICE_UNINSTALL_PENDING_TMP}" "${SEUOFFICE_UNINSTALL_PENDING}"',
+  )
   const renamePrev = preinstall.indexOf('Rename "$INSTDIR" "$INSTDIR.previous"')
   assert.notEqual(writeRunOnce, -1)
-  assert.notEqual(createPending, -1)
+  assert.notEqual(stagePendingTmp, -1)
+  assert.notEqual(renamePending, -1)
   assert.notEqual(renamePrev, -1)
   assert.ok(
-    writeRunOnce < createPending && createPending < renamePrev,
-    'SEUOFFICE_UNINSTALL_PENDING must be written AFTER RunOnce registration and BEFORE Rename',
+    writeRunOnce < stagePendingTmp && stagePendingTmp < renamePending && renamePending < renamePrev,
+    'SEUOFFICE_UNINSTALL_PENDING must be staged to .tmp and atomically renamed AFTER RunOnce and BEFORE Rename',
   )
 
   // On installer retry, when .reg.pending is absent and no unrecovered .previous exists,
-  // NSIS_HOOK_PREINSTALL must clean up any orphaned .reg instead of permanently blocking.
+  // NSIS_HOOK_PREINSTALL must clean up any orphaned .reg and .reg.pending.tmp instead of blocking.
   const beforeExistingInstall = preinstall.slice(
     0,
     preinstall.indexOf('${If} ${FileExists} "$INSTDIR\\${MAINBINARYNAME}.exe"'),
@@ -282,6 +292,37 @@ test('hooks.nsh crash window 1: backup created before RunOnce registration never
     /\$\{IfNot\} \$\{FileExists\} "\$\{SEUOFFICE_UNINSTALL_PENDING\}"[\s\S]*?Delete "\$\{SEUOFFICE_UNINSTALL_BACKUP\}"/,
     'NSIS_HOOK_PREINSTALL must safely clean orphaned .reg when .reg.pending is absent',
   )
+  assert.match(
+    beforeExistingInstall,
+    /Delete "\$\{SEUOFFICE_UNINSTALL_PENDING_TMP\}"/,
+    'NSIS_HOOK_PREINSTALL must clean up any interrupted .reg.pending.tmp on retry',
+  )
+
+  // Simulate crash mid-staging (after FileOpen .reg.pending.tmp, BEFORE Rename to .reg.pending):
+  // RunOnce must exit 0 without touching Uninstall key and clean up .reg.pending.tmp.
+  const lines = extractRestoreBatchLines()
+  const midStageCrashState = {
+    files: new Set([
+      '$INSTDIR\\${SEUOFFICE_COMPLETE_MARK}',
+      '${SEUOFFICE_UNINSTALL_PENDING_TMP}',
+      '%~f0',
+    ]),
+    runOnceRegistered: true,
+    deleteOnly: false,
+  }
+  const run = simulateRestoreBatch(lines, midStageCrashState, { regImportExit: 0 })
+  assert.equal(run.exitCode, 0, 'RunOnce after mid-staging .tmp crash must exit 0 cleanly')
+  assert.equal(
+    run.calls.includes('reg-delete'),
+    false,
+    'RunOnce must not delete Uninstall key when only incomplete .reg.pending.tmp exists',
+  )
+  assert.equal(
+    midStageCrashState.files.has('${SEUOFFICE_UNINSTALL_PENDING_TMP}'),
+    false,
+    'RunOnce :done must clean up orphaned .reg.pending.tmp',
+  )
+  assert.equal(midStageCrashState.files.has('%~f0'), false)
 })
 
 test('hooks.nsh crash window 2: committed install cleans backups before RunOnce and reconciles on retry', () => {

@@ -633,6 +633,13 @@ function readTableEntries(tableBytes, newest) {
   const metaindex = readBlockHandle(footer, fState)
   const index = readBlockHandle(footer, fState)
   if (!metaindex || !index) throw Error('malformed LevelDB footer handles')
+  const metaindexBlock = readTableBlock(tableBytes, metaindex)
+  forEachTableBlockEntry(metaindexBlock, (_metaName, handleBytes) => {
+    const mState = { offset: 0 }
+    const metaHandle = readBlockHandle(handleBytes, mState)
+    if (!metaHandle) throw Error('malformed LevelDB metaindex entry')
+    readTableBlock(tableBytes, metaHandle)
+  })
   const indexBlock = readTableBlock(tableBytes, index)
   forEachTableBlockEntry(indexBlock, (_k, handleBytes) => {
     const hState = { offset: 0 }
