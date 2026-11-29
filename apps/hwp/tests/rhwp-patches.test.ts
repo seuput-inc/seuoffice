@@ -11,6 +11,7 @@ import {
   PASSWORD_FLAG,
   PC_FONTS_MODULE,
   STUDIO_PATCHES,
+  WEBKIT_MODELESS_IME_MODULE,
   applyPatch,
   hancomHooks,
   missingHancomCommands,
@@ -1394,5 +1395,35 @@ describe('the dialogs the studio asks through', () => {
     own.confirm.mockClear()
     expect(await studioDialogs().confirm('sure?')).toBe(true)
     expect(own.confirm).toHaveBeenCalledOnce()
+  })
+})
+
+describe('rhwp webkit-modeless-ime patch', () => {
+  it('hooks macOS WebKit modeless Hangul handling after studio-collab-commit-ime', () => {
+    expect(STUDIO_PATCHES.indexOf('studio-webkit-modeless-ime')).toBe(
+      STUDIO_PATCHES.indexOf('studio-collab-commit-ime') + 1,
+    )
+    const source = [
+      "import { showConfirm } from '@/ui/confirm-dialog';",
+      '  if (!this.canInsertTextInFormMode?.(insertPos)) {',
+      'export function onCompositionStart(this: any): void {',
+      '  this.compositionBodyLogical = false;',
+      "  if (this._cellBlockLetterImeGuard?.consume('compositionstart')) {",
+      '    clearCellBlockLetterImeFollowup.call(this);',
+      '    return;',
+      '  }',
+      '}',
+      'export function onInput(this: any, e?: InputEvent): void {',
+      '  const text = normalizeTextNewlines(this.textarea.value);',
+      '  if (this._isIOS && !this.isComposing) {',
+      '  }',
+      '}',
+    ].join('\n')
+    const afterQuick = applyPatch('studio-quick-correct', source)
+    const afterCollab = applyPatch('studio-collab-commit-ime', afterQuick)
+    const patched = applyPatch('studio-webkit-modeless-ime', afterCollab)
+    expect(patched).toContain(WEBKIT_MODELESS_IME_MODULE)
+    expect(patched).toContain('if (adoptWebKitModelessComposition(this)) return;')
+    expect(patched).toContain('handleWebKitModelessInput(this, e, text, charCount,')
   })
 })
