@@ -254,7 +254,7 @@ jobs:
       # no step here runs Electron: --ignore-scripts skips its download
       - name: Check bridge provenance rules and quit policy
         run: |
-          node --test crates/shell/bundle/hooks.test.mjs tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs tools/migration-test/g6-windows.test.mjs
+          node --test crates/shell/bundle/hooks.test.mjs tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs tools/migration-test/g6-windows.test.mjs tools/migration-test/migration-workflow.test.mjs
           npm ci --ignore-scripts
           npx vitest run --root tools/migration-test
       - id: t
@@ -379,9 +379,10 @@ jobs:
             else
               version=${release#v}
               mkdir -p "$dir"
-              local name="SeuOffice-Setup-$version.exe" more=()
-              [ "$REAL_FEED" != true ] || more=(--pattern "$name.blockmap" --pattern latest.yml)
-              gh release download "$release" --dir "$dir" --pattern "$name" "${more[@]}"
+              local name="SeuOffice-Setup-$version.exe"
+              local patterns=(--pattern "$name")
+              [ "$REAL_FEED" != true ] || patterns+=(--pattern "$name.blockmap" --pattern latest.yml)
+              gh release download "$release" --dir "$dir" "${patterns[@]}"
               test -f "$dir/$name"
               echo "$prefix=$(cygpath -w "$dir/$name")" >> "$GITHUB_OUTPUT"
               echo "${prefix}_version=$version" >> "$GITHUB_OUTPUT"
@@ -443,9 +444,10 @@ jobs:
             else
               version=${release#v}
               mkdir -p "$dir"
-              local name="SeuOffice-$version-arm64-mac.zip" more=()
-              [ "$REAL_FEED" != true ] || more=(--pattern "$name.blockmap" --pattern latest-mac.yml)
-              gh release download "$release" --dir "$dir" --pattern "$name" "${more[@]}"
+              local name="SeuOffice-$version-arm64-mac.zip"
+              local patterns=(--pattern "$name")
+              [ "$REAL_FEED" != true ] || patterns+=(--pattern "$name.blockmap" --pattern latest-mac.yml)
+              gh release download "$release" --dir "$dir" "${patterns[@]}"
               test -f "$dir/$name"
               echo "$prefix=$dir/$name" >> "$GITHUB_OUTPUT"
               echo "${prefix}_version=$version" >> "$GITHUB_OUTPUT"
