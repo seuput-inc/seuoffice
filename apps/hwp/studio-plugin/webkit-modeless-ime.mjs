@@ -520,7 +520,10 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
       try {
         beforeSnapshotId = ih.wasm.saveSnapshot()
       } catch {
-        return false
+        // Consume the input rather than falling through into rhwp-studio's non-atomic
+        // deleteSelection() + InsertTextCommand path when snapshot capture fails.
+        ih.textarea.value = ''
+        return true
       }
       try {
         ih.deleteSelection({ deferRecord: true })
