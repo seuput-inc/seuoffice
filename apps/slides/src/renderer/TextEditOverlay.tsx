@@ -639,24 +639,73 @@ export function releaseFragmentsAtEdit(
 }
 
 /**
- * Attaches targeted layout-fragment release listeners to the contenteditable root,
- * deferring fragment style mutations while an IME composition is active so WebView2/TSF
- * does not abort composition mid-syllable.
+ * Places a collapsed range at the end of the last text node inside the editor root so IME
+ * composition starts inside the final paragraph/run instead of at `(div, childCount)` outside
+ * paragraph divs and inline-block layout fragments. Falls back to the last paragraph element
+ * (empty paragraph with `<br>`) or the root when no text node exists.
+ */
+export function placeCaretAtEnd(div: HTMLElement): Range {
+  const range = document.createRange()
+  const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT)
+  let lastText: Text | null = null
+  let current = walker.nextNode()
+  while (current) {
+    lastText = current as Text
+    current = walker.nextNode()
+  }
+  if (lastText) {
+    range.setStart(lastText, lastText.data.length)
+    range.collapse(true)
+    return range
+  }
+  const lastBlock = div.lastElementChild
+  if (lastBlock) {
+    range.selectNodeContents(lastBlock)
+    range.collapse(false)
+    return range
+  }
+  range.selectNodeContents(div)
+  range.collapse(false)
+  return range
+}
+
+/**
+ * Attaches targeted layout-fragment release listeners to the contenteditable root.
+ * Releases the caret's inline-block fragment on the pre-composition IME keydown (`Process` / 229)
+ * before `compositionstart` begins, then stays hands-off throughout the active composition until
+ * `compositionend` so WebView2/TSF never sees style mutations mid-syllable.
  */
 export function attachFragmentRelease(div: HTMLElement): () => void {
+  let composing = false
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (composing || ev.isComposing) return
+    if (ev.key === 'Process' || ev.keyCode === 229) {
+      releaseFragmentsAtEdit(div)
+    }
+  }
+  const onCompositionStart = () => {
+    composing = true
+  }
   const onBeforeInput = (ev: InputEvent) => {
-    if (ev.isComposing) return
+    if (composing || ev.isComposing) return
     releaseFragmentsAtEdit(div, ev.getTargetRanges?.() ?? [])
   }
   const onInput = (ev: Event) => {
-    if ((ev as InputEvent).isComposing) return
+    if (composing || (ev as InputEvent).isComposing) return
     releaseFragmentsAtEdit(div)
   }
-  const onCompositionEnd = () => releaseFragmentsAtEdit(div)
+  const onCompositionEnd = () => {
+    composing = false
+    releaseFragmentsAtEdit(div)
+  }
+  div.addEventListener('keydown', onKeyDown)
+  div.addEventListener('compositionstart', onCompositionStart)
   div.addEventListener('beforeinput', onBeforeInput)
   div.addEventListener('input', onInput)
   div.addEventListener('compositionend', onCompositionEnd)
   return () => {
+    div.removeEventListener('keydown', onKeyDown)
+    div.removeEventListener('compositionstart', onCompositionStart)
     div.removeEventListener('beforeinput', onBeforeInput)
     div.removeEventListener('input', onInput)
     div.removeEventListener('compositionend', onCompositionEnd)
@@ -854,11 +903,8 @@ export function TextEditOverlay({
           s.modify?.('extend', 'forward', 'word')
         }
       } else {
-        const range = document.createRange()
-        range.selectNodeContents(div)
-        range.collapse(false)
         sel.removeAllRanges()
-        sel.addRange(range)
+        sel.addRange(placeCaretAtEnd(div))
       }
     }
   }, [populate, norm, caretPoint, replaceWith, selectAll])
