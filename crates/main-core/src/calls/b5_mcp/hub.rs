@@ -920,6 +920,10 @@ impl McpSecretCodec for FakeCodec {
         true
     }
 
+    fn seals_here(&self) -> bool {
+        true
+    }
+
     fn seal(&self, plain: &str) -> Result<String, CodecThrow> {
         Ok(format!("{SEALED_PREFIX}{}", encode_uri_component(plain)))
     }

@@ -830,7 +830,7 @@ impl McpServersStore<'_> {
             runtimes.set(name, r.to_json());
         }
         object(vec![
-            ("sealing", JsonValue::Bool(self.codec.can_seal())),
+            ("sealing", JsonValue::Bool(self.codec.seals_here())),
             ("runtimes", JsonValue::Object(runtimes)),
             (
                 "servers",
@@ -843,5 +843,57 @@ impl McpServersStore<'_> {
                 ),
             ),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::packages::ai_provider::jsval::prop;
+    use crate::packages::ai_provider::settings_secrets::CodecThrow;
+    use crate::shell::ai_secrets::SafeStorageLike;
+    use crate::shell::mcp_client::secrets::SafeStorageMcpCodec;
+
+    struct SpyStorage {
+        calls: Cell<usize>,
+    }
+
+    impl SafeStorageLike for SpyStorage {
+        fn is_encryption_available(&self) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            true
+        }
+
+        fn encrypt_string(&self, plain: &str) -> Result<Vec<u8>, CodecThrow> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(plain.as_bytes().to_vec())
+        }
+
+        fn decrypt_string(&self, sealed: &[u8]) -> Result<String, CodecThrow> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(String::from_utf8_lossy(sealed).into_owned())
+        }
+    }
+
+    #[test]
+    fn view_shows_sealing_on_macos_without_touching_keychain() {
+        let spy = Rc::new(SpyStorage {
+            calls: Cell::new(0),
+        });
+        let codec = Rc::new(SafeStorageMcpCodec {
+            storage: spy.clone(),
+            platform: "darwin".to_owned(),
+        });
+        let store = create_mcp_servers_store("/nonexistent/mcp-servers.json", codec);
+        let view = store.view();
+        assert_eq!(prop(&view, "sealing"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            spy.calls.get(),
+            0,
+            "MCP settings view on macOS must not read the login keychain"
+        );
     }
 }

@@ -24,6 +24,10 @@ use crate::shell::drive::drive_vault::drive_token_seals;
 pub trait McpSecretCodec {
     /// whether a value sealed now is really protected (the Drive vault rule)
     fn can_seal(&self) -> bool;
+    /// The same answer told without opening the keychain: the settings view
+    /// shows it at every start, and an ad hoc signed Mac app reads the
+    /// keychain only after the login password.
+    fn seals_here(&self) -> bool;
     /// the `sealed:v1:` form; only called when `can_seal()`
     fn seal(&self, plain: &str) -> Result<String, CodecThrow>;
     /// the plain value, or `None` when it cannot be opened here
@@ -45,6 +49,10 @@ fn sealed_form(value: &str) -> bool {
 impl McpSecretCodec for SafeStorageMcpCodec<'_> {
     fn can_seal(&self) -> bool {
         drive_token_seals(&*self.storage, &self.platform)
+    }
+
+    fn seals_here(&self) -> bool {
+        self.platform == "darwin" || drive_token_seals(&*self.storage, &self.platform)
     }
 
     fn seal(&self, plain: &str) -> Result<String, CodecThrow> {

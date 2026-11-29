@@ -52,15 +52,14 @@ pub fn linux_keyring_seals(storage: &dyn SafeStorageLike) -> bool {
 
 /// `platformSeals(storage, platform)`: whether this platform seals at all,
 /// apart from the key being ready. `platform` is `process.platform`.
+/// The platform is checked first: on macOS `is_encryption_available` reads the
+/// keychain item, which an ad hoc signed app may only read after a password prompt.
 pub fn platform_seals(storage: &dyn SafeStorageLike, platform: &str) -> bool {
-    if !storage.is_encryption_available() {
-        return false;
-    }
     if platform == "win32" {
-        return true;
+        return storage.is_encryption_available();
     }
     if platform == "linux" {
-        return linux_keyring_seals(storage);
+        return storage.is_encryption_available() && linux_keyring_seals(storage);
     }
     false
 }
@@ -324,4 +323,52 @@ pub fn run_reveal_entry(
         1
     };
     Ok((line, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct SpyStorage {
+        calls: Cell<usize>,
+    }
+
+    impl SafeStorageLike for SpyStorage {
+        fn is_encryption_available(&self) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            true
+        }
+
+        fn encrypt_string(&self, plain: &str) -> Result<Vec<u8>, CodecThrow> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(plain.as_bytes().to_vec())
+        }
+
+        fn decrypt_string(&self, sealed: &[u8]) -> Result<String, CodecThrow> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(String::from_utf8_lossy(sealed).into_owned())
+        }
+    }
+
+    #[test]
+    fn platform_seals_does_not_touch_keychain_on_macos() {
+        let spy = SpyStorage {
+            calls: Cell::new(0),
+        };
+        assert!(!platform_seals(&spy, "darwin"));
+        let key_on_disk = || true;
+        let codec = SafeStorageCodec {
+            storage: &spy,
+            platform: "darwin",
+            key_on_disk: &key_on_disk,
+        };
+        assert_eq!(codec.seal("sk-plain").unwrap(), None);
+        assert_eq!(
+            spy.calls.get(),
+            0,
+            "macOS keeps AI keys plain and must not touch safeStorage"
+        );
+    }
 }
