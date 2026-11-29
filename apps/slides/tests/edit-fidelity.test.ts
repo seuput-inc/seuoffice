@@ -18,6 +18,7 @@ import {
   extractParagraphs,
   releaseEditorLayoutConstraints,
   attachFragmentRelease,
+  placeCaretAtEnd,
   releaseFragmentsAtEdit,
   applySelectionParagraphFormat,
 } from '../src/renderer/TextEditOverlay'
@@ -168,6 +169,69 @@ describe('run fragmentation: layout fragments merge back into original runs by s
         div.dispatchEvent(new CompositionEvent('compositionend', { data: '한', bubbles: true }))
         expect(target.style.display).toBe('')
         expect(target.style.width).toBe('')
+      } finally {
+        detach()
+      }
+    } finally {
+      div.remove()
+    }
+  })
+
+  it('places the initial end caret inside the last text node instead of outside paragraph divs', () => {
+    const div = document.createElement('div')
+    document.body.appendChild(div)
+    try {
+      populateEditorDom(div, layout([{ runs: [{ text: 'Q3 Business Review' }] }]).lines)
+      const range = placeCaretAtEnd(div)
+      expect(range.collapsed).toBe(true)
+      expect(range.startContainer.nodeType).toBe(Node.TEXT_NODE)
+      expect(range.startContainer.textContent?.endsWith('Review')).toBe(true)
+      expect(range.startOffset).toBe(range.startContainer.textContent!.length)
+      expect(range.startContainer.parentElement?.dataset.layoutFragment).toBe('true')
+    } finally {
+      div.remove()
+    }
+  })
+
+  it('releases the caret fragment on pre-composition IME keydown and stays quiet while composing', () => {
+    const div = document.createElement('div')
+    document.body.appendChild(div)
+    try {
+      populateEditorDom(div, layout([{ runs: [{ text: 'Q3 Business Review' }] }]).lines)
+      const fragments = [...div.querySelectorAll<HTMLElement>('[data-layout-fragment]')]
+      const first = fragments[0]!
+      const target = fragments[fragments.length - 1]!
+      expect(first.style.display).toBe('inline-block')
+      expect(target.style.display).toBe('inline-block')
+
+      const sel = window.getSelection()!
+      sel.removeAllRanges()
+      sel.addRange(placeCaretAtEnd(div))
+
+      const detach = attachFragmentRelease(div)
+      try {
+        // First IME keydown arrives before compositionstart: release the caret fragment now so
+        // composition begins inside a normal inline run rather than an inline-block boundary.
+        div.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', bubbles: true }))
+        expect(target.style.display).toBe('')
+        expect(target.style.width).toBe('')
+
+        // Once composition has started, moving caret to an unreleased fragment must NOT mutate
+        // its style until compositionend.
+        const midRange = document.createRange()
+        midRange.setStart(first.firstChild!, 0)
+        midRange.collapse(true)
+        sel.removeAllRanges()
+        sel.addRange(midRange)
+
+        div.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+        div.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', bubbles: true }))
+        div.dispatchEvent(new InputEvent('beforeinput', { isComposing: true, bubbles: true }))
+        div.dispatchEvent(new InputEvent('input', { isComposing: true, bubbles: true }))
+        expect(first.style.display).toBe('inline-block')
+
+        div.dispatchEvent(new CompositionEvent('compositionend', { data: '한', bubbles: true }))
+        expect(first.style.display).toBe('')
       } finally {
         detach()
       }
