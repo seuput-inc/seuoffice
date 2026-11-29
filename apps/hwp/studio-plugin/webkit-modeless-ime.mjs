@@ -179,10 +179,10 @@ function restorePreSelectionState(ih, beforeSnapshotId, cursorBefore, selectionB
   if (cursorBefore) {
     ih.cursor.moveTo({ ...cursorBefore })
   }
-  if (selectionBefore?.anchor && selectionBefore?.focus) {
+  if (selectionBefore?.start && selectionBefore?.end) {
     ih.cursor.selectRange?.(
-      { ...selectionBefore.anchor },
-      { ...selectionBefore.focus },
+      { ...selectionBefore.start },
+      { ...selectionBefore.end },
       selectionBefore.blockPhase ?? null,
     )
   }
@@ -202,11 +202,23 @@ class PreCapturedSnapshotCommand {
     this.redoUnavailable = false
     this.cursorBefore = { ...cursorBefore }
     this.cursorAfter = { ...cursorAfter }
-    this.undoSelection = undoSelection
+    this.undoSelection =
+      undoSelection?.start && undoSelection?.end
+        ? {
+            start: { ...undoSelection.start },
+            end: { ...undoSelection.end },
+            blockPhase: undoSelection.blockPhase ?? null,
+          }
+        : null
   }
 
   selectionBefore() {
-    return this.undoSelection
+    if (!this.undoSelection) return null
+    return {
+      start: { ...this.undoSelection.start },
+      end: { ...this.undoSelection.end },
+      blockPhase: this.undoSelection.blockPhase,
+    }
   }
 
   execute(wasm) {
@@ -495,14 +507,21 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
       }
       const rawSel = ih.cursor.getSelection?.()
       cursorBefore = { ...ih.cursor.getPosition() }
-      selectionBefore = rawSel
-        ? {
-            anchor: { ...rawSel.anchor },
-            focus: { ...rawSel.focus },
-            blockPhase: ih.cursor.blockSelectionPhase?.() ?? null,
-          }
-        : null
-      beforeSnapshotId = ih.wasm.saveSnapshot()
+      const selStart = ordered?.start ?? rawSel?.anchor
+      const selEnd = ordered?.end ?? rawSel?.focus
+      selectionBefore =
+        selStart && selEnd
+          ? {
+              start: { ...selStart },
+              end: { ...selEnd },
+              blockPhase: ih.cursor.blockSelectionPhase?.() ?? null,
+            }
+          : null
+      try {
+        beforeSnapshotId = ih.wasm.saveSnapshot()
+      } catch {
+        return false
+      }
       try {
         ih.deleteSelection({ deferRecord: true })
       } catch {
@@ -567,11 +586,13 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
     return true
   }
 
-  // Capture a pre-step snapshot so non-atomic submode replaces (header/footer/footnote delete then
-  // insert) roll back completely to the prior composition on any failure without touching history.
-  const stepSnapshotId = canSnapshot(ih) ? ih.wasm.saveSnapshot() : null
+  // Capture a pre-step snapshot inside the guarded block so both snapshot allocation failure and
+  // non-atomic submode replace failures (header/footer/footnote delete then insert) roll back
+  // completely without touching undo/redo history or stranding a deferred selection delete.
+  let stepSnapshotId = null
   ih.resetRawTextMutationEffects?.()
   try {
+    stepSnapshotId = canSnapshot(ih) ? ih.wasm.saveSnapshot() : null
     runReplaceTextAtRaw(ih, state, text)
     if (stepSnapshotId !== null) ih.wasm.discardSnapshot(stepSnapshotId)
   } catch {
