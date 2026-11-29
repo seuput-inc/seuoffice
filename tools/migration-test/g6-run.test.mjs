@@ -61,10 +61,10 @@ function feeds(t) {
   return plan
 }
 
-test('loopback offers only the staged channel and a partial payload is not an installation', async (t) => {
+test('loopback requires all §1 flags, recovery UI on Hop-1, and differential range download on Hop-2', async (t) => {
   let stage = 'first'
   const plan = feeds(t),
-    { server, observed } = suffixFeed(plan, () => stage)
+    { server, observed, stats } = suffixFeed(plan, () => stage)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => {
@@ -81,34 +81,66 @@ test('loopback offers only the staged channel and a partial payload is not an in
   assert.equal(range.status, 206)
   assert.equal(await range.text(), 'ylo')
   assert.equal(observed('first'), true)
+
   const result = initialReport('darwin', 'stable')
   result.hops[1].status = 'RUNNING'
   const arrival = {
     stage: 'first',
     version: '1.0.0',
     recent: true,
+    localStorageImport: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+    recoveryListObserved: true,
     document: 'a'.repeat(64),
     profile: '/guest/profile',
   }
-  assert.throws(() => recordArrival(result, plan, { ...arrival, recent: false }, observed))
-  recordArrival(result, plan, arrival, observed)
-  assert.throws(() => recordArrival(result, plan, arrival, observed))
+  // Omitting any §1 item or recoveryListObserved on Hop-1 must fail closed.
+  for (const field of [
+    'recent',
+    'localStorageImport',
+    'settings',
+    'aiKey',
+    'projectChat',
+    'recovery',
+    'recoveryListObserved',
+  ]) {
+    const missing = { ...arrival }
+    delete missing[field]
+    assert.throws(() => recordArrival(result, plan, missing, observed, stats), `missing ${field}`)
+    assert.throws(
+      () => recordArrival(result, plan, { ...arrival, [field]: false }, observed, stats),
+      `false ${field}`,
+    )
+  }
+  recordArrival(result, plan, arrival, observed, stats)
+  assert.throws(() => recordArrival(result, plan, arrival, observed, stats))
+
+  // Hop-2 whole-file download without differential blockmap ranges must fail closed.
   stage = 'next'
   assert.equal((await get('example-1.0.0-stable.zip')).status, 404)
   assert.match(await (await get('stable-mac.yml')).text(), /1\.0\.1/)
-  const arrived = { ...arrival, stage, version: '1.0.1' }
-  assert.throws(() => recordArrival(result, plan, arrived, observed))
-  assert.equal(await (await get('example-1.0.1-stable.zip')).text(), 'payload-next')
-  for (const override of [{ profile: '/another' }, { document: 'b'.repeat(64) }]) {
-    assert.throws(() => recordArrival(result, plan, { ...arrived, ...override }, observed))
+  const arrived = {
+    stage: 'next',
+    version: '1.0.1',
+    recent: true,
+    localStorageImport: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+    document: 'a'.repeat(64),
+    profile: '/guest/profile',
   }
-  recordArrival(result, plan, arrived, observed)
-  assert.deepEqual(
-    result.hops.map((h) => h.status),
-    ['BLOCKED', 'PASSED', 'PASSED'],
+  assert.throws(() => recordArrival(result, plan, arrived, observed, stats))
+  assert.equal(await (await get('example-1.0.1-stable.zip')).text(), 'payload-next')
+  assert.throws(
+    () => recordArrival(result, plan, arrived, observed, stats),
+    /differential|blockmap/i,
+    'whole-file fallback on Hop-2 must not pass',
   )
-  assert.equal(result.g6, 'BLOCKED')
-  assert.equal(result.promotable, false)
 })
 
 test('manifests cannot escape the staged files or override a download with an external URL', (t) => {
@@ -120,7 +152,7 @@ test('manifests cannot escape the staged files or override a download with an ex
   assert.throws(() => suffixFeed(plan, () => 'first'), /nonlocal/)
 })
 
-test('next stage serves previous blockmap for differential download and tracks range telemetry', async (t) => {
+test('next stage serves previous blockmap for differential download and passes Hop-2 with range evidence', async (t) => {
   let stage = 'next'
   const plan = feeds(t)
   const feed = suffixFeed(plan, () => stage)
@@ -131,7 +163,6 @@ test('next stage serves previous blockmap for differential download and tracks r
     feed.server.close()
   })
   const get = (p, init) => fetch(`http://127.0.0.1:${feed.server.address().port}/${p}`, init)
-  // Previous installer remains forbidden, while previous blockmap is served for differential update.
   assert.equal((await get('example-1.0.0-stable.zip')).status, 404)
   assert.equal(await (await get('example-1.0.0-stable.zip.blockmap')).text(), 'blockmap-first')
   assert.equal(await (await get('example-1.0.1-stable.zip.blockmap')).text(), 'blockmap-next')
@@ -140,6 +171,7 @@ test('next stage serves previous blockmap for differential download and tracks r
   assert.equal(range.status, 206)
   assert.equal(await range.text(), 'payl')
   assert.deepEqual(feed.stats('next'), {
+    installerBytes: 12,
     rangeRequests: 1,
     rangeBytes: 4,
     wholeFile: false,
@@ -164,27 +196,31 @@ test('next stage serves previous blockmap for differential download and tracks r
     document: 'a'.repeat(64),
     profile: 'C:\\profile',
   }
-  assert.throws(() =>
-    recordArrival(result, plan, { ...baseArrival, localStorageImport: false }, feed.observed),
-  )
-  assert.throws(() => recordArrival(result, plan, { ...baseArrival, aiKey: false }, feed.observed))
+  assert.throws(() => recordArrival(result, plan, baseArrival, feed.observed))
+  for (const override of [{ profile: 'C:\\other' }, { document: 'b'.repeat(64) }]) {
+    assert.throws(() =>
+      recordArrival(result, plan, { ...baseArrival, ...override }, feed.observed, feed.stats),
+    )
+  }
   recordArrival(result, plan, baseArrival, feed.observed, feed.stats)
-  assert.equal(result.hops[2].localStorageImport, true)
-  assert.equal(result.hops[2].settings, true)
-  assert.equal(result.hops[2].aiKey, true)
-  assert.equal(result.hops[2].projectChat, true)
-  assert.equal(result.hops[2].recovery, true)
+  assert.deepEqual(
+    result.hops.map((h) => h.status),
+    ['BLOCKED', 'PASSED', 'PASSED'],
+  )
   assert.deepEqual(result.hops[2].download, feed.stats('next'))
 })
 
-test('recordRollback verifies Windows NSIS fault recovery back to the bridge version and rejects mismatches', (t) => {
+test('recordRollback verifies Hop-1 and Hop-2 Windows NSIS fault recovery and rejects missing evidence', (t) => {
   const plan = feeds(t)
   plan.bridge = { version: '0.12.62', installer: 'bridge.exe' }
-  const report = initialReport('win32', 'latest', 'lock-file')
-  assert.equal(report.fault, 'lock-file')
-  report.hops[1].status = 'RUNNING'
-  const observed = (stage) => stage === 'first'
-  const evidence = {
+
+  // Hop-1 (Electron -> Tauri) lock-file rollback
+  const hop1 = initialReport('win32', 'latest', 'lock-file', 'first')
+  assert.equal(hop1.fault, 'lock-file')
+  assert.equal(hop1.faultStage, 'first')
+  hop1.hops[1].status = 'RUNNING'
+  const observedFirst = (stage) => stage === 'first'
+  const hop1Evidence = {
     stage: 'first',
     fault: 'lock-file',
     rolledBackTo: '0.12.62',
@@ -195,14 +231,55 @@ test('recordRollback verifies Windows NSIS fault recovery back to the bridge ver
     aiKey: true,
     projectChat: true,
     recovery: true,
+    uninstallRestored: true,
+    autoRestarted: true,
+    installerExitCode: 5,
   }
   assert.throws(() =>
-    recordRollback(report, plan, { ...evidence, rolledBackTo: '1.0.0' }, observed),
+    recordRollback(hop1, plan, { ...hop1Evidence, autoRestarted: false }, observedFirst),
   )
-  assert.throws(() => recordRollback(report, plan, { ...evidence, recovery: false }, observed))
-  recordRollback(report, plan, evidence, observed)
-  assert.equal(report.hops[1].status, 'PASSED')
-  assert.equal(report.hops[1].fault, 'lock-file')
-  assert.equal(report.hops[1].rolledBackTo, '0.12.62')
-  assert.equal(report.hops[2].status, 'SKIPPED')
+  assert.throws(() =>
+    recordRollback(hop1, plan, { ...hop1Evidence, installerExitCode: 0 }, observedFirst),
+  )
+  recordRollback(hop1, plan, hop1Evidence, observedFirst)
+  assert.equal(hop1.hops[1].status, 'PASSED')
+  assert.equal(hop1.hops[2].status, 'SKIPPED')
+
+  // Hop-2 (Tauri -> Tauri) block-start rollback must verify Uninstall restoration and auto-restart
+  const hop2 = initialReport('win32', 'latest', 'block-start', 'next')
+  assert.equal(hop2.faultStage, 'next')
+  hop2.hops[1].status = 'PASSED'
+  hop2.hops[1].profile = 'C:\\profile'
+  hop2.hops[1].document = 'b'.repeat(64)
+  hop2.hops[2].status = 'RUNNING'
+  const observedNext = (stage) => stage === 'next'
+  const hop2Evidence = {
+    stage: 'next',
+    fault: 'block-start',
+    rolledBackTo: '1.0.0',
+    profile: 'C:\\profile',
+    document: 'b'.repeat(64),
+    recent: true,
+    localStorageImport: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+    uninstallRestored: true,
+    autoRestarted: true,
+    installerExitCode: 3,
+  }
+  assert.throws(() =>
+    recordRollback(hop2, plan, { ...hop2Evidence, uninstallRestored: false }, observedNext),
+  )
+  assert.throws(() =>
+    recordRollback(hop2, plan, { ...hop2Evidence, rolledBackTo: '0.12.62' }, observedNext),
+  )
+  assert.throws(() =>
+    recordRollback(hop2, plan, { ...hop2Evidence, installerExitCode: 0 }, observedNext),
+  )
+  recordRollback(hop2, plan, hop2Evidence, observedNext)
+  assert.equal(hop2.hops[2].status, 'PASSED')
+  assert.equal(hop2.hops[2].rolledBackTo, '1.0.0')
+  assert.equal(hop2.hops[2].uninstallRestored, true)
 })

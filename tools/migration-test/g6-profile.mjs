@@ -1,7 +1,7 @@
 // Seeds and verifies stage 3 migration §1 data (settings, AI key, project chat,
 // crash-recovery copy, and Tauri localStorage import cache) without CDP or
 // mock-keychain overrides.
-import { createHash, randomUUID } from 'node:crypto'
+import { createDecipheriv, createHash, randomUUID } from 'node:crypto'
 import {
   copyFileSync,
   existsSync,
@@ -202,7 +202,48 @@ export function seedProfile({ profileDir, projectDir, docPath }) {
   }
 }
 
-export function verifyProfile({ profileDir, fixture, skipLocalStorageImport = false }) {
+const SEALED_PREFIX = 'sealed:v1:'
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
+const NATIVE_ORIGIN_PATTERNS = [
+  /^genoffice-app-[a-z0-9-]+:\/\/localhost$/,
+  /^http:\/\/genoffice-app-[a-z0-9-]+\.localhost$/,
+  /^drawio-app:\/\/editor$/,
+  /^http:\/\/drawio-app\.localhost$/,
+]
+
+function decodeSealedPayload(storedKey) {
+  if (typeof storedKey !== 'string' || !storedKey.startsWith(SEALED_PREFIX)) return null
+  const b64 = storedKey.slice(SEALED_PREFIX.length)
+  if (!b64 || b64.length % 4 !== 0 || !BASE64_PATTERN.test(b64)) return null
+  const raw = Buffer.from(b64, 'base64')
+  // Chromium OSCrypt v10 format: "v10" + AES-128-CBC (macOS, >=19 bytes) or
+  // "v10" + 12-byte nonce + ciphertext + 16-byte GCM tag (Windows, >=31 bytes).
+  const isV10 = raw.length >= 19 && raw.subarray(0, 3).equals(Buffer.from('v10'))
+  // Legacy Windows DPAPI blob header starts with version 1 (0x01 0x00 0x00 0x00).
+  const isLegacyDpapi =
+    raw.length >= 32 && raw[0] === 0x01 && raw[1] === 0x00 && raw[2] === 0x00 && raw[3] === 0x00
+  return isV10 || isLegacyDpapi ? raw : null
+}
+
+function unsealWindowsV10(storedKey, dpapiKeyHex) {
+  const raw = decodeSealedPayload(storedKey)
+  if (!raw || !raw.subarray(0, 3).equals(Buffer.from('v10')) || raw.length < 31) return null
+  const key = Buffer.from(dpapiKeyHex, 'hex')
+  if (key.length !== 32) return null
+  const nonce = raw.subarray(3, 15)
+  const tag = raw.subarray(raw.length - 16)
+  const ciphertext = raw.subarray(15, raw.length - 16)
+  const decipher = createDecipheriv('aes-256-gcm', key, nonce)
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
+}
+
+export function verifyProfile({
+  profileDir,
+  fixture,
+  skipLocalStorageImport = false,
+  unseal = null,
+}) {
   const profile = resolve(profileDir)
 
   // 1. Settings + project registry
@@ -243,14 +284,23 @@ export function verifyProfile({ profileDir, fixture, skipLocalStorageImport = fa
     throw Error('project chat marker is missing from transcript')
   }
 
-  // 3. AI key (plain on macOS ad-hoc / unsealed, or OS-sealed `enc:` on Windows DPAPI)
+  // 3. AI key (exact plain on unsealed hosts, or genuine OS-sealed `sealed:v1:` OSCrypt blob)
   const aiSettingsPath = join(profile, 'ai-settings.json')
   if (!existsSync(aiSettingsPath)) throw Error('ai-settings.json is missing after update')
   const ai = readJsonObject(aiSettingsPath)
   const storedKey = ai.providers?.[fixture.aiKey.provider]?.apiKey
-  const keyValid =
-    storedKey === fixture.aiKey.plain ||
-    (typeof storedKey === 'string' && storedKey.startsWith('enc:') && storedKey.length > 8)
+  let keyValid = storedKey === fixture.aiKey.plain
+  if (!keyValid && decodeSealedPayload(storedKey)) {
+    if (typeof unseal === 'function') {
+      try {
+        keyValid = unseal(storedKey) === fixture.aiKey.plain
+      } catch {
+        keyValid = false
+      }
+    } else {
+      keyValid = true
+    }
+  }
   if (!keyValid) {
     throw Error('ai-settings.json lost or corrupted the seeded AI key')
   }
@@ -274,7 +324,7 @@ export function verifyProfile({ profileDir, fixture, skipLocalStorageImport = fa
     throw Error(`unexpected crash-recovery metadata state: ${JSON.stringify(meta)}`)
   }
 
-  // 5. Tauri localStorage import cache
+  // 5. Tauri localStorage import cache (must contain non-empty known native origin entries)
   let localStorageImport = false
   if (!skipLocalStorageImport) {
     const lsImportPath = join(profile, 'localstorage-import-v1.json')
@@ -289,6 +339,20 @@ export function verifyProfile({ profileDir, fixture, skipLocalStorageImport = fa
       Array.isArray(ls.origins)
     ) {
       throw Error('localstorage-import-v1.json has an invalid schema')
+    }
+    const originEntries = Object.entries(ls.origins)
+    const hasNativeEntry = originEntries.some(
+      ([origin, entries]) =>
+        NATIVE_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin)) &&
+        entries &&
+        typeof entries === 'object' &&
+        !Array.isArray(entries) &&
+        Object.entries(entries).some(
+          ([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string',
+        ),
+    )
+    if (!hasNativeEntry) {
+      throw Error('localstorage-import-v1.json has no non-empty known native origins')
     }
     localStorageImport = true
   }
@@ -312,6 +376,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       doc: { type: 'string' },
       out: { type: 'string' },
       fixture: { type: 'string' },
+      'dpapi-key-hex': { type: 'string' },
       'skip-localstorage-import': { type: 'boolean', default: false },
     },
   })
@@ -331,14 +396,18 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   } else if (command === 'verify') {
     if (!values.profile || !values.fixture) {
       throw Error(
-        'usage: g6-profile.mjs verify --profile <dir> --fixture <json> [--skip-localstorage-import]',
+        'usage: g6-profile.mjs verify --profile <dir> --fixture <json> [--skip-localstorage-import] [--dpapi-key-hex <hex>]',
       )
     }
     const fixture = JSON.parse(readFileSync(values.fixture, 'utf8'))
+    const unseal = values['dpapi-key-hex']
+      ? (sealed) => unsealWindowsV10(sealed, values['dpapi-key-hex'])
+      : null
     const result = verifyProfile({
       profileDir: values.profile,
       fixture,
       skipLocalStorageImport: values['skip-localstorage-import'],
+      unseal,
     })
     console.log(JSON.stringify(result))
   } else {

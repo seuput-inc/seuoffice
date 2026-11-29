@@ -13,7 +13,7 @@ guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-host
       env["RUNNER_OS"] == "macOS", env["GITHUB_REPOSITORY"] == "seuput-inc/seuoffice",
       env["GITHUB_EVENT_NAME"] == "workflow_dispatch", env["GITHUB_REF"] == "refs/heads/integration/tauri-first-candidate",
       env["G6_PLAN"] == "/Users/runner/work/_temp/g6-qa/plan.json", NSUserName() == "runner",
-      args.count == 5, ["seed", "arrival", "update"].contains(args[1]), let pid = Int32(args[2]),
+      args.count == 5, ["seed", "arrival", "arrival-first", "update"].contains(args[1]), let pid = Int32(args[2]),
       let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "com.seuput.seuoffice",
       app.executableURL?.path == "/Applications/SeuOffice.app/Contents/MacOS/SeuOffice" else {
     stop("expected the hosted runner and verified installed application", 3)
@@ -130,13 +130,15 @@ if args[1] == "update" {
     }
 } else {
     let doc = args[3], version = args[4]
+    let requireRecoveryList = args[1] == "arrival-first"
+    let isArrival = args[1] == "arrival" || requireRecoveryList
     var closedDocument = false, skippedWelcome = false, minimizedCard = false, handledRecovery = false
     until(90, "the synthetic file row in Home > Recent") {
         if !minimizedCard, let card = updateCard(), let later = named([card], button, ["Minimize", "최소화"]) {
             press(later, "Minimize update"); minimizedCard = true; return false
         }
         let roots = windows()
-        if args[1] == "arrival", !handledRecovery,
+        if isArrival, !handledRecovery,
            let recovery = named(roots, ["AXGroup", "AXSheet", "AXDialog"], ["Documents with unsaved content", "저장하지 않은 내용이 남아 있는 문서"]) {
             guard named([recovery], text, ["G6 Migration Recovery"]) != nil else {
                 stop("launch recovery list omitted the seeded G6 recovery copy")
@@ -160,6 +162,7 @@ if args[1] == "update" {
             }
             if !closedDocument { return false }
         }
+        if requireRecoveryList && !handledRecovery { return false }
         if let recent = named(roots, ["AXGroup", "AXLandmarkRegion"], ["Recent", "최근 사용"]) {
             if named([recent], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil ||
                 named([recent], text, [doc]) != nil { return true }
