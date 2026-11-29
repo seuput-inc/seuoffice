@@ -11,9 +11,24 @@ const FORBIDDEN_RELEASE_MARKERS = [
   'seuoffice-tauri-releases',
 ]
 
+export const REQUIRED_CHANNELS = ['latest', 'stable']
+export const REQUIRED_PLATFORMS = ['win32', 'darwin']
+export const REQUIRED_ROLLBACK_FAULTS = ['kill-installer', 'block-start', 'lock-file']
+export const REQUIRED_WIN_FAULTS = ['none', ...REQUIRED_ROLLBACK_FAULTS]
+export const REQUIRED_MAC_CHECKS = [
+  'profile-initially-absent',
+  'seeded',
+  'candidate-ui-data',
+  'second-update-ui-data',
+  'clean-document-update',
+  'unsaved-document-prompt',
+  'unsaved-text-kept',
+]
+
 const SHA256_RE = /^[a-f0-9]{64}$/
 const SHA40_RE = /^[a-f0-9]{40}$/
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
+const ORIGIN_TAG_RE = /^v(\d+\.\d+\.\d+)$/
 const POSITIVE_INT_RE = /^[1-9]\d*$/
 
 function stripYamlScalar(raw) {
@@ -102,6 +117,12 @@ function isGreaterVersion(candidate, baseline) {
   )
 }
 
+function hasExactSet(actual, expected) {
+  if (!Array.isArray(actual) || actual.length !== expected.length) return false
+  const actualSet = new Set(actual)
+  return actualSet.size === expected.length && expected.every((item) => actualSet.has(item))
+}
+
 function expectedChannelEntries(platform, version, channelName) {
   const suffix = channelName === 'stable' ? '-stable' : ''
   const entries =
@@ -124,10 +145,145 @@ function assertCleanFilename(name) {
   }
 }
 
+export function assertCleanReleaseChannels(channels, context) {
+  if (!Array.isArray(channels) || channels.length !== REQUIRED_CHANNELS.length) {
+    throw new Error(`invalid release channels in ${context}`)
+  }
+  for (const channel of channels) {
+    if (!channel || !Array.isArray(channel.files)) {
+      throw new Error(`invalid channel files in ${context}`)
+    }
+    for (const file of channel.files) {
+      if (typeof file?.name !== 'string' || typeof file?.relativePath !== 'string') {
+        throw new Error(`invalid file entry in ${context}`)
+      }
+      assertCleanFilename(file.name)
+      assertCleanFilename(file.relativePath)
+    }
+  }
+}
+
+function findStep(steps, name) {
+  return steps.find((step) => step?.step === name)
+}
+
+/**
+ * Verify measured Windows migration and rollback fault evidence inside a
+ * `win-desktop.ps1` result object. Fails closed on missing step payloads,
+ * unverified rollback versions, or missing differential blockmap range proof.
+ */
+export function validateWinResultEvidence(
+  result,
+  { origin, version, nextVersion, fault, context },
+) {
+  const originMatch = ORIGIN_TAG_RE.exec(origin || '')
+  if (!originMatch) {
+    throw new Error(`invalid origin tag "${String(origin)}" in ${context}`)
+  }
+  const originVersion = originMatch[1]
+  if (!Array.isArray(result.steps)) {
+    throw new Error(`missing Windows steps ${context}`)
+  }
+  const steps = result.steps
+
+  const profileStep = findStep(steps, 'profile')
+  if (profileStep?.data?.initiallyAbsent !== true) {
+    throw new Error(`missing clean profile evidence ${context}`)
+  }
+  const installedStep = findStep(steps, 'installed')
+  if (installedStep?.data?.exit !== 0 || installedStep?.data?.version !== originVersion) {
+    throw new Error(`invalid origin install evidence ${context}`)
+  }
+  if (!findStep(steps, 'seeded') || !findStep(steps, 'installer-started')) {
+    throw new Error(`missing seed or installer-started step ${context}`)
+  }
+
+  const expectedAfterVersion = fault === 'none' ? version : originVersion
+  const afterInstall = findStep(steps, 'after-install')
+  const checked = findStep(steps, 'checked')
+  if (afterInstall?.data?.version !== expectedAfterVersion) {
+    throw new Error(`unexpected after-install version in ${context}`)
+  }
+  if (checked?.data?.version !== expectedAfterVersion) {
+    throw new Error(`unexpected checked version in ${context}`)
+  }
+
+  if (fault === 'none') {
+    const ended = findStep(steps, 'installer-ended')
+    if (ended?.data?.exit !== 0) {
+      throw new Error(`non-zero installer exit in ${context}`)
+    }
+    const dl = findStep(steps, 'second-update-download')?.data
+    if (
+      !dl ||
+      dl.blockMap !== true ||
+      dl.wholeFile !== false ||
+      !(dl.rangeRequests > 0) ||
+      !(dl.rangeBytes > 0) ||
+      !(dl.installerBytes > 0) ||
+      !(dl.rangeBytes < dl.installerBytes)
+    ) {
+      throw new Error(`missing differential blockmap download evidence in ${context}`)
+    }
+    const secondUpdate = findStep(steps, 'second-update')
+    if (secondUpdate?.data?.version !== nextVersion) {
+      throw new Error(`missing second-update version evidence in ${context}`)
+    }
+    return
+  }
+
+  if (fault === 'kill-installer') {
+    if (!findStep(steps, 'installer-killed')) {
+      throw new Error(`missing installer-killed rollback evidence in ${context}`)
+    }
+    const recovery = findStep(steps, 'sign-in-recovery')?.data
+    if (!recovery || typeof recovery.registered !== 'boolean') {
+      throw new Error(`missing sign-in-recovery rollback evidence in ${context}`)
+    }
+    if (
+      recovery.registered &&
+      (recovery.exit !== 0 || recovery.scriptLeft !== false || recovery.previousLeft !== false)
+    ) {
+      throw new Error(`incomplete sign-in-recovery rollback in ${context}`)
+    }
+    return
+  }
+
+  if (fault === 'block-start') {
+    const ended = findStep(steps, 'installer-ended')
+    if (!ended || typeof ended.data?.exit !== 'number') {
+      throw new Error(`missing block-start rollback exit evidence in ${context}`)
+    }
+    return
+  }
+
+  if (fault === 'lock-file') {
+    const held = findStep(steps, 'file-held')
+    if (typeof held?.data?.path !== 'string' || !held.data.path) {
+      throw new Error(`missing file-held evidence in ${context}`)
+    }
+    const ended = findStep(steps, 'installer-ended')
+    if (
+      ended?.data?.exit !== 5 ||
+      !Array.isArray(ended?.data?.answered) ||
+      ended.data.answered.length === 0
+    ) {
+      throw new Error(`missing lock-file exit 5 / dialog evidence in ${context}`)
+    }
+    if (afterInstall?.data?.appStartedByInstaller !== true) {
+      throw new Error(`lock-file did not restart the previous app in ${context}`)
+    }
+    return
+  }
+
+  throw new Error(`unknown Windows fault "${String(fault)}" in ${context}`)
+}
+
 /**
  * Validate a promotable G6 migration receipt directory against expected
  * candidate and G6 run identities. Fails closed on missing, baseline-only,
- * loopback, non-promotable, or mismatched receipts.
+ * loopback, non-promotable, non-PASS, single-channel, missing-rollback, or
+ * mismatched receipts.
  */
 export async function validateMigrationReceipt({
   receiptDir,
@@ -160,12 +316,14 @@ export async function validateMigrationReceipt({
   }
   const receipt = JSON.parse(await readFile(receiptPath, 'utf8'))
   if (
-    receipt.promotable === false ||
+    receipt.promotable !== true ||
     receipt.mode === 'loopback' ||
-    receipt.g6 === 'NOT_TESTED' ||
-    receipt.g6 === 'BLOCKED'
+    receipt.g6 !== 'PASS' ||
+    receipt.status !== 'PASS'
   ) {
-    throw new Error('migration receipt is not promotable')
+    throw new Error(
+      `migration receipt is not promotable or did not explicitly PASS (g6=${String(receipt.g6)}, status=${String(receipt.status)}, promotable=${String(receipt.promotable)})`,
+    )
   }
   if (
     receipt.schema !== 'seuoffice-rust-migration/v2' ||
@@ -174,10 +332,13 @@ export async function validateMigrationReceipt({
     receipt.workflowRunId !== g6RunId ||
     receipt.candidateRunId !== candidateRunId ||
     receipt.version !== version ||
+    !hasExactSet(receipt.channels, REQUIRED_CHANNELS) ||
+    !hasExactSet(receipt.platformsVerified, REQUIRED_PLATFORMS) ||
+    !hasExactSet(receipt.rollbackFaults, REQUIRED_ROLLBACK_FAULTS) ||
     !Array.isArray(receipt.platforms) ||
     receipt.platforms.length !== 2
   ) {
-    throw new Error('invalid migration receipt identity')
+    throw new Error('invalid migration receipt identity or coverage')
   }
 
   const next = receipt.next
@@ -195,106 +356,97 @@ export async function validateMigrationReceipt({
   ) {
     throw new Error('invalid next candidate identity')
   }
+
+  const expectedResultCount =
+    receipt.origins?.length * REQUIRED_CHANNELS.length * (1 + REQUIRED_WIN_FAULTS.length)
   if (
     !Array.isArray(receipt.origins) ||
     receipt.origins.length < 1 ||
-    receipt.origins.some((origin) => typeof origin !== 'string' || !origin) ||
+    receipt.origins.some((origin) => typeof origin !== 'string' || !ORIGIN_TAG_RE.test(origin)) ||
     new Set(receipt.origins).size !== receipt.origins.length ||
     !Array.isArray(receipt.results) ||
-    receipt.results.length !== receipt.origins.length * 5
+    receipt.results.length !== expectedResultCount
   ) {
     throw new Error('invalid migration result set')
   }
 
   for (const origin of receipt.origins) {
-    for (const [platform, fault] of [
-      ['darwin', null],
-      ...['none', 'kill-installer', 'block-start', 'lock-file'].map((f) => ['win32', f]),
-    ]) {
-      const matches = receipt.results.filter(
-        (item) =>
-          item?.platform === platform &&
-          item.result?.from === origin &&
-          (platform === 'darwin' || item.result.fault === fault),
-      )
-      if (matches.length !== 1) {
-        throw new Error(`missing migration result ${origin}/${platform}/${fault}`)
-      }
-      const result = matches[0].result
-      const actualNext = next.platforms.find((item) => item?.platform === platform)
-      const actualCandidate = receipt.platforms.find((item) => item?.platform === platform)
-      const arch = platform === 'win32' ? 'x64' : 'arm64'
-      const artifact = platform === 'win32' ? 'rust-bundle-win' : 'rust-bundle-mac'
-      for (const [item, identity, stored] of [
-        [
-          result.toReceipt,
-          { runId: candidateRunId, version, sourceSha, definitionSha: candidateDefinitionSha },
-          actualCandidate,
-        ],
-        [result.nextReceipt, next, actualNext],
+    for (const channel of REQUIRED_CHANNELS) {
+      for (const [platform, fault] of [
+        ['darwin', null],
+        ...REQUIRED_WIN_FAULTS.map((f) => ['win32', f]),
       ]) {
+        const matches = receipt.results.filter(
+          (item) =>
+            item?.platform === platform &&
+            item?.channel === channel &&
+            item.result?.from === origin &&
+            (platform === 'darwin' || item.result.fault === fault),
+        )
+        if (matches.length !== 1) {
+          throw new Error(`missing migration result ${origin}/${channel}/${platform}/${fault}`)
+        }
+        const entry = matches[0]
+        if (entry.status !== 'PASS') {
+          throw new Error(
+            `migration result ${origin}/${channel}/${platform}/${fault} did not PASS (status=${String(entry.status)})`,
+          )
+        }
+        const result = entry.result
+        const actualNext = next.platforms.find((item) => item?.platform === platform)
+        const actualCandidate = receipt.platforms.find((item) => item?.platform === platform)
+        const arch = platform === 'win32' ? 'x64' : 'arm64'
+        const artifact = platform === 'win32' ? 'rust-bundle-win' : 'rust-bundle-mac'
+        for (const [item, identity, stored] of [
+          [
+            result.toReceipt,
+            { runId: candidateRunId, version, sourceSha, definitionSha: candidateDefinitionSha },
+            actualCandidate,
+          ],
+          [result.nextReceipt, next, actualNext],
+        ]) {
+          if (
+            !item ||
+            !stored ||
+            item.mode === 'loopback' ||
+            item.promotable === false ||
+            item.platform !== platform ||
+            item.arch !== arch ||
+            item.artifact !== artifact ||
+            item.channel !== channel ||
+            ['runId', 'version', 'sourceSha', 'definitionSha'].some(
+              (key) => item[key] !== identity[key],
+            ) ||
+            JSON.stringify(item.channels) !== JSON.stringify(stored.channels)
+          ) {
+            throw new Error(`inconsistent ${platform}/${channel} migration evidence`)
+          }
+        }
         if (
-          !item ||
-          !stored ||
-          item.platform !== platform ||
-          item.arch !== arch ||
-          item.artifact !== artifact ||
-          item.channel !== 'latest' ||
-          ['runId', 'version', 'sourceSha', 'definitionSha'].some(
-            (key) => item[key] !== identity[key],
-          ) ||
-          JSON.stringify(item.channels) !== JSON.stringify(stored.channels)
+          result.to !== version ||
+          result.next !== next.version ||
+          result.passed !== true ||
+          result.skipped ||
+          result.failure ||
+          result.blocked
         ) {
-          throw new Error(`inconsistent ${platform} migration evidence`)
+          throw new Error(`failed migration ${origin}/${channel}/${platform}/${fault}`)
         }
-      }
-      if (
-        result.to !== version ||
-        result.next !== next.version ||
-        result.passed !== true ||
-        result.skipped ||
-        result.failure
-      ) {
-        throw new Error(`failed migration ${origin}/${platform}/${fault}`)
-      }
-      if (platform === 'darwin') {
-        if (
-          !Array.isArray(result.checks) ||
-          ![
-            'profile-initially-absent',
-            'seeded',
-            'candidate-ui-data',
-            'second-update-ui-data',
-          ].every((step) => result.checks.includes(step))
-        ) {
-          throw new Error(`incomplete mac migration ${origin}`)
-        }
-      } else {
-        if (!Array.isArray(result.steps)) {
-          throw new Error(`missing Windows steps ${origin}/${fault}`)
-        }
-        const required = [
-          'profile',
-          'installed',
-          'seeded',
-          'installer-started',
-          'after-install',
-          'checked',
-        ]
-        if (fault === 'none') {
-          required.push('installer-ended', 'second-update-download', 'second-update')
-        }
-        if (fault === 'kill-installer') required.push('installer-killed', 'sign-in-recovery')
-        if (fault === 'block-start') required.push('installer-ended')
-        if (fault === 'lock-file') required.push('file-held', 'installer-ended')
-        if (
-          !required.every((name) => result.steps.some((step) => step?.step === name)) ||
-          (fault === 'none' &&
-            !result.steps.some(
-              (step) => step?.step === 'second-update' && step.data?.version === next.version,
-            ))
-        ) {
-          throw new Error(`incomplete Windows migration ${origin}/${fault}`)
+        if (platform === 'darwin') {
+          if (
+            !Array.isArray(result.checks) ||
+            !REQUIRED_MAC_CHECKS.every((step) => result.checks.includes(step))
+          ) {
+            throw new Error(`incomplete mac migration ${origin}/${channel}`)
+          }
+        } else {
+          validateWinResultEvidence(result, {
+            origin,
+            version,
+            nextVersion: next.version,
+            fault,
+            context: `${origin}/${channel}/${fault}`,
+          })
         }
       }
     }
@@ -313,7 +465,7 @@ export async function validateMigrationReceipt({
       matchingPlatforms.length !== 1 ||
       !Array.isArray(matchingPlatforms[0].channels) ||
       matchingPlatforms[0].channels.length !== 2 ||
-      !['latest', 'stable'].every(
+      !REQUIRED_CHANNELS.every(
         (name) =>
           matchingPlatforms[0].channels.filter((item) => item?.channel === name).length === 1,
       )
@@ -427,17 +579,13 @@ export async function verifyRustRelease({
       throw new Error(`invalid ${platform} migration receipt`)
     }
     const nextPlatforms = next.platforms.filter(
-      (item) =>
-        item?.platform === platform &&
-        item.arch === arch &&
-        item.artifact === artifact &&
-        item.channel === 'latest',
+      (item) => item?.platform === platform && item.arch === arch && item.artifact === artifact,
     )
     if (
       nextPlatforms.length !== 1 ||
       !Array.isArray(nextPlatforms[0].channels) ||
       nextPlatforms[0].channels.length !== 2 ||
-      !['latest', 'stable'].every(
+      !REQUIRED_CHANNELS.every(
         (name) => nextPlatforms[0].channels.filter((item) => item?.channel === name).length === 1,
       )
     ) {
@@ -499,7 +647,7 @@ export async function verifyRustRelease({
     if (
       !Array.isArray(channels) ||
       channels.length !== 2 ||
-      !['latest', 'stable'].every(
+      !REQUIRED_CHANNELS.every(
         (name) => channels.filter((item) => item?.channel === name).length === 1,
       )
     ) {
