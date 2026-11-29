@@ -45,7 +45,7 @@ import {
 import { normalizeReleaseNotes } from './update-notes'
 
 /**
- * Auto-update from the dedicated Tauri release repository,
+ * Auto-update from this project's GitHub releases,
  * downloading only the changed blocks when it can (see below).
  *
  * A release carries the versioned installer and its `latest.yml`

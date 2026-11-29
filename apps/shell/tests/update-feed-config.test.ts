@@ -10,7 +10,7 @@ import updateRepository from '../update-repository.json'
 /**
  * What the update feed is configured to be, as opposed to how the updater
  * behaves on it (updater.test.ts): the installer is built unsigned and must
- * still be able to update itself from the dedicated release repository.
+ * still be able to update itself from the GitHub release repository.
  */
 
 const require = createRequire(import.meta.url)
@@ -137,5 +137,55 @@ describe('no trace of the upstream update service', () => {
     const text = readFileSync(join(ROOT, file), 'utf8')
     expect(text).not.toMatch(/azure/i)
     expect(text).not.toContain('SEUOFFICE_UPDATE_URL')
+  })
+})
+
+describe('release workflow and notice alignment (decision 0042)', () => {
+  const desktopWorkflow = readFileSync(
+    join(ROOT, '.github/workflows/seuoffice-desktop.yml'),
+    'utf8',
+  )
+  const rustBundleWorkflow = readFileSync(
+    join(ROOT, '.github/workflows/seuoffice-rust-bundle.yml'),
+    'utf8',
+  )
+
+  it('allows seuoffice-desktop.yml to build and publish Tauri rust_bundle artifacts alongside web packages', () => {
+    // workflow_dispatch exposes shell: [electron, tauri] without breaking default Electron releases
+    expect(desktopWorkflow).toMatch(/^\s+shell:\s*$/m)
+    expect(desktopWorkflow).toMatch(/options:\s*\[electron,\s*tauri\]/)
+    expect(desktopWorkflow).toMatch(/default:\s*electron/)
+
+    // rust_bundle runs when shell == 'tauri' even during a publishing run (not blocked by publish != 'true')
+    const rustBundleSection = desktopWorkflow.slice(
+      desktopWorkflow.indexOf('  rust_bundle:'),
+      desktopWorkflow.indexOf('  windows:'),
+    )
+    expect(rustBundleSection).toContain("needs.version.outputs.shell == 'tauri'")
+    expect(rustBundleSection).toContain('uses: ./.github/workflows/seuoffice-rust-bundle.yml')
+
+    // release job depends on rust_bundle and downloads the exact artifacts produced by seuoffice-rust-bundle.yml
+    const releaseSection = desktopWorkflow.slice(desktopWorkflow.indexOf('  release:'))
+    expect(releaseSection).toMatch(/needs:\s*\[version,\s*windows,\s*mac,\s*rust_bundle,\s*web\]/)
+    expect(releaseSection).toContain("needs.version.outputs.shell == 'tauri'")
+    expect(releaseSection).toContain("needs.rust_bundle.result == 'success'")
+    expect(releaseSection).toContain('--name rust-bundle-win')
+    expect(releaseSection).toContain('--name rust-bundle-mac')
+    expect(releaseSection).toContain('--name seuoffice-windows-x64')
+    expect(releaseSection).toContain('--name seuoffice-mac-arm64')
+    expect(releaseSection).toContain('--name seuoffice-web-packages')
+    expect(releaseSection).toContain('-qa-loopback')
+
+    // artifact names stay aligned with seuoffice-rust-bundle.yml
+    expect(rustBundleWorkflow).toContain("'rust-bundle' }}-${{ matrix.platform }}")
+  })
+
+  it('points SheetJS cfb Apache-2.0 notice in NOTICE to LICENSE-APACHE', () => {
+    const notice = readFileSync(join(ROOT, 'NOTICE'), 'utf8')
+    const cfbStart = notice.indexOf('SheetJS cfb')
+    expect(cfbStart).toBeGreaterThan(-1)
+    const cfbSection = notice.slice(cfbStart, notice.indexOf('MCP TypeScript SDK', cfbStart))
+    expect(cfbSection).toContain('LICENSE-APACHE')
+    expect(cfbSection).not.toContain('(the license of this\nrepository, in LICENSE)')
   })
 })
