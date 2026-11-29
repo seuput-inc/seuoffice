@@ -301,6 +301,10 @@ export function pageFingerprints(
   return task
 }
 
+export async function warmPdfium(): Promise<void> {
+  await pdfium()
+}
+
 export function withPdfium<T>(work: (module: unknown) => T | Promise<T>): Promise<T> {
   const task = chain.then(async () => work(await pdfium()))
   chain = task.catch(() => undefined)

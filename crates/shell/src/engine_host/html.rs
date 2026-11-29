@@ -488,6 +488,7 @@ fn build(
             .visible(false)
             .focused(false)
             .skip_taskbar(true)
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
             .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
             .build()
             .map_err(|e| e.to_string())?;

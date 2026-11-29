@@ -561,7 +561,9 @@ impl Runner<'_> {
                         // a key still on its way would be typed twice by a resend, and a second
                         // Tab or Enter undoes the first: look again for a while before that
                         let late = Instant::now() + KEY_LATE;
-                        while matches!(arrival, Some((false, _))) && Instant::now() < late {
+                        while matches!(arrival, Some((false, blind)) if !blind || observed)
+                            && Instant::now() < late
+                        {
                             sleep(POLL * 2);
                             Self::flush_input(&target.webview);
                             arrival = Self::key_arrived(&target.webview, want);
@@ -673,13 +675,21 @@ impl Runner<'_> {
                     )))
                 }
             }
-            Step::ExportPdf { path, timeout_ms } => {
+            Step::ExportPdf {
+                path,
+                confirm_selector,
+                timeout_ms,
+            } => {
                 // The app opens the PDF it wrote in a tab of its own (`openGeneratedFile`): a
                 // `waitReady` after this step waits for that tab, and fails when none comes. A
                 // Slides page that said "PDF export failed" after writing the file passed for
                 // an export while nothing looked at the tab.
                 self.begin_switch(Some(path.components().collect()))?;
-                self.export_pdf(path, Duration::from_millis(*timeout_ms))
+                self.export_pdf(
+                    path,
+                    confirm_selector.as_deref(),
+                    Duration::from_millis(*timeout_ms),
+                )
             }
             Step::SaveAsOwned { path, timeout_ms } => {
                 self.save_as_owned(path, Duration::from_millis(*timeout_ms))
@@ -780,17 +790,14 @@ impl Runner<'_> {
 
     /// Whether the page's own `keydown` listeners saw `want` as the last key since the last
     /// [`Self::reset_keys`], in its top document or in a same-origin iframe; and whether an
-    /// iframe was out of the recorder's reach (cross-origin), where the key may have gone
-    /// instead. `None` when the page cannot be asked.
+    /// iframe was out of the recorder's reach (cross-origin, or a script-disabled sandboxed
+    /// iframe where DOM key listeners are suppressed even if a user script injected `__e2eKeys`),
+    /// where the key may have gone instead. `None` when the page cannot be asked.
     fn key_arrived(webview: &Webview, want: &str) -> Option<(bool, bool)> {
         let page = webview.page().ok()?;
-        let expression = "(() => { let blind = false; \
-             const last = (w) => { try { const keys = w.__e2eKeys || []; return keys.length ? keys[keys.length - 1] : null } catch (error) { blind = true; return null } }; \
-             const seen = [last(window), ...[...document.querySelectorAll('iframe')].map((f) => last(f.contentWindow))]; \
-             return { seen, blind } })()";
         let answer = page
             .blocking(FOCUS_QUERY, |done| {
-                page.evaluate(expression, false, None, done)
+                page.evaluate(KEY_ARRIVED_EXPRESSION, false, None, done)
             })
             .ok()?;
         let arrived = answer
@@ -819,11 +826,12 @@ impl Runner<'_> {
     }
 
     /// Empties one of the recorder's lists (`__e2eKeys`, `__e2eText`) in the top document and
-    /// in every same-origin iframe
+    /// in every instrumented same-origin iframe (never creating the list on a script-disabled
+    /// sandboxed iframe, which must stay marked blind in [`Self::key_arrived`]).
     fn reset_record(webview: &Webview, list: &str) {
         let Ok(page) = webview.page() else { return };
         let expression = format!(
-            "(() => {{ const clear = (w) => {{ try {{ w.{list} = [] }} catch (error) {{}} }}; \
+            "(() => {{ const clear = (w) => {{ try {{ if (w && Array.isArray(w.{list})) w.{list} = [] }} catch (error) {{}} }}; \
              clear(window); for (const f of document.querySelectorAll('iframe')) clear(f.contentWindow); return true }})()"
         );
         let _ = page.blocking(FOCUS_QUERY, |done| {
@@ -938,13 +946,23 @@ impl Runner<'_> {
         }
     }
 
-    fn export_pdf(&self, path: &Path, timeout: Duration) -> StepResult {
+    fn export_pdf(
+        &self,
+        path: &Path,
+        confirm_selector: Option<&str>,
+        timeout: Duration,
+    ) -> StepResult {
         // a leftover file would pass for the export
         let _ = fs::remove_file(path);
         let ticket = dialog::push(Answer::Path(path.to_path_buf()));
         let outcome = crate::host::menu::e2e_export_pdf()
             .map_err(failed)
-            .and_then(|()| wait_for_pdf(path, timeout).map_err(failed));
+            .and_then(|()| {
+                if let Some(selector) = confirm_selector {
+                    self.click(selector, 0.5, 0.5, timeout)?;
+                }
+                wait_for_pdf(path, timeout).map_err(failed)
+            });
         // an export that never asked for a path must not leave its answer for a later dialog
         dialog::discard(ticket);
         let bytes = outcome?;
@@ -1067,6 +1085,11 @@ fn wait_for_pdf(path: &Path, timeout: Duration) -> Result<u64, String> {
     }
 }
 
+/// Evaluates the last recorded key across the top window and its iframes, marking `blind` when an
+/// iframe is cross-origin, uninstrumented, or has a script-disabled `sandbox` attribute (where
+/// WebKit still injects `WKUserScript` `__e2eKeys` but suppresses DOM `keydown` listeners).
+const KEY_ARRIVED_EXPRESSION: &str = r#"(() => { let blind = false; const sandboxed = (f) => { const s = f.getAttribute('sandbox'); return s !== null && !s.toLowerCase().split(/\s+/).includes('allow-scripts') }; const last = (w, frame) => { try { if (frame && sandboxed(frame)) { blind = true; return null } const keys = w && w.__e2eKeys; if (!Array.isArray(keys)) { blind = true; return null } return keys.length ? keys[keys.length - 1] : null } catch (error) { blind = true; return null } }; const seen = [last(window, null), ...[...document.querySelectorAll('iframe')].map((f) => last(f.contentWindow, f))]; return { seen, blind } })()"#;
+
 fn check_pdf_header(path: &Path) -> Result<(), String> {
     let mut head = [0u8; 5];
     fs::File::open(path)
@@ -1121,6 +1144,12 @@ mod tests {
         let error = wait_for_pdf(&folder.join("none.pdf"), Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("no PDF appeared"), "{error}");
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn key_arrived_expression_marks_script_disabled_sandbox_iframes_blind() {
+        assert!(KEY_ARRIVED_EXPRESSION.contains("getAttribute('sandbox')"));
+        assert!(KEY_ARRIVED_EXPRESSION.contains("allow-scripts"));
     }
 
     #[test]

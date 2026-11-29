@@ -67,9 +67,11 @@ there only, and the checker (`--os`) leaves it out elsewhere.
   that PDF's pages and text.
 - `docs-print-mac` does not drive the macOS print panel (gate doc, G3). With `--e2e`, the shell
   waits for the sheet AppKit attaches to the window, logs it to `e2e-dialogs.jsonl` once the
-  scenario's `dialog` step answers `cancel`, and presses the sheet's own Cancel button. The checker
-  asks for that log entry, the document unchanged and taking input afterwards, and the print
-  path's PDF from `saveAsOwned` with the text.
+  scenario's `dialog` step answers `cancel`, and presses the sheet's own Cancel button. It then
+  logs how the sheet closed (`printClosed`: `cancelButton`, or `endSheet` when no such button was
+  found, which only keeps the run from hanging) and how the print ended (`printDone`). The checker
+  asks for the sheet, a close by its Cancel button and an unprinted end, the document unchanged
+  and taking input afterwards, and the print path's PDF from `saveAsOwned` with the text.
 
 ## Co-editing
 

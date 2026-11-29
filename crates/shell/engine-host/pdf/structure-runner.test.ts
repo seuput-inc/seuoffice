@@ -1,6 +1,11 @@
 import { PDFDocument } from 'pdf-lib'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { runStructureTree, type NativeOcrRequest } from './structure-runner'
+import {
+  resetStructureWorker,
+  runStructureTree,
+  warmStructureWorker,
+  type NativeOcrRequest,
+} from './structure-runner'
 import type { OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
 import { extractDocumentTree } from '../../../../packages/pdf-structure/src/tree/extract'
 import { buildScannedPdf } from '../../../../packages/pdf2docx/tests/helpers/fixtures'
@@ -9,24 +14,30 @@ import { pdfStructureService } from '../pdf'
 
 class FakeWorker {
   static latest: FakeWorker
+  static created = 0
   onerror: ((event: { message: string }) => void) | null = null
   onmessageerror: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
   terminate = vi.fn()
   postMessage = vi.fn()
   constructor(readonly url: URL) {
+    FakeWorker.created++
     FakeWorker.latest = this
   }
 }
 
 // A page that is not cross-origin isolated has no shared memory (WKWebView, decision 0041).
 beforeEach(() => {
+  FakeWorker.created = 0
   vi.stubGlobal('SharedArrayBuffer', undefined)
   vi.stubGlobal('Atomics', undefined)
   vi.stubGlobal('document', { baseURI: 'https://engine-host/' })
   vi.stubGlobal('Worker', FakeWorker)
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  resetStructureWorker()
+  vi.unstubAllGlobals()
+})
 
 // the native call and its reply are promise steps: a few microtask turns settle them
 const settle = async () => {
@@ -208,4 +219,57 @@ it('fills real scanned pages in one pass from OCR answered later; a failed page 
   expect(asked).toBe(2)
   expect(tree.pages.map((page) => page.status)).toEqual(['scanned', 'ocr'])
   expect(JSON.stringify(tree.blocks)).toContain('Recovered scan text')
+})
+
+it('reuses a pre-warmed worker across normal jobs and terminates on abort', async () => {
+  warmStructureWorker()
+  expect(FakeWorker.created).toBe(1)
+  const warm = FakeWorker.latest
+  expect(warm.postMessage).toHaveBeenCalledWith({ type: 'warmup' })
+
+  const first = runStructureTree({
+    operation: 'tree',
+    bytes: new Uint8Array([1]),
+    ocr: null,
+    onProgress: () => {},
+    signal: new AbortController().signal,
+  })
+  expect(FakeWorker.created).toBe(1)
+  warm.onmessage?.({ data: { type: 'result', result: { pass: 1 } } })
+  await expect(first).resolves.toEqual({ pass: 1 })
+  expect(warm.terminate).not.toHaveBeenCalled()
+
+  const second = runStructureTree({
+    operation: 'tree',
+    bytes: new Uint8Array([2]),
+    ocr: null,
+    onProgress: () => {},
+    signal: new AbortController().signal,
+  })
+  expect(FakeWorker.created).toBe(1)
+  warm.onmessage?.({ data: { type: 'result', result: { pass: 2 } } })
+  await expect(second).resolves.toEqual({ pass: 2 })
+
+  const controller = new AbortController()
+  const third = runStructureTree({
+    operation: 'tree',
+    bytes: new Uint8Array([3]),
+    ocr: null,
+    onProgress: () => {},
+    signal: controller.signal,
+  })
+  controller.abort()
+  await expect(third).rejects.toMatchObject({ name: 'AbortError' })
+  expect(warm.terminate).toHaveBeenCalledOnce()
+
+  const fourth = runStructureTree({
+    operation: 'tree',
+    bytes: new Uint8Array([4]),
+    ocr: null,
+    onProgress: () => {},
+    signal: new AbortController().signal,
+  })
+  expect(FakeWorker.created).toBe(2)
+  FakeWorker.latest.onmessage?.({ data: { type: 'result', result: { pass: 4 } } })
+  await expect(fourth).resolves.toEqual({ pass: 4 })
 })

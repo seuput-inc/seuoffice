@@ -20,7 +20,7 @@ mod html;
 mod service;
 use service::{NativeService, ServiceProof};
 
-const LABEL: &str = "seuoffice-engine-host";
+pub(crate) const LABEL: &str = "seuoffice-engine-host";
 const HOST: &str = "engine-host";
 const WAIT: Duration = Duration::from_secs(120);
 type Reply = Result<Value, HostError>;
@@ -597,6 +597,7 @@ impl EngineHost {
             .visible(false)
             .focused(false)
             .skip_taskbar(true)
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
             .initialization_script(bootstrap)
             .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
             .build()
@@ -1362,6 +1363,13 @@ pub fn engine_host_reply(
 ) -> Result<(), String> {
     let proof = state.authorized(&webview, &request, &token)?;
     let result = decode_reply(reply)?;
+    if name == "pdf.structureOperation" {
+        crate::trace::trace!(
+            "engine",
+            "pdf.structureOperation #{id} reply ok={}",
+            result.is_ok()
+        );
+    }
     let pending = state.request_effect(&proof, id, |state| {
         let request = state
             .pending
@@ -1443,6 +1451,12 @@ pub async fn engine_host_callback(
     input: Value,
 ) -> Result<Value, String> {
     let proof = state.authorized(&webview, &request, &token)?;
+    if name == "pdf.structureOperation" {
+        crate::trace::trace!(
+            "engine",
+            "pdf.structureOperation #{id} callback #{callback_id}: {operation}"
+        );
+    }
     if name == "pdf.structureOperation" && operation == "progress" {
         let done = input
             .get("done")
