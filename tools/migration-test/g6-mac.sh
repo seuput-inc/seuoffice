@@ -32,8 +32,9 @@ done
 [[ -x ${profile%/*} && -w /Applications ]] || blocked 'default application/profile locations inaccessible'
 for entry in "$profile" "$app" "$HOME/Applications/SeuOffice.app" \
     /Applications/.SeuOffice.app.update /Applications/.SeuOffice.app.previous \
-    "$HOME/Library/Caches/seuoffice-updater"; do
-  [[ ! -e $entry && ! -L $entry ]] || blocked 'existing installation, updater cache, staging area or profile'
+    "$HOME/Library/Caches/seuoffice-updater" \
+    "$HOME/Library/WebKit/com.seuput.seuoffice"; do
+  [[ ! -e $entry && ! -L $entry ]] || blocked 'existing installation, updater cache, staging area, WebKit store or profile'
 done
 if pgrep -x SeuOffice >/dev/null; then blocked 'SeuOffice is already running'; fi
 
@@ -95,7 +96,6 @@ verify_install bridge
 doc="$work/g6-$(uuidgen).docx"
 node "$here/probe.mjs" make-docx "$doc"
 digest=$(hashfile "$doc")
-open -a "$app" "$doc"
 
 pid_of_app() {
   local pid
@@ -115,6 +115,29 @@ wait_pid() {
   done
   return 1
 }
+quit_app() {
+  local target=$1 end=$((SECONDS + 30))
+  osascript -e 'tell application id "com.seuput.seuoffice" to quit' >/dev/null 2>&1 || true
+  while (( SECONDS < end )); do
+    if ! kill -0 "$target" 2>/dev/null && ! pgrep -u runner -x SeuOffice >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+ensure_macos_keychain_item() {
+  if /usr/bin/security find-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -w >/dev/null 2>&1; then
+    return 0
+  fi
+  local pw
+  pw=$(/usr/bin/openssl rand -base64 16)
+  printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -T /usr/bin/security -T "%s" -w "%s"\n' "$app" "$pw" \
+    | /usr/bin/security -i >/dev/null
+}
+read_macos_keychain_password() {
+  /usr/bin/security find-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -w
+}
 ui() {
   local status=0
   "$work/ui" "$@" || status=$?
@@ -124,7 +147,8 @@ ui() {
     *) failed 'installed UI did not show or complete the expected action' ;;
   esac
 }
-phase='bridge profile'
+phase='bridge profile (temporary loopback CDP seed)'
+"$exe" --remote-debugging-port=9229 "$doc" >/dev/null 2>&1 &
 pid=$(wait_pid '') || failed 'QA bridge did not start from the installed executable'
 ui seed "$pid" "$(basename "$doc")" "$(version bridge)"
 [[ -d $profile && $(realpath "$profile") == "$profile" && $(stat -f %Su "$profile") == runner ]] ||
@@ -132,8 +156,32 @@ ui seed "$pid" "$(basename "$doc")" "$(version bridge)"
 lsof -nP -a -p "$pid" -Fn | awk -v p="n$profile/" 'index($0,p)==1 {seen=1} END {exit !seen}' ||
   failed 'bridge process has no open file under the selected profile'
 profile_id=$(stat -f '%d:%i' "$profile")
+ls_file="$work/g6-localstorage.json"
+node "$here/g6-profile.mjs" seed-ls --port 9229 --out "$ls_file" >/dev/null ||
+  failed 'could not seed real Electron localStorage marker via loopback CDP'
+quit_app "$pid" || failed 'bridge did not quit cleanly after localStorage seeding'
+
+phase='bridge localStorage reopen check'
+"$exe" --remote-debugging-port=9229 >/dev/null 2>&1 &
+pid=$(wait_pid '') || failed 'QA bridge did not reopen for localStorage persistence check'
+node "$here/g6-profile.mjs" verify-ls --port 9229 --ls-file "$ls_file" >/dev/null ||
+  failed 'reopened Electron bridge did not preserve seeded localStorage marker'
+quit_app "$pid" || failed 'bridge did not quit cleanly after localStorage reopen check'
+
+phase='bridge non-CDP launch for update'
+open -a "$app"
+pid=$(wait_pid '') || failed 'QA bridge did not relaunch normally without CDP'
+if ps -p "$pid" -o args= | grep -q -- '--remote-debugging-port'; then
+  failed 'bridge process for update must not run with --remote-debugging-port'
+fi
+[[ $(realpath "$profile") == "$profile" && $(stat -f '%d:%i' "$profile") == "$profile_id" ]] ||
+  failed 'profile path or directory identity changed before update'
+ensure_macos_keychain_item || failed 'could not prepare macOS keychain item for sealed AI key'
 fixture="$work/g6-fixture.json"
-node "$here/g6-profile.mjs" seed --profile "$profile" --project "$work/g6-project" --doc "$doc" --out "$fixture" >/dev/null
+read_macos_keychain_password | node "$here/g6-profile.mjs" seed \
+  --profile "$profile" --project "$work/g6-project" --doc "$doc" \
+  --ls-file "$ls_file" --out "$fixture" --macos-keychain-password-stdin >/dev/null ||
+  failed 'could not seed G6 profile data with macOS keychain-sealed AI key'
 
 current=bridge
 for stage in first next; do
@@ -155,8 +203,10 @@ for stage in first next; do
     failed 'profile path or directory identity changed'
   lsof -nP -a -p "$pid" "$profile/shell-instance.lock" >/dev/null ||
     failed 'new Tauri process does not hold the original profile instance file'
-  node "$here/g6-profile.mjs" verify --profile "$profile" --fixture "$fixture" >/dev/null ||
-    failed 'new Tauri process did not preserve seeded settings, AI key, project chat, recovery copy or localStorage import'
+  read_macos_keychain_password | node "$here/g6-profile.mjs" verify \
+    --profile "$profile" --fixture "$fixture" --macos-keychain-password-stdin \
+    --wait-storage-seconds 20 >/dev/null ||
+    failed 'new Tauri process did not preserve seeded settings, sealed AI key, project chat, recovery copy or native WKWebView localStorage'
   [[ $(pid_of_app) == "$pid" && -f $doc && ! -L $doc && $(hashfile "$doc") == "$digest" ]] ||
     failed 'new process or synthetic document changed during verification'
   recovery_flag=
