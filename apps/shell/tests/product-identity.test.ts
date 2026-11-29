@@ -307,12 +307,12 @@ describe('coexistence with the upstream app on one machine', () => {
 })
 
 describe('repository coordinates', () => {
-  it('packages the bridge with the dedicated GitHub release repository', () => {
+  it('packages the app with the GitHub release repository', () => {
     expect(config.publish).toEqual([
       {
         provider: 'github',
         owner: 'seuput-inc',
-        repo: 'seuoffice-tauri-releases',
+        repo: 'seuoffice',
         channel: 'latest',
       },
     ])
