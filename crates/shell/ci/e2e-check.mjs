@@ -644,16 +644,28 @@ function evalStepMs(run, check) {
 /** Whitespace does not count: the two sides lay the same words out in their own lines. */
 const compact = (text) => nfc(text).replace(/\s+/g, '')
 
-/** The print panel the macOS shell showed, as its e2e hook logged it to e2e-dialogs.jsonl. */
+/**
+ * The print panel the macOS shell showed, as its e2e hook logged it to e2e-dialogs.jsonl: the
+ * sheet attached, answered `cancel`, closed by its own Cancel button (`printClosed`; a forced
+ * `endSheet` is only cleanup), and the print operation ended without printing (`printDone`).
+ */
 function evalPrintPanel(run, io) {
   const file = path.join(run.outDir, 'e2e-dialogs.jsonl')
   if (!io.exists(file)) return fail('no e2e-dialogs.jsonl: the print panel was never reached')
-  const entry = parseJsonl(io.readText(file)).records.find((record) => record.dialog === 'print')
+  const { records } = parseJsonl(io.readText(file))
+  const entry = records.find((record) => record.dialog === 'print')
   if (!entry) return fail('the dialog log has no print panel: the print never reached the shell')
   if (!entry.shown?.sheet) return fail(`no sheet was attached to the window: ${asText(entry)}`)
   if (entry.error) return fail(`the panel's answer did not fit: ${entry.error}`)
   if (entry.answer !== 'cancel') return fail(`the panel was not answered: ${asText(entry)}`)
-  return pass(`${entry.shown.sheet} "${entry.shown.title ?? ''}" shown and cancelled`)
+  const closed = records.find((record) => record.dialog === 'printClosed')
+  if (closed?.via !== 'cancelButton')
+    return fail(`the panel's Cancel button did not close it: ${asText(closed ?? 'no printClosed')}`)
+  const done = records.find((record) => record.dialog === 'printDone')
+  if (done?.printed !== false)
+    return fail(`the print did not end cancelled: ${asText(done ?? 'no printDone')}`)
+  const sheet = `${entry.shown.sheet} "${entry.shown.title ?? ''}"`
+  return pass(`${sheet} shown, closed by its Cancel button, the print ended unprinted`)
 }
 
 /**
