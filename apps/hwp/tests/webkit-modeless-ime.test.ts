@@ -96,6 +96,10 @@ class RhwpHistoryModel {
     this.undoStack.push(cmd)
     return pos
   }
+
+  peekRedoTop() {
+    return this.redoStack[this.redoStack.length - 1] ?? null
+  }
 }
 
 function makeTarget() {
@@ -122,6 +126,7 @@ function makeHandler(
     canInsert?: (pos: any) => boolean
     canDeleteSelection?: () => boolean
     replaceHook?: (anchor: any, count: number, text: string, ih: any) => void
+    saveSnapshotHook?: (callCount: number) => void
     insertHeaderFooterHook?: (text: string) => void
     insertFootnoteHook?: (text: string) => void
     headerFooter?: {
@@ -179,8 +184,11 @@ function makeHandler(
   let inHeaderFooter = Boolean(opts.headerFooter)
   let inFootnote = Boolean(opts.footnote)
 
+  let saveSnapshotCalls = 0
   const wasm: any = {
     saveSnapshot: () => {
+      saveSnapshotCalls++
+      opts.saveSnapshotHook?.(saveSnapshotCalls)
       const id = nextSnapId++
       snapshots.set(id, { ...docState })
       return id
@@ -498,6 +506,22 @@ function makeHandler(
     getFootnoteText: () => docState.footnote,
     getCaret: () => caret,
     getSelection: () => selection,
+    /** Mirrors pinned rhwp input-handler.ts:3038-3057 & 3206-3232 (`handleUndo` + `restoreSelectionAfterUndo`). */
+    handleUndo() {
+      const newPos = history.undo(wasm)
+      if (!newPos) return null
+      cursor.clearSelection()
+      cursor.moveTo(newPos)
+      const cmd = history.peekRedoTop() as
+        (EditCommandLike & { selectionBefore?: () => any }) | null
+      const range = cmd?.selectionBefore?.()
+      if (range && !('mode' in range)) {
+        if (range.start.sectionIndex === range.end.sectionIndex) {
+          cursor.selectRange(range.start, range.end, range.blockPhase)
+        }
+      }
+      return newPos
+    },
     input(value: string, inputType?: string) {
       textarea.value = value
       return handleWebKitModelessInput(
@@ -632,9 +656,25 @@ describe('webkit-modeless-ime', () => {
     expect(env.history.undoStack).toHaveLength(1)
     expect(env.snapshots.size).toBe(1)
 
-    const undonePos = env.history.undo(env.wasm)
+    // Verify pinned rhwp BodySelectionSnapshot contract ({ start, end, blockPhase }).
+    const recordedCmd = env.history.undoStack[0] as EditCommandLike & {
+      selectionBefore?: () => any
+    }
+    expect(recordedCmd.selectionBefore?.()).toEqual({
+      start: { sectionIndex: 0, paragraphIndex: 0, charOffset: 1 },
+      end: { sectionIndex: 0, paragraphIndex: 0, charOffset: 4 },
+      blockPhase: 1,
+    })
+
+    // Exercise pinned rhwp handleUndo -> restoreSelectionAfterUndo (reads range.start / range.end).
+    const undonePos = env.handleUndo()
     expect(env.getDocText()).toBe('hello')
     expect(undonePos).toEqual({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 })
+    expect(env.getSelection()).toEqual({
+      anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 1 },
+      focus: { sectionIndex: 0, paragraphIndex: 0, charOffset: 4 },
+      blockPhase: 1,
+    })
     expect(env.snapshots.size).toBe(2)
 
     const redonePos = env.history.redo(env.wasm)
@@ -642,8 +682,10 @@ describe('webkit-modeless-ime', () => {
     expect(redonePos).toEqual({ sectionIndex: 0, paragraphIndex: 0, charOffset: 3 })
     expect(env.snapshots.size).toBe(1)
 
-    // Handing off a selection replacement into compositionstart -> compositionend also yields 1 undo entry.
-    const handoffEnv = makeHandler('hello', { selection: { startOffset: 1, endOffset: 4 } })
+    // Handing off a selection replacement into compositionstart -> compositionend also satisfies handleUndo.
+    const handoffEnv = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4, blockPhase: 2 },
+    })
     expect(handoffEnv.input('ㅎ', 'insertText')).toBe(true)
     expect(adoptWebKitModelessComposition(handoffEnv.ih)).toBe(true)
     handoffEnv.ih.replaceTextAtRaw(handoffEnv.ih.compositionAnchor, 1, '한')
@@ -651,8 +693,52 @@ describe('webkit-modeless-ime', () => {
       finishWebKitModelessComposition(handoffEnv.ih, handoffEnv.ih.compositionAnchor, 1, null),
     ).toBe(true)
     expect(handoffEnv.history.undoStack).toHaveLength(1)
-    handoffEnv.history.undo(handoffEnv.wasm)
+    handoffEnv.handleUndo()
     expect(handoffEnv.getDocText()).toBe('hello')
+    expect(handoffEnv.getSelection()).toEqual({
+      anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 1 },
+      focus: { sectionIndex: 0, paragraphIndex: 0, charOffset: 4 },
+      blockPhase: 2,
+    })
+  })
+
+  it('restores selection and preserves undo/redo stacks when step snapshot acquisition throws after deleteSelection', () => {
+    // 1st saveSnapshot succeeds (beforeSnapshotId before deleteSelection); 2nd throws (stepSnapshotId).
+    const stepFail = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4, blockPhase: 2 },
+      saveSnapshotHook: (call) => {
+        if (call === 2) throw new Error('snapshot store full')
+      },
+      seedRedo: true,
+    })
+    const checkStepFail = stepFail.history.recoveryCheckpoint()
+    expect(stepFail.input('ㅎ', 'insertText')).toBe(true)
+    expect(stepFail.getDocText()).toBe('hello')
+    expect(stepFail.getSelection()).toEqual({
+      anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 1 },
+      focus: { sectionIndex: 0, paragraphIndex: 0, charOffset: 4 },
+      blockPhase: 2,
+    })
+    expect(stepFail.ih._webkitModelessIme).toBeNull()
+    expect(stepFail.textarea.value).toBe('')
+    expect(stepFail.snapshots.size).toBe(0)
+    expect(checkStepFail()).toBe(true)
+
+    // On a subsequent composition update (state.length > 0), step snapshot failure preserves prior text & history.
+    const secondStepFail = makeHandler('', {
+      saveSnapshotHook: (call) => {
+        if (call === 2) throw new Error('snapshot store full')
+      },
+      seedRedo: true,
+    })
+    const checkSecond = secondStepFail.history.recoveryCheckpoint()
+    expect(secondStepFail.input('ㅎ', 'insertText')).toBe(true)
+    expect(secondStepFail.getDocText()).toBe('ㅎ')
+    expect(secondStepFail.input('하', 'insertReplacementText')).toBe(true)
+    expect(secondStepFail.getDocText()).toBe('ㅎ')
+    expect(secondStepFail.textarea.value).toBe('ㅎ')
+    expect(secondStepFail.snapshots.size).toBe(0)
+    expect(checkSecond()).toBe(true)
   })
 
   it('leaves existing undo and redo stacks completely unchanged on selection refusal or first-insert failure', () => {
