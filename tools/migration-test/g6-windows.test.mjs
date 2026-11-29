@@ -37,3 +37,20 @@ test('g6-windows.ps1 block-start and lock-file verify installer exit code and au
   assert.match(script, /G6_FAULT_STAGE/)
   assert.match(script, /uninstallRestored/)
 })
+
+test('g6-windows.ps1 seeds Electron localStorage via temporary loopback CDP, reopens non-CDP, and passes DPAPI key via stdin only', () => {
+  assert.doesNotMatch(
+    script,
+    /--dpapi-key-hex\b/,
+    'g6-windows.ps1 must never pass DPAPI key secrets on CLI argv',
+  )
+  assert.match(script, /g6-profile\.mjs['"]\)\s+['"]seed-ls['"]|g6-profile\.mjs'\)\s+seed-ls/)
+  assert.match(script, /g6-profile\.mjs['"]\)\s+['"]verify-ls['"]|g6-profile\.mjs'\)\s+verify-ls/)
+  assert.match(script, /--dpapi-key-stdin/)
+  assert.match(script, /--ls-file/)
+  assert.match(script, /--wait-storage-seconds/)
+  assert.match(script, /com\.seuput\.seuoffice/)
+  // Must ensure the bridge running into the update loop is NOT launched with --remote-debugging-port.
+  assert.match(script, /--remote-debugging-port=9229/)
+  assert.match(script, /non-CDP|without --remote-debugging-port/i)
+})

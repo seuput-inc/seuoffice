@@ -182,6 +182,19 @@ function ReadDpapiKeyHex([string]$profilePath) {
   return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
 }
 
+function StopBridgeCleanly($proc) {
+  if ($null -eq $proc) { return }
+  if (-not $proc.HasExited) {
+    $null = $proc.CloseMainWindow()
+    if (-not $proc.WaitForExit(30000)) {
+      throw 'Electron bridge did not exit cleanly within 30s'
+    }
+  }
+  $null = WaitFor 'all Electron bridge processes to exit' 30 {
+    -not (Get-Process -Name SeuOffice -ErrorAction SilentlyContinue)
+  }
+}
+
 function IsAdmin {
   ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -286,7 +299,7 @@ try {
   $cache = Join-Path $local 'seuoffice-updater'
   $install = Join-Path $local 'Programs\SeuOffice'
   $exe = Join-Path $install 'SeuOffice.exe'
-  foreach ($dir in @($profileDir,$cache,$install,(Join-Path $local 'SeuOffice'),(Join-Path $env:ProgramFiles 'SeuOffice'))) {
+  foreach ($dir in @($profileDir,$cache,$install,(Join-Path $local 'SeuOffice'),(Join-Path $local 'com.seuput.seuoffice'),(Join-Path $roaming 'com.seuput.seuoffice'),(Join-Path $env:ProgramFiles 'SeuOffice'))) {
     if (Test-Path -LiteralPath $dir) { Blocked "pre-existing app state at $dir" }
   }
   foreach ($hive in 'HKCU:\Software','HKLM:\Software','HKLM:\Software\WOW6432Node') {
@@ -324,7 +337,9 @@ try {
   if (!$setup.WaitForExit(600000) -or $setup.ExitCode -ne 0) { throw 'direct bridge install failed' }
   AppIdentity $plan.bridge.version
   if (Get-Process -Name SeuOffice -ErrorAction SilentlyContinue) { Blocked 'unexpected auto-start by bridge setup' }
-  $app = Start-Process -FilePath $exe -ArgumentList "`"$document`"" -PassThru
+  # Temporary loopback CDP ONLY to seed and verify real Electron localStorage.setItem across reopen.
+  $lsFile = Join-Path $out 'g6-localstorage.json'
+  $app = Start-Process -FilePath $exe -ArgumentList '--remote-debugging-port=9229', "`"$document`"" -PassThru
   $null = WaitFor 'the bridge to record the exact open path in its default profile' 120 { RecentOnDisk }
   try {
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -341,8 +356,26 @@ try {
     Press $homeControl
     $null = WaitFor 'bridge Recent document row' 90 { RecentInApp $app } -Control
   }
-  & node (Join-Path $PSScriptRoot 'g6-profile.mjs') seed --profile $profileDir --project $projectDir --doc $document --out $profileFixture
-  if ($LASTEXITCODE -ne 0) { throw 'could not seed G6 §1 profile data (settings, AI key, project chat, recovery)' }
+  & node (Join-Path $PSScriptRoot 'g6-profile.mjs') seed-ls --port 9229 --out $lsFile
+  if ($LASTEXITCODE -ne 0) { throw 'could not seed real Electron localStorage marker via loopback CDP' }
+  StopBridgeCleanly $app
+
+  # Reopen Electron bridge to confirm real Chromium LevelDB reopened cleanly with the seeded marker.
+  $app = Start-Process -FilePath $exe -ArgumentList '--remote-debugging-port=9229' -PassThru
+  & node (Join-Path $PSScriptRoot 'g6-profile.mjs') verify-ls --port 9229 --ls-file $lsFile
+  if ($LASTEXITCODE -ne 0) { throw 'reopened Electron bridge did not preserve seeded localStorage marker' }
+  StopBridgeCleanly $app
+
+  # Switch strictly to a normal non-CDP bridge launch (without --remote-debugging-port) for the actual update.
+  $app = Start-Process -FilePath $exe -PassThru
+  $null = WaitFor 'non-CDP bridge Recent document row' 90 { RecentInApp $app } -Control
+  $bridgeProcInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $($app.Id)"
+  if ($bridgeProcInfo -and $bridgeProcInfo.CommandLine -match '--remote-debugging-port') {
+    throw 'bridge process for update must not run with --remote-debugging-port'
+  }
+  $dpapiHex = WaitFor 'Chromium Local State DPAPI key' 60 { ReadDpapiKeyHex $profileDir }
+  $dpapiHex | & node (Join-Path $PSScriptRoot 'g6-profile.mjs') seed --profile $profileDir --project $projectDir --doc $document --ls-file $lsFile --out $profileFixture --dpapi-key-stdin
+  if ($LASTEXITCODE -ne 0) { throw 'could not seed G6 §1 profile data with DPAPI-sealed AI key' }
 
   foreach ($stage in 'first','next') {
     $target = $plan.$stage
@@ -506,11 +539,15 @@ try {
         $autoRestarted = $true
       }
       $null = WaitFor "rolled-back $rollbackVersion Recent document row" 90 { RecentInApp $restored } -Control
-      $verifyArgs = @((Join-Path $PSScriptRoot 'g6-profile.mjs'), 'verify', '--profile', $profileDir, '--fixture', $profileFixture)
-      if ($stage -eq 'first') { $verifyArgs += '--skip-localstorage-import' }
+      $verifyArgs = @((Join-Path $PSScriptRoot 'g6-profile.mjs'), 'verify', '--profile', $profileDir, '--fixture', $profileFixture, '--dpapi-key-stdin')
+      if ($stage -eq 'first') {
+        $verifyArgs += '--skip-localstorage-import'
+      } else {
+        $verifyArgs += @('--wait-storage-seconds', '20')
+      }
       $dpapiHex = ReadDpapiKeyHex $profileDir
-      if ($dpapiHex) { $verifyArgs += @('--dpapi-key-hex', $dpapiHex) }
-      & node @verifyArgs
+      if (-not $dpapiHex) { throw "Local State DPAPI key is missing during rollback under $fault" }
+      $dpapiHex | & node @verifyArgs
       if ($LASTEXITCODE -ne 0) { throw "rollback under $fault lost seeded §1 profile data" }
       if (!(RecentOnDisk) -or (Get-FileHash -LiteralPath $document).Hash -ine $digest) {
         throw "rollback under $fault did not preserve document or recent list"
@@ -550,12 +587,12 @@ try {
     if ($stage -eq 'first' -and -not $recoveryObserved) {
       throw 'Hop-1 arrival did not show the launch recovery list UI for the seeded undecided copy'
     }
-    $verifyArgs = @((Join-Path $PSScriptRoot 'g6-profile.mjs'), 'verify', '--profile', $profileDir, '--fixture', $profileFixture)
+    $verifyArgs = @((Join-Path $PSScriptRoot 'g6-profile.mjs'), 'verify', '--profile', $profileDir, '--fixture', $profileFixture, '--dpapi-key-stdin', '--wait-storage-seconds', '20')
     $dpapiHex = ReadDpapiKeyHex $profileDir
-    if ($dpapiHex) { $verifyArgs += @('--dpapi-key-hex', $dpapiHex) }
-    & node @verifyArgs
+    if (-not $dpapiHex) { throw "Local State DPAPI key is missing after $stage arrival" }
+    $dpapiHex | & node @verifyArgs
     if ($LASTEXITCODE -ne 0) {
-      throw "$stage did not preserve seeded settings, AI key, project chat, recovery copy or localStorage import"
+      throw "$stage did not preserve seeded settings, sealed AI key, project chat, recovery copy or native WebView2 localStorage"
     }
     if ($app.HasExited -or !(RecentOnDisk) -or (Get-FileHash -LiteralPath $document).Hash -ine $digest) {
       throw "$stage did not preserve the document and default profile"
