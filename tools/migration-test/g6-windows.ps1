@@ -1,4 +1,4 @@
-# g6-run.mjs verifies provenance before calling this driver. Only the QA bridge
+﻿# g6-run.mjs verifies provenance before calling this driver. Only the QA bridge
 # is installed directly. Neither Tauri executable is launched by this script.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -250,10 +250,18 @@ try {
     }
     AppIdentity $target.version
     $null = WaitFor "$stage Recent document row in relaunched app" 90 { RecentInApp $app } -Control
+    $lsImportFile = Join-Path $profileDir 'localstorage-import-v1.json'
+    if (!(Test-Path -LiteralPath $lsImportFile -PathType Leaf)) {
+      throw "$stage did not write localstorage-import-v1.json in the default profile"
+    }
+    $lsImport = [IO.File]::ReadAllText((LocalItem $lsImportFile).FullName) | ConvertFrom-Json
+    if ($lsImport.version -ne 1 -or $null -eq $lsImport.origins -or $lsImport.origins -is [System.Array]) {
+      throw "$stage wrote an invalid localstorage-import-v1.json cache"
+    }
     if ($app.HasExited -or !(RecentOnDisk) -or (Get-FileHash -LiteralPath $document).Hash -ine $digest) {
       throw "$stage did not preserve the document and default profile"
     }
-    $arrival = [ordered]@{stage=$stage; version=$target.version; profile=$profileDir; document=$digest; recent=$true}
+    $arrival = [ordered]@{stage=$stage; version=$target.version; profile=$profileDir; document=$digest; recent=$true; localStorageImport=$true}
     Write-Output ('G6_EVENT ' + ($arrival | ConvertTo-Json -Compress))
   }
 } catch {

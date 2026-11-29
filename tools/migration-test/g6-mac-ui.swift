@@ -63,8 +63,9 @@ func until(_ seconds: Double, _ reason: String, code: Int32 = 1, _ body: () -> B
     let end = ProcessInfo.processInfo.systemUptime + seconds
     repeat {
         if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-           ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent"].contains(front) {
-            stop("a system authorization prompt requires user intervention", 3)
+           ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent",
+            "com.apple.CoreServicesUIAgent", "com.apple.UserNotificationCenter"].contains(front) {
+            stop("a system authorization prompt (\(front)) requires user intervention", 3)
         }
         guard !app.isTerminated else { stop("installed application exited while waiting for \(reason)") }
         if body() { return }
