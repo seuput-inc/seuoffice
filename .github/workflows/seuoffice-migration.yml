@@ -36,6 +36,11 @@ on:
         description: 'Test only the two QA updates on hosted runners. Pin the loopback Electron run:version:source-sha; the released Electron hop stays BLOCKED.'
         type: string
         required: false
+      loopback_fault:
+        description: 'Windows-only NSIS rollback fault for loopback_bridge (none, kill-installer, block-start, lock-file)'
+        type: choice
+        options: [none, kill-installer, block-start, lock-file]
+        default: none
       bridge_provenance_only:
         description: Verify Electron bridge provenance only (no installation, migration or release receipt)
         type: boolean
@@ -182,14 +187,21 @@ jobs:
       attestations: read
     env:
       G6_CHANNEL: ${{ matrix.channel }}
+      G6_FAULT: ${{ matrix.os == 'windows-2022' && inputs.loopback_fault || 'none' }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip macOS when running a Windows-only rollback fault
+        if: matrix.os != 'windows-2022' && inputs.loopback_fault != 'none'
+        run: echo "Loopback fault ${{ inputs.loopback_fault }} is Windows-only"
+      - if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
+        uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Verify separate loopback builds and pin both targets
+        if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
         shell: bash
         env:
           G6_BRIDGE: ${{ inputs.loopback_bridge }}
@@ -202,16 +214,17 @@ jobs:
           OTHER_MODE: ${{ inputs.bridge_provenance_only || inputs.to_tag != '' || inputs.next_tag != '' || inputs.faults != '' || inputs.from != 'oldest,previous' }}
         run: |
           test "$OTHER_MODE" = false
-          node --test tools/migration-test/g6-run.test.mjs
+          node --test tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs
           node tools/migration-test/g6-run.mjs prepare
       - name: Install the QA bridge and observe two in-app updates
+        if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
         env:
           GH_TOKEN: ''
         run: node tools/migration-test/g6-run.mjs execute
-      - if: always()
+      - if: always() && (matrix.os == 'windows-2022' || inputs.loopback_fault == 'none')
         uses: actions/upload-artifact@v4
         with:
-          name: g6-loopback-suffix-${{ matrix.os }}-${{ matrix.channel }}
+          name: g6-loopback-suffix-${{ matrix.os }}-${{ matrix.channel }}-${{ inputs.loopback_fault }}
           path: ${{ runner.temp }}/g6-result.json
           if-no-files-found: error
 
@@ -235,7 +248,7 @@ jobs:
       # no step here runs Electron: --ignore-scripts skips its download
       - name: Check bridge provenance rules and quit policy
         run: |
-          node --test tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-run.test.mjs
+          node --test tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs
           npm ci --ignore-scripts
           npx vitest run --root tools/migration-test
       - id: t
