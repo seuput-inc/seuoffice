@@ -37,6 +37,7 @@ param(
   [Parameter(Mandatory)] [string]$Out,
   [int]$Port = 9229,
   [int]$FeedPort = 8765,
+  [switch]$NoFeedRewrite,
   [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
@@ -144,9 +145,11 @@ function Feed($installer, $version, $yml, $previousInstaller = $null) {
   if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
   $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
     -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Out "feed-$version.log")
-  $script:result.feedRewritten = $true
-  & node (Join-Path $here 'feed.mjs') point --resources (Join-Path (InstallDir) 'resources') --url "http://127.0.0.1:$FeedPort/" |
-    Out-Null
+  if (-not $NoFeedRewrite) {
+    $script:result.feedRewritten = $true
+    & node (Join-Path $here 'feed.mjs') point --resources (Join-Path (InstallDir) 'resources') --url "http://127.0.0.1:$FeedPort/" |
+      Out-Null
+  }
 }
 function IsAdmin {
   ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -205,6 +208,29 @@ public static class MigrationDialogs {
 }
 '@
 $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SeuOffice.exe'
+$script:ifeoOwned = $false
+$script:ifeoHadKey = $false
+$script:ifeoHadDebugger = $false
+$script:ifeoPreviousDebugger = $null
+$held = $null
+
+function RestoreIfeo {
+  if (-not $script:ifeoOwned) { return }
+  if ($script:ifeoHadKey) {
+    if ($script:ifeoHadDebugger) {
+      Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction SilentlyContinue
+    } else {
+      Remove-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
+    }
+  } elseif (Test-Path -LiteralPath $ifeo) {
+    Remove-Item -Force -LiteralPath $ifeo -ErrorAction SilentlyContinue
+  }
+  $script:ifeoOwned = $false
+}
+
+if ($NoFeedRewrite -and (-not $ToYml -or ($Next -and -not $NextYml))) {
+  throw 'NoFeedRewrite requires original channel YML feeds (-ToYml and -NextYml)'
+}
 
 try {
   $parent = Get-Item -LiteralPath $roaming -Force -ErrorAction Stop
@@ -281,8 +307,18 @@ try {
   # every SeuOffice.exe that starts, the old app's renderer and GPU processes
   # included (run 43435143003: the update probe then found no page)
   if ($Fault -eq 'block-start') {
-    New-Item -Force -Path $ifeo | Out-Null
-    Set-ItemProperty -Path $ifeo -Name Debugger -Value 'C:\migration-test\no-such-debugger.exe'
+    $script:ifeoHadKey = Test-Path -LiteralPath $ifeo
+    if ($script:ifeoHadKey) {
+      $existingIfeo = Get-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
+      if ($null -ne $existingIfeo -and $null -ne $existingIfeo.PSObject.Properties['Debugger']) {
+        $script:ifeoHadDebugger = $true
+        $script:ifeoPreviousDebugger = $existingIfeo.Debugger
+      }
+    } else {
+      New-Item -Force -Path $ifeo | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value 'C:\migration-test\no-such-debugger.exe'
+    $script:ifeoOwned = $true
   }
   # read the exit code later: the handle must be taken while the process runs
   if ($installer) { $null = $installer.Handle }
@@ -325,6 +361,40 @@ try {
     if ($recovery.runOnceExitCode -ne 0 -or $recovery.scriptLeft -or $recovery.previousLeft -or -not $recovery.previousAppRestored -or -not $recovery.uninstallKeyRestored) {
       Fail 'the sign-in recovery did not put the previous version and Uninstall key back'
     }
+  } elseif ($Fault -eq 'block-start' -and $installer) {
+    # Wait until the new version is staged beside .previous and IFEO blocks its
+    # launch, then restore only our owned IFEO entry before hooks.nsh rolls back
+    # and auto-restarts the previous SeuOffice.exe (g6-windows.ps1 pattern).
+    $stageClock = [Diagnostics.Stopwatch]::StartNew()
+    $newPlaced = $false
+    while ($stageClock.Elapsed.TotalSeconds -lt 180 -and -not $installer.HasExited) {
+      if ((Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf) -and
+          (Test-Path -LiteralPath (Exe) -PathType Leaf) -and
+          ((ExeVersion) -eq $ToVersion)) {
+        $newPlaced = $true
+        break
+      }
+      Start-Sleep -Milliseconds 250
+    }
+    if (-not $newPlaced) {
+      RestoreIfeo
+      if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
+      Fail "block-start installer never staged v$ToVersion beside .previous"
+    }
+    Start-Sleep 15
+    if (AppProcesses) {
+      RestoreIfeo
+      Fail 'block-start did not block the new SeuOffice.exe launch'
+    }
+    RestoreIfeo
+    for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
+      Start-Sleep -Milliseconds 500
+    }
+    if (-not $installer.HasExited) {
+      Stop-Process -Id $installer.Id -Force
+      Fail 'block-start installer did not end within 10 minutes'
+    }
+    Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
   } elseif ($installer) {
     # an update waits up to 90 s for the new app's start mark; 10 min is a hang
     for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
@@ -337,10 +407,10 @@ try {
     }
     Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
   }
+  RestoreIfeo
   for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++) { Start-Sleep 1 }
   Start-Sleep 5
   $started = [bool](AppProcesses)
-  if ($Fault -eq 'block-start') { Remove-Item -Force -Path $ifeo }
   if ($held) { $held.Dispose(); $held = $null }
   StopApp
   $version = ExeVersion
@@ -387,12 +457,12 @@ try {
     & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
     if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }
     $downloadSeconds = $t.Elapsed.TotalSeconds
-    # what the updater took from the feed: actual HTTP 200/206 blockmap and range requests
+    # what the updater took from the feed: actual HTTP GET 200/206 blockmap and range transfers only (HEAD excluded)
     $name = Split-Path -Leaf $Next
     $feedLogLines = @(Get-Content (Join-Path $Out "feed-$NextVersion.log"))
-    $log = @($feedLogLines | Where-Object { $_ -match ('^(GET|HEAD)\s+' + [regex]::Escape("/$name") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
+    $log = @($feedLogLines | Where-Object { $_ -match ('^GET\s+' + [regex]::Escape("/$name") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
     $ranges = @($log | Where-Object { $_ -match ' range ' })
-    $blockMapRequests = @($feedLogLines | Where-Object { $_ -match ('^(GET|HEAD)\s+' + [regex]::Escape("/$name.blockmap") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
+    $blockMapRequests = @($feedLogLines | Where-Object { $_ -match ('^GET\s+' + [regex]::Escape("/$name.blockmap") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
     $download = @{
       seconds = $downloadSeconds; installerBytes = (Get-Item $Next).Length
       rangeRequests = $ranges.Count
@@ -417,7 +487,7 @@ try {
   $result.unmodifiedCandidate = (-not $result.feedRewritten) -and (-not $result.resigned) -and $result.originalChannelYmlUsed
   $result.passed = $true
 } finally {
-  if ($Fault -eq 'block-start' -and (Test-Path $ifeo)) { Remove-Item -Force -Path $ifeo }
+  RestoreIfeo
   if ($held) { $held.Dispose() }
   if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
   StopApp
