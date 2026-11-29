@@ -1,21 +1,26 @@
-// A local update feed for the migration test (docs/seuoffice/3단계-넘어가기-시험.md).
-// The installed app is pointed at it instead of GitHub, so an update from any
-// Electron build to any candidate build (an Electron release, or a CEF build
-// that is not released) runs through the app's own updater, unchanged.
+// A local update feed and isolated GitHub HTTPS CONNECT proxy for the
+// migration test (docs/seuoffice/3단계-넘어가기-시험.md).
 //
-//   node feed.mjs make  --file <installer.exe | app.zip> --version <v> --out <dir> [--yml <release latest*.yml>]
-//   node feed.mjs serve --dir <dir> --port <port>
-//   node feed.mjs point --resources <installed app's resources dir> --url <feed url>
+//   node feed.mjs make           --file <installer.exe | app.zip> --version <v> --out <dir> [--yml <release latest*.yml>]
+//   node feed.mjs serve          --dir <dir> --port <port>
+//   node feed.mjs proxy          --dir <dir> --port <port> --version <v> --cert <pem> --key <pem> [--repo <owner/repo>] [--prev-version <pv> --prev-dir <pdir>]
+//   node feed.mjs verify-yml-log --log <feed.log> --yml <channel.yml> [--expected-url-prefix <url-prefix>]
+//   node feed.mjs point          --resources <installed app's resources dir> --url <feed url>
 //
 // make: copies the file (and its .blockmap, when one is beside it) and writes
 // the channel files electron-updater reads (latest.yml and stable.yml for an
 // .exe, latest-mac.yml and stable-mac.yml for a .zip), so a build of either
-// channel finds it. With --yml the release's own latest.yml / latest-mac.yml is
+// channel finds it. With --yml the release's own latest*.yml / stable*.yml is
 // served unchanged (after checking it describes the file byte for byte), so a
-// published release is offered exactly as GitHub offers it.
+// published or candidate release is offered exactly as GitHub offers it.
 // serve: answers a single byte range with 206, so a block-map download takes
-// only the changed blocks; each line of its log is one request, a range with
-// its bytes.
+// only the changed blocks; completed GET transfers are logged only on response
+// finish (writableEnded && !aborted) with actual streamed bytes.
+// proxy: isolated loopback HTTPS CONNECT proxy for unmodified candidates so
+// original GitHub provider URLs (github.com / api.github.com) are served and
+// observed without rewriting app-update.yml or re-signing macOS bundles.
+// verify-yml-log: proves from the server/proxy log that the exact channel YML
+// completed transfer over HTTP(S) with matching byte size, SHA-256, and URL.
 // point: rewrites resources/app-update.yml to the generic provider at <url>,
 // keeping the other keys (the channel, the cache folder name). On macOS the
 // bundle must be signed again afterwards (the scripts do it).
@@ -31,6 +36,7 @@ import {
 } from 'node:fs'
 import { createServer } from 'node:http'
 import { basename, join, normalize } from 'node:path'
+import { TLSSocket } from 'node:tls'
 import { parseArgs } from 'node:util'
 
 const [command, ...rest] = process.argv.slice(2)
@@ -45,12 +51,139 @@ const { values } = parseArgs({
     resources: { type: 'string' },
     url: { type: 'string' },
     yml: { type: 'string' },
+    repo: { type: 'string', default: 'seuput-inc/seuoffice' },
+    cert: { type: 'string' },
+    key: { type: 'string' },
+    'prev-version': { type: 'string' },
+    'prev-dir': { type: 'string' },
+    log: { type: 'string' },
+    'expected-url-prefix': { type: 'string' },
   },
 })
 
 function need(name) {
   if (!values[name]) throw new Error(`--${name} is required for ${command}`)
   return values[name]
+}
+
+function sha256Hex(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
+
+function streamFileResponse({ req, res, filePath, pathname, isHead, rangeHeader, servedUrl }) {
+  const size = statSync(filePath).size
+  // one range only: several (electron-updater's generic provider asks for
+  // up to 1000 at once) get the whole file, which makes it download fully
+  const range = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader ?? '')
+  const isRange = Boolean(range && Number(range[2]) < size && Number(range[1]) <= Number(range[2]))
+  const start = isRange ? Number(range[1]) : 0
+  const end = isRange ? Number(range[2]) : size - 1
+  const expectedBytes = isRange ? end - start + 1 : size
+
+  if (isHead) {
+    if (isRange) {
+      console.log(req.method, pathname, 'head-range', start, end)
+      res.writeHead(206, {
+        'content-length': expectedBytes,
+        'content-range': `bytes ${start}-${end}/${size}`,
+        'accept-ranges': 'bytes',
+      })
+    } else {
+      console.log(req.method, pathname, 'head', size)
+      res.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
+    }
+    res.end()
+    return
+  }
+
+  if (isRange) {
+    res.writeHead(206, {
+      'content-length': expectedBytes,
+      'content-range': `bytes ${start}-${end}/${size}`,
+      'accept-ranges': 'bytes',
+    })
+  } else {
+    res.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
+  }
+
+  const stream = isRange ? createReadStream(filePath, { start, end }) : createReadStream(filePath)
+  let bytesSent = 0
+  let streamEnded = false
+  let aborted = false
+  let logged = false
+
+  const logAbort = () => {
+    aborted = true
+    stream.destroy()
+    if (logged) return
+    logged = true
+    if (isRange) {
+      console.log(req.method, pathname, 'range', start, end, 'aborted', bytesSent)
+    } else {
+      console.log(req.method, pathname, 'aborted', bytesSent)
+    }
+  }
+
+  stream.on('data', (chunk) => {
+    bytesSent += chunk.length
+  })
+  stream.on('end', () => {
+    streamEnded = true
+  })
+  stream.on('error', () => {
+    aborted = true
+    res.destroy()
+    logAbort()
+  })
+  req.on('aborted', logAbort)
+  res.on('error', logAbort)
+  res.on('close', () => {
+    if (!res.writableEnded || !res.writableFinished || !streamEnded || aborted) {
+      logAbort()
+    }
+  })
+  res.on('finish', () => {
+    if (logged) return
+    if (
+      res.writableEnded &&
+      !aborted &&
+      !req.aborted &&
+      !res.destroyed &&
+      streamEnded &&
+      bytesSent === expectedBytes
+    ) {
+      logged = true
+      if (isRange) {
+        console.log(req.method, pathname, 'range', start, end, 'bytes', bytesSent)
+      } else {
+        console.log(req.method, pathname, 'bytes', bytesSent)
+        if (pathname.endsWith('.yml')) {
+          console.log(
+            'CHANNEL_YML_SERVED',
+            pathname,
+            'url',
+            servedUrl,
+            'bytes',
+            bytesSent,
+            'sha256',
+            sha256Hex(filePath),
+          )
+        }
+      }
+    } else {
+      logAbort()
+    }
+  })
+  stream.pipe(res)
+}
+
+function escapeXml(text) {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
 }
 
 if (command === 'make') {
@@ -104,45 +237,252 @@ if (command === 'make') {
 } else if (command === 'serve') {
   const dir = need('dir')
   const port = Number(values.port)
+  const baseDir = normalize(dir)
   createServer((req, res) => {
-    const path = normalize(join(dir, decodeURIComponent(new URL(req.url, 'http://x').pathname)))
-    let size
+    const pathname = decodeURIComponent(new URL(req.url, 'http://x').pathname)
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405).end()
+      console.log('405', req.method, pathname)
+      return
+    }
+    const filePath = normalize(join(dir, pathname))
     try {
-      if (!path.startsWith(normalize(dir))) throw new Error('outside')
-      size = statSync(path).size
+      if (!filePath.startsWith(baseDir) || !statSync(filePath).isFile()) throw new Error('outside')
     } catch {
       res.writeHead(404).end()
-      console.log('404', req.url)
+      console.log('404', pathname)
       return
     }
-    // one range only: several (electron-updater's generic provider asks for
-    // up to 1000 at once) get the whole file, which makes it download fully
-    const isHead = req.method === 'HEAD'
-    const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '')
-    if (range && Number(range[2]) < size && Number(range[1]) <= Number(range[2])) {
-      const [start, end] = [Number(range[1]), Number(range[2])]
-      if (isHead) {
-        console.log(req.method, req.url, 'head-range', start, end)
-      } else {
-        console.log(req.method, req.url, 'range', start, end, 'bytes', end - start + 1)
-      }
-      res.writeHead(206, {
-        'content-length': end - start + 1,
-        'content-range': `bytes ${start}-${end}/${size}`,
-      })
-      if (isHead) res.end()
-      else createReadStream(path, { start, end }).pipe(res)
-      return
-    }
-    if (isHead) {
-      console.log(req.method, req.url, 'head', size)
-    } else {
-      console.log(req.method, req.url, 'bytes', size)
-    }
-    res.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
-    if (isHead) res.end()
-    else createReadStream(path).pipe(res)
+    streamFileResponse({
+      req,
+      res,
+      filePath,
+      pathname,
+      isHead: req.method === 'HEAD',
+      rangeHeader: req.headers.range,
+      servedUrl: `http://127.0.0.1:${port}${pathname}`,
+    })
   }).listen(port, '127.0.0.1', () => console.log(`feed ${dir} on http://127.0.0.1:${port}/`))
+} else if (command === 'proxy') {
+  const dir = need('dir')
+  const version = need('version')
+  const cert = readFileSync(need('cert'))
+  const key = readFileSync(need('key'))
+  const port = Number(values.port)
+  const repo = values.repo
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    throw new Error(`invalid --repo: ${repo}`)
+  }
+  const tag = `v${version}`
+  const prevVersion = values['prev-version'] || ''
+  const prevTag = prevVersion ? `v${prevVersion}` : ''
+  const prevDir = values['prev-dir'] || ''
+  const downloadPrefix = `/${repo}/releases/download/${tag}/`
+  const prevDownloadPrefix = prevTag ? `/${repo}/releases/download/${prevTag}/` : ''
+  const atomBody = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<feed xmlns="http://www.w3.org/2005/Atom">',
+    `  <id>tag:github.com,2008:https://github.com/${escapeXml(repo)}/releases</id>`,
+    `  <title>Release notes from ${escapeXml(repo)}</title>`,
+    `  <updated>${new Date().toISOString()}</updated>`,
+    '  <entry>',
+    `    <id>tag:github.com,2008:Repository/0/${escapeXml(tag)}</id>`,
+    `    <updated>${new Date().toISOString()}</updated>`,
+    `    <link rel="alternate" type="text/html" href="https://github.com/${escapeXml(repo)}/releases/tag/${escapeXml(tag)}"/>`,
+    `    <title>${escapeXml(tag)}</title>`,
+    `    <content type="html">&lt;p&gt;Candidate ${escapeXml(tag)}&lt;/p&gt;</content>`,
+    '  </entry>',
+    '</feed>',
+    '',
+  ].join('\n')
+
+  const resolveSafeFile = (baseDir, fileName) => {
+    if (!baseDir || !fileName || basename(fileName) !== fileName) return null
+    const candidate = join(baseDir, fileName)
+    if (!existsSync(candidate) || !statSync(candidate).isFile()) return null
+    return candidate
+  }
+
+  const innerServer = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'https://github.com').pathname)
+    const isHead = req.method === 'HEAD'
+    if (req.method !== 'GET' && !isHead) {
+      res.writeHead(405).end()
+      console.log('405', req.method, pathname)
+      return
+    }
+    if (pathname === `/${repo}/releases.atom`) {
+      const body = Buffer.from(atomBody, 'utf8')
+      res.writeHead(200, {
+        'content-type': 'application/atom+xml; charset=utf-8',
+        'content-length': body.length,
+      })
+      console.log('PROXY_FEED', req.method, pathname, 200)
+      res.end(isHead ? undefined : body)
+      return
+    }
+    if (pathname === `/${repo}/releases/latest`) {
+      if ((req.headers.accept ?? '').includes('application/json')) {
+        const body = Buffer.from(JSON.stringify({ tag_name: tag }), 'utf8')
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': body.length,
+        })
+        console.log('PROXY_FEED', req.method, pathname, 200)
+        res.end(isHead ? undefined : body)
+      } else {
+        const location = `https://github.com/${repo}/releases/tag/${tag}`
+        res.writeHead(302, { location, 'content-length': 0 })
+        console.log('PROXY_FEED', req.method, pathname, 302, location)
+        res.end()
+      }
+      return
+    }
+    if (pathname === `/${repo}/releases/tag/${tag}`) {
+      const body = Buffer.from(`<!doctype html><title>${escapeXml(tag)}</title>`, 'utf8')
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': body.length,
+      })
+      console.log('PROXY_FEED', req.method, pathname, 200)
+      res.end(isHead ? undefined : body)
+      return
+    }
+    if (pathname === `/repos/${repo}/releases/latest`) {
+      const body = Buffer.from(
+        JSON.stringify({ tag_name: tag, prerelease: false, draft: false }),
+        'utf8',
+      )
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': body.length,
+      })
+      console.log('PROXY_FEED', req.method, pathname, 200)
+      res.end(isHead ? undefined : body)
+      return
+    }
+    if (pathname === `/repos/${repo}/releases`) {
+      const body = Buffer.from(
+        JSON.stringify([{ tag_name: tag, prerelease: false, draft: false }]),
+        'utf8',
+      )
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': body.length,
+      })
+      console.log('PROXY_FEED', req.method, pathname, 200)
+      res.end(isHead ? undefined : body)
+      return
+    }
+    if (pathname.startsWith(downloadPrefix)) {
+      const fileName = pathname.slice(downloadPrefix.length)
+      const filePath = resolveSafeFile(dir, fileName)
+      if (!filePath) {
+        res.writeHead(404).end()
+        console.log('404', pathname)
+        return
+      }
+      streamFileResponse({
+        req,
+        res,
+        filePath,
+        pathname: `/${fileName}`,
+        isHead,
+        rangeHeader: req.headers.range,
+        servedUrl: `https://github.com${pathname}`,
+      })
+      return
+    }
+    if (prevDownloadPrefix && pathname.startsWith(prevDownloadPrefix)) {
+      const fileName = pathname.slice(prevDownloadPrefix.length)
+      const filePath =
+        resolveSafeFile(prevDir, fileName) ||
+        (fileName.endsWith('.blockmap') ? resolveSafeFile(dir, fileName) : null)
+      if (!filePath) {
+        res.writeHead(404).end()
+        console.log('404', pathname)
+        return
+      }
+      streamFileResponse({
+        req,
+        res,
+        filePath,
+        pathname: `/${fileName}`,
+        isHead,
+        rangeHeader: req.headers.range,
+        servedUrl: `https://github.com${pathname}`,
+      })
+      return
+    }
+    res.writeHead(404).end()
+    console.log('404', pathname)
+  })
+
+  const allowedTargets = new Set(['github.com:443', 'api.github.com:443'])
+  const proxyServer = createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname
+    if (req.method === 'GET' && pathname === '/__health') {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('ok\n')
+      return
+    }
+    res.writeHead(403, { 'content-type': 'text/plain' }).end('forbidden\n')
+    console.log('PROXY_DENY', req.method, req.url)
+  })
+
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    const target = String(req.url || '').toLowerCase()
+    if (!allowedTargets.has(target)) {
+      console.log('PROXY_DENY', 'CONNECT', target)
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      clientSocket.destroy()
+      return
+    }
+    clientSocket.on('error', () => {})
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    if (head && head.length > 0) {
+      clientSocket.unshift(head)
+    }
+    const tlsSocket = new TLSSocket(clientSocket, { isServer: true, key, cert })
+    tlsSocket.on('error', () => clientSocket.destroy())
+    innerServer.emit('connection', tlsSocket)
+  })
+
+  proxyServer.listen(port, '127.0.0.1', () =>
+    console.log(`proxy ${dir} (${repo} ${tag}) on http://127.0.0.1:${port}/`),
+  )
+} else if (command === 'verify-yml-log') {
+  const logPath = need('log')
+  const ymlPath = need('yml')
+  const expectedFile = basename(ymlPath)
+  const expectedBytes = statSync(ymlPath).size
+  const expectedSha256 = sha256Hex(ymlPath)
+  const expectedPrefix = values['expected-url-prefix'] || ''
+  const lines = readFileSync(logPath, 'utf8').split(/\r?\n/)
+  const matches = []
+  for (const line of lines) {
+    const m = /^CHANNEL_YML_SERVED \/(\S+) url (\S+) bytes (\d+) sha256 ([a-f0-9]{64})$/.exec(line)
+    if (!m) continue
+    const [, file, servedUrl, bytesStr, digest] = m
+    if (file !== expectedFile) continue
+    if (Number(bytesStr) !== expectedBytes || digest !== expectedSha256) continue
+    if (expectedPrefix && servedUrl !== `${expectedPrefix}${expectedFile}`) continue
+    matches.push({ file, url: servedUrl, bytes: Number(bytesStr), sha256: digest })
+  }
+  if (matches.length === 0) {
+    throw new Error(
+      `channel YML ${expectedFile} (bytes=${expectedBytes}, sha256=${expectedSha256}${expectedPrefix ? `, url=${expectedPrefix}${expectedFile}` : ''}) was not observed as a completed HTTP transfer in ${logPath}`,
+    )
+  }
+  console.log(
+    JSON.stringify({
+      verified: true,
+      file: matches[0].file,
+      url: matches[0].url,
+      bytes: matches[0].bytes,
+      sha256: matches[0].sha256,
+      requests: matches.length,
+    }),
+  )
 } else if (command === 'point') {
   const path = join(need('resources'), 'app-update.yml')
   const replaced = new Set([
@@ -161,6 +501,6 @@ if (command === 'make') {
   writeFileSync(path, yml)
   console.log(yml)
 } else {
-  console.error('usage: node feed.mjs make|serve|point ...')
+  console.error('usage: node feed.mjs make|serve|proxy|verify-yml-log|point ...')
   process.exit(2)
 }

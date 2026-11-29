@@ -234,6 +234,16 @@ function makeWinSteps(
     )
   } else if (fault === 'block-start') {
     steps.push(
+      {
+        step: 'ifeo-blocked',
+        data: {
+          intercepted: true,
+          target: 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice\\SeuOffice.exe',
+          args: ['--updated'],
+          pid: 4321,
+          at: '2026-11-30T00:00:00.000Z',
+        },
+      },
       { step: 'installer-ended', data: { exit: 3, answered: [], seconds: 5.1 } },
       {
         step: 'after-install',
@@ -445,6 +455,26 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
     channels,
   })
 
+  const makeYmlEvidence = (
+    platform: 'win32' | 'darwin',
+    channel: 'latest' | 'stable',
+    ver: string,
+    channels: ChannelEntry[],
+  ) => {
+    const feedName = `${channel}${platform === 'darwin' ? '-mac' : ''}.yml`
+    const entry = channels
+      .find((c) => c.channel === channel)!
+      .files.find((f) => f.kind === 'feed' && f.name === feedName)!
+    return {
+      verified: true,
+      file: entry.name,
+      url: `https://github.com/${REPO}/releases/download/v${ver}/${entry.name}`,
+      bytes: entry.bytes,
+      sha256: entry.sha256,
+      requests: 1,
+    }
+  }
+
   for (const origin of ORIGINS) {
     for (const channel of ['latest', 'stable'] as const) {
       const macDir = join(storeResults, `migration-unmodified-mac-${origin}-${channel}`)
@@ -456,10 +486,15 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
             from: origin,
             to: VERSION,
             next: NEXT_VERSION,
+            channel,
             passed: true,
             feedRewritten: false,
             resigned: false,
             originalChannelYmlUsed: true,
+            channelYmlEvidence: {
+              to: makeYmlEvidence('darwin', channel, VERSION, macTarget.channels),
+              next: makeYmlEvidence('darwin', channel, NEXT_VERSION, macNext.channels),
+            },
             unmodifiedCandidate: true,
             checks: [
               'profile-initially-absent',
@@ -491,11 +526,18 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
               from: origin,
               to: VERSION,
               next: NEXT_VERSION,
+              channel,
               fault,
               passed: true,
               feedRewritten: false,
               resigned: false,
               originalChannelYmlUsed: true,
+              channelYmlEvidence: {
+                to: makeYmlEvidence('win32', channel, VERSION, winTarget.channels),
+                ...(fault === 'none'
+                  ? { next: makeYmlEvidence('win32', channel, NEXT_VERSION, winNext.channels) }
+                  : {}),
+              },
               unmodifiedCandidate: true,
               steps: makeWinSteps(origin, fault),
               toReceipt: makeToReceipt('win32', channel, winTarget.channels),
@@ -841,6 +883,67 @@ describe('verifyTauriG6Candidate (P0-1, P0-2, P0-3 zero-rebuild G6-verified Taur
     }
   })
 
+  it('rejects originalChannelYmlUsed=true without HTTP-served GitHub URL and hash-matched channelYmlEvidence (P0-1)', async () => {
+    for (const mutate of [
+      (res: Record<string, unknown>) => {
+        delete res.channelYmlEvidence
+      },
+      (res: Record<string, unknown>) => {
+        const ev = res.channelYmlEvidence as { to: Record<string, unknown> }
+        ev.to.url = 'http://127.0.0.1:8765/latest-mac.yml'
+      },
+      (res: Record<string, unknown>) => {
+        const ev = res.channelYmlEvidence as { to: Record<string, unknown> }
+        ev.to.sha256 = '0'.repeat(64)
+      },
+    ]) {
+      const fx = createVerifiedFixture({
+        mutateReceipt: (receipt) => {
+          const rows = receipt.results as Array<{ result: Record<string, unknown> }>
+          mutate(rows[0].result)
+        },
+      })
+      await expect(
+        verifyTauriG6Candidate({
+          repo: REPO,
+          version: VERSION,
+          expectedSha: TRUSTED_SHA,
+          candidateRun: CANDIDATE_RUN,
+          g6Run: G6_RUN,
+          workDir: fx.workDir,
+          output: fx.outputDir,
+          execGh: fx.execGh,
+        }),
+      ).rejects.toThrow(/HTTP-served original channel YML evidence/)
+    }
+  })
+
+  it('rejects block-start without direct IFEO blocker interception evidence (P1-1)', async () => {
+    const missingIfeo = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        const rows = receipt.results as Array<{
+          platform: string
+          fault?: string
+          result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
+        }>
+        const row = rows.find((r) => r.platform === 'win32' && r.fault === 'block-start')!
+        row.result.steps = row.result.steps!.filter((s) => s.step !== 'ifeo-blocked')
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: missingIfeo.workDir,
+        output: missingIfeo.outputDir,
+        execGh: missingIfeo.execGh,
+      }),
+    ).rejects.toThrow(/direct IFEO blocker interception evidence/)
+  })
+
   it('rejects unregistered RunOnce kill-installer, exit 0 / failed autoRestart block-start, and disk-only blockMap (P0-2)', async () => {
     // 1. kill-installer without RunOnce registered
     const unregisteredKill = createVerifiedFixture({
@@ -1117,11 +1220,30 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
   )
   const releaseDoc = readFileSync(join(ROOT, 'docs/seuoffice/판-내기.md'), 'utf8')
 
-  it('records feedRewritten/resigned/unmodifiedCandidate flags, owned IFEO restore, and GET-only blockmap logging', () => {
+  it('records feedRewritten/resigned/unmodifiedCandidate flags, observable IFEO blocker + verified restore, dual-channel origins, WKWebView AX UI, and GET-only completed blockmap logging', () => {
+    const feedScript = readFileSync(join(ROOT, 'tools/migration-test/feed.mjs'), 'utf8')
     expect(macRunner).toContain('unmodified_mode=${UNMODIFIED_CANDIDATE:-false}')
     expect(macRunner).toContain('feed_rewritten=true')
     expect(macRunner).toContain('resigned=true')
     expect(macRunner).toContain('unmodifiedCandidate')
+    expect(macRunner).toContain('channelYmlEvidence')
+    expect(macRunner).toContain('verify-yml-log')
+    // P0-1: Support both latest and stable origin archives (no blanket stable exclusion).
+    expect(macRunner).not.toContain('grep -v stable')
+    expect(macRunner).toContain('SeuOffice-*-arm64-mac-stable.zip')
+    expect(winDesktop).not.toContain("Where-Object { $_.Name -notmatch 'stable' }")
+    expect(winDesktop).toContain('SeuOffice-Setup-*-stable.exe')
+    // P0-1: Replace Chromium CDP calls against Tauri WKWebView with native macOS AX UI control.
+    expect(macRunner).not.toContain('probe check')
+    expect(macRunner).toContain('mac_ui_check')
+    expect(macRunner).toContain('mac_ui_update')
+    expect(macRunner).toContain('AXUIElementCreateApplication')
+    expect(macRunner).toContain('start_candidate_app')
+    // P0-1: Isolated GitHub HTTPS proxy for unmodified candidates.
+    expect(macRunner).toContain('feed.mjs" proxy')
+    expect(winDesktop).toContain("'proxy'")
+    expect(winDesktop).toContain('verify-yml-log')
+    expect(winDesktop).toContain('channelYmlEvidence')
     expect(winDesktop).toContain('[switch]$NoFeedRewrite')
     expect(winDesktop).toContain('$script:result.feedRewritten = $true')
     expect(winDesktop).toContain('unmodifiedCandidate')
@@ -1131,9 +1253,27 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     expect(winDesktop).toContain('uninstallKeyRestored')
     expect(winDesktop).toContain('blockMapRequests')
     expect(winDesktop).not.toContain('blockMap = Test-Path "$Next.blockmap"')
-    // P0-2: IFEO ownership tracking and RestoreIfeo before rollback auto-restart check.
+    // P1-1: Observable IFEO blocker wrapper (no blind 15s sleep) and verified RestoreIfeo.
     expect(winDesktop).toContain('function RestoreIfeo')
     expect(winDesktop).toContain('$script:ifeoOwned = $true')
+    expect(winDesktop).toContain('ifeo-blocker.mjs')
+    expect(winDesktop).toContain('ifeo-blocked.json')
+    expect(winDesktop).toContain("Step 'ifeo-blocked'")
+    expect(winDesktop).not.toContain('Start-Sleep 15')
+    const restoreFnStart = winDesktop.indexOf('function RestoreIfeo')
+    const restoreFnEnd = winDesktop.indexOf('\n}\n', restoreFnStart)
+    const restoreFn = winDesktop.slice(restoreFnStart, restoreFnEnd)
+    expect(restoreFn).toContain('-ErrorAction Stop')
+    expect(restoreFn).toContain('IFEO restore verification failed')
+    expect(restoreFn).not.toContain(
+      'Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction SilentlyContinue',
+    )
+    expect(restoreFn).not.toContain(
+      'Remove-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue',
+    )
+    expect(restoreFn).not.toContain(
+      'Remove-Item -Force -LiteralPath $ifeo -ErrorAction SilentlyContinue',
+    )
     const blockStartIdx = winDesktop.indexOf("elseif ($Fault -eq 'block-start' -and $installer)")
     const restoreBeforeWaitIdx = winDesktop.indexOf('RestoreIfeo', blockStartIdx)
     const afterInstallWaitIdx = winDesktop.indexOf(
@@ -1142,9 +1282,14 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     expect(blockStartIdx).toBeGreaterThan(-1)
     expect(restoreBeforeWaitIdx).toBeGreaterThan(blockStartIdx)
     expect(restoreBeforeWaitIdx).toBeLessThan(afterInstallWaitIdx)
-    // P1-3: Exclude HEAD requests completely from rangeBytes, blockMapRequests, and wholeFile.
+    // P1-2: Exclude HEAD and aborted GET responses from completed byte accounting.
     expect(winDesktop).toContain("'^GET\\s+'")
     expect(winDesktop).not.toContain('(GET|HEAD)')
+    expect(feedScript).toContain("res.on('finish'")
+    expect(feedScript).toContain('res.writableEnded')
+    expect(feedScript).toContain('CHANNEL_YML_SERVED')
+    expect(migrationWorkflow).toContain("-Channel '${{ matrix.channel }}'")
+    expect(migrationWorkflow).toContain('CHANNEL: ${{ matrix.channel }}')
   })
 
   it('separates modified-install baseline from unmodified real-UI release-receipt and pins GITHUB_SHA in resolve', () => {

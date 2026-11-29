@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { connect as tlsConnect } from 'node:tls'
 import { parseTargets } from './targets.mjs'
 
 const feed = new URL('feed.mjs', import.meta.url).pathname
@@ -153,6 +156,9 @@ test('serve logs HEAD requests separately from GET byte transfers', async () => 
     assert.equal(getRange.status, 206)
     assert.equal(await getRange.text(), '0123')
 
+    for (let i = 0; i < 40 && !stdout.includes('range 0 3 bytes 4'); i++) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
     const lines = stdout.trim().split('\n')
     const getInstallerLines = lines.filter((line) =>
       /^GET\s+\/SeuOffice-Setup-0\.13\.1\.exe\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$/.test(
@@ -211,4 +217,441 @@ test('targets', () => {
   assert.throws(() => parseTargets('{"to_tag":"0.12.43"}'))
   assert.throws(() => parseTargets('{"next_tag":"v0.12.44"}'))
   assert.throws(() => parseTargets('{"faults":["boom"]}'))
+})
+
+async function freePort() {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = createServer()
+    srv.once('error', rejectPort)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      srv.close(() => resolvePort(addr.port))
+    })
+  })
+}
+
+async function startFeedProcess(args, readyNeedle) {
+  const child = spawn('node', [feed, ...args], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString('utf8')
+  })
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8')
+  })
+  await new Promise((resolveReady, rejectReady) => {
+    const timer = setTimeout(
+      () => rejectReady(new Error(`feed server did not start (${stderr})`)),
+      5000,
+    )
+    const check = () => {
+      if (stdout.includes(readyNeedle)) {
+        clearTimeout(timer)
+        resolveReady()
+      }
+    }
+    child.stdout.on('data', check)
+    child.once('exit', (code) => {
+      clearTimeout(timer)
+      rejectReady(new Error(`feed server exited early (${code}): ${stderr}`))
+    })
+  })
+  return { child, getStdout: () => stdout }
+}
+
+function abortedGet(port, path, headers = {}, maxBytes = 65_358) {
+  return new Promise((resolveAbort, rejectAbort) => {
+    let received = 0
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      resolveAbort(received)
+    }
+    const req = httpRequest({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res) => {
+      res.on('data', (chunk) => {
+        received += chunk.length
+        if (received >= maxBytes || received > 0) {
+          req.destroy()
+          res.destroy()
+          finish()
+        }
+      })
+      res.on('error', finish)
+      res.on('close', finish)
+    })
+    req.on('error', finish)
+    req.end()
+    setTimeout(() => rejectAbort(new Error('abortedGet timed out')), 5000).unref()
+  })
+}
+
+test('serve does not count aborted GET responses as completed byte transfers (P1-2)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'feed-abort-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // Use a payload much larger than loopback TCP buffers so abort happens mid-transfer.
+  const largePayload = Buffer.alloc(16 * 1024 * 1024, 0x41)
+  const blockmapPayload = Buffer.alloc(16 * 1024 * 1024, 0x42)
+  writeFileSync(join(dir, 'SeuOffice-Setup-0.13.1.exe'), largePayload)
+  writeFileSync(join(dir, 'SeuOffice-Setup-0.13.1.exe.blockmap'), blockmapPayload)
+
+  const port = await freePort()
+  const { child, getStdout } = await startFeedProcess(
+    ['serve', '--dir', dir, '--port', String(port)],
+    `127.0.0.1:${port}`,
+  )
+  t.after(() => child.kill())
+
+  const fullAbortedBytes = await abortedGet(port, '/SeuOffice-Setup-0.13.1.exe')
+  assert.ok(fullAbortedBytes > 0 && fullAbortedBytes < largePayload.length)
+
+  const rangeAbortedBytes = await abortedGet(port, '/SeuOffice-Setup-0.13.1.exe', {
+    Range: `bytes=0-${largePayload.length - 1}`,
+  })
+  assert.ok(rangeAbortedBytes > 0 && rangeAbortedBytes < largePayload.length)
+
+  const blockmapAbortedBytes = await abortedGet(port, '/SeuOffice-Setup-0.13.1.exe.blockmap')
+  assert.ok(blockmapAbortedBytes > 0 && blockmapAbortedBytes < blockmapPayload.length)
+
+  // Now issue one genuinely completed small Range GET (1024 bytes).
+  const completed = await fetch(`http://127.0.0.1:${port}/SeuOffice-Setup-0.13.1.exe`, {
+    headers: { Range: 'bytes=0-1023' },
+  })
+  assert.equal(completed.status, 206)
+  assert.equal((await completed.arrayBuffer()).byteLength, 1024)
+
+  await new Promise((r) => setTimeout(r, 150))
+  const lines = getStdout().trim().split('\n')
+
+  const completedInstaller = lines.filter((line) =>
+    /^GET\s+\/SeuOffice-Setup-0\.13\.1\.exe\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$/.test(
+      line,
+    ),
+  )
+  const completedBlockmap = lines.filter((line) =>
+    /^GET\s+\/SeuOffice-Setup-0\.13\.1\.exe\.blockmap\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$/.test(
+      line,
+    ),
+  )
+  assert.equal(completedInstaller.length, 1, `unexpected completed lines:\n${lines.join('\n')}`)
+  assert.match(completedInstaller[0], /range 0 1023 bytes 1024$/)
+  assert.equal(completedBlockmap.length, 0, `aborted blockmap must not count:\n${lines.join('\n')}`)
+  assert.ok(
+    lines.some((line) => line.startsWith('GET /SeuOffice-Setup-0.13.1.exe aborted ')),
+    `expected aborted full-file GET log:\n${lines.join('\n')}`,
+  )
+  assert.ok(
+    lines.some((line) => line.startsWith('GET /SeuOffice-Setup-0.13.1.exe range ')),
+    `expected aborted range GET log:\n${lines.join('\n')}`,
+  )
+})
+
+function httpsOverProxy({ proxyPort, host, path, ca, headers = {} }) {
+  return new Promise((resolveRes, rejectRes) => {
+    const connectReq = httpRequest({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${host}:443`,
+    })
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy()
+        resolveRes({ status: res.statusCode, headers: res.headers, body: '' })
+        return
+      }
+      const tlsSocket = tlsConnect({ socket, servername: host, ca })
+      const innerReq = httpsRequest(
+        {
+          host,
+          port: 443,
+          path,
+          method: 'GET',
+          headers: { host, connection: 'close', ...headers },
+          createConnection: () => tlsSocket,
+        },
+        (innerRes) => {
+          const chunks = []
+          innerRes.on('data', (c) => chunks.push(c))
+          innerRes.on('end', () => {
+            resolveRes({
+              status: innerRes.statusCode,
+              headers: innerRes.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          })
+        },
+      )
+      innerReq.on('error', rejectRes)
+      innerReq.end()
+    })
+    connectReq.on('error', rejectRes)
+    connectReq.end()
+  })
+}
+
+test('proxy serves original GitHub release URLs over TLS CONNECT and verify-yml-log proves served YML hash (P0-1)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'feed-proxy-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const tlsDir = join(root, 'tls')
+  const caKey = join(tlsDir, 'ca.key')
+  const caCert = join(tlsDir, 'ca.pem')
+  const srvKey = join(tlsDir, 'server.key')
+  const srvCsr = join(tlsDir, 'server.csr')
+  const srvExt = join(tlsDir, 'server.ext')
+  const srvCert = join(tlsDir, 'server.pem')
+  const opensslBin =
+    process.platform === 'win32' && existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe')
+      ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
+      : 'openssl'
+  mkdirSync(tlsDir, { recursive: true })
+  execFileSync(
+    opensslBin,
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=SeuOffice Migration Test CA',
+      '-keyout',
+      caKey,
+      '-out',
+      caCert,
+    ],
+    { stdio: 'pipe' },
+  )
+  writeFileSync(srvExt, 'subjectAltName=DNS:github.com,DNS:api.github.com\n')
+  execFileSync(
+    opensslBin,
+    [
+      'req',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-subj',
+      '/CN=github.com',
+      '-keyout',
+      srvKey,
+      '-out',
+      srvCsr,
+    ],
+    { stdio: 'pipe' },
+  )
+  execFileSync(
+    opensslBin,
+    [
+      'x509',
+      '-req',
+      '-in',
+      srvCsr,
+      '-CA',
+      caCert,
+      '-CAkey',
+      caKey,
+      '-CAcreateserial',
+      '-days',
+      '1',
+      '-extfile',
+      srvExt,
+      '-out',
+      srvCert,
+    ],
+    { stdio: 'pipe' },
+  )
+
+  const stableRel = release('0.13.1', Buffer.from('stable-candidate-installer-bytes'), undefined, {
+    fileName: 'SeuOffice-Setup-0.13.1-stable.exe',
+    ymlName: 'stable.yml',
+  })
+  t.after(() => rmSync(stableRel.out, { recursive: true, force: true }))
+  writeFileSync(`${stableRel.file}.blockmap`, 'new-blockmap-bytes')
+  execFileSync('node', [
+    feed,
+    'make',
+    '--file',
+    stableRel.file,
+    '--version',
+    '0.13.1',
+    '--out',
+    stableRel.out,
+    '--yml',
+    stableRel.yml,
+  ])
+  const prevDir = join(root, 'prev')
+  mkdirSync(prevDir, { recursive: true })
+  writeFileSync(join(prevDir, 'SeuOffice-Setup-0.13.0-stable.exe.blockmap'), 'prev-blockmap-bytes')
+
+  const port = await freePort()
+  const { child, getStdout } = await startFeedProcess(
+    [
+      'proxy',
+      '--dir',
+      stableRel.out,
+      '--port',
+      String(port),
+      '--version',
+      '0.13.1',
+      '--repo',
+      'seuput-inc/seuoffice',
+      '--cert',
+      srvCert,
+      '--key',
+      srvKey,
+      '--prev-version',
+      '0.13.0',
+      '--prev-dir',
+      prevDir,
+    ],
+    `127.0.0.1:${port}`,
+  )
+  t.after(() => child.kill())
+
+  const ca = readFileSync(caCert)
+
+  // Non-GitHub hosts must be rejected with 403.
+  const denied = await httpsOverProxy({
+    proxyPort: port,
+    host: 'example.com',
+    path: '/',
+    ca,
+  })
+  assert.equal(denied.status, 403)
+
+  // releases.atom + releases/latest (302 + JSON)
+  const atom = await httpsOverProxy({
+    proxyPort: port,
+    host: 'github.com',
+    path: '/seuput-inc/seuoffice/releases.atom',
+    ca,
+  })
+  assert.equal(atom.status, 200)
+  assert.match(atom.body, /releases\/tag\/v0\.13\.1/)
+
+  const latestRedirect = await httpsOverProxy({
+    proxyPort: port,
+    host: 'github.com',
+    path: '/seuput-inc/seuoffice/releases/latest',
+    ca,
+  })
+  assert.equal(latestRedirect.status, 302)
+  assert.equal(
+    latestRedirect.headers.location,
+    'https://github.com/seuput-inc/seuoffice/releases/tag/v0.13.1',
+  )
+
+  const latestJson = await httpsOverProxy({
+    proxyPort: port,
+    host: 'github.com',
+    path: '/seuput-inc/seuoffice/releases/latest',
+    headers: { Accept: 'application/json' },
+    ca,
+  })
+  assert.equal(latestJson.status, 200)
+  assert.deepEqual(JSON.parse(latestJson.body), { tag_name: 'v0.13.1' })
+
+  // Unserved YML must fail verify-yml-log before being fetched.
+  const logFile = join(root, 'proxy.log')
+  writeFileSync(logFile, getStdout())
+  assert.throws(() =>
+    execFileSync(
+      'node',
+      [
+        feed,
+        'verify-yml-log',
+        '--log',
+        logFile,
+        '--yml',
+        stableRel.yml,
+        '--expected-url-prefix',
+        'https://github.com/seuput-inc/seuoffice/releases/download/v0.13.1/',
+      ],
+      { stdio: 'pipe' },
+    ),
+  )
+
+  // Fetch stable.yml, previous blockmap, and range of installer over original GitHub URLs.
+  const ymlRes = await httpsOverProxy({
+    proxyPort: port,
+    host: 'github.com',
+    path: '/seuput-inc/seuoffice/releases/download/v0.13.1/stable.yml',
+    ca,
+  })
+  assert.equal(ymlRes.status, 200)
+  assert.equal(ymlRes.body, readFileSync(stableRel.yml, 'utf8'))
+
+  const prevBm = await httpsOverProxy({
+    proxyPort: port,
+    host: 'github.com',
+    path: '/seuput-inc/seuoffice/releases/download/v0.13.0/SeuOffice-Setup-0.13.0-stable.exe.blockmap',
+    ca,
+  })
+  assert.equal(prevBm.status, 200)
+  assert.equal(prevBm.body, 'prev-blockmap-bytes')
+
+  const rangeRes = await httpsOverProxy({
+    proxyPort: port,
+    host: 'github.com',
+    path: '/seuput-inc/seuoffice/releases/download/v0.13.1/SeuOffice-Setup-0.13.1-stable.exe',
+    headers: { Range: 'bytes=0-5' },
+    ca,
+  })
+  assert.equal(rangeRes.status, 206)
+  assert.equal(rangeRes.body, 'stable')
+
+  await new Promise((r) => setTimeout(r, 100))
+  writeFileSync(logFile, getStdout())
+
+  const verified = JSON.parse(
+    execFileSync(
+      'node',
+      [
+        feed,
+        'verify-yml-log',
+        '--log',
+        logFile,
+        '--yml',
+        stableRel.yml,
+        '--expected-url-prefix',
+        'https://github.com/seuput-inc/seuoffice/releases/download/v0.13.1/',
+      ],
+      { encoding: 'utf8' },
+    ),
+  )
+  assert.equal(verified.verified, true)
+  assert.equal(verified.file, 'stable.yml')
+  assert.equal(
+    verified.url,
+    'https://github.com/seuput-inc/seuoffice/releases/download/v0.13.1/stable.yml',
+  )
+  assert.equal(
+    verified.sha256,
+    createHash('sha256').update(readFileSync(stableRel.yml)).digest('hex'),
+  )
+
+  // Tampering the expected YML file must fail hash comparison in verify-yml-log.
+  const tamperedYml = join(root, 'stable.yml')
+  writeFileSync(tamperedYml, `${readFileSync(stableRel.yml, 'utf8')}# tampered\n`)
+  assert.throws(() =>
+    execFileSync(
+      'node',
+      [
+        feed,
+        'verify-yml-log',
+        '--log',
+        logFile,
+        '--yml',
+        tamperedYml,
+        '--expected-url-prefix',
+        'https://github.com/seuput-inc/seuoffice/releases/download/v0.13.1/',
+      ],
+      { stdio: 'pipe' },
+    ),
+  )
 })
