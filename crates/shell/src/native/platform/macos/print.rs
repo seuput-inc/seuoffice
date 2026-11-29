@@ -641,21 +641,28 @@ fn e2e_answer_panel(webview: &Webview) {
         }
         let _ = webview.with_webview(|platform| {
             let pointer = platform.ns_window();
-            let Some(sheet) = attached_sheet(pointer) else {
-                return;
-            };
-            match sheet.contentView().as_deref().and_then(escape_button) {
-                Some(cancel) => {
-                    // SAFETY: a plain button press on the UI thread, as a click would make it.
-                    unsafe { cancel.performClick(None) }
-                }
-                None => {
-                    // SAFETY: as above; the window is the sheet's parent.
-                    if let Some(window) = unsafe { pointer.cast::<NSWindow>().as_ref() } {
-                        window.endSheet_returnCode(&sheet, NSModalResponseCancel);
+            let via = match attached_sheet(pointer) {
+                None => "noSheet",
+                Some(sheet) => match sheet.contentView().as_deref().and_then(escape_button) {
+                    Some(cancel) => {
+                        // SAFETY: a plain button press on the UI thread, as a click would make it.
+                        unsafe { cancel.performClick(None) };
+                        "cancelButton"
                     }
-                }
-            }
+                    // SAFETY: as above; the window is the sheet's parent. Cleanup only: the
+                    // run must not hang, but this close is not the panel's own Cancel.
+                    None => match unsafe { pointer.cast::<NSWindow>().as_ref() } {
+                        Some(window) => {
+                            window.endSheet_returnCode(&sheet, NSModalResponseCancel);
+                            "endSheet"
+                        }
+                        None => "noWindow",
+                    },
+                },
+            };
+            crate::e2e::dialog::log_print(
+                &serde_json::json!({ "dialog": "printClosed", "via": via }),
+            );
         });
     });
 }
@@ -677,6 +684,9 @@ impl PrintOps for Platform {
                 &operation,
                 window,
                 Box::new(move |success| {
+                    crate::e2e::dialog::log_print(
+                        &serde_json::json!({ "dialog": "printDone", "printed": success }),
+                    );
                     done(Ok(if success {
                         PrintOutcome::Printed
                     } else {

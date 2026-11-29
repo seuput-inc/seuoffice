@@ -417,3 +417,26 @@ describe('the translation lock', () => {
     expect(doc.querySelectorAll('[contenteditable]').length).toBe(3)
   })
 })
+
+describe('DOM mutations without input events (WKWebView script-disabled sandbox)', () => {
+  it('detects text mutations inside an editable block and flushes them even when no input event fires', async () => {
+    const t = setup([{ body: P3 }])
+    await t.open(0)
+    const node = t.textIn('b2', 'Beta')
+    node.data = node.data.replace('Beta', 'Beta edited')
+    // Wait a microtask for MutationObserver delivery; no `input` event is dispatched.
+    await Promise.resolve()
+    expect(t.controller.dirty).toBe(true)
+    await t.controller.flush()
+    expect(t.book.source(0)).toContain('<p>Beta edited two.</p>')
+  })
+
+  it('flushes a synchronous text mutation even before the MutationObserver callback runs', async () => {
+    const t = setup([{ body: P3 }])
+    await t.open(0)
+    const node = t.textIn('b1', 'Alpha')
+    node.data = node.data.replace('Alpha', 'Alpha immediate')
+    await t.controller.flush()
+    expect(t.book.source(0)).toContain('Alpha immediate')
+  })
+})

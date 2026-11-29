@@ -19,8 +19,14 @@
       "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'J50000'}}) ?? null"
     },
     {
+      "op": "query",
+      "as": "prep-goto-settled",
+      "timeoutMs": 30000,
+      "js": "(async () => { const r = await window.__seuofficeControl?.({cmd:'selection'}); return r?.status === 'ok' && r?.result?.range === 'J50000' })()"
+    },
+    {
       "op": "wait",
-      "ms": 1000
+      "ms": 1500
     },
     {
       "op": "type",

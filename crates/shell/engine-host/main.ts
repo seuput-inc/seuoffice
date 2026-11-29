@@ -11,6 +11,7 @@ import { createRequestCallbacks, type NativeCallback } from './transport'
 import { hasPdfOperation, pdfBinaryService, pdfStructureService } from './pdf'
 import { runPdfPageOperation } from './pdf/page-runner'
 import { runPdfiumSession } from './pdf/pdfium-session'
+import { resetStructureWorker, warmStructureWorker } from './pdf/structure-runner'
 import { subsetFont } from './pdf/font-subset'
 import { canonicalLocale, latexMathMl } from './pdf/math'
 import { renderAll, renderSlide, templateCatalog } from './slides'
@@ -156,6 +157,7 @@ service.__seuofficeEngineCancel = (id) => requests.get(id)?.abort()
 window.addEventListener('pagehide', () => {
   for (const controller of requests.values()) controller.abort()
   requests.clear()
+  resetStructureWorker()
 })
 service.__seuofficeEngineLog?.('main: the bundle is evaluated, sending engine_host_ready')
 const unanswered = setTimeout(
@@ -168,3 +170,4 @@ try {
   clearTimeout(unanswered)
 }
 service.__seuofficeEngineLog?.('main: engine_host_ready acknowledged')
+setTimeout(() => warmStructureWorker(), 0)

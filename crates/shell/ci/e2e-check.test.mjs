@@ -403,11 +403,14 @@ describe('the macOS print panel', () => {
     return rowsOf(rows)['docs-print-mac/printPanel']
   }
   const shown = { sheet: 'NSPrintPanelSheet', title: 'Print' }
+  const cancelled = { dialog: 'print', shown, answer: 'cancel' }
+  const button = { dialog: 'printClosed', via: 'cancelButton' }
+  const unprinted = { dialog: 'printDone', printed: false }
 
-  it('passes a panel that was attached and cancelled', async () => {
-    const row = await run([{ dialog: 'message' }, { dialog: 'print', shown, answer: 'cancel' }])
+  it('passes a panel that was attached and closed by its Cancel, the print unprinted', async () => {
+    const row = await run([{ dialog: 'message' }, cancelled, button, unprinted])
     expect(row.status).toBe('PASS')
-    expect(row.evidence).toMatch(/NSPrintPanelSheet "Print" shown and cancelled/)
+    expect(row.evidence).toMatch(/NSPrintPanelSheet "Print" shown, closed by its Cancel button/)
   })
 
   it('fails no panel, no sheet, an unfit answer, or no answer', async () => {
@@ -419,6 +422,175 @@ describe('the macOS print panel', () => {
     expect(unfit.evidence).toMatch(/did not fit/)
     const unanswered = await run([{ dialog: 'print', shown, answer: null, unanswered: true }])
     expect(unanswered.status).toBe('FAIL')
+  })
+
+  it('fails a forced close or a print that did not end cancelled', async () => {
+    const forced = await run([cancelled, { dialog: 'printClosed', via: 'endSheet' }, unprinted])
+    expect(forced.evidence).toMatch(/Cancel button did not close it: .*endSheet/)
+    expect((await run([cancelled, unprinted])).evidence).toMatch(/no printClosed/)
+    const printed = await run([cancelled, button, { dialog: 'printDone', printed: true }])
+    expect(printed.evidence).toMatch(/did not end cancelled/)
+    expect((await run([cancelled, button])).evidence).toMatch(/no printDone/)
+  })
+})
+
+describe('exports that stay on the editor tab (mindmap, diagram)', () => {
+  it('check the PDF file, its text, and export-status without requiring a PDF tab', () => {
+    for (const scenario of ['mindmap-edit', 'diagram-edit']) {
+      const checks = CHECKS.filter((check) => check.scenario === scenario)
+      expect(checks.some((check) => check.kind === 'pdf')).toBe(true)
+      expect(checks.some((check) => check.kind === 'pdfText')).toBe(true)
+      expect(checks.some((check) => check.kind === 'query' && check.as === 'export-status')).toBe(
+        true,
+      )
+      expect(checks.some((check) => check.kind === 'query' && check.as === 'export-tab')).toBe(
+        false,
+      )
+    }
+    for (const scenario of ['docs-edit', 'sheets-edit', 'slides-edit', 'hwp-edit', 'hwpx-edit']) {
+      const checks = CHECKS.filter((check) => check.scenario === scenario)
+      expect(checks.some((check) => check.kind === 'query' && check.as === 'export-tab')).toBe(true)
+    }
+  })
+})
+
+describe('sheets-big goto assertion and hwpx-pages multi-page regression', () => {
+  it('fails when sheets-big prep-goto-settled stays false', async () => {
+    const { steps } = JSON.parse(
+      fs.readFileSync(new URL('../e2e/scenarios/sheets-big.json', import.meta.url), 'utf8'),
+    )
+    const records = steps.map((step, i) => {
+      if (step.as === 'prep-goto-settled') return ok(i, 'query', { value: false })
+      if (step.as === 'big-before' || step.as === 'big-after')
+        return ok(i, 'query', { value: { status: 'ok', result: { values: [['SEU-E2E-big']] } } })
+      return ok(i, step.op, { ms: 100 })
+    })
+    layout('sheets-big', { steps, records })
+    const rows = await runChecks({
+      root,
+      scenarios: ['sheets-big'],
+      io: {
+        ...realIo,
+        engineText: engineFinds('SEU-E2E-big'),
+        independentText: async () => 'SEU-E2E-big',
+      },
+      coedit: false,
+    })
+    const settled = rows.find((row) => row.id === 'sheets-big/query:prep-goto-settled')
+    expect(settled?.status).toBe('FAIL')
+  })
+
+  it('keeps multi-page hwpx (page-number-pages.hwpx) regression checks with page breaks and page numbers', async () => {
+    const checks = CHECKS.filter((check) => check.scenario === 'hwpx-pages')
+    const pdf = checks.find((check) => check.kind === 'pdf')
+    const pdfText = checks.find((check) => check.kind === 'pdfText')
+    expect(pdf?.minPages).toBeGreaterThanOrEqual(6)
+    expect(Array.isArray(pdfText?.contains)).toBe(true)
+    expect(pdfText?.contains).toEqual(
+      expect.arrayContaining([
+        'SEUE2Ehwpxpages',
+        'Preface',
+        '- 2 -',
+        '- 4 -',
+        'Chapter one',
+        '- 1 -',
+      ]),
+    )
+    // Missing one of the required page-number strings must FAIL pdfText.
+    const steps = [{ op: 'exportPdf', path: 'hwpx-pages-export.pdf' }]
+    layout('hwpx-pages', {
+      steps,
+      records: [ok(0, 'exportPdf')],
+      files: { 'hwpx-pages-export.pdf': Buffer.from('%PDF-1.4') },
+    })
+    const rows = await runChecks({
+      root,
+      scenarios: ['hwpx-pages'],
+      checks: [pdfText],
+      io: { ...realIo, engineText: engineFinds('SEUE2Ehwpxpages Cover Preface') },
+      coedit: false,
+    })
+    expect(rows.find((row) => row.id === 'hwpx-pages/pdfText:hwpx-pages-export.pdf')?.status).toBe(
+      'FAIL',
+    )
+  })
+
+  it('uses OCR fallback for docs-print-win outlined-glyph PDFs without weakening exports', async () => {
+    layout('docs-print-win', {
+      steps: [
+        { op: 'query', as: 'print-preview', js: '1' },
+        { op: 'wait', ms: 1 },
+      ],
+      records: [ok(0, 'query', { value: { ready: true } }), ok(1, 'wait')],
+      files: { 'docs-printed.pdf': Buffer.from('%PDF-1.4') },
+    })
+    const emptyEngine = async () => ({ ok: true, text: '' })
+
+    const ocrPass = await runChecks({
+      root,
+      scenarios: ['docs-print-win'],
+      io: {
+        ...realIo,
+        pdfPageCount: async () => 2,
+        engineText: emptyEngine,
+        ocrPdfText: async () => ({ ok: true, text: 'SEU - E2E - print 标题\n第一段。' }),
+      },
+      coedit: false,
+    })
+    const passRow = ocrPass.find((row) => row.id === 'docs-print-win/pdfText:docs-printed.pdf')
+    expect(passRow?.status).toBe('PASS')
+    expect(passRow?.evidence).toContain('OCR')
+
+    const ocrFail = await runChecks({
+      root,
+      scenarios: ['docs-print-win'],
+      io: {
+        ...realIo,
+        pdfPageCount: async () => 2,
+        engineText: emptyEngine,
+        ocrPdfText: async () => ({ ok: true, text: 'unrelated page content' }),
+      },
+      coedit: false,
+    })
+    expect(
+      ocrFail.find((row) => row.id === 'docs-print-win/pdfText:docs-printed.pdf')?.status,
+    ).toBe('FAIL')
+
+    // Regular PDF exports still require an embedded text layer (must not call ocrPdfText).
+    let exportOcrCalled = false
+    layout('docs-edit', {
+      steps: [
+        { op: 'query', as: 'docs-before', js: '1' },
+        { op: 'query', as: 'docs-after', js: '1' },
+        { op: 'query', as: 'export-status', js: '1' },
+        { op: 'query', as: 'export-tab', js: '1' },
+      ],
+      records: [
+        ok(0, 'query', { value: 'SEU-E2E-docs' }),
+        ok(1, 'query', { value: 'SEU-E2E-docs' }),
+        ok(2, 'query', { value: '' }),
+        ok(3, 'query', { value: 'genoffice-app-pdf://localhost/index.html' }),
+      ],
+      files: { 'docs-export.pdf': Buffer.from('%PDF-1.4') },
+    })
+    const exportRows = await runChecks({
+      root,
+      scenarios: ['docs-edit'],
+      io: {
+        ...realIo,
+        pdfPageCount: async () => 1,
+        engineText: emptyEngine,
+        ocrPdfText: async () => {
+          exportOcrCalled = true
+          return { ok: true, text: 'SEU-E2E-docs' }
+        },
+      },
+      coedit: false,
+    })
+    expect(exportOcrCalled).toBe(false)
+    expect(exportRows.find((row) => row.id === 'docs-edit/pdfText:docs-export.pdf')?.status).toBe(
+      'UNVERIFIED',
+    )
   })
 })
 
@@ -636,46 +808,49 @@ describe('the fixtures the scenarios open', () => {
     ).toEqual(['C:/w/a.docx', 'C:/f/b.pdf', undefined])
   })
 
-  it.each(['hwp-edit', 'hwpx-edit'])('%s waits for the opened document and its caret', (name) => {
-    const { steps } = JSON.parse(
-      fs.readFileSync(new URL(`../e2e/scenarios/${name}.json`, import.meta.url), 'utf8'),
-    )
-    const prep = new Function('document', `return ${steps.find((s) => s.as === 'prep-caret').js}`)
-    let handler = null
-    let command
-    const input = { tagName: 'TEXTAREA', focus: () => (frame.document.activeElement = input) }
-    const frame = {
-      focus() {},
-      document: { activeElement: null, querySelector: () => input },
-      rhwpStudio: {
-        automation: {
-          registerCommand: (def) => (command = def),
-          execute(_id, params) {
-            try {
-              command.execute({ getInputHandler: () => handler }, params)
-              return { ok: true }
-            } catch {
-              return { ok: false }
-            }
+  it.each(['hwp-edit', 'hwpx-edit', 'hwpx-pages'])(
+    '%s waits for the opened document and its caret',
+    (name) => {
+      const { steps } = JSON.parse(
+        fs.readFileSync(new URL(`../e2e/scenarios/${name}.json`, import.meta.url), 'utf8'),
+      )
+      const prep = new Function('document', `return ${steps.find((s) => s.as === 'prep-caret').js}`)
+      let handler = null
+      let command
+      const input = { tagName: 'TEXTAREA', focus: () => (frame.document.activeElement = input) }
+      const frame = {
+        focus() {},
+        document: { activeElement: null, querySelector: () => input },
+        rhwpStudio: {
+          automation: {
+            registerCommand: (def) => (command = def),
+            execute(_id, params) {
+              try {
+                command.execute({ getInputHandler: () => handler }, params)
+                return { ok: true }
+              } catch {
+                return { ok: false }
+              }
+            },
           },
         },
-      },
-    }
-    const host = { dataset: { phase: 'loading' } }
-    const document = {
-      querySelector: (selector) => (selector === '.hwp-app' ? host : { contentWindow: frame }),
-    }
-    expect(prep(document)).toBe(false)
-    host.dataset.phase = 'ready'
-    expect(prep(document)).toBe(false)
-    handler = { moveCursorTo: () => false }
-    expect(prep(document)).toBe(false)
-    handler.moveCursorTo = () => {
-      input.focus()
-      return true
-    }
-    expect(prep(document)).toBe(true)
-  })
+      }
+      const host = { dataset: { phase: 'loading' } }
+      const document = {
+        querySelector: (selector) => (selector === '.hwp-app' ? host : { contentWindow: frame }),
+      }
+      expect(prep(document)).toBe(false)
+      host.dataset.phase = 'ready'
+      expect(prep(document)).toBe(false)
+      handler = { moveCursorTo: () => false }
+      expect(prep(document)).toBe(false)
+      handler.moveCursorTo = () => {
+        input.focus()
+        return true
+      }
+      expect(prep(document)).toBe(true)
+    },
+  )
 
   it('names, in every scenario file, only checks the checker knows', () => {
     const dir = path.resolve(import.meta.dirname, '../e2e/scenarios')

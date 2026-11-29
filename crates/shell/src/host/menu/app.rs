@@ -3038,7 +3038,7 @@ fn recent_documents(services: &Services) -> Vec<String> {
 
 /// Whether two accelerators name the same keys: the menus write Save As both as
 /// `CmdOrCtrl+Shift+S` and as `Shift+CmdOrCtrl+S`
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn same_accelerator(a: &str, b: &str) -> bool {
     let keys = |text: &str| {
         let mut keys: Vec<String> = text.split('+').map(str::to_ascii_lowercase).collect();
@@ -3048,11 +3048,12 @@ fn same_accelerator(a: &str, b: &str) -> bool {
     keys(a) == keys(b)
 }
 
-/// The item of the menu now set that has `accelerator` and does something. In the Sheets and
-/// Slides menus the Save items are events to the page (`menu:action`, `slides:menu`), not
-/// [`Act::Save`], so the action is not looked at: the caller passes the Save shortcuts only.
-#[cfg(windows)]
-fn save_item_with(nodes: &[Node], accelerator: &str) -> Option<String> {
+/// The item of the menu now set that has `accelerator` and does something. In the Docs, Sheets and
+/// Slides menus items like Save and Print are events to the page (`menu:command`, `menu:action`,
+/// `slides:menu`), not [`Act::Save`], so the action is not looked at: the caller passes only the
+/// accelerators that the webview observer intercepts.
+#[cfg(any(windows, test))]
+fn item_with_accelerator(nodes: &[Node], accelerator: &str) -> Option<String> {
     for node in nodes {
         match node {
             Node::Item(item)
@@ -3066,7 +3067,7 @@ fn save_item_with(nodes: &[Node], accelerator: &str) -> Option<String> {
                 return item.id.clone();
             }
             Node::Menu { items, .. } => {
-                if let Some(id) = save_item_with(items, accelerator) {
+                if let Some(id) = item_with_accelerator(items, accelerator) {
                     return Some(id);
                 }
             }
@@ -3074,6 +3075,21 @@ fn save_item_with(nodes: &[Node], accelerator: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether Ctrl+P on Windows relies on the native menu item rather than a page key listener.
+/// HWP and Slides handle Ctrl+P in their own renderer; the editors below rely on the menu.
+#[cfg(any(windows, test))]
+fn print_accelerator_uses_menu(kind: TabKind) -> bool {
+    matches!(
+        kind,
+        TabKind::Docs
+            | TabKind::Sheets
+            | TabKind::Pdf
+            | TabKind::Diagram
+            | TabKind::Mindmap
+            | TabKind::Html
+    )
 }
 
 /// Runs the Save item a shortcut (`CmdOrCtrl+S`, `CmdOrCtrl+Shift+S`) names, for a webview that
@@ -3097,13 +3113,39 @@ pub(crate) fn run_file_accelerator(accelerator: &str) -> bool {
             );
             return false;
         }
-        save_item_with(&shown.menus, accelerator)
+        item_with_accelerator(&shown.menus, accelerator)
     };
     let (Some(id), Some(shell)) = (id, SHELL.get()) else {
         crate::trace::trace!("accel", "{accelerator}: no Save item has it");
         return false;
     };
     crate::trace::trace!("accel", "{accelerator}: running {id}");
+    dispatch(&shell.app, &id);
+    true
+}
+
+/// Runs the Print item (`CmdOrCtrl+P`) for a webview that took the key from the native menu,
+/// as [`run_file_accelerator`] does for Save: editors that rely on the menu's Print item never
+/// saw Ctrl+P while WebView2 held focus. True when it ran.
+#[cfg(windows)]
+pub(crate) fn run_print_accelerator() -> bool {
+    let id = {
+        let shown = lock(&SHOWN);
+        let Some(shown) = shown.as_ref() else {
+            crate::trace::trace!("accel", "CmdOrCtrl+P: no menu is set");
+            return false;
+        };
+        if !print_accelerator_uses_menu(shown.kind) {
+            crate::trace::trace!("accel", "CmdOrCtrl+P: the menu is a {:?} menu", shown.kind);
+            return false;
+        }
+        item_with_accelerator(&shown.menus, "CmdOrCtrl+P")
+    };
+    let (Some(id), Some(shell)) = (id, SHELL.get()) else {
+        crate::trace::trace!("accel", "CmdOrCtrl+P: no Print item has it");
+        return false;
+    };
+    crate::trace::trace!("accel", "CmdOrCtrl+P: running {id}");
     dispatch(&shell.app, &id);
     true
 }
@@ -4250,6 +4292,17 @@ mod tests {
             })
             .collect();
         assert_eq!(formats, [PdfExport::Docx, PdfExport::Pptx, PdfExport::Xlsx]);
+    }
+
+    #[test]
+    fn print_accelerator_finds_the_docs_print_item_and_routes_menu_only_editors() {
+        let mut menus = menu_for(TabKind::Docs, &ctx(Os::Windows, Lang::En));
+        number(&mut menus, &AtomicU32::new(1));
+        assert!(item_with_accelerator(&menus, "CmdOrCtrl+P").is_some());
+        assert!(print_accelerator_uses_menu(TabKind::Docs));
+        assert!(print_accelerator_uses_menu(TabKind::Sheets));
+        assert!(!print_accelerator_uses_menu(TabKind::Hwp));
+        assert!(!print_accelerator_uses_menu(TabKind::Slides));
     }
 
     #[test]

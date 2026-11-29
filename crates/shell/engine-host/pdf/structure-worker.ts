@@ -1,8 +1,11 @@
 import { extractImages, extractStructure } from './structure'
-import { blankPages, pageFingerprints } from './pdfium-text'
+import { blankPages, pageFingerprints, warmPdfium } from './pdfium-text'
 import { sha256Hex } from '../../../../packages/pdf-structure/src/tree/hash'
 import type { OcrRecognition } from '../../../../packages/pdf2docx/src/ocr'
 
+interface Warmup {
+  type: 'warmup'
+}
 interface Request {
   operation: 'tree' | 'fingerprints' | 'blankPages' | 'images'
   bytes: ArrayBuffer
@@ -20,7 +23,7 @@ interface OcrReply {
 type Page = { widthPt: number; heightPt: number }
 
 const worker = self as unknown as {
-  onmessage: ((event: MessageEvent<Request | OcrReply>) => void) | null
+  onmessage: ((event: MessageEvent<Warmup | Request | OcrReply>) => void) | null
   postMessage(message: unknown, transfer?: Transferable[]): void
 }
 let nextOcr = 0
@@ -79,12 +82,18 @@ function transferables(value: unknown, buffers: Set<ArrayBuffer>, seen: Set<obje
 
 worker.onmessage = async (event) => {
   const data = event.data
+  if ('type' in data && data.type === 'warmup') {
+    void warmPdfium().catch(() => {})
+    return
+  }
   if ('type' in data && data.type === 'ocr-reply') {
     const settle = pendingOcr.get(data.requestId)
     pendingOcr.delete(data.requestId)
     settle?.(data)
     return
   }
+  nextOcr = 0
+  pendingOcr.clear()
   try {
     const request = data as Request
     const bytes = new Uint8Array(request.bytes)

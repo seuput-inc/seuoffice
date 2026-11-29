@@ -268,6 +268,14 @@ pub(crate) fn intercept_print_panel(shown: &Value) -> Option<Result<(), String>>
     Some(result)
 }
 
+/// What became of the print panel after its answer (`printClosed`: how it was closed) and how
+/// the print operation ended (`printDone`), so a run tells its Cancel button from a forced close.
+/// Nothing is logged without `--e2e`.
+#[cfg(target_os = "macos")]
+pub(crate) fn log_print(entry: &Value) {
+    log(entry);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,7 @@ use shell_contract::runtime::Thread;
 use tauri::Window;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::Ime::{
     IME_CMODE_HANGUL, IME_CONVERSION_MODE, IME_SENTENCE_MODE, ImmGetContext,
     ImmGetConversionStatus, ImmReleaseContext,
@@ -36,9 +37,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SetCursorPos,
-    SetForegroundWindow, ShowWindow, WM_INPUTLANGCHANGEREQUEST,
+    BringWindowToTop, GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
+    WM_INPUTLANGCHANGEREQUEST,
 };
 use windows::core::w;
 
@@ -96,11 +98,59 @@ fn foreground_holder(hwnd: HWND) -> String {
         let mut class = [0u16; 256];
         let length = usize::try_from(GetClassNameW(holder, &mut class)).unwrap_or(0);
         let class = String::from_utf16_lossy(&class[..length.min(class.len())]);
+        let mut title = [0u16; 256];
+        let title_len = usize::try_from(GetWindowTextW(holder, &mut title)).unwrap_or(0);
+        let title = String::from_utf16_lossy(&title[..title_len.min(title.len())]);
         format!(
-            "the foreground window is {:#x} of class '{class}' in process {process} (this is \
-             process {own}, the app window {:#x} is visible: {visible})",
+            "the foreground window is {:#x} of class '{class}' title '{title}' in process \
+             {process} (this is process {own}, the app window {:#x} is visible: {visible})",
             holder.0 as usize, hwnd.0 as usize
         )
+    }
+}
+
+/// Distinct non-zero threads to attach to `fg_tid` so `SetForegroundWindow` can reclaim
+/// foreground when another process's window (e.g. a transient `#32770` dialog) holds the lock.
+fn foreground_attach_threads(
+    cur_tid: u32,
+    win_tid: u32,
+    fg_tid: u32,
+) -> (Option<u32>, Option<u32>) {
+    if fg_tid == 0 {
+        return (None, None);
+    }
+    let cur = (cur_tid != 0 && cur_tid != fg_tid).then_some(cur_tid);
+    let win = (win_tid != 0 && win_tid != fg_tid && win_tid != cur_tid).then_some(win_tid);
+    (cur, win)
+}
+
+/// Attaches to the current foreground window's input queue briefly, raises `hwnd`, asks Windows
+/// for foreground activation, and detaches again.
+fn attach_and_activate(hwnd: HWND) {
+    // SAFETY: reads thread ids of valid/current windows and pairs every successful
+    // `AttachThreadInput(..., true)` with a matching detach call.
+    unsafe {
+        let holder = GetForegroundWindow();
+        let fg_tid = if holder.is_invalid() {
+            0
+        } else {
+            GetWindowThreadProcessId(holder, None)
+        };
+        let cur_tid = GetCurrentThreadId();
+        let win_tid = GetWindowThreadProcessId(hwnd, None);
+        let (attach_cur, attach_win) = foreground_attach_threads(cur_tid, win_tid, fg_tid);
+        let attached_cur =
+            attach_cur.is_some_and(|tid| AttachThreadInput(tid, fg_tid, true).as_bool());
+        let attached_win =
+            attach_win.is_some_and(|tid| AttachThreadInput(tid, fg_tid, true).as_bool());
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if let Some(tid) = attach_win.filter(|_| attached_win) {
+            let _ = AttachThreadInput(tid, fg_tid, false);
+        }
+        if let Some(tid) = attach_cur.filter(|_| attached_cur) {
+            let _ = AttachThreadInput(tid, fg_tid, false);
+        }
     }
 }
 
@@ -123,10 +173,15 @@ fn foreground(hwnd: HWND) -> Result<(), String> {
                 true
             } else {
                 let _ = SetForegroundWindow(hwnd);
-                false
+                GetForegroundWindow() == hwnd
             }
         };
         if done {
+            return Ok(());
+        }
+        attach_and_activate(hwnd);
+        // SAFETY: reads the foreground window handle.
+        if unsafe { GetForegroundWindow() == hwnd } {
             return Ok(());
         }
         if Instant::now() >= end {
@@ -617,5 +672,13 @@ mod tests {
         let first = unsafe { inputs[0].Anonymous.ki };
         assert_eq!(first.wScan, 0xd55c);
         assert_eq!(first.wVk.0, 0);
+    }
+
+    #[test]
+    fn foreground_attach_threads_deduplicates_and_skips_zero_or_matching_threads() {
+        assert_eq!(foreground_attach_threads(10, 20, 0), (None, None));
+        assert_eq!(foreground_attach_threads(10, 20, 10), (None, Some(20)));
+        assert_eq!(foreground_attach_threads(10, 10, 30), (Some(10), None));
+        assert_eq!(foreground_attach_threads(10, 20, 30), (Some(10), Some(20)));
     }
 }

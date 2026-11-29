@@ -28,7 +28,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { decodePng } from './probe-media.mjs'
-import { REPO_ROOT, engineText, independentText, pdfPageCount } from './e2e-disk.mjs'
+import { REPO_ROOT, engineText, independentText, ocrPdfText, pdfPageCount } from './e2e-disk.mjs'
 
 // ------------------------------------------------------------------------------------ the checks
 
@@ -46,18 +46,27 @@ const disk = (scenario, file, title, contains, extra) => ({
   ...extra,
 })
 /**
- * An export writes the PDF and the app opens it in a tab of its own. The scenario waits for that
- * tab after `exportPdf`, then reads the active page: `export-status` is its lines that speak of
- * a failed export (the editor's own page says so when the tab never came), `export-tab` its
- * address, which is the PDF viewer's when the tab is the active one.
+ * An export writes the PDF and, for editors whose main process calls `openGeneratedPath`, opens it
+ * in a tab of its own. `opensTab: false` covers mindmap and diagram, which write the PDF in place
+ * without opening a PDF tab in either the Electron or the Tauri shell.
  */
-const exported = (scenario, file, title, contains) => [
-  { scenario, kind: 'pdf', file, title: `${title}: a PDF of at least one page`, minPages: 1 },
+const exported = (scenario, file, title, contains, { opensTab = true, minPages = 1 } = {}) => [
+  {
+    scenario,
+    kind: 'pdf',
+    file,
+    title: `${title}: a PDF of at least ${minPages === 1 ? 'one page' : `${minPages} pages`}`,
+    minPages,
+  },
   { scenario, kind: 'pdfText', file, title: `${title}: the PDF carries the text`, contains },
   query(scenario, 'export-status', `${title}: no page reports a failed export`, { equals: '' }),
-  query(scenario, 'export-tab', `${title}: the PDF opens in a tab of its own`, {
-    contains: 'genoffice-app-pdf',
-  }),
+  ...(opensTab
+    ? [
+        query(scenario, 'export-tab', `${title}: the PDF opens in a tab of its own`, {
+          contains: 'genoffice-app-pdf',
+        }),
+      ]
+    : []),
 ]
 const screenshot = (scenario, name, title) => ({ scenario, kind: 'screenshot', name, title })
 const reopen = (scenario, as, contains, title = 'the editor shows the text after reopen') =>
@@ -175,6 +184,7 @@ export const CHECKS = [
     file: 'docs-printed.pdf',
     title: 'the printed PDF carries the text',
     contains: 'SEU-E2E-print',
+    ocrFallback: true,
   },
 
   typed('sheets-edit', 'sheets-before', 'SEU-E2E-sheets'),
@@ -208,6 +218,9 @@ export const CHECKS = [
     'SEU-E2E-PASTE-CELL',
   ),
 
+  query('sheets-big', 'prep-goto-settled', 'the 50000-row workbook selection reaches J50000', {
+    equals: true,
+  }),
   typed('sheets-big', 'big-before', 'SEU-E2E-big'),
   reopen(
     'sheets-big',
@@ -299,6 +312,36 @@ export const CHECKS = [
   disk('hwpx-edit', 'hwpx.hwpx', 'the saved .hwpx section holds the text', 'SEU-E2E-hwpx'),
   ...exported('hwpx-edit', 'hwpx-export.pdf', 'hwpx export', 'SEU-E2E-hwpx'),
 
+  query('hwpx-pages', 'prep-caret', 'the multi-page HWPX document accepts caret placement', {
+    equals: true,
+  }),
+  query('hwpx-pages', 'hwp-before', 'the HWP editor finds the typed text in the multi-page HWPX', {
+    path: 'count',
+    min: 1,
+  }),
+  query(
+    'hwpx-pages',
+    'hwp-after',
+    'the HWP editor finds the text after reopen of the multi-page HWPX',
+    {
+      path: 'count',
+      min: 1,
+    },
+  ),
+  disk(
+    'hwpx-pages',
+    'hwpx-pages.hwpx',
+    'the saved multi-page .hwpx section holds the text',
+    'SEUE2Ehwpxpages',
+  ),
+  ...exported(
+    'hwpx-pages',
+    'hwpx-pages-export.pdf',
+    'hwpx page-number export',
+    ['SEUE2Ehwpxpages', 'Preface', '- 2 -', '- 4 -', 'Chapter one', '- 1 -'],
+    { minPages: 6 },
+  ),
+
   typed('markdown-edit', 'markdown-before', 'SEU-E2E-markdown'),
   reopen('markdown-edit', 'markdown-after', 'SEU-E2E-markdown'),
   disk('markdown-edit', 'markdown.md', 'the saved .md holds the text', 'SEU-E2E-markdown'),
@@ -314,7 +357,9 @@ export const CHECKS = [
   typed('mindmap-edit', 'mindmap-before', 'SEU-E2E-mindmap'),
   reopen('mindmap-edit', 'mindmap-after', 'SEU-E2E-mindmap'),
   disk('mindmap-edit', 'mindmap.xmind', 'the saved .xmind holds the topic', 'SEU-E2E-mindmap'),
-  ...exported('mindmap-edit', 'mindmap-export.pdf', 'mindmap export', 'SEU-E2E-mindmap'),
+  ...exported('mindmap-edit', 'mindmap-export.pdf', 'mindmap export', 'SEU-E2E-mindmap', {
+    opensTab: false,
+  }),
 
   // the draw.io editor is a cross-origin frame: the page asks it for its XML by draw.io's
   // own embed export message, which the diagram app uses too
@@ -325,7 +370,9 @@ export const CHECKS = [
     'the diagram editor holds the label after reopen',
   ),
   disk('diagram-edit', 'diagram.drawio', 'the saved .drawio holds the label', 'SEU-E2E-diagram'),
-  ...exported('diagram-edit', 'diagram-export.pdf', 'diagram export', 'SEU-E2E-diagram'),
+  ...exported('diagram-edit', 'diagram-export.pdf', 'diagram export', 'SEU-E2E-diagram', {
+    opensTab: false,
+  }),
   screenshot('diagram-edit', 'diagram-after', 'the window shows the diagram'),
 
   typed('epub-edit', 'epub-before', 'SEU-E2E-epub'),
@@ -378,6 +425,7 @@ export const realIo = {
   list: (dir) => fs.readdirSync(dir),
   independentText,
   engineText,
+  ocrPdfText,
   pdfPageCount,
   decodePng,
 }
@@ -580,24 +628,47 @@ async function evalPdfText(run, check, io) {
     return unverified(
       `no text could be read from ${check.file}: ${clip(parsed.error ?? 'unknown', 160)}`,
     )
-  const text = nfc(parsed.text)
-  const needle = nfc(check.contains)
-  if (text.includes(needle)) return pass(`${check.file} text contains ${around(text, needle)}`)
+  let text = nfc(parsed.text)
+  let source = 'text'
+  if (text.trim() === '' && check.ocrFallback && typeof io.ocrPdfText === 'function') {
+    const recognized = await io.ocrPdfText(file)
+    if (recognized.ok && nfc(recognized.text).trim() !== '') {
+      text = nfc(recognized.text)
+      source = 'OCR text'
+    }
+  }
   // A printed page wraps a long line where it likes, also inside the text (a slide title
   // breaks after a hyphen): the text is on the page, across two lines. Only line breaks are
   // taken out; a blank inside a line still makes it another text.
   const unwrapped = text.replace(/[ \t]*\r?\n[ \t]*/g, '')
-  if (unwrapped.includes(needle))
-    return pass(
-      `${check.file} text contains ${around(unwrapped, needle)}, wrapped over a line break on the page`,
+  const ocrCompact = source === 'OCR text' ? compact(text) : null
+  const needles = Array.isArray(check.contains) ? check.contains : [check.contains]
+  for (const raw of needles) {
+    const needle = nfc(raw)
+    if (
+      text.includes(needle) ||
+      unwrapped.includes(needle) ||
+      (ocrCompact !== null && ocrCompact.includes(compact(needle)))
     )
-  return text.trim() === ''
-    ? unverified(
-        `${check.file} has no extractable text (fonts without a text map, or an image-only print)`,
-      )
-    : fail(
-        `${check.file} text lacks ${JSON.stringify(check.contains)}: ${clip(text.replace(/\s+/g, ' '))}`,
-      )
+      continue
+    return text.trim() === ''
+      ? unverified(
+          `${check.file} has no extractable text (fonts without a text map, or an image-only print)`,
+        )
+      : fail(
+          `${check.file} ${source} lacks ${JSON.stringify(raw)}: ${clip(text.replace(/\s+/g, ' '))}`,
+        )
+  }
+  const primary = nfc(needles[0])
+  if (text.includes(primary))
+    return pass(`${check.file} ${source} contains ${around(text, primary)}`)
+  if (unwrapped.includes(primary))
+    return pass(
+      `${check.file} ${source} contains ${around(unwrapped, primary)}, wrapped over a line break on the page`,
+    )
+  return pass(
+    `${check.file} ${source} contains ${around(ocrCompact, compact(primary))} (OCR whitespace normalized)`,
+  )
 }
 
 function evalScreenshot(run, check, io) {
@@ -644,16 +715,28 @@ function evalStepMs(run, check) {
 /** Whitespace does not count: the two sides lay the same words out in their own lines. */
 const compact = (text) => nfc(text).replace(/\s+/g, '')
 
-/** The print panel the macOS shell showed, as its e2e hook logged it to e2e-dialogs.jsonl. */
+/**
+ * The print panel the macOS shell showed, as its e2e hook logged it to e2e-dialogs.jsonl: the
+ * sheet attached, answered `cancel`, closed by its own Cancel button (`printClosed`; a forced
+ * `endSheet` is only cleanup), and the print operation ended without printing (`printDone`).
+ */
 function evalPrintPanel(run, io) {
   const file = path.join(run.outDir, 'e2e-dialogs.jsonl')
   if (!io.exists(file)) return fail('no e2e-dialogs.jsonl: the print panel was never reached')
-  const entry = parseJsonl(io.readText(file)).records.find((record) => record.dialog === 'print')
+  const { records } = parseJsonl(io.readText(file))
+  const entry = records.find((record) => record.dialog === 'print')
   if (!entry) return fail('the dialog log has no print panel: the print never reached the shell')
   if (!entry.shown?.sheet) return fail(`no sheet was attached to the window: ${asText(entry)}`)
   if (entry.error) return fail(`the panel's answer did not fit: ${entry.error}`)
   if (entry.answer !== 'cancel') return fail(`the panel was not answered: ${asText(entry)}`)
-  return pass(`${entry.shown.sheet} "${entry.shown.title ?? ''}" shown and cancelled`)
+  const closed = records.find((record) => record.dialog === 'printClosed')
+  if (closed?.via !== 'cancelButton')
+    return fail(`the panel's Cancel button did not close it: ${asText(closed ?? 'no printClosed')}`)
+  const done = records.find((record) => record.dialog === 'printDone')
+  if (done?.printed !== false)
+    return fail(`the print did not end cancelled: ${asText(done ?? 'no printDone')}`)
+  const sheet = `${entry.shown.sheet} "${entry.shown.title ?? ''}"`
+  return pass(`${sheet} shown, closed by its Cancel button, the print ended unprinted`)
 }
 
 /**

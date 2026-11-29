@@ -186,6 +186,7 @@ pub(super) enum Step {
     },
     ExportPdf {
         path: PathBuf,
+        confirm_selector: Option<String>,
         timeout_ms: u64,
     },
     /// The active editor is asked for a Save As the shell owns; its save dialog takes `path`
@@ -425,6 +426,7 @@ fn parse_step(raw: &Value, env: Env<'_>) -> Result<Step, String> {
         },
         "exportPdf" => Step::ExportPdf {
             path: fields.absolute_path("path")?,
+            confirm_selector: fields.optional("confirmSelector")?,
             timeout_ms: fields.millis("timeoutMs", DEFAULT_EXPORT_TIMEOUT_MS)?,
         },
         "saveAsOwned" => Step::SaveAsOwned {
@@ -482,7 +484,7 @@ mod tests {
                 {"op":"clipboard","text":"t","html":"<b>t</b>"},
                 {"op":"query","js":"1+1","as":"prep-sum"},
                 {"op":"dialog","answer":"dontSave"},
-                {"op":"exportPdf","path":"${WORK}/out.pdf"},
+                {"op":"exportPdf","path":"${WORK}/out.pdf","confirmSelector":".dg-primary"},
                 {"op":"saveAsOwned","path":"${WORK}/copy.pdf","timeoutMs":90000},
                 {"op":"screenshot","name":"shot1"},
                 {"op":"wait","ms":250}
@@ -527,6 +529,14 @@ mod tests {
         assert_eq!(scenario.steps[8].op(), "dialog");
         assert_eq!(scenario.steps[7].name(), Some("prep-sum"));
         assert_eq!(scenario.steps[0].name(), None);
+        assert_eq!(
+            scenario.steps[9],
+            Step::ExportPdf {
+                path: PathBuf::from(format!("{}/out.pdf", work())),
+                confirm_selector: Some(".dg-primary".into()),
+                timeout_ms: DEFAULT_EXPORT_TIMEOUT_MS,
+            }
+        );
         assert_eq!(
             scenario.steps[10],
             Step::SaveAsOwned {

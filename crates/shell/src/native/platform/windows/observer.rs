@@ -443,6 +443,11 @@ impl Observe for Platform {
                 let handled = close && crate::host::menu::run_close_accelerator();
                 crate::trace::trace!("accel", "W pressed: Ctrl alone {close}, handled {handled}");
                 handled
+            } else if key == u32::from(b'P') {
+                let print = held() == CTRL;
+                let handled = print && crate::host::menu::run_print_accelerator();
+                crate::trace::trace!("accel", "P pressed: Ctrl alone {print}, handled {handled}");
+                handled
             } else {
                 return Ok(());
             };
