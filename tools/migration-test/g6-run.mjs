@@ -11,6 +11,15 @@ import { suffixFeed } from './g6-feed.mjs'
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'))
 const json = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + '\n')
 const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const FAULTS = new Set(['none', 'kill-installer', 'block-start', 'lock-file'])
+const OPTIONAL_SECTION1_FLAGS = [
+  'localStorageImport',
+  'settings',
+  'aiKey',
+  'projectChat',
+  'recovery',
+  'recoveryListObserved',
+]
 
 export function targets(env) {
   const [bridgeRun, bridgeVersion, bridgeSha, ...extra] = (env.G6_BRIDGE ?? '').split(':')
@@ -35,11 +44,16 @@ export function targets(env) {
   return result
 }
 
-export function initialReport(platform, channel) {
+export function initialReport(platform, channel, fault = 'none') {
+  if (!FAULTS.has(fault)) throw Error(`Unknown fault ${fault}`)
+  if (fault !== 'none' && platform !== 'win32') {
+    throw Error('Loopback installer rollback faults are supported on Windows only')
+  }
   return {
     schema: 'seuoffice-g6-loopback/v1',
     platform,
     channel,
+    ...(fault !== 'none' ? { fault } : {}),
     promotable: false,
     g6: 'BLOCKED',
     preparation: 'NOT_RUN',
@@ -66,7 +80,7 @@ export function recordArrival(report, plan, evidence, observed, stats) {
     evidence.version !== plan[hop.to].version ||
     !observed(hop.to) ||
     evidence.recent !== true ||
-    (evidence.localStorageImport !== undefined && evidence.localStorageImport !== true) ||
+    OPTIONAL_SECTION1_FLAGS.some((k) => evidence[k] !== undefined && evidence[k] !== true) ||
     typeof evidence.profile !== 'string' ||
     !evidence.profile ||
     !/^[a-f0-9]{64}$/.test(evidence.document)
@@ -78,22 +92,64 @@ export function recordArrival(report, plan, evidence, observed, stats) {
     (previous.profile !== evidence.profile || previous.document !== evidence.document)
   )
     throw Error('Profile or document changed')
+  const section1 = Object.fromEntries(
+    OPTIONAL_SECTION1_FLAGS.filter((k) => evidence[k] === true).map((k) => [k, true]),
+  )
   Object.assign(hop, {
     status: 'PASSED',
     version: evidence.version,
     profile: evidence.profile,
     document: evidence.document,
     recent: true,
-    ...(evidence.localStorageImport === true ? { localStorageImport: true } : {}),
+    ...section1,
     ...(stats ? { download: stats(hop.to) } : {}),
   })
   if (hop.to === 'first') report.hops[2].status = 'RUNNING'
 }
 
+export function recordRollback(report, plan, evidence, observed) {
+  const hop = report.hops.find((h) => h.status === 'RUNNING')
+  if (
+    !hop ||
+    hop.to !== 'first' ||
+    !report.fault ||
+    report.fault === 'none' ||
+    evidence.stage !== 'first' ||
+    evidence.fault !== report.fault ||
+    evidence.rolledBackTo !== plan.bridge.version ||
+    !observed('first') ||
+    evidence.recent !== true ||
+    evidence.settings !== true ||
+    evidence.aiKey !== true ||
+    evidence.projectChat !== true ||
+    evidence.recovery !== true ||
+    typeof evidence.profile !== 'string' ||
+    !evidence.profile ||
+    !/^[a-f0-9]{64}$/.test(evidence.document)
+  ) {
+    throw Error('Missing or invalid rollback evidence')
+  }
+  Object.assign(hop, {
+    status: 'PASSED',
+    fault: evidence.fault,
+    rolledBackTo: evidence.rolledBackTo,
+    profile: evidence.profile,
+    document: evidence.document,
+    recent: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+  })
+  report.hops[2].status = 'SKIPPED'
+  report.hops[2].reason = `Skipped after verified ${evidence.fault} rollback to ${evidence.rolledBackTo}`
+}
+
 async function main(action) {
   const e = process.env,
     platform = process.platform,
-    channel = e.G6_CHANNEL
+    channel = e.G6_CHANNEL,
+    fault = e.G6_FAULT || 'none'
   if (
     e.GITHUB_ACTIONS !== 'true' ||
     e.RUNNER_ENVIRONMENT !== 'github-hosted' ||
@@ -102,13 +158,15 @@ async function main(action) {
     e.GITHUB_REF !== 'refs/heads/integration/tauri-first-candidate' ||
     !e.RUNNER_TEMP ||
     !['win32', 'darwin'].includes(platform) ||
-    !['latest', 'stable'].includes(channel)
+    !['latest', 'stable'].includes(channel) ||
+    !FAULTS.has(fault) ||
+    (fault !== 'none' && platform !== 'win32')
   )
     throw Error('Requires a disposable hosted candidate-branch dispatch')
   const root = join(e.RUNNER_TEMP, 'g6-qa'),
     output = join(e.RUNNER_TEMP, 'g6-result.json'),
     planPath = join(root, 'plan.json')
-  let report = initialReport(platform, channel)
+  let report = initialReport(platform, channel, fault)
   try {
     if (action === 'prepare') {
       json(output, report)
@@ -218,7 +276,13 @@ async function main(action) {
           mac ? '/bin/bash' : 'pwsh',
           mac ? [script] : ['-NoProfile', '-NonInteractive', '-File', script],
           {
-            env: { ...e, G6_PLAN: planPath, G6_OUT: out, G6_FEED_CONTROL: control },
+            env: {
+              ...e,
+              G6_PLAN: planPath,
+              G6_OUT: out,
+              G6_FEED_CONTROL: control,
+              G6_FAULT: fault,
+            },
             stdio: ['ignore', 'pipe', 'inherit'],
           },
         )
@@ -228,6 +292,16 @@ async function main(action) {
         for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
           if (line.startsWith('G6_BLOCKED ')) {
             blockedReason = line.slice(11, 251)
+            continue
+          }
+          if (line.startsWith('G6_FAULT_EVENT ')) {
+            try {
+              recordRollback(report, plan, JSON.parse(line.slice(15)), feed.observed)
+              json(output, report)
+            } catch (err) {
+              invalid = err
+              child.kill()
+            }
             continue
           }
           if (!line.startsWith('G6_EVENT ')) {
@@ -248,8 +322,12 @@ async function main(action) {
           report.execution = 'BLOCKED'
           throw Error(blockedReason || 'OS driver could not observe the update')
         }
-        if (code !== 0 || report.hops[2].status !== 'PASSED')
-          throw Error(`OS driver did not verify both updates (exit ${code})`)
+        const done =
+          fault === 'none'
+            ? report.hops[2].status === 'PASSED'
+            : report.hops[1].status === 'PASSED' && report.hops[2].status === 'SKIPPED'
+        if (code !== 0 || !done)
+          throw Error(`OS driver did not verify the expected migration path (exit ${code})`)
         report.execution = 'PASSED'
       } finally {
         feed.server.closeAllConnections()

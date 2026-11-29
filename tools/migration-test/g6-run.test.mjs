@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { suffixFeed } from './g6-feed.mjs'
-import { initialReport, recordArrival, targets } from './g6-run.mjs'
+import { initialReport, recordArrival, recordRollback, targets } from './g6-run.mjs'
 
 const sha = '1'.repeat(40)
 const pins = {
@@ -157,13 +157,52 @@ test('next stage serves previous blockmap for differential download and tracks r
     version: '1.0.1',
     recent: true,
     localStorageImport: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
     document: 'a'.repeat(64),
     profile: 'C:\\profile',
   }
   assert.throws(() =>
     recordArrival(result, plan, { ...baseArrival, localStorageImport: false }, feed.observed),
   )
+  assert.throws(() => recordArrival(result, plan, { ...baseArrival, aiKey: false }, feed.observed))
   recordArrival(result, plan, baseArrival, feed.observed, feed.stats)
   assert.equal(result.hops[2].localStorageImport, true)
+  assert.equal(result.hops[2].settings, true)
+  assert.equal(result.hops[2].aiKey, true)
+  assert.equal(result.hops[2].projectChat, true)
+  assert.equal(result.hops[2].recovery, true)
   assert.deepEqual(result.hops[2].download, feed.stats('next'))
+})
+
+test('recordRollback verifies Windows NSIS fault recovery back to the bridge version and rejects mismatches', (t) => {
+  const plan = feeds(t)
+  plan.bridge = { version: '0.12.62', installer: 'bridge.exe' }
+  const report = initialReport('win32', 'latest', 'lock-file')
+  assert.equal(report.fault, 'lock-file')
+  report.hops[1].status = 'RUNNING'
+  const observed = (stage) => stage === 'first'
+  const evidence = {
+    stage: 'first',
+    fault: 'lock-file',
+    rolledBackTo: '0.12.62',
+    profile: 'C:\\profile',
+    document: 'b'.repeat(64),
+    recent: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+  }
+  assert.throws(() =>
+    recordRollback(report, plan, { ...evidence, rolledBackTo: '1.0.0' }, observed),
+  )
+  assert.throws(() => recordRollback(report, plan, { ...evidence, recovery: false }, observed))
+  recordRollback(report, plan, evidence, observed)
+  assert.equal(report.hops[1].status, 'PASSED')
+  assert.equal(report.hops[1].fault, 'lock-file')
+  assert.equal(report.hops[1].rolledBackTo, '0.12.62')
+  assert.equal(report.hops[2].status, 'SKIPPED')
 })

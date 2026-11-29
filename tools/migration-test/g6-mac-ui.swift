@@ -130,12 +130,21 @@ if args[1] == "update" {
     }
 } else {
     let doc = args[3], version = args[4]
-    var closedDocument = false, skippedWelcome = false, minimizedCard = false
+    var closedDocument = false, skippedWelcome = false, minimizedCard = false, handledRecovery = false
     until(90, "the synthetic file row in Home > Recent") {
         if !minimizedCard, let card = updateCard(), let later = named([card], button, ["Minimize", "최소화"]) {
             press(later, "Minimize update"); minimizedCard = true; return false
         }
         let roots = windows()
+        if args[1] == "arrival", !handledRecovery,
+           let recovery = named(roots, ["AXGroup", "AXSheet", "AXDialog"], ["Documents with unsaved content", "저장하지 않은 내용이 남아 있는 문서"]) {
+            guard named([recovery], text, ["G6 Migration Recovery"]) != nil else {
+                stop("launch recovery list omitted the seeded G6 recovery copy")
+            }
+            if let later = named([recovery], button, ["Decide later", "나중에 정하기"]) {
+                press(later, "Decide later on recovery list"); handledRecovery = true; return false
+            }
+        }
         if !skippedWelcome, named(roots, text, ["Welcome to SeuOffice", "SeuOffice에 오신 것을 환영합니다"]) != nil,
            let skip = named(roots, button, ["Skip", "건너뛰기"]) {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
