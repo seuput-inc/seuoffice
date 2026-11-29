@@ -145,6 +145,9 @@ jobs:
       - name: Tauri CLI
         working-directory: crates/shell
         run: npm install --no-audit --no-fund
+      - name: Configure vendored OpenSSL perl (Windows)
+        if: matrix.platform == 'win'
+        run: echo 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >> "$GITHUB_ENV"
       - name: Package both channels
         working-directory: crates/shell
         env:
