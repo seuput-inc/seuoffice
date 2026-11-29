@@ -155,9 +155,9 @@ jobs:
           NEXT_VERSION: ${{ inputs.next_version }}
         run: |
           set -euo pipefail
-          feed_config=../../.bundle-definition/apps/shell/update-repository.json
-          feed_owner=$(jq -er .owner "$feed_config")
-          feed_repo=$(jq -er .repo "$feed_config")
+          # Decision 0042: publish Tauri releases directly on seuput-inc/seuoffice.
+          feed_owner=seuput-inc
+          feed_repo=seuoffice
           verify_update_feed() {
             local expected
             if [[ "$BUNDLE_MODE" == loopback ]]; then

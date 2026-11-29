@@ -1,4 +1,5 @@
-// The Tauri release feed uses the electron-updater format on its own repository.
+// The Tauri release feed uses the electron-updater format directly on seuput-inc/seuoffice
+// (decision 0042, superseding decision 0039).
 //
 //   node crates/shell/bundle/release-feed.mjs app-update [--mode loopback]
 //     before `tauri build`: bundle/out/app-update.yml, which the bundle
@@ -23,7 +24,9 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import updateRepository from '../../../apps/shell/update-repository.json' with { type: 'json' }
+
+// Decision 0042: publish Tauri releases directly on seuput-inc/seuoffice.
+const RELEASE_REPOSITORY = { owner: 'seuput-inc', repo: 'seuoffice' }
 
 const here = dirname(fileURLToPath(import.meta.url))
 const channel = process.env.SEUOFFICE_UPDATE_CHANNEL || 'latest'
@@ -48,7 +51,7 @@ if (command === 'app-update') {
   const provider =
     values.mode === 'loopback'
       ? 'provider: generic\nurl: http://127.0.0.1:8765/'
-      : `owner: ${updateRepository.owner}\nrepo: ${updateRepository.repo}\nprovider: github`
+      : `owner: ${RELEASE_REPOSITORY.owner}\nrepo: ${RELEASE_REPOSITORY.repo}\nprovider: github`
   writeFileSync(
     join(out, 'app-update.yml'),
     `${provider}\nchannel: ${channel}\nupdaterCacheDirName: seuoffice-updater\n`,

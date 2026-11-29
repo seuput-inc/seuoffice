@@ -43,12 +43,7 @@ test('packaging writes only the requested feed; a new release build removes the 
   const root = scratch(t)
   const script = join(root, 'crates/shell/bundle/release-feed.mjs')
   mkdirSync(dirname(script), { recursive: true })
-  mkdirSync(join(root, 'apps/shell'), { recursive: true })
   copyFileSync(new URL('release-feed.mjs', bundle), script)
-  copyFileSync(
-    new URL('../../../apps/shell/update-repository.json', bundle),
-    join(root, 'apps/shell/update-repository.json'),
-  )
   for (const channel of ['latest', 'stable']) {
     const env = { SEUOFFICE_UPDATE_CHANNEL: channel }
     const output = () => readFileSync(join(dirname(script), 'out/app-update.yml'), 'utf8')
@@ -58,8 +53,11 @@ test('packaging writes only the requested feed; a new release build removes the 
       `provider: generic\nurl: http://127.0.0.1:8765/\nchannel: ${channel}\nupdaterCacheDirName: seuoffice-updater\n`,
     )
     ok(run([script, 'app-update'], env))
-    assert.match(output(), /provider: github\n/)
-    assert.doesNotMatch(output(), /127\.0\.0\.1|provider: generic/)
+    assert.equal(
+      output(),
+      `owner: seuput-inc\nrepo: seuoffice\nprovider: github\nchannel: ${channel}\nupdaterCacheDirName: seuoffice-updater\n`,
+    )
+    assert.doesNotMatch(output(), /127\.0\.0\.1|provider: generic|seuoffice-tauri-releases/)
   }
   assert.notEqual(run([script, 'app-update', '--mode', 'https://example.invalid']).status, 0)
 })
