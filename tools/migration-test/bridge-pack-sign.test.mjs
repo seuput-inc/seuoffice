@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm'
 
 const shell = resolve(import.meta.dirname, '../../apps/shell')
 const require = createRequire(join(shell, 'electron-builder.cjs'))
+const updateRepository = JSON.parse(readFileSync(join(shell, 'update-repository.json'), 'utf8'))
 
 function releaseConfig(platform, env, signAsync, seam) {
   function load(file) {
@@ -108,7 +109,7 @@ for (const platform of ['darwin', 'win32']) {
       const release = releaseConfig(platform, env)
       assert.equal(release.extraMetadata.seuofficeBuildProfile, undefined)
       assert.deepEqual(JSON.parse(JSON.stringify(release.publish)), [
-        { provider: 'github', owner: 'seuput-inc', repo: 'seuoffice-tauri-releases', channel },
+        { provider: 'github', ...updateRepository, channel },
       ])
     })
   }

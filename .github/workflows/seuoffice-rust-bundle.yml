@@ -145,6 +145,9 @@ jobs:
       - name: Tauri CLI
         working-directory: crates/shell
         run: npm install --no-audit --no-fund
+      - name: Configure vendored OpenSSL perl (Windows)
+        if: matrix.platform == 'win'
+        run: echo 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >> "$GITHUB_ENV"
       - name: Package both channels
         working-directory: crates/shell
         env:
@@ -152,9 +155,9 @@ jobs:
           NEXT_VERSION: ${{ inputs.next_version }}
         run: |
           set -euo pipefail
-          feed_config=../../.bundle-definition/apps/shell/update-repository.json
-          feed_owner=$(jq -er .owner "$feed_config")
-          feed_repo=$(jq -er .repo "$feed_config")
+          # Decision 0042: publish Tauri releases directly on seuput-inc/seuoffice.
+          feed_owner=seuput-inc
+          feed_repo=seuoffice
           verify_update_feed() {
             local expected
             if [[ "$BUNDLE_MODE" == loopback ]]; then
@@ -183,9 +186,12 @@ jobs:
                 throw "BLOCKED: default SeuOffice profile already exists"
               }
               $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall"
-              $old = @(Get-ChildItem -LiteralPath $root -ErrorAction Stop | Where-Object {
-                $_.PSChildName -ine "SeuOffice" -and (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction Stop).DisplayName -like "SeuOffice*"
-              })
+              $old = @()
+              if (Test-Path -LiteralPath $root) {
+                $old = @(Get-ChildItem -LiteralPath $root -ErrorAction Stop | Where-Object {
+                  $_.PSChildName -ine "SeuOffice" -and $_.GetValue("DisplayName", "") -like "SeuOffice*"
+                })
+              }
               if ($old.Count -ne 0) { throw "BLOCKED: existing Electron installation may be taken over" }
               if ($env:PREFLIGHT_FIRST -eq "true") {
                 $receipt = [ordered]@{ path = (Join-Path $roaming "seuoffice"); initiallyAbsent = $true; runner = "github-hosted"; runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT } | ConvertTo-Json
@@ -229,7 +235,7 @@ jobs:
                 verify_update_feed "$resources/app-update.yml"
                 bash ../../.bundle-definition/crates/shell/ci/replay-guard.sh absent "$install/SeuOffice.exe"
                 for file in "$installer" "$install/SeuOffice.exe" "$resources/native/xlsx-sidecar.exe"; do
-                  status=$(FILE_TO_VERIFY="$file" powershell -NoProfile -Command '(Get-AuthenticodeSignature -LiteralPath $env:FILE_TO_VERIFY).Status' | tr -d '\r')
+                  status=$(FILE_TO_VERIFY="$(cygpath -w "$file")" powershell -NoProfile -Command '(Get-AuthenticodeSignature -LiteralPath $env:FILE_TO_VERIFY).Status' | tr -d '\r')
                   [ "$status" = NotSigned ] || { echo "::error::unexpected signature status $status"; exit 1; }
                 done
                 node ../../.bundle-definition/crates/shell/bundle/smoke-cli.mjs "$resources" "$RUNNER_TEMP/smoke-$v-$channel" "$v"

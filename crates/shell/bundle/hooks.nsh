@@ -32,6 +32,7 @@
 ; %APPDATA%\seuoffice (userData) is never touched here.
 
 !define SEUOFFICE_UNINSTALL_ROOT "Software\Microsoft\Windows\CurrentVersion\Uninstall"
+!define SEUOFFICE_UNINSTALL_KEY "${SEUOFFICE_UNINSTALL_ROOT}\${PRODUCTNAME}"
 !define SEUOFFICE_CAPABILITIES_KEY "Software\seuoffice\Capabilities"
 !define SEUOFFICE_RUNONCE "Software\Microsoft\Windows\CurrentVersion\RunOnce"
 !define SEUOFFICE_RESTORE_VALUE "SeuOfficeRestorePrevious"
@@ -42,6 +43,7 @@
 !define SEUOFFICE_PATH_MAX 7900
 ; RunOnce takes 260 characters at most: the entry runs this script
 !define SEUOFFICE_RESTORE_SCRIPT "$LOCALAPPDATA\seuoffice-restore-previous.cmd"
+!define SEUOFFICE_UNINSTALL_BACKUP "$LOCALAPPDATA\seuoffice-uninstall-previous.reg"
 ; the updater's cache (app-update.yml's updaterCacheDirName): the next update
 ; copies the blocks it already has from the installer kept here
 !define SEUOFFICE_UPDATER_CACHE "$LOCALAPPDATA\seuoffice-updater"
@@ -59,6 +61,7 @@ SetCompress auto
 
 Var SeuOfficeOldKey
 Var SeuOfficePrevious
+Var SeuOfficeHadUninstall
 
 ; ---- the Electron install and the previous version ----
 
@@ -134,6 +137,8 @@ Var SeuOfficePrevious
   ; Fail closed: when it cannot be set aside whole, nothing new is written and
   ; the installed version stays as it is (a locked file, an antivirus scan).
   StrCpy $SeuOfficePrevious ""
+  StrCpy $SeuOfficeHadUninstall "0"
+  Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     ; the installer's own working folder is inside $INSTDIR (SetOutPath): leave it
     SetOutPath $TEMP
@@ -142,7 +147,22 @@ Var SeuOfficePrevious
     ${If} ${FileExists} "$INSTDIR.previous\*.*"
       !insertmacro SeuOfficeKeepInstalled "$INSTDIR.previous is in use and could not be removed."
     ${EndIf}
-    ; a killed install puts the previous folder back at the next sign-in;
+    ; Preserve any existing Tauri Uninstall key so Tauri->Tauri rollback restores it
+    ReadRegStr $0 HKCU "${SEUOFFICE_UNINSTALL_KEY}" "UninstallString"
+    ${If} $0 == ""
+      ReadRegStr $0 HKCU "${SEUOFFICE_UNINSTALL_KEY}" "DisplayVersion"
+    ${EndIf}
+    ${If} $0 != ""
+      nsExec::Exec '"$SYSDIR\reg.exe" export "HKCU\${SEUOFFICE_UNINSTALL_KEY}" "${SEUOFFICE_UNINSTALL_BACKUP}" /y'
+      Pop $1
+      ${If} $1 != 0
+      ${OrIfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
+        Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+        !insertmacro SeuOfficeKeepInstalled "Previous uninstall registration could not be backed up."
+      ${EndIf}
+      StrCpy $SeuOfficeHadUninstall "1"
+    ${EndIf}
+    ; a killed install puts the previous folder and uninstall key back at the next sign-in;
     ; written first, so no moment exists without it
     FileOpen $6 "${SEUOFFICE_RESTORE_SCRIPT}" w
     FileWrite $6 '@echo off$\r$\n'
@@ -150,7 +170,10 @@ Var SeuOfficePrevious
     FileWrite $6 'if not exist "$INSTDIR.previous\${MAINBINARYNAME}.exe" goto done$\r$\n'
     FileWrite $6 'rmdir /s /q "$INSTDIR"$\r$\n'
     FileWrite $6 'move "$INSTDIR.previous" "$INSTDIR"$\r$\n'
+    FileWrite $6 '"$SYSDIR\reg.exe" delete "HKCU\${SEUOFFICE_UNINSTALL_KEY}" /f >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" "$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 ':done$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}"$\r$\n'
     FileWrite $6 'del "%~f0"$\r$\n'
     FileClose $6
     WriteRegStr HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}" \
@@ -161,6 +184,7 @@ Var SeuOfficePrevious
     ${OrIfNot} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
       DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
       Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
       !insertmacro SeuOfficeKeepInstalled "A file of the installed version is in use."
     ${EndIf}
     StrCpy $SeuOfficePrevious "$INSTDIR.previous"
@@ -323,8 +347,15 @@ Var SeuOfficePrevious
       SetOutPath $TEMP
       RMDir /r "$INSTDIR"
       Rename "$SeuOfficePrevious" "$INSTDIR"
-      ; Tauri's entry goes, the Electron entry was left in place
-      DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_ROOT}\${PRODUCTNAME}"
+      ; Remove the failed Tauri entry, then restore the previous Tauri Uninstall key if one existed
+      ; (on Electron->Tauri rollback, the Electron entry was left in place)
+      DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_KEY}"
+      ${If} $SeuOfficeHadUninstall == "1"
+      ${AndIf} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
+        nsExec::Exec '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}"'
+        Pop $0
+      ${EndIf}
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
       DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
       Delete "${SEUOFFICE_RESTORE_SCRIPT}"
       ; the previous version starts and its updater sees the failed install
@@ -339,6 +370,7 @@ Var SeuOfficePrevious
   FileClose $6
   DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
   Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+  Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
   ${If} $SeuOfficePrevious != ""
     RMDir /r "$SeuOfficePrevious"
   ${EndIf}

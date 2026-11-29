@@ -9,6 +9,7 @@ export function suffixFeed(plan, selectedStage) {
     const { files, installer, version } = plan[stage]
     const byName = new Map(files.map((file) => [basename(file.path), file]))
     const manifest = files.find((file) => file.kind === 'feed')
+    const blockmap = files.find((file) => file.kind === 'blockmap') ?? null
     if (!manifest || !byName.has(basename(installer))) throw Error(`Incomplete ${stage} feed`)
     const text = readFileSync(manifest.path, 'utf8')
     const lines = text.split(/\r?\n/)
@@ -27,12 +28,33 @@ export function suffixFeed(plan, selectedStage) {
       !lines.includes(`path: ${basename(installer)}`)
     )
       throw Error(`Unexpected or nonlocal ${stage} manifest`)
-    stages.set(stage, { byName, manifest, installer, manifestRead: false, payloadRead: false })
+    stages.set(stage, {
+      byName,
+      manifest,
+      blockmap,
+      installer,
+      manifestRead: false,
+      payloadRead: false,
+      rangeRequests: 0,
+      rangeBytes: 0,
+      wholeFile: false,
+      blockMapRead: false,
+      previousBlockMapRead: false,
+    })
   }
+  const previousBlockmap = stages.get('first')?.blockmap ?? null
+  const previousBlockmapName = previousBlockmap ? basename(previousBlockmap.path) : null
   const server = createServer((req, res) => {
-    const stage = stages.get(selectedStage())
+    const stageName = selectedStage()
+    const stage = stages.get(stageName)
     const path = req.url.split('?')[0]
-    const file = /^\/[\w.-]+$/.test(path) && stage?.byName.get(path.slice(1))
+    const name = /^\/[\w.-]+$/.test(path) ? path.slice(1) : ''
+    let file = name && stage?.byName.get(name)
+    let isPreviousBlockmap = false
+    if (!file && stageName === 'next' && previousBlockmap && name === previousBlockmapName) {
+      file = previousBlockmap
+      isPreviousBlockmap = true
+    }
     if (!file || !['GET', 'HEAD'].includes(req.method)) return res.writeHead(404).end()
     const size = statSync(file.path).size
     const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '')
@@ -47,7 +69,17 @@ export function suffixFeed(plan, selectedStage) {
     if (req.method === 'HEAD') return res.end()
     res.on('finish', () => {
       if (file.path === stage.manifest.path) stage.manifestRead = true
-      if (file.path === stage.installer) stage.payloadRead = true
+      if (isPreviousBlockmap) stage.previousBlockMapRead = true
+      else if (stage.blockmap && file.path === stage.blockmap.path) stage.blockMapRead = true
+      if (file.path === stage.installer) {
+        stage.payloadRead = true
+        if (match) {
+          stage.rangeRequests += 1
+          stage.rangeBytes += end - start + 1
+        } else {
+          stage.wholeFile = true
+        }
+      }
     })
     const stream = createReadStream(file.path, { start, end })
     stream.on('error', () => res.destroy())
@@ -59,6 +91,17 @@ export function suffixFeed(plan, selectedStage) {
     observed(stage) {
       const s = stages.get(stage)
       return s.manifestRead && s.payloadRead
+    },
+    stats(stage) {
+      const s = stages.get(stage)
+      return {
+        installerBytes: statSync(s.installer).size,
+        rangeRequests: s.rangeRequests,
+        rangeBytes: s.rangeBytes,
+        wholeFile: s.wholeFile,
+        blockMapRead: s.blockMapRead,
+        previousBlockMapRead: s.previousBlockMapRead,
+      }
     },
   }
 }

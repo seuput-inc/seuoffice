@@ -31,7 +31,7 @@ import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { builtinModules, createRequire } from 'node:module'
-import { licenseFiles, licenseText } from './license-text.mjs'
+import { licenseFiles, licenseText, resolveCrateLicenseText } from './license-text.mjs'
 import { officeWasmCrates } from './office-wasm-crates.mjs'
 import { OLD_RELEASE_ENV } from './old-names.mjs'
 import { loadDrawio, loadInventory, VENDOR_DIR as DRAWIO_VENDOR } from '../vendor/drawio/bundle.mjs'
@@ -48,7 +48,12 @@ const envFlag = (name) => !['', '0', 'false'].includes((process.env[name] ?? '')
  * when it has to regenerate; the old name is read too) every gap throws
  * instead of degrading.
  */
-const STRICT = envFlag('CI') || envFlag('SEUOFFICE_RELEASE') || envFlag(OLD_RELEASE_ENV)
+const STRICT =
+  process.argv.includes('--release') ||
+  envFlag('CI') ||
+  envFlag('SEUOFFICE_RELEASE') ||
+  envFlag(OLD_RELEASE_ENV) ||
+  envFlag('SEUOFFICE_SHELL_BUNDLE')
 
 function gap(message) {
   if (STRICT) throw new Error(`third-party notice incomplete: ${message}`)
@@ -447,6 +452,9 @@ const crateRow = (p) => ({
   name: p.name,
   version: p.version,
   spdx: SPDX_NOTE[p.name] ?? p.license ?? 'see repository',
+  license: p.license ?? null,
+  licenseFile: p.license_file ?? null,
+  authors: Array.isArray(p.authors) ? p.authors : [],
   url: p.repository ?? `https://crates.io/crates/${p.name}`,
   dir: p.manifest_path ? dirname(p.manifest_path) : null,
 })
@@ -670,8 +678,7 @@ function crateSection(crates, printed = new Set()) {
   for (const c of crates) text += `  ${c.name} ${c.version}  —  ${c.spdx}\n    ${c.url}\n`
   const texts = new Map()
   for (const c of crates) {
-    if (!c.dir || !existsSync(c.dir)) continue
-    const license = licenseText(c.name, c.dir)
+    const license = resolveCrateLicenseText(c)
     if (license && !texts.has(license) && !printed.has(license)) texts.set(license, c.name)
   }
   text += sub('Crate license texts (deduplicated)')
@@ -743,7 +750,7 @@ if (envFlag('SEUOFFICE_SHELL_BUNDLE')) {
     gap('could not resolve the native shell Cargo dependency graph')
   } else {
     for (const crate of nativeCrates) {
-      if (!crate.dir || !existsSync(crate.dir) || !licenseText(crate.name, crate.dir)) {
+      if (!resolveCrateLicenseText(crate)) {
         gap(`missing native shell license text for ${crate.name} ${crate.version}`)
       }
     }

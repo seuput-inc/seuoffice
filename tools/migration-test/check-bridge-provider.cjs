@@ -27,7 +27,7 @@ if (profile === 'migration-seam') {
   assert.equal(pkg.seuofficeBuildProfile, undefined)
   assert.equal(feed.provider, 'github')
   assert.equal(feed.owner, 'seuput-inc')
-  assert.equal(feed.repo, 'seuoffice-tauri-releases')
+  assert.equal(feed.repo, 'seuoffice')
   assert.equal(feed.channel, channel)
   assert.equal(feed.url, undefined)
   assert.equal(feed.host, undefined)
