@@ -70,14 +70,6 @@ if [ -e "$app" ] || [ -L "$app" ]; then
   exit 1
 fi
 probe() { node "$here/probe.mjs" "$@" --port "$port"; }
-probe_failure() {
-  if [ -n "$to_receipt" ] && pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null && ! curl -fsS --max-time 5 "http://127.0.0.1:$port/json/list" >/dev/null 2>&1; then
-    result "BLOCKED: candidate CDP endpoint unavailable; isolated real-page control is required for these exact candidate bytes"
-  else
-    result "FAILED: $1"
-  fi
-  exit 1
-}
 # --use-mock-keychain: the updated bundle carries another code signature than the
 # ad hoc one the old app sealed its AI key under, and macOS then asks to allow
 # the keychain item; nobody is there to click on a runner. Run 43435143003: the
@@ -86,7 +78,315 @@ probe_failure() {
 # keeps the signature, so the prompt belongs to the harness, not to the update.
 # Every launch uses the same mock, so the key sealed before the update is still
 # opened by the updated app.
-start_app() { "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain "$@" >>"$out/app.log" 2>&1 & app_pid=$!; }
+proxy_ca=
+proxy_cert=
+proxy_key=
+proxy_ca_installed=false
+proxy_active=false
+
+setup_proxy_tls() {
+  if [ "$proxy_ca_installed" = true ]; then return 0; fi
+  local tls_dir="$out/proxy-tls"
+  mkdir -p "$tls_dir"
+  proxy_ca="$tls_dir/ca.pem"
+  proxy_cert="$tls_dir/server.pem"
+  proxy_key="$tls_dir/server.key"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj '/CN=SeuOffice Migration Runner CA' \
+    -keyout "$tls_dir/ca.key" -out "$proxy_ca" >/dev/null 2>&1
+  printf 'subjectAltName=DNS:github.com,DNS:api.github.com\n' >"$tls_dir/server.ext"
+  openssl req -newkey rsa:2048 -nodes \
+    -subj '/CN=github.com' \
+    -keyout "$proxy_key" -out "$tls_dir/server.csr" >/dev/null 2>&1
+  openssl x509 -req -in "$tls_dir/server.csr" -CA "$proxy_ca" -CAkey "$tls_dir/ca.key" \
+    -CAcreateserial -days 1 -extfile "$tls_dir/server.ext" -out "$proxy_cert" >/dev/null 2>&1
+  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$proxy_ca"
+  proxy_ca_installed=true
+}
+
+cleanup_proxy_tls() {
+  if [ "$proxy_ca_installed" = true ] && [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
+    sudo security remove-trusted-cert -d "$proxy_ca" >/dev/null 2>&1 || true
+    proxy_ca_installed=false
+  fi
+}
+
+wait_proxy_ready() {
+  local i
+  for i in $(seq 50); do
+    if curl -fsS --max-time 2 http://127.0.0.1:8765/__health >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  result "FAILED: isolated GitHub HTTPS proxy did not become ready on 127.0.0.1:8765"
+  exit 1
+}
+
+start_feed_server() {
+  local dir=$1 version=$2 log_file=$3 prev_version=${4:-} prev_dir=${5:-}
+  if [ -n "${feed:-}" ]; then
+    kill "$feed" 2>/dev/null || true
+    wait "$feed" 2>/dev/null || true
+    feed=
+  fi
+  if [ "$unmodified_mode" = true ]; then
+    setup_proxy_tls
+    proxy_active=true
+    if [ -n "$prev_version" ] && [ -n "$prev_dir" ]; then
+      node "$here/feed.mjs" proxy --dir "$dir" --port 8765 --version "$version" \
+        --repo seuput-inc/seuoffice --cert "$proxy_cert" --key "$proxy_key" \
+        --prev-version "$prev_version" --prev-dir "$prev_dir" >"$log_file" 2>&1 &
+    else
+      node "$here/feed.mjs" proxy --dir "$dir" --port 8765 --version "$version" \
+        --repo seuput-inc/seuoffice --cert "$proxy_cert" --key "$proxy_key" >"$log_file" 2>&1 &
+    fi
+    feed=$!
+    wait_proxy_ready
+  else
+    proxy_active=false
+    node "$here/feed.mjs" serve --dir "$dir" --port 8765 >"$log_file" 2>&1 &
+    feed=$!
+  fi
+}
+
+verify_channel_yml() {
+  local log_file=$1 yml_path=$2 ver=$3 out_json=$4
+  if [ -z "$yml_path" ]; then return 0; fi
+  if [ "$unmodified_mode" = true ]; then
+    node "$here/feed.mjs" verify-yml-log --log "$log_file" --yml "$yml_path" \
+      --expected-url-prefix "https://github.com/seuput-inc/seuoffice/releases/download/v$ver/" >"$out_json"
+  else
+    node "$here/feed.mjs" verify-yml-log --log "$log_file" --yml "$yml_path" >"$out_json"
+  fi
+}
+
+start_app() {
+  if [ "$unmodified_mode" = true ] && [ "$proxy_active" = true ]; then
+    HTTPS_PROXY=http://127.0.0.1:8765 https_proxy=http://127.0.0.1:8765 \
+      HTTP_PROXY=http://127.0.0.1:8765 http_proxy=http://127.0.0.1:8765 \
+      NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+      NODE_EXTRA_CA_CERTS="$proxy_ca" \
+      "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain \
+      --proxy-server=http://127.0.0.1:8765 "$@" >>"$out/app.log" 2>&1 &
+    app_pid=$!
+  else
+    "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain "$@" >>"$out/app.log" 2>&1 &
+    app_pid=$!
+  fi
+}
+
+# Launch the updated app (Tauri WKWebView) without Chromium CDP flags.
+start_candidate_app() {
+  if [ "$unmodified_mode" = true ] && [ "$proxy_active" = true ]; then
+    HTTPS_PROXY=http://127.0.0.1:8765 https_proxy=http://127.0.0.1:8765 \
+      HTTP_PROXY=http://127.0.0.1:8765 http_proxy=http://127.0.0.1:8765 \
+      NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+      NODE_EXTRA_CA_CERTS="$proxy_ca" \
+      "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 &
+    app_pid=$!
+  else
+    "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 &
+    app_pid=$!
+  fi
+}
+
+mac_ui_bin=
+build_mac_ui_driver() {
+  if [ -n "$mac_ui_bin" ] && [ -x "$mac_ui_bin" ]; then return 0; fi
+  local swift_src="$out/mac-ui.swift"
+  mac_ui_bin="$out/mac-ui"
+  cat <<'SWIFT' >"$swift_src"
+import AppKit
+import ApplicationServices
+
+func stop(_ reason: String, _ code: Int32 = 1) -> Never {
+    FileHandle.standardError.write(Data("mac-runner UI: \(reason)\n".utf8))
+    exit(code)
+}
+let args = CommandLine.arguments
+guard args.count == 5, ["check", "update"].contains(args[1]), let pid = Int32(args[2]),
+      let app = NSRunningApplication(processIdentifier: pid),
+      app.bundleIdentifier == "com.seuput.seuoffice" else {
+    stop("usage: mac-ui check|update <pid> <arg3> <arg4>", 2)
+}
+guard AXIsProcessTrusted() else { stop("Accessibility is not granted to the runner", 3) }
+let target = AXUIElementCreateApplication(pid)
+AXUIElementSetMessagingTimeout(target, 3)
+_ = AXUIElementSetAttributeValue(target, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
+}
+func windows() -> [AXUIElement] {
+    (attribute(target, "AXWindows") as? [AXUIElement] ?? []).filter { attribute($0, "AXMinimized") as? Bool != true }
+}
+func find(_ roots: [AXUIElement], _ roles: Set<String>, _ matches: (AXUIElement, String) -> Bool) -> AXUIElement? {
+    var nodes = roots
+    var index = 0
+    while index < nodes.count && index < 6000 {
+        let node = nodes[index]; index += 1
+        guard let role = attribute(node, "AXRole") as? String, attribute(node, "AXHidden") as? Bool != true else { continue }
+        if roles.contains(role), matches(node, role) { return node }
+        if ["AXTextField", "AXTextArea", "AXSecureTextField"].contains(role) { continue }
+        if let children = attribute(node, "AXChildren") as? [AXUIElement] { nodes.append(contentsOf: children) }
+    }
+    return nil
+}
+func named(_ roots: [AXUIElement], _ roles: Set<String>, _ names: [String]) -> AXUIElement? {
+    find(roots, roles) { node, role in
+        let keys = role == "AXStaticText" ? ["AXValue", "AXTitle", "AXDescription"] : ["AXTitle", "AXDescription"]
+        return keys.contains { key in
+            guard let value = attribute(node, key) as? String else { return false }
+            return names.contains(value)
+        }
+    }
+}
+func press(_ node: AXUIElement, _ label: String) {
+    guard attribute(node, "AXEnabled") as? Bool != false,
+          AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else {
+        stop("exposed control could not be pressed: \(label)", 3)
+    }
+}
+func until(_ seconds: Double, _ reason: String, code: Int32 = 1, _ body: () -> Bool) {
+    let end = ProcessInfo.processInfo.systemUptime + seconds
+    repeat {
+        if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent",
+            "com.apple.CoreServicesUIAgent", "com.apple.UserNotificationCenter"].contains(front) {
+            stop("system authorization prompt (\(front)) requires user intervention", 3)
+        }
+        guard !app.isTerminated else { stop("installed application exited while waiting for \(reason)") }
+        if body() { return }
+        Thread.sleep(forTimeInterval: 0.4)
+    } while ProcessInfo.processInfo.systemUptime < end
+    stop("timed out waiting for \(reason)", code)
+}
+let button: Set<String> = ["AXButton"]
+let text: Set<String> = ["AXStaticText", "AXHeading"]
+func click(_ labels: [String]) {
+    until(30, labels[0]) {
+        guard let node = named(windows(), button, labels) else { return false }
+        press(node, labels[0]); return true
+    }
+}
+func checkMenu() {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(target, kAXMenuBarAttribute as CFString, &value) == .success,
+          let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { stop("no native menu bar", 3) }
+    let bar = value as! AXUIElement
+    guard let help = named([bar], ["AXMenuBarItem"], ["Help", "도움말"]) else { stop("Help menu unavailable", 3) }
+    press(help, "Help")
+    until(10, "Help > Check for Updates", code: 3) {
+        guard let action = named([help], ["AXMenuItem"], ["Check for Updates…", "업데이트 확인…"]) else { return false }
+        press(action, "Check for Updates"); return true
+    }
+}
+func updateCard() -> AXUIElement? {
+    windows().first { window in
+        let titles = ["Software Update", "소프트웨어 업데이트"]
+        return titles.contains(attribute(window, "AXTitle") as? String ?? "") ||
+            named([window], ["AXWebArea"], titles) != nil
+    }
+}
+
+until(60, "installed WKWebView accessible renderer", code: 3) {
+    find(windows(), ["AXWebArea"]) { _, _ in true } != nil
+}
+if args[1] == "update" {
+    let current = "v" + args[3], offered = "v" + args[4]
+    if updateCard() == nil { checkMenu() }
+    var downloadPressed = false
+    until(300, "offered version \(offered) and Restart & Install") {
+        guard let card = updateCard(), named([card], text, [current]) != nil,
+              named([card], text, [offered]) != nil else { return false }
+        if let install = named([card], button, ["Restart & Install", "다시 시작 및 설치"]) {
+            let result = AXUIElementPerformAction(install, kAXPressAction as CFString)
+            guard [.success, .cannotComplete, .invalidUIElement].contains(result) else {
+                stop("Restart & Install did not accept AXPress", 3)
+            }
+            return true
+        }
+        if named([card], button, ["Retry", "다시 시도", "Open Download Page", "다운로드 페이지 열기"]) != nil {
+            stop("updater reported a failed download or manual installation")
+        }
+        if !downloadPressed, let download = named([card], button, ["Update Now", "지금 업데이트"]) {
+            press(download, "Update Now"); downloadPressed = true
+        }
+        return false
+    }
+} else {
+    let doc = args[3], expectedVersion = args[4]
+    var skippedWelcome = false, minimizedCard = false, handledRecovery = false
+    until(90, "document \(doc) in Home > Recent") {
+        if !minimizedCard, let card = updateCard(), let later = named([card], button, ["Minimize", "최소화"]) {
+            press(later, "Minimize update"); minimizedCard = true; return false
+        }
+        let roots = windows()
+        if !handledRecovery,
+           let recovery = named(roots, ["AXGroup", "AXSheet", "AXDialog"], ["Documents with unsaved content", "저장하지 않은 내용이 남아 있는 문서"]),
+           let later = named([recovery], button, ["Decide later", "나중에 정하기"]) {
+            press(later, "Decide later on recovery"); handledRecovery = true; return false
+        }
+        if !skippedWelcome, named(roots, text, ["Welcome to SeuOffice", "SeuOffice에 오신 것을 환영합니다"]) != nil,
+           let skip = named(roots, button, ["Skip", "건너뛰기"]) {
+            press(skip, "Skip onboarding"); skippedWelcome = true; return false
+        }
+        if let recent = named(roots, ["AXGroup", "AXLandmarkRegion"], ["Recent", "최근 사용"]) {
+            if named([recent], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil ||
+                named([recent], text, [doc]) != nil { return true }
+        }
+        for window in roots where named([window], text, ["Recent", "최근 사용"]) != nil {
+            if named([window], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil { return true }
+        }
+        return false
+    }
+    click(["Settings", "설정"])
+    click(["About", "정보"])
+    until(30, "Settings > About version \(expectedVersion)") {
+        guard let dialog = named(windows(), ["AXGroup", "AXSheet", "AXDialog"], ["Settings", "설정"]) else { return false }
+        return named([dialog], text, ["Version", "버전"]) != nil &&
+            named([dialog], text, [expectedVersion, "\(expectedVersion) · Beta", "\(expectedVersion) · 베타"]) != nil
+    }
+    click(["Cancel", "취소"])
+}
+SWIFT
+  /usr/bin/xcrun swiftc "$swift_src" -o "$mac_ui_bin" || {
+    result "FAILED: could not compile native macOS WKWebView Accessibility UI driver"
+    exit 1
+  }
+}
+
+mac_ui_check() {
+  local doc=$1 expected_version=$2 fixture=${3:-}
+  build_mac_ui_driver
+  "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version"
+  if [ -n "$fixture" ] && [ -f "$fixture" ] && [ -f "$out/g6-keychain.pw" ]; then
+    node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
+      --macos-keychain-password-stdin --wait-storage-seconds 20 <"$out/g6-keychain.pw" >/dev/null
+  fi
+}
+
+mac_ui_update() {
+  local current_version=$1 offered_version=$2
+  build_mac_ui_driver
+  "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version"
+}
+
+ensure_g6_keychain_pw() {
+  local pw_file="$out/g6-keychain.pw"
+  if [ ! -f "$pw_file" ]; then
+    (umask 077; /usr/bin/openssl rand -base64 16 >"$pw_file")
+  fi
+  local pw
+  pw=$(cat "$pw_file")
+  if ! /usr/bin/security find-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -w >/dev/null 2>&1; then
+    printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -T /usr/bin/security -T "%s" -w "%s"\n' "$app" "$pw" \
+      | /usr/bin/security -i >/dev/null
+  fi
+}
+
 make_feed() {
   local dir=$1 file=$2 version=$3 yml=${4:-}
   mkdir -p "$dir"
@@ -175,7 +475,7 @@ force_stop() {
   clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
-trap 'force_stop; if [ -n "${feed:-}" ]; then kill "$feed" 2>/dev/null || true; fi' EXIT
+trap 'force_stop; cleanup_proxy_tls; if [ -n "${feed:-}" ]; then kill "$feed" 2>/dev/null || true; fi' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
@@ -274,6 +574,11 @@ unsaved_prompt() {
 }
 
 # ---- one update from the installed release to TO ----
+channel=${CHANNEL:-latest}
+case "$channel" in
+  latest|stable) ;;
+  *) echo "unknown channel: $channel" >&2; exit 1 ;;
+esac
 unmodified_mode=${UNMODIFIED_CANDIDATE:-false}
 feed_rewritten=false
 resigned=false
@@ -282,7 +587,8 @@ if [ "$unmodified_mode" = true ]; then
 fi
 install_from() {
   clear_adhoc_keychain_items
-  rm -rf "$app" "$(dirname "$app")/.SeuOffice.app.update" "$(dirname "$app")/.SeuOffice.app.previous"
+  rm -rf "$app" "$(dirname "$app")/.SeuOffice.app.update" "$(dirname "$app")/.SeuOffice.app.previous" \
+    "$HOME/Library/WebKit/com.seuput.seuoffice"
   ditto -x -k "$from_zip" /Applications
   if [ "$unmodified_mode" != true ]; then
     feed_rewritten=true
@@ -294,17 +600,26 @@ install_from() {
 wait_docs_page() { wait_until 60 bash -c "curl -fsS --max-time 5 http://127.0.0.1:$port/json/list 2>/dev/null | grep -q 'docs/index.html'"; }
 # $1 clean or unsaved, $2 the profile folder of the run
 update_path() {
-  local mode=$1 doc="$out/migration-test-$1.docx" seed="$out/seed-$1.json" marker from_version
+  local mode=$1 doc="$out/migration-test-$1.docx" seed="$out/seed-$1.json" ls_file="$out/g6-ls-$1.json" fixture="$out/g6-fixture-$1.json" marker from_version
   ud=$2
   export SEUOFFICE_USER_DATA="$ud"
   install_from
   from_version=$(version)
-  result "[$mode] installed $from_version"
+  result "[$mode] installed $from_version ($channel)"
   node "$here/probe.mjs" make-docx "$doc"
   start_app "$doc"
   sleep 10
   probe seed --out "$seed"
+  if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+    node "$here/g6-profile.mjs" seed-ls --port "$port" --out "$ls_file" >/dev/null
+  fi
   stop_app "$mode-seeded"
+  if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+    ensure_g6_keychain_pw
+    node "$here/g6-profile.mjs" seed --profile "$ud" --project "$out/g6-project-$mode" \
+      --doc "$doc" --ls-file "$ls_file" --out "$fixture" \
+      --macos-keychain-password-stdin <"$out/g6-keychain.pw" >/dev/null
+  fi
   result "[$mode] seeded"
 
   # the document open again, the way a person has it when the update comes
@@ -317,6 +632,7 @@ update_path() {
   else
     probe update --version "$to_version"
   fi
+  verify_channel_yml "$out/feed.log" "${TO_YML:-}" "$to_version" "$out/to-yml-evidence.json"
   settle_quit "$mode-restart-install" "$from_version" asked "$app_pid"
   for _ in $(seq 180); do [ "$(version)" = "$to_version" ] && break; sleep 1; done
   # the swap relaunches the app after the new bundle is in place: wait for it,
@@ -328,11 +644,12 @@ update_path() {
   [ "$(version)" = "$to_version" ] || { result "[$mode] still $(version) after the update"; exit 1; }
   result "[$mode] updated to $to_version"
 
-  start_app
+  start_candidate_app
   sleep 10
-  if ! probe check --seed "$seed" --version "$to_version"; then
+  if ! mac_ui_check "$doc" "$to_version" "$fixture"; then
     diagnose "$mode-first-check"
-    probe_failure "[$mode] first candidate profile/UI check"
+    result "FAILED: [$mode] first candidate native WKWebView UI/profile check"
+    exit 1
   fi
   stop_app "$mode-checked"
   result "[$mode] checked $to_version"
@@ -344,12 +661,16 @@ update_path() {
   result "[$mode] the document that was open keeps its text"
 }
 
-gh release download "$from" --repo seuput-inc/seuoffice --dir "$out/from" --pattern 'SeuOffice-*-arm64-mac.zip' --clobber
-from_zip=$(ls "$out"/from/SeuOffice-*-arm64-mac.zip | grep -v stable | head -1)
+gh release download "$from" --repo seuput-inc/seuoffice --dir "$out/from" --pattern 'SeuOffice-*-arm64-mac*.zip' --clobber
+if [ "$channel" = stable ]; then
+  from_zip=$(find "$out/from" -maxdepth 1 -type f -name 'SeuOffice-*-arm64-mac-stable.zip' | sort | head -1)
+else
+  from_zip=$(find "$out/from" -maxdepth 1 -type f -name 'SeuOffice-*-arm64-mac.zip' ! -name '*-stable.zip' | sort | head -1)
+fi
+[ -n "$from_zip" ] && [ -f "$from_zip" ] || { result "FAILED: no macOS archive for channel $channel in release $from"; exit 1; }
 
 make_feed "$out/feed" "$to_zip" "$to_version" "${TO_YML:-}"
-node "$here/feed.mjs" serve --dir "$out/feed" --port 8765 >"$out/feed.log" 2>&1 &
-feed=$!
+start_feed_server "$out/feed" "$to_version" "$out/feed.log"
 
 update_path clean "$RUNNER_TEMP/profile-clean"
 update_path unsaved "$default_ud"
@@ -357,21 +678,20 @@ result "checked $to_version"
 
 if [ -n "$next_zip" ]; then
 make_feed "$out/feed-next" "$next_zip" "$next_version" "${NEXT_YML:-}"
-kill "$feed"
-wait "$feed" 2>/dev/null || true
-node "$here/feed.mjs" serve --dir "$out/feed-next" --port 8765 >"$out/feed-next.log" 2>&1 &
-feed=$!
+start_feed_server "$out/feed-next" "$next_version" "$out/feed-next.log" "$to_version" "$out/feed"
 if [ "$unmodified_mode" != true ]; then
   feed_rewritten=true
   resigned=true
   node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
   codesign --force --deep -s - "$app"
 fi
-start_app
-if ! probe update --version "$next_version"; then
+start_candidate_app
+if ! mac_ui_update "$to_version" "$next_version"; then
   diagnose second-update
-  probe_failure "second update"
+  result "FAILED: second update via native macOS WKWebView UI control"
+  exit 1
 fi
+verify_channel_yml "$out/feed-next.log" "${NEXT_YML:-}" "$next_version" "$out/next-yml-evidence.json"
 settle_quit second-restart-install "$to_version" asked "$app_pid"
 for _ in $(seq 180); do [ "$(version)" = "$next_version" ] && break; sleep 1; done
 for _ in $(seq 60); do pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null && break; sleep 1; done
@@ -379,11 +699,12 @@ sleep 10
 stop_app second-updated
 clear_adhoc_keychain_items
 [ "$(version)" = "$next_version" ] || { result "still $(version) after the second update"; exit 1; }
-start_app
+start_candidate_app
 sleep 10
-if ! probe check --seed "$out/seed-unsaved.json" --version "$next_version"; then
+if ! mac_ui_check "$out/migration-test-unsaved.docx" "$next_version" "$out/g6-fixture-unsaved.json"; then
   diagnose second-check
-  probe_failure "second candidate profile/UI check"
+  result "FAILED: second candidate native WKWebView UI/profile check"
+  exit 1
 fi
 stop_app second-checked
 result "second update checked $next_version"
@@ -391,23 +712,30 @@ fi
 [ -z "$quit_failed" ] || exit 1
 result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
 result passed
-node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "${TO_YML:-}" "${NEXT_YML:-}" "$feed_rewritten" "$resigned" <<'NODE'
+node - "$out/result.json" "$from" "$to_version" "$next_version" "$channel" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "$out/to-yml-evidence.json" "$out/next-yml-evidence.json" "$feed_rewritten" "$resigned" <<'NODE'
 const fs = require('node:fs')
-const [output, from, to, next, toPath, nextPath, notesPath, adhocCleared, toYml, nextYml, feedRewrittenArg, resignedArg] = process.argv.slice(2)
-const receipt = (file) => file ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
+const [output, from, to, next, channel, toPath, nextPath, notesPath, adhocCleared, toYmlEvPath, nextYmlEvPath, feedRewrittenArg, resignedArg] = process.argv.slice(2)
+const readJson = (file) => (file && fs.existsSync(file)) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
 const notes = fs.readFileSync(notesPath, 'utf8').split('\n').filter(Boolean)
   .map((line) => { const [label, version, note] = line.split('\t'); return { label, version, note } })
 const feedRewritten = feedRewrittenArg === 'true'
 const resigned = resignedArg === 'true'
-const originalChannelYmlUsed = Boolean(toYml) && (!next || Boolean(nextYml))
+const toYmlEvidence = readJson(toYmlEvPath)
+const nextYmlEvidence = readJson(nextYmlEvPath)
+const originalChannelYmlUsed = Boolean(toYmlEvidence?.verified) && (!next || Boolean(nextYmlEvidence?.verified))
 const unmodifiedCandidate = !feedRewritten && !resigned && originalChannelYmlUsed
+const channelYmlEvidence = {
+  ...(toYmlEvidence ? { to: toYmlEvidence } : {}),
+  ...(nextYmlEvidence ? { next: nextYmlEvidence } : {}),
+}
 fs.writeFileSync(output, JSON.stringify({
-  from, to, next, passed: true,
+  from, to, next, channel, passed: true,
   feedRewritten,
   resigned,
   originalChannelYmlUsed,
+  channelYmlEvidence,
   unmodifiedCandidate,
-  toReceipt: receipt(toPath), nextReceipt: receipt(nextPath),
+  toReceipt: readJson(toPath), nextReceipt: readJson(nextPath),
   checks: [
     'profile-initially-absent', 'seeded', 'candidate-ui-data',
     ...(next ? ['second-update-ui-data'] : []),

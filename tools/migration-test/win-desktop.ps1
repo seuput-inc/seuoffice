@@ -33,6 +33,7 @@ param(
   [string]$NextReceipt,
   [string]$ToYml,
   [string]$NextYml,
+  [ValidateSet('latest', 'stable')] [string]$Channel = 'latest',
   [ValidateSet('none', 'kill-installer', 'block-start', 'lock-file')] [string]$Fault = 'none',
   [Parameter(Mandatory)] [string]$Out,
   [int]$Port = 9229,
@@ -52,10 +53,11 @@ if (-not $roaming -or -not $env:APPDATA -or
 $ud = Join-Path $roaming 'seuoffice'
 $env:SEUOFFICE_USER_DATA = $ud
 $result = [ordered]@{
-  from = $From; to = $ToVersion; next = $NextVersion; fault = $Fault
+  from = $From; to = $ToVersion; next = $NextVersion; channel = $Channel; fault = $Fault
   feedRewritten = $false
   resigned = $false
-  originalChannelYmlUsed = ([bool]$ToYml -and ((-not $Next) -or [bool]$NextYml))
+  originalChannelYmlUsed = $false
+  channelYmlEvidence = [ordered]@{}
   unmodifiedCandidate = $false
   steps = @()
 }
@@ -122,8 +124,87 @@ function StopApp {
   AppProcesses | Stop-Process -Force
   Start-Sleep 2
 }
-function StartApp([string[]]$extra) {
-  Start-Process -FilePath (Exe) -ArgumentList (@("--remote-debugging-port=$Port") + $extra) | Out-Null
+$script:proxyCaPem = $null
+$script:proxyCaThumbprint = $null
+$script:proxyServerCert = $null
+$script:proxyServerKey = $null
+
+function EnsureProxyTls {
+  if ($script:proxyServerCert -and $script:proxyServerKey -and $script:proxyCaThumbprint) { return }
+  $opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
+  $openssl = if ($opensslCmd) { $opensslCmd.Source } elseif (Test-Path 'C:\Program Files\Git\usr\bin\openssl.exe') { 'C:\Program Files\Git\usr\bin\openssl.exe' } else { $null }
+  if (-not $openssl) { Fail 'openssl is required for isolated GitHub HTTPS proxy in unmodified mode' }
+  $tlsDir = Join-Path $Out 'proxy-tls'
+  New-Item -ItemType Directory -Force -Path $tlsDir | Out-Null
+  $caKey = Join-Path $tlsDir 'ca.key'
+  $caPem = Join-Path $tlsDir 'ca.pem'
+  $srvKey = Join-Path $tlsDir 'server.key'
+  $srvCsr = Join-Path $tlsDir 'server.csr'
+  $srvExt = Join-Path $tlsDir 'server.ext'
+  $srvCert = Join-Path $tlsDir 'server.pem'
+  & $openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=SeuOffice Migration Runner CA' -keyout $caKey -out $caPem 2>$null
+  if ($LASTEXITCODE -ne 0) { Fail 'failed to generate ephemeral runner proxy CA' }
+  Set-Content -Encoding ascii -LiteralPath $srvExt -Value "subjectAltName=DNS:github.com,DNS:api.github.com`n"
+  & $openssl req -newkey rsa:2048 -nodes -subj '/CN=github.com' -keyout $srvKey -out $srvCsr 2>$null
+  if ($LASTEXITCODE -ne 0) { Fail 'failed to generate ephemeral runner proxy CSR' }
+  & $openssl x509 -req -in $srvCsr -CA $caPem -CAkey $caKey -CAcreateserial -days 1 -extfile $srvExt -out $srvCert 2>$null
+  if ($LASTEXITCODE -ne 0) { Fail 'failed to sign ephemeral runner proxy server certificate' }
+  $imported = Import-Certificate -FilePath $caPem -CertStoreLocation 'Cert:\CurrentUser\Root'
+  $script:proxyCaPem = $caPem
+  $script:proxyCaThumbprint = $imported.Thumbprint
+  $script:proxyServerCert = $srvCert
+  $script:proxyServerKey = $srvKey
+}
+
+function CleanupProxyTls {
+  if ($script:proxyCaThumbprint) {
+    $certPath = "Cert:\CurrentUser\Root\$($script:proxyCaThumbprint)"
+    if (Test-Path -LiteralPath $certPath) {
+      Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+    }
+    $script:proxyCaThumbprint = $null
+  }
+}
+
+function WaitForProxyReady {
+  for ($i = 0; $i -lt 50; $i++) {
+    try {
+      $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$FeedPort/__health" -TimeoutSec 2 -UseBasicParsing
+      if ($resp.StatusCode -eq 200) { return }
+    } catch { }
+    Start-Sleep -Milliseconds 200
+  }
+  Fail "isolated GitHub HTTPS proxy did not become ready on 127.0.0.1:$FeedPort"
+}
+
+function StartApp([string[]]$extra, [switch]$NoCdp, [switch]$UseProxy) {
+  $args = @()
+  if (-not $NoCdp) { $args += "--remote-debugging-port=$Port" }
+  if ($UseProxy -and -not $NoCdp) { $args += "--proxy-server=http://127.0.0.1:$FeedPort" }
+  if ($extra) { $args += $extra }
+  $saved = @{}
+  $proxyKeys = @('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'NODE_EXTRA_CA_CERTS')
+  if ($UseProxy) {
+    foreach ($k in $proxyKeys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
+    $proxyUrl = "http://127.0.0.1:$FeedPort"
+    $env:HTTPS_PROXY = $proxyUrl
+    $env:https_proxy = $proxyUrl
+    $env:HTTP_PROXY = $proxyUrl
+    $env:http_proxy = $proxyUrl
+    $env:NO_PROXY = '127.0.0.1,localhost'
+    $env:no_proxy = '127.0.0.1,localhost'
+    if ($script:proxyCaPem) { $env:NODE_EXTRA_CA_CERTS = $script:proxyCaPem }
+  }
+  try {
+    if ($args.Count -gt 0) {
+      return (Start-Process -FilePath (Exe) -ArgumentList $args -PassThru)
+    }
+    return (Start-Process -FilePath (Exe) -PassThru)
+  } finally {
+    if ($UseProxy) {
+      foreach ($k in $proxyKeys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+    }
+  }
 }
 function Hashes($name) {
   if (-not (Test-Path $ud)) { return }
@@ -132,7 +213,7 @@ function Hashes($name) {
     ForEach-Object { '{0} {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash, $_.FullName.Substring($ud.Length) } |
     Sort-Object | Set-Content (Join-Path $Out "userdata-$name.txt")
 }
-function Feed($installer, $version, $yml, $previousInstaller = $null) {
+function Feed($installer, $version, $yml, $previousInstaller = $null, $previousVersion = $null) {
   $dir = Join-Path $Out "feed-$version"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $make = @('make', '--file', $installer, '--version', $version, '--out', $dir)
@@ -142,14 +223,153 @@ function Feed($installer, $version, $yml, $previousInstaller = $null) {
   if ($previousInstaller -and (Test-Path "$previousInstaller.blockmap")) {
     Copy-Item -LiteralPath "$previousInstaller.blockmap" -Destination (Join-Path $dir "$(Split-Path -Leaf $previousInstaller).blockmap") -Force
   }
-  if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
-  $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
-    -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Out "feed-$version.log")
-  if (-not $NoFeedRewrite) {
+  if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue; $script:feed = $null }
+  $logPath = Join-Path $Out "feed-$version.log"
+  if ($NoFeedRewrite) {
+    EnsureProxyTls
+    $proxyArgs = @(
+      (Join-Path $here 'feed.mjs'), 'proxy',
+      '--dir', $dir, '--port', "$FeedPort",
+      '--version', $version, '--repo', 'seuput-inc/seuoffice',
+      '--cert', $script:proxyServerCert, '--key', $script:proxyServerKey
+    )
+    if ($previousVersion) {
+      $prevDir = Join-Path $Out "feed-$previousVersion"
+      $proxyArgs += @('--prev-version', $previousVersion, '--prev-dir', $prevDir)
+    }
+    $script:feed = Start-Process node -ArgumentList $proxyArgs -PassThru -NoNewWindow -RedirectStandardOutput $logPath
+    WaitForProxyReady
+  } else {
+    $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
+      -PassThru -NoNewWindow -RedirectStandardOutput $logPath
     $script:result.feedRewritten = $true
     & node (Join-Path $here 'feed.mjs') point --resources (Join-Path (InstallDir) 'resources') --url "http://127.0.0.1:$FeedPort/" |
       Out-Null
   }
+}
+function VerifyChannelYmlServed($version, $ymlPath, $slotName) {
+  if (-not $ymlPath) { return }
+  $logPath = Join-Path $Out "feed-$version.log"
+  $verifyArgs = @((Join-Path $here 'feed.mjs'), 'verify-yml-log', '--log', $logPath, '--yml', $ymlPath)
+  if ($NoFeedRewrite) {
+    $verifyArgs += @('--expected-url-prefix', "https://github.com/seuput-inc/seuoffice/releases/download/v$version/")
+  }
+  $raw = & node @verifyArgs
+  if ($LASTEXITCODE -ne 0) {
+    Fail "original channel YML ($ymlPath) was not served and hash-verified over HTTP for v$version"
+  }
+  $script:result.channelYmlEvidence[$slotName] = ($raw | ConvertFrom-Json)
+}
+function ReadDpapiKeyHex([string]$profilePath) {
+  $localState = Join-Path $profilePath 'Local State'
+  if (-not (Test-Path -LiteralPath $localState -PathType Leaf)) { return $null }
+  $parsed = [IO.File]::ReadAllText($localState) | ConvertFrom-Json
+  if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['os_crypt']) { return $null }
+  $osCrypt = $parsed.os_crypt
+  if ($null -eq $osCrypt -or $null -eq $osCrypt.PSObject.Properties['encrypted_key']) { return $null }
+  $enc = [Convert]::FromBase64String([string]$osCrypt.encrypted_key)
+  if ($enc.Length -le 5 -or [Text.Encoding]::ASCII.GetString($enc, 0, 5) -cne 'DPAPI') { return $null }
+  Add-Type -AssemblyName System.Security
+  $blob = New-Object byte[] ($enc.Length - 5)
+  [Array]::Copy($enc, 5, $blob, 0, $blob.Length)
+  $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
+}
+function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  do {
+    $value = & $read
+    if ($value) { return $value }
+    Start-Sleep -Milliseconds 500
+  } while ($clock.Elapsed.TotalSeconds -lt $seconds)
+  Fail "Windows UI Automation timed out waiting for $what after ${seconds}s"
+}
+function UiControl($process, [string[]]$names, $type, $parent = $null) {
+  if ($process.HasExited) { Fail 'the installed app exited while reading its UI' }
+  $roots = if ($null -ne $parent) { @($parent) } else {
+    $owner = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$process.Id)
+    [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $owner)
+  }
+  foreach ($root in $roots) {
+    foreach ($name in $names) {
+      $byName = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+      try { $nodes = $root.FindAll('Subtree', $byName) }
+      catch [System.Windows.Automation.ElementNotAvailableException] { continue }
+      foreach ($node in $nodes) {
+        try {
+          $state = $node.Current
+          if (-not $state.IsOffscreen -and $state.IsEnabled -and (-not $type -or $state.ControlType -eq $type)) { return $node }
+        } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
+      }
+    }
+  }
+}
+function UiPress($control) {
+  $pattern = $null
+  if (-not $control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    Fail "Windows UI Automation control does not support Invoke: $($control.Current.Name)"
+  }
+  $pattern.Invoke()
+}
+function UiDialogAction($process, [string]$version, [string[]]$labels) {
+  $button = [System.Windows.Automation.ControlType]::Button
+  $dialog = UiControl $process @('Software Update', '소프트웨어 업데이트') ([System.Windows.Automation.ControlType]::Window)
+  if ($dialog -and (UiControl $process @("v$version") $null $dialog)) {
+    $errorAction = UiControl $process @('Retry', '다시 시도', 'Open Download Page', '다운로드 페이지 열기') $button $dialog
+    if ($errorAction) { Fail "app offered $($errorAction.Current.Name) instead of completing the update" }
+    return (UiControl $process $labels $button $dialog)
+  }
+}
+function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, [string]$fixturePath) {
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  $button = [System.Windows.Automation.ControlType]::Button
+  $null = UiWaitFor "Recent document row ($docLeaf)" 90 {
+    $skip = UiControl $process @('Skip', '건너뛰기') $button
+    if ($skip) { UiPress $skip; Start-Sleep -Milliseconds 300; return $null }
+    $recovery = UiControl $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
+    if ($recovery) {
+      $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
+      if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $null }
+    }
+    $row = UiControl $process @("Select $docLeaf", "$docLeaf 선택") ([System.Windows.Automation.ControlType]::CheckBox)
+    if ($row) { return $row }
+    return $null
+  }
+  $settingsBtn = UiWaitFor 'Settings button' 30 { UiControl $process @('Settings', '설정') $button }
+  UiPress $settingsBtn
+  $aboutBtn = UiWaitFor 'About tab' 30 { UiControl $process @('About', '정보') $button }
+  UiPress $aboutBtn
+  $null = UiWaitFor "Settings > About version $expectedVersion" 30 {
+    UiControl $process @($expectedVersion, "$expectedVersion · Beta", "$expectedVersion · 베타") $null
+  }
+  $cancelBtn = UiControl $process @('Cancel', '취소') $button
+  if ($cancelBtn) { UiPress $cancelBtn }
+  $dpapiHex = ReadDpapiKeyHex $ud
+  if (-not $dpapiHex) { Fail "Local State DPAPI key missing during candidate verification for v$expectedVersion" }
+  $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') verify --profile $ud --fixture $fixturePath --dpapi-key-stdin --wait-storage-seconds 20 | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "candidate profile verification failed for v$expectedVersion" }
+}
+function UiTriggerSecondUpdate($process, [string]$targetVersion) {
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  $button = [System.Windows.Automation.ControlType]::Button
+  if (-not (UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트'))) {
+    $menu = UiWaitFor 'app menu button' 60 { UiControl $process @('Menu', '메뉴') $button }
+    UiPress $menu
+    $check = UiWaitFor 'Check for Updates menu item' 30 {
+      UiControl $process @('Check for Updates…', '업데이트 확인…') ([System.Windows.Automation.ControlType]::MenuItem)
+    }
+    UiPress $check
+  }
+  $download = UiWaitFor "update dialog offering v$targetVersion" 120 {
+    UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
+  }
+  UiPress $download
+  $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 {
+    UiDialogAction $process $targetVersion @('Restart & Install', '다시 시작 및 설치')
+  }
+  UiPress $restart
 }
 function IsAdmin {
   ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -218,12 +438,30 @@ function RestoreIfeo {
   if (-not $script:ifeoOwned) { return }
   if ($script:ifeoHadKey) {
     if ($script:ifeoHadDebugger) {
-      Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction SilentlyContinue
+      Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction Stop
     } else {
-      Remove-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
+      Remove-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction Stop
     }
   } elseif (Test-Path -LiteralPath $ifeo) {
-    Remove-Item -Force -LiteralPath $ifeo -ErrorAction SilentlyContinue
+    Remove-Item -Force -LiteralPath $ifeo -ErrorAction Stop
+  }
+  # Re-read the registry to confirm restoration before releasing ownership.
+  $keyExists = Test-Path -LiteralPath $ifeo
+  if ($script:ifeoHadKey) {
+    if (-not $keyExists) {
+      throw "IFEO restore verification failed: pre-existing key $ifeo is missing"
+    }
+    $current = Get-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
+    $hasCurrentDebugger = ($null -ne $current -and $null -ne $current.PSObject.Properties['Debugger'])
+    if ($script:ifeoHadDebugger) {
+      if (-not $hasCurrentDebugger -or $current.Debugger -cne $script:ifeoPreviousDebugger) {
+        throw "IFEO restore verification failed: Debugger at $ifeo does not match previous value"
+      }
+    } elseif ($hasCurrentDebugger) {
+      throw "IFEO restore verification failed: Debugger value still present at $ifeo"
+    }
+  } elseif ($keyExists) {
+    throw "IFEO restore verification failed: created key $ifeo still exists"
   }
   $script:ifeoOwned = $false
 }
@@ -256,31 +494,48 @@ try {
     return
   }
 
-  # 1. the Electron build to start from
+  # 1. the Electron build to start from (both latest and stable channels supported)
   $dl = Join-Path $Out 'from'
   New-Item -ItemType Directory -Force -Path $dl | Out-Null
   gh release download $From --repo seuput-inc/seuoffice --dir $dl --pattern 'SeuOffice-Setup-*.exe' --clobber
-  $fromExe = Get-ChildItem $dl -Filter 'SeuOffice-Setup-*.exe' | Where-Object { $_.Name -notmatch 'stable' } |
-    Select-Object -First 1
-  if (-not $fromExe) { Fail "no Windows installer in release $From" }
+  if ($Channel -eq 'stable') {
+    $fromExe = Get-ChildItem $dl -Filter 'SeuOffice-Setup-*-stable.exe' | Select-Object -First 1
+  } else {
+    $fromExe = Get-ChildItem $dl -Filter 'SeuOffice-Setup-*.exe' |
+      Where-Object { $_.Name -notmatch '-stable\.exe$' } | Select-Object -First 1
+  }
+  if (-not $fromExe) { Fail "no Windows installer for channel $Channel in release $From" }
   $p = Start-Process -FilePath $fromExe.FullName -ArgumentList '/S', '/currentuser' -PassThru
   $p.WaitForExit()
   $fromVersion = ExeVersion
-  Step 'installed' @{ installer = $fromExe.Name; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion }
+  Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion }
 
   # 2. data the update must keep
   $doc = Join-Path $Out 'migration-test.docx'
+  $docLeaf = Split-Path -Leaf $doc
+  $g6Fixture = Join-Path $Out 'g6-fixture.json'
+  $g6LsFile = Join-Path $Out 'g6-localstorage.json'
   & node (Join-Path $here 'probe.mjs') make-docx $doc
-  StartApp @($doc)
+  $null = StartApp @($doc)
   Start-Sleep 10
   Probe @('seed', '--out', (Join-Path $Out 'seed.json'))
+  if ($NoFeedRewrite) {
+    & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not seed Electron localStorage marker for unmodified candidate check' }
+  }
   StopApp
+  if ($NoFeedRewrite) {
+    $dpapiHex = ReadDpapiKeyHex $ud
+    if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
+    $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for unmodified candidate check' }
+  }
   Hashes 'seeded'
   Step 'seeded' (Get-Content -Raw (Join-Path $Out 'seed.json') | ConvertFrom-Json)
 
   # 3. the update, through the app's dialog
   Feed $To $ToVersion $ToYml
-  StartApp @()
+  $null = StartApp @() -UseProxy:$NoFeedRewrite
   $installersBefore = @(Get-Process | ForEach-Object Id)
   $held = $null
   if ($Fault -eq 'lock-file') {
@@ -293,6 +548,7 @@ try {
   }
   & node (Join-Path $here 'probe.mjs') update --port $Port --version $ToVersion
   if ($LASTEXITCODE -ne 0) { Fail 'the update did not reach "downloaded"' }
+  VerifyChannelYmlServed $ToVersion $ToYml 'to'
   $t = [Diagnostics.Stopwatch]::StartNew()
   $installer = $null
   for ($i = 0; $i -lt 120 -and -not $installer; $i++) {
@@ -306,7 +562,28 @@ try {
   # the debugger is set here, not while the old app runs: Windows reads it for
   # every SeuOffice.exe that starts, the old app's renderer and GPU processes
   # included (run 43435143003: the update probe then found no page)
+  $ifeoMarker = Join-Path $Out 'ifeo-blocked.json'
   if ($Fault -eq 'block-start') {
+    $nodeExe = (Get-Command node -ErrorAction Stop).Source
+    $ifeoBlocker = Join-Path $Out 'ifeo-blocker.mjs'
+    if (Test-Path -LiteralPath $ifeoMarker) { Remove-Item -Force -LiteralPath $ifeoMarker }
+    @'
+import { renameSync, writeFileSync } from 'node:fs'
+const marker = process.argv[2]
+const target = process.argv[3] ?? ''
+const args = process.argv.slice(4)
+const payload = JSON.stringify({
+  intercepted: true,
+  at: new Date().toISOString(),
+  pid: process.pid,
+  target,
+  args,
+}, null, 2) + '\n'
+const tmp = `${marker}.${process.pid}.tmp`
+writeFileSync(tmp, payload)
+renameSync(tmp, marker)
+process.exit(1)
+'@ | Set-Content -Encoding utf8 -LiteralPath $ifeoBlocker
     $script:ifeoHadKey = Test-Path -LiteralPath $ifeo
     if ($script:ifeoHadKey) {
       $existingIfeo = Get-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
@@ -317,7 +594,8 @@ try {
     } else {
       New-Item -Force -Path $ifeo | Out-Null
     }
-    Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value 'C:\migration-test\no-such-debugger.exe'
+    $debuggerCmd = "`"$nodeExe`" `"$ifeoBlocker`" `"$ifeoMarker`""
+    Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $debuggerCmd -ErrorAction Stop
     $script:ifeoOwned = $true
   }
   # read the exit code later: the handle must be taken while the process runs
@@ -362,9 +640,10 @@ try {
       Fail 'the sign-in recovery did not put the previous version and Uninstall key back'
     }
   } elseif ($Fault -eq 'block-start' -and $installer) {
-    # Wait until the new version is staged beside .previous and IFEO blocks its
-    # launch, then restore only our owned IFEO entry before hooks.nsh rolls back
-    # and auto-restarts the previous SeuOffice.exe (g6-windows.ps1 pattern).
+    # Wait until the new version is staged beside .previous AND our IFEO blocker
+    # wrapper directly records intercepting the new SeuOffice.exe launch, then
+    # restore and verify our owned IFEO entry before hooks.nsh rolls back and
+    # auto-restarts the previous SeuOffice.exe.
     $stageClock = [Diagnostics.Stopwatch]::StartNew()
     $newPlaced = $false
     while ($stageClock.Elapsed.TotalSeconds -lt 180 -and -not $installer.HasExited) {
@@ -381,10 +660,33 @@ try {
       if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
       Fail "block-start installer never staged v$ToVersion beside .previous"
     }
-    Start-Sleep 15
+    $interceptClock = [Diagnostics.Stopwatch]::StartNew()
+    $blockedEvent = $null
+    while ($interceptClock.Elapsed.TotalSeconds -lt 120 -and -not $installer.HasExited) {
+      if (Test-Path -LiteralPath $ifeoMarker -PathType Leaf) {
+        $candidateEvent = Get-Content -Raw -LiteralPath $ifeoMarker | ConvertFrom-Json
+        if ($candidateEvent.intercepted -eq $true -and $candidateEvent.target) {
+          $blockedEvent = $candidateEvent
+          break
+        }
+      }
+      Start-Sleep -Milliseconds 250
+    }
+    if (-not $blockedEvent) {
+      RestoreIfeo
+      if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
+      Fail 'block-start did not observe IFEO blocker intercepting the new SeuOffice.exe launch'
+    }
     if (AppProcesses) {
       RestoreIfeo
       Fail 'block-start did not block the new SeuOffice.exe launch'
+    }
+    Step 'ifeo-blocked' @{
+      intercepted = $true
+      target = $blockedEvent.target
+      args = @($blockedEvent.args)
+      pid = $blockedEvent.pid
+      at = $blockedEvent.at
     }
     RestoreIfeo
     for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
@@ -442,22 +744,33 @@ try {
   # 4. the data, read by the app now installed
   $expected = if ($Fault -eq 'none') { $ToVersion } else { $fromVersion }
   if ($version -ne $expected) { Fail "installed version $version, expected $expected" }
-  StartApp @()
-  Start-Sleep 10
-  Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $expected)
+  if ($Fault -eq 'none' -and $NoFeedRewrite) {
+    $candProc = StartApp @() -NoCdp
+    UiCheckCandidate $candProc $docLeaf $expected $g6Fixture
+  } else {
+    $null = StartApp @()
+    Start-Sleep 10
+    Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $expected)
+  }
   StopApp
   Hashes 'checked'
   Step 'checked' @{ version = $expected }
 
   # 5. the new build updates itself from the same feed
   if ($Fault -eq 'none' -and $Next) {
-    Feed $Next $NextVersion $NextYml $To
-    StartApp @()
+    Feed $Next $NextVersion $NextYml $To $ToVersion
     $t = [Diagnostics.Stopwatch]::StartNew()
-    & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
-    if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }
+    if ($NoFeedRewrite) {
+      $candProc = StartApp @() -NoCdp -UseProxy
+      UiTriggerSecondUpdate $candProc $NextVersion
+    } else {
+      $null = StartApp @()
+      & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
+      if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }
+    }
     $downloadSeconds = $t.Elapsed.TotalSeconds
-    # what the updater took from the feed: actual HTTP GET 200/206 blockmap and range transfers only (HEAD excluded)
+    VerifyChannelYmlServed $NextVersion $NextYml 'next'
+    # what the updater took from the feed: actual completed HTTP GET 200/206 blockmap and range transfers only (HEAD and aborted excluded)
     $name = Split-Path -Leaf $Next
     $feedLogLines = @(Get-Content (Join-Path $Out "feed-$NextVersion.log"))
     $log = @($feedLogLines | Where-Object { $_ -match ('^GET\s+' + [regex]::Escape("/$name") + '\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$') })
@@ -478,18 +791,29 @@ try {
     Start-Sleep 10
     if ((ExeVersion) -ne $NextVersion) { Fail "second update installed $(ExeVersion), expected $NextVersion" }
     StopApp
-    StartApp @()
-    Start-Sleep 10
-    Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $NextVersion)
+    if ($NoFeedRewrite) {
+      $nextProc = StartApp @() -NoCdp
+      UiCheckCandidate $nextProc $docLeaf $NextVersion $g6Fixture
+    } else {
+      $null = StartApp @()
+      Start-Sleep 10
+      Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $NextVersion)
+    }
     StopApp
     Step 'second-update' @{ version = (ExeVersion) }
   }
+  $toYmlVerified = [bool]($script:result.channelYmlEvidence.Contains('to') -and $script:result.channelYmlEvidence['to'].verified -eq $true)
+  $nextYmlRequired = ($Fault -eq 'none' -and [bool]$Next)
+  $nextYmlVerified = (-not $nextYmlRequired) -or [bool]($script:result.channelYmlEvidence.Contains('next') -and $script:result.channelYmlEvidence['next'].verified -eq $true)
+  $script:result.originalChannelYmlUsed = $toYmlVerified -and $nextYmlVerified
   $result.unmodifiedCandidate = (-not $result.feedRewritten) -and (-not $result.resigned) -and $result.originalChannelYmlUsed
   $result.passed = $true
 } finally {
-  RestoreIfeo
-  if ($held) { $held.Dispose() }
-  if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
-  StopApp
-  Save
+  try { RestoreIfeo } finally {
+    CleanupProxyTls
+    if ($held) { $held.Dispose() }
+    if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
+    StopApp
+    Save
+  }
 }
