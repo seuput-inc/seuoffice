@@ -447,7 +447,7 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
 
   for (const origin of ORIGINS) {
     for (const channel of ['latest', 'stable'] as const) {
-      const macDir = join(storeResults, `migration-mac-${origin}-${channel}`)
+      const macDir = join(storeResults, `migration-unmodified-mac-${origin}-${channel}`)
       mkdirSync(macDir, { recursive: true })
       writeFileSync(
         join(macDir, 'result.json'),
@@ -479,7 +479,10 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
       )
 
       for (const fault of ['none', 'kill-installer', 'block-start', 'lock-file'] as const) {
-        const winDir = join(storeResults, `migration-windows-${origin}-${channel}-${fault}`)
+        const winDir = join(
+          storeResults,
+          `migration-unmodified-windows-${origin}-${channel}-${fault}`,
+        )
         mkdirSync(winDir, { recursive: true })
         writeFileSync(
           join(winDir, 'result.json'),
@@ -638,7 +641,11 @@ describe('buildG6ReleaseReceipt (P0-1 unmodified candidate & promotable G6 recei
       ['unmodifiedFalse', { unmodifiedCandidate: false }],
     ] as const) {
       const { storeResults } = createVerifiedFixture()
-      const macPath = join(storeResults, `migration-mac-${ORIGINS[0]}-latest`, 'result.json')
+      const macPath = join(
+        storeResults,
+        `migration-unmodified-mac-${ORIGINS[0]}-latest`,
+        'result.json',
+      )
       const mac = JSON.parse(readFileSync(macPath, 'utf8'))
       Object.assign(mac, mutation)
       writeFileSync(macPath, `${JSON.stringify(mac, null, 2)}\n`)
@@ -1110,10 +1117,12 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
   )
   const releaseDoc = readFileSync(join(ROOT, 'docs/seuoffice/판-내기.md'), 'utf8')
 
-  it('records feedRewritten/resigned/unmodifiedCandidate flags in mac-runner.sh and win-desktop.ps1', () => {
-    expect(macRunner).toContain('const feedRewritten = true')
-    expect(macRunner).toContain('const resigned = true')
+  it('records feedRewritten/resigned/unmodifiedCandidate flags, owned IFEO restore, and GET-only blockmap logging', () => {
+    expect(macRunner).toContain('unmodified_mode=${UNMODIFIED_CANDIDATE:-false}')
+    expect(macRunner).toContain('feed_rewritten=true')
+    expect(macRunner).toContain('resigned=true')
     expect(macRunner).toContain('unmodifiedCandidate')
+    expect(winDesktop).toContain('[switch]$NoFeedRewrite')
     expect(winDesktop).toContain('$script:result.feedRewritten = $true')
     expect(winDesktop).toContain('unmodifiedCandidate')
     expect(winDesktop).toContain('runOnceRegistered')
@@ -1122,11 +1131,35 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     expect(winDesktop).toContain('uninstallKeyRestored')
     expect(winDesktop).toContain('blockMapRequests')
     expect(winDesktop).not.toContain('blockMap = Test-Path "$Next.blockmap"')
+    // P0-2: IFEO ownership tracking and RestoreIfeo before rollback auto-restart check.
+    expect(winDesktop).toContain('function RestoreIfeo')
+    expect(winDesktop).toContain('$script:ifeoOwned = $true')
+    const blockStartIdx = winDesktop.indexOf("elseif ($Fault -eq 'block-start' -and $installer)")
+    const restoreBeforeWaitIdx = winDesktop.indexOf('RestoreIfeo', blockStartIdx)
+    const afterInstallWaitIdx = winDesktop.indexOf(
+      'for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++)',
+    )
+    expect(blockStartIdx).toBeGreaterThan(-1)
+    expect(restoreBeforeWaitIdx).toBeGreaterThan(blockStartIdx)
+    expect(restoreBeforeWaitIdx).toBeLessThan(afterInstallWaitIdx)
+    // P1-3: Exclude HEAD requests completely from rangeBytes, blockMapRequests, and wholeFile.
+    expect(winDesktop).toContain("'^GET\\s+'")
+    expect(winDesktop).not.toContain('(GET|HEAD)')
   })
 
-  it('enforces dual-channel, matching source SHAs, and unmodified-candidate receipt gate in workflow and doc', () => {
+  it('separates modified-install baseline from unmodified real-UI release-receipt and pins GITHUB_SHA in resolve', () => {
     expect(migrationWorkflow).toContain('to_source_sha and next_source_sha must match')
-    expect(migrationWorkflow).toContain('node scripts/build-g6-release-receipt.mjs')
+    expect(migrationWorkflow).toContain('must match workflow commit GITHUB_SHA')
+    expect(migrationWorkflow).toContain('unmodified_candidate:')
+    expect(migrationWorkflow).toContain('  baseline-evidence:')
+    expect(migrationWorkflow).toContain('  unmodified-windows:')
+    expect(migrationWorkflow).toContain('  unmodified-mac:')
+    const receiptJob = migrationWorkflow.slice(migrationWorkflow.indexOf('  release-receipt:'))
+    expect(receiptJob).toContain('needs: [resolve, unmodified-windows, unmodified-mac]')
+    expect(receiptJob).not.toContain('needs: [resolve, windows, mac]')
+    expect(receiptJob).toContain('pattern: migration-unmodified-*')
+    expect(receiptJob).toContain('ARTIFACT_PREFIX: migration-unmodified')
+    expect(receiptJob).toContain('node scripts/build-g6-release-receipt.mjs')
     expect(releaseDoc).toContain('feedRewritten: false')
     expect(releaseDoc).toContain('unmodifiedCandidate: true')
     expect(releaseDoc).toContain('block-start')

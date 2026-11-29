@@ -76,7 +76,13 @@ if (command === 'make') {
     if (!entry.includes(`sha512: ${sha512}`) || !entry.includes(`size: ${bytes.length}`)) {
       throw new Error(`${values.yml} does not describe ${name} byte for byte`)
     }
-    writeFileSync(join(out, `latest${suffix}.yml`), published)
+    const feedFileName = basename(values.yml)
+    if (feedFileName !== `latest${suffix}.yml` && feedFileName !== `stable${suffix}.yml`) {
+      throw new Error(
+        `expected latest${suffix}.yml or stable${suffix}.yml for ${name}, got ${feedFileName}`,
+      )
+    }
+    writeFileSync(join(out, feedFileName), published)
     console.log(published)
     process.exit(0)
   }
@@ -111,21 +117,30 @@ if (command === 'make') {
     }
     // one range only: several (electron-updater's generic provider asks for
     // up to 1000 at once) get the whole file, which makes it download fully
+    const isHead = req.method === 'HEAD'
     const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '')
     if (range && Number(range[2]) < size && Number(range[1]) <= Number(range[2])) {
       const [start, end] = [Number(range[1]), Number(range[2])]
-      console.log(req.method, req.url, 'range', start, end, 'bytes', end - start + 1)
+      if (isHead) {
+        console.log(req.method, req.url, 'head-range', start, end)
+      } else {
+        console.log(req.method, req.url, 'range', start, end, 'bytes', end - start + 1)
+      }
       res.writeHead(206, {
         'content-length': end - start + 1,
         'content-range': `bytes ${start}-${end}/${size}`,
       })
-      if (req.method === 'HEAD') res.end()
+      if (isHead) res.end()
       else createReadStream(path, { start, end }).pipe(res)
       return
     }
-    console.log(req.method, req.url, 'bytes', size)
+    if (isHead) {
+      console.log(req.method, req.url, 'head', size)
+    } else {
+      console.log(req.method, req.url, 'bytes', size)
+    }
     res.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
-    if (req.method === 'HEAD') res.end()
+    if (isHead) res.end()
     else createReadStream(path).pipe(res)
   }).listen(port, '127.0.0.1', () => console.log(`feed ${dir} on http://127.0.0.1:${port}/`))
 } else if (command === 'point') {
