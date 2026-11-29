@@ -128,13 +128,13 @@ export const VERIFIED_CRATE_OVERRIDES = Object.freeze({
     'MIT',
     'simd-0.8.0.txt',
     'https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE',
-    '14e66de892a0e218a4d60b2cc41a17a28080c46621d812fa2471983d8c524748',
+    '71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d',
   ),
   'vsimd@0.8.0': singleVerbatim(
     'MIT',
     'simd-0.8.0.txt',
     'https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE',
-    '14e66de892a0e218a4d60b2cc41a17a28080c46621d812fa2471983d8c524748',
+    '71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d',
   ),
   'webview2-com@0.39.1': singleVerbatim(
     'MIT',
@@ -152,7 +152,7 @@ export const VERIFIED_CRATE_OVERRIDES = Object.freeze({
     'MIT',
     'wuff-0.2.10.txt',
     'https://github.com/nicoburns/wuff/blob/0bb77cb3448100b8f560abf796014c8b85d75e23/LICENSE',
-    '68e919f7683983aeaef30f09f955f4769a7f540aa71d1b089a1abd7b451a3f21',
+    '4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7',
   ),
   'yasna@0.5.2': Object.freeze({
     spdx: 'MIT OR Apache-2.0',
@@ -169,7 +169,7 @@ export const VERIFIED_CRATE_OVERRIDES = Object.freeze({
         file: 'yasna-0.5.2-LICENSE-APACHE.txt',
         source:
           'https://github.com/qnighy/yasna.rs/blob/b7e65f9a4c317494cce2d18ea02b3d6eaaea7985/LICENSE-APACHE',
-        sha256: '143368af9701a24ebaf89fe5310ad8116ca71e8e99f17415c0dd893f6a256ae4',
+        sha256: 'a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2',
       }),
     ]),
   }),
@@ -181,7 +181,7 @@ export const VERIFIED_CRATE_OVERRIDES = Object.freeze({
         file: 'zune-image-LICENSE.md.txt',
         source:
           'https://github.com/etemesi254/zune-image/blob/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE.md',
-        sha256: '07dd1c7661a3393fd6f808aae97e76c2ed780b9bdf41f84c3fb07663f96af709',
+        sha256: 'c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c',
       }),
       Object.freeze({
         kind: 'upstream-verbatim',
@@ -201,7 +201,7 @@ export const VERIFIED_CRATE_OVERRIDES = Object.freeze({
         file: 'zune-image-LICENSE.md.txt',
         source:
           'https://github.com/etemesi254/zune-image/blob/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE.md',
-        sha256: '07dd1c7661a3393fd6f808aae97e76c2ed780b9bdf41f84c3fb07663f96af709',
+        sha256: 'c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c',
       }),
       Object.freeze({
         kind: 'upstream-verbatim',

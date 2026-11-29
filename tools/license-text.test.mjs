@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -205,4 +206,50 @@ test('resolveCrateLicenseText prefers verbatim license files and safe Cargo lice
       null,
     )
   })
+})
+
+test('pinned upstream-verbatim override files match exact upstream bytes without whitespace edits', () => {
+  const overrideDir = join(import.meta.dirname, 'crate-license-overrides')
+  const expectedUpstream = [
+    {
+      file: 'simd-0.8.0.txt',
+      length: 1062,
+      sha256: '71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d',
+      endsWithNewline: false,
+    },
+    {
+      file: 'wuff-0.2.10.txt',
+      length: 1104,
+      sha256: '4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7',
+      endsWithNewline: false,
+    },
+    {
+      file: 'yasna-0.5.2-LICENSE-APACHE.txt',
+      length: 10847,
+      sha256: 'a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2',
+      startsWith: ' '.repeat(30) + 'Apache License\n',
+    },
+    {
+      file: 'zune-image-LICENSE.md.txt',
+      length: 357,
+      sha256: 'c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c',
+      endsWithNewline: false,
+    },
+  ]
+  for (const spec of expectedUpstream) {
+    const bytes = readFileSync(join(overrideDir, spec.file))
+    assert.equal(bytes.length, spec.length, `${spec.file} byte length must match upstream verbatim`)
+    assert.equal(
+      createHash('sha256').update(bytes).digest('hex'),
+      spec.sha256,
+      `${spec.file} SHA-256 must match exact upstream commit bytes`,
+    )
+    const text = bytes.toString('utf8')
+    if (spec.endsWithNewline === false) {
+      assert.equal(text.endsWith('\n'), false, `${spec.file} must not add a trailing newline`)
+    }
+    if (spec.startsWith) {
+      assert.ok(text.startsWith(spec.startsWith), `${spec.file} must preserve upstream indentation`)
+    }
+  }
 })
