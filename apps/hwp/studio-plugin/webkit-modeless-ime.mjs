@@ -18,9 +18,37 @@ export const WEBKIT_MODELESS_IME_MODULE = '@seuoffice/studio-webkit-modeless-ime
 const SINGLE_HANGUL_JAMO = /^[\u3131-\u3163]$/
 const TRAILING_HANGUL = /[\u3131-\u3163\uAC00-\uD7A3]$/
 
+/**
+ * Whether the runtime is desktop macOS WebKit (Safari / WKWebView, excluding iOS/iPadOS and
+ * Chromium/WebView2/Electron/Firefox engines).
+ */
+export function isMacWebKit(nav = globalThis.navigator) {
+  if (!nav) return false
+  const ua = typeof nav.userAgent === 'string' ? nav.userAgent : ''
+  const platform = typeof nav.platform === 'string' ? nav.platform : ''
+  const isIOS =
+    /iPad|iPhone|iPod/.test(ua) || (platform === 'MacIntel' && (nav.maxTouchPoints ?? 0) > 1)
+  if (isIOS) return false
+  const isMac = /Macintosh|Mac OS X/.test(ua) || /Mac/i.test(platform)
+  if (!isMac) return false
+  const isWebKit = /AppleWebKit/.test(ua)
+  const isNonWebKit = /Chrome|Chromium|CriOS|Edg|EdgA|EdgiOS|OPR|Firefox|FxiOS|Electron/.test(ua)
+  return isWebKit && !isNonWebKit
+}
+
 /** Whether an input event starts a modeless Hangul jamo insertion outside composition. */
 export function isModelessHangulStart(text, inputType) {
   return inputType === 'insertText' && SINGLE_HANGUL_JAMO.test(text)
+}
+
+function navigatorOf(ih) {
+  return ih?.textarea?.ownerDocument?.defaultView?.navigator ?? globalThis.navigator
+}
+
+function currentMode(ih) {
+  if (ih.cursor.isInHeaderFooter()) return 'headerFooter'
+  if (ih.cursor.isInFootnote()) return 'footnote'
+  return 'body'
 }
 
 function currentAnchor(ih) {
@@ -37,6 +65,43 @@ function currentOffset(ih) {
   if (ih.cursor.isInHeaderFooter()) return ih.cursor.hfCharOffset
   if (ih.cursor.isInFootnote()) return ih.cursor.fnCharOffset
   return ih.cursor.getPosition().charOffset
+}
+
+function snapshotHeaderFooterTarget(ih) {
+  return {
+    target: {
+      sectionIdx: ih.cursor.hfSectionIdx,
+      isHeader: ih.cursor.headerFooterMode === 'header',
+      applyTo: ih.cursor.hfApplyTo,
+      previewPage: ih.cursor.hfPreviewPage,
+    },
+    paraIdx: ih.cursor.hfParaIdx,
+  }
+}
+
+function snapshotFootnoteTarget(ih) {
+  return {
+    target: {
+      sectionIdx: ih.cursor.fnSectionIdx,
+      paraIdx: ih.cursor.fnParaIdx,
+      controlIdx: ih.cursor.fnControlIdx,
+      footnoteIndex: ih.cursor.fnFootnoteIndex,
+      pageNum: ih.cursor.fnPageNum,
+    },
+    innerParaIdx: ih.cursor.fnInnerParaIdx,
+  }
+}
+
+function isBodyLogicalAnchor(ih, mode, anchor) {
+  return (
+    mode === 'body' &&
+    anchor.parentParaIndex === undefined &&
+    !anchor.isTextBox &&
+    typeof ih.wasm?.getParagraphLength === 'function' &&
+    typeof ih.wasm?.getLogicalLength === 'function' &&
+    anchor.charOffset > ih.wasm.getParagraphLength(anchor.sectionIndex, anchor.paragraphIndex) &&
+    anchor.charOffset >= ih.wasm.getLogicalLength(anchor.sectionIndex, anchor.paragraphIndex)
+  )
 }
 
 function moveCaret(ih, anchor, offset) {
@@ -61,13 +126,55 @@ function sameLocation(a, b) {
   )
 }
 
+function sameHeaderFooterTarget(ih, hfTarget) {
+  if (!hfTarget) return false
+  return (
+    ih.cursor.hfSectionIdx === hfTarget.target.sectionIdx &&
+    (ih.cursor.headerFooterMode === 'header') === hfTarget.target.isHeader &&
+    ih.cursor.hfApplyTo === hfTarget.target.applyTo &&
+    ih.cursor.hfParaIdx === hfTarget.paraIdx
+  )
+}
+
+function sameFootnoteTarget(ih, fnTarget) {
+  if (!fnTarget) return false
+  return (
+    ih.cursor.fnSectionIdx === fnTarget.target.sectionIdx &&
+    ih.cursor.fnParaIdx === fnTarget.target.paraIdx &&
+    ih.cursor.fnControlIdx === fnTarget.target.controlIdx &&
+    ih.cursor.fnFootnoteIndex === fnTarget.target.footnoteIndex &&
+    ih.cursor.fnInnerParaIdx === fnTarget.innerParaIdx
+  )
+}
+
 function detachListeners(state) {
   for (const off of state.listeners.splice(0)) off()
 }
 
+function discardFragment(ih, fragmentId) {
+  if (fragmentId !== null && fragmentId !== undefined) {
+    ih.wasm?.discardDeleteFragment?.(fragmentId)
+  }
+}
+
+function rollbackSelectionDelete(ih) {
+  if (typeof ih.handleUndo === 'function') {
+    ih.handleUndo()
+    return
+  }
+  if (typeof ih.undo === 'function') {
+    ih.undo()
+    return
+  }
+  if (typeof ih.history?.undo === 'function') {
+    ih.history.undo(ih.wasm)
+    ih.afterEdit?.()
+  }
+}
+
 /**
  * Finalizes an active modeless Hangul session: removes boundary listeners, clears the textarea,
- * and records the already-inserted text in the editor's undo history.
+ * and records the already-inserted text in the editor's undo history using the start-time target.
  */
 export function commitWebKitModelessIme(ih, createCommand) {
   const state = ih._webkitModelessIme
@@ -77,26 +184,58 @@ export function commitWebKitModelessIme(ih, createCommand) {
   ih.textarea.value = ''
   ih.resetRawTextMutationEffects?.()
 
-  if (state.length <= 0) return
+  const meta = {
+    hfTarget: state.hfTarget,
+    fnTarget: state.fnTarget,
+    bodyLogical: state.bodyLogical,
+    fragmentId: state.fragmentId,
+  }
+
+  if (state.length <= 0) {
+    discardFragment(ih, state.fragmentId)
+    return
+  }
   const text = state.text
-  if (!text) return
+  if (!text) {
+    discardFragment(ih, state.fragmentId)
+    return
+  }
   const factory = createCommand ?? state.createCommand
-  if (typeof factory !== 'function') return
+  if (typeof factory !== 'function') {
+    discardFragment(ih, state.fragmentId)
+    return
+  }
 
   if (state.mode === 'headerFooter') {
-    const command = factory('headerFooter', state.anchor, text, ih)
+    const command = factory('headerFooter', state.anchor, text, ih, meta)
     if (command) ih.executeOperation({ kind: 'record', command })
     return
   }
   if (state.mode === 'footnote') {
-    const command = factory('footnote', state.anchor, text, ih)
+    const command = factory('footnote', state.anchor, text, ih, meta)
     if (command) ih.executeOperation({ kind: 'record', command })
     return
   }
-  const insertedText = ih.getTextAt?.(state.anchor, state.length) || text
-  if (!insertedText) return
-  const command = factory('body', state.anchor, insertedText, ih)
+
+  const textAnchor =
+    state.bodyLogical && typeof ih.wasm?.logicalToTextOffset === 'function'
+      ? {
+          ...state.anchor,
+          charOffset: ih.wasm.logicalToTextOffset(
+            state.anchor.sectionIndex,
+            state.anchor.paragraphIndex,
+            state.anchor.charOffset,
+          ),
+        }
+      : state.anchor
+  const insertedText = ih.getTextAt?.(textAnchor, state.length) || text
+  if (!insertedText) {
+    discardFragment(ih, state.fragmentId)
+    return
+  }
+  const command = factory('body', state.anchor, insertedText, ih, meta)
   if (command) ih.executeOperation({ kind: 'record', command })
+  else discardFragment(ih, state.fragmentId)
 }
 
 function attachListeners(ih, state) {
@@ -128,8 +267,8 @@ function attachListeners(ih, state) {
 
 /**
  * If macOS transitions from an active modeless Hangul insertion into explicit `setMarkedText:`
- * (`compositionstart`), hand off the tracked anchor and length so the first jamo is replaced
- * cleanly instead of being left orphaned before the composition.
+ * (`compositionstart`), hand off the tracked anchor, logical-offset mode, and length so the
+ * first jamo is replaced cleanly instead of being left orphaned before the composition.
  */
 export function adoptWebKitModelessComposition(ih) {
   const state = ih._webkitModelessIme
@@ -140,12 +279,33 @@ export function adoptWebKitModelessComposition(ih) {
   ih.isComposing = true
   ih.compositionAnchor = state.anchor
   ih.compositionLength = state.length
-  ih.compositionBodyLogical = false
+  ih.compositionBodyLogical = state.bodyLogical
   ih.headerFooterSelectionComposition = false
   ih._compositionCovered = ''
-  ih._compositionFragment = null
+  ih._compositionFragment = state.fragmentId
   ih._lastCompositionText = state.text
   return true
+}
+
+function runReplaceTextAtRaw(ih, state, text) {
+  if (!state.bodyLogical) {
+    ih.replaceTextAtRaw(state.anchor, state.length, text)
+    return
+  }
+  const prevComposing = ih.isComposing
+  const prevBodyLogical = ih.compositionBodyLogical
+  const prevFragment = ih._compositionFragment
+  ih.isComposing = true
+  ih.compositionBodyLogical = true
+  ih._compositionFragment = state.fragmentId
+  try {
+    ih.replaceTextAtRaw(state.anchor, state.length, text)
+    state.fragmentId = ih._compositionFragment ?? state.fragmentId
+  } finally {
+    ih.isComposing = prevComposing
+    ih.compositionBodyLogical = prevBodyLogical
+    ih._compositionFragment = prevFragment
+  }
 }
 
 /**
@@ -158,24 +318,24 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
 
   if (state) {
     // If an external command moved the caret or switched submode, commit the old span first.
-    const mode = ih.cursor.isInHeaderFooter()
-      ? 'headerFooter'
-      : ih.cursor.isInFootnote()
-        ? 'footnote'
-        : 'body'
+    const mode = currentMode(ih)
     const expectedOffset = state.anchor.charOffset + state.length
     const pos = ih.cursor.getPosition()
     const drifted =
       mode !== state.mode ||
       currentOffset(ih) !== expectedOffset ||
-      (mode === 'body' && !sameLocation(pos, state.anchor))
+      (mode === 'body' && !sameLocation(pos, state.anchor)) ||
+      (mode === 'headerFooter' && !sameHeaderFooterTarget(ih, state.hfTarget)) ||
+      (mode === 'footnote' && !sameFootnoteTarget(ih, state.fnTarget))
     if (drifted || inputType === 'insertFromPaste' || inputType === 'insertFromDrop') {
       commitWebKitModelessIme(ih, createCommand)
       state = null
     }
   }
 
+  let deletedSelection = false
   if (!state) {
+    if (!isMacWebKit(navigatorOf(ih))) return false
     // Let rhwp-studio's ghost-input guard absorb a duplicate input right after compositionend.
     if (ih._lastComposedText && text === ih._lastComposedText) return false
     if (!isModelessHangulStart(text, inputType)) return false
@@ -187,23 +347,33 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
         ih.textarea.value = ''
         return true
       }
+      // Verify the insertion target before deleting the selection so a form-mode refusal never
+      // leaves the selection deleted without inserting text.
+      const ordered = ih.cursor.getSelectionOrdered?.()
+      const prospective = ordered?.start ?? currentAnchor(ih)
+      if (ih.canInsertTextInFormMode?.(prospective) === false) {
+        ih.textarea.value = ''
+        return true
+      }
       ih.deleteSelection()
+      deletedSelection = true
     }
     const anchor = currentAnchor(ih)
     if (ih.canInsertTextInFormMode?.(anchor) === false) {
+      if (deletedSelection) rollbackSelectionDelete(ih)
       ih.textarea.value = ''
       return true
     }
-    const mode = ih.cursor.isInHeaderFooter()
-      ? 'headerFooter'
-      : ih.cursor.isInFootnote()
-        ? 'footnote'
-        : 'body'
+    const mode = currentMode(ih)
     state = {
       anchor,
       length: 0,
       text: '',
       mode,
+      hfTarget: mode === 'headerFooter' ? snapshotHeaderFooterTarget(ih) : null,
+      fnTarget: mode === 'footnote' ? snapshotFootnoteTarget(ih) : null,
+      bodyLogical: isBodyLogicalAnchor(ih, mode, anchor),
+      fragmentId: null,
       beforePageIndex: ih.cursor.getRect?.()?.pageIndex,
       createCommand,
       listeners: [],
@@ -212,18 +382,38 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
     attachListeners(ih, state)
   }
 
-  if (ih.canInsertTextInFormMode?.(state.anchor) === false) {
-    commitWebKitModelessIme(ih, createCommand)
+  if (
+    ih.canInsertTextInFormMode?.(state.anchor) === false ||
+    (state.length > 0 && ih.canDeleteTextInFormMode?.(state.anchor, state.length) === false)
+  ) {
+    if (state.length > 0) {
+      commitWebKitModelessIme(ih, createCommand)
+    } else {
+      detachListeners(state)
+      ih._webkitModelessIme = null
+      discardFragment(ih, state.fragmentId)
+      if (deletedSelection) rollbackSelectionDelete(ih)
+      ih.textarea.value = ''
+    }
     return true
   }
 
   ih.resetRawTextMutationEffects?.()
   try {
-    ih.replaceTextAtRaw(state.anchor, state.length, text)
+    runReplaceTextAtRaw(ih, state, text)
   } catch {
-    detachListeners(state)
-    ih._webkitModelessIme = null
-    ih.textarea.value = ''
+    if (state.length > 0) {
+      // Preserve the previous committed composition text in the document and record it in undo.
+      moveCaret(ih, state.anchor, state.anchor.charOffset + state.length)
+      commitWebKitModelessIme(ih, createCommand)
+      ih.afterEdit?.()
+    } else {
+      detachListeners(state)
+      ih._webkitModelessIme = null
+      discardFragment(ih, state.fragmentId)
+      if (deletedSelection) rollbackSelectionDelete(ih)
+      ih.textarea.value = ''
+    }
     return true
   }
   const nextLength = charCount(text)
@@ -250,6 +440,7 @@ export function handleWebKitModelessInput(ih, e, text, charCount, createCommand)
   if (nextLength === 0) {
     detachListeners(state)
     ih._webkitModelessIme = null
+    discardFragment(ih, state.fragmentId)
     ih.textarea.value = ''
     return true
   }
