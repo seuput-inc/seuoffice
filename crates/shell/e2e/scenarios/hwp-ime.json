@@ -21,7 +21,7 @@
     {
       "op": "query",
       "as": "prep-comp",
-      "js": "(() => { const w = document.querySelector('.hwp-editor-host iframe')?.contentWindow; if (!w) return false; if (w.__comp) return true; w.__comp = []; for (const type of ['keydown', 'compositionstart', 'compositionupdate', 'compositionend', 'beforeinput', 'input', 'focusin', 'focusout']) w.document.addEventListener(type, (e) => w.__comp.push(type + ':' + (type === 'keydown' ? e.key + '/' + e.keyCode : (e.data === undefined || e.data === null ? '' : e.data)) + ':' + (e.target.tagName || '')), true); return true })()"
+      "js": "(() => { const w = document.querySelector('.hwp-editor-host iframe')?.contentWindow; if (!w) return false; if (w.__comp) return true; w.__comp = []; for (const type of ['keydown', 'compositionstart', 'compositionupdate', 'compositionend', 'beforeinput', 'input', 'focusin', 'focusout']) w.document.addEventListener(type, (e) => w.__comp.push(type + ':' + (type === 'keydown' ? e.key + '/' + e.keyCode : (e.data === undefined || e.data === null ? '' : e.data)) + (e.inputType ? '[' + e.inputType + (e.isComposing ? ':c' : '') + ']' : '') + ':' + (e.target.tagName || '')), true); return true })()"
     },
     {
       "op": "ime",

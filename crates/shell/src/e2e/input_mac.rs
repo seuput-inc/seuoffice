@@ -31,6 +31,8 @@ use crate::host::on_ui;
 
 /// between two typed characters, so WebKit and the input method keep up in order
 const KEY_GAP: Duration = Duration::from_millis(40);
+/// between keyDown and keyUp for a CGEvent-backed IME keystroke so WebKit finishes KeyDown IPC
+const IME_KEY_HOLD: Duration = Duration::from_millis(25);
 /// between two raw keys of an input method, which composes each against the one before
 const IME_KEY_GAP: Duration = Duration::from_millis(120);
 /// after an input source change or before it is committed: the system answers asynchronously
@@ -272,8 +274,12 @@ unsafe impl RefEncode for CgEvent {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
 }
 
+/// `kCGEventSourceStateHIDSystemState`: binds synthetic CGEvents to the live HID keyboard state.
+const CG_EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1;
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGEventSourceCreate(state_id: i32) -> *const c_void;
     fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut CgEvent;
     fn CGEventSetFlags(event: *mut CgEvent, flags: u64);
 }
@@ -283,39 +289,54 @@ unsafe extern "C" {
     fn CFRelease(object: *const c_void);
 }
 
-/// Press and release one key as an `NSEvent` that wraps a real `CGEvent`. An input method is
-/// reached through the text input context, which hands the event to the system's input method
-/// process by its CGEvent; a bare `NSEvent` has none, and its keys came out as plain Latin.
-fn post_backed(window: &Window, stroke: &Stroke) -> Result<(), String> {
+/// Send one key edge (`down = true` for keyDown, `false` for keyUp) as an `NSEvent` wrapping a
+/// `CGEvent` bound to the live HID system state. An input method is reached through the text input
+/// context, which hands the event to the system's input method process by its CGEvent; a bare
+/// `NSEvent` has none, and its keys came out as plain Latin.
+fn post_backed_edge(
+    window: &Window,
+    code: u16,
+    flags: NSEventModifierFlags,
+    down: bool,
+) -> Result<(), String> {
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| "AppKit key events can only be sent on the UI thread.".to_owned())?;
     let native = ns_window(window)?;
     activate(mtm, native);
     let app = NSApplication::sharedApplication(mtm);
-    for down in [true, false] {
-        // SAFETY: the CGEvent is created, wrapped by `eventWithCGEvent:` (which retains what it
-        // needs) and released here; the wrapper is an autoreleased NSEvent.
-        let event: Option<Retained<NSEvent>> = unsafe {
-            let raw = CGEventCreateKeyboardEvent(std::ptr::null(), stroke.code, down);
-            if raw.is_null() {
-                None
-            } else {
-                CGEventSetFlags(raw, stroke.flags.bits() as u64);
-                let wrapped: Option<Retained<NSEvent>> =
-                    msg_send![objc2::class!(NSEvent), eventWithCGEvent: raw.cast_const()];
-                CFRelease(raw.cast_const().cast());
-                wrapped
-            }
-        };
-        let event = event.ok_or_else(|| "AppKit could not wrap the CGEvent.".to_owned())?;
-        app.sendEvent(&event);
-    }
+    // SAFETY: the CGEventSource and CGEvent are created, wrapped by `eventWithCGEvent:` (which
+    // retains what it needs) and released here; the wrapper is an autoreleased NSEvent.
+    let event: Option<Retained<NSEvent>> = unsafe {
+        let source = CGEventSourceCreate(CG_EVENT_SOURCE_HID_SYSTEM_STATE);
+        let raw = CGEventCreateKeyboardEvent(source, code, down);
+        if !source.is_null() {
+            CFRelease(source);
+        }
+        if raw.is_null() {
+            None
+        } else {
+            CGEventSetFlags(raw, flags.bits() as u64);
+            let wrapped: Option<Retained<NSEvent>> =
+                msg_send![objc2::class!(NSEvent), eventWithCGEvent: raw.cast_const()];
+            CFRelease(raw.cast_const().cast());
+            wrapped
+        }
+    };
+    let event = event.ok_or_else(|| "AppKit could not wrap the CGEvent.".to_owned())?;
+    app.sendEvent(&event);
     Ok(())
 }
 
-fn send_backed(ui: &Arc<dyn Thread>, window: &Window, stroke: Stroke) -> Result<(), String> {
-    let window = window.clone();
-    on_ui(ui, move || post_backed(&window, &stroke))
+fn send_backed(ui: &Arc<dyn Thread>, window: &Window, stroke: &Stroke) -> Result<(), String> {
+    let (code, flags) = (stroke.code, stroke.flags);
+    for down in [true, false] {
+        let window = window.clone();
+        on_ui(ui, move || post_backed_edge(&window, code, flags, down))?;
+        if down {
+            sleep(IME_KEY_HOLD);
+        }
+    }
+    Ok(())
 }
 
 /// The OS window number, which `xcap` lists the window under
@@ -425,8 +446,9 @@ pub(super) fn click(ui: &Arc<dyn Thread>, window: &Window, x: f64, y: f64) -> Re
 
 /// The first responder's text input context (a web view is a text input client): the source its
 /// keys are interpreted with. The system-wide selection alone left the keys as plain Latin text.
-/// Sets it when `id` is given; the answer is what it is set to afterwards.
-fn context_source(id: Option<&str>) -> Option<String> {
+/// Sets it when `id` is given; when `reactivate` is true, cycles `deactivate`/`activate` so the
+/// input method session binds before the first keystroke arrives.
+fn context_source(id: Option<&str>, reactivate: bool) -> Option<String> {
     // SAFETY: `NSTextInputContext` class methods and properties, sent on the UI thread; the
     // returned objects are retained for the duration of the calls.
     unsafe {
@@ -435,7 +457,13 @@ fn context_source(id: Option<&str>) -> Option<String> {
         let context = context?;
         if let Some(id) = id {
             let source = NSString::from_str(id);
+            if reactivate {
+                let _: () = msg_send![&*context, deactivate];
+            }
             let _: () = msg_send![&*context, setSelectedKeyboardInputSource: &*source];
+            if reactivate {
+                let _: () = msg_send![&*context, activate];
+            }
         }
         let current: Option<Retained<NSString>> = msg_send![&*context, selectedKeyboardInputSource];
         current.map(|source| source.to_string())
@@ -458,7 +486,7 @@ pub(super) fn ime_ko_2set(
         on_ui(ui, tis::current_id).ok_or("cannot read the current keyboard input source")?;
     on_ui(ui, || tis::select(tis::KOREAN_2SET))?;
     sleep(SETTLE);
-    let context = on_ui(ui, || context_source(Some(tis::KOREAN_2SET)));
+    let context = on_ui(ui, || context_source(Some(tis::KOREAN_2SET), true));
     sleep(SETTLE);
     let active = on_ui(ui, tis::current_id);
     let typed = if active.as_deref() == Some(tis::KOREAN_2SET) {
@@ -466,9 +494,9 @@ pub(super) fn ime_ko_2set(
         // erase it, so the real keys all compose
         let primed: Result<(), String> = if prime {
             keys.chars().next().map_or(Ok(()), |first| {
-                send_backed(ui, window, stroke_of(&TypedKey::Char(first)))?;
+                send_backed(ui, window, &stroke_of(&TypedKey::Char(first)))?;
                 sleep(IME_KEY_GAP);
-                send_backed(ui, window, stroke_of(&TypedKey::Backspace))?;
+                send_backed(ui, window, &stroke_of(&TypedKey::Backspace))?;
                 sleep(IME_KEY_GAP);
                 Ok(())
             })
@@ -477,7 +505,7 @@ pub(super) fn ime_ko_2set(
         };
         primed.and_then(|()| {
             keys.chars().try_for_each(|c| {
-                let result = send_backed(ui, window, stroke_of(&TypedKey::Char(c)));
+                let result = send_backed(ui, window, &stroke_of(&TypedKey::Char(c)));
                 sleep(IME_KEY_GAP);
                 result
             })
@@ -491,7 +519,7 @@ pub(super) fn ime_ko_2set(
     // leaving the input source commits the composition into the page
     let back = previous.clone();
     let restored = on_ui(ui, move || {
-        context_source(Some(&back));
+        context_source(Some(&back), false);
         tis::select(&back)
     });
     typed?;
