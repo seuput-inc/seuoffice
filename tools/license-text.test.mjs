@@ -67,9 +67,25 @@ test('resolveCrateLicenseText uses pinned verbatim upstream copyright/license fo
     assert.match(objcA, /Mads Marquart/)
     assert.match(objcA, /zlib License|This software is provided 'as-is'/)
 
-    // Every pinned override entry must resolve to a non-empty verbatim file.
+    // Every pinned override entry must declare explicit section provenance + SHA-256 and pass verification.
     for (const [key, entry] of Object.entries(licenseMod.VERIFIED_CRATE_OVERRIDES)) {
       const [name, version] = key.split('@')
+      assert.ok(
+        Array.isArray(entry.sections) && entry.sections.length > 0,
+        `${key} must declare explicit sections metadata`,
+      )
+      for (const section of entry.sections) {
+        assert.ok(
+          ['upstream-verbatim', 'spdx-referenced'].includes(section.kind),
+          `${key} section kind must be upstream-verbatim or spdx-referenced`,
+        )
+        assert.match(
+          section.source ?? '',
+          /^https:\/\//,
+          `${key} section must have https source URL`,
+        )
+        assert.match(section.sha256 ?? '', /^[a-f0-9]{64}$/, `${key} section must pin SHA-256`)
+      }
       const resolved = licenseMod.resolveCrateLicenseText({
         name,
         version,
@@ -80,6 +96,17 @@ test('resolveCrateLicenseText uses pinned verbatim upstream copyright/license fo
       assert.ok(resolved && resolved.length >= 200, `${key} override must resolve to full text`)
       assert.doesNotMatch(resolved, /Full legal code:/i, `${key} must not use abbreviated summary`)
     }
+    assert.equal(typeof licenseMod.verifyOverrideSectionHash, 'function')
+    assert.equal(
+      licenseMod.verifyOverrideSectionHash({
+        kind: 'upstream-verbatim',
+        file: 'alloc-stdlib-0.3.0.txt',
+        source: 'https://example.invalid',
+        sha256: '0'.repeat(64),
+      }),
+      null,
+      'mismatched section SHA-256 must fail closed',
+    )
   })
 })
 
