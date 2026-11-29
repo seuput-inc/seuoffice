@@ -1424,6 +1424,11 @@ describe('rhwp webkit-modeless-ime patch', () => {
     const patched = applyPatch('studio-webkit-modeless-ime', afterCollab)
     expect(patched).toContain(WEBKIT_MODELESS_IME_MODULE)
     expect(patched).toContain('if (adoptWebKitModelessComposition(this)) return;')
-    expect(patched).toContain('handleWebKitModelessInput(this, e, text, charCount,')
+    expect(patched).toContain(
+      'isMacWebKit() && handleWebKitModelessInput(this, e, text, charCount,',
+    )
+    expect(patched).toContain('meta?.hfTarget')
+    expect(patched).toContain('meta?.fnTarget')
+    expect(patched).toContain('meta?.bodyLogical')
   })
 })
