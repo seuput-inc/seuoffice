@@ -15,10 +15,12 @@ name: seuoffice desktop release
 #   stable  feeds stable.yml / stable-mac.yml, file names end in -stable. Its
 #           updater only takes the release GitHub marks Latest.
 #
-# Release model (decision 0027). Releases are batched: a push to main builds
-# nothing here. The maintainer starts a release once a batch of merged changes
-# is ready, by running this workflow by hand on main with `release` set
+# Release model (decision 0027, decision 0042). Releases are batched: a push to
+# main builds nothing here. The maintainer starts a release once a batch of
+# merged changes is ready, by running this workflow by hand on main with
+# `release` set:
 #   gh workflow run "seuoffice desktop release" --ref main -f release=true
+#   gh workflow run "seuoffice desktop release" --ref main -f release=true -f shell=tauri
 # which builds the next version (the highest v* tag plus one patch, or
 # apps/shell/package.json when that is higher) and publishes it as a GitHub
 # PRE-RELEASE only once the CI and seuoffice workflows passed on the same
@@ -48,6 +50,11 @@ on:
         description: Publish the next version as a pre-release (main only)
         type: boolean
         default: false
+      shell:
+        description: Desktop shell to build and publish (electron or tauri)
+        type: choice
+        options: [electron, tauri]
+        default: electron
       bridge_version:
         description: Build only the Electron bridge for both platforms (candidate branch only)
         type: string
@@ -91,6 +98,7 @@ jobs:
       version: ${{ steps.pick.outputs.version }}
       publish: ${{ steps.pick.outputs.publish }}
       bridge: ${{ steps.pick.outputs.bridge }}
+      shell: ${{ steps.pick.outputs.shell }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,11 +111,21 @@ jobs:
           BRIDGE_VERSION: ${{ inputs.bridge_version }}
           RELEASE: ${{ inputs.release }}
           MIGRATION_SEAM: ${{ inputs.migration_seam }}
+          SHELL_CHOICE: ${{ inputs.shell }}
         run: |
           set -euo pipefail
           base=$(node -p "require('./apps/shell/package.json').version")
           publish=false
           bridge=false
+          shell=${SHELL_CHOICE:-electron}
+          if [[ "$shell" != electron && "$shell" != tauri ]]; then
+            echo "::error::shell must be electron or tauri, got $shell"
+            exit 1
+          fi
+          if [[ "$shell" = tauri && ( -n "$BRIDGE_VERSION" || "$MIGRATION_SEAM" = true ) ]]; then
+            echo "::error::shell=tauri cannot be combined with bridge_version or migration_seam"
+            exit 1
+          fi
           if [[ "$MIGRATION_SEAM" = true && -z "$BRIDGE_VERSION" ]]; then
             echo "::error::migration_seam requires a build-only bridge_version dispatch"
             exit 1
@@ -159,7 +177,8 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "bridge=$bridge" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "version $version, publish $publish"
+          echo "shell=$shell" >> "$GITHUB_OUTPUT"
+          echo "version $version, publish $publish, shell $shell"
 
       - name: Check bridge signing and receipt validation before packaging
         if: steps.pick.outputs.bridge == 'true'
@@ -172,8 +191,9 @@ jobs:
         run: node tools/check-release-notes.mjs "${{ steps.pick.outputs.version }}"
 
   rust_bundle:
-    # a run that names candidate_version builds the Rust candidate beside the packages
-    if: needs.version.outputs.publish != 'true' && inputs.candidate_version != ''
+    # Build the Tauri 2 Rust bundle for shell=tauri (including release publishing)
+    # or beside Electron when candidate_version is given for build-only migration QA.
+    if: needs.version.outputs.shell == 'tauri' || (needs.version.outputs.publish != 'true' && inputs.candidate_version != '')
     needs: version
     permissions:
       contents: read
@@ -187,6 +207,7 @@ jobs:
     secrets: inherit
 
   windows:
+    if: needs.version.outputs.shell != 'tauri'
     needs: version
     runs-on: windows-latest
     timeout-minutes: 120
@@ -447,6 +468,7 @@ jobs:
           retention-days: 14
 
   mac:
+    if: needs.version.outputs.shell != 'tauri'
     needs: version
     # an Apple Silicon runner: the release Mac package is arm64 only
     runs-on: macos-latest
@@ -716,8 +738,19 @@ jobs:
 
   release:
     # the one job that writes: a pre-release carrying both platforms, once CI passed
-    needs: [version, windows, mac, web]
-    if: needs.version.outputs.publish == 'true' && needs.version.outputs.bridge != 'true' && !inputs.migration_seam
+    needs: [version, windows, mac, rust_bundle, web]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.version.result == 'success' &&
+      needs.version.outputs.publish == 'true' &&
+      needs.version.outputs.bridge != 'true' &&
+      !inputs.migration_seam &&
+      needs.web.result == 'success' &&
+      (
+        (needs.version.outputs.shell == 'tauri' && needs.rust_bundle.result == 'success') ||
+        (needs.version.outputs.shell != 'tauri' && needs.windows.result == 'success' && needs.mac.result == 'success')
+      )
     runs-on: ubuntu-latest
     # mostly waiting: the packages finish well before the CI workflow does
     timeout-minutes: 120
@@ -783,7 +816,8 @@ jobs:
       # job summary.
       - name: Write the release notes
         env:
-          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+          RELEASE_SHELL: ${{ needs.version.outputs.shell }}
+          WINDOWS_SIGNED: ${{ needs.version.outputs.shell == 'tauri' && 'false' || needs.windows.outputs.signed }}
         run: |
           set -euo pipefail
           # the body is what changed, in the person's words: the update window shows
@@ -793,6 +827,8 @@ jobs:
           cat notes.md
           {
             echo "### $TAG"
+            echo
+            echo "셸: $([ "$RELEASE_SHELL" = "tauri" ] && echo "Tauri 2 (Rust)" || echo "Electron")"
             echo
             echo "미리보기(pre-release)로 냈다. 일반 채널(latest) 설치본이 바로 받는다. 안정 채널로 올리려면:"
             echo
@@ -806,6 +842,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish the pre-release
+        env:
+          RELEASE_SHELL: ${{ needs.version.outputs.shell }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version tag: $TAG"; exit 1; }
@@ -829,14 +867,21 @@ jobs:
             echo "::error::$TAG already names $owner, not this commit $GITHUB_SHA"
             exit 1
           fi
-          gh run download "$GITHUB_RUN_ID" --name seuoffice-windows-x64 --dir dist
-          gh run download "$GITHUB_RUN_ID" --name seuoffice-mac-arm64 --dir dist
+          version=${TAG#v}
+          mkdir -p dist
+          if [ "$RELEASE_SHELL" = "tauri" ]; then
+            gh run download "$GITHUB_RUN_ID" --name rust-bundle-win --dir dist-rust
+            gh run download "$GITHUB_RUN_ID" --name rust-bundle-mac --dir dist-rust
+            cp "dist-rust/$version/"* dist/
+          else
+            gh run download "$GITHUB_RUN_ID" --name seuoffice-windows-x64 --dir dist
+            gh run download "$GITHUB_RUN_ID" --name seuoffice-mac-arm64 --dir dist
+          fi
           gh run download "$GITHUB_RUN_ID" --name seuoffice-web-packages --dir dist
-          if compgen -G 'dist/*-migration-seam.*' >/dev/null || [ -e dist/bridge-build.json ]; then
-            echo "::error::refusing a build-only bridge artifact"
+          if compgen -G 'dist/*-migration-seam.*' >/dev/null || compgen -G 'dist/*-qa-loopback*' >/dev/null || [ -e dist/bridge-build.json ]; then
+            echo "::error::refusing a build-only bridge or loopback QA artifact"
             exit 1
           fi
-          version=${TAG#v}
           for feed in latest.yml stable.yml latest-mac.yml stable-mac.yml; do
             built=$(sed -n 's/^version: *//p' "dist/$feed" | tr -d "'\"\r")
             [ "$built" = "$version" ] || { echo "::error::$feed says $built, but the tag is $TAG"; exit 1; }

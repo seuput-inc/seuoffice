@@ -97,8 +97,7 @@ SheetJS cfb
 crates/main-core/src/hwp/cfb.rs is a Rust port of the reading and writing
 parts of cfb 1.2.2 (https://github.com/SheetJS/js-cfb), Copyright (C) 2013-present
 SheetJS LLC,
-distributed under the Apache License, Version 2.0 (the license of this
-repository, in LICENSE).
+distributed under the Apache License, Version 2.0 (in LICENSE-APACHE).
 
 MCP TypeScript SDK
 
