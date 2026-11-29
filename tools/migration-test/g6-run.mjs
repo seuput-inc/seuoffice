@@ -75,6 +75,11 @@ export function initialReport(platform, channel, fault = 'none', faultStage = 'f
 
 export function recordArrival(report, plan, evidence, observed, stats) {
   const hop = report.hops.find((h) => h.status === 'RUNNING')
+  if (hop && report.fault && report.fault !== 'none' && hop.to === (report.faultStage || 'first')) {
+    throw Error(
+      `Expected ${report.fault} rollback on ${hop.to} hop, not normal arrival to ${evidence.version}`,
+    )
+  }
   if (
     !hop ||
     evidence.stage !== hop.to ||
@@ -187,6 +192,53 @@ export function recordRollback(report, plan, evidence, observed) {
   if (expectedStage === 'first') {
     report.hops[2].status = 'SKIPPED'
     report.hops[2].reason = `Skipped after verified ${evidence.fault} rollback to ${evidence.rolledBackTo}`
+  }
+}
+
+export function verifyExecutionComplete(report, plan) {
+  const fault = report.fault || 'none'
+  if (fault === 'none') {
+    if (
+      report.hops[1]?.status !== 'PASSED' ||
+      report.hops[1]?.version !== plan.first.version ||
+      report.hops[2]?.status !== 'PASSED' ||
+      report.hops[2]?.version !== plan.next.version ||
+      report.hops[2]?.download?.blockMapRead !== true
+    ) {
+      throw Error('Expected verified arrival on both Hop-1 and Hop-2')
+    }
+    return
+  }
+  const faultStage = report.faultStage || 'first'
+  const faultHop = faultStage === 'first' ? report.hops[1] : report.hops[2]
+  const expectedRollback = faultStage === 'first' ? plan.bridge.version : plan.first.version
+  const exitOk =
+    fault === 'kill-installer'
+      ? faultHop?.runOnceExitCode === 0 && faultHop?.autoRestarted === false
+      : faultHop?.autoRestarted === true &&
+        faultHop?.installerExitCode === (fault === 'lock-file' ? 5 : 3)
+  if (
+    faultHop?.status !== 'PASSED' ||
+    faultHop?.fault !== fault ||
+    faultHop?.rolledBackTo !== expectedRollback ||
+    faultHop?.version !== undefined ||
+    faultHop?.uninstallRestored !== true ||
+    !exitOk
+  ) {
+    throw Error(
+      `Fault hop (${faultStage}/${fault}) did not produce verified rollback evidence to ${expectedRollback}`,
+    )
+  }
+  if (faultStage === 'first') {
+    if (report.hops[2]?.status !== 'SKIPPED') {
+      throw Error('Hop-2 must be SKIPPED after verified Hop-1 rollback')
+    }
+  } else if (
+    report.hops[1]?.status !== 'PASSED' ||
+    report.hops[1]?.version !== plan.first.version ||
+    faultHop.localStorageImport !== true
+  ) {
+    throw Error('Hop-2 rollback requires verified Hop-1 arrival and preserved localStorageImport')
   }
 }
 
@@ -370,12 +422,10 @@ async function main(action) {
           report.execution = 'BLOCKED'
           throw Error(blockedReason || 'OS driver could not observe the update')
         }
-        const done =
-          fault === 'none' || faultStage === 'next'
-            ? report.hops[1].status === 'PASSED' && report.hops[2].status === 'PASSED'
-            : report.hops[1].status === 'PASSED' && report.hops[2].status === 'SKIPPED'
-        if (code !== 0 || !done)
+        if (code !== 0) {
           throw Error(`OS driver did not verify the expected migration path (exit ${code})`)
+        }
+        verifyExecutionComplete(report, plan)
         report.execution = 'PASSED'
       } finally {
         feed.server.closeAllConnections()
