@@ -59,6 +59,50 @@ function requireSingleLiveArtifact(artifacts, name, label, extraHint = '') {
   return matches[0]
 }
 
+function verifyCandidateProducerRun({
+  runId,
+  label,
+  repo,
+  pinnedSha,
+  branchSet,
+  execGh,
+  expectedWorkflow = null,
+  expectedBranch = null,
+}) {
+  const meta = parseRun(execGh(['api', `repos/${repo}/actions/runs/${runId}`]), `${label} ${runId}`)
+  if (
+    String(meta.id) !== runId ||
+    meta.repository?.full_name !== repo ||
+    meta.head_repository?.full_name !== repo ||
+    !ALLOWED_CANDIDATE_WORKFLOWS.has(meta.path) ||
+    (expectedWorkflow && meta.path !== expectedWorkflow) ||
+    meta.event !== 'workflow_dispatch' ||
+    meta.status !== 'completed' ||
+    meta.conclusion !== 'success' ||
+    !branchSet.has(meta.head_branch) ||
+    (expectedBranch && meta.head_branch !== expectedBranch) ||
+    meta.head_sha !== pinnedSha
+  ) {
+    throw new Error(
+      `${label} ${runId} does not match a completed successful Tauri candidate dispatch on ${repo} at trusted commit ${pinnedSha} and approved branch (got repo=${String(meta.head_repository?.full_name)}, branch=${String(meta.head_branch)}, sha=${String(meta.head_sha)}, path=${String(meta.path)}, conclusion=${String(meta.conclusion)})`,
+    )
+  }
+
+  const artifacts = flattenArtifacts(
+    execGh([
+      'api',
+      '--paginate',
+      '--slurp',
+      `repos/${repo}/actions/runs/${runId}/artifacts?per_page=100`,
+    ]),
+    `${label} ${runId}`,
+  )
+  assertNoForbiddenArtifacts(artifacts, `${label} ${runId}`)
+  requireSingleLiveArtifact(artifacts, 'rust-bundle-win', `${label} ${runId}`)
+  requireSingleLiveArtifact(artifacts, 'rust-bundle-mac', `${label} ${runId}`)
+  return meta
+}
+
 /**
  * Verify a G6-tested Tauri candidate run against the trusted release commit
  * (`expectedSha`, anchored to `GITHUB_SHA`), approved repository, approved
@@ -151,38 +195,14 @@ export async function verifyTauriG6Candidate({
 
   // 2. Validate the candidate bundle producer run against the trusted
   // expectedSha, approved repository, approved workflows, and approved branch.
-  const candidateMeta = parseRun(
-    execGh(['api', `repos/${repo}/actions/runs/${candidateRun}`]),
-    `candidate_run ${candidateRun}`,
-  )
-  if (
-    String(candidateMeta.id) !== candidateRun ||
-    candidateMeta.repository?.full_name !== repo ||
-    candidateMeta.head_repository?.full_name !== repo ||
-    !ALLOWED_CANDIDATE_WORKFLOWS.has(candidateMeta.path) ||
-    candidateMeta.event !== 'workflow_dispatch' ||
-    candidateMeta.status !== 'completed' ||
-    candidateMeta.conclusion !== 'success' ||
-    !branchSet.has(candidateMeta.head_branch) ||
-    candidateMeta.head_sha !== pinnedSha
-  ) {
-    throw new Error(
-      `candidate_run ${candidateRun} does not match a completed successful Tauri candidate dispatch on ${repo} at trusted commit ${pinnedSha} and approved branch (got repo=${String(candidateMeta.head_repository?.full_name)}, branch=${String(candidateMeta.head_branch)}, sha=${String(candidateMeta.head_sha)}, path=${String(candidateMeta.path)}, conclusion=${String(candidateMeta.conclusion)})`,
-    )
-  }
-
-  const candidateArtifacts = flattenArtifacts(
-    execGh([
-      'api',
-      '--paginate',
-      '--slurp',
-      `repos/${repo}/actions/runs/${candidateRun}/artifacts?per_page=100`,
-    ]),
-    `candidate_run ${candidateRun}`,
-  )
-  assertNoForbiddenArtifacts(candidateArtifacts, `candidate_run ${candidateRun}`)
-  requireSingleLiveArtifact(candidateArtifacts, 'rust-bundle-win', `candidate_run ${candidateRun}`)
-  requireSingleLiveArtifact(candidateArtifacts, 'rust-bundle-mac', `candidate_run ${candidateRun}`)
+  const candidateMeta = verifyCandidateProducerRun({
+    runId: candidateRun,
+    label: 'candidate_run',
+    repo,
+    pinnedSha,
+    branchSet,
+    execGh,
+  })
 
   // 3. Download the G6 receipt into a clean working directory and validate it
   // against the trusted expectedSha (never trusting an arbitrary run head_sha).
@@ -210,6 +230,30 @@ export async function verifyTauriG6Candidate({
     candidateRunId: candidateRun,
     g6RunId: g6Run,
   })
+
+  // 3b. Bind next_run provenance against GitHub Actions API too (P0-3), whether
+  // co-bundled with candidate_run or produced in a separate run.
+  if (receiptCheck.next.runId === candidateRun) {
+    if (
+      candidateMeta.path !== receiptCheck.next.workflow ||
+      candidateMeta.head_branch !== receiptCheck.next.branch
+    ) {
+      throw new Error(
+        `co-bundled next_run ${candidateRun} provenance disagrees with candidate_run metadata`,
+      )
+    }
+  } else {
+    verifyCandidateProducerRun({
+      runId: receiptCheck.next.runId,
+      label: 'next_run',
+      repo,
+      pinnedSha,
+      branchSet,
+      execGh,
+      expectedWorkflow: receiptCheck.next.workflow,
+      expectedBranch: receiptCheck.next.branch,
+    })
+  }
 
   if (preflight) {
     return {

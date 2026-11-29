@@ -11,6 +11,12 @@ const FORBIDDEN_RELEASE_MARKERS = [
   'seuoffice-tauri-releases',
 ]
 
+export const APPROVED_REPOSITORY = 'seuput-inc/seuoffice'
+export const APPROVED_CANDIDATE_WORKFLOWS = new Set([
+  '.github/workflows/seuoffice-shell.yml',
+  '.github/workflows/seuoffice-desktop.yml',
+])
+export const APPROVED_BRANCHES = new Set(['main', 'integration/tauri-first-candidate'])
 export const REQUIRED_CHANNELS = ['latest', 'stable']
 export const REQUIRED_PLATFORMS = ['win32', 'darwin']
 export const REQUIRED_ROLLBACK_FAULTS = ['kill-installer', 'block-start', 'lock-file']
@@ -163,6 +169,25 @@ export function assertCleanReleaseChannels(channels, context) {
   }
 }
 
+/**
+ * Require explicit proof that a migration result ran against unmodified
+ * candidate bytes using original channel YML feeds without localhost feed
+ * rewriting or macOS bundle re-signing.
+ */
+export function validateUnmodifiedCandidateResult(result, context) {
+  if (
+    !result ||
+    result.feedRewritten !== false ||
+    result.resigned !== false ||
+    result.originalChannelYmlUsed !== true ||
+    result.unmodifiedCandidate !== true
+  ) {
+    throw new Error(
+      `non-promotable modified/rewritten/resigned migration result in ${context} (feedRewritten=${String(result?.feedRewritten)}, resigned=${String(result?.resigned)}, originalChannelYmlUsed=${String(result?.originalChannelYmlUsed)}, unmodifiedCandidate=${String(result?.unmodifiedCandidate)})`,
+    )
+  }
+}
+
 function findStep(steps, name) {
   return steps.find((step) => step?.step === name)
 }
@@ -170,7 +195,9 @@ function findStep(steps, name) {
 /**
  * Verify measured Windows migration and rollback fault evidence inside a
  * `win-desktop.ps1` result object. Fails closed on missing step payloads,
- * unverified rollback versions, or missing differential blockmap range proof.
+ * unverified rollback versions/Uninstall keys, unregistered RunOnce, wrong
+ * block-start exit code or failed auto-restart, or missing real HTTP server
+ * `.blockmap` request proof.
  */
 export function validateWinResultEvidence(
   result,
@@ -217,13 +244,20 @@ export function validateWinResultEvidence(
     if (
       !dl ||
       dl.blockMap !== true ||
+      !Number.isSafeInteger(dl.blockMapRequests) ||
+      !(dl.blockMapRequests > 0) ||
       dl.wholeFile !== false ||
+      !Number.isSafeInteger(dl.rangeRequests) ||
       !(dl.rangeRequests > 0) ||
+      !Number.isSafeInteger(dl.rangeBytes) ||
       !(dl.rangeBytes > 0) ||
+      !Number.isSafeInteger(dl.installerBytes) ||
       !(dl.installerBytes > 0) ||
       !(dl.rangeBytes < dl.installerBytes)
     ) {
-      throw new Error(`missing differential blockmap download evidence in ${context}`)
+      throw new Error(
+        `missing server-verified differential blockmap download evidence in ${context}`,
+      )
     }
     const secondUpdate = findStep(steps, 'second-update')
     if (secondUpdate?.data?.version !== nextVersion) {
@@ -237,22 +271,33 @@ export function validateWinResultEvidence(
       throw new Error(`missing installer-killed rollback evidence in ${context}`)
     }
     const recovery = findStep(steps, 'sign-in-recovery')?.data
-    if (!recovery || typeof recovery.registered !== 'boolean') {
-      throw new Error(`missing sign-in-recovery rollback evidence in ${context}`)
-    }
     if (
-      recovery.registered &&
-      (recovery.exit !== 0 || recovery.scriptLeft !== false || recovery.previousLeft !== false)
+      !recovery ||
+      recovery.runOnceRegistered !== true ||
+      recovery.runOnceExitCode !== 0 ||
+      recovery.scriptLeft !== false ||
+      recovery.previousLeft !== false ||
+      recovery.previousAppRestored !== true ||
+      recovery.uninstallKeyRestored !== true
     ) {
-      throw new Error(`incomplete sign-in-recovery rollback in ${context}`)
+      throw new Error(`incomplete or unverified kill-installer RunOnce rollback in ${context}`)
     }
     return
   }
 
   if (fault === 'block-start') {
     const ended = findStep(steps, 'installer-ended')
-    if (!ended || typeof ended.data?.exit !== 'number') {
-      throw new Error(`missing block-start rollback exit evidence in ${context}`)
+    if (ended?.data?.exit !== 3) {
+      throw new Error(
+        `block-start rollback requires installer exit code 3 in ${context}, got ${String(ended?.data?.exit)}`,
+      )
+    }
+    if (
+      afterInstall?.data?.autoRestarted !== true ||
+      afterInstall?.data?.previousAppRestored !== true ||
+      afterInstall?.data?.uninstallKeyRestored !== true
+    ) {
+      throw new Error(`incomplete block-start rollback or auto-restart evidence in ${context}`)
     }
     return
   }
@@ -270,8 +315,13 @@ export function validateWinResultEvidence(
     ) {
       throw new Error(`missing lock-file exit 5 / dialog evidence in ${context}`)
     }
-    if (afterInstall?.data?.appStartedByInstaller !== true) {
-      throw new Error(`lock-file did not restart the previous app in ${context}`)
+    if (
+      afterInstall?.data?.appStartedByInstaller !== true ||
+      afterInstall?.data?.uninstallKeyRestored !== true
+    ) {
+      throw new Error(
+        `lock-file did not restart previous app or preserve Uninstall key in ${context}`,
+      )
     }
     return
   }
@@ -347,14 +397,15 @@ export async function validateMigrationReceipt({
   if (
     !isGreaterVersion(nextParts, currentParts) ||
     !POSITIVE_INT_RE.test(next.runId || '') ||
-    !SHA40_RE.test(next.sourceSha || '') ||
-    !SHA40_RE.test(next.definitionSha || '') ||
+    next.repository !== APPROVED_REPOSITORY ||
+    !APPROVED_CANDIDATE_WORKFLOWS.has(next.workflow) ||
+    !APPROVED_BRANCHES.has(next.branch) ||
+    next.sourceSha !== sourceSha ||
+    next.definitionSha !== candidateDefinitionSha ||
     !Array.isArray(next.platforms) ||
-    next.platforms.length !== 2 ||
-    (next.runId === candidateRunId &&
-      (next.sourceSha !== sourceSha || next.definitionSha !== candidateDefinitionSha))
+    next.platforms.length !== 2
   ) {
-    throw new Error('invalid next candidate identity')
+    throw new Error('invalid next candidate identity or provenance')
   }
 
   const expectedResultCount =
@@ -397,19 +448,26 @@ export async function validateMigrationReceipt({
         const actualCandidate = receipt.platforms.find((item) => item?.platform === platform)
         const arch = platform === 'win32' ? 'x64' : 'arm64'
         const artifact = platform === 'win32' ? 'rust-bundle-win' : 'rust-bundle-mac'
-        for (const [item, identity, stored] of [
+        for (const [item, identity, stored, expectedWorkflow, expectedBranch] of [
           [
             result.toReceipt,
             { runId: candidateRunId, version, sourceSha, definitionSha: candidateDefinitionSha },
             actualCandidate,
+            null,
+            null,
           ],
-          [result.nextReceipt, next, actualNext],
+          [result.nextReceipt, next, actualNext, next.workflow, next.branch],
         ]) {
           if (
             !item ||
             !stored ||
             item.mode === 'loopback' ||
             item.promotable === false ||
+            item.repository !== APPROVED_REPOSITORY ||
+            !APPROVED_CANDIDATE_WORKFLOWS.has(item.workflow) ||
+            !APPROVED_BRANCHES.has(item.branch) ||
+            (expectedWorkflow && item.workflow !== expectedWorkflow) ||
+            (expectedBranch && item.branch !== expectedBranch) ||
             item.platform !== platform ||
             item.arch !== arch ||
             item.artifact !== artifact ||
@@ -432,6 +490,7 @@ export async function validateMigrationReceipt({
         ) {
           throw new Error(`failed migration ${origin}/${channel}/${platform}/${fault}`)
         }
+        validateUnmodifiedCandidateResult(result, `${origin}/${channel}/${platform}/${fault}`)
         if (platform === 'darwin') {
           if (
             !Array.isArray(result.checks) ||
