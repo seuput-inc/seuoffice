@@ -78,16 +78,23 @@ probe() { node "$here/probe.mjs" "$@" --port "$port"; }
 # keeps the signature, so the prompt belongs to the harness, not to the update.
 # Every launch uses the same mock, so the key sealed before the update is still
 # opened by the updated app.
+secrets_dir="$RUNNER_TEMP/g6-secrets-$$"
+keychain_pw_file="$secrets_dir/g6-keychain.pw"
 proxy_ca=
 proxy_cert=
 proxy_key=
 proxy_ca_installed=false
 proxy_active=false
 
+ensure_secrets_dir() {
+  (umask 077; mkdir -p "$secrets_dir" && chmod 700 "$secrets_dir")
+}
+
 setup_proxy_tls() {
   if [ "$proxy_ca_installed" = true ]; then return 0; fi
-  local tls_dir="$out/proxy-tls"
-  mkdir -p "$tls_dir"
+  ensure_secrets_dir
+  local tls_dir="$secrets_dir/proxy-tls"
+  (umask 077; mkdir -p "$tls_dir" && chmod 700 "$tls_dir")
   proxy_ca="$tls_dir/ca.pem"
   proxy_cert="$tls_dir/server.pem"
   proxy_key="$tls_dir/server.key"
@@ -108,6 +115,12 @@ cleanup_proxy_tls() {
   if [ "$proxy_ca_installed" = true ] && [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
     sudo security remove-trusted-cert -d "$proxy_ca" >/dev/null 2>&1 || true
     proxy_ca_installed=false
+  fi
+}
+
+cleanup_secrets() {
+  if [ -n "${secrets_dir:-}" ] && [ -d "$secrets_dir" ]; then
+    rm -rf "$secrets_dir" || true
   fi
 }
 
@@ -354,33 +367,45 @@ if args[1] == "update" {
 SWIFT
   /usr/bin/xcrun swiftc "$swift_src" -o "$mac_ui_bin" || {
     result "FAILED: could not compile native macOS WKWebView Accessibility UI driver"
-    exit 1
+    return 1
   }
 }
 
 mac_ui_check() {
   local doc=$1 expected_version=$2 fixture=${3:-}
-  build_mac_ui_driver
-  "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version"
-  if [ -n "$fixture" ] && [ -f "$fixture" ] && [ -f "$out/g6-keychain.pw" ]; then
+  build_mac_ui_driver || return $?
+  "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version" || return $?
+  if [ -n "${to_receipt:-}" ] || [ "${unmodified_mode:-false}" = true ]; then
+    if [ -z "$fixture" ] || [ ! -f "$fixture" ]; then
+      result "FAILED: missing candidate profile fixture ($fixture)"
+      return 1
+    fi
+    if [ -z "${keychain_pw_file:-}" ] || [ ! -f "$keychain_pw_file" ]; then
+      result "FAILED: missing candidate keychain password file"
+      return 1
+    fi
     node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
-      --macos-keychain-password-stdin --wait-storage-seconds 20 <"$out/g6-keychain.pw" >/dev/null
+      --macos-keychain-password-stdin --wait-storage-seconds 20 <"$keychain_pw_file" >/dev/null || return $?
+  elif [ -n "$fixture" ] && [ -f "$fixture" ] && [ -n "${keychain_pw_file:-}" ] && [ -f "$keychain_pw_file" ]; then
+    node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
+      --macos-keychain-password-stdin --wait-storage-seconds 20 <"$keychain_pw_file" >/dev/null || return $?
   fi
+  return 0
 }
 
 mac_ui_update() {
   local current_version=$1 offered_version=$2
-  build_mac_ui_driver
-  "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version"
+  build_mac_ui_driver || return $?
+  "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version" || return $?
 }
 
 ensure_g6_keychain_pw() {
-  local pw_file="$out/g6-keychain.pw"
-  if [ ! -f "$pw_file" ]; then
-    (umask 077; /usr/bin/openssl rand -base64 16 >"$pw_file")
+  ensure_secrets_dir
+  if [ ! -f "$keychain_pw_file" ]; then
+    (umask 077; /usr/bin/openssl rand -base64 16 >"$keychain_pw_file")
   fi
   local pw
-  pw=$(cat "$pw_file")
+  pw=$(cat "$keychain_pw_file")
   if ! /usr/bin/security find-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -w >/dev/null 2>&1; then
     printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -T /usr/bin/security -T "%s" -w "%s"\n' "$app" "$pw" \
       | /usr/bin/security -i >/dev/null
@@ -475,7 +500,7 @@ force_stop() {
   clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
-trap 'force_stop; cleanup_proxy_tls; if [ -n "${feed:-}" ]; then kill "$feed" 2>/dev/null || true; fi' EXIT
+trap 'force_stop; cleanup_proxy_tls; cleanup_secrets; if [ -n "${feed:-}" ]; then kill "$feed" 2>/dev/null || true; fi' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
@@ -618,7 +643,7 @@ update_path() {
     ensure_g6_keychain_pw
     node "$here/g6-profile.mjs" seed --profile "$ud" --project "$out/g6-project-$mode" \
       --doc "$doc" --ls-file "$ls_file" --out "$fixture" \
-      --macos-keychain-password-stdin <"$out/g6-keychain.pw" >/dev/null
+      --macos-keychain-password-stdin <"$keychain_pw_file" >/dev/null
   fi
   result "[$mode] seeded"
 

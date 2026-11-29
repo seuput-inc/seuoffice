@@ -655,3 +655,242 @@ test('proxy serves original GitHub release URLs over TLS CONNECT and verify-yml-
     ),
   )
 })
+
+async function httpsOverProxyFollowRedirects({ proxyPort, host, path, ca, headers = {} }) {
+  let curHost = host
+  let curPath = path
+  const hops = []
+  for (let i = 0; i < 5; i++) {
+    const res = await httpsOverProxy({
+      proxyPort,
+      host: curHost,
+      path: curPath,
+      ca,
+      headers,
+    })
+    hops.push({ host: curHost, path: curPath, status: res.status, location: res.headers.location })
+    if (res.status >= 300 && res.status < 400 && res.headers.location) {
+      const next = new URL(res.headers.location, `https://${curHost}${curPath}`)
+      curHost = next.host
+      curPath = `${next.pathname}${next.search}`
+      continue
+    }
+    return { ...res, hops }
+  }
+  throw new Error('too many redirects')
+}
+
+test('proxy redirects legacy /SeuPut0705/seuoffice paths to /seuput-inc/seuoffice for both latest and stable hops (P0-1)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'feed-legacy-redirect-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const tlsDir = join(root, 'tls')
+  const caKey = join(tlsDir, 'ca.key')
+  const caCert = join(tlsDir, 'ca.pem')
+  const srvKey = join(tlsDir, 'server.key')
+  const srvCsr = join(tlsDir, 'server.csr')
+  const srvExt = join(tlsDir, 'server.ext')
+  const srvCert = join(tlsDir, 'server.pem')
+  const opensslBin =
+    process.platform === 'win32' && existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe')
+      ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
+      : 'openssl'
+  mkdirSync(tlsDir, { recursive: true })
+  execFileSync(
+    opensslBin,
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=SeuOffice Migration Test CA',
+      '-keyout',
+      caKey,
+      '-out',
+      caCert,
+    ],
+    { stdio: 'pipe' },
+  )
+  writeFileSync(srvExt, 'subjectAltName=DNS:github.com,DNS:api.github.com\n')
+  execFileSync(
+    opensslBin,
+    [
+      'req',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-subj',
+      '/CN=github.com',
+      '-keyout',
+      srvKey,
+      '-out',
+      srvCsr,
+    ],
+    { stdio: 'pipe' },
+  )
+  execFileSync(
+    opensslBin,
+    [
+      'x509',
+      '-req',
+      '-in',
+      srvCsr,
+      '-CA',
+      caCert,
+      '-CAkey',
+      caKey,
+      '-CAcreateserial',
+      '-days',
+      '1',
+      '-extfile',
+      srvExt,
+      '-out',
+      srvCert,
+    ],
+    { stdio: 'pipe' },
+  )
+  const ca = readFileSync(caCert)
+
+  for (const channel of ['latest', 'stable']) {
+    const suffix = channel === 'stable' ? '-stable' : ''
+    const fileName = `SeuOffice-Setup-0.13.0${suffix}.exe`
+    const ymlName = `${channel}.yml`
+    const payload = Buffer.from(`candidate-installer-${channel}-bytes`)
+    const rel = release('0.13.0', payload, undefined, { fileName, ymlName })
+    t.after(() => rmSync(rel.out, { recursive: true, force: true }))
+    execFileSync('node', [
+      feed,
+      'make',
+      '--file',
+      rel.file,
+      '--version',
+      '0.13.0',
+      '--out',
+      rel.out,
+      '--yml',
+      rel.yml,
+    ])
+
+    const port = await freePort()
+    const { child, getStdout } = await startFeedProcess(
+      [
+        'proxy',
+        '--dir',
+        rel.out,
+        '--port',
+        String(port),
+        '--version',
+        '0.13.0',
+        '--repo',
+        'seuput-inc/seuoffice',
+        '--cert',
+        srvCert,
+        '--key',
+        srvKey,
+      ],
+      `127.0.0.1:${port}`,
+    )
+    t.after(() => child.kill())
+
+    // Legacy GitHub Atom feed (latest channel lookup)
+    const atom = await httpsOverProxyFollowRedirects({
+      proxyPort: port,
+      host: 'github.com',
+      path: '/SeuPut0705/seuoffice/releases.atom',
+      ca,
+    })
+    assert.equal(atom.status, 200)
+    assert.equal(atom.hops[0].status, 301)
+    assert.equal(atom.hops[0].location, 'https://github.com/seuput-inc/seuoffice/releases.atom')
+    assert.match(atom.body, /releases\/tag\/v0\.13\.0/)
+
+    // Legacy /releases/latest (stable channel lookup: both 302 HTML and JSON Accept)
+    const latestHtml = await httpsOverProxyFollowRedirects({
+      proxyPort: port,
+      host: 'github.com',
+      path: '/SeuPut0705/seuoffice/releases/latest',
+      ca,
+    })
+    assert.equal(latestHtml.status, 200)
+    assert.equal(latestHtml.hops[0].status, 301)
+    assert.equal(
+      latestHtml.hops[0].location,
+      'https://github.com/seuput-inc/seuoffice/releases/latest',
+    )
+    assert.equal(latestHtml.hops[1].status, 302)
+    assert.equal(
+      latestHtml.hops[1].location,
+      'https://github.com/seuput-inc/seuoffice/releases/tag/v0.13.0',
+    )
+
+    const latestApi = await httpsOverProxyFollowRedirects({
+      proxyPort: port,
+      host: 'api.github.com',
+      path: '/repos/SeuPut0705/seuoffice/releases/latest',
+      ca,
+    })
+    assert.equal(latestApi.status, 200)
+    assert.equal(latestApi.hops[0].status, 301)
+    assert.equal(
+      latestApi.hops[0].location,
+      'https://api.github.com/repos/seuput-inc/seuoffice/releases/latest',
+    )
+    assert.equal(JSON.parse(latestApi.body).tag_name, 'v0.13.0')
+
+    // Legacy channel YML download with ?noCache query preserved across 301 redirect
+    const ymlRes = await httpsOverProxyFollowRedirects({
+      proxyPort: port,
+      host: 'github.com',
+      path: `/SeuPut0705/seuoffice/releases/download/v0.13.0/${ymlName}?noCache=1`,
+      ca,
+    })
+    assert.equal(ymlRes.status, 200)
+    assert.equal(ymlRes.hops[0].status, 301)
+    assert.equal(
+      ymlRes.hops[0].location,
+      `https://github.com/seuput-inc/seuoffice/releases/download/v0.13.0/${ymlName}?noCache=1`,
+    )
+    assert.equal(ymlRes.body, readFileSync(rel.yml, 'utf8'))
+
+    // Legacy installer payload download
+    const binRes = await httpsOverProxyFollowRedirects({
+      proxyPort: port,
+      host: 'github.com',
+      path: `/SeuPut0705/seuoffice/releases/download/v0.13.0/${fileName}`,
+      ca,
+    })
+    assert.equal(binRes.status, 200)
+    assert.equal(binRes.hops[0].status, 301)
+    assert.equal(binRes.body, payload.toString('utf8'))
+
+    await new Promise((r) => setTimeout(r, 100))
+    const logFile = join(root, `proxy-${channel}.log`)
+    writeFileSync(logFile, getStdout())
+    const verified = JSON.parse(
+      execFileSync(
+        'node',
+        [
+          feed,
+          'verify-yml-log',
+          '--log',
+          logFile,
+          '--yml',
+          rel.yml,
+          '--expected-url-prefix',
+          'https://github.com/seuput-inc/seuoffice/releases/download/v0.13.0/',
+        ],
+        { encoding: 'utf8' },
+      ),
+    )
+    assert.equal(verified.verified, true)
+    assert.equal(verified.file, ymlName)
+    assert.equal(
+      verified.url,
+      `https://github.com/seuput-inc/seuoffice/releases/download/v0.13.0/${ymlName}`,
+    )
+    child.kill()
+  }
+})

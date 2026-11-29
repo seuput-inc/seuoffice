@@ -334,13 +334,33 @@ export function validateWinResultEvidence(
 
   if (fault === 'block-start') {
     const ifeoBlocked = findStep(steps, 'ifeo-blocked')?.data
+    const installedDir =
+      typeof installedStep?.data?.dir === 'string' && installedStep.data.dir
+        ? installedStep.data.dir.replace(/[\\/]+$/, '').toLowerCase()
+        : null
+    const targetLower =
+      typeof ifeoBlocked?.target === 'string' ? ifeoBlocked.target.toLowerCase() : ''
+    const targetMatches =
+      /(?:^|[\\/])seuoffice\.exe$/i.test(targetLower) &&
+      (!installedDir ||
+        targetLower === `${installedDir}\\seuoffice.exe` ||
+        targetLower === `${installedDir}/seuoffice.exe`)
+    const hasUpdatedArg =
+      Array.isArray(ifeoBlocked?.args) &&
+      ifeoBlocked.args.includes('--updated') &&
+      !ifeoBlocked.args.some((arg) => typeof arg === 'string' && /^--type=/i.test(arg))
     if (
       !ifeoBlocked ||
       ifeoBlocked.intercepted !== true ||
-      typeof ifeoBlocked.target !== 'string' ||
-      !ifeoBlocked.target
+      !targetMatches ||
+      ifeoBlocked.expectedVersion !== version ||
+      typeof ifeoBlocked.attempt !== 'string' ||
+      !ifeoBlocked.attempt ||
+      !hasUpdatedArg
     ) {
-      throw new Error(`missing direct IFEO blocker interception evidence in ${context}`)
+      throw new Error(
+        `missing or mismatched direct IFEO blocker interception evidence in ${context} (target=${String(ifeoBlocked?.target)}, expectedVersion=${String(ifeoBlocked?.expectedVersion)}, attempt=${String(ifeoBlocked?.attempt)})`,
+      )
     }
     const ended = findStep(steps, 'installer-ended')
     if (ended?.data?.exit !== 3) {

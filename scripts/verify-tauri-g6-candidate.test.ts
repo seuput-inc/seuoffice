@@ -173,7 +173,14 @@ function makeWinSteps(
       step: 'profile',
       data: { location: 'ephemeral runner default profile', initiallyAbsent: true },
     },
-    { step: 'installed', data: { exit: 0, version: originVersion } },
+    {
+      step: 'installed',
+      data: {
+        exit: 0,
+        version: originVersion,
+        dir: 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice',
+      },
+    },
     { step: 'seeded', data: { marker: 'seed' } },
     { step: 'installer-started', data: { path: 'C:\\temp\\SeuOffice-Setup.exe', seconds: 1.2 } },
   ]
@@ -239,6 +246,8 @@ function makeWinSteps(
         data: {
           intercepted: true,
           target: 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice\\SeuOffice.exe',
+          expectedVersion: VERSION,
+          attempt: `hop1-${VERSION}-test`,
           args: ['--updated'],
           pid: 4321,
           at: '2026-11-30T00:00:00.000Z',
@@ -918,30 +927,60 @@ describe('verifyTauriG6Candidate (P0-1, P0-2, P0-3 zero-rebuild G6-verified Taur
     }
   })
 
-  it('rejects block-start without direct IFEO blocker interception evidence (P1-1)', async () => {
-    const missingIfeo = createVerifiedFixture({
-      mutateReceipt: (receipt) => {
-        const rows = receipt.results as Array<{
-          platform: string
-          fault?: string
-          result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
-        }>
-        const row = rows.find((r) => r.platform === 'win32' && r.fault === 'block-start')!
-        row.result.steps = row.result.steps!.filter((s) => s.step !== 'ifeo-blocked')
+  it('rejects block-start without exact candidate IFEO blocker interception evidence (P1-1)', async () => {
+    for (const mutate of [
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) =>
+        steps.filter((s) => s.step !== 'ifeo-blocked'),
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.args = ['--type=renderer', '--updated']
+        return steps
       },
-    })
-    await expect(
-      verifyTauriG6Candidate({
-        repo: REPO,
-        version: VERSION,
-        expectedSha: TRUSTED_SHA,
-        candidateRun: CANDIDATE_RUN,
-        g6Run: G6_RUN,
-        workDir: missingIfeo.workDir,
-        output: missingIfeo.outputDir,
-        execGh: missingIfeo.execGh,
-      }),
-    ).rejects.toThrow(/direct IFEO blocker interception evidence/)
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.args = []
+        return steps
+      },
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.expectedVersion = '0.12.12'
+        return steps
+      },
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.target = 'C:\\Other\\NotSeuOffice.exe'
+        return steps
+      },
+      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
+        const s = steps.find((x) => x.step === 'ifeo-blocked')!
+        s.data!.attempt = ''
+        return steps
+      },
+    ]) {
+      const fx = createVerifiedFixture({
+        mutateReceipt: (receipt) => {
+          const rows = receipt.results as Array<{
+            platform: string
+            fault?: string
+            result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
+          }>
+          const row = rows.find((r) => r.platform === 'win32' && r.fault === 'block-start')!
+          row.result.steps = mutate(row.result.steps!)
+        },
+      })
+      await expect(
+        verifyTauriG6Candidate({
+          repo: REPO,
+          version: VERSION,
+          expectedSha: TRUSTED_SHA,
+          candidateRun: CANDIDATE_RUN,
+          g6Run: G6_RUN,
+          workDir: fx.workDir,
+          output: fx.outputDir,
+          execGh: fx.execGh,
+        }),
+      ).rejects.toThrow(/direct IFEO blocker interception evidence/)
+    }
   })
 
   it('rejects unregistered RunOnce kill-installer, exit 0 / failed autoRestart block-start, and disk-only blockMap (P0-2)', async () => {
@@ -1288,6 +1327,23 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     expect(feedScript).toContain("res.on('finish'")
     expect(feedScript).toContain('res.writableEnded')
     expect(feedScript).toContain('CHANNEL_YML_SERVED')
+    // P0-1: Legacy SeuPut0705/seuoffice -> 301 redirect to canonical seuput-inc/seuoffice.
+    expect(feedScript).toContain('seuput0705')
+    expect(feedScript).toContain('PROXY_REDIRECT')
+    // P0-3: Synchronize seed.json aiKey with g6-profile.mjs fixture key so rollback checks match.
+    expect(winDesktop).toContain('$seedData.aiKey = [string]$fixtureData.aiKey.plain')
+    // P1-1: Match exact candidate exe path, version, --updated, attempt, and exclude --type= helpers.
+    expect(winDesktop).toContain('ifeoExpectedExe')
+    expect(winDesktop).toContain('ifeoAttempt')
+    expect(winDesktop).toContain('hasHelperTypeArg')
+    // P1-2: Keep temporary TLS keys & macOS keychain passwords outside artifact upload dirs.
+    expect(winDesktop).toContain('g6-secrets-$PID')
+    expect(winDesktop).not.toContain("Join-Path $Out 'proxy-tls'")
+    expect(macRunner).toContain('secrets_dir="$RUNNER_TEMP/g6-secrets-$$"')
+    expect(macRunner).not.toContain('$out/proxy-tls')
+    expect(macRunner).not.toContain('$out/g6-keychain.pw')
+    expect(migrationWorkflow).toContain('id: verify-no-secrets')
+    expect(migrationWorkflow).toContain("steps.verify-no-secrets.outcome == 'success'")
     expect(migrationWorkflow).toContain("-Channel '${{ matrix.channel }}'")
     expect(migrationWorkflow).toContain('CHANNEL: ${{ matrix.channel }}')
   })

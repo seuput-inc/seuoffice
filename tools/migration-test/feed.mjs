@@ -304,12 +304,35 @@ if (command === 'make') {
   }
 
   const innerServer = createServer((req, res) => {
-    const pathname = decodeURIComponent(new URL(req.url, 'https://github.com').pathname)
+    const parsedUrl = new URL(req.url, 'https://github.com')
+    const pathname = decodeURIComponent(parsedUrl.pathname)
+    const search = parsedUrl.search || ''
     const isHead = req.method === 'HEAD'
     if (req.method !== 'GET' && !isHead) {
       res.writeHead(405).end()
       console.log('405', req.method, pathname)
       return
+    }
+    // Older Electron releases (such as v0.12.15 before the repo moved to seuput-inc)
+    // request /SeuPut0705/seuoffice/...; mirror GitHub's 301 transfer redirect to the
+    // canonical repository URL so both latest and stable channel hops resolve cleanly.
+    if (repo.toLowerCase() === 'seuput-inc/seuoffice') {
+      const legacyWeb = /^\/seuput0705\/seuoffice(\/.*)$/i.exec(pathname)
+      if (legacyWeb) {
+        const location = `https://github.com/${repo}${legacyWeb[1]}${search}`
+        res.writeHead(301, { location, 'content-length': 0 })
+        console.log('PROXY_REDIRECT', req.method, pathname, 301, location)
+        res.end()
+        return
+      }
+      const legacyApi = /^\/repos\/seuput0705\/seuoffice(\/.*)$/i.exec(pathname)
+      if (legacyApi) {
+        const location = `https://api.github.com/repos/${repo}${legacyApi[1]}${search}`
+        res.writeHead(301, { location, 'content-length': 0 })
+        console.log('PROXY_REDIRECT', req.method, pathname, 301, location)
+        res.end()
+        return
+      }
     }
     if (pathname === `/${repo}/releases.atom`) {
       const body = Buffer.from(atomBody, 'utf8')

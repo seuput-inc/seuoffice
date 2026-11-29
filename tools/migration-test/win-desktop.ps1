@@ -124,6 +124,7 @@ function StopApp {
   AppProcesses | Stop-Process -Force
   Start-Sleep 2
 }
+$script:secretsDir = Join-Path $env:RUNNER_TEMP "g6-secrets-$PID"
 $script:proxyCaPem = $null
 $script:proxyCaThumbprint = $null
 $script:proxyServerCert = $null
@@ -134,7 +135,7 @@ function EnsureProxyTls {
   $opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
   $openssl = if ($opensslCmd) { $opensslCmd.Source } elseif (Test-Path 'C:\Program Files\Git\usr\bin\openssl.exe') { 'C:\Program Files\Git\usr\bin\openssl.exe' } else { $null }
   if (-not $openssl) { Fail 'openssl is required for isolated GitHub HTTPS proxy in unmodified mode' }
-  $tlsDir = Join-Path $Out 'proxy-tls'
+  $tlsDir = Join-Path $script:secretsDir 'proxy-tls'
   New-Item -ItemType Directory -Force -Path $tlsDir | Out-Null
   $caKey = Join-Path $tlsDir 'ca.key'
   $caPem = Join-Path $tlsDir 'ca.pem'
@@ -157,12 +158,18 @@ function EnsureProxyTls {
 }
 
 function CleanupProxyTls {
-  if ($script:proxyCaThumbprint) {
-    $certPath = "Cert:\CurrentUser\Root\$($script:proxyCaThumbprint)"
-    if (Test-Path -LiteralPath $certPath) {
-      Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+  try {
+    if ($script:proxyCaThumbprint) {
+      $certPath = "Cert:\CurrentUser\Root\$($script:proxyCaThumbprint)"
+      if (Test-Path -LiteralPath $certPath) {
+        Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+      }
+      $script:proxyCaThumbprint = $null
     }
-    $script:proxyCaThumbprint = $null
+  } finally {
+    if ($script:secretsDir -and (Test-Path -LiteralPath $script:secretsDir)) {
+      Remove-Item -Recurse -Force -LiteralPath $script:secretsDir -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -513,12 +520,13 @@ try {
   # 2. data the update must keep
   $doc = Join-Path $Out 'migration-test.docx'
   $docLeaf = Split-Path -Leaf $doc
+  $seedPath = Join-Path $Out 'seed.json'
   $g6Fixture = Join-Path $Out 'g6-fixture.json'
   $g6LsFile = Join-Path $Out 'g6-localstorage.json'
   & node (Join-Path $here 'probe.mjs') make-docx $doc
   $null = StartApp @($doc)
   Start-Sleep 10
-  Probe @('seed', '--out', (Join-Path $Out 'seed.json'))
+  Probe @('seed', '--out', $seedPath)
   if ($NoFeedRewrite) {
     & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'could not seed Electron localStorage marker for unmodified candidate check' }
@@ -529,9 +537,18 @@ try {
     if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
     $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for unmodified candidate check' }
+    # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
+    # so rollback verification via probe.mjs check compares against the exact same seeded key.
+    $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
+    if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
+      Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
+    }
+    $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
+    $seedData.aiKey = [string]$fixtureData.aiKey.plain
+    $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
   }
   Hashes 'seeded'
-  Step 'seeded' (Get-Content -Raw (Join-Path $Out 'seed.json') | ConvertFrom-Json)
+  Step 'seeded' (Get-Content -Raw $seedPath | ConvertFrom-Json)
 
   # 3. the update, through the app's dialog
   Feed $To $ToVersion $ToYml
@@ -563,25 +580,41 @@ try {
   # every SeuOffice.exe that starts, the old app's renderer and GPU processes
   # included (run 43435143003: the update probe then found no page)
   $ifeoMarker = Join-Path $Out 'ifeo-blocked.json'
+  $ifeoExpectedExe = [IO.Path]::GetFullPath((Exe))
+  $ifeoAttempt = "hop1-$ToVersion-$([guid]::NewGuid().ToString('N'))"
   if ($Fault -eq 'block-start') {
     $nodeExe = (Get-Command node -ErrorAction Stop).Source
     $ifeoBlocker = Join-Path $Out 'ifeo-blocker.mjs'
     if (Test-Path -LiteralPath $ifeoMarker) { Remove-Item -Force -LiteralPath $ifeoMarker }
     @'
-import { renameSync, writeFileSync } from 'node:fs'
+import { existsSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 const marker = process.argv[2]
-const target = process.argv[3] ?? ''
-const args = process.argv.slice(4)
-const payload = JSON.stringify({
-  intercepted: true,
-  at: new Date().toISOString(),
-  pid: process.pid,
-  target,
-  args,
-}, null, 2) + '\n'
-const tmp = `${marker}.${process.pid}.tmp`
-writeFileSync(tmp, payload)
-renameSync(tmp, marker)
+const expectedTarget = process.argv[3] ?? ''
+const expectedVersion = process.argv[4] ?? ''
+const attempt = process.argv[5] ?? ''
+const target = process.argv[6] ?? ''
+const args = process.argv.slice(7)
+const targetMatches =
+  Boolean(target && expectedTarget) &&
+  resolve(target).toLowerCase() === resolve(expectedTarget).toLowerCase()
+const isPrimaryUpdatedLaunch =
+  args.includes('--updated') && !args.some((a) => /^--type=/i.test(a))
+const stagedBesidePrevious = existsSync(join(`${dirname(resolve(expectedTarget))}.previous`, 'SeuOffice.exe'))
+if (targetMatches && isPrimaryUpdatedLaunch && stagedBesidePrevious) {
+  const payload = JSON.stringify({
+    intercepted: true,
+    attempt,
+    expectedVersion,
+    at: new Date().toISOString(),
+    pid: process.pid,
+    target: resolve(target),
+    args,
+  }, null, 2) + '\n'
+  const tmp = `${marker}.${process.pid}.tmp`
+  writeFileSync(tmp, payload)
+  renameSync(tmp, marker)
+}
 process.exit(1)
 '@ | Set-Content -Encoding utf8 -LiteralPath $ifeoBlocker
     $script:ifeoHadKey = Test-Path -LiteralPath $ifeo
@@ -594,7 +627,7 @@ process.exit(1)
     } else {
       New-Item -Force -Path $ifeo | Out-Null
     }
-    $debuggerCmd = "`"$nodeExe`" `"$ifeoBlocker`" `"$ifeoMarker`""
+    $debuggerCmd = "`"$nodeExe`" `"$ifeoBlocker`" `"$ifeoMarker`" `"$ifeoExpectedExe`" `"$ToVersion`" `"$ifeoAttempt`""
     Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $debuggerCmd -ErrorAction Stop
     $script:ifeoOwned = $true
   }
@@ -665,7 +698,16 @@ process.exit(1)
     while ($interceptClock.Elapsed.TotalSeconds -lt 120 -and -not $installer.HasExited) {
       if (Test-Path -LiteralPath $ifeoMarker -PathType Leaf) {
         $candidateEvent = Get-Content -Raw -LiteralPath $ifeoMarker | ConvertFrom-Json
-        if ($candidateEvent.intercepted -eq $true -and $candidateEvent.target) {
+        $eventArgs = @($candidateEvent.args)
+        $hasHelperTypeArg = (@($eventArgs | Where-Object { $_ -match '^--type=' }).Count -gt 0)
+        if ($candidateEvent.intercepted -eq $true -and
+            $candidateEvent.target -and
+            ([IO.Path]::GetFullPath([string]$candidateEvent.target) -ieq $ifeoExpectedExe) -and
+            ([string]$candidateEvent.expectedVersion -ceq $ToVersion) -and
+            ((ExeVersion) -ceq $ToVersion) -and
+            ([string]$candidateEvent.attempt -ceq $ifeoAttempt) -and
+            ($eventArgs -contains '--updated') -and
+            (-not $hasHelperTypeArg)) {
           $blockedEvent = $candidateEvent
           break
         }
@@ -675,7 +717,7 @@ process.exit(1)
     if (-not $blockedEvent) {
       RestoreIfeo
       if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
-      Fail 'block-start did not observe IFEO blocker intercepting the new SeuOffice.exe launch'
+      Fail "block-start did not observe IFEO blocker intercepting $ifeoExpectedExe v$ToVersion --updated for attempt $ifeoAttempt"
     }
     if (AppProcesses) {
       RestoreIfeo
@@ -683,7 +725,9 @@ process.exit(1)
     }
     Step 'ifeo-blocked' @{
       intercepted = $true
-      target = $blockedEvent.target
+      target = [IO.Path]::GetFullPath([string]$blockedEvent.target)
+      expectedVersion = $ToVersion
+      attempt = [string]$blockedEvent.attempt
       args = @($blockedEvent.args)
       pid = $blockedEvent.pid
       at = $blockedEvent.at
