@@ -1761,11 +1761,11 @@ fn check_end_fields(result: &Option<CheckResult>) -> [(&'static str, Option<Step
 fn manual_download_uses_the_update_repository_and_keeps_the_tag_in_one_path_segment() {
     assert_eq!(
         manual_download_url_for(None),
-        "https://github.com/seuput-inc/seuoffice-tauri-releases/releases/latest"
+        "https://github.com/seuput-inc/seuoffice/releases/latest"
     );
     assert_eq!(
         manual_download_url_for(Some("v1.2.3-rc/test#2")),
-        "https://github.com/seuput-inc/seuoffice-tauri-releases/releases/tag/v1.2.3-rc%2Ftest%232"
+        "https://github.com/seuput-inc/seuoffice/releases/tag/v1.2.3-rc%2Ftest%232"
     );
 }
 
