@@ -213,9 +213,12 @@ fn uptime() -> f64 {
 /// Makes `window` the key window of the active application
 fn activate(mtm: MainThreadMarker, window: &NSWindow) {
     let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: `activateIgnoringOtherApps:` takes the one BOOL; sent to the shared application.
+    // SAFETY: `isActive` and `activateIgnoringOtherApps:` are standard `NSApplication` methods.
     unsafe {
-        let _: () = msg_send![&*app, activateIgnoringOtherApps: Bool::new(true)];
+        let active: Bool = msg_send![&*app, isActive];
+        if !active.as_bool() {
+            let _: () = msg_send![&*app, activateIgnoringOtherApps: Bool::new(true)];
+        }
     }
     if !window.isKeyWindow() {
         window.makeKeyAndOrderFront(None);
@@ -448,6 +451,9 @@ pub(super) fn ime_ko_2set(
     prime: bool,
     _composing: &dyn Fn(bool) -> Option<bool>,
 ) -> Result<Value, String> {
+    // Ensure the window is already active and key before switching the input source, so the
+    // first keystroke does not race app activation or commit early in an iframe textarea.
+    wait_key_window(ui, window)?;
     let previous =
         on_ui(ui, tis::current_id).ok_or("cannot read the current keyboard input source")?;
     on_ui(ui, || tis::select(tis::KOREAN_2SET))?;

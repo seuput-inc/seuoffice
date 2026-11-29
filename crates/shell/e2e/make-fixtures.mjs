@@ -45,6 +45,7 @@ const COPIES = [
   ['hwp-ime.hwp', 'apps/hwp/src/renderer/assets/blank.hwp'],
   ['hwp-quit.hwp', 'apps/hwp/src/renderer/assets/blank.hwp'],
   ['hwpx.hwpx', 'apps/hwp/tests/fixtures/single-line-record-paragraph.hwpx'],
+  ['hwpx-pages.hwpx', 'apps/hwp/tests/fixtures/page-number-pages.hwpx'],
   ['diagram.drawio', 'e2e/assets/diagram/sample.drawio'],
 ]
 

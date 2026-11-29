@@ -15,14 +15,27 @@
       "js": "(() => { if (document.querySelector('.hwp-app')?.dataset.phase !== 'ready') return false; const w = document.querySelector('.hwp-editor-host iframe')?.contentWindow; const a = w?.rhwpStudio?.automation; if (!a) return false; if (!w.__e2eCaretHome) { a.registerCommand({ id: 'ext:e2e-caret-home', label: 'E2E caret home', execute(services, result) { result.moved = services.getInputHandler()?.moveCursorTo({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 }) } }); w.__e2eCaretHome = true; } const result = {}; w.focus(); return a.execute('ext:e2e-caret-home', result).ok && result.moved === true && w.document.activeElement?.tagName === 'TEXTAREA' })()"
     },
     {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "query",
+      "as": "prep-comp",
+      "js": "(() => { const w = document.querySelector('.hwp-editor-host iframe')?.contentWindow; if (!w) return false; if (w.__comp) return true; w.__comp = []; for (const type of ['keydown', 'compositionstart', 'compositionupdate', 'compositionend', 'beforeinput', 'input', 'focusin', 'focusout']) w.document.addEventListener(type, (e) => w.__comp.push(type + ':' + (type === 'keydown' ? e.key + '/' + e.keyCode : (e.data === undefined || e.data === null ? '' : e.data)) + ':' + (e.target.tagName || '')), true); return true })()"
+    },
+    {
       "op": "ime",
       "source": "ko-2set",
-      "keys": "gksrmf",
-      "prime": true
+      "keys": "gksrmf"
     },
     {
       "op": "wait",
       "ms": 800
+    },
+    {
+      "op": "query",
+      "as": "diag-hwp-composition",
+      "js": "(document.querySelector('.hwp-editor-host iframe')?.contentWindow?.__comp || []).join(' | ')"
     },
     {
       "op": "query",
