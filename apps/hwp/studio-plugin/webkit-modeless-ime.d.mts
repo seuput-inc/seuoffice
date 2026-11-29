@@ -36,6 +36,12 @@ export declare function commitWebKitModelessIme(
   ) => unknown,
 ): void
 export declare function adoptWebKitModelessComposition(ih: unknown): boolean
+export declare function finishWebKitModelessComposition(
+  ih: unknown,
+  anchor: unknown,
+  finalLength: number,
+  fragmentId: number | null,
+): boolean
 export declare function handleWebKitModelessInput(
   ih: unknown,
   e: InputEvent | undefined,

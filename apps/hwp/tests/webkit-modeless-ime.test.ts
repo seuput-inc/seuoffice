@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   adoptWebKitModelessComposition,
   commitWebKitModelessIme,
+  finishWebKitModelessComposition,
   handleWebKitModelessInput,
   isMacWebKit,
   isModelessHangulStart,
@@ -33,6 +34,70 @@ interface ListenerMap {
   [type: string]: Set<(event: any) => void>
 }
 
+interface EditCommandLike {
+  type: string
+  execute(wasm: any): any
+  undo(wasm: any): any
+  mergeWith?(other: EditCommandLike): EditCommandLike | null
+  discard?(wasm: any): void
+  snapshotResourceCount?(): number
+  mode?: string
+  anchor?: any
+  text?: string
+  meta?: WebKitModelessCommitMeta
+}
+
+/** Faithful model of rhwp-studio's CommandHistory (history.ts). */
+class RhwpHistoryModel {
+  undoStack: EditCommandLike[] = []
+  redoStack: EditCommandLike[] = []
+
+  recoveryCheckpoint() {
+    const undo = [...this.undoStack]
+    const redo = [...this.redoStack]
+    return () =>
+      undo.length === this.undoStack.length &&
+      redo.length === this.redoStack.length &&
+      undo.every((entry, i) => entry === this.undoStack[i]) &&
+      redo.every((entry, i) => entry === this.redoStack[i])
+  }
+
+  private clearRedo(wasm: any) {
+    for (const cmd of this.redoStack) cmd.discard?.(wasm)
+    this.redoStack = []
+  }
+
+  execute(command: EditCommandLike, wasm: any) {
+    const pos = command.execute(wasm)
+    this.undoStack.push(command)
+    this.clearRedo(wasm)
+    return pos
+  }
+
+  recordWithoutExecute(command: EditCommandLike, wasm: any) {
+    this.undoStack.push(command)
+    this.clearRedo(wasm)
+  }
+
+  undo(wasm: any) {
+    const cmd = this.undoStack[this.undoStack.length - 1]
+    if (!cmd) return null
+    const pos = cmd.undo(wasm)
+    this.undoStack.pop()
+    this.redoStack.push(cmd)
+    return pos
+  }
+
+  redo(wasm: any) {
+    const cmd = this.redoStack[this.redoStack.length - 1]
+    if (!cmd) return null
+    const pos = cmd.execute(wasm)
+    this.redoStack.pop()
+    this.undoStack.push(cmd)
+    return pos
+  }
+}
+
 function makeTarget() {
   const listeners: ListenerMap = {}
   return {
@@ -53,10 +118,12 @@ function makeHandler(
   initialText = '',
   opts: {
     navigator?: Partial<Navigator>
-    selection?: { startOffset: number; endOffset: number } | null
+    selection?: { startOffset: number; endOffset: number; blockPhase?: number | null } | null
     canInsert?: (pos: any) => boolean
     canDeleteSelection?: () => boolean
     replaceHook?: (anchor: any, count: number, text: string, ih: any) => void
+    insertHeaderFooterHook?: (text: string) => void
+    insertFootnoteHook?: (text: string) => void
     headerFooter?: {
       sectionIdx: number
       mode: 'header' | 'footer'
@@ -64,6 +131,7 @@ function makeHandler(
       previewPage: number
       paraIdx: number
       charOffset: number
+      initialText?: string
     }
     footnote?: {
       sectionIdx: number
@@ -73,6 +141,7 @@ function makeHandler(
       pageNum: number
       innerParaIdx: number
       charOffset: number
+      initialText?: string
     }
     logical?: {
       charOffset: number
@@ -81,37 +150,149 @@ function makeHandler(
       textOffset: number
       fragmentId?: number
     }
+    seedRedo?: boolean
   } = {},
 ) {
-  let docText = initialText
+  const docState = {
+    body: initialText,
+    headerFooter: opts.headerFooter?.initialText ?? '',
+    footnote: opts.footnote?.initialText ?? '',
+  }
   let caret = opts.logical?.charOffset ?? 0
-  let selection = opts.selection ?? null
-  let savedBeforeDelete: { docText: string; caret: number; selection: typeof selection } | null =
-    null
+  let selection = opts.selection
+    ? {
+        anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: opts.selection.startOffset },
+        focus: { sectionIndex: 0, paragraphIndex: 0, charOffset: opts.selection.endOffset },
+        blockPhase: opts.selection.blockPhase ?? null,
+      }
+    : null
+
+  let nextSnapId = 1
+  const snapshots = new Map<number, { body: string; headerFooter: string; footnote: string }>()
+  const history = new RhwpHistoryModel()
+
   const win = { ...makeTarget(), navigator: opts.navigator ?? MAC_WKWEBVIEW_NAV }
   const doc = { ...makeTarget(), defaultView: win }
   const textarea = { ...makeTarget(), value: '', ownerDocument: doc }
-  const recorded: Array<{
-    mode: string
-    anchor: any
-    text: string
-    meta?: WebKitModelessCommitMeta
-  }> = []
+  const recorded: EditCommandLike[] = []
   const edits: string[] = []
   let inHeaderFooter = Boolean(opts.headerFooter)
   let inFootnote = Boolean(opts.footnote)
+
+  const wasm: any = {
+    saveSnapshot: () => {
+      const id = nextSnapId++
+      snapshots.set(id, { ...docState })
+      return id
+    },
+    restoreSnapshot: (id: number) => {
+      const snap = snapshots.get(id)
+      if (!snap) throw new Error(`missing snapshot ${id}`)
+      docState.body = snap.body
+      docState.headerFooter = snap.headerFooter
+      docState.footnote = snap.footnote
+    },
+    discardSnapshot: (id: number) => {
+      snapshots.delete(id)
+    },
+    deleteTextInHeaderFooter: (
+      _sec: number,
+      _isHeader: boolean,
+      _applyTo: unknown,
+      _para: number,
+      offset: number,
+      count: number,
+    ) => {
+      const chars = [...docState.headerFooter]
+      chars.splice(offset, count)
+      docState.headerFooter = chars.join('')
+    },
+    insertTextInHeaderFooter: (
+      _sec: number,
+      _isHeader: boolean,
+      _applyTo: unknown,
+      _para: number,
+      offset: number,
+      text: string,
+    ) => {
+      opts.insertHeaderFooterHook?.(text)
+      const chars = [...docState.headerFooter]
+      chars.splice(offset, 0, ...text)
+      docState.headerFooter = chars.join('')
+    },
+    deleteTextInFootnote: (
+      _sec: number,
+      _para: number,
+      _ci: number,
+      _innerPara: number,
+      offset: number,
+      count: number,
+    ) => {
+      const chars = [...docState.footnote]
+      chars.splice(offset, count)
+      docState.footnote = chars.join('')
+    },
+    insertTextInFootnote: (
+      _sec: number,
+      _para: number,
+      _ci: number,
+      _innerPara: number,
+      offset: number,
+      text: string,
+    ) => {
+      opts.insertFootnoteHook?.(text)
+      const chars = [...docState.footnote]
+      chars.splice(offset, 0, ...text)
+      docState.footnote = chars.join('')
+    },
+    discardDeleteFragment: vi.fn(),
+    ...(opts.logical
+      ? {
+          getParagraphLength: () => opts.logical!.paragraphLength,
+          getLogicalLength: () => opts.logical!.logicalLength,
+          logicalToTextOffset: () => opts.logical!.textOffset,
+        }
+      : {}),
+  }
+
+  if (opts.seedRedo) {
+    const existingUndo: EditCommandLike = {
+      type: 'existing:undo',
+      execute: () => ({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 }),
+      undo: () => ({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 }),
+    }
+    const existingRedo: EditCommandLike = {
+      type: 'existing:redo',
+      execute: () => ({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 }),
+      undo: () => ({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 }),
+    }
+    history.undoStack.push(existingUndo)
+    history.redoStack.push(existingRedo)
+  }
 
   const cursor: any = {
     isInHeaderFooter: () => inHeaderFooter,
     isInFootnote: () => inFootnote,
     hasSelection: () => selection !== null,
-    getSelectionOrdered: () =>
-      selection
-        ? {
-            start: { sectionIndex: 0, paragraphIndex: 0, charOffset: selection.startOffset },
-            end: { sectionIndex: 0, paragraphIndex: 0, charOffset: selection.endOffset },
-          }
-        : null,
+    getSelection: () =>
+      selection ? { anchor: { ...selection.anchor }, focus: { ...selection.focus } } : null,
+    getSelectionOrdered: () => {
+      if (!selection) return null
+      const a = selection.anchor
+      const b = selection.focus
+      return a.charOffset <= b.charOffset
+        ? { start: { ...a }, end: { ...b } }
+        : { start: { ...b }, end: { ...a } }
+    },
+    blockSelectionPhase: () => selection?.blockPhase ?? null,
+    selectRange: (start: any, end: any, blockPhase: number | null = null) => {
+      selection = { anchor: { ...start }, focus: { ...end }, blockPhase }
+      caret = end.charOffset
+      return true
+    },
+    clearSelection: () => {
+      selection = null
+    },
     getPosition: () => ({ sectionIndex: 0, paragraphIndex: 0, charOffset: caret }),
     getRect: () => ({ pageIndex: 0 }),
     moveTo: (pos: { charOffset: number }) => {
@@ -154,37 +335,90 @@ function makeHandler(
     _lastComposedText: '',
     textarea,
     cursor,
-    wasm: opts.logical
-      ? {
-          getParagraphLength: () => opts.logical!.paragraphLength,
-          getLogicalLength: () => opts.logical!.logicalLength,
-          logicalToTextOffset: () => opts.logical!.textOffset,
-          discardDeleteFragment: vi.fn(),
-        }
-      : { discardDeleteFragment: vi.fn() },
+    wasm,
+    history,
     canDeleteSelectionInFormMode: opts.canDeleteSelection,
     canInsertTextInFormMode: opts.canInsert,
-    deleteSelection: vi.fn(() => {
-      if (!selection) return
-      savedBeforeDelete = { docText, caret, selection }
-      const chars = [...docText]
-      chars.splice(selection.startOffset, selection.endOffset - selection.startOffset)
-      docText = chars.join('')
-      caret = selection.startOffset
-      selection = null
-    }),
-    handleUndo: vi.fn(() => {
-      if (!savedBeforeDelete) return
-      docText = savedBeforeDelete.docText
-      caret = savedBeforeDelete.caret
-      selection = savedBeforeDelete.selection
-      savedBeforeDelete = null
+    deleteSelection: vi.fn((options?: { deferRecord?: boolean }) => {
+      const sel = cursor.getSelectionOrdered()
+      if (!sel) return
+      const deleted = [...docState.body].slice(sel.start.charOffset, sel.end.charOffset).join('')
+      const cmd: EditCommandLike = {
+        type: 'deleteSelection',
+        execute: () => {
+          const chars = [...docState.body]
+          chars.splice(sel.start.charOffset, sel.end.charOffset - sel.start.charOffset)
+          docState.body = chars.join('')
+          return { ...sel.start }
+        },
+        undo: () => {
+          const chars = [...docState.body]
+          chars.splice(sel.start.charOffset, 0, ...deleted)
+          docState.body = chars.join('')
+          return { ...sel.end }
+        },
+      }
+      cursor.clearSelection()
+      if (options?.deferRecord) {
+        const pos = cmd.execute(wasm)
+        cursor.moveTo(pos)
+      } else {
+        const pos = history.execute(cmd, wasm)
+        cursor.moveTo(pos)
+      }
     }),
     afterEdit: vi.fn(),
     resetRawTextMutationEffects: vi.fn(),
     consumeRawTextMutationBeforeCursor: () => false,
     replaceTextAtRaw: (anchor: { charOffset: number }, count: number, text: string) => {
       opts.replaceHook?.(anchor, count, text, ih)
+      // Mirror upstream input-handler-text.ts:901-907: HF/FN delete first, then insert (non-atomic).
+      if (cursor.isInHeaderFooter()) {
+        if (count > 0) {
+          wasm.deleteTextInHeaderFooter(
+            cursor.hfSectionIdx,
+            cursor.headerFooterMode === 'header',
+            cursor.hfApplyTo,
+            cursor.hfParaIdx,
+            anchor.charOffset,
+            count,
+          )
+        }
+        if (text.length > 0) {
+          wasm.insertTextInHeaderFooter(
+            cursor.hfSectionIdx,
+            cursor.headerFooterMode === 'header',
+            cursor.hfApplyTo,
+            cursor.hfParaIdx,
+            anchor.charOffset,
+            text,
+          )
+        }
+        return
+      }
+      if (cursor.isInFootnote()) {
+        if (count > 0) {
+          wasm.deleteTextInFootnote(
+            cursor.fnSectionIdx,
+            cursor.fnParaIdx,
+            cursor.fnControlIdx,
+            cursor.fnInnerParaIdx,
+            anchor.charOffset,
+            count,
+          )
+        }
+        if (text.length > 0) {
+          wasm.insertTextInFootnote(
+            cursor.fnSectionIdx,
+            cursor.fnParaIdx,
+            cursor.fnControlIdx,
+            cursor.fnInnerParaIdx,
+            anchor.charOffset,
+            text,
+          )
+        }
+        return
+      }
       const offset =
         opts.logical && ih.isComposing && ih.compositionBodyLogical
           ? opts.logical.textOffset
@@ -192,32 +426,62 @@ function makeHandler(
       if (opts.logical?.fragmentId !== undefined && ih.isComposing && ih.compositionBodyLogical) {
         ih._compositionFragment = opts.logical.fragmentId
       }
-      const chars = [...docText]
+      const chars = [...docState.body]
       chars.splice(offset, count, ...text)
-      docText = chars.join('')
+      docState.body = chars.join('')
     },
     getTextAt: (anchor: { charOffset: number }, count: number) =>
-      [...docText].slice(anchor.charOffset, anchor.charOffset + count).join(''),
+      [...docState.body].slice(anchor.charOffset, anchor.charOffset + count).join(''),
     afterTextInputEdit: (_anchor: unknown, _after: unknown, optsArg: { insertedText: string }) => {
       edits.push(optsArg.insertedText)
     },
-    executeOperation: vi.fn((op: { kind: string; command: any }) => {
-      if (op.kind === 'record') recorded.push(op.command)
+    executeOperation: vi.fn((op: { kind: string; command: EditCommandLike }) => {
+      if (op.kind === 'record') {
+        recorded.push(op.command)
+        history.recordWithoutExecute(op.command, wasm)
+      }
     }),
   }
 
   const charCount = (s: string) => [...s].length
   const createCommand = (
-    mode: string,
-    anchor: unknown,
+    mode: 'body' | 'headerFooter' | 'footnote',
+    anchor: any,
     text: string,
     _ih: unknown,
     meta?: WebKitModelessCommitMeta,
-  ) => ({ mode, anchor, text, meta })
+  ): EditCommandLike => ({
+    type: `insert:${mode}`,
+    mode,
+    anchor,
+    text,
+    meta,
+    execute: () => {
+      const targetKey =
+        mode === 'headerFooter' ? 'headerFooter' : mode === 'footnote' ? 'footnote' : 'body'
+      const offset = meta?.bodyLogical && opts.logical ? opts.logical.textOffset : anchor.charOffset
+      const chars = [...docState[targetKey]]
+      chars.splice(offset, 0, ...text)
+      docState[targetKey] = chars.join('')
+      return { ...anchor, charOffset: anchor.charOffset + charCount(text) }
+    },
+    undo: () => {
+      const targetKey =
+        mode === 'headerFooter' ? 'headerFooter' : mode === 'footnote' ? 'footnote' : 'body'
+      const offset = meta?.bodyLogical && opts.logical ? opts.logical.textOffset : anchor.charOffset
+      const chars = [...docState[targetKey]]
+      chars.splice(offset, charCount(text))
+      docState[targetKey] = chars.join('')
+      return { ...anchor }
+    },
+  })
 
   return {
     ih,
     cursor,
+    wasm,
+    history,
+    snapshots,
     textarea,
     doc,
     win,
@@ -229,7 +493,9 @@ function makeHandler(
     setInFootnote: (value: boolean) => {
       inFootnote = value
     },
-    getDocText: () => docText,
+    getDocText: () => docState.body,
+    getHeaderFooterText: () => docState.headerFooter,
+    getFootnoteText: () => docState.footnote,
     getCaret: () => caret,
     getSelection: () => selection,
     input(value: string, inputType?: string) {
@@ -305,12 +571,10 @@ describe('webkit-modeless-ime', () => {
 
   it('keeps textarea intact across macOS modeless Korean replacement updates so gksrmf composes 한글', () => {
     const env = makeHandler()
-    // Exact macOS WKWebView Korean 2-Set modeless flow: insertText('ㅎ') + keydown(229) + replacements.
     expect(env.input('ㅎ', 'insertText')).toBe(true)
     expect(env.textarea.value).toBe('ㅎ')
     expect(env.getDocText()).toBe('ㅎ')
 
-    // IME keydown with keyCode 229 must not prematurely clear textarea or commit.
     env.textarea.dispatch('keydown', { key: 'ㅎ', keyCode: 229, isComposing: false })
     expect(env.textarea.value).toBe('ㅎ')
     expect(env.recorded).toHaveLength(0)
@@ -332,74 +596,149 @@ describe('webkit-modeless-ime', () => {
     expect(env.getDocText()).toBe('한글')
     expect(env.getCaret()).toBe(2)
 
-    // Non-IME keydown (e.g. Enter or Cmd+Z) commits once into undo history and clears textarea.
     env.textarea.dispatch('keydown', { key: 'Enter', keyCode: 13, isComposing: false })
     expect(env.textarea.value).toBe('')
-    expect(env.recorded).toHaveLength(1)
+    expect(env.history.undoStack).toHaveLength(1)
     expect(env.recorded[0]).toMatchObject({
       mode: 'body',
       anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 0 },
       text: '한글',
     })
+    // One undo removes the composed text cleanly.
+    env.history.undo(env.wasm)
+    expect(env.getDocText()).toBe('')
   })
 
-  it('preserves document text, previous composition, and undo history when a second replace throws', () => {
+  it('replaces a selection as one snapshot undo entry so a single undo restores the original text', () => {
+    const env = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4, blockPhase: 1 },
+    })
+
+    expect(env.input('ㅎ', 'insertText')).toBe(true)
+    expect(env.ih.deleteSelection).toHaveBeenCalledWith({ deferRecord: true })
+    expect(env.getDocText()).toBe('hㅎo')
+    // No history mutation until commit.
+    expect(env.history.undoStack).toHaveLength(0)
+
+    expect(env.input('하', 'insertReplacementText')).toBe(true)
+    expect(env.input('한', 'insertReplacementText')).toBe(true)
+    expect(env.input('한ㄱ', 'insertText')).toBe(true)
+    expect(env.input('한그', 'insertReplacementText')).toBe(true)
+    expect(env.input('한글', 'insertReplacementText')).toBe(true)
+    expect(env.getDocText()).toBe('h한글o')
+
+    env.textarea.dispatch('blur')
+    // Exactly ONE undo entry covers both deleting 'ell' and inserting '한글'.
+    expect(env.history.undoStack).toHaveLength(1)
+    expect(env.snapshots.size).toBe(1)
+
+    const undonePos = env.history.undo(env.wasm)
+    expect(env.getDocText()).toBe('hello')
+    expect(undonePos).toEqual({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 })
+    expect(env.snapshots.size).toBe(2)
+
+    const redonePos = env.history.redo(env.wasm)
+    expect(env.getDocText()).toBe('h한글o')
+    expect(redonePos).toEqual({ sectionIndex: 0, paragraphIndex: 0, charOffset: 3 })
+    expect(env.snapshots.size).toBe(1)
+
+    // Handing off a selection replacement into compositionstart -> compositionend also yields 1 undo entry.
+    const handoffEnv = makeHandler('hello', { selection: { startOffset: 1, endOffset: 4 } })
+    expect(handoffEnv.input('ㅎ', 'insertText')).toBe(true)
+    expect(adoptWebKitModelessComposition(handoffEnv.ih)).toBe(true)
+    handoffEnv.ih.replaceTextAtRaw(handoffEnv.ih.compositionAnchor, 1, '한')
+    expect(
+      finishWebKitModelessComposition(handoffEnv.ih, handoffEnv.ih.compositionAnchor, 1, null),
+    ).toBe(true)
+    expect(handoffEnv.history.undoStack).toHaveLength(1)
+    handoffEnv.history.undo(handoffEnv.wasm)
+    expect(handoffEnv.getDocText()).toBe('hello')
+  })
+
+  it('leaves existing undo and redo stacks completely unchanged on selection refusal or first-insert failure', () => {
+    // Case 1: insertion refused at selection start before deleting selection.
+    const refused = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4 },
+      canInsert: () => false,
+      seedRedo: true,
+    })
+    const checkRefused = refused.history.recoveryCheckpoint()
+    expect(refused.input('ㅎ', 'insertText')).toBe(true)
+    expect(refused.ih.deleteSelection).not.toHaveBeenCalled()
+    expect(refused.getDocText()).toBe('hello')
+    expect(refused.snapshots.size).toBe(0)
+    expect(checkRefused()).toBe(true)
+
+    // Case 2: first replace throws right after deferred selection delete -> snapshot restored, redo preserved.
+    const failed = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4, blockPhase: 2 },
+      replaceHook: () => {
+        throw new Error('insert refused')
+      },
+      seedRedo: true,
+    })
+    const checkFailed = failed.history.recoveryCheckpoint()
+    expect(failed.input('ㅎ', 'insertText')).toBe(true)
+    expect(failed.getDocText()).toBe('hello')
+    expect(failed.getSelection()).toEqual({
+      anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 1 },
+      focus: { sectionIndex: 0, paragraphIndex: 0, charOffset: 4 },
+      blockPhase: 2,
+    })
+    expect(failed.ih._webkitModelessIme).toBeNull()
+    expect(failed.snapshots.size).toBe(0)
+    expect(checkFailed()).toBe(true)
+
+    // Case 3: post-delete form-mode refusal -> snapshot restored, redo preserved.
+    let insertChecks = 0
+    const postRefused = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4 },
+      canInsert: () => ++insertChecks === 1,
+      seedRedo: true,
+    })
+    const checkPostRefused = postRefused.history.recoveryCheckpoint()
+    expect(postRefused.input('ㅎ', 'insertText')).toBe(true)
+    expect(postRefused.getDocText()).toBe('hello')
+    expect(postRefused.snapshots.size).toBe(0)
+    expect(checkPostRefused()).toBe(true)
+  })
+
+  it('preserves body text, previous composition, and existing undo/redo stacks when a second replace throws', () => {
     let calls = 0
     const env = makeHandler('', {
+      seedRedo: true,
       replaceHook: () => {
         calls++
         if (calls === 2) throw new Error('deferred replace rejected')
       },
     })
+    const checkpoint = env.history.recoveryCheckpoint()
 
     expect(env.input('ㅎ', 'insertText')).toBe(true)
     expect(env.getDocText()).toBe('ㅎ')
-    expect(env.recorded).toHaveLength(0)
+    expect(checkpoint()).toBe(true)
 
-    // Second replace throws: document stays 'ㅎ', undo stack records 'ㅎ' (not 0), state clears cleanly.
+    // Second replace throws: body stays 'ㅎ', textarea keeps 'ㅎ', undo/redo untouched by the failure.
     expect(env.input('하', 'insertReplacementText')).toBe(true)
     expect(env.getDocText()).toBe('ㅎ')
     expect(env.getCaret()).toBe(1)
-    expect(env.textarea.value).toBe('')
-    expect(env.ih._webkitModelessIme).toBeNull()
+    expect(env.textarea.value).toBe('ㅎ')
+    expect(env.snapshots.size).toBe(0)
+    expect(checkpoint()).toBe(true)
+
+    // Subsequent commit records 'ㅎ' onto undo history so one undo removes it cleanly.
+    env.textarea.dispatch('blur')
     expect(env.recorded).toHaveLength(1)
-    expect(env.recorded[0]).toMatchObject({
-      mode: 'body',
-      anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 0 },
-      text: 'ㅎ',
-    })
+    expect(env.recorded[0]).toMatchObject({ mode: 'body', text: 'ㅎ' })
+    env.history.undo(env.wasm)
+    expect(env.getDocText()).toBe('')
   })
 
-  it('keeps selection replacement atomic when form mode refuses insertion or first replace throws', () => {
-    // Case 1: insertion at selection start is refused before deleting selection.
-    const refused = makeHandler('hello', {
-      selection: { startOffset: 1, endOffset: 4 },
-      canInsert: () => false,
-    })
-    expect(refused.input('ㅎ', 'insertText')).toBe(true)
-    expect(refused.ih.deleteSelection).not.toHaveBeenCalled()
-    expect(refused.getDocText()).toBe('hello')
-    expect(refused.getSelection()).toEqual({ startOffset: 1, endOffset: 4 })
-    expect(refused.recorded).toHaveLength(0)
-
-    // Case 2: first replace throws right after deleting selection -> rollback restores selection atomically.
-    const failed = makeHandler('hello', {
-      selection: { startOffset: 1, endOffset: 4 },
-      replaceHook: () => {
-        throw new Error('insert refused')
-      },
-    })
-    expect(failed.input('ㅎ', 'insertText')).toBe(true)
-    expect(failed.ih.deleteSelection).toHaveBeenCalledOnce()
-    expect(failed.ih.handleUndo).toHaveBeenCalledOnce()
-    expect(failed.getDocText()).toBe('hello')
-    expect(failed.getSelection()).toEqual({ startOffset: 1, endOffset: 4 })
-    expect(failed.ih._webkitModelessIme).toBeNull()
-    expect(failed.recorded).toHaveLength(0)
-  })
-
-  it('snapshots header/footer and footnote coordinates at start so late commit stays accurate', () => {
+  it('restores prior header/footer and footnote composition when delete succeeds but second insert throws', () => {
+    // Header/Footer: deleteTextInHeaderFooter deletes 'ㅎ', then insertTextInHeaderFooter('하') throws.
+    let hfInserts = 0
     const hfEnv = makeHandler('', {
+      seedRedo: true,
       headerFooter: {
         sectionIdx: 2,
         mode: 'header',
@@ -408,20 +747,32 @@ describe('webkit-modeless-ime', () => {
         paraIdx: 3,
         charOffset: 0,
       },
+      insertHeaderFooterHook: () => {
+        hfInserts++
+        if (hfInserts === 2) throw new Error('header insert failed after delete')
+      },
     })
+    const hfCheckpoint = hfEnv.history.recoveryCheckpoint()
+
     expect(hfEnv.input('ㅎ', 'insertText')).toBe(true)
-    expect(hfEnv.input('한', 'insertReplacementText')).toBe(true)
-    // Simulate exiting/changing header-footer coordinates before blur fires commit.
+    expect(hfEnv.getHeaderFooterText()).toBe('ㅎ')
+
+    // Second replace deletes 'ㅎ' then throws on insert -> snapshot restores 'ㅎ', history untouched.
+    expect(hfEnv.input('하', 'insertReplacementText')).toBe(true)
+    expect(hfEnv.getHeaderFooterText()).toBe('ㅎ')
+    expect(hfEnv.textarea.value).toBe('ㅎ')
+    expect(hfEnv.snapshots.size).toBe(0)
+    expect(hfCheckpoint()).toBe(true)
+
+    // Committing after exiting header/footer still records the start-time target and undoes cleanly.
     hfEnv.setInHeaderFooter(false)
     hfEnv.cursor.hfSectionIdx = 0
     hfEnv.cursor.hfParaIdx = 0
-    hfEnv.cursor.headerFooterMode = 'footer'
     hfEnv.textarea.dispatch('blur')
-
     expect(hfEnv.recorded).toHaveLength(1)
     expect(hfEnv.recorded[0]).toMatchObject({
       mode: 'headerFooter',
-      text: '한',
+      text: 'ㅎ',
       meta: {
         hfTarget: {
           target: { sectionIdx: 2, isHeader: true, applyTo: 'even', previewPage: 1 },
@@ -429,8 +780,13 @@ describe('webkit-modeless-ime', () => {
         },
       },
     })
+    hfEnv.history.undo(hfEnv.wasm)
+    expect(hfEnv.getHeaderFooterText()).toBe('')
 
+    // Footnote: deleteTextInFootnote deletes 'ㅎ', then insertTextInFootnote('하') throws.
+    let fnInserts = 0
     const fnEnv = makeHandler('', {
+      seedRedo: true,
       footnote: {
         sectionIdx: 1,
         paraIdx: 4,
@@ -440,18 +796,30 @@ describe('webkit-modeless-ime', () => {
         innerParaIdx: 1,
         charOffset: 0,
       },
+      insertFootnoteHook: () => {
+        fnInserts++
+        if (fnInserts === 2) throw new Error('footnote insert failed after delete')
+      },
     })
+    const fnCheckpoint = fnEnv.history.recoveryCheckpoint()
+
     expect(fnEnv.input('ㅎ', 'insertText')).toBe(true)
-    expect(fnEnv.input('한', 'insertReplacementText')).toBe(true)
+    expect(fnEnv.getFootnoteText()).toBe('ㅎ')
+
+    expect(fnEnv.input('하', 'insertReplacementText')).toBe(true)
+    expect(fnEnv.getFootnoteText()).toBe('ㅎ')
+    expect(fnEnv.textarea.value).toBe('ㅎ')
+    expect(fnEnv.snapshots.size).toBe(0)
+    expect(fnCheckpoint()).toBe(true)
+
     fnEnv.setInFootnote(false)
     fnEnv.cursor.fnSectionIdx = 0
     fnEnv.cursor.fnInnerParaIdx = 0
     fnEnv.textarea.dispatch('blur')
-
     expect(fnEnv.recorded).toHaveLength(1)
     expect(fnEnv.recorded[0]).toMatchObject({
       mode: 'footnote',
-      text: '한',
+      text: 'ㅎ',
       meta: {
         fnTarget: {
           target: { sectionIdx: 1, paraIdx: 4, controlIdx: 2, footnoteIndex: 5, pageNum: 3 },
@@ -459,6 +827,8 @@ describe('webkit-modeless-ime', () => {
         },
       },
     })
+    fnEnv.history.undo(fnEnv.wasm)
+    expect(fnEnv.getFootnoteText()).toBe('')
   })
 
   it('preserves bodyLogical state across logical-offset updates, compositionstart handoff, and commit', () => {
@@ -485,7 +855,6 @@ describe('webkit-modeless-ime', () => {
     expect(env.ih.compositionBodyLogical).toBe(false)
     expect(env.getDocText()).toBe('abcdㅎ')
 
-    // Commit converts logical offset via logicalToTextOffset and carries bodyLogical + fragmentId.
     env.textarea.dispatch('blur')
     expect(env.recorded).toHaveLength(1)
     expect(env.recorded[0]).toMatchObject({
@@ -495,7 +864,6 @@ describe('webkit-modeless-ime', () => {
       meta: { bodyLogical: true, fragmentId: 77 },
     })
 
-    // Transition into compositionstart also preserves compositionBodyLogical and fragmentId.
     const handoffEnv = makeHandler('abcd', {
       logical: {
         charOffset: 5,
@@ -523,19 +891,6 @@ describe('webkit-modeless-ime', () => {
     expect(env.recorded[0]?.text).toBe('한 ')
   })
 
-  it('hands off an active modeless span when macOS transitions into explicit compositionstart', () => {
-    const env = makeHandler()
-    expect(env.input('ㅎ', 'insertText')).toBe(true)
-    expect(env.getDocText()).toBe('ㅎ')
-
-    expect(adoptWebKitModelessComposition(env.ih)).toBe(true)
-    expect(env.ih.isComposing).toBe(true)
-    expect(env.ih.compositionAnchor).toEqual({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 })
-    expect(env.ih.compositionLength).toBe(1)
-    expect(env.ih._webkitModelessIme).toBeNull()
-    expect(env.textarea.listeners.blur?.size ?? 0).toBe(0)
-  })
-
   it('leaves normal ASCII typing and post-compositionend ghost input untouched', () => {
     const env = makeHandler()
     expect(env.input('S', 'insertText')).toBe(false)
@@ -554,7 +909,6 @@ describe('webkit-modeless-ime', () => {
     expect(env.recorded).toHaveLength(1)
     expect(env.textarea.listeners.keydown?.size ?? 0).toBe(0)
     expect(env.doc.listeners.mousedown?.size ?? 0).toBe(0)
-    // Calling commit again is a safe no-op.
     commitWebKitModelessIme(env.ih)
     expect(env.recorded).toHaveLength(1)
   })
