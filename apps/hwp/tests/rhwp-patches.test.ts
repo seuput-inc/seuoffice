@@ -1413,6 +1413,10 @@ describe('rhwp webkit-modeless-ime patch', () => {
       '    return;',
       '  }',
       '}',
+      'export function onCompositionEnd(this: any): void {',
+      '  if (anchor && finalLength > 0 && !headerFooterSelectionComposition) {',
+      '  }',
+      '}',
       'export function onInput(this: any, e?: InputEvent): void {',
       '  const text = normalizeTextNewlines(this.textarea.value);',
       '  if (this._isIOS && !this.isComposing) {',
@@ -1424,6 +1428,9 @@ describe('rhwp webkit-modeless-ime patch', () => {
     const patched = applyPatch('studio-webkit-modeless-ime', afterCollab)
     expect(patched).toContain(WEBKIT_MODELESS_IME_MODULE)
     expect(patched).toContain('if (adoptWebKitModelessComposition(this)) return;')
+    expect(patched).toContain(
+      'if (finishWebKitModelessComposition(this, anchor, finalLength, fragmentId)) {',
+    )
     expect(patched).toContain(
       'isMacWebKit() && handleWebKitModelessInput(this, e, text, charCount,',
     )
