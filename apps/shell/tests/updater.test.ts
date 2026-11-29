@@ -235,9 +235,7 @@ function lastShownActions(): UpdateActions {
 
 /** the version the mocked app reports (see the electron mock above) */
 const CURRENT_VERSION = '0.1.0'
-const DEPLOYED_REPOSITORY = Object.freeze({ owner: 'seuput-inc', repo: 'seuoffice' })
-const PRODUCT_PATH = '/seuput-inc/seuoffice/releases'
-const RELEASES_PATH = '/seuput-inc/seuoffice-tauri-releases/releases'
+const RELEASES_PATH = '/seuput-inc/seuoffice/releases'
 const RELEASES_URL = `https://github.com${RELEASES_PATH}`
 
 /** A stand-in for the repository's release list as github.com serves it. */
@@ -264,12 +262,6 @@ function macAssets(version: string): Record<string, string> {
     [`SeuOffice-${version}-arm64-mac.zip`]: 'general zip',
     [`SeuOffice-${version}-arm64-mac-stable.zip`]: 'stable zip',
   }
-}
-
-const BRIDGE_RELEASE: FakeGitHub = {
-  tags: ['v0.2.0'],
-  latest: 'v0.2.0',
-  assets: { 'v0.2.0': macAssets('0.2.0') },
 }
 
 function escapeXml(text: string): string {
@@ -313,7 +305,7 @@ const isNewer = (a: string, b: string): boolean =>
 
 /**
  * Routes the mocked `checkForUpdates` through electron-updater's real GitHub
- * provider, answering requests from the two in-memory repositories. The provider reads the
+ * provider, answering requests from the in-memory repository. The provider reads the
  * channel and pre-release switch the code under test set on the updater, and —
  * like AppUpdater.checkForUpdates — a failure is both emitted as 'error' and
  * rejected, a newer version is announced through 'update-available'.
@@ -325,10 +317,7 @@ function checkAgainstGitHub(
   channel: 'latest' | 'stable' = 'stable',
 ): string[] {
   const requested: string[] = []
-  const routes = [
-    [RELEASES_PATH, candidate],
-    [PRODUCT_PATH, BRIDGE_RELEASE],
-  ] as const
+  const routes = [[RELEASES_PATH, candidate]] as const
   const answer = (host: string, path: string): string => {
     if (host !== 'github.com') throw new Error(`Unexpected update host: ${host}`)
     requested.push(path)
@@ -1431,26 +1420,32 @@ describe('GitHub Releases feed', () => {
       )
     }
 
-    it.each(channels)('offers deployed %s users only the bridge', async (channel) => {
-      const promoted = { ...candidate, latest: 'v0.3.0' }
-      const requests = await firstCheck(promoted, channel, DEPLOYED_REPOSITORY)
-      await expectDownload(requests, PRODUCT_PATH, '0.2.0', channel)
-    })
+    it.each(channels)(
+      'downloads a promoted %s zip directly from seuput-inc/seuoffice',
+      async (channel) => {
+        const promoted = { ...candidate, latest: 'v0.3.0' }
+        const requests = await firstCheck(promoted, channel)
+        await expectDownload(requests, RELEASES_PATH, '0.3.0', channel)
+      },
+    )
 
-    it.each(channels)('downloads the candidate zip for a %s bridge', async (channel) => {
-      appState.version = '0.2.0'
-      const releases = { ...candidate }
-      const requests = await firstCheck(releases, channel)
-      if (channel === 'stable') {
-        expect(showUpdateWindow).not.toHaveBeenCalled()
-        releases.latest = 'v0.3.0'
-        vi.advanceTimersByTime(RECHECK_INTERVAL_MS)
-        await flushAsync()
-      }
-      await expectDownload(requests, RELEASES_PATH, '0.3.0', channel)
-    })
+    it.each(channels)(
+      'downloads the candidate zip for a %s install after promotion',
+      async (channel) => {
+        appState.version = '0.2.0'
+        const releases = { ...candidate }
+        const requests = await firstCheck(releases, channel)
+        if (channel === 'stable') {
+          expect(showUpdateWindow).not.toHaveBeenCalled()
+          releases.latest = 'v0.3.0'
+          vi.advanceTimersByTime(RECHECK_INTERVAL_MS)
+          await flushAsync()
+        }
+        await expectDownload(requests, RELEASES_PATH, '0.3.0', channel)
+      },
+    )
 
-    it.each(channels)('does not fall back when the %s candidate feed is empty', async (channel) => {
+    it.each(channels)('does not fall back when the %s release feed is empty', async (channel) => {
       appState.version = '0.2.0'
       const requests = await firstCheck(NO_RELEASE, channel)
       expect(requests).toEqual([`${RELEASES_PATH}.atom`])

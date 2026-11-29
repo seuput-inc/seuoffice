@@ -730,13 +730,13 @@ jobs:
       # Publish the bridge where existing Electron installs look for it.
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Check the bridge publication and update repositories
+      - name: Check the publication and update repository
         run: |
           set -euo pipefail
           test "$GH_REPO" = seuput-inc/seuoffice
-          target=seuput-inc/seuoffice-tauri-releases
+          target=seuput-inc/seuoffice
           # Installed clients read without a token. Reject missing, private,
-          # archived and renamed repositories before publishing a bridge.
+          # archived and renamed repositories before publishing a release.
           curl --fail --silent --show-error "https://api.github.com/repos/$target" |
             jq -e --arg target "$target" '.full_name == $target and .private == false and .archived == false and .disabled == false'
       # nothing is published for a commit the test workflows reject; a re-run of

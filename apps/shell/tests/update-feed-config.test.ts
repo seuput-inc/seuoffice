@@ -10,7 +10,7 @@ import updateRepository from '../update-repository.json'
 /**
  * What the update feed is configured to be, as opposed to how the updater
  * behaves on it (updater.test.ts): the installer is built unsigned and must
- * still be able to update itself from the dedicated release repository.
+ * still be able to update itself from the GitHub release repository.
  */
 
 const require = createRequire(import.meta.url)
