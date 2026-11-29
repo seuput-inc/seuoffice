@@ -221,7 +221,10 @@ pub(crate) fn request_quit(app: &AppHandle) {
     let ui = app.clone();
     super::w::post_core_checked(
         move |_, _| {
-            mark_editors_shutting_down();
+            // Do not mark editors shutting down before the window close guards run:
+            // Sheets skips its unsaved-changes Save/Don't Save/Cancel dialog once
+            // shutting_down is set, which silently dropped unsaved work on macOS Cmd+Q.
+            // `start_recovery_phase` marks shutting down once every guard has agreed.
             let closing = ui.clone();
             let close = move || {
                 let app = closing.clone();

@@ -46,18 +46,21 @@ const disk = (scenario, file, title, contains, extra) => ({
   ...extra,
 })
 /**
- * An export writes the PDF and the app opens it in a tab of its own. The scenario waits for that
- * tab after `exportPdf`, then reads the active page: `export-status` is its lines that speak of
- * a failed export (the editor's own page says so when the tab never came), `export-tab` its
- * address, which is the PDF viewer's when the tab is the active one.
+ * An export writes the PDF and, for editors whose main process calls `openGeneratedPath`, opens it
+ * in a tab of its own. `opensTab: false` covers mindmap and diagram, which write the PDF in place
+ * without opening a PDF tab in either the Electron or the Tauri shell.
  */
-const exported = (scenario, file, title, contains) => [
+const exported = (scenario, file, title, contains, { opensTab = true } = {}) => [
   { scenario, kind: 'pdf', file, title: `${title}: a PDF of at least one page`, minPages: 1 },
   { scenario, kind: 'pdfText', file, title: `${title}: the PDF carries the text`, contains },
   query(scenario, 'export-status', `${title}: no page reports a failed export`, { equals: '' }),
-  query(scenario, 'export-tab', `${title}: the PDF opens in a tab of its own`, {
-    contains: 'genoffice-app-pdf',
-  }),
+  ...(opensTab
+    ? [
+        query(scenario, 'export-tab', `${title}: the PDF opens in a tab of its own`, {
+          contains: 'genoffice-app-pdf',
+        }),
+      ]
+    : []),
 ]
 const screenshot = (scenario, name, title) => ({ scenario, kind: 'screenshot', name, title })
 const reopen = (scenario, as, contains, title = 'the editor shows the text after reopen') =>
@@ -314,7 +317,9 @@ export const CHECKS = [
   typed('mindmap-edit', 'mindmap-before', 'SEU-E2E-mindmap'),
   reopen('mindmap-edit', 'mindmap-after', 'SEU-E2E-mindmap'),
   disk('mindmap-edit', 'mindmap.xmind', 'the saved .xmind holds the topic', 'SEU-E2E-mindmap'),
-  ...exported('mindmap-edit', 'mindmap-export.pdf', 'mindmap export', 'SEU-E2E-mindmap'),
+  ...exported('mindmap-edit', 'mindmap-export.pdf', 'mindmap export', 'SEU-E2E-mindmap', {
+    opensTab: false,
+  }),
 
   // the draw.io editor is a cross-origin frame: the page asks it for its XML by draw.io's
   // own embed export message, which the diagram app uses too
@@ -325,7 +330,9 @@ export const CHECKS = [
     'the diagram editor holds the label after reopen',
   ),
   disk('diagram-edit', 'diagram.drawio', 'the saved .drawio holds the label', 'SEU-E2E-diagram'),
-  ...exported('diagram-edit', 'diagram-export.pdf', 'diagram export', 'SEU-E2E-diagram'),
+  ...exported('diagram-edit', 'diagram-export.pdf', 'diagram export', 'SEU-E2E-diagram', {
+    opensTab: false,
+  }),
   screenshot('diagram-edit', 'diagram-after', 'the window shows the diagram'),
 
   typed('epub-edit', 'epub-before', 'SEU-E2E-epub'),

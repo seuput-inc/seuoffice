@@ -3404,7 +3404,9 @@ export function App() {
       printAutoOpenedPreviewRef.current = false
       setShowPagePreview(false)
     }
-  }, [])
+    // Restore editor focus after the print modal unmounts so keyboard input resumes at the caret.
+    window.requestAnimationFrame(() => editor?.commands.focus())
+  }, [editor])
 
   // ---- References: footnotes / endnotes ----
 
