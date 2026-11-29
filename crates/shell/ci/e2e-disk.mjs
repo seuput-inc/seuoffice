@@ -151,17 +151,13 @@ export async function pdfPageCount(path) {
 }
 
 const ENGINE_SCRIPT = join(here, 'e2e-engine-text.mjs')
+const OCR_SCRIPT = join(here, 'e2e-ocr-text.mjs')
 
-/**
- * The text the repo's own parser reads from a file, in a child process (`node --import tsx`).
- * Resolves `{ ok: true, text }`, or `{ ok: false, error }` when the parser could not run or
- * refused the file; the caller tells those two apart by `unavailable`.
- */
-export function engineText(path, { timeoutMs = 180000 } = {}) {
+function runTextChild(script, file, { timeoutMs = 180000 } = {}) {
   return new Promise((resolvePromise) => {
     const child = spawn(
       process.execPath,
-      ['--conditions=seuoffice-source', '--import', 'tsx', ENGINE_SCRIPT, path],
+      ['--conditions=seuoffice-source', '--import', 'tsx', script, file],
       { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
     )
     let stdout = ''
@@ -173,7 +169,7 @@ export function engineText(path, { timeoutMs = 180000 } = {}) {
       resolvePromise({
         ok: false,
         unavailable: true,
-        error: `cannot start the parser: ${error.message}`,
+        error: `cannot start the reader: ${error.message}`,
       }),
     )
     child.on('close', (code) => {
@@ -185,9 +181,26 @@ export function engineText(path, { timeoutMs = 180000 } = {}) {
         resolvePromise({
           ok: false,
           unavailable: true,
-          error: `the parser printed no result (exit ${code}): ${stderr.trim().split('\n').slice(-3).join(' | ')}`,
+          error: `the reader printed no result (exit ${code}): ${stderr.trim().split('\n').slice(-3).join(' | ')}`,
         })
       }
     })
   })
+}
+
+/**
+ * The text the repo's own parser reads from a file, in a child process (`node --import tsx`).
+ * Resolves `{ ok: true, text }`, or `{ ok: false, error }` when the parser could not run or
+ * refused the file; the caller tells those two apart by `unavailable`.
+ */
+export function engineText(path, options) {
+  return runTextChild(ENGINE_SCRIPT, path, options)
+}
+
+/**
+ * Recognizes visible text from a PDF rendered through PDFium and the platform native OCR helper.
+ * Used as a fallback when an OS print driver writes vector-outlined glyphs without a /Font map.
+ */
+export function ocrPdfText(path, options) {
+  return runTextChild(OCR_SCRIPT, path, options)
 }

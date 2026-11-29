@@ -501,7 +501,7 @@ describe('sheets-big goto assertion and hwpx-pages multi-page regression', () =>
     layout('hwpx-pages', {
       steps,
       records: [ok(0, 'exportPdf')],
-      work: { 'hwpx-pages-export.pdf': Buffer.from('%PDF-1.4') },
+      files: { 'hwpx-pages-export.pdf': Buffer.from('%PDF-1.4') },
     })
     const rows = await runChecks({
       root,
@@ -512,6 +512,84 @@ describe('sheets-big goto assertion and hwpx-pages multi-page regression', () =>
     })
     expect(rows.find((row) => row.id === 'hwpx-pages/pdfText:hwpx-pages-export.pdf')?.status).toBe(
       'FAIL',
+    )
+  })
+
+  it('uses OCR fallback for docs-print-win outlined-glyph PDFs without weakening exports', async () => {
+    layout('docs-print-win', {
+      steps: [
+        { op: 'query', as: 'print-preview', js: '1' },
+        { op: 'wait', ms: 1 },
+      ],
+      records: [ok(0, 'query', { value: { ready: true } }), ok(1, 'wait')],
+      files: { 'docs-printed.pdf': Buffer.from('%PDF-1.4') },
+    })
+    const emptyEngine = async () => ({ ok: true, text: '' })
+
+    const ocrPass = await runChecks({
+      root,
+      scenarios: ['docs-print-win'],
+      io: {
+        ...realIo,
+        pdfPageCount: async () => 2,
+        engineText: emptyEngine,
+        ocrPdfText: async () => ({ ok: true, text: 'SEU - E2E - print 标题\n第一段。' }),
+      },
+      coedit: false,
+    })
+    const passRow = ocrPass.find((row) => row.id === 'docs-print-win/pdfText:docs-printed.pdf')
+    expect(passRow?.status).toBe('PASS')
+    expect(passRow?.evidence).toContain('OCR')
+
+    const ocrFail = await runChecks({
+      root,
+      scenarios: ['docs-print-win'],
+      io: {
+        ...realIo,
+        pdfPageCount: async () => 2,
+        engineText: emptyEngine,
+        ocrPdfText: async () => ({ ok: true, text: 'unrelated page content' }),
+      },
+      coedit: false,
+    })
+    expect(
+      ocrFail.find((row) => row.id === 'docs-print-win/pdfText:docs-printed.pdf')?.status,
+    ).toBe('FAIL')
+
+    // Regular PDF exports still require an embedded text layer (must not call ocrPdfText).
+    let exportOcrCalled = false
+    layout('docs-edit', {
+      steps: [
+        { op: 'query', as: 'docs-before', js: '1' },
+        { op: 'query', as: 'docs-after', js: '1' },
+        { op: 'query', as: 'export-status', js: '1' },
+        { op: 'query', as: 'export-tab', js: '1' },
+      ],
+      records: [
+        ok(0, 'query', { value: 'SEU-E2E-docs' }),
+        ok(1, 'query', { value: 'SEU-E2E-docs' }),
+        ok(2, 'query', { value: '' }),
+        ok(3, 'query', { value: 'genoffice-app-pdf://localhost/index.html' }),
+      ],
+      files: { 'docs-export.pdf': Buffer.from('%PDF-1.4') },
+    })
+    const exportRows = await runChecks({
+      root,
+      scenarios: ['docs-edit'],
+      io: {
+        ...realIo,
+        pdfPageCount: async () => 1,
+        engineText: emptyEngine,
+        ocrPdfText: async () => {
+          exportOcrCalled = true
+          return { ok: true, text: 'SEU-E2E-docs' }
+        },
+      },
+      coedit: false,
+    })
+    expect(exportOcrCalled).toBe(false)
+    expect(exportRows.find((row) => row.id === 'docs-edit/pdfText:docs-export.pdf')?.status).toBe(
+      'UNVERIFIED',
     )
   })
 })
