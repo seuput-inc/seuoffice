@@ -37,6 +37,7 @@
 !define SEUOFFICE_RUNONCE "Software\Microsoft\Windows\CurrentVersion\RunOnce"
 !define SEUOFFICE_RESTORE_VALUE "SeuOfficeRestorePrevious"
 !define SEUOFFICE_COMPLETE_MARK ".seuoffice-install-complete"
+!define SEUOFFICE_ATTEMPT_PREFIX ".seuoffice-install-attempt-"
 !define SEUOFFICE_START_MARK "$APPDATA\seuoffice\shell-started.txt"
 ; how long an update waits for the new app's start mark, in half seconds
 !define SEUOFFICE_START_WAIT 180
@@ -44,6 +45,7 @@
 ; RunOnce takes 260 characters at most: the entry runs this script
 !define SEUOFFICE_RESTORE_SCRIPT "$LOCALAPPDATA\seuoffice-restore-previous.cmd"
 !define SEUOFFICE_UNINSTALL_BACKUP "$LOCALAPPDATA\seuoffice-uninstall-previous.reg"
+!define SEUOFFICE_UNINSTALL_PENDING "$LOCALAPPDATA\seuoffice-uninstall-previous.reg.pending"
 ; the updater's cache (app-update.yml's updaterCacheDirName): the next update
 ; copies the blocks it already has from the installer kept here
 !define SEUOFFICE_UPDATER_CACHE "$LOCALAPPDATA\seuoffice-updater"
@@ -62,6 +64,7 @@ SetCompress auto
 Var SeuOfficeOldKey
 Var SeuOfficePrevious
 Var SeuOfficeHadUninstall
+Var SeuOfficeAttempt
 
 ; ---- the Electron install and the previous version ----
 
@@ -138,12 +141,19 @@ Var SeuOfficeHadUninstall
   ; the installed version stays as it is (a locked file, an antivirus scan).
   StrCpy $SeuOfficePrevious ""
   StrCpy $SeuOfficeHadUninstall "0"
-  ; Never overwrite or delete an unrecovered previous-version backup from an earlier interrupted install.
+  System::Call 'kernel32::GetCurrentProcessId()i.r0'
+  System::Call 'kernel32::GetTickCount()i.r1'
+  StrCpy $SeuOfficeAttempt "${VERSION}-$0-$1"
+  ; Never overwrite or delete an unrecovered previous-version or uninstall registry backup
+  ; from an earlier interrupted install or incomplete rollback.
+  ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
+  ${OrIf} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
+    !insertmacro SeuOfficeKeepInstalled "An unrecovered previous uninstall backup exists in ${SEUOFFICE_UNINSTALL_BACKUP}."
+  ${EndIf}
   ${If} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
   ${AndIfNot} ${FileExists} "$INSTDIR\${SEUOFFICE_COMPLETE_MARK}"
     !insertmacro SeuOfficeKeepInstalled "An unrecovered previous version backup exists in $INSTDIR.previous."
   ${EndIf}
-  Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     ; the installer's own working folder is inside $INSTDIR (SetOutPath): leave it
     SetOutPath $TEMP
@@ -165,14 +175,22 @@ Var SeuOfficeHadUninstall
         Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
         !insertmacro SeuOfficeKeepInstalled "Previous uninstall registration could not be backed up."
       ${EndIf}
+      FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING}" w
+      FileWrite $6 "$SeuOfficeAttempt$\r$\n"
+      FileClose $6
+      ${IfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
+        Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+        !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be recorded."
+      ${EndIf}
       StrCpy $SeuOfficeHadUninstall "1"
     ${EndIf}
     ; a killed install puts the previous folder and uninstall key back at the next sign-in;
-    ; written first, so no moment exists without it. If any step fails, preserve backups and
-    ; re-register RunOnce so recovery retries on the next sign-in instead of discarding backups.
+    ; written first, so no moment exists without it. Checks a per-attempt completion marker
+    ; (not the previous version's static .seuoffice-install-complete) and a separate .reg.pending
+    ; state so reg import is retried until exit 0 without destroying backups.
     FileOpen $6 "${SEUOFFICE_RESTORE_SCRIPT}" w
     FileWrite $6 '@echo off$\r$\n'
-    FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_COMPLETE_MARK}" goto done$\r$\n'
+    FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" goto committed$\r$\n'
     FileWrite $6 'if not exist "$INSTDIR.previous\${MAINBINARYNAME}.exe" goto reg_restore$\r$\n'
     FileWrite $6 'rmdir /s /q "$INSTDIR"$\r$\n'
     FileWrite $6 'if exist "$INSTDIR" goto retry$\r$\n'
@@ -181,12 +199,21 @@ Var SeuOfficeHadUninstall
     FileWrite $6 'if not exist "$INSTDIR\${MAINBINARYNAME}.exe" goto retry$\r$\n'
     FileWrite $6 ':reg_restore$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" delete "HKCU\${SEUOFFICE_UNINSTALL_KEY}" /f >nul 2>&1$\r$\n'
-    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" ($\r$\n'
-    FileWrite $6 '  "$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
-    FileWrite $6 '  if errorlevel 1 goto retry$\r$\n'
-    FileWrite $6 ')$\r$\n'
+    FileWrite $6 'if not exist "${SEUOFFICE_UNINSTALL_PENDING}" goto done$\r$\n'
+    FileWrite $6 'if not exist "${SEUOFFICE_UNINSTALL_BACKUP}" goto retry$\r$\n'
+    FileWrite $6 '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if errorlevel 1 goto retry$\r$\n'
+    FileWrite $6 'del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
+    FileWrite $6 'del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 ':done$\r$\n'
-    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}"$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
+    FileWrite $6 'del "%~f0"$\r$\n'
+    FileWrite $6 'exit /b 0$\r$\n'
+    FileWrite $6 ':committed$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" del /f /q "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" >nul 2>&1$\r$\n'
     FileWrite $6 'del "%~f0"$\r$\n'
     FileWrite $6 'exit /b 0$\r$\n'
     FileWrite $6 ':retry$\r$\n'
@@ -201,6 +228,7 @@ Var SeuOfficeHadUninstall
     ${OrIfNot} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
       DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
       Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
       Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
       !insertmacro SeuOfficeKeepInstalled "A file of the installed version is in use."
     ${EndIf}
@@ -389,8 +417,9 @@ Var SeuOfficeHadUninstall
           ${EndIf}
         ${EndIf}
       ${EndIf}
-      ; Only delete the backup and RunOnce recovery path after both directory and registry restore succeeded.
+      ; Only delete the backup, pending marker, and RunOnce recovery path after both directory and registry restore succeeded.
       ${If} $R8 == "0"
+        Delete "${SEUOFFICE_UNINSTALL_PENDING}"
         Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
         DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
         Delete "${SEUOFFICE_RESTORE_SCRIPT}"
@@ -404,12 +433,16 @@ Var SeuOfficeHadUninstall
     seuoffice_started:
   ${EndIf}
 
-  ; the install stands: the previous version and the Electron entry go
+  ; the install stands: write static and per-attempt completion markers before clearing recovery state
   FileOpen $6 "$INSTDIR\${SEUOFFICE_COMPLETE_MARK}" w
+  FileClose $6
+  FileOpen $6 "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" w
   FileClose $6
   DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
   Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+  Delete "${SEUOFFICE_UNINSTALL_PENDING}"
   Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+  Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
   ${If} $SeuOfficePrevious != ""
     RMDir /r "$SeuOfficePrevious"
   ${EndIf}
