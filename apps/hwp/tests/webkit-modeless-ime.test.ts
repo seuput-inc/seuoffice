@@ -702,6 +702,42 @@ describe('webkit-modeless-ime', () => {
     })
   })
 
+  it('consumes input in onInput without touching selection or undo/redo when initial saveSnapshot throws', () => {
+    const env = makeHandler('hello', {
+      selection: { startOffset: 1, endOffset: 4, blockPhase: 2 },
+      saveSnapshotHook: (call) => {
+        if (call === 1) throw new Error('snapshot store full')
+      },
+      seedRedo: true,
+    })
+    const checkpoint = env.history.recoveryCheckpoint()
+    const fallbackInsert = vi.fn()
+
+    // Simulate patched input-handler-text.ts onInput: returning false falls through to
+    // deleteSelection() + InsertTextCommand (two separate undo entries, wiping redo).
+    const onInput = (value: string, inputType: string) => {
+      if (env.input(value, inputType)) return
+      env.textarea.value = ''
+      if (env.cursor.hasSelection()) env.ih.deleteSelection()
+      fallbackInsert(value)
+    }
+
+    onInput('ㅎ', 'insertText')
+
+    expect(env.ih.deleteSelection).not.toHaveBeenCalled()
+    expect(fallbackInsert).not.toHaveBeenCalled()
+    expect(env.getDocText()).toBe('hello')
+    expect(env.getSelection()).toEqual({
+      anchor: { sectionIndex: 0, paragraphIndex: 0, charOffset: 1 },
+      focus: { sectionIndex: 0, paragraphIndex: 0, charOffset: 4 },
+      blockPhase: 2,
+    })
+    expect(env.textarea.value).toBe('')
+    expect(env.ih._webkitModelessIme).toBeUndefined()
+    expect(env.snapshots.size).toBe(0)
+    expect(checkpoint()).toBe(true)
+  })
+
   it('restores selection and preserves undo/redo stacks when step snapshot acquisition throws after deleteSelection', () => {
     // 1st saveSnapshot succeeds (beforeSnapshotId before deleteSelection); 2nd throws (stepSnapshotId).
     const stepFail = makeHandler('hello', {
