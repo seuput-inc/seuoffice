@@ -150,27 +150,30 @@ describe('release workflow and notice alignment (decision 0042)', () => {
     'utf8',
   )
 
-  it('allows seuoffice-desktop.yml to build and publish Tauri rust_bundle artifacts alongside web packages', () => {
-    // workflow_dispatch exposes shell: [electron, tauri] without breaking default Electron releases
+  it('publishes Tauri releases from G6-verified candidate bytes without rebuilding alongside web packages', () => {
+    // workflow_dispatch exposes shell: [electron, tauri] plus candidate_run and g6_run without breaking Electron defaults
     expect(desktopWorkflow).toMatch(/^\s+shell:\s*$/m)
     expect(desktopWorkflow).toMatch(/options:\s*\[electron,\s*tauri\]/)
     expect(desktopWorkflow).toMatch(/default:\s*electron/)
+    expect(desktopWorkflow).toMatch(/^\s+candidate_run:\s*$/m)
+    expect(desktopWorkflow).toMatch(/^\s+g6_run:\s*$/m)
 
-    // rust_bundle runs when shell == 'tauri' even during a publishing run (not blocked by publish != 'true')
+    // rust_bundle runs only for non-publishing builds and never rebuilds on a Tauri release
     const rustBundleSection = desktopWorkflow.slice(
       desktopWorkflow.indexOf('  rust_bundle:'),
       desktopWorkflow.indexOf('  windows:'),
     )
+    expect(rustBundleSection).toContain("needs.version.outputs.publish != 'true'")
     expect(rustBundleSection).toContain("needs.version.outputs.shell == 'tauri'")
     expect(rustBundleSection).toContain('uses: ./.github/workflows/seuoffice-rust-bundle.yml')
 
-    // release job depends on rust_bundle and downloads the exact artifacts produced by seuoffice-rust-bundle.yml
+    // release job requires rust_bundle skipped for shell=tauri and verifies/fetches G6-tested candidate bytes
     const releaseSection = desktopWorkflow.slice(desktopWorkflow.indexOf('  release:'))
     expect(releaseSection).toMatch(/needs:\s*\[version,\s*windows,\s*mac,\s*rust_bundle,\s*web\]/)
     expect(releaseSection).toContain("needs.version.outputs.shell == 'tauri'")
-    expect(releaseSection).toContain("needs.rust_bundle.result == 'success'")
-    expect(releaseSection).toContain('--name rust-bundle-win')
-    expect(releaseSection).toContain('--name rust-bundle-mac')
+    expect(releaseSection).toContain("needs.rust_bundle.result == 'skipped'")
+    expect(releaseSection).toContain('node scripts/verify-tauri-g6-candidate.mjs')
+    expect(releaseSection).not.toContain('gh run download "$GITHUB_RUN_ID" --name rust-bundle-')
     expect(releaseSection).toContain('--name seuoffice-windows-x64')
     expect(releaseSection).toContain('--name seuoffice-mac-arm64')
     expect(releaseSection).toContain('--name seuoffice-web-packages')
