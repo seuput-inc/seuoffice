@@ -11,6 +11,7 @@ const ALLOWED_CANDIDATE_WORKFLOWS = new Set([
   '.github/workflows/seuoffice-desktop.yml',
   '.github/workflows/seuoffice-shell.yml',
 ])
+export const APPROVED_BRANCHES = new Set(['main', 'integration/tauri-first-candidate'])
 const FORBIDDEN_ARTIFACT_PATTERNS = ['qa-loopback', 'migration-seam', 'g6-loopback-suffix']
 const POSITIVE_INT_RE = /^[1-9]\d*$/
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
@@ -59,27 +60,35 @@ function requireSingleLiveArtifact(artifacts, name, label, extraHint = '') {
 }
 
 /**
- * Verify a G6-tested Tauri candidate run and (unless preflight=true) download
- * its exact 14 release files into `output` after recomputing every SHA-256 and
- * feed SHA-512 digest against the G6 receipt and bundle manifests.
+ * Verify a G6-tested Tauri candidate run against the trusted release commit
+ * (`expectedSha`, anchored to `GITHUB_SHA`), approved repository, approved
+ * workflows, and approved branches, then (unless preflight=true) download its
+ * exact 14 release files into `output` after recomputing every SHA-256 and feed
+ * SHA-512 digest against the G6 receipt and bundle manifests.
  */
 export async function verifyTauriG6Candidate({
   repo,
   version,
-  sourceSha,
+  expectedSha = '',
+  sourceSha = '',
   candidateRun,
   g6Run,
   workDir,
   output = '',
   preflight = false,
+  allowedBranches = APPROVED_BRANCHES,
   execGh = defaultExecGh,
 }) {
   if (repo !== ALLOWED_REPOSITORY) {
     throw new Error(`release repository must be ${ALLOWED_REPOSITORY}, got "${repo || ''}"`)
   }
+  if (expectedSha && sourceSha && expectedSha !== sourceSha) {
+    throw new Error(`expectedSha (${expectedSha}) disagrees with sourceSha (${sourceSha})`)
+  }
+  const pinnedSha = expectedSha || sourceSha || ''
   if (
     !SEMVER_RE.test(version || '') ||
-    !SHA40_RE.test(sourceSha || '') ||
+    !SHA40_RE.test(pinnedSha) ||
     !POSITIVE_INT_RE.test(candidateRun || '') ||
     !POSITIVE_INT_RE.test(g6Run || '') ||
     candidateRun === g6Run ||
@@ -87,11 +96,20 @@ export async function verifyTauriG6Candidate({
     (!preflight && !output)
   ) {
     throw new Error(
-      'invalid arguments: expected repo, x.y.z version, 40-hex sourceSha, distinct positive candidateRun and g6Run, workDir, and output (unless preflight)',
+      'invalid arguments: expected repo, x.y.z version, 40-hex expectedSha, distinct positive candidateRun and g6Run, workDir, and output (unless preflight)',
     )
   }
 
-  // 1. Validate the G6 migration workflow run and its artifacts.
+  const branchSet =
+    allowedBranches instanceof Set
+      ? allowedBranches
+      : new Set(Array.isArray(allowedBranches) ? allowedBranches : [])
+  if (branchSet.size === 0 || [...branchSet].some((b) => !APPROVED_BRANCHES.has(b))) {
+    throw new Error('allowedBranches must be a non-empty subset of approved branches')
+  }
+
+  // 1. Validate the G6 migration workflow run against the trusted expectedSha,
+  // approved repository, approved workflow path, and approved branch.
   const g6Meta = parseRun(execGh(['api', `repos/${repo}/actions/runs/${g6Run}`]), `g6_run ${g6Run}`)
   if (
     String(g6Meta.id) !== g6Run ||
@@ -101,10 +119,11 @@ export async function verifyTauriG6Candidate({
     g6Meta.event !== 'workflow_dispatch' ||
     g6Meta.status !== 'completed' ||
     g6Meta.conclusion !== 'success' ||
-    !SHA40_RE.test(g6Meta.head_sha || '')
+    !branchSet.has(g6Meta.head_branch) ||
+    g6Meta.head_sha !== pinnedSha
   ) {
     throw new Error(
-      `g6_run ${g6Run} is not a completed successful ${G6_WORKFLOW_PATH} dispatch on ${repo}`,
+      `g6_run ${g6Run} does not match a completed successful ${G6_WORKFLOW_PATH} dispatch on ${repo} at trusted commit ${pinnedSha} and approved branch (got repo=${String(g6Meta.head_repository?.full_name)}, branch=${String(g6Meta.head_branch)}, sha=${String(g6Meta.head_sha)}, path=${String(g6Meta.path)}, conclusion=${String(g6Meta.conclusion)})`,
     )
   }
 
@@ -130,7 +149,8 @@ export async function verifyTauriG6Candidate({
       : 'a promotable G6 receipt is required',
   )
 
-  // 2. Validate the candidate bundle producer run and its artifacts.
+  // 2. Validate the candidate bundle producer run against the trusted
+  // expectedSha, approved repository, approved workflows, and approved branch.
   const candidateMeta = parseRun(
     execGh(['api', `repos/${repo}/actions/runs/${candidateRun}`]),
     `candidate_run ${candidateRun}`,
@@ -143,10 +163,11 @@ export async function verifyTauriG6Candidate({
     candidateMeta.event !== 'workflow_dispatch' ||
     candidateMeta.status !== 'completed' ||
     candidateMeta.conclusion !== 'success' ||
-    !SHA40_RE.test(candidateMeta.head_sha || '')
+    !branchSet.has(candidateMeta.head_branch) ||
+    candidateMeta.head_sha !== pinnedSha
   ) {
     throw new Error(
-      `candidate_run ${candidateRun} is not a completed successful Tauri candidate dispatch on ${repo}`,
+      `candidate_run ${candidateRun} does not match a completed successful Tauri candidate dispatch on ${repo} at trusted commit ${pinnedSha} and approved branch (got repo=${String(candidateMeta.head_repository?.full_name)}, branch=${String(candidateMeta.head_branch)}, sha=${String(candidateMeta.head_sha)}, path=${String(candidateMeta.path)}, conclusion=${String(candidateMeta.conclusion)})`,
     )
   }
 
@@ -163,7 +184,8 @@ export async function verifyTauriG6Candidate({
   requireSingleLiveArtifact(candidateArtifacts, 'rust-bundle-win', `candidate_run ${candidateRun}`)
   requireSingleLiveArtifact(candidateArtifacts, 'rust-bundle-mac', `candidate_run ${candidateRun}`)
 
-  // 3. Download the G6 receipt into a clean working directory and validate it.
+  // 3. Download the G6 receipt into a clean working directory and validate it
+  // against the trusted expectedSha (never trusting an arbitrary run head_sha).
   await rm(workDir, { recursive: true, force: true })
   const receiptDir = join(workDir, 'g6-receipt')
   await mkdir(receiptDir, { recursive: true })
@@ -182,9 +204,9 @@ export async function verifyTauriG6Candidate({
   const receiptCheck = await validateMigrationReceipt({
     receiptDir,
     version,
-    sourceSha,
-    candidateDefinitionSha: candidateMeta.head_sha,
-    g6DefinitionSha: g6Meta.head_sha,
+    sourceSha: pinnedSha,
+    candidateDefinitionSha: pinnedSha,
+    g6DefinitionSha: pinnedSha,
     candidateRunId: candidateRun,
     g6RunId: g6Run,
   })
@@ -194,17 +216,19 @@ export async function verifyTauriG6Candidate({
       mode: /** @type {'preflight'} */ ('preflight'),
       repo,
       version,
-      sourceSha,
+      sourceSha: pinnedSha,
+      expectedSha: pinnedSha,
       candidateRunId: candidateRun,
-      candidateDefinitionSha: candidateMeta.head_sha,
+      candidateDefinitionSha: pinnedSha,
       g6RunId: g6Run,
-      g6DefinitionSha: g6Meta.head_sha,
+      g6DefinitionSha: pinnedSha,
       expectedFileCount: receiptCheck.expectedFiles.size,
     }
   }
 
   // 4. Download both candidate bundles from candidate_run (never rebuilt) and
-  // verify every byte's SHA-256 and feed SHA-512 before copying to output.
+  // verify every byte's SHA-256 and feed SHA-512 against the trusted expectedSha
+  // and G6 receipt before copying to output.
   const candidateRoot = join(workDir, 'candidate')
   for (const artifactName of ['rust-bundle-win', 'rust-bundle-mac']) {
     const dest = join(candidateRoot, artifactName)
@@ -216,9 +240,9 @@ export async function verifyTauriG6Candidate({
     root: candidateRoot,
     output,
     version,
-    sourceSha,
-    candidateDefinitionSha: candidateMeta.head_sha,
-    g6DefinitionSha: g6Meta.head_sha,
+    sourceSha: pinnedSha,
+    candidateDefinitionSha: pinnedSha,
+    g6DefinitionSha: pinnedSha,
     candidateRunId: candidateRun,
     receiptDir,
     g6RunId: g6Run,
@@ -227,8 +251,9 @@ export async function verifyTauriG6Candidate({
   return {
     mode: /** @type {'publish'} */ ('publish'),
     repo,
-    candidateDefinitionSha: candidateMeta.head_sha,
-    g6DefinitionSha: g6Meta.head_sha,
+    expectedSha: pinnedSha,
+    candidateDefinitionSha: pinnedSha,
+    g6DefinitionSha: pinnedSha,
     ...verified,
   }
 }
@@ -241,6 +266,7 @@ if (isDirectExecution) {
     options: {
       repo: { type: 'string' },
       version: { type: 'string' },
+      'expected-sha': { type: 'string' },
       'source-sha': { type: 'string' },
       'candidate-run': { type: 'string' },
       'g6-run': { type: 'string' },
@@ -252,6 +278,7 @@ if (isDirectExecution) {
   const summary = await verifyTauriG6Candidate({
     repo: values.repo,
     version: values.version,
+    expectedSha: values['expected-sha'],
     sourceSha: values['source-sha'],
     candidateRun: values['candidate-run'],
     g6Run: values['g6-run'],
@@ -261,7 +288,7 @@ if (isDirectExecution) {
   })
   if (summary.mode === 'preflight') {
     console.log(
-      `G6 preflight OK: v${summary.version} (${summary.sourceSha.slice(0, 9)}) candidate_run=${summary.candidateRunId} g6_run=${summary.g6RunId} (${summary.expectedFileCount} verified files)`,
+      `G6 preflight OK: v${summary.version} (${summary.expectedSha.slice(0, 9)}) candidate_run=${summary.candidateRunId} g6_run=${summary.g6RunId} (${summary.expectedFileCount} verified files)`,
     )
   } else {
     console.log(
