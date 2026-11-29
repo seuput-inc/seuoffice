@@ -254,7 +254,7 @@ jobs:
       # no step here runs Electron: --ignore-scripts skips its download
       - name: Check bridge provenance rules and quit policy
         run: |
-          node --test crates/shell/bundle/hooks.test.mjs tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs tools/migration-test/g6-windows.test.mjs tools/migration-test/migration-workflow.test.mjs
+          node --test crates/shell/bundle/hooks.test.mjs tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs tools/migration-test/g6-windows.test.mjs tools/migration-test/mac-runner.test.mjs tools/migration-test/migration-workflow.test.mjs
           npm ci --ignore-scripts
           npx vitest run --root tools/migration-test
       - id: t
