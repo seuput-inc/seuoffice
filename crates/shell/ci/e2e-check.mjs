@@ -50,8 +50,14 @@ const disk = (scenario, file, title, contains, extra) => ({
  * in a tab of its own. `opensTab: false` covers mindmap and diagram, which write the PDF in place
  * without opening a PDF tab in either the Electron or the Tauri shell.
  */
-const exported = (scenario, file, title, contains, { opensTab = true } = {}) => [
-  { scenario, kind: 'pdf', file, title: `${title}: a PDF of at least one page`, minPages: 1 },
+const exported = (scenario, file, title, contains, { opensTab = true, minPages = 1 } = {}) => [
+  {
+    scenario,
+    kind: 'pdf',
+    file,
+    title: `${title}: a PDF of at least ${minPages === 1 ? 'one page' : `${minPages} pages`}`,
+    minPages,
+  },
   { scenario, kind: 'pdfText', file, title: `${title}: the PDF carries the text`, contains },
   query(scenario, 'export-status', `${title}: no page reports a failed export`, { equals: '' }),
   ...(opensTab
@@ -211,6 +217,9 @@ export const CHECKS = [
     'SEU-E2E-PASTE-CELL',
   ),
 
+  query('sheets-big', 'prep-goto-settled', 'the 50000-row workbook selection reaches J50000', {
+    equals: true,
+  }),
   typed('sheets-big', 'big-before', 'SEU-E2E-big'),
   reopen(
     'sheets-big',
@@ -301,6 +310,36 @@ export const CHECKS = [
   }),
   disk('hwpx-edit', 'hwpx.hwpx', 'the saved .hwpx section holds the text', 'SEU-E2E-hwpx'),
   ...exported('hwpx-edit', 'hwpx-export.pdf', 'hwpx export', 'SEU-E2E-hwpx'),
+
+  query('hwpx-pages', 'prep-caret', 'the multi-page HWPX document accepts caret placement', {
+    equals: true,
+  }),
+  query('hwpx-pages', 'hwp-before', 'the HWP editor finds the typed text in the multi-page HWPX', {
+    path: 'count',
+    min: 1,
+  }),
+  query(
+    'hwpx-pages',
+    'hwp-after',
+    'the HWP editor finds the text after reopen of the multi-page HWPX',
+    {
+      path: 'count',
+      min: 1,
+    },
+  ),
+  disk(
+    'hwpx-pages',
+    'hwpx-pages.hwpx',
+    'the saved multi-page .hwpx section holds the text',
+    'SEUE2Ehwpxpages',
+  ),
+  ...exported(
+    'hwpx-pages',
+    'hwpx-pages-export.pdf',
+    'hwpx page-number export',
+    ['SEUE2Ehwpxpages', 'Preface', '- 2 -', '- 4 -', 'Chapter one', '- 1 -'],
+    { minPages: 6 },
+  ),
 
   typed('markdown-edit', 'markdown-before', 'SEU-E2E-markdown'),
   reopen('markdown-edit', 'markdown-after', 'SEU-E2E-markdown'),
@@ -588,23 +627,25 @@ async function evalPdfText(run, check, io) {
       `no text could be read from ${check.file}: ${clip(parsed.error ?? 'unknown', 160)}`,
     )
   const text = nfc(parsed.text)
-  const needle = nfc(check.contains)
-  if (text.includes(needle)) return pass(`${check.file} text contains ${around(text, needle)}`)
   // A printed page wraps a long line where it likes, also inside the text (a slide title
   // breaks after a hyphen): the text is on the page, across two lines. Only line breaks are
   // taken out; a blank inside a line still makes it another text.
   const unwrapped = text.replace(/[ \t]*\r?\n[ \t]*/g, '')
-  if (unwrapped.includes(needle))
-    return pass(
-      `${check.file} text contains ${around(unwrapped, needle)}, wrapped over a line break on the page`,
-    )
-  return text.trim() === ''
-    ? unverified(
-        `${check.file} has no extractable text (fonts without a text map, or an image-only print)`,
-      )
-    : fail(
-        `${check.file} text lacks ${JSON.stringify(check.contains)}: ${clip(text.replace(/\s+/g, ' '))}`,
-      )
+  const needles = Array.isArray(check.contains) ? check.contains : [check.contains]
+  for (const raw of needles) {
+    const needle = nfc(raw)
+    if (text.includes(needle) || unwrapped.includes(needle)) continue
+    return text.trim() === ''
+      ? unverified(
+          `${check.file} has no extractable text (fonts without a text map, or an image-only print)`,
+        )
+      : fail(`${check.file} text lacks ${JSON.stringify(raw)}: ${clip(text.replace(/\s+/g, ' '))}`)
+  }
+  const primary = nfc(needles[0])
+  if (text.includes(primary)) return pass(`${check.file} text contains ${around(text, primary)}`)
+  return pass(
+    `${check.file} text contains ${around(unwrapped, primary)}, wrapped over a line break on the page`,
+  )
 }
 
 function evalScreenshot(run, check, io) {

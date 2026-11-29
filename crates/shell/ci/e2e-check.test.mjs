@@ -454,6 +454,68 @@ describe('exports that stay on the editor tab (mindmap, diagram)', () => {
   })
 })
 
+describe('sheets-big goto assertion and hwpx-pages multi-page regression', () => {
+  it('fails when sheets-big prep-goto-settled stays false', async () => {
+    const { steps } = JSON.parse(
+      fs.readFileSync(new URL('../e2e/scenarios/sheets-big.json', import.meta.url), 'utf8'),
+    )
+    const records = steps.map((step, i) => {
+      if (step.as === 'prep-goto-settled') return ok(i, 'query', { value: false })
+      if (step.as === 'big-before' || step.as === 'big-after')
+        return ok(i, 'query', { value: { status: 'ok', result: { values: [['SEU-E2E-big']] } } })
+      return ok(i, step.op, { ms: 100 })
+    })
+    layout('sheets-big', { steps, records })
+    const rows = await runChecks({
+      root,
+      scenarios: ['sheets-big'],
+      io: {
+        ...realIo,
+        engineText: engineFinds('SEU-E2E-big'),
+        independentText: async () => 'SEU-E2E-big',
+      },
+      coedit: false,
+    })
+    const settled = rows.find((row) => row.id === 'sheets-big/query:prep-goto-settled')
+    expect(settled?.status).toBe('FAIL')
+  })
+
+  it('keeps multi-page hwpx (page-number-pages.hwpx) regression checks with page breaks and page numbers', async () => {
+    const checks = CHECKS.filter((check) => check.scenario === 'hwpx-pages')
+    const pdf = checks.find((check) => check.kind === 'pdf')
+    const pdfText = checks.find((check) => check.kind === 'pdfText')
+    expect(pdf?.minPages).toBeGreaterThanOrEqual(6)
+    expect(Array.isArray(pdfText?.contains)).toBe(true)
+    expect(pdfText?.contains).toEqual(
+      expect.arrayContaining([
+        'SEUE2Ehwpxpages',
+        'Preface',
+        '- 2 -',
+        '- 4 -',
+        'Chapter one',
+        '- 1 -',
+      ]),
+    )
+    // Missing one of the required page-number strings must FAIL pdfText.
+    const steps = [{ op: 'exportPdf', path: 'hwpx-pages-export.pdf' }]
+    layout('hwpx-pages', {
+      steps,
+      records: [ok(0, 'exportPdf')],
+      work: { 'hwpx-pages-export.pdf': Buffer.from('%PDF-1.4') },
+    })
+    const rows = await runChecks({
+      root,
+      scenarios: ['hwpx-pages'],
+      checks: [pdfText],
+      io: { ...realIo, engineText: engineFinds('SEUE2Ehwpxpages Cover Preface') },
+      coedit: false,
+    })
+    expect(rows.find((row) => row.id === 'hwpx-pages/pdfText:hwpx-pages-export.pdf')?.status).toBe(
+      'FAIL',
+    )
+  })
+})
+
 describe('numbers and values inside a query', () => {
   const steps = [
     { op: 'waitReady', timeoutMs: 1 },
@@ -668,46 +730,49 @@ describe('the fixtures the scenarios open', () => {
     ).toEqual(['C:/w/a.docx', 'C:/f/b.pdf', undefined])
   })
 
-  it.each(['hwp-edit', 'hwpx-edit'])('%s waits for the opened document and its caret', (name) => {
-    const { steps } = JSON.parse(
-      fs.readFileSync(new URL(`../e2e/scenarios/${name}.json`, import.meta.url), 'utf8'),
-    )
-    const prep = new Function('document', `return ${steps.find((s) => s.as === 'prep-caret').js}`)
-    let handler = null
-    let command
-    const input = { tagName: 'TEXTAREA', focus: () => (frame.document.activeElement = input) }
-    const frame = {
-      focus() {},
-      document: { activeElement: null, querySelector: () => input },
-      rhwpStudio: {
-        automation: {
-          registerCommand: (def) => (command = def),
-          execute(_id, params) {
-            try {
-              command.execute({ getInputHandler: () => handler }, params)
-              return { ok: true }
-            } catch {
-              return { ok: false }
-            }
+  it.each(['hwp-edit', 'hwpx-edit', 'hwpx-pages'])(
+    '%s waits for the opened document and its caret',
+    (name) => {
+      const { steps } = JSON.parse(
+        fs.readFileSync(new URL(`../e2e/scenarios/${name}.json`, import.meta.url), 'utf8'),
+      )
+      const prep = new Function('document', `return ${steps.find((s) => s.as === 'prep-caret').js}`)
+      let handler = null
+      let command
+      const input = { tagName: 'TEXTAREA', focus: () => (frame.document.activeElement = input) }
+      const frame = {
+        focus() {},
+        document: { activeElement: null, querySelector: () => input },
+        rhwpStudio: {
+          automation: {
+            registerCommand: (def) => (command = def),
+            execute(_id, params) {
+              try {
+                command.execute({ getInputHandler: () => handler }, params)
+                return { ok: true }
+              } catch {
+                return { ok: false }
+              }
+            },
           },
         },
-      },
-    }
-    const host = { dataset: { phase: 'loading' } }
-    const document = {
-      querySelector: (selector) => (selector === '.hwp-app' ? host : { contentWindow: frame }),
-    }
-    expect(prep(document)).toBe(false)
-    host.dataset.phase = 'ready'
-    expect(prep(document)).toBe(false)
-    handler = { moveCursorTo: () => false }
-    expect(prep(document)).toBe(false)
-    handler.moveCursorTo = () => {
-      input.focus()
-      return true
-    }
-    expect(prep(document)).toBe(true)
-  })
+      }
+      const host = { dataset: { phase: 'loading' } }
+      const document = {
+        querySelector: (selector) => (selector === '.hwp-app' ? host : { contentWindow: frame }),
+      }
+      expect(prep(document)).toBe(false)
+      host.dataset.phase = 'ready'
+      expect(prep(document)).toBe(false)
+      handler = { moveCursorTo: () => false }
+      expect(prep(document)).toBe(false)
+      handler.moveCursorTo = () => {
+        input.focus()
+        return true
+      }
+      expect(prep(document)).toBe(true)
+    },
+  )
 
   it('names, in every scenario file, only checks the checker knows', () => {
     const dir = path.resolve(import.meta.dirname, '../e2e/scenarios')
