@@ -1,7 +1,7 @@
 // Seeds and verifies stage 3 migration §1 data (settings, AI key, project chat,
 // crash-recovery copy, and Tauri localStorage import cache) without CDP or
 // mock-keychain overrides.
-import { createDecipheriv, createHash, randomUUID } from 'node:crypto'
+import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypto'
 import {
   copyFileSync,
   existsSync,
@@ -21,6 +21,85 @@ const CHAT_TITLE = 'G6 Migration Chat'
 const INSTALL_ID = 'g6-install'
 const RECOVERY_ID = 'g6-mig-rec'
 const RECOVERY_TITLE = 'G6 Migration Recovery'
+const LOCALSTORAGE_ELECTRON_ORIGIN = 'genoffice-app://diagram'
+const LOCALSTORAGE_NATIVE_ORIGINS = [
+  'genoffice-app-diagram://localhost',
+  'http://genoffice-app-diagram.localhost',
+]
+const LOCALSTORAGE_MARKER_KEY = 'g6.migration.marker'
+
+// CRC32C (Castagnoli) table + LevelDB masking for Chromium LevelDB log records.
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i++) {
+    let c = i
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1
+    table[i] = c >>> 0
+  }
+  return table
+})()
+
+function crc32cMasked(bytes) {
+  let c = 0xffffffff
+  for (const byte of bytes) c = CRC32C_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8)
+  const crc = (c ^ 0xffffffff) >>> 0
+  return ((((crc >>> 15) | (crc << 17)) >>> 0) + 0xa282ead8) >>> 0
+}
+
+function encodeVarint(n) {
+  const out = []
+  let v = n
+  while (v >= 0x80) {
+    out.push((v & 0x7f) | 0x80)
+    v >>>= 7
+  }
+  out.push(v & 0x7f)
+  return Buffer.from(out)
+}
+
+function leveldbLogRecord(payload) {
+  const kind = Buffer.from([1]) // FULL record
+  const header = Buffer.alloc(7)
+  header.writeUInt32LE(crc32cMasked(Buffer.concat([kind, payload])), 0)
+  header.writeUInt16LE(payload.length, 4)
+  header[6] = 1
+  return Buffer.concat([header, payload])
+}
+
+/**
+ * Writes a minimal closed Chromium LevelDB localStorage store under
+ * `<profileDir>/Partitions/ieum-diagram/Local Storage/leveldb` containing one
+ * live Latin-1 entry for `genoffice-app://diagram` so Tauri's real
+ * `local_storage_import.rs` imports this exact marker on startup.
+ */
+function seedDiagramLevelDb(profile, key, value) {
+  const storeDir = join(profile, 'Partitions', 'ieum-diagram', 'Local Storage', 'leveldb')
+  mkdirSync(storeDir, { recursive: true })
+  // VersionEdit: tag 2 (kLogNumber) = 2
+  const manifestPayload = Buffer.from([2, 2])
+  writeFileSync(join(storeDir, 'MANIFEST-000001'), leveldbLogRecord(manifestPayload))
+  writeFileSync(join(storeDir, 'CURRENT'), 'MANIFEST-000001\n')
+
+  // Chromium key: "_" + storage_key + NUL + ENCODING_LATIN1 (1) + key
+  const dbKey = Buffer.concat([
+    Buffer.from(`_${LOCALSTORAGE_ELECTRON_ORIGIN}\0`, 'utf8'),
+    Buffer.from([1]),
+    Buffer.from(key, 'latin1'),
+  ])
+  const dbVal = Buffer.concat([Buffer.from([1]), Buffer.from(value, 'latin1')])
+  const batchHeader = Buffer.alloc(12)
+  batchHeader.writeBigUInt64LE(1n, 0)
+  batchHeader.writeUInt32LE(1, 8)
+  const batchPayload = Buffer.concat([
+    batchHeader,
+    Buffer.from([1]), // KIND_VALUE
+    encodeVarint(dbKey.length),
+    dbKey,
+    encodeVarint(dbVal.length),
+    dbVal,
+  ])
+  writeFileSync(join(storeDir, '000002.log'), leveldbLogRecord(batchPayload))
+}
 
 function sha256File(path) {
   const info = lstatSync(path)
@@ -179,10 +258,19 @@ export function seedProfile({ profileDir, projectDir, docPath }) {
     )}\n`,
   )
 
+  const lsMarker = `G6-LS-${token}`
+  seedDiagramLevelDb(profile, LOCALSTORAGE_MARKER_KEY, lsMarker)
+
   return {
-    schema: 'seuoffice-g6-profile-fixture/v1',
+    schema: 'seuoffice-g6-profile-fixture/v2',
     settings: { theme: 'dark', autoUpdateCheck: true },
     aiKey: { provider: 'openai', plain: aiKey },
+    localStorage: {
+      electronOrigin: LOCALSTORAGE_ELECTRON_ORIGIN,
+      nativeOrigins: LOCALSTORAGE_NATIVE_ORIGINS,
+      key: LOCALSTORAGE_MARKER_KEY,
+      value: lsMarker,
+    },
     project: {
       id: PROJECT_ID,
       name: PROJECT_NAME,
@@ -225,7 +313,7 @@ function decodeSealedPayload(storedKey) {
   return isV10 || isLegacyDpapi ? raw : null
 }
 
-function unsealWindowsV10(storedKey, dpapiKeyHex) {
+export function unsealWindowsV10(storedKey, dpapiKeyHex) {
   const raw = decodeSealedPayload(storedKey)
   if (!raw || !raw.subarray(0, 3).equals(Buffer.from('v10')) || raw.length < 31) return null
   const key = Buffer.from(dpapiKeyHex, 'hex')
@@ -235,6 +323,18 @@ function unsealWindowsV10(storedKey, dpapiKeyHex) {
   const ciphertext = raw.subarray(15, raw.length - 16)
   const decipher = createDecipheriv('aes-256-gcm', key, nonce)
   decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
+}
+
+export function unsealMacosV10(storedKey, keychainPassword) {
+  const raw = decodeSealedPayload(storedKey)
+  if (!raw || !raw.subarray(0, 3).equals(Buffer.from('v10')) || raw.length < 19) return null
+  if (typeof keychainPassword !== 'string' || keychainPassword.length === 0) return null
+  const key = pbkdf2Sync(keychainPassword, 'saltysalt', 1003, 16, 'sha1')
+  const iv = Buffer.from(' '.repeat(16), 'ascii')
+  const ciphertext = raw.subarray(3)
+  if (ciphertext.length % 16 !== 0) return null
+  const decipher = createDecipheriv('aes-128-cbc', key, iv)
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
 }
 
@@ -284,21 +384,22 @@ export function verifyProfile({
     throw Error('project chat marker is missing from transcript')
   }
 
-  // 3. AI key (exact plain on unsealed hosts, or genuine OS-sealed `sealed:v1:` OSCrypt blob)
+  // 3. AI key (exact plain on unsealed hosts, or decrypted `sealed:v1:` matching exact seeded plaintext)
   const aiSettingsPath = join(profile, 'ai-settings.json')
   if (!existsSync(aiSettingsPath)) throw Error('ai-settings.json is missing after update')
   const ai = readJsonObject(aiSettingsPath)
   const storedKey = ai.providers?.[fixture.aiKey.provider]?.apiKey
   let keyValid = storedKey === fixture.aiKey.plain
   if (!keyValid && decodeSealedPayload(storedKey)) {
-    if (typeof unseal === 'function') {
-      try {
-        keyValid = unseal(storedKey) === fixture.aiKey.plain
-      } catch {
-        keyValid = false
-      }
-    } else {
-      keyValid = true
+    if (typeof unseal !== 'function') {
+      throw Error(
+        'ai-settings.json contains a sealed:v1: AI key that cannot be verified without an unseal key',
+      )
+    }
+    try {
+      keyValid = unseal(storedKey) === fixture.aiKey.plain
+    } catch {
+      keyValid = false
     }
   }
   if (!keyValid) {
@@ -324,7 +425,7 @@ export function verifyProfile({
     throw Error(`unexpected crash-recovery metadata state: ${JSON.stringify(meta)}`)
   }
 
-  // 5. Tauri localStorage import cache (must contain non-empty known native origin entries)
+  // 5. Tauri localStorage import cache (must preserve the exact Electron-seeded origin and marker)
   let localStorageImport = false
   if (!skipLocalStorageImport) {
     const lsImportPath = join(profile, 'localstorage-import-v1.json')
@@ -340,19 +441,35 @@ export function verifyProfile({
     ) {
       throw Error('localstorage-import-v1.json has an invalid schema')
     }
-    const originEntries = Object.entries(ls.origins)
-    const hasNativeEntry = originEntries.some(
-      ([origin, entries]) =>
+    const expected = fixture.localStorage
+    if (
+      !expected ||
+      !Array.isArray(expected.nativeOrigins) ||
+      expected.nativeOrigins.length === 0 ||
+      typeof expected.key !== 'string' ||
+      !expected.key ||
+      typeof expected.value !== 'string' ||
+      !expected.value
+    ) {
+      throw Error('fixture is missing expected Electron localStorage origin/marker metadata')
+    }
+    const platformOrigin =
+      process.platform === 'win32'
+        ? expected.nativeOrigins.find((o) => o.startsWith('http://'))
+        : expected.nativeOrigins.find((o) => !o.startsWith('http://'))
+    const allowedOrigins = platformOrigin ? [platformOrigin] : expected.nativeOrigins
+    const matchedOrigin = allowedOrigins.find(
+      (origin) =>
         NATIVE_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin)) &&
-        entries &&
-        typeof entries === 'object' &&
-        !Array.isArray(entries) &&
-        Object.entries(entries).some(
-          ([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string',
-        ),
+        ls.origins[origin] &&
+        typeof ls.origins[origin] === 'object' &&
+        !Array.isArray(ls.origins[origin]) &&
+        ls.origins[origin][expected.key] === expected.value,
     )
-    if (!hasNativeEntry) {
-      throw Error('localstorage-import-v1.json has no non-empty known native origins')
+    if (!matchedOrigin) {
+      throw Error(
+        `localstorage-import-v1.json did not preserve the seeded Electron origin/marker (${allowedOrigins.join(' or ')} -> ${expected.key})`,
+      )
     }
     localStorageImport = true
   }
@@ -377,6 +494,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       out: { type: 'string' },
       fixture: { type: 'string' },
       'dpapi-key-hex': { type: 'string' },
+      'macos-keychain-password': { type: 'string' },
       'skip-localstorage-import': { type: 'boolean', default: false },
     },
   })
@@ -396,13 +514,15 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   } else if (command === 'verify') {
     if (!values.profile || !values.fixture) {
       throw Error(
-        'usage: g6-profile.mjs verify --profile <dir> --fixture <json> [--skip-localstorage-import] [--dpapi-key-hex <hex>]',
+        'usage: g6-profile.mjs verify --profile <dir> --fixture <json> [--skip-localstorage-import] [--dpapi-key-hex <hex>] [--macos-keychain-password <pw>]',
       )
     }
     const fixture = JSON.parse(readFileSync(values.fixture, 'utf8'))
     const unseal = values['dpapi-key-hex']
       ? (sealed) => unsealWindowsV10(sealed, values['dpapi-key-hex'])
-      : null
+      : values['macos-keychain-password']
+        ? (sealed) => unsealMacosV10(sealed, values['macos-keychain-password'])
+        : null
     const result = verifyProfile({
       profileDir: values.profile,
       fixture,
