@@ -436,7 +436,24 @@ jobs:
             -ToReceipt '${{ steps.builds.outputs.to_receipt }}' -NextReceipt '${{ steps.builds.outputs.next_receipt }}' `
             -ToYml '${{ steps.builds.outputs.to_yml }}' -NextYml '${{ steps.builds.outputs.next_yml }}' `
             -Out "$env:RUNNER_TEMP\migration" @next
-      - if: always()
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'g6-secrets*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $uploadDir = Join-Path $env:RUNNER_TEMP 'migration'
+          if (Test-Path -LiteralPath $uploadDir) {
+            $leaked = @(Get-ChildItem -LiteralPath $uploadDir -Recurse -Force | Where-Object {
+              $_.Name -match '\.(key|pem|p12|pfx|pw)$' -or $_.Name -match '^(proxy-tls|g6-secrets)'
+            })
+            if ($leaked.Count -gt 0) {
+              $leaked | ForEach-Object { Write-Error "Refusing artifact upload: secret material present at $($_.FullName)" }
+              exit 1
+            }
+          }
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: migration-baseline-windows-${{ matrix.from }}-${{ matrix.channel }}-${{ matrix.fault }}
@@ -510,7 +527,20 @@ jobs:
           NEXT_YML: ${{ steps.builds.outputs.next_yml }}
           FROM: ${{ matrix.from }}
         run: tools/migration-test/mac-runner.sh "$FROM" "$TO" "$TO_VERSION" "$RUNNER_TEMP/migration" "$NEXT" "$NEXT_VERSION" "$TO_RECEIPT" "$NEXT_RECEIPT"
-      - if: always()
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP"/g6-secrets*
+          if [ -d "$RUNNER_TEMP/migration" ]; then
+            leaked=$(find "$RUNNER_TEMP/migration" \( -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name '*.pw' -o -name 'proxy-tls' -o -name 'g6-secrets*' \))
+            if [ -n "$leaked" ]; then
+              printf 'Refusing artifact upload: secret material present:\n%s\n' "$leaked" >&2
+              exit 1
+            fi
+          fi
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: migration-baseline-mac-${{ matrix.from }}-${{ matrix.channel }}
@@ -627,7 +657,24 @@ jobs:
             -ToReceipt '${{ steps.builds.outputs.to_receipt }}' -NextReceipt '${{ steps.builds.outputs.next_receipt }}' `
             -ToYml '${{ steps.builds.outputs.to_yml }}' -NextYml '${{ steps.builds.outputs.next_yml }}' `
             -NoFeedRewrite -Out "$env:RUNNER_TEMP\migration" @next
-      - if: always()
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'g6-secrets*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $uploadDir = Join-Path $env:RUNNER_TEMP 'migration'
+          if (Test-Path -LiteralPath $uploadDir) {
+            $leaked = @(Get-ChildItem -LiteralPath $uploadDir -Recurse -Force | Where-Object {
+              $_.Name -match '\.(key|pem|p12|pfx|pw)$' -or $_.Name -match '^(proxy-tls|g6-secrets)'
+            })
+            if ($leaked.Count -gt 0) {
+              $leaked | ForEach-Object { Write-Error "Refusing artifact upload: secret material present at $($_.FullName)" }
+              exit 1
+            }
+          }
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: migration-unmodified-windows-${{ matrix.from }}-${{ matrix.channel }}-${{ matrix.fault }}
@@ -685,7 +732,20 @@ jobs:
           NEXT_YML: ${{ steps.builds.outputs.next_yml }}
           FROM: ${{ matrix.from }}
         run: tools/migration-test/mac-runner.sh "$FROM" "$TO" "$TO_VERSION" "$RUNNER_TEMP/migration" "$NEXT" "$NEXT_VERSION" "$TO_RECEIPT" "$NEXT_RECEIPT"
-      - if: always()
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP"/g6-secrets*
+          if [ -d "$RUNNER_TEMP/migration" ]; then
+            leaked=$(find "$RUNNER_TEMP/migration" \( -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name '*.pw' -o -name 'proxy-tls' -o -name 'g6-secrets*' \))
+            if [ -n "$leaked" ]; then
+              printf 'Refusing artifact upload: secret material present:\n%s\n' "$leaked" >&2
+              exit 1
+            fi
+          fi
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: migration-unmodified-mac-${{ matrix.from }}-${{ matrix.channel }}
