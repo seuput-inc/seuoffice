@@ -169,12 +169,39 @@ export function assertCleanReleaseChannels(channels, context) {
   }
 }
 
+function findReceiptFeedEntry(receipt, channelName, platform) {
+  const expectedName = `${channelName}${platform === 'darwin' ? '-mac' : ''}.yml`
+  const ch = receipt?.channels?.find((item) => item?.channel === channelName)
+  return ch?.files?.find((file) => file?.kind === 'feed' && file?.name === expectedName) ?? null
+}
+
+function assertServedChannelYml(evidence, receipt, { platform, channel, version, slot, context }) {
+  const feedEntry = findReceiptFeedEntry(receipt, channel, platform)
+  const expectedUrl = feedEntry
+    ? `https://github.com/${APPROVED_REPOSITORY}/releases/download/v${version}/${feedEntry.name}`
+    : ''
+  if (
+    !feedEntry ||
+    !evidence ||
+    evidence.verified !== true ||
+    evidence.file !== feedEntry.name ||
+    evidence.bytes !== feedEntry.bytes ||
+    evidence.sha256 !== feedEntry.sha256 ||
+    evidence.url !== expectedUrl
+  ) {
+    throw new Error(
+      `missing or mismatched HTTP-served original channel YML evidence (${slot}) in ${context} (got url=${String(evidence?.url)}, sha256=${String(evidence?.sha256)}, verified=${String(evidence?.verified)})`,
+    )
+  }
+}
+
 /**
  * Require explicit proof that a migration result ran against unmodified
  * candidate bytes using original channel YML feeds without localhost feed
- * rewriting or macOS bundle re-signing.
+ * rewriting or macOS bundle re-signing, backed by HTTP-served channel YML
+ * digest evidence matching the candidate receipt.
  */
-export function validateUnmodifiedCandidateResult(result, context) {
+export function validateUnmodifiedCandidateResult(result, context, options = {}) {
   if (
     !result ||
     result.feedRewritten !== false ||
@@ -185,6 +212,26 @@ export function validateUnmodifiedCandidateResult(result, context) {
     throw new Error(
       `non-promotable modified/rewritten/resigned migration result in ${context} (feedRewritten=${String(result?.feedRewritten)}, resigned=${String(result?.resigned)}, originalChannelYmlUsed=${String(result?.originalChannelYmlUsed)}, unmodifiedCandidate=${String(result?.unmodifiedCandidate)})`,
     )
+  }
+  const { platform, channel, version, nextVersion, requireNext = false } = options
+  if (platform && channel && version) {
+    const evidence = result.channelYmlEvidence
+    assertServedChannelYml(evidence?.to, result.toReceipt, {
+      platform,
+      channel,
+      version,
+      slot: 'to',
+      context,
+    })
+    if (requireNext) {
+      assertServedChannelYml(evidence?.next, result.nextReceipt, {
+        platform,
+        channel,
+        version: nextVersion,
+        slot: 'next',
+        context,
+      })
+    }
   }
 }
 
@@ -286,6 +333,15 @@ export function validateWinResultEvidence(
   }
 
   if (fault === 'block-start') {
+    const ifeoBlocked = findStep(steps, 'ifeo-blocked')?.data
+    if (
+      !ifeoBlocked ||
+      ifeoBlocked.intercepted !== true ||
+      typeof ifeoBlocked.target !== 'string' ||
+      !ifeoBlocked.target
+    ) {
+      throw new Error(`missing direct IFEO blocker interception evidence in ${context}`)
+    }
     const ended = findStep(steps, 'installer-ended')
     if (ended?.data?.exit !== 3) {
       throw new Error(
@@ -490,7 +546,13 @@ export async function validateMigrationReceipt({
         ) {
           throw new Error(`failed migration ${origin}/${channel}/${platform}/${fault}`)
         }
-        validateUnmodifiedCandidateResult(result, `${origin}/${channel}/${platform}/${fault}`)
+        validateUnmodifiedCandidateResult(result, `${origin}/${channel}/${platform}/${fault}`, {
+          platform,
+          channel,
+          version,
+          nextVersion: next.version,
+          requireNext: platform === 'darwin' || fault === 'none',
+        })
         if (platform === 'darwin') {
           if (
             !Array.isArray(result.checks) ||

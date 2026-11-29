@@ -180,7 +180,13 @@ export function buildG6ReleaseReceipt({
       ) {
         fail(`incomplete or failed mac migration ${origin}/${channel}`)
       }
-      validateUnmodifiedCandidateResult(mac, `${origin}/${channel}/darwin`)
+      validateUnmodifiedCandidateResult(mac, `${origin}/${channel}/darwin`, {
+        platform: 'darwin',
+        channel,
+        version,
+        nextVersion,
+        requireNext: true,
+      })
       bind(mac.toReceipt, 'darwin', channel, false)
       bind(mac.nextReceipt, 'darwin', channel, true)
       results.push({ platform: 'darwin', channel, status: 'PASS', result: mac })
@@ -202,7 +208,13 @@ export function buildG6ReleaseReceipt({
         ) {
           fail(`failed or skipped Windows migration ${origin}/${channel}/${fault}`)
         }
-        validateUnmodifiedCandidateResult(win, `${origin}/${channel}/win32/${fault}`)
+        validateUnmodifiedCandidateResult(win, `${origin}/${channel}/win32/${fault}`, {
+          platform: 'win32',
+          channel,
+          version,
+          nextVersion,
+          requireNext: fault === 'none',
+        })
         validateWinResultEvidence(win, {
           origin,
           version,

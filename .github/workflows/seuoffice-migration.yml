@@ -310,7 +310,17 @@ jobs:
               echo "$names" | grep -qxF "$need" || fail "Release $tag has no $need"
             done
           }
-          has_installer() { gh release view "$1" --json assets -q '.assets[].name' | grep -q '^SeuOffice-Setup-.*\.exe$'; }
+          has_installer() {
+            local tag=$1 v=${1#v} names
+            names=$(gh release view "$tag" --json assets -q '.assets[].name')
+            if [ -n "$TO_RUN" ]; then
+              for need in "SeuOffice-Setup-$v.exe" "SeuOffice-Setup-$v-stable.exe" "SeuOffice-$v-arm64-mac.zip" "SeuOffice-$v-arm64-mac-stable.zip"; do
+                echo "$names" | grep -qxF "$need" || return 1
+              done
+              return 0
+            fi
+            echo "$names" | grep -q '^SeuOffice-Setup-.*\.exe$'
+          }
           stable=()
           oldest='' previous=''
           if [ -z "$TO_TAG" ] || [ "$uses_keywords" = true ]; then
@@ -422,7 +432,7 @@ jobs:
         run: |
           $next = @{ Next = '${{ steps.builds.outputs.next }}'; NextVersion = '${{ steps.builds.outputs.next_version }}' }
           ./tools/migration-test/win-desktop.ps1 -From '${{ matrix.from }}' -To '${{ steps.builds.outputs.to }}' `
-            -ToVersion '${{ steps.builds.outputs.to_version }}' -Fault '${{ matrix.fault }}' `
+            -ToVersion '${{ steps.builds.outputs.to_version }}' -Channel '${{ matrix.channel }}' -Fault '${{ matrix.fault }}' `
             -ToReceipt '${{ steps.builds.outputs.to_receipt }}' -NextReceipt '${{ steps.builds.outputs.next_receipt }}' `
             -ToYml '${{ steps.builds.outputs.to_yml }}' -NextYml '${{ steps.builds.outputs.next_yml }}' `
             -Out "$env:RUNNER_TEMP\migration" @next
@@ -489,6 +499,7 @@ jobs:
           if [ -n "$NEXT_RUN$NEXT_RELEASE" ]; then get next "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$NEXT_RELEASE"; fi
       - name: Update from ${{ matrix.from }} (${{ matrix.channel }})
         env:
+          CHANNEL: ${{ matrix.channel }}
           TO: ${{ steps.builds.outputs.to }}
           TO_VERSION: ${{ steps.builds.outputs.to_version }}
           TO_RECEIPT: ${{ steps.builds.outputs.to_receipt }}
@@ -612,7 +623,7 @@ jobs:
         run: |
           $next = @{ Next = '${{ steps.builds.outputs.next }}'; NextVersion = '${{ steps.builds.outputs.next_version }}' }
           ./tools/migration-test/win-desktop.ps1 -From '${{ matrix.from }}' -To '${{ steps.builds.outputs.to }}' `
-            -ToVersion '${{ steps.builds.outputs.to_version }}' -Fault '${{ matrix.fault }}' `
+            -ToVersion '${{ steps.builds.outputs.to_version }}' -Channel '${{ matrix.channel }}' -Fault '${{ matrix.fault }}' `
             -ToReceipt '${{ steps.builds.outputs.to_receipt }}' -NextReceipt '${{ steps.builds.outputs.next_receipt }}' `
             -ToYml '${{ steps.builds.outputs.to_yml }}' -NextYml '${{ steps.builds.outputs.next_yml }}' `
             -NoFeedRewrite -Out "$env:RUNNER_TEMP\migration" @next
@@ -663,6 +674,7 @@ jobs:
       - name: Unmodified update from ${{ matrix.from }} (${{ matrix.channel }})
         env:
           UNMODIFIED_CANDIDATE: 'true'
+          CHANNEL: ${{ matrix.channel }}
           TO: ${{ steps.builds.outputs.to }}
           TO_VERSION: ${{ steps.builds.outputs.to_version }}
           TO_RECEIPT: ${{ steps.builds.outputs.to_receipt }}
