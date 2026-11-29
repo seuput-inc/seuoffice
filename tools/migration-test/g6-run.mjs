@@ -12,13 +12,13 @@ const read = (path) => JSON.parse(readFileSync(path, 'utf8'))
 const json = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + '\n')
 const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const FAULTS = new Set(['none', 'kill-installer', 'block-start', 'lock-file'])
-const OPTIONAL_SECTION1_FLAGS = [
+const FAULT_STAGES = new Set(['first', 'next'])
+const REQUIRED_SECTION1_FLAGS = [
   'localStorageImport',
   'settings',
   'aiKey',
   'projectChat',
   'recovery',
-  'recoveryListObserved',
 ]
 
 export function targets(env) {
@@ -44,8 +44,9 @@ export function targets(env) {
   return result
 }
 
-export function initialReport(platform, channel, fault = 'none') {
+export function initialReport(platform, channel, fault = 'none', faultStage = 'first') {
   if (!FAULTS.has(fault)) throw Error(`Unknown fault ${fault}`)
+  if (!FAULT_STAGES.has(faultStage)) throw Error(`Unknown fault stage ${faultStage}`)
   if (fault !== 'none' && platform !== 'win32') {
     throw Error('Loopback installer rollback faults are supported on Windows only')
   }
@@ -53,7 +54,7 @@ export function initialReport(platform, channel, fault = 'none') {
     schema: 'seuoffice-g6-loopback/v1',
     platform,
     channel,
-    ...(fault !== 'none' ? { fault } : {}),
+    ...(fault !== 'none' ? { fault, faultStage } : {}),
     promotable: false,
     g6: 'BLOCKED',
     preparation: 'NOT_RUN',
@@ -80,7 +81,8 @@ export function recordArrival(report, plan, evidence, observed, stats) {
     evidence.version !== plan[hop.to].version ||
     !observed(hop.to) ||
     evidence.recent !== true ||
-    OPTIONAL_SECTION1_FLAGS.some((k) => evidence[k] !== undefined && evidence[k] !== true) ||
+    REQUIRED_SECTION1_FLAGS.some((k) => evidence[k] !== true) ||
+    (hop.to === 'first' && evidence.recoveryListObserved !== true) ||
     typeof evidence.profile !== 'string' ||
     !evidence.profile ||
     !/^[a-f0-9]{64}$/.test(evidence.document)
@@ -92,42 +94,74 @@ export function recordArrival(report, plan, evidence, observed, stats) {
     (previous.profile !== evidence.profile || previous.document !== evidence.document)
   )
     throw Error('Profile or document changed')
-  const section1 = Object.fromEntries(
-    OPTIONAL_SECTION1_FLAGS.filter((k) => evidence[k] === true).map((k) => [k, true]),
-  )
+  const download = stats ? stats(hop.to) : null
+  if (hop.to === 'next') {
+    if (
+      !download ||
+      download.blockMapRead !== true ||
+      download.wholeFile !== false ||
+      !(download.rangeRequests > 0) ||
+      !(download.rangeBytes > 0) ||
+      !(download.installerBytes > 0) ||
+      !(download.rangeBytes < download.installerBytes)
+    ) {
+      throw Error('Hop-2 update did not complete via differential blockmap range download')
+    }
+  }
   Object.assign(hop, {
     status: 'PASSED',
     version: evidence.version,
     profile: evidence.profile,
     document: evidence.document,
     recent: true,
-    ...section1,
-    ...(stats ? { download: stats(hop.to) } : {}),
+    localStorageImport: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+    ...(evidence.recoveryListObserved === true ? { recoveryListObserved: true } : {}),
+    ...(download ? { download } : {}),
   })
   if (hop.to === 'first') report.hops[2].status = 'RUNNING'
 }
 
 export function recordRollback(report, plan, evidence, observed) {
   const hop = report.hops.find((h) => h.status === 'RUNNING')
+  const expectedStage = report.faultStage || 'first'
+  const expectedRollback = expectedStage === 'first' ? plan.bridge.version : plan.first.version
+  const exitOk =
+    evidence.fault === 'kill-installer'
+      ? evidence.runOnceExitCode === 0 && evidence.autoRestarted === false
+      : evidence.autoRestarted === true &&
+        evidence.installerExitCode === (evidence.fault === 'lock-file' ? 5 : 3)
   if (
     !hop ||
-    hop.to !== 'first' ||
+    hop.to !== expectedStage ||
     !report.fault ||
     report.fault === 'none' ||
-    evidence.stage !== 'first' ||
+    evidence.stage !== expectedStage ||
     evidence.fault !== report.fault ||
-    evidence.rolledBackTo !== plan.bridge.version ||
-    !observed('first') ||
+    evidence.rolledBackTo !== expectedRollback ||
+    !observed(expectedStage) ||
     evidence.recent !== true ||
     evidence.settings !== true ||
     evidence.aiKey !== true ||
     evidence.projectChat !== true ||
     evidence.recovery !== true ||
+    evidence.uninstallRestored !== true ||
+    (expectedStage === 'next' && evidence.localStorageImport !== true) ||
+    !exitOk ||
     typeof evidence.profile !== 'string' ||
     !evidence.profile ||
     !/^[a-f0-9]{64}$/.test(evidence.document)
   ) {
     throw Error('Missing or invalid rollback evidence')
+  }
+  if (
+    expectedStage === 'next' &&
+    (report.hops[1].profile !== evidence.profile || report.hops[1].document !== evidence.document)
+  ) {
+    throw Error('Profile or document changed on Hop-2 rollback')
   }
   Object.assign(hop, {
     status: 'PASSED',
@@ -140,16 +174,28 @@ export function recordRollback(report, plan, evidence, observed) {
     aiKey: true,
     projectChat: true,
     recovery: true,
+    uninstallRestored: true,
+    autoRestarted: evidence.autoRestarted,
+    ...(expectedStage === 'next' ? { localStorageImport: true } : {}),
+    ...(evidence.installerExitCode !== undefined
+      ? { installerExitCode: evidence.installerExitCode }
+      : {}),
+    ...(evidence.runOnceExitCode !== undefined
+      ? { runOnceExitCode: evidence.runOnceExitCode }
+      : {}),
   })
-  report.hops[2].status = 'SKIPPED'
-  report.hops[2].reason = `Skipped after verified ${evidence.fault} rollback to ${evidence.rolledBackTo}`
+  if (expectedStage === 'first') {
+    report.hops[2].status = 'SKIPPED'
+    report.hops[2].reason = `Skipped after verified ${evidence.fault} rollback to ${evidence.rolledBackTo}`
+  }
 }
 
 async function main(action) {
   const e = process.env,
     platform = process.platform,
     channel = e.G6_CHANNEL,
-    fault = e.G6_FAULT || 'none'
+    fault = e.G6_FAULT || 'none',
+    faultStage = e.G6_FAULT_STAGE || 'first'
   if (
     e.GITHUB_ACTIONS !== 'true' ||
     e.RUNNER_ENVIRONMENT !== 'github-hosted' ||
@@ -160,13 +206,14 @@ async function main(action) {
     !['win32', 'darwin'].includes(platform) ||
     !['latest', 'stable'].includes(channel) ||
     !FAULTS.has(fault) ||
+    !FAULT_STAGES.has(faultStage) ||
     (fault !== 'none' && platform !== 'win32')
   )
     throw Error('Requires a disposable hosted candidate-branch dispatch')
   const root = join(e.RUNNER_TEMP, 'g6-qa'),
     output = join(e.RUNNER_TEMP, 'g6-result.json'),
     planPath = join(root, 'plan.json')
-  let report = initialReport(platform, channel, fault)
+  let report = initialReport(platform, channel, fault, faultStage)
   try {
     if (action === 'prepare') {
       json(output, report)
@@ -282,6 +329,7 @@ async function main(action) {
               G6_OUT: out,
               G6_FEED_CONTROL: control,
               G6_FAULT: fault,
+              G6_FAULT_STAGE: faultStage,
             },
             stdio: ['ignore', 'pipe', 'inherit'],
           },
@@ -323,8 +371,8 @@ async function main(action) {
           throw Error(blockedReason || 'OS driver could not observe the update')
         }
         const done =
-          fault === 'none'
-            ? report.hops[2].status === 'PASSED'
+          fault === 'none' || faultStage === 'next'
+            ? report.hops[1].status === 'PASSED' && report.hops[2].status === 'PASSED'
             : report.hops[1].status === 'PASSED' && report.hops[2].status === 'SKIPPED'
         if (code !== 0 || !done)
           throw Error(`OS driver did not verify the expected migration path (exit ${code})`)

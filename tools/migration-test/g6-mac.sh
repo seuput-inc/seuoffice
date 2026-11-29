@@ -146,7 +146,11 @@ for stage in first next; do
   ui update "$pid" "$(version "$current")" "$v"
   pid=$(wait_pid "$pid") || failed 'updater did not replace the old process with a new installed app'
   verify_install "$stage"
-  ui arrival "$pid" "$(basename "$doc")" "$v"
+  if [[ $stage == first ]]; then
+    ui arrival-first "$pid" "$(basename "$doc")" "$v"
+  else
+    ui arrival "$pid" "$(basename "$doc")" "$v"
+  fi
   [[ $(realpath "$profile") == "$profile" && $(stat -f '%d:%i' "$profile") == "$profile_id" ]] ||
     failed 'profile path or directory identity changed'
   lsof -nP -a -p "$pid" "$profile/shell-instance.lock" >/dev/null ||
@@ -155,7 +159,9 @@ for stage in first next; do
     failed 'new Tauri process did not preserve seeded settings, AI key, project chat, recovery copy or localStorage import'
   [[ $(pid_of_app) == "$pid" && -f $doc && ! -L $doc && $(hashfile "$doc") == "$digest" ]] ||
     failed 'new process or synthetic document changed during verification'
-  printf 'G6_EVENT {"stage":"%s","version":"%s","profile":"%s","document":"%s","recent":true,"localStorageImport":true,"settings":true,"aiKey":true,"projectChat":true,"recovery":true}\n' \
-    "$stage" "$v" "$profile" "$digest"
+  recovery_flag=
+  if [[ $stage == first ]]; then recovery_flag=',"recoveryListObserved":true'; fi
+  printf 'G6_EVENT {"stage":"%s","version":"%s","profile":"%s","document":"%s","recent":true,"localStorageImport":true,"settings":true,"aiKey":true,"projectChat":true,"recovery":true%s}\n' \
+    "$stage" "$v" "$profile" "$digest" "$recovery_flag"
   current=$stage
 done

@@ -95,6 +95,7 @@ export function suffixFeed(plan, selectedStage) {
     stats(stage) {
       const s = stages.get(stage)
       return {
+        installerBytes: statSync(s.installer).size,
         rangeRequests: s.rangeRequests,
         rangeBytes: s.rangeBytes,
         wholeFile: s.wholeFile,
