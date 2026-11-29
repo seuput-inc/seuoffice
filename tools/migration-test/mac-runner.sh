@@ -159,7 +159,9 @@ stop_app() {
 # quit request times out (run 46232947918). Clearing these ad-hoc items between
 # hops keeps the runner keychain clean while --use-mock-keychain still verifies
 # the sealed AI key across every update in probe seed/check.
+adhoc_keychain_cleared=false
 clear_adhoc_keychain_items() {
+  adhoc_keychain_cleared=true
   local service
   for service in "seuoffice Safe Storage" "SeuOffice Safe Storage"; do
     while security delete-generic-password -s "$service" >/dev/null 2>&1; do :; done
@@ -373,10 +375,11 @@ stop_app second-checked
 result "second update checked $next_version"
 fi
 [ -z "$quit_failed" ] || exit 1
+result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
 result passed
-node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" <<'NODE'
+node - "$out/result.json" "$from" "$to_version" "$next_version" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" <<'NODE'
 const fs = require('node:fs')
-const [output, from, to, next, toPath, nextPath, notesPath] = process.argv.slice(2)
+const [output, from, to, next, toPath, nextPath, notesPath, adhocCleared] = process.argv.slice(2)
 const receipt = (file) => file ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
 const notes = fs.readFileSync(notesPath, 'utf8').split('\n').filter(Boolean)
   .map((line) => { const [label, version, note] = line.split('\t'); return { label, version, note } })
@@ -388,6 +391,14 @@ fs.writeFileSync(output, JSON.stringify({
     ...(next ? ['second-update-ui-data'] : []),
     'clean-document-update', 'unsaved-document-prompt', 'unsaved-text-kept',
   ],
+  exclusions: ['real-macos-keychain-continuity'],
+  keychainContinuity: {
+    verified: false,
+    mode: 'ad-hoc-mock-only',
+    excludedFromRealKeychainEvidence: true,
+    adhocKeychainCleared: adhocCleared === 'true',
+    reason: 'ad-hoc/mock only; Developer ID signed build required for real macOS keychain continuity verification',
+  },
   notes,
 }, null, 2) + '\n')
 NODE
