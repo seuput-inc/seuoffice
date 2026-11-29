@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { suffixFeed } from './g6-feed.mjs'
-import { initialReport, recordArrival, recordRollback, targets } from './g6-run.mjs'
+import {
+  initialReport,
+  recordArrival,
+  recordRollback,
+  targets,
+  verifyExecutionComplete,
+} from './g6-run.mjs'
 
 const sha = '1'.repeat(40)
 const pins = {
@@ -249,6 +255,7 @@ test('recordRollback verifies Hop-1 and Hop-2 Windows NSIS fault recovery and re
   const hop2 = initialReport('win32', 'latest', 'block-start', 'next')
   assert.equal(hop2.faultStage, 'next')
   hop2.hops[1].status = 'PASSED'
+  hop2.hops[1].version = '1.0.0'
   hop2.hops[1].profile = 'C:\\profile'
   hop2.hops[1].document = 'b'.repeat(64)
   hop2.hops[2].status = 'RUNNING'
@@ -282,4 +289,47 @@ test('recordRollback verifies Hop-1 and Hop-2 Windows NSIS fault recovery and re
   assert.equal(hop2.hops[2].status, 'PASSED')
   assert.equal(hop2.hops[2].rolledBackTo, '1.0.0')
   assert.equal(hop2.hops[2].uninstallRestored, true)
+  assert.doesNotThrow(() => verifyExecutionComplete(hop2, plan))
+
+  // P0-4 regression: Hop-2 fault run must NEVER pass if Hop-2 completes as a normal arrival instead of rolling back.
+  const hop2NoFault = initialReport('win32', 'latest', 'block-start', 'next')
+  hop2NoFault.hops[1].status = 'PASSED'
+  hop2NoFault.hops[1].version = '1.0.0'
+  hop2NoFault.hops[1].profile = 'C:\\profile'
+  hop2NoFault.hops[1].document = 'b'.repeat(64)
+  hop2NoFault.hops[2].status = 'RUNNING'
+  const normalNextArrival = {
+    stage: 'next',
+    version: '1.0.1',
+    recent: true,
+    localStorageImport: true,
+    settings: true,
+    aiKey: true,
+    projectChat: true,
+    recovery: true,
+    document: 'b'.repeat(64),
+    profile: 'C:\\profile',
+  }
+  const fakeStats = () => ({
+    installerBytes: 100,
+    rangeRequests: 2,
+    rangeBytes: 20,
+    wholeFile: false,
+    blockMapRead: true,
+    previousBlockMapRead: true,
+  })
+  assert.throws(
+    () => recordArrival(hop2NoFault, plan, normalNextArrival, observedNext, fakeStats),
+    /rollback/i,
+    'recordArrival must reject normal arrival on the fault-injection hop',
+  )
+  // Even if hop 2 were forced into a normal PASSED arrival state, verifyExecutionComplete must reject it.
+  const spoofed = initialReport('win32', 'latest', 'block-start', 'next')
+  spoofed.hops[1] = { from: 'bridge', to: 'first', status: 'PASSED', version: '1.0.0' }
+  spoofed.hops[2] = { from: 'first', to: 'next', status: 'PASSED', version: '1.0.1' }
+  assert.throws(
+    () => verifyExecutionComplete(spoofed, plan),
+    /rollback|fault/i,
+    'verifyExecutionComplete must fail when Hop-2 fault did not execute a verified rollback',
+  )
 })
