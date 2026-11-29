@@ -325,6 +325,193 @@ test('hooks.nsh crash window 1: backup created before RunOnce registration and a
   assert.equal(midStageCrashState.files.has('%~f0'), false)
 })
 
+function simulatePendingStaging(
+  stagingLines,
+  {
+    deleteFails = false,
+    openWriteFails = false,
+    readBackLines = null,
+    attempt = '1.0.0-1-2',
+    mode = 'delete-only',
+  } = {},
+) {
+  let errorFlag = false
+  let tmpExists = deleteFails
+  let renamed = false
+  let aborted = false
+  const vars = { $6: '', $R0: '', $R1: '', $R2: mode, $SeuOfficeAttempt: attempt }
+  const written = []
+  let readIdx = 0
+
+  // Minimal structured evaluator that faithfully models NSIS IfErrors clearing errorFlag on read.
+  const stack = []
+  const active = () => stack.every((frame) => frame.executing)
+  const consumeErrors = () => {
+    const was = errorFlag
+    errorFlag = false
+    return was
+  }
+
+  for (const raw of stagingLines) {
+    const line = raw.trim()
+    if (!line || line.startsWith(';')) continue
+
+    if (line.startsWith('${If} ') || line.startsWith('${IfNot} ')) {
+      const parentActive = active()
+      if (!parentActive) {
+        stack.push({ executing: false, matched: true, parentActive: false })
+        continue
+      }
+      const negate = line.startsWith('${IfNot} ')
+      const cond = line.replace(/^\$\{If(?:Not)?\}\s+/, '')
+      let res
+      if (cond === '${Errors}') res = consumeErrors()
+      else if (cond === '${FileExists} "${SEUOFFICE_UNINSTALL_PENDING_TMP}"') res = tmpExists
+      else if (cond === '$SeuOfficeHadUninstall == "1"') res = mode === 'backup'
+      else if (cond === '$R0 != "$SeuOfficeAttempt"') res = vars.$R0 !== vars.$SeuOfficeAttempt
+      else throw new Error(`unhandled staging If condition: ${line}`)
+      if (negate) res = !res
+      stack.push({ executing: res, matched: res, parentActive: true })
+      continue
+    }
+    if (line.startsWith('${OrIf} ') || line.startsWith('${OrIfNot} ')) {
+      const top = stack.at(-1)
+      if (!top.parentActive || top.matched) continue
+      const negate = line.startsWith('${OrIfNot} ')
+      const cond = line.replace(/^\$\{OrIf(?:Not)?\}\s+/, '')
+      let res
+      if (cond === '${FileExists} "${SEUOFFICE_UNINSTALL_PENDING_TMP}"') res = tmpExists
+      else if (cond === '$6 == ""') res = vars.$6 === ''
+      else if (cond === '$R1 != "$R2"') res = vars.$R1 !== vars.$R2
+      else throw new Error(`unhandled staging OrIf condition: ${line}`)
+      if (negate) res = !res
+      if (res) {
+        top.executing = true
+        top.matched = true
+      }
+      continue
+    }
+    if (line === '${Else}') {
+      const top = stack.at(-1)
+      top.executing = top.parentActive && !top.matched
+      if (top.executing) top.matched = true
+      continue
+    }
+    if (line === '${EndIf}') {
+      stack.pop()
+      continue
+    }
+    if (!active()) continue
+
+    if (line === 'ClearErrors') {
+      errorFlag = false
+    } else if (line.startsWith('StrCpy ')) {
+      const m = /^StrCpy\s+(\$\w+)\s+"([^"]*)"$/.exec(line)
+      if (m) vars[m[1]] = m[2]
+    } else if (line === 'Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"') {
+      if (deleteFails) errorFlag = true
+      else tmpExists = false
+    } else if (line === 'FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" w') {
+      if (openWriteFails) {
+        errorFlag = true
+        vars.$6 = ''
+      } else {
+        vars.$6 = 'h-write'
+        tmpExists = true
+        written.length = 0
+      }
+    } else if (line === 'FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" r') {
+      if (!tmpExists) {
+        errorFlag = true
+        vars.$6 = ''
+      } else {
+        vars.$6 = 'h-read'
+        readIdx = 0
+      }
+    } else if (line.startsWith('FileWrite $6 ')) {
+      const m = /^FileWrite \$6 "([^"]*)"$/.exec(line)
+      if (m) {
+        const val = m[1]
+          .replace('$SeuOfficeAttempt', vars.$SeuOfficeAttempt)
+          .replace('$R2', vars.$R2)
+          .replace(/\$\\r\$\\n$/, '')
+        written.push(val)
+      }
+    } else if (line.startsWith('FileRead $6 ')) {
+      const targetVar = line.split(/\s+/)[2]
+      const source = readBackLines ?? written
+      vars[targetVar] = source[readIdx++] ?? ''
+    } else if (line === 'FileClose $6' || line.startsWith('${TrimNewLines} ')) {
+      // no-op in line-trimmed model
+    } else if (
+      line === 'Rename "${SEUOFFICE_UNINSTALL_PENDING_TMP}" "${SEUOFFICE_UNINSTALL_PENDING}"'
+    ) {
+      renamed = true
+    } else if (line.startsWith('!insertmacro SeuOfficeKeepInstalled ')) {
+      aborted = true
+      return { renamed, aborted }
+    }
+  }
+  return { renamed, aborted }
+}
+
+test('hooks.nsh P0-2: stale .tmp delete failure + FileOpen failure or mismatched 2-line read-back never renames to .reg.pending', () => {
+  const preinstall = hooks.slice(
+    hooks.indexOf('!macro NSIS_HOOK_PREINSTALL'),
+    hooks.indexOf('!macro SeuOfficeIcon'),
+  )
+  const stagingStart = preinstall.indexOf(
+    'WriteRegStr HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"',
+  )
+  const renamePendingIdx = preinstall.indexOf(
+    'Rename "${SEUOFFICE_UNINSTALL_PENDING_TMP}" "${SEUOFFICE_UNINSTALL_PENDING}"',
+  )
+  assert.notEqual(stagingStart, -1)
+  assert.notEqual(renamePendingIdx, -1)
+  const stagingBlock = preinstall.slice(
+    stagingStart,
+    renamePendingIdx +
+      'Rename "${SEUOFFICE_UNINSTALL_PENDING_TMP}" "${SEUOFFICE_UNINSTALL_PENDING}"'.length,
+  )
+  const stagingLines = stagingBlock.split('\n').slice(2)
+
+  // Case 1 (exact Codex P0-2 bug): old .tmp Delete fails AND FileOpen fails -> must abort, NEVER Rename.
+  const staleAndOpenFail = simulatePendingStaging(stagingLines, {
+    deleteFails: true,
+    openWriteFails: true,
+  })
+  assert.equal(
+    staleAndOpenFail.renamed,
+    false,
+    'Rename must NEVER execute when Delete and FileOpen both fail',
+  )
+  assert.equal(staleAndOpenFail.aborted, true, 'must abort via SeuOfficeKeepInstalled on failure')
+
+  // Case 2: FileOpen fails alone -> must abort immediately, NEVER Rename.
+  const openFailOnly = simulatePendingStaging(stagingLines, {
+    deleteFails: false,
+    openWriteFails: true,
+  })
+  assert.equal(openFailOnly.renamed, false)
+  assert.equal(openFailOnly.aborted, true)
+
+  // Case 3: 2-line read-back detects stale/mismatched content -> must abort, NEVER Rename.
+  const readBackMismatch = simulatePendingStaging(stagingLines, {
+    readBackLines: ['1.0.0-1-2', 'wrong-mode'],
+  })
+  assert.equal(
+    readBackMismatch.renamed,
+    false,
+    'Rename must NEVER execute when 2-line read-back verification fails',
+  )
+  assert.equal(readBackMismatch.aborted, true)
+
+  // Case 4: clean write + matching 2-line read-back -> atomically Renames to .reg.pending.
+  const cleanSuccess = simulatePendingStaging(stagingLines, { mode: 'delete-only' })
+  assert.equal(cleanSuccess.aborted, false)
+  assert.equal(cleanSuccess.renamed, true)
+})
+
 test('hooks.nsh crash window 2: committed install cleans backups before RunOnce and reconciles on retry', () => {
   const afterStarted = hooks.slice(
     hooks.indexOf('seuoffice_started:'),

@@ -272,27 +272,69 @@ Var SeuOfficeAttempt
     FileClose $6
     WriteRegStr HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}" \
       '"$SYSDIR\cmd.exe" /c "${SEUOFFICE_RESTORE_SCRIPT}"'
-    ; Stage both lines of .reg.pending to a temp file, verify write success, and atomically Rename
-    ; into place so a mid-write crash can never leave a partial .reg.pending without its mode line.
-    Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
-    ClearErrors
-    FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" w
-    ${IfNot} ${Errors}
-      FileWrite $6 "$SeuOfficeAttempt$\r$\n"
-      ${If} $SeuOfficeHadUninstall == "1"
-        FileWrite $6 "backup$\r$\n"
-      ${Else}
-        FileWrite $6 "delete-only$\r$\n"
-      ${EndIf}
-      FileClose $6
+    ; Stage both lines of .reg.pending to a temp file, verify write + 2-line read-back,
+    ; and only then atomically Rename into place. Abort immediately on stale-file Delete,
+    ; FileOpen, FileWrite, or read-back failure so a stale/partial .tmp is NEVER renamed.
+    ${If} $SeuOfficeHadUninstall == "1"
+      StrCpy $R2 "backup"
+    ${Else}
+      StrCpy $R2 "delete-only"
     ${EndIf}
+    Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+    ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      !insertmacro SeuOfficeKeepInstalled "Stale uninstall restore staging file could not be removed."
+    ${EndIf}
+    ClearErrors
+    StrCpy $6 ""
+    FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" w
     ${If} ${Errors}
-    ${OrIfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+    ${OrIf} $6 == ""
       Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
       DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
       Delete "${SEUOFFICE_RESTORE_SCRIPT}"
       Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be staged."
+      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be opened for staging."
+    ${EndIf}
+    ClearErrors
+    FileWrite $6 "$SeuOfficeAttempt$\r$\n"
+    FileWrite $6 "$R2$\r$\n"
+    FileClose $6
+    ${If} ${Errors}
+      Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be written."
+    ${EndIf}
+    ; Re-read both staged lines and confirm exact match before atomic Rename.
+    StrCpy $R0 ""
+    StrCpy $R1 ""
+    StrCpy $6 ""
+    ClearErrors
+    FileOpen $6 "${SEUOFFICE_UNINSTALL_PENDING_TMP}" r
+    ${If} ${Errors}
+    ${OrIf} $6 == ""
+      Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be verified."
+    ${EndIf}
+    FileRead $6 $R0
+    FileRead $6 $R1
+    FileClose $6
+    ${TrimNewLines} $R0 $R0
+    ${TrimNewLines} $R1 $R1
+    ${If} $R0 != "$SeuOfficeAttempt"
+    ${OrIf} $R1 != "$R2"
+      Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
+      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state failed 2-line read-back verification."
     ${EndIf}
     ClearErrors
     Rename "${SEUOFFICE_UNINSTALL_PENDING_TMP}" "${SEUOFFICE_UNINSTALL_PENDING}"
