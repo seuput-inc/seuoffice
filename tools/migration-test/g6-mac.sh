@@ -132,6 +132,8 @@ ui seed "$pid" "$(basename "$doc")" "$(version bridge)"
 lsof -nP -a -p "$pid" -Fn | awk -v p="n$profile/" 'index($0,p)==1 {seen=1} END {exit !seen}' ||
   failed 'bridge process has no open file under the selected profile'
 profile_id=$(stat -f '%d:%i' "$profile")
+fixture="$work/g6-fixture.json"
+node "$here/g6-profile.mjs" seed --profile "$profile" --project "$work/g6-project" --doc "$doc" --out "$fixture" >/dev/null
 
 current=bridge
 for stage in first next; do
@@ -144,14 +146,22 @@ for stage in first next; do
   ui update "$pid" "$(version "$current")" "$v"
   pid=$(wait_pid "$pid") || failed 'updater did not replace the old process with a new installed app'
   verify_install "$stage"
-  ui arrival "$pid" "$(basename "$doc")" "$v"
+  if [[ $stage == first ]]; then
+    ui arrival-first "$pid" "$(basename "$doc")" "$v"
+  else
+    ui arrival "$pid" "$(basename "$doc")" "$v"
+  fi
   [[ $(realpath "$profile") == "$profile" && $(stat -f '%d:%i' "$profile") == "$profile_id" ]] ||
     failed 'profile path or directory identity changed'
   lsof -nP -a -p "$pid" "$profile/shell-instance.lock" >/dev/null ||
     failed 'new Tauri process does not hold the original profile instance file'
+  node "$here/g6-profile.mjs" verify --profile "$profile" --fixture "$fixture" >/dev/null ||
+    failed 'new Tauri process did not preserve seeded settings, AI key, project chat, recovery copy or localStorage import'
   [[ $(pid_of_app) == "$pid" && -f $doc && ! -L $doc && $(hashfile "$doc") == "$digest" ]] ||
     failed 'new process or synthetic document changed during verification'
-  printf 'G6_EVENT {"stage":"%s","version":"%s","profile":"%s","document":"%s","recent":true}\n' \
-    "$stage" "$v" "$profile" "$digest"
+  recovery_flag=
+  if [[ $stage == first ]]; then recovery_flag=',"recoveryListObserved":true'; fi
+  printf 'G6_EVENT {"stage":"%s","version":"%s","profile":"%s","document":"%s","recent":true,"localStorageImport":true,"settings":true,"aiKey":true,"projectChat":true,"recovery":true%s}\n' \
+    "$stage" "$v" "$profile" "$digest" "$recovery_flag"
   current=$stage
 done

@@ -152,11 +152,25 @@ stop_app() {
   if ! pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null; then return 0; fi
   settle_quit "${1:-stop}" "$(version)" ask
 }
+# The swap relaunches the updated bundle without --use-mock-keychain, so an
+# ad-hoc signed bundle creates a "seuoffice Safe Storage" item bound to its own
+# CDHash. When a later hop launches another ad-hoc bundle (different CDHash),
+# macOS blocks its main thread on a SecurityAgent password prompt and the first
+# quit request times out (run 46232947918). Clearing these ad-hoc items between
+# hops keeps the runner keychain clean while --use-mock-keychain still verifies
+# the sealed AI key across every update in probe seed/check.
+clear_adhoc_keychain_items() {
+  local service
+  for service in "seuoffice Safe Storage" "SeuOffice Safe Storage"; do
+    while security delete-generic-password -s "$service" >/dev/null 2>&1; do :; done
+  done
+}
 # the last resort of the exit trap: nothing may outlive the run
 force_stop() {
   ask_quit
   wait_until 10 quit_done || true
   pkill -9 -f "$app/Contents/MacOS/SeuOffice" || true
+  clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
 trap 'force_stop; if [ -n "${feed:-}" ]; then kill "$feed" 2>/dev/null || true; fi' EXIT
@@ -259,6 +273,7 @@ unsaved_prompt() {
 
 # ---- one update from the installed release to TO ----
 install_from() {
+  clear_adhoc_keychain_items
   rm -rf "$app" "$(dirname "$app")/.SeuOffice.app.update" "$(dirname "$app")/.SeuOffice.app.previous"
   ditto -x -k "$from_zip" /Applications
   node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
@@ -297,6 +312,7 @@ update_path() {
   for _ in $(seq 60); do pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null && break; sleep 1; done
   sleep 10
   stop_app "$mode-updated"
+  clear_adhoc_keychain_items
   [ "$(version)" = "$to_version" ] || { result "[$mode] still $(version) after the update"; exit 1; }
   result "[$mode] updated to $to_version"
 
@@ -345,6 +361,7 @@ for _ in $(seq 180); do [ "$(version)" = "$next_version" ] && break; sleep 1; do
 for _ in $(seq 60); do pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null && break; sleep 1; done
 sleep 10
 stop_app second-updated
+clear_adhoc_keychain_items
 [ "$(version)" = "$next_version" ] || { result "still $(version) after the second update"; exit 1; }
 start_app
 sleep 10
