@@ -83,7 +83,9 @@ function transferables(value: unknown, buffers: Set<ArrayBuffer>, seen: Set<obje
 worker.onmessage = async (event) => {
   const data = event.data
   if ('type' in data && data.type === 'warmup') {
-    void warmPdfium().catch(() => {})
+    void warmPdfium().catch(() => {
+      worker.postMessage({ type: 'warmup-failed' })
+    })
     return
   }
   if ('type' in data && data.type === 'ocr-reply') {

@@ -47,7 +47,17 @@ function parkIdleWorker(worker: Worker): void {
   }
   worker.onerror = drop
   worker.onmessageerror = drop
-  worker.onmessage = null
+  worker.onmessage = (event) => {
+    const message: unknown = event.data
+    if (
+      message &&
+      typeof message === 'object' &&
+      'type' in message &&
+      message.type === 'warmup-failed'
+    ) {
+      drop()
+    }
+  }
   idleWorker = worker
 }
 
@@ -109,6 +119,11 @@ export async function runStructureTree(request: StructureRunRequest): Promise<un
     const message: unknown = event.data
     if (!message || typeof message !== 'object' || !('type' in message)) {
       finish(new Error('structure worker returned an invalid message'))
+      return
+    }
+    if (message.type === 'warmup-failed') {
+      // Background warmup failed before this job took the worker; pdfium() already cleared its
+      // rejected cache so the active job retries cleanly.
       return
     }
     if (

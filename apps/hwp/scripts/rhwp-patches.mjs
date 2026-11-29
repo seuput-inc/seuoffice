@@ -1597,7 +1597,7 @@ const PATCHES = {
       {
         find: "import { showConfirm } from '@/ui/confirm-dialog';",
         replace:
-          `import { adoptWebKitModelessComposition, handleWebKitModelessInput } from '${WEBKIT_MODELESS_IME_MODULE}';\n` +
+          `import { adoptWebKitModelessComposition, handleWebKitModelessInput, isMacWebKit } from '${WEBKIT_MODELESS_IME_MODULE}';\n` +
           "import { showConfirm } from '@/ui/confirm-dialog';",
       },
       {
@@ -1622,12 +1622,15 @@ const PATCHES = {
       {
         find: '  if (!committedComposition && this._isIOS && !this.isComposing) {',
         replace: [
-          '  if (!committedComposition && !this.isComposing && !this._isIOS && handleWebKitModelessInput(this, e, text, charCount, (mode: string, anchor: any, inserted: string, ih: any) => {',
-          "    if (mode === 'headerFooter') {",
-          "      return new InsertTextInHeaderFooterCommand({ sectionIdx: ih.cursor.hfSectionIdx, isHeader: ih.cursor.headerFooterMode === 'header', applyTo: ih.cursor.hfApplyTo, previewPage: ih.cursor.hfPreviewPage }, ih.cursor.hfParaIdx, anchor.charOffset, inserted);",
+          '  if (!committedComposition && !this.isComposing && !this._isIOS && isMacWebKit() && handleWebKitModelessInput(this, e, text, charCount, (mode: string, anchor: any, inserted: string, ih: any, meta: any) => {',
+          "    if (mode === 'headerFooter' && meta?.hfTarget) {",
+          '      return new InsertTextInHeaderFooterCommand(meta.hfTarget.target, meta.hfTarget.paraIdx, anchor.charOffset, inserted);',
           '    }',
-          "    if (mode === 'footnote') {",
-          '      return new InsertTextInFootnoteCommand({ sectionIdx: ih.cursor.fnSectionIdx, paraIdx: ih.cursor.fnParaIdx, controlIdx: ih.cursor.fnControlIdx, footnoteIndex: ih.cursor.fnFootnoteIndex, pageNum: ih.cursor.fnPageNum }, ih.cursor.fnInnerParaIdx, anchor.charOffset, inserted);',
+          "    if (mode === 'footnote' && meta?.fnTarget) {",
+          '      return new InsertTextInFootnoteCommand(meta.fnTarget.target, meta.fnTarget.innerParaIdx, anchor.charOffset, inserted);',
+          '    }',
+          '    if (meta?.bodyLogical) {',
+          "      return new InsertTextCommand(anchor, inserted, undefined, ih.getPendingCharShape?.(), '', meta.fragmentId === null || meta.fragmentId === undefined ? [] : [meta.fragmentId], true);",
           '    }',
           '    return new InsertTextCommand(anchor, inserted);',
           '  })) return;',
