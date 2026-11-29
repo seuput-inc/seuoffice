@@ -434,6 +434,26 @@ describe('the macOS print panel', () => {
   })
 })
 
+describe('exports that stay on the editor tab (mindmap, diagram)', () => {
+  it('check the PDF file, its text, and export-status without requiring a PDF tab', () => {
+    for (const scenario of ['mindmap-edit', 'diagram-edit']) {
+      const checks = CHECKS.filter((check) => check.scenario === scenario)
+      expect(checks.some((check) => check.kind === 'pdf')).toBe(true)
+      expect(checks.some((check) => check.kind === 'pdfText')).toBe(true)
+      expect(checks.some((check) => check.kind === 'query' && check.as === 'export-status')).toBe(
+        true,
+      )
+      expect(checks.some((check) => check.kind === 'query' && check.as === 'export-tab')).toBe(
+        false,
+      )
+    }
+    for (const scenario of ['docs-edit', 'sheets-edit', 'slides-edit', 'hwp-edit', 'hwpx-edit']) {
+      const checks = CHECKS.filter((check) => check.scenario === scenario)
+      expect(checks.some((check) => check.kind === 'query' && check.as === 'export-tab')).toBe(true)
+    }
+  })
+})
+
 describe('numbers and values inside a query', () => {
   const steps = [
     { op: 'waitReady', timeoutMs: 1 },

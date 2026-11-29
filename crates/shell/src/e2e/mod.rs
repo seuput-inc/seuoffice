@@ -94,11 +94,13 @@ pub fn request() -> Option<&'static Request> {
 /// or a blank editor says nothing about why, and the page's own console is out of reach.
 const PAGE_ERROR_SCRIPT: &str = "(() => { \
     const log = (kind, text) => { try { (window.__e2eErrors = window.__e2eErrors || []).push(kind + ': ' + text) } catch (e) {} }; \
+    window.__e2eKeys = window.__e2eKeys || []; \
+    window.__e2eText = window.__e2eText || []; \
     addEventListener('error', (e) => log('error', e.message + ' at ' + e.filename + ':' + e.lineno)); \
     addEventListener('unhandledrejection', (e) => log('rejection', String(e.reason && e.reason.stack ? e.reason.stack : e.reason))); \
     addEventListener('securitypolicyviolation', (e) => log('csp', e.violatedDirective + ' blocked ' + e.blockedURI)); \
-    addEventListener('keydown', (e) => { try { (window.__e2eKeys = window.__e2eKeys || []).push(e.key.length === 1 ? e.key : '<' + e.key + '>') } catch (error) {} }, true); \
-    addEventListener('beforeinput', (e) => { try { (window.__e2eText = window.__e2eText || []).push(e.data == null ? '<' + e.inputType + '>' : e.data) } catch (error) {} }, true); \
+    addEventListener('keydown', (e) => { try { window.__e2eKeys.push(e.key.length === 1 ? e.key : '<' + e.key + '>') } catch (error) {} }, true); \
+    addEventListener('beforeinput', (e) => { try { window.__e2eText.push(e.data == null ? '<' + e.inputType + '>' : e.data) } catch (error) {} }, true); \
     const turn = (which) => { try { const f = (window.__e2eFocus = window.__e2eFocus || { gained: 0, lost: 0 }); f[which] += 1 } catch (error) {} }; \
     addEventListener('focus', () => turn('gained')); \
     addEventListener('blur', () => turn('lost')); \

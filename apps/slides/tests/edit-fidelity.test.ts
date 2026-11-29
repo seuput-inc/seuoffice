@@ -17,6 +17,7 @@ import {
   populateEditorDom,
   extractParagraphs,
   releaseEditorLayoutConstraints,
+  attachFragmentRelease,
   releaseFragmentsAtEdit,
   applySelectionParagraphFormat,
 } from '../src/renderer/TextEditOverlay'
@@ -140,6 +141,39 @@ describe('run fragmentation: layout fragments merge back into original runs by s
     expect(released.slice(1, 4)).toEqual([true, true, true])
     expect(released[0]).toBe(false)
     expect(released.slice(4).every((r) => !r)).toBe(true)
+  })
+
+  it('keeps layout fragments intact during IME composition and releases them on compositionend', () => {
+    const div = document.createElement('div')
+    document.body.appendChild(div)
+    try {
+      populateEditorDom(div, layout([{ runs: [{ text: 'Q3 Business Review' }] }]).lines)
+      const fragments = [...div.querySelectorAll<HTMLElement>('[data-layout-fragment]')]
+      const target = fragments[fragments.length - 1]!
+      expect(target.style.display).toBe('inline-block')
+      const caret = document.createRange()
+      caret.setStart(target.firstChild!, target.firstChild!.textContent!.length)
+      caret.collapse(true)
+      const sel = window.getSelection()!
+      sel.removeAllRanges()
+      sel.addRange(caret)
+
+      const detach = attachFragmentRelease(div)
+      try {
+        div.dispatchEvent(new InputEvent('beforeinput', { isComposing: true, bubbles: true }))
+        div.dispatchEvent(new InputEvent('input', { isComposing: true, bubbles: true }))
+        expect(target.style.display).toBe('inline-block')
+        expect(target.style.width).not.toBe('')
+
+        div.dispatchEvent(new CompositionEvent('compositionend', { data: '한', bubbles: true }))
+        expect(target.style.display).toBe('')
+        expect(target.style.width).toBe('')
+      } finally {
+        detach()
+      }
+    } finally {
+      div.remove()
+    }
   })
 
   it('CJK paragraph (laid out per character) is still a single run after commit', () => {

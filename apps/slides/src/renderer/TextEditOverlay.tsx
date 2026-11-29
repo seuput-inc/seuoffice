@@ -638,6 +638,31 @@ export function releaseFragmentsAtEdit(
   }
 }
 
+/**
+ * Attaches targeted layout-fragment release listeners to the contenteditable root,
+ * deferring fragment style mutations while an IME composition is active so WebView2/TSF
+ * does not abort composition mid-syllable.
+ */
+export function attachFragmentRelease(div: HTMLElement): () => void {
+  const onBeforeInput = (ev: InputEvent) => {
+    if (ev.isComposing) return
+    releaseFragmentsAtEdit(div, ev.getTargetRanges?.() ?? [])
+  }
+  const onInput = (ev: Event) => {
+    if ((ev as InputEvent).isComposing) return
+    releaseFragmentsAtEdit(div)
+  }
+  const onCompositionEnd = () => releaseFragmentsAtEdit(div)
+  div.addEventListener('beforeinput', onBeforeInput)
+  div.addEventListener('input', onInput)
+  div.addEventListener('compositionend', onCompositionEnd)
+  return () => {
+    div.removeEventListener('beforeinput', onBeforeInput)
+    div.removeEventListener('input', onInput)
+    div.removeEventListener('compositionend', onCompositionEnd)
+  }
+}
+
 /** The editor and read-only range measurement must lay out the same paragraph DOM. */
 export function slideTextLayout(node: ShapeRenderNode, scale: number) {
   const box = node.box
@@ -856,21 +881,12 @@ export function TextEditOverlay({
   }
 
   // Targeted layout release (native listeners: React's onBeforeInput synthetic event does
-  // not map to the real `beforeinput`). beforeinput sees the pre-mutation target ranges
-  // (Backspace at a fragment edge deletes into the neighbor); the input listener covers
-  // execCommand formatting (bold/font — width-changing, fires input without beforeinput).
+  // not map to the real `beforeinput`). Defer release during IME composition until
+  // compositionend so mutating fragment display/width never cancels an active syllable.
   useEffect(() => {
     const div = ref.current
     if (!div) return
-    const onBeforeInput = (ev: InputEvent) =>
-      releaseFragmentsAtEdit(div, ev.getTargetRanges?.() ?? [])
-    const onInput = () => releaseFragmentsAtEdit(div)
-    div.addEventListener('beforeinput', onBeforeInput)
-    div.addEventListener('input', onInput)
-    return () => {
-      div.removeEventListener('beforeinput', onBeforeInput)
-      div.removeEventListener('input', onInput)
-    }
+    return attachFragmentRelease(div)
   }, [])
 
   // While focus is parked on a keep-edit control the editor is already blurred, so its
