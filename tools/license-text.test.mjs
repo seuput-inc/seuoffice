@@ -14,55 +14,136 @@ function withTempDir(fn) {
   }
 }
 
-test('resolveCrateLicenseText reproduces alloc-stdlib BSD-3-Clause when tarball omits LICENSE', () => {
-  assert.equal(typeof licenseMod.resolveCrateLicenseText, 'function')
+test('resolveCrateLicenseText uses pinned verbatim upstream copyright/license for verified textless crates', () => {
   withTempDir((dir) => {
-    const text = licenseMod.resolveCrateLicenseText({
+    const alloc = licenseMod.resolveCrateLicenseText({
       name: 'alloc-stdlib',
       version: '0.3.0',
       license: 'BSD-3-Clause',
       spdx: 'BSD-3-Clause',
-      authors: ['Daniel Reiter Horn <danielrh@dropbox.com>'],
       dir,
     })
-    assert.ok(text, 'expected BSD-3-Clause fallback text for textless crate')
-    assert.match(text, /Daniel Reiter Horn <danielrh@dropbox\.com>/)
-    assert.match(text, /Redistribution and use in source and binary forms/)
-    assert.match(text, /Neither the name of the copyright holder/)
-  })
-})
+    assert.ok(alloc)
+    assert.match(alloc, /Copyright \(c\) 2016 Dropbox, Inc\./)
+    assert.match(alloc, /Redistribution and use in source and binary forms/)
 
-test('resolveCrateLicenseText resolves objc2 workspace crates and deduplicates identical texts', () => {
-  assert.equal(typeof licenseMod.resolveCrateLicenseText, 'function')
-  withTempDir((dir) => {
-    const a = licenseMod.resolveCrateLicenseText({
+    const webview = licenseMod.resolveCrateLicenseText({
+      name: 'webview2-com',
+      version: '0.39.1',
+      license: 'MIT',
+      spdx: 'MIT',
+      dir,
+    })
+    assert.ok(webview)
+    assert.match(webview, /Copyright \(c\) 2021 Bill Avery/)
+
+    const wuff = licenseMod.resolveCrateLicenseText({
+      name: 'wuff',
+      version: '0.2.10',
+      license: 'MIT',
+      spdx: 'MIT',
+      dir,
+    })
+    assert.ok(wuff)
+    assert.match(wuff, /Copyright \(c\) 2013-2017 by the WOFF2 Authors/)
+    assert.match(wuff, /Copyright \(c\) 2025 by Nico Burns/)
+
+    const objcA = licenseMod.resolveCrateLicenseText({
       name: 'objc2-core-foundation',
       version: '0.3.2',
       license: 'Zlib OR Apache-2.0 OR MIT',
       spdx: 'Zlib OR Apache-2.0 OR MIT',
-      authors: [],
       dir,
     })
-    const b = licenseMod.resolveCrateLicenseText({
+    const objcB = licenseMod.resolveCrateLicenseText({
       name: 'objc2-app-kit',
       version: '0.3.2',
       license: 'Zlib OR Apache-2.0 OR MIT',
       spdx: 'Zlib OR Apache-2.0 OR MIT',
-      authors: [],
       dir,
     })
-    assert.ok(a, 'expected permissive SPDX fallback text')
-    assert.equal(a, b, 'authorless workspace crates with identical SPDX should deduplicate')
+    assert.ok(objcA)
+    assert.equal(objcA, objcB, 'same upstream objc2 license text should deduplicate')
+    assert.match(objcA, /Mads Marquart/)
+    assert.match(objcA, /zlib License|This software is provided 'as-is'/)
+
+    // Every pinned override entry must resolve to a non-empty verbatim file.
+    for (const [key, entry] of Object.entries(licenseMod.VERIFIED_CRATE_OVERRIDES)) {
+      const [name, version] = key.split('@')
+      const resolved = licenseMod.resolveCrateLicenseText({
+        name,
+        version,
+        license: entry.spdx,
+        spdx: entry.spdx,
+        dir,
+      })
+      assert.ok(resolved && resolved.length >= 200, `${key} override must resolve to full text`)
+      assert.doesNotMatch(resolved, /Full legal code:/i, `${key} must not use abbreviated summary`)
+    }
+  })
+})
+
+test('resolveCrateLicenseText fails closed for unverified crates, version bumps, or SPDX mismatches', () => {
+  assert.equal(
+    'spdxLicenseText' in licenseMod,
+    false,
+    'generic SPDX template generator must not exist as a release fallback',
+  )
+  withTempDir((dir) => {
+    // Unverified crate with a permissive SPDX must fail closed (no generic template fallback).
+    assert.equal(
+      licenseMod.resolveCrateLicenseText({
+        name: 'unverified-mit-crate',
+        version: '1.2.3',
+        license: 'MIT',
+        spdx: 'MIT',
+        dir,
+      }),
+      null,
+    )
+    // Unverified version of a pinned crate must fail closed.
+    assert.equal(
+      licenseMod.resolveCrateLicenseText({
+        name: 'alloc-stdlib',
+        version: '0.4.0',
+        license: 'BSD-3-Clause',
+        spdx: 'BSD-3-Clause',
+        dir,
+      }),
+      null,
+    )
+    // SPDX mismatch on a pinned crate@version must fail closed.
+    assert.equal(
+      licenseMod.resolveCrateLicenseText({
+        name: 'alloc-stdlib',
+        version: '0.3.0',
+        license: 'MIT',
+        spdx: 'MIT',
+        dir,
+      }),
+      null,
+    )
+    // Missing directory must fail closed even for pinned crates.
+    assert.equal(
+      licenseMod.resolveCrateLicenseText({
+        name: 'alloc-stdlib',
+        version: '0.3.0',
+        license: 'BSD-3-Clause',
+        spdx: 'BSD-3-Clause',
+        dir: join(dir, 'missing'),
+      }),
+      null,
+    )
   })
 })
 
 test('resolveCrateLicenseText prefers verbatim license files and safe Cargo license_file paths', () => {
-  assert.equal(typeof licenseMod.resolveCrateLicenseText, 'function')
   withTempDir((dir) => {
     writeFileSync(join(dir, 'LICENSE-MIT'), 'Custom verbatim MIT notice\n')
     assert.equal(
       licenseMod.resolveCrateLicenseText({
-        name: 'custom-crate',
+        name: 'any-crate',
+        version: '0.1.0',
         license: 'MIT',
         dir,
       }),
@@ -76,6 +157,7 @@ test('resolveCrateLicenseText prefers verbatim license files and safe Cargo lice
     assert.equal(
       licenseMod.resolveCrateLicenseText({
         name: 'nested-crate',
+        version: '0.1.0',
         license: null,
         licenseFile: 'docs/LICENSE.txt',
         dir,
@@ -85,84 +167,14 @@ test('resolveCrateLicenseText prefers verbatim license files and safe Cargo lice
   })
 
   withTempDir((dir) => {
-    // Escaping path traversal must not read outside crate dir.
     assert.equal(
       licenseMod.resolveCrateLicenseText({
         name: 'escape-crate',
+        version: '0.1.0',
         license: null,
         licenseFile: '../../LICENSE',
         dir,
       }),
-      null,
-    )
-  })
-})
-
-test('resolveCrateLicenseText handles compound SPDX expressions and fails closed on non-permissive or missing dirs', () => {
-  assert.equal(typeof licenseMod.resolveCrateLicenseText, 'function')
-  withTempDir((dir) => {
-    const andUnicode = licenseMod.resolveCrateLicenseText({
-      name: 'unicode-ident',
-      license: '(MIT OR Apache-2.0) AND Unicode-3.0',
-      dir,
-    })
-    assert.ok(andUnicode)
-    assert.match(andUnicode, /UNICODE LICENSE V3/i)
-
-    const triLicensed = licenseMod.resolveCrateLicenseText({
-      name: 'r-efi',
-      license: 'MIT OR Apache-2.0 OR LGPL-2.1-or-later',
-      spdx: 'MIT (tri-licensed MIT/Apache-2.0/LGPL-2.1-or-later, used under MIT)',
-      dir,
-    })
-    assert.ok(triLicensed)
-    assert.match(triLicensed, /Permission is hereby granted, free of charge/)
-
-    const llvm = licenseMod.resolveCrateLicenseText({
-      name: 'wasi-like',
-      license: 'Apache-2.0 WITH LLVM-exception',
-      dir,
-    })
-    assert.ok(llvm)
-    assert.match(llvm, /Apache License/i)
-    assert.match(llvm, /LLVM Exceptions to the Apache 2\.0 License/i)
-
-    // Non-permissive, missing, or partially non-permissive AND expressions must fail closed.
-    assert.equal(
-      licenseMod.resolveCrateLicenseText({ name: 'gpl-crate', license: 'GPL-3.0-only', dir }),
-      null,
-    )
-    assert.equal(
-      licenseMod.resolveCrateLicenseText({ name: 'mpl-crate', license: 'MPL-2.0', dir }),
-      null,
-    )
-    assert.equal(
-      licenseMod.resolveCrateLicenseText({
-        name: 'mixed-and',
-        license: 'MIT AND GPL-3.0-only',
-        dir,
-      }),
-      null,
-    )
-    assert.equal(
-      licenseMod.resolveCrateLicenseText({
-        name: 'unknown-crate',
-        license: null,
-        spdx: 'see repository',
-        dir,
-      }),
-      null,
-    )
-    assert.equal(
-      licenseMod.resolveCrateLicenseText({
-        name: 'missing-dir',
-        license: 'MIT',
-        dir: join(dir, 'does-not-exist'),
-      }),
-      null,
-    )
-    assert.equal(
-      licenseMod.resolveCrateLicenseText({ name: 'null-dir', license: 'MIT', dir: null }),
       null,
     )
   })
