@@ -403,11 +403,14 @@ describe('the macOS print panel', () => {
     return rowsOf(rows)['docs-print-mac/printPanel']
   }
   const shown = { sheet: 'NSPrintPanelSheet', title: 'Print' }
+  const cancelled = { dialog: 'print', shown, answer: 'cancel' }
+  const button = { dialog: 'printClosed', via: 'cancelButton' }
+  const unprinted = { dialog: 'printDone', printed: false }
 
-  it('passes a panel that was attached and cancelled', async () => {
-    const row = await run([{ dialog: 'message' }, { dialog: 'print', shown, answer: 'cancel' }])
+  it('passes a panel that was attached and closed by its Cancel, the print unprinted', async () => {
+    const row = await run([{ dialog: 'message' }, cancelled, button, unprinted])
     expect(row.status).toBe('PASS')
-    expect(row.evidence).toMatch(/NSPrintPanelSheet "Print" shown and cancelled/)
+    expect(row.evidence).toMatch(/NSPrintPanelSheet "Print" shown, closed by its Cancel button/)
   })
 
   it('fails no panel, no sheet, an unfit answer, or no answer', async () => {
@@ -419,6 +422,15 @@ describe('the macOS print panel', () => {
     expect(unfit.evidence).toMatch(/did not fit/)
     const unanswered = await run([{ dialog: 'print', shown, answer: null, unanswered: true }])
     expect(unanswered.status).toBe('FAIL')
+  })
+
+  it('fails a forced close or a print that did not end cancelled', async () => {
+    const forced = await run([cancelled, { dialog: 'printClosed', via: 'endSheet' }, unprinted])
+    expect(forced.evidence).toMatch(/Cancel button did not close it: .*endSheet/)
+    expect((await run([cancelled, unprinted])).evidence).toMatch(/no printClosed/)
+    const printed = await run([cancelled, button, { dialog: 'printDone', printed: true }])
+    expect(printed.evidence).toMatch(/did not end cancelled/)
+    expect((await run([cancelled, button])).evidence).toMatch(/no printDone/)
   })
 })
 
