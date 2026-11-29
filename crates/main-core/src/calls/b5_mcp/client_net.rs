@@ -821,6 +821,10 @@ impl McpSecretCodec for NoSeal {
         false
     }
 
+    fn seals_here(&self) -> bool {
+        false
+    }
+
     fn seal(&self, _plain: &str) -> Result<String, CodecThrow> {
         Err(CodecThrow("cannot seal".to_owned()))
     }

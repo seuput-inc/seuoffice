@@ -602,6 +602,7 @@ interface CodecSpec {
 
 const codecOf = (s: CodecSpec): secrets.McpSecretCodec => ({
   canSeal: () => s.canSeal,
+  sealsHere: () => s.canSeal,
   seal: (plain) => {
     if (s.sealThrows || plain.includes('!throw')) throw new Error('seal failed')
     return `sealed:v1:${encodeURIComponent(plain)}`
@@ -718,6 +719,13 @@ const codecStorageCases: Case[] = [
   [storages.gnome, 'linux', 'canSeal'],
   [storages.basic, 'linux', 'canSeal'],
   [storages.none, 'linux', 'canSeal'],
+  [storages.win, 'win32', 'sealsHere'],
+  [storages.none, 'win32', 'sealsHere'],
+  [storages.win, 'darwin', 'sealsHere'],
+  [storages.none, 'darwin', 'sealsHere'],
+  [storages.gnome, 'linux', 'sealsHere'],
+  [storages.basic, 'linux', 'sealsHere'],
+  [storages.none, 'linux', 'sealsHere'],
   [storages.win, 'win32', 'seal', 'sk-1'],
   [storages.win, 'win32', 'seal', '\u{1F600} \u00e9'],
   [storages.win, 'darwin', 'seal', 'sk-1'],
@@ -2616,6 +2624,7 @@ export const group: Group = {
       )
       const op = str(a, 2)
       if (op === 'canSeal') return codec.canSeal()
+      if (op === 'sealsHere') return codec.sealsHere()
       return op === 'seal' ? codec.seal(str(a, 3)) : codec.open(str(a, 3))
     },
     cases: codecStorageCases,

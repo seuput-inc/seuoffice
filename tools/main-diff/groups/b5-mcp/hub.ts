@@ -91,6 +91,7 @@ const READY_PLAN = {
 
 const codec = {
   canSeal: () => true,
+  sealsHere: () => true,
   seal: (plain: string) => `sealed:v1:${encodeURIComponent(plain)}`,
   open: (sealed: string) =>
     sealed.startsWith('sealed:v1:') ? decodeURIComponent(sealed.slice(10)) : null,

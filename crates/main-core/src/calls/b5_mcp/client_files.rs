@@ -136,6 +136,10 @@ impl McpSecretCodec for FakeCodec {
         self.can_seal
     }
 
+    fn seals_here(&self) -> bool {
+        self.can_seal
+    }
+
     fn seal(&self, plain: &str) -> Result<String, CodecThrow> {
         if self.seal_throws || plain.contains("!throw") {
             return Err(CodecThrow("seal failed".to_owned()));
@@ -668,6 +672,9 @@ pub(super) fn call(name: &str, args: &[Value], cx: &mut Context) -> Option<Answe
             let op = str_arg(args, 2)?;
             if op == "canSeal" {
                 return out(JsonValue::Bool(codec.can_seal()));
+            }
+            if op == "sealsHere" {
+                return out(JsonValue::Bool(codec.seals_here()));
             }
             let value = str_arg(args, 3)?;
             if op == "seal" {

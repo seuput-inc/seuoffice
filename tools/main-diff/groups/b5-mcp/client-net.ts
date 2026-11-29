@@ -1202,6 +1202,7 @@ const storeFile = (...servers: unknown[]): string => JSON.stringify({ version: 1
 
 const noSeal: McpSecretCodec = {
   canSeal: () => false,
+  sealsHere: () => false,
   seal: () => {
     throw new Error('cannot seal')
   },
