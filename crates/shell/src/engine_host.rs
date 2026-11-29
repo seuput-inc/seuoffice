@@ -20,7 +20,7 @@ mod html;
 mod service;
 use service::{NativeService, ServiceProof};
 
-const LABEL: &str = "seuoffice-engine-host";
+pub(crate) const LABEL: &str = "seuoffice-engine-host";
 const HOST: &str = "engine-host";
 const WAIT: Duration = Duration::from_secs(120);
 type Reply = Result<Value, HostError>;

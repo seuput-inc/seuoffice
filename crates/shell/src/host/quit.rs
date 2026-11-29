@@ -255,20 +255,79 @@ pub(crate) fn request_quit(app: &AppHandle) {
     );
 }
 
-/// On the UI thread. Each window's close goes through its guard; with none left
-/// no window event will end the process, so the exit is asked for directly.
+/// Whether `label` belongs to a hidden internal service window rather than a user window.
+/// Service windows (such as `seuoffice-engine-host`) must stay alive while user windows run
+/// their unsaved-changes close guards, because editors like Sheets call the engine host while
+/// saving on quit.
+pub(crate) fn is_service_window(label: &str) -> bool {
+    label == crate::engine_host::LABEL || label.starts_with("seuoffice-html-convert-")
+}
+
+/// Whether destroying `destroyed_label` leaves no user window open among `labels`.
+fn last_user_window_closed<'a>(
+    labels: impl IntoIterator<Item = &'a str>,
+    destroyed_label: &str,
+) -> bool {
+    if is_service_window(destroyed_label) {
+        return false;
+    }
+    !labels
+        .into_iter()
+        .any(|label| label != destroyed_label && !is_service_window(label))
+}
+
+/// On the UI thread. Each user window's close goes through its guard while hidden
+/// service windows stay alive so editors can still call them when saving on quit.
+/// With no user window left, the exit is asked for directly.
 fn close_every_window(app: &AppHandle) {
-    let windows = app.windows();
+    let windows: Vec<_> = app
+        .windows()
+        .into_values()
+        .filter(|window| !is_service_window(window.label()))
+        .collect();
     if windows.is_empty() {
         app.exit(0);
         return;
     }
-    for window in windows.into_values() {
+    for window in windows {
         if let Err(error) = window.close() {
             eprintln!(
                 "[quit] window '{}' did not accept the close: {error}",
                 window.label()
             );
+        }
+    }
+}
+
+/// Called after any Tauri window is destroyed. Because hidden service windows stay alive
+/// through close guards, Tauri will not emit `ExitRequested` on its own when the last user
+/// window closes; request exit once no user window remains and the platform policy quits.
+pub(crate) fn on_window_destroyed(app: &AppHandle, destroyed_label: &str) {
+    let live = app.windows();
+    if !last_user_window_closed(live.keys().map(String::as_str), destroyed_label) {
+        return;
+    }
+    let should_exit = {
+        let state = STATE.lock().unwrap_or_else(|error| error.into_inner());
+        state.phase == Phase::Running
+            && last_window_quits(
+                state.explicit,
+                cfg!(target_os = "macos"),
+                crate::headless::is_headless(),
+                keeps_quick_look_in_tray(),
+            )
+    };
+    if should_exit {
+        let exit_app = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            for window in exit_app.windows().into_values() {
+                if is_service_window(window.label()) {
+                    let _ = window.close();
+                }
+            }
+            exit_app.exit(0);
+        }) {
+            eprintln!("[quit] cannot schedule exit after last user window closed: {error}");
         }
     }
 }
@@ -668,6 +727,36 @@ mod tests {
     fn a_quick_look_tray_keeps_the_app_after_the_last_window_until_a_quit_is_asked() {
         assert!(!last_window_quits(false, false, false, true));
         assert!(last_window_quits(true, false, false, true));
+    }
+
+    #[test]
+    fn service_windows_stay_open_during_close_guards_and_do_not_block_last_user_window_exit() {
+        use super::{is_service_window, last_user_window_closed};
+
+        assert!(is_service_window(crate::engine_host::LABEL));
+        assert!(is_service_window("seuoffice-html-convert-7"));
+        assert!(!is_service_window("main"));
+        assert!(!is_service_window("window-2"));
+
+        // Destroying a service window never counts as the last user window closing.
+        assert!(!last_user_window_closed(
+            [crate::engine_host::LABEL],
+            crate::engine_host::LABEL
+        ));
+        // Destroying the last user window triggers exit even while service windows remain.
+        assert!(last_user_window_closed(
+            [
+                "main",
+                crate::engine_host::LABEL,
+                "seuoffice-html-convert-1"
+            ],
+            "main"
+        ));
+        // Another user window still open must NOT trigger exit.
+        assert!(!last_user_window_closed(
+            ["main", "window-2", crate::engine_host::LABEL],
+            "main"
+        ));
     }
 
     // Frozen policy and the event-to-code mapping are in quit/Properties.md.
