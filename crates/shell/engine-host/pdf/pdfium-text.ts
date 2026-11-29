@@ -35,23 +35,39 @@ interface Pdfium {
 }
 
 let instance: Promise<Pdfium> | undefined
-let chain: Promise<unknown> = Promise.resolve()
+let chain: Promise<void> = Promise.resolve()
 
-async function pdfium(): Promise<Pdfium> {
-  instance ??= (async () => {
-    const response = await fetch(new URL('./pdfium.wasm', globalThis.location.href))
-    if (!response.ok) throw new Error(`Cannot load PDFium: ${response.status}`)
-    const initialize = init as unknown as (
-      overrides: object,
-    ) => Promise<{ pdfium: Pdfium } | Pdfium>
-    const wrapped = await initialize({
-      wasmBinary: await response.arrayBuffer(),
-      thisProgram: 'seuoffice-pdf',
+/** Serialize PDFium calls without retaining resolved payloads across idle parked workers. */
+function enqueue<T>(work: () => Promise<T>): Promise<T> {
+  const task = chain.then(work)
+  chain = task.then(
+    () => undefined,
+    () => undefined,
+  )
+  return task
+}
+
+function pdfium(): Promise<Pdfium> {
+  if (!instance) {
+    const pending = (async () => {
+      const response = await fetch(new URL('./pdfium.wasm', globalThis.location.href))
+      if (!response.ok) throw new Error(`Cannot load PDFium: ${response.status}`)
+      const initialize = init as unknown as (
+        overrides: object,
+      ) => Promise<{ pdfium: Pdfium } | Pdfium>
+      const wrapped = await initialize({
+        wasmBinary: await response.arrayBuffer(),
+        thisProgram: 'seuoffice-pdf',
+      })
+      const module = ('pdfium' in wrapped ? wrapped.pdfium : wrapped) as unknown as Pdfium
+      module._PDFiumExt_Init()
+      return module
+    })().catch((error) => {
+      if (instance === pending) instance = undefined
+      throw error
     })
-    const module = ('pdfium' in wrapped ? wrapped.pdfium : wrapped) as unknown as Pdfium
-    module._PDFiumExt_Init()
-    return module
-  })()
+    instance = pending
+  }
   return instance
 }
 
@@ -141,7 +157,7 @@ function metaText(m: Pdfium, doc: number, tag: string): string {
 }
 
 export function readPdfiumDocument(bytes: Uint8Array, options: PdfiumTextOptions = {}) {
-  const task = chain.then(async () => {
+  return enqueue(async () => {
     const m = await pdfium()
     const docPtr = m._malloc(bytes.length)
     m.HEAPU8.set(bytes, docPtr)
@@ -231,8 +247,6 @@ export function readPdfiumDocument(bytes: Uint8Array, options: PdfiumTextOptions
       m._free(docPtr)
     }
   })
-  chain = task.catch(() => undefined)
-  return task
 }
 
 export async function readPdfiumText(
@@ -247,7 +261,7 @@ export function pdfiumOpens(
   bytes: Uint8Array,
   password: string,
 ): Promise<'ok' | 'wrong-password' | 'unreadable'> {
-  const task = chain.then(async () => {
+  return enqueue(async () => {
     const m = await pdfium()
     const ptr = m._malloc(bytes.length)
     const pw = new TextEncoder().encode(`${password}\0`)
@@ -272,8 +286,6 @@ export function pdfiumOpens(
       m._free(ptr)
     }
   })
-  chain = task.catch(() => undefined)
-  return task
 }
 
 export function pageFingerprints(
@@ -281,7 +293,7 @@ export function pageFingerprints(
   password?: string,
   onProgress?: (done: number, total: number) => void,
 ): Promise<string[]> {
-  const task = chain.then(async () => {
+  return enqueue(async () => {
     const module = (await pdfium()) as unknown as PdfiumModule
     return withPdfDocument(
       module,
@@ -297,8 +309,6 @@ export function pageFingerprints(
       password,
     )
   })
-  chain = task.catch(() => undefined)
-  return task
 }
 
 export async function warmPdfium(): Promise<void> {
@@ -306,9 +316,18 @@ export async function warmPdfium(): Promise<void> {
 }
 
 export function withPdfium<T>(work: (module: unknown) => T | Promise<T>): Promise<T> {
-  const task = chain.then(async () => work(await pdfium()))
-  chain = task.catch(() => undefined)
-  return task
+  return enqueue(async () => work(await pdfium()))
+}
+
+/** Internal hooks for unit tests covering cache recovery and serialization-chain retention. */
+export const __pdfiumTest = {
+  reset(): void {
+    instance = undefined
+    chain = Promise.resolve()
+  },
+  chain(): Promise<void> {
+    return chain
+  },
 }
 
 export function blankPages(
