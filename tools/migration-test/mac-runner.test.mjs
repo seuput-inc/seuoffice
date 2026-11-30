@@ -1739,3 +1739,65 @@ echo "T2=$timeout_failed"
   assert.match(res.stdout, /^CLICK=125$/m)
   assert.match(res.stdout, /^T2=.+left processes running/m)
 })
+
+test('the old app relaunch answers the launch list the seeded recovery copy raises before waiting for the document, and fails closed when it cannot', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-launch-list-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fnUpdatePath = extractFunction(macRunner, 'update_path')
+  const run = (launchList) => {
+    const out = join(root, launchList.name)
+    mkdirSync(out, { recursive: true })
+    return runStrict(`
+out="${out}"
+here=/nonexistent
+port=9229
+default_ud=/nonexistent/ud
+to_receipt=/nonexistent/to-receipt.json
+unmodified_mode=true
+channel=latest
+to_version=0.13.0
+keychain_pw_file=/dev/null
+work_dir=/nonexistent/work
+result() { printf 'RESULT %s\\n' "$1"; }
+diagnose() { echo "DIAG $1"; }
+install_from() { :; }
+version() { echo 0.12.61; }
+stop_app() { :; }
+ensure_g6_keychain_pw() { :; }
+sleep() { :; }
+start_app() { echo START; }
+wait_docs_page() { echo WAIT_DOCS; }
+probe() { [ "$1" = update ] && { echo PROBE_UPDATE; exit 0; }; :; }
+run_bounded() { shift 2; "$@"; }
+node() {
+  case "$2" in
+    launch-list) echo LAUNCH_LIST >&2; ${launchList.body} ;;
+    *) : ;;
+  esac
+}
+${fnUpdatePath}
+update_path clean "$default_ud"
+`)
+  }
+
+  const answered = run({ name: 'answered', body: `echo '{"list":"answered"}'` })
+  assert.equal(answered.status, 0, answered.stderr + answered.stdout)
+  assert.match(answered.stdout, /RESULT \[clean\] old app launch list: \{"list":"answered"\}/)
+  const lines = answered.stdout.split('\n')
+  const secondStart = lines.lastIndexOf('START')
+  assert.ok(secondStart > lines.indexOf('RESULT [clean] seeded'), answered.stdout)
+  assert.ok(lines.indexOf('WAIT_DOCS') > secondStart, answered.stdout)
+  assert.match(answered.stdout, /PROBE_UPDATE/)
+
+  for (const body of ['return 1', 'return 124']) {
+    const failed = run({ name: `failed-${body.replace(' ', '-')}`, body })
+    assert.notEqual(failed.status, 0, `${body}: ${failed.stdout}`)
+    assert.match(failed.stdout, /DIAG clean-launch-list/)
+    assert.match(
+      failed.stdout,
+      /RESULT FAILED: \[clean\] the old app's crash-recovery launch list was not answered/,
+    )
+    assert.doesNotMatch(failed.stdout, /WAIT_DOCS|PROBE_UPDATE/)
+  }
+})
