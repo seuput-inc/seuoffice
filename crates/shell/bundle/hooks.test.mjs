@@ -911,6 +911,57 @@ function preinstallUpdateMode(parameters) {
   return vars.$UpdateMode === '1'
 }
 
+// NSIS_HOOK_PREINSTALL up to its check for a running app, over no Electron
+// install, with the app open when it starts. `answers` are the person's
+// buttons, in order; `closes` closes the app before that answer. The
+// template's CheckIfAppIsRunning (utils.nsh) asks with OK/Cancel only when
+// neither silent nor passive; otherwise it closes the app unasked
+// (RmForceShutdown).
+function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}) {
+  const vars = silent ? onInit(parameters) : installerStart(parameters).vars
+  const app = { open: true }
+  const events = []
+  const answer = () => {
+    const next = answers.shift()
+    if (next === undefined) throw new Error('asked more often than answered')
+    if (next.closes) app.open = false
+    return next.button
+  }
+  const stubs = {
+    SeuOfficeFindElectronInstall: (v) => {
+      v.$R9 = ''
+    },
+    SeuOfficeAppRunning: (v) => {
+      v.$R1 = app.open ? '1' : '0'
+    },
+    CheckIfAppIsRunning: (v) => {
+      if (!app.open) return undefined
+      if (silent || v.$PassiveMode === '1') {
+        events.push('closed unasked')
+        app.open = false
+        return undefined
+      }
+      events.push('asked by the template')
+      if (answer() !== 'IDOK') return 'quit'
+      events.push('closed after OK')
+      app.open = false
+      return undefined
+    },
+  }
+  const lines = macroBody('NSIS_HOOK_PREINSTALL')
+  const lastCheck = lines.findLastIndex((l) => l.includes('CheckIfAppIsRunning'))
+  const end = lines.findIndex((l, i) => i > lastCheck && l.trim() === '${EndIf}')
+  const result = runNsis(lines.slice(0, end + 1), vars, {
+    stubs,
+    silent,
+    messageBox: (text, flags) => {
+      events.push(`asked: ${flags}`)
+      return answer()
+    },
+  })
+  return { ...result, events, appOpen: app.open }
+}
+
 // Rust's std::env::args() on Windows (library/std/src/sys/args/windows.rs),
 // which the app reads its own arguments with.
 function windowsArgs(cmdline) {
@@ -1020,6 +1071,42 @@ test('hooks.nsh: an update started by the app shows no wizard page, a direct run
   assert.match(body, /!insertmacro MUI_GUIINIT_OUTERDIALOG ""/)
   assert.match(body, /Call "\$\{MUI_PAGE_FUNCTION_GUIINIT\}"/)
   assert.match(body, /Call "\$\{MUI_CUSTOMFUNCTION_GUIINIT\}"/)
+})
+
+test('hooks.nsh: an update finding the app open asks the person to close it and never closes it unasked', () => {
+  for (const parameters of ['--updated --force-run', '--updated /UPDATE --force-run']) {
+    // the person first leaves it open, then closes it: the update goes on
+    const closed = preinstallWithAppOpen(parameters, {
+      answers: [
+        { button: 'IDRETRY', closes: false },
+        { button: 'IDRETRY', closes: true },
+      ],
+    })
+    assert.equal(closed.quit, false, parameters)
+    assert.deepEqual(
+      closed.events,
+      ['asked: MB_ICONEXCLAMATION|MB_RETRYCANCEL', 'asked: MB_ICONEXCLAMATION|MB_RETRYCANCEL'],
+      parameters,
+    )
+
+    // Cancel: the update stops before writing anything, the app stays open
+    const kept = preinstallWithAppOpen(parameters, { answers: [{ button: 'IDCANCEL' }] })
+    assert.equal(kept.quit, true, parameters)
+    assert.equal(kept.errorLevel, 5, parameters)
+    assert.equal(kept.appOpen, true, parameters)
+    assert.ok(!kept.events.includes('closed unasked'), parameters)
+  }
+
+  // unchanged: a person running the installer gets the template's question,
+  // and /P and /S keep the template's own behaviour
+  assert.deepEqual(preinstallWithAppOpen('', { answers: [{ button: 'IDOK' }] }).events, [
+    'asked by the template',
+    'closed after OK',
+  ])
+  assert.deepEqual(preinstallWithAppOpen('/P').events, ['closed unasked'])
+  assert.deepEqual(preinstallWithAppOpen('/S --updated --force-run', { silent: true }).events, [
+    'closed unasked',
+  ])
 })
 
 test('hooks.nsh: an update never runs the uninstaller of an installed build of the same version before the folder is set aside', () => {
