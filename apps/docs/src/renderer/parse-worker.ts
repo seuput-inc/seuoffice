@@ -2,22 +2,38 @@ import { parseDocx } from '@seuoffice/docx-engine'
 import engineUrl from '@seuoffice/docx-engine/engine-url'
 import { initDocxEngine } from '@seuoffice/docx-engine/init'
 import { odtToDocx } from '@seuoffice/odt-engine'
-import type { ParseWorkerRequest, ParseWorkerResponse } from './parse-off-thread'
+import type { ParseWorkerInit, ParseWorkerRequest, ParseWorkerResponse } from './parse-off-thread'
 
 /** Worker entry: parse a .docx (or convert an .odt and parse its bridge docx) off the UI thread and hand the model back. */
 
 const post = (msg: ParseWorkerResponse, transfer: Transferable[] = []) =>
   (self as unknown as Worker).postMessage(msg, transfer)
 
-// this worker's own engine instance. Not a top-level await: the request is
-// posted as the worker starts, and a message that arrives while the module is
-// still evaluating finds no handler and is dropped
-const engineStarted = initDocxEngine(engineUrl)
+// Wait for the main thread's init message (carrying its already-compiled WebAssembly.Module)
+// before falling back to fetching and compiling engineUrl independently.
+let engineStarted: Promise<void> | null = null
 
-self.onmessage = async (e: MessageEvent<ParseWorkerRequest>) => {
+function startEngine(wasmModule?: WebAssembly.Module): Promise<void> {
+  if (!engineStarted) {
+    const init = wasmModule
+      ? initDocxEngine(wasmModule).catch(() => initDocxEngine(engineUrl))
+      : initDocxEngine(engineUrl)
+    engineStarted = init.catch((error) => {
+      engineStarted = null
+      throw error
+    })
+  }
+  return engineStarted
+}
+
+self.onmessage = async (e: MessageEvent<ParseWorkerInit | ParseWorkerRequest>) => {
+  if ('type' in e.data) {
+    void startEngine(e.data.wasmModule).catch(() => {})
+    return
+  }
   const { id, bytes, format } = e.data
   try {
-    await engineStarted
+    await startEngine()
     // an ODT converts to its bridge docx first; the caller kept its own copy
     const odt = format === 'odt' ? await odtToDocx(new Uint8Array(bytes)) : null
     const parsed = await parseDocx(odt ? odt.docxBytes : new Uint8Array(bytes))

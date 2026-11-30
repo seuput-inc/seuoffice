@@ -1,7 +1,13 @@
 import { parseDocx } from '@seuoffice/docx-engine'
+import { docxEngineModule } from '@seuoffice/docx-engine/init'
 import { odtToDocx, type BridgeMap, type ConversionReport } from '@seuoffice/odt-engine'
 
 type Parsed = Awaited<ReturnType<typeof parseDocx>>
+
+export interface ParseWorkerInit {
+  type: 'init'
+  wasmModule?: WebAssembly.Module
+}
 
 export interface ParseWorkerRequest {
   id: number
@@ -57,6 +63,25 @@ function getWorker(): Worker | null {
     for (const [id, resolve] of waiting) {
       resolve({ id, ok: false, error: 'parse worker failed', bytes: new ArrayBuffer(0) })
     }
+  }
+  // Share the main thread's already-compiled office_wasm module with the worker so
+  // WKWebView does not fetch and compile a second 27 MB Wasm binary inside the same
+  // WebContent process (which can trigger ContentProcessTerminated under memory pressure).
+  const wasmModule = docxEngineModule() ?? undefined
+  try {
+    if (wasmModule) {
+      try {
+        worker.postMessage({ type: 'init', wasmModule } satisfies ParseWorkerInit)
+      } catch {
+        worker.postMessage({ type: 'init' } satisfies ParseWorkerInit)
+      }
+    } else {
+      worker.postMessage({ type: 'init' } satisfies ParseWorkerInit)
+    }
+  } catch {
+    worker.terminate()
+    worker = null
+    return null
   }
   return worker
 }
