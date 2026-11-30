@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
@@ -112,7 +114,7 @@ test('win-desktop.ps1 stages large installers and feed copies outside $Out in a 
   assert.match(winDesktop, /\$errLogPath\s*=\s*Join-Path\s+\$Out\s+"feed-\$version\.err\.log"/)
 
   const finallyBlock = winDesktop.slice(winDesktop.lastIndexOf('} finally {'))
-  assert.match(finallyBlock, /Remove-Item\b[\s\S]*\$script:workDir/)
+  assert.match(finallyBlock, /Remove-PathVerified\s+\$script:workDir\b/)
 })
 
 test('win-desktop.ps1 leaves SEUOFFICE_USER_DATA unset in NoFeedRewrite mode so Tauri uses its real default WebView2 store', () => {
@@ -256,3 +258,302 @@ test('win-desktop.ps1 preflight and cleanup WebView2 target paths match g6-profi
   const finallyBlock = winDesktop.slice(winDesktop.lastIndexOf('} finally {'))
   assert.match(finallyBlock, /foreach\s*\(\s*\$webviewDir\s+in\s+\$script:webviewStatePaths\s*\)/)
 })
+
+// Behavior checks run the real functions from win-desktop.ps1 under PowerShell 7
+// (the runner shell). They are skipped where no pwsh is installed.
+const winDesktopPath = join(import.meta.dirname, 'win-desktop.ps1')
+const pwsh = process.env.PWSH || 'pwsh'
+const hasPwsh =
+  spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', '1'], {
+    encoding: 'utf8',
+  }).status === 0
+const needsPwsh = { skip: hasPwsh ? false : 'pwsh is not installed' }
+
+// Loads the named top-level functions (and optionally the body of the final
+// cleanup finally block as $finallyBlock) from win-desktop.ps1, then runs
+// `body`. The body prints one JSON line, which is returned parsed.
+function runPs(functions, body, extraEnv = {}) {
+  const prelude = String.raw`
+$ErrorActionPreference = 'Stop'
+$PSStyle.OutputRendering = 'PlainText'
+$tokens = $null; $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:WIN_DESKTOP, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) { throw "win-desktop.ps1 parse error: $($parseErrors[0].Message) at line $($parseErrors[0].Extent.StartLineNumber)" }
+foreach ($fnName in ($env:PS_FUNCS -split ',' | Where-Object { $_ })) {
+  $def = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
+  if (-not $def) { throw "win-desktop.ps1 has no function $fnName" }
+  . ([scriptblock]::Create($def.Extent.Text))
+}
+$lastTry = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Finally })[-1]
+$finallyText = $lastTry.Finally.Extent.Text
+$finallyBlock = [scriptblock]::Create($finallyText.Substring(1, $finallyText.Length - 2))
+function Fail($message) { throw "FAIL: $message" }
+`
+  const res = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', prelude + body], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      ...extraEnv,
+      WIN_DESKTOP: winDesktopPath,
+      PS_FUNCS: functions.join(','),
+      NODE_EXE: process.execPath,
+    },
+    timeout: 60000,
+  })
+  assert.equal(res.status, 0, `pwsh failed (${res.status}): ${res.stderr}\n${res.stdout}`)
+  const line = res.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1)
+  return JSON.parse(line)
+}
+
+test('win-desktop.ps1 parses without PowerShell syntax errors', needsPwsh, () => {
+  assert.deepEqual(runPs([], `@{ ok = $true } | ConvertTo-Json -Compress`), { ok: true })
+})
+
+test(
+  'Test-RunOnceCleared enumerates value names with errors propagated and fails closed on lookup errors, empty values, and leftovers (P0)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['Test-RunOnceCleared'],
+      String.raw`
+$script:names = @()
+$script:mode = 'ok'
+function Get-Item { [CmdletBinding()] param([string]$LiteralPath)
+  if ($script:mode -eq 'missing-key') { throw [System.Management.Automation.ItemNotFoundException]::new("Cannot find path $LiteralPath") }
+  if ($script:mode -eq 'denied') { throw [System.UnauthorizedAccessException]::new('Requested registry access is not allowed.') }
+  $key = [pscustomobject]@{ Name = $LiteralPath }
+  if ($script:mode -eq 'enum-error') {
+    $key | Add-Member ScriptMethod GetValueNames { throw [System.IO.IOException]::new('Illegal operation attempted on a registry key that has been marked for deletion.') }
+  } else {
+    $key | Add-Member ScriptMethod GetValueNames { $script:names }
+  }
+  return $key
+}
+function Get-ItemProperty { throw 'must enumerate value names instead of Get-ItemProperty' }
+$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+$n = 'SeuOfficeRestorePrevious'
+$cases = [ordered]@{}
+$script:names = @('OneDrive'); $cases.absent = Test-RunOnceCleared $k $n
+$script:names = @('OneDrive', 'SeuOfficeRestorePrevious'); $cases.leftover = Test-RunOnceCleared $k $n
+# an empty REG_SZ still exists as a value name
+$script:names = @('seuofficerestoreprevious'); $cases.emptyOrCase = Test-RunOnceCleared $k $n
+$script:mode = 'denied'; $cases.denied = Test-RunOnceCleared $k $n
+$script:mode = 'missing-key'; $cases.missingKey = Test-RunOnceCleared $k $n
+$script:mode = 'enum-error'; $cases.enumError = Test-RunOnceCleared $k $n
+$cases | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.equal(out.absent.cleared, true)
+    assert.equal(out.absent.error ?? null, null)
+    for (const name of ['leftover', 'emptyOrCase', 'denied', 'missingKey', 'enumError']) {
+      assert.equal(out[name].cleared, false, `${name} must be recorded as not cleared`)
+    }
+    assert.match(out.denied.error, /registry access/)
+    assert.match(out.enumError.error, /marked for deletion/)
+
+    // The kill-installer branch must record runOnceCleared from Test-RunOnceCleared,
+    // never from a SilentlyContinue property read that turns errors into "absent".
+    const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
+    const killEnd = winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart)
+    const killBody = winDesktop.slice(killStart, killEnd)
+    const afterRestore = killBody.slice(killBody.indexOf('$parsedRunOnce.Executable'))
+    assert.match(afterRestore, /Test-RunOnceCleared\s+\$runOnce\s+'SeuOfficeRestorePrevious'/)
+    assert.match(
+      afterRestore,
+      /\$recovery\.runOnceCleared\s*=\s*\(\$runOnceCheck\.cleared\s+-eq\s+\$true\)/,
+    )
+    assert.doesNotMatch(afterRestore, /Get-ItemProperty\b[^\n]*SilentlyContinue/)
+  },
+)
+
+test(
+  'Wait-ProcessExitBounded kills the whole process tree on timeout and fails; no unbounded process waits remain (P1)',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-tree-'))
+    try {
+      const out = runPs(
+        ['Stop-ProcessTree', 'Wait-ProcessExitBounded'],
+        String.raw`
+$pidFile = Join-Path $env:TREE_DIR 'child.pid'
+$parentJs = Join-Path $env:TREE_DIR 'parent.cjs'
+Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});require('fs').writeFileSync(process.argv[2],String(c.pid));setTimeout(()=>{},60000)"
+$parent = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($parentJs, $pidFile) -PassThru -NoNewWindow
+$null = $parent.Handle
+for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath $pidFile); $i++) { Start-Sleep -Milliseconds 100 }
+$childPid = [int](Get-Content -Raw -LiteralPath $pidFile)
+$failure = $null
+try { Wait-ProcessExitBounded $parent 500 'stuck recovery command' } catch { $failure = $_.Exception.Message }
+$childAlive = $true
+for ($i = 0; $i -lt 50; $i++) {
+  if (-not (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) { $childAlive = $false; break }
+  Start-Sleep -Milliseconds 100
+}
+if ($childAlive) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+$quickJs = Join-Path $env:TREE_DIR 'quick.cjs'
+Set-Content -LiteralPath $quickJs -Value 'process.exit(7)'
+$quick = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($quickJs) -PassThru -NoNewWindow
+$null = $quick.Handle
+Wait-ProcessExitBounded $quick 30000 'quick command'
+@{ failure = $failure; parentExited = $parent.HasExited; childAlive = $childAlive; quickExit = $quick.ExitCode } | ConvertTo-Json -Compress
+`,
+        { TREE_DIR: dir },
+      )
+      assert.match(out.failure, /timed out after 500ms/)
+      assert.match(out.failure, /stuck recovery command/)
+      assert.match(out.failure, /process tree/)
+      assert.equal(out.parentExited, true)
+      assert.equal(out.childAlive, false, 'grandchild must be terminated with the tree')
+      assert.equal(out.quickExit, 7)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    assert.doesNotMatch(
+      winDesktop,
+      /\.WaitForExit\(\s*\)/,
+      'every WaitForExit needs a finite timeout',
+    )
+    assert.doesNotMatch(
+      winDesktop,
+      /Start-Process\b[^\n]*\s-Wait\b/,
+      'Start-Process -Wait has no deadline',
+    )
+    const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
+    const killBody = winDesktop.slice(killStart)
+    assert.match(killBody, /Wait-ProcessExitBounded\s+\$restoreProc\s+\d+/)
+    assert.match(winDesktop, /Wait-ProcessExitBounded\s+\$p\s+\d+\s+'install/)
+    const boundedStart = winDesktop.indexOf('function Invoke-BoundedProcess')
+    const boundedBody = winDesktop.slice(boundedStart, winDesktop.indexOf('\n}\n', boundedStart))
+    assert.match(boundedBody, /Stop-ProcessTree\s+\$proc/)
+    assert.doesNotMatch(boundedBody, /try \{ \$proc\.Kill\(\) \} catch \{ \}/)
+  },
+)
+
+test(
+  'Remove-PathVerified re-checks absence after delete and fails closed on delete errors, silent leftovers, and lookup errors (P1)',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-rm-'))
+    try {
+      const out = runPs(
+        ['Assert-PathAbsent', 'Remove-PathVerified'],
+        String.raw`
+$root = $env:RM_DIR
+$cases = [ordered]@{}
+function Try-Case([scriptblock]$sb) { try { & $sb; return 'ok' } catch { return "error: $($_.Exception.Message)" } }
+$tree = Join-Path $root 'secrets'
+New-Item -ItemType Directory -Force -Path (Join-Path $tree 'proxy-tls') | Out-Null
+Set-Content -LiteralPath (Join-Path $tree 'proxy-tls/ca.key') -Value 'k'
+$cases.removed = Try-Case { Remove-PathVerified $tree 'secrets' }
+$cases.removedGone = -not (Test-Path -LiteralPath $tree)
+$cases.missing = Try-Case { Remove-PathVerified (Join-Path $root 'never') 'secrets' }
+
+# Remove-Item reports success but the item is still there.
+$stuck = Join-Path $root 'stuck'
+New-Item -ItemType Directory -Force -Path $stuck | Out-Null
+function Remove-Item { [CmdletBinding()] param([string]$LiteralPath, [switch]$Recurse, [switch]$Force) }
+$cases.silentLeftover = Try-Case { Remove-PathVerified $stuck 'WebView2 state' }
+Microsoft.PowerShell.Management\Remove-Item Function:\Remove-Item
+
+# Remove-Item itself fails.
+function Remove-Item { [CmdletBinding()] param([string]$LiteralPath, [switch]$Recurse, [switch]$Force) throw [System.IO.IOException]::new('The process cannot access the file because it is being used by another process.') }
+$cases.deleteError = Try-Case { Remove-PathVerified $stuck 'WebView2 state' }
+Microsoft.PowerShell.Management\Remove-Item Function:\Remove-Item
+
+# The absence check itself cannot read the path.
+function Get-Item { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force) throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') }
+$cases.lookupError = Try-Case { Assert-PathAbsent (Join-Path $root 'never') 'secrets' }
+Microsoft.PowerShell.Management\Remove-Item Function:\Get-Item
+$cases | ConvertTo-Json -Compress
+`,
+        { RM_DIR: dir },
+      )
+      assert.equal(out.removed, 'ok')
+      assert.equal(out.removedGone, true)
+      assert.equal(out.missing, 'ok')
+      assert.match(out.silentLeftover, /^error: .*still present/)
+      assert.match(out.deleteError, /^error: .*being used by another process/)
+      assert.match(out.lookupError, /^error: .*denied/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // No cleanup may swallow delete errors.
+    assert.doesNotMatch(winDesktop, /Remove-Item\b[^\n]*-Recurse[^\n]*SilentlyContinue/)
+    const finallyBlock = winDesktop.slice(winDesktop.lastIndexOf('} finally {'))
+    assert.match(finallyBlock, /Remove-PathVerified\s+\$script:secretsDir\b/)
+    assert.match(finallyBlock, /Remove-PathVerified\s+\$script:workDir\b/)
+    assert.match(finallyBlock, /Remove-PathVerified\s+\$webviewDir\b/)
+  },
+)
+
+test(
+  'final cleanup fails closed: WebView2/secrets cleanup errors and result.json save errors make the run fail (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      [],
+      String.raw`
+function RestoreIfeo { }
+function StopApp { }
+function CleanupProxyTls { }
+$held = $null
+$script:feed = $null
+$script:workDir = '/work'
+$script:secretsDir = '/secrets'
+$script:webviewStatePaths = @('/wv-a', '/wv-b', '/wv-c')
+function Run-Finally([string[]]$failPaths, [bool]$saveFails, [bool]$noFeedRewrite) {
+  $script:NoFeedRewrite = $noFeedRewrite
+  $script:result = [ordered]@{ passed = $true }
+  $script:attempted = [System.Collections.Generic.List[string]]::new()
+  $script:saved = 0
+  $script:failPaths = $failPaths
+  $script:saveFails = $saveFails
+  function Remove-PathVerified([string]$path, [string]$label) {
+    $script:attempted.Add($path)
+    if ($script:failPaths -contains $path) { throw "$label still present at $path" }
+  }
+  function Save { if ($script:saveFails) { throw 'disk full while writing result.json' }; $script:saved++ }
+  $NoFeedRewrite = $noFeedRewrite
+  $thrown = $null
+  try { . $finallyBlock } catch { $thrown = $_.Exception.Message }
+  return [ordered]@{
+    thrown = $thrown; passed = $script:result.passed; saved = $script:saved
+    attempted = @($script:attempted); caCleanupFailed = [bool]$script:result['caCleanupFailed']
+    cleanupErrors = @($script:result['cleanupErrors'])
+  }
+}
+$cases = [ordered]@{}
+$cases.clean = Run-Finally @() $false $true
+$cases.webview = Run-Finally @('/wv-a') $false $true
+$cases.secrets = Run-Finally @('/secrets') $false $true
+$cases.save = Run-Finally @() $true $true
+$cases | ConvertTo-Json -Compress -Depth 5
+`,
+    )
+    assert.equal(out.clean.thrown, null)
+    assert.equal(out.clean.passed, true)
+    assert.equal(out.clean.saved, 1)
+    assert.deepEqual([...out.clean.attempted].sort(), [
+      '/secrets',
+      '/work',
+      '/wv-a',
+      '/wv-b',
+      '/wv-c',
+    ])
+
+    // One WebView2 path failing must not skip the others, and the run must not pass.
+    assert.match(out.webview.thrown, /wv-a/)
+    assert.equal(out.webview.passed, false)
+    assert.ok(out.webview.attempted.includes('/wv-b') && out.webview.attempted.includes('/wv-c'))
+    assert.equal(out.webview.saved, 1, 'the failure must still be written to result.json')
+
+    assert.match(out.secrets.thrown, /secrets/)
+    assert.equal(out.secrets.passed, false)
+    assert.equal(out.secrets.caCleanupFailed, false, 'secrets cleanup is not a CA cleanup failure')
+
+    // A result.json that could not be written must end the run non-zero.
+    assert.match(out.save.thrown ?? '', /result\.json|disk full/)
+  },
+)

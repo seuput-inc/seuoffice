@@ -76,7 +76,10 @@ function Step($name, $data) {
   Write-Host "== $name"
 }
 function Save {
-  $script:result | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $Out 'result.json')
+  $path = Join-Path $Out 'result.json'
+  $script:result | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+  # read it back: evidence that cannot be parsed is not evidence
+  $null = Get-Content -Raw -LiteralPath $path -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
 }
 function Fail($message) {
   $script:result.failure = $message
@@ -143,6 +146,42 @@ $script:proxyCaThumbprint = $null
 $script:proxyServerCert = $null
 $script:proxyServerKey = $null
 
+# Kill a process and every process it started, then confirm the root is gone.
+function Stop-ProcessTree([System.Diagnostics.Process]$proc) {
+  if (-not $proc.HasExited) { $proc.Kill($true) }
+  if (-not $proc.WaitForExit(15000)) {
+    throw "process $($proc.Id) is still running after the process tree was killed"
+  }
+}
+
+# Wait with a deadline. On timeout the whole process tree is killed and the
+# run fails, so a hung child can never stall the job until the runner limit.
+function Wait-ProcessExitBounded([System.Diagnostics.Process]$proc, [int]$timeoutMs, [string]$label) {
+  if ($proc.WaitForExit($timeoutMs)) { return }
+  $killed = 'process tree killed'
+  try { Stop-ProcessTree $proc } catch { $killed = "process tree kill failed: $($_.Exception.Message)" }
+  Fail "timed out after ${timeoutMs}ms waiting for $label ($killed)"
+}
+
+# Absent means the provider reports the path as not found. Any other lookup
+# error is raised, so an unreadable leftover never counts as removed.
+function Assert-PathAbsent([string]$path, [string]$label) {
+  try {
+    $null = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    return
+  }
+  throw "$label still present at $path"
+}
+
+function Remove-PathVerified([string]$path, [string]$label) {
+  if (-not $path) { return }
+  if (Test-Path -LiteralPath $path) {
+    Remove-Item -Recurse -Force -LiteralPath $path -ErrorAction Stop
+  }
+  Assert-PathAbsent $path $label
+}
+
 function Invoke-BoundedProcess([string]$filePath, [string[]]$arguments, [int]$timeoutMs, [string]$label) {
   $psi = [System.Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = $filePath
@@ -167,8 +206,9 @@ function Invoke-BoundedProcess([string]$filePath, [string[]]$arguments, [int]$ti
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
     if (-not $proc.WaitForExit($timeoutMs)) {
-      try { $proc.Kill() } catch { }
-      Fail "timed out after ${timeoutMs}ms while trying to $label"
+      $killed = 'process tree killed'
+      try { Stop-ProcessTree $proc } catch { $killed = "process tree kill failed: $($_.Exception.Message)" }
+      Fail "timed out after ${timeoutMs}ms while trying to $label ($killed)"
     }
     $stderr = $errTask.GetAwaiter().GetResult()
     $null = $outTask.GetAwaiter().GetResult()
@@ -234,22 +274,18 @@ function EnsureProxyTls {
   $script:proxyServerKey = $srvKey
 }
 
+# The proxy TLS keys in $script:secretsDir are removed by the final cleanup
+# on their own, so a failure there is not reported as a CA cleanup failure.
 function CleanupProxyTls {
-  try {
-    if ($script:proxyCaThumbprint) {
-      $certPath = "Cert:\LocalMachine\Root\$($script:proxyCaThumbprint)"
-      if (Test-Path -LiteralPath $certPath) {
-        Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
-      }
-      if (Test-Path -LiteralPath $certPath) {
-        throw "ephemeral proxy CA still present in $certPath after removal"
-      }
-      $script:proxyCaThumbprint = $null
+  if ($script:proxyCaThumbprint) {
+    $certPath = "Cert:\LocalMachine\Root\$($script:proxyCaThumbprint)"
+    if (Test-Path -LiteralPath $certPath) {
+      Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
     }
-  } finally {
-    if ($script:secretsDir -and (Test-Path -LiteralPath $script:secretsDir)) {
-      Remove-Item -Recurse -Force -LiteralPath $script:secretsDir -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $certPath) {
+      throw "ephemeral proxy CA still present in $certPath after removal"
     }
+    $script:proxyCaThumbprint = $null
   }
 }
 
@@ -560,6 +596,21 @@ function RestoreIfeo {
   $script:ifeoOwned = $false
 }
 
+# Enumerates the key's value names, so an empty value still counts as present,
+# and any lookup or enumeration error is reported as not cleared.
+function Test-RunOnceCleared([string]$keyPath, [string]$valueName) {
+  try {
+    $key = Get-Item -LiteralPath $keyPath -ErrorAction Stop
+    $names = @($key.GetValueNames())
+  } catch {
+    return [ordered]@{ cleared = $false; error = "cannot enumerate ${keyPath}: $($_.Exception.Message)" }
+  }
+  if ($names -icontains $valueName) {
+    return [ordered]@{ cleared = $false; error = $null }
+  }
+  return [ordered]@{ cleared = $true; error = $null }
+}
+
 function Resolve-RunOnceCommand([string]$command, [string]$expectedScript) {
   if ([string]::IsNullOrWhiteSpace($command)) {
     Fail 'RunOnce recovery command is empty'
@@ -632,7 +683,8 @@ try {
   }
   if (-not $fromExe) { Fail "no Windows installer for channel $Channel in release $From" }
   $p = Start-Process -FilePath $fromExe.FullName -ArgumentList '/S', '/currentuser' -PassThru
-  $p.WaitForExit()
+  $null = $p.Handle
+  Wait-ProcessExitBounded $p 600000 'install of the origin Electron build'
   $fromVersion = ExeVersion
   Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion }
 
@@ -806,12 +858,14 @@ process.exit(1)
       uninstallKeyRestored = $false
     }
     Remove-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction Stop
-    $restoreProc = Start-Process -FilePath $parsedRunOnce.Executable -ArgumentList $parsedRunOnce.Arguments -Wait -PassThru -NoNewWindow
+    $restoreProc = Start-Process -FilePath $parsedRunOnce.Executable -ArgumentList $parsedRunOnce.Arguments -PassThru -NoNewWindow
+    $null = $restoreProc.Handle
+    Wait-ProcessExitBounded $restoreProc 300000 'the registered RunOnce recovery command'
     $recovery.exit = $restoreProc.ExitCode
     $recovery.runOnceExitCode = $restoreProc.ExitCode
-    $afterProp = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
-    $hasAfterRunOnce = ($null -ne $afterProp -and $null -ne $afterProp.PSObject.Properties['SeuOfficeRestorePrevious'] -and [string]$afterProp.SeuOfficeRestorePrevious)
-    $recovery.runOnceCleared = (-not $hasAfterRunOnce)
+    $runOnceCheck = Test-RunOnceCleared $runOnce 'SeuOfficeRestorePrevious'
+    $recovery.runOnceCleared = ($runOnceCheck.cleared -eq $true)
+    $recovery.runOnceQueryError = $runOnceCheck.error
     $recovery.scriptLeft = Test-Path -LiteralPath $parsedRunOnce.Script
     $recovery.previousLeft = Test-Path -LiteralPath "$(InstallDir).previous"
     $recovery.previousAppRestored = ((ExeVersion) -eq $fromVersion)
@@ -1035,17 +1089,23 @@ process.exit(1)
     $cleanupErrors.Add("CleanupProxyTls: $($_.Exception.Message)")
   }
   try {
-    if ($script:workDir -and (Test-Path -LiteralPath $script:workDir)) {
-      Remove-Item -Recurse -Force -LiteralPath $script:workDir -ErrorAction Stop
-    }
+    Remove-PathVerified $script:secretsDir 'proxy TLS secrets'
+  } catch {
+    $cleanupErrors.Add("RemoveSecretsDir: $($_.Exception.Message)")
+  }
+  try {
+    Remove-PathVerified $script:workDir 'staged installers'
   } catch {
     $cleanupErrors.Add("RemoveWorkDir: $($_.Exception.Message)")
   }
   try {
     if ($NoFeedRewrite) {
+      # every path is tried even when an earlier one fails
       foreach ($webviewDir in $script:webviewStatePaths) {
-        if (Test-Path -LiteralPath $webviewDir) {
-          Remove-Item -Recurse -Force -LiteralPath $webviewDir -ErrorAction SilentlyContinue
+        try {
+          Remove-PathVerified $webviewDir 'Tauri WebView2 state'
+        } catch {
+          $cleanupErrors.Add("RemoveWebViewState: $($_.Exception.Message)")
         }
       }
     }
@@ -1062,7 +1122,7 @@ process.exit(1)
   try {
     Save
   } catch {
-    Write-Warning "failed to save result.json: $($_.Exception.Message)"
+    $cleanupErrors.Add("SaveResult: failed to save result.json: $($_.Exception.Message)")
   }
   if ($cleanupErrors.Count -gt 0) {
     throw "cleanup failed: $($cleanupErrors -join '; ')"
