@@ -356,17 +356,18 @@ cleanup_proxy_tls() {
   local timeout=${CLEANUP_PROXY_TLS_TIMEOUT:-15}
   local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
   local remove_rc=0
-  if [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
-    # Bound removal both inside sudo (root kills the whole security tree) and
-    # outside via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
-    run_with_timeout "$timeout" sudo -n /bin/sh -c "$bounded_group_sh" _ "$inner_timeout" /bin/sh -c '
-      rc=0
-      security remove-trusted-cert -d "$1" || rc=$?
-      if [ -n "$2" ]; then
-        security delete-certificate -Z "$2" /Library/Keychains/System.keychain || true
-      fi
-      exit "$rc"
-    ' _ "$proxy_ca" "${proxy_ca_sha1:-}" >/dev/null 2>&1 </dev/null || remove_rc=$?
+  if [ -n "${proxy_ca_sha1:-}" ]; then
+    # Delete the certificate by its SHA-1 as root. `security remove-trusted-cert
+    # -d` is not used: on hosted runners it raises a SecurityAgent prompt even
+    # as root, never returns and leaves the certificate (run 46421341090). With
+    # the certificate gone the admin domain reports no trust settings for it;
+    # the inert record keyed by its SHA-1 cannot be removed without that prompt
+    # and nothing can match it once the certificate and its key are deleted.
+    # Bounded both inside sudo (root kills the whole security tree) and outside
+    # via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
+    run_with_timeout "$timeout" sudo -n /bin/sh -c "$bounded_group_sh" _ "$inner_timeout" \
+      security delete-certificate -Z "$proxy_ca_sha1" /Library/Keychains/System.keychain \
+      >/dev/null 2>&1 </dev/null || remove_rc=$?
   else
     remove_rc=1
   fi
@@ -1182,8 +1183,18 @@ update_path() {
   fi
   result "[$mode] seeded"
 
-  # the document open again, the way a person has it when the update comes
+  # the document open again, the way a person has it when the update comes.
+  # The undecided recovery copy seeded above makes the old app ask about it
+  # first ("Documents with unsaved content") and hold the document until the
+  # list is answered; a person answers "Decide later" (launch-list.mjs).
   start_app "$doc"
+  if ! run_bounded "old app launch list" "${LAUNCH_LIST_TIMEOUT:-120}" \
+    node "$here/probe.mjs" launch-list --port "$port" --timeout 90 >"$out/launch-list-$mode.json"; then
+    diagnose "$mode-launch-list"
+    result "FAILED: [$mode] the old app's crash-recovery launch list was not answered: $(cat "$out/launch-list-$mode.json" 2>/dev/null)"
+    exit 1
+  fi
+  result "[$mode] old app launch list: $(cat "$out/launch-list-$mode.json")"
   wait_docs_page || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   sleep 5
   if [ "$mode" = unsaved ]; then
