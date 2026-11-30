@@ -3,7 +3,9 @@
 ;
 ; 1. Take over the Electron build's per-user install, the way electron-updater
 ;    starts this installer after "Restart & Install":
-;      SeuOffice-Setup-<v>.exe --updated /S --force-run
+;      SeuOffice-Setup-<v>.exe --updated --force-run
+;    (/S added only for a silent update, apps/shell/src/main/updater.ts). An
+;    update shows only its progress page (.onGUIInit below).
 ;    The Electron install is the HKCU Uninstall key whose DisplayName starts
 ;    with the product name and that is not Tauri's own (Uninstall\SeuOffice);
 ;    its folder is HKCU\Software\<that key>\InstallLocation. This installs into
@@ -67,6 +69,220 @@ Var SeuOfficePrevious
 Var SeuOfficeHadUninstall
 Var SeuOfficeAttempt
 
+; ---- an update shows only its progress ----
+
+Var SeuOfficeUpdated
+Var SeuOfficePagesUpdateMode
+
+; Whether the installer's arguments hold ARG as a whole argument, matched with
+; case, as the app compares its own (std::env::args() == "--updated"): split
+; by Windows' rules as Rust's std reads them (CommandLineToArgvW): the program
+; name ends at a space or tab outside quotes; then spaces and tabs outside
+; quotes separate arguments, a quote opens or closes a quoted part, two quotes
+; inside one are a literal quote, and backslashes before a quote are halved,
+; an odd one escaping the quote. ${GetOptions} would also take "--updatedX".
+; OUT is 1 or 0 and must not be one of $R0-$R6, which this keeps.
+!macro SeuOfficeHasArg ARG OUT
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  Push $R6
+  ; $R0 the command line, $R1 the position, $R2 the argument so far, $R3 the
+  ; answer, $R4 the character, $R5 a count, $R6 1 inside quotes
+  StrCpy $R0 $CMDLINE
+  StrCpy $R1 0
+  StrCpy $R2 ""
+  StrCpy $R3 0
+  StrCpy $R6 0
+  ${Do}
+    StrCpy $R4 $R0 1 $R1
+    ${If} $R4 == ""
+      ${Break}
+    ${ElseIf} $R4 == '"'
+      IntOp $R6 1 - $R6
+    ${ElseIf} $R6 = 0
+      ${If} $R4 == " "
+      ${OrIf} $R4 == "$\t"
+        ${Break}
+      ${EndIf}
+    ${EndIf}
+    IntOp $R1 $R1 + 1
+  ${Loop}
+  StrCpy $R6 0
+  ${Do}
+    StrCpy $R4 $R0 1 $R1
+    IntOp $R1 $R1 + 1
+    StrCpy $R5 0
+    ${If} $R6 = 0
+      ${If} $R4 == " "
+      ${OrIf} $R4 == "$\t"
+        StrCpy $R5 1
+      ${EndIf}
+    ${EndIf}
+    ${If} $R4 == ""
+      ${Break}
+    ${ElseIf} $R5 = 1
+      ${If} $R2 S== "${ARG}"
+        StrCpy $R3 1
+      ${EndIf}
+      StrCpy $R2 ""
+    ${ElseIf} $R4 == "\"
+      ${Do}
+        IntOp $R5 $R5 + 1
+        StrCpy $R4 $R0 1 $R1
+        ${If} $R4 != "\"
+          ${Break}
+        ${EndIf}
+        IntOp $R1 $R1 + 1
+      ${Loop}
+      ${If} $R4 == '"'
+        IntOp $R4 $R5 % 2
+        IntOp $R5 $R5 / 2
+      ${Else}
+        StrCpy $R4 0
+      ${EndIf}
+      ${Do}
+        ${If} $R5 = 0
+          ${Break}
+        ${EndIf}
+        StrCpy $R2 "$R2\"
+        IntOp $R5 $R5 - 1
+      ${Loop}
+      ${If} $R4 = 1
+        StrCpy $R2 '$R2"'
+        IntOp $R1 $R1 + 1
+      ${EndIf}
+    ${ElseIf} $R4 == '"'
+      ${If} $R6 = 1
+        StrCpy $R4 $R0 1 $R1
+        ${If} $R4 == '"'
+          StrCpy $R2 '$R2"'
+          IntOp $R1 $R1 + 1
+        ${Else}
+          StrCpy $R6 0
+        ${EndIf}
+      ${Else}
+        StrCpy $R6 1
+      ${EndIf}
+    ${Else}
+      StrCpy $R2 "$R2$R4"
+    ${EndIf}
+  ${Loop}
+  ${If} $R2 S== "${ARG}"
+    StrCpy $R3 1
+  ${EndIf}
+  StrCpy ${OUT} $R3
+  Pop $R6
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+!macroend
+
+; electron-updater starts this installer with --updated and, for an update in
+; a window, without /P or /S ("--updated --force-run"); the CEF build's own
+; updater adds /UPDATE (crates/shell/src/host/update/feed.rs). Tauri's template
+; skips its pages only for /P, which its .onInit reads, so such an update
+; stopped on the welcome page waiting for a click and the app never came back.
+; The Electron build's installer showed only the progress page for an update
+; and then reopened the app (customInstallMode, customFinishPage in
+; apps/shell/build/installer.nsh); Tauri's passive mode is that.
+;
+; A hook cannot add to .onInit, and a function in this file cannot set
+; $PassiveMode: the template declares it after including this file. MUI writes
+; .onGUIInit, which runs after .onInit and before the first page, from the macro
+; below when the first language file is included, after those declarations. It
+; is MUI2's own (Contrib\Modern UI 2\Interface.nsh of NSIS 3.13, zlib/libpng
+; license, see NOTICE) plus the update check. A silent install (/S) shows no
+; pages and has no .onGUIInit. Started without --updated the wizard is
+; unchanged.
+;
+; Passive mode has two more effects in the template, both undone for an
+; update here:
+; - Its reinstall page, passive, uninstalls an installed Tauri build of the
+;   same version (a retry after an interrupted update) with that version's
+;   uninstaller unless $UpdateMode is 1, before NSIS_HOOK_PREINSTALL has set
+;   the folder aside. $UpdateMode is 1 for the pages, as /UPDATE has it.
+; - Its CheckIfAppIsRunning closes a running app without asking
+;   (RmForceShutdown) when passive. NSIS_HOOK_PREINSTALL asks the person to
+;   close it instead (SeuOfficeAskToCloseApp).
+;
+; $UpdateMode before the WebView2 section would skip it, and it installs the
+; runtime when it is missing: the first update from the Electron build must
+; still get it, as before. The hidden section below, which the template's
+; sections follow, puts $UpdateMode back for it; NSIS_HOOK_PREINSTALL sets it
+; again for --updated. The CEF build's own updates pass /UPDATE, which .onInit
+; reads, and skip the WebView2 section as before.
+!macroundef MUI_FUNCTION_GUIINIT
+!macro MUI_FUNCTION_GUIINIT
+  Function .onGUIInit
+    !insertmacro MUI_GUIINIT_OUTERDIALOG ""
+    !ifdef MUI_PAGE_FUNCTION_GUIINIT
+      Call "${MUI_PAGE_FUNCTION_GUIINIT}"
+    !endif
+    !ifdef MUI_CUSTOMFUNCTION_GUIINIT
+      Call "${MUI_CUSTOMFUNCTION_GUIINIT}"
+    !endif
+    !insertmacro SeuOfficeHasArg "--updated" $0
+    ${If} $0 = 1
+      StrCpy $SeuOfficeUpdated 1
+      StrCpy $PassiveMode 1
+      ${If} $UpdateMode <> 1
+        StrCpy $UpdateMode 1
+        StrCpy $SeuOfficePagesUpdateMode 1
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+
+  Section "-SeuOfficePagesDone"
+    ${If} $SeuOfficePagesUpdateMode = 1
+      StrCpy $UpdateMode 0
+    ${EndIf}
+  SectionEnd
+!macroend
+
+; Whether a process runs EXE, found the way the template's
+; CheckIfAppIsRunning finds it (Restart Manager): $R1 is 1 or 0. Changes
+; $0-$3 and $R0.
+!macro SeuOfficeAppRunning EXE
+  StrCpy $R1 0
+  !insertmacro RestartManager_StartSession $R0
+  ${If} $R0 != ""
+    !insertmacro RestartManager_RegisterFile $R0 "${EXE}"
+    ${If} $0 = 0
+      System::Call 'RSTRTMGR::RmGetList(p R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+      ${If} $0 = ${ERROR_MORE_DATA}
+        StrCpy $R1 1
+      ${EndIf}
+    ${EndIf}
+    !insertmacro RestartManager_EndSession $R0
+  ${EndIf}
+!macroend
+
+; An update started from the app (--updated) finds the app open: reopened
+; while the update downloaded, or a window left open. The person closes it,
+; with the app's own chance to save, and the update goes on; nothing is
+; closed for them. Cancel ends the update before anything is written: the
+; open app stays as it is and its updater offers the update again.
+!macro SeuOfficeAskToCloseApp
+  ${Do}
+    !insertmacro SeuOfficeAppRunning "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${If} $R1 <> 1
+      ${Break}
+    ${EndIf}
+    ${IfNot} ${Cmd} `MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "${PRODUCTNAME} is still open. Save your work and close ${PRODUCTNAME}, then click Retry to finish the update.$\r$\n$\r$\nCancel stops the update; the installed version stays as it is." IDRETRY`
+      DetailPrint "${PRODUCTNAME} is still open; the update stopped. The installed version stays."
+      SetErrorLevel 5
+      Quit
+    ${EndIf}
+  ${Loop}
+!macroend
+
 ; ---- the Electron install and the previous version ----
 
 !macro SeuOfficeFindElectronInstall
@@ -120,19 +336,56 @@ Var SeuOfficeAttempt
   Quit
 !macroend
 
+; Clears an attempt's restore state: .reg.pending first, and only once it is
+; really gone the Uninstall key backup, the RunOnce entry and its script.
+; Delete leaves a file a scan holds, so the file is looked for afterwards. A
+; .reg.pending left without the rest (or without the committed attempt's
+; marker, which callers remove after this) sends the next install to a
+; rollback branch that imports the old Uninstall key over the healthy one or
+; deletes it, so then everything stays for RunOnce or the next install to
+; finish. $R7 is 1 when .reg.pending is still there, else 0.
+!macro SeuOfficeClearRestoreState
+  Delete "${SEUOFFICE_UNINSTALL_PENDING}"
+  ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
+    StrCpy $R7 "1"
+  ${Else}
+    StrCpy $R7 "0"
+    Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+    DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+    Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+  ${EndIf}
+!macroend
+
+; Whether HKCU\${SEUOFFICE_UNINSTALL_KEY} is still there after DeleteRegKey,
+; whose error flag is no answer: it is also set for a key that was already
+; gone. EnumRegKey fails only when the key cannot be opened. OUT is 1 or 0.
+!macro SeuOfficeUninstallKeyLeft OUT
+  ClearErrors
+  EnumRegKey ${OUT} HKCU "${SEUOFFICE_UNINSTALL_KEY}" 0
+  ${If} ${Errors}
+    StrCpy ${OUT} "0"
+  ${Else}
+    StrCpy ${OUT} "1"
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; electron-updater's flag; Tauri's own is /UPDATE
-  ClearErrors
-  ${GetOptions} $CMDLINE "--updated" $0
-  ${IfNot} ${Errors}
+  !insertmacro SeuOfficeHasArg "--updated" $0
+  ${If} $0 = 1
     StrCpy $UpdateMode 1
   ${EndIf}
 
   !insertmacro SeuOfficeFindElectronInstall
   ${If} $R9 != ""
     DetailPrint "Taking over the Electron install in $R9"
-    !insertmacro CheckIfAppIsRunning "$R9\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
     StrCpy $INSTDIR $R9
+  ${EndIf}
+  ; An update in a window asks; the template's check, after this hook, then
+  ; finds nothing: the folder it looks in has been set aside below, or held
+  ; no app.
+  ${If} $SeuOfficeUpdated = 1
+    !insertmacro SeuOfficeAskToCloseApp
   ${Else}
     !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ${EndIf}
@@ -158,6 +411,8 @@ Var SeuOfficeAttempt
   ; 3. If uncommitted Electron->Tauri delete-only marker, remove any failed Tauri key and clean up.
   ; 4. If .reg.pending is absent, any leftover .reg is an orphan from before RunOnce/Rename or
   ;    after commit/restore cleanup and is safe to delete.
+  ; A step that does not go through (a key or .reg.pending that stays) stops the install with
+  ; .reg.pending, the attempt marker, the backup and RunOnce in place for the next try.
   ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
     StrCpy $R0 ""
     StrCpy $R1 ""
@@ -170,12 +425,21 @@ Var SeuOfficeAttempt
       ${TrimNewLines} $R0 $R0
       ${TrimNewLines} $R1 $R1
     ${EndIf}
-    ${If} $R0 != ""
-    ${AndIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+    ; Nothing is reconciled before both lines are read: a .reg.pending that a scan holds
+    ; or that is cut short says nothing about whether its attempt committed, and the
+    ; branches below import the old Uninstall key over the installed one or delete it.
+    ${If} $R1 != "backup"
+    ${AndIf} $R1 != "delete-only"
+      StrCpy $R0 ""
+    ${EndIf}
+    ${If} $R0 == ""
+      !insertmacro SeuOfficeKeepInstalled "The uninstall restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be read."
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
+      !insertmacro SeuOfficeClearRestoreState
+      ${If} $R7 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The finished install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
+      ${EndIf}
       Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
     ${ElseIf} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
       nsExec::Exec '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}"'
@@ -183,15 +447,20 @@ Var SeuOfficeAttempt
       ${If} $1 != 0
         !insertmacro SeuOfficeKeepInstalled "An unrecovered previous uninstall backup exists in ${SEUOFFICE_UNINSTALL_BACKUP}."
       ${EndIf}
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      !insertmacro SeuOfficeClearRestoreState
+      ${If} $R7 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The restored install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
+      ${EndIf}
     ${ElseIf} $R1 == "delete-only"
       DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_KEY}"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      !insertmacro SeuOfficeUninstallKeyLeft $1
+      ${If} $1 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The failed install's uninstall registration could not be removed."
+      ${EndIf}
+      !insertmacro SeuOfficeClearRestoreState
+      ${If} $R7 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The restored install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
+      ${EndIf}
     ${Else}
       !insertmacro SeuOfficeKeepInstalled "An unrecovered uninstall restore state exists without ${SEUOFFICE_UNINSTALL_BACKUP}."
     ${EndIf}
@@ -229,6 +498,17 @@ Var SeuOfficeAttempt
     ; written first, so no moment exists without it. Checks a per-attempt completion marker
     ; (not the previous version's static .seuoffice-install-complete) and checks .reg.pending
     ; BEFORE ever deleting HKCU\...\Uninstall\SeuOffice so recovery is fully idempotent.
+    ; Exit code: 0 only from :done and :committed, the two lines reached after every step of
+    ; the restore (or the committed attempt's cleanup) went through; any failed step jumps to
+    ; :retry, which keeps .reg.pending, the attempt marker and the script for the RunOnce entry
+    ; it writes again and exits 1. del exits 0 on a file it cannot remove and reg delete fails
+    ; on a key that is already gone, so each delete is checked by looking for what it removed
+    ; (if exist, reg query). The committed branch removes the attempt marker last: a
+    ; .reg.pending left without it would send the next install to the rollback branches, which
+    ; import the old Uninstall key over the healthy one or remove it. cmd reads a batch file one line at a time, so a script
+    ; that deletes itself and then reads another line ends with "The batch file cannot be
+    ; found." and exit code 1: (goto) ends the batch first, and the rest of that line, already
+    ; read, deletes the file and sets the exit code.
     FileOpen $6 "${SEUOFFICE_RESTORE_SCRIPT}" w
     FileWrite $6 '@echo off$\r$\n'
     FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" goto committed$\r$\n'
@@ -244,28 +524,35 @@ Var SeuOfficeAttempt
     FileWrite $6 '"$SYSDIR\findstr.exe" /x /c:"delete-only" "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
     FileWrite $6 'if errorlevel 1 goto retry$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" delete "HKCU\${SEUOFFICE_UNINSTALL_KEY}" /f >nul 2>&1$\r$\n'
+    FileWrite $6 '"$SYSDIR\reg.exe" query "HKCU\${SEUOFFICE_UNINSTALL_KEY}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if not errorlevel 1 goto retry$\r$\n'
     FileWrite $6 'goto reg_clear_pending$\r$\n'
     FileWrite $6 ':reg_import$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" delete "HKCU\${SEUOFFICE_UNINSTALL_KEY}" /f >nul 2>&1$\r$\n'
+    FileWrite $6 '"$SYSDIR\reg.exe" query "HKCU\${SEUOFFICE_UNINSTALL_KEY}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if not errorlevel 1 goto retry$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 'if errorlevel 1 goto retry$\r$\n'
     FileWrite $6 ':reg_clear_pending$\r$\n'
     FileWrite $6 'del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
-    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 ':done$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING_TMP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
-    FileWrite $6 'del "%~f0"$\r$\n'
-    FileWrite $6 'exit /b 0$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" goto retry$\r$\n'
+    FileWrite $6 '(goto) 2>nul & del "%~f0" & exit /b 0$\r$\n'
     FileWrite $6 ':committed$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING_TMP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" goto retry$\r$\n'
     FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" del /f /q "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" >nul 2>&1$\r$\n'
-    FileWrite $6 'del "%~f0"$\r$\n'
-    FileWrite $6 'exit /b 0$\r$\n'
+    FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" goto retry$\r$\n'
+    FileWrite $6 '(goto) 2>nul & del "%~f0" & exit /b 0$\r$\n'
     FileWrite $6 ':retry$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" add "HKCU\${SEUOFFICE_RUNONCE}" /v "${SEUOFFICE_RESTORE_VALUE}" /t REG_SZ /d "\"$SYSDIR\cmd.exe\" /c \"${SEUOFFICE_RESTORE_SCRIPT}\"" /f >nul 2>&1$\r$\n'
     FileWrite $6 'exit /b 1$\r$\n'
@@ -341,20 +628,16 @@ Var SeuOfficeAttempt
     ${If} ${Errors}
     ${OrIfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
       Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      ; a .reg.pending that stays keeps RunOnce: nothing moved, its restore is a no-op
+      !insertmacro SeuOfficeClearRestoreState
       !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be committed."
     ${EndIf}
     ClearErrors
     Rename "$INSTDIR" "$INSTDIR.previous"
     ${If} ${Errors}
     ${OrIfNot} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      ; a .reg.pending that stays keeps RunOnce: the folder did not move, its restore is a no-op
+      !insertmacro SeuOfficeClearRestoreState
       !insertmacro SeuOfficeKeepInstalled "A file of the installed version is in use."
     ${EndIf}
     StrCpy $SeuOfficePrevious "$INSTDIR.previous"
@@ -528,7 +811,11 @@ Var SeuOfficeAttempt
       ; (on Electron->Tauri rollback, the Electron entry was left in place)
       ${If} $R8 == "0"
         DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_KEY}"
-        ${If} $SeuOfficeHadUninstall == "1"
+        !insertmacro SeuOfficeUninstallKeyLeft $0
+        ${If} $0 == "1"
+          DetailPrint "Rollback could not remove the failed uninstall registration; preserving backup and RunOnce recovery."
+          StrCpy $R8 "1"
+        ${ElseIf} $SeuOfficeHadUninstall == "1"
           ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
             nsExec::Exec '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}"'
             Pop $0
@@ -544,10 +831,10 @@ Var SeuOfficeAttempt
       ${EndIf}
       ; Only delete the backup, pending marker, and RunOnce recovery path after both directory and registry restore succeeded.
       ${If} $R8 == "0"
-        Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-        Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-        DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-        Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+        !insertmacro SeuOfficeClearRestoreState
+        ${If} $R7 == "1"
+          DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed; RunOnce finishes the cleanup at the next sign-in."
+        ${EndIf}
         ; the previous version starts and its updater sees the failed install
         nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--updated"
         SetErrorLevel 3
@@ -560,17 +847,32 @@ Var SeuOfficeAttempt
 
   ; the install stands: write static and per-attempt completion markers, then clear
   ; pending/backup files BEFORE removing RunOnce so crashes never orphan backups without RunOnce.
+  ; A .reg.pending that stays keeps the attempt marker and RunOnce: RunOnce's committed branch
+  ; or the next install's finishes the cleanup without touching the new Uninstall key.
   FileOpen $6 "$INSTDIR\${SEUOFFICE_COMPLETE_MARK}" w
   FileClose $6
+  ; The attempt marker is looked for, not assumed: without it a .reg.pending that stays reads
+  ; as an attempt that did not commit, and RunOnce restores the previous version. The
+  ; previous folder then stays too, so that restore puts the folder back with the
+  ; Uninstall key instead of the old key over the new version.
+  ClearErrors
   FileOpen $6 "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" w
-  FileClose $6
-  Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-  Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-  DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-  Delete "${SEUOFFICE_RESTORE_SCRIPT}"
-  Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+  ${IfNot} ${Errors}
+    FileClose $6
+  ${EndIf}
+  !insertmacro SeuOfficeClearRestoreState
+  ${If} $R7 == "0"
+    Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+  ${ElseIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+    DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed; RunOnce finishes the cleanup at the next sign-in."
+  ${Else}
+    DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed and the attempt marker could not be written; RunOnce restores the previous version at the next sign-in."
+  ${EndIf}
   ${If} $SeuOfficePrevious != ""
-    RMDir /r "$SeuOfficePrevious"
+    ${If} $R7 == "0"
+    ${OrIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+      RMDir /r "$SeuOfficePrevious"
+    ${EndIf}
   ${EndIf}
   ${If} $SeuOfficeOldKey != ""
     DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_ROOT}\$SeuOfficeOldKey"
