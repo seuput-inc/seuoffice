@@ -425,8 +425,17 @@ Var SeuOfficePagesUpdateMode
       ${TrimNewLines} $R0 $R0
       ${TrimNewLines} $R1 $R1
     ${EndIf}
-    ${If} $R0 != ""
-    ${AndIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
+    ; Nothing is reconciled before both lines are read: a .reg.pending that a scan holds
+    ; or that is cut short says nothing about whether its attempt committed, and the
+    ; branches below import the old Uninstall key over the installed one or delete it.
+    ${If} $R1 != "backup"
+    ${AndIf} $R1 != "delete-only"
+      StrCpy $R0 ""
+    ${EndIf}
+    ${If} $R0 == ""
+      !insertmacro SeuOfficeKeepInstalled "The uninstall restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be read."
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
       !insertmacro SeuOfficeClearRestoreState
       ${If} $R7 == "1"
         !insertmacro SeuOfficeKeepInstalled "The finished install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
@@ -842,16 +851,28 @@ Var SeuOfficePagesUpdateMode
   ; or the next install's finishes the cleanup without touching the new Uninstall key.
   FileOpen $6 "$INSTDIR\${SEUOFFICE_COMPLETE_MARK}" w
   FileClose $6
+  ; The attempt marker is looked for, not assumed: without it a .reg.pending that stays reads
+  ; as an attempt that did not commit, and RunOnce restores the previous version. The
+  ; previous folder then stays too, so that restore puts the folder back with the
+  ; Uninstall key instead of the old key over the new version.
+  ClearErrors
   FileOpen $6 "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" w
-  FileClose $6
+  ${IfNot} ${Errors}
+    FileClose $6
+  ${EndIf}
   !insertmacro SeuOfficeClearRestoreState
-  ${If} $R7 == "1"
+  ${If} $R7 == "0"
+    Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+  ${ElseIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
     DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed; RunOnce finishes the cleanup at the next sign-in."
   ${Else}
-    Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+    DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed and the attempt marker could not be written; RunOnce restores the previous version at the next sign-in."
   ${EndIf}
   ${If} $SeuOfficePrevious != ""
-    RMDir /r "$SeuOfficePrevious"
+    ${If} $R7 == "0"
+    ${OrIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+      RMDir /r "$SeuOfficePrevious"
+    ${EndIf}
   ${EndIf}
   ${If} $SeuOfficeOldKey != ""
     DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_ROOT}\$SeuOfficeOldKey"
