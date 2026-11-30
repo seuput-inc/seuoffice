@@ -600,6 +600,55 @@ $cases | ConvertTo-Json -Compress -Depth 5
   },
 )
 
+// Run 46421341090: an error thrown outside Fail, then a failing trace close,
+// left only the cleanup error in result.json and the log.
+test(
+  'an error thrown outside Fail stays the recorded failure and leads the cleanup error (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      [],
+      String.raw`
+function RestoreIfeo { }
+function StopApp { }
+function CleanupProxyTls { }
+function Remove-PathVerified([string]$path, [string]$label) { }
+function Save { }
+function Close-ProcessTrace($trace) { throw "Event with identifier '38' does not exist." }
+$held = $null
+$script:feed = $null
+$NoFeedRewrite = $false
+$catchText = $lastTry.CatchClauses[0].Body.Extent.Text
+$catchBlock = [scriptblock]::Create($catchText.Substring(1, $catchText.Length - 2))
+$cases = [ordered]@{}
+foreach ($case in @('thrown', 'failed')) {
+  $script:result = [ordered]@{ passed = $false }
+  $thrown = $null
+  try {
+    try {
+      if ($case -eq 'failed') { $script:result.failure = 'the installer did not end' }
+      throw 'the run broke'
+    } catch { . $catchBlock } finally { . $finallyBlock }
+  } catch { $thrown = $_.Exception.Message }
+  $cases[$case] = [ordered]@{ thrown = $thrown; failure = $script:result.failure; cleanupErrors = @($script:result.cleanupErrors) }
+}
+$cases | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.equal(out.thrown.failure, 'the run broke')
+    assert.match(
+      out.thrown.thrown,
+      /^the run broke; cleanup failed: CloseProcessTrace: Event with identifier '38'/,
+    )
+    assert.deepEqual(out.thrown.cleanupErrors, [
+      "CloseProcessTrace: Event with identifier '38' does not exist.",
+    ])
+    // A failure Fail recorded first is kept.
+    assert.equal(out.failed.failure, 'the installer did not end')
+    assert.match(out.failed.thrown, /^the installer did not end; cleanup failed: /)
+  },
+)
+
 test(
   'Invoke-BoundedProcess keeps its deadline when a child holds the output pipes, kills that child, and fails (P1)',
   needsPwsh,
@@ -1510,6 +1559,7 @@ try {
   $cases.midAlive = Test-Alive $mid
   $cases.gcAlive = Test-Alive $gc
   $cases.ticks = $ticks.Count
+  $cases.killedIds = @($installer.Id, $mid, $gc)
 
   $quick = Start-Node @((Join-Path $env:G6_DIR 'quick.cjs'))
   Wait-InstallerExit (New-ProcessLineage $trace $quick) 30000 'the quick installer' $null
@@ -1532,7 +1582,9 @@ $cases | ConvertTo-Json -Compress
         { LINEAGE_DIR: dir },
       )
       assert.match(out.failure ?? '', /the installer did not end within 1500ms/)
-      assert.match(out.failure, /installer processes killed/)
+      assert.match(out.failure, /installer processes killed: /)
+      // The processes the installer was waiting on are named for diagnosis.
+      for (const id of out.killedIds) assert.match(out.failure, new RegExp(`\\b${id} \\(`))
       assert.equal(out.installerExited, true)
       assert.equal(out.midAlive, false, 'the installer child must be killed')
       assert.equal(out.gcAlive, false, 'the installer grandchild must be killed')

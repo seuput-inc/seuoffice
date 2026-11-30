@@ -669,18 +669,23 @@ function Format-LineageProcesses($processes) {
 }
 
 # Kills every process of the lineage, each only after it is opened as the
-# very process listed. Returns the PIDs of the lineage's processes and the
-# processes it killed, once a listing checked by a barrier finds none of them
-# running; whatever still runs at the deadline is named in the error, with
-# any kill errors.
+# very process listed. Returns the PIDs of the lineage's processes, the
+# processes running at the first look and the processes it killed, once a
+# listing checked by a barrier finds none of them running; whatever still
+# runs at the deadline is named in the error, with any kill errors.
 function Stop-InstallerLineage($lineage, [int]$timeoutMs = 15000) {
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   $killErrors = [System.Collections.Generic.List[string]]::new()
   $killed = [System.Collections.Generic.List[object]]::new()
+  $running = $null
   while ($true) {
     $state = Get-LineageSurvivors $lineage
+    if ($null -eq $running) { $running = @($state.Survivors) }
     if ($state.Survivors.Count -eq 0) {
-      return @{ Processes = @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique); Killed = $killed.ToArray() }
+      return @{
+        Processes = @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique)
+        Running = $running; Killed = $killed.ToArray()
+      }
     }
     if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
       $detail = if ($killErrors.Count -gt 0) { " (kill errors: $($killErrors -join '; '))" } else { '' }
@@ -709,11 +714,14 @@ function Stop-InstallerLineage($lineage, [int]$timeoutMs = 15000) {
 }
 
 # Kills a lineage on a failure path and describes the outcome for the failure
-# message, so the original failure is still the one reported.
+# message, so the original failure is still the one reported. The processes
+# running before the kill are named: on a timeout they are what the installer
+# waited on.
 function Stop-InstallerLineageStatus($lineage) {
   try {
-    $null = Stop-InstallerLineage $lineage
-    return 'installer processes killed'
+    $stopped = Stop-InstallerLineage $lineage
+    if ($stopped.Running.Count -eq 0) { return 'installer processes killed: none was running' }
+    return "installer processes killed: $(Format-LineageProcesses $stopped.Running)"
   } catch {
     return "installer process kill failed: $($_.Exception.Message)"
   }
@@ -1722,7 +1730,16 @@ process.exit(1)
   }
   Step 'installer-processes-ended' @{ lineages = @($trackedLineages | ForEach-Object { $_.Label }) }
   $result.passed = $true
+} catch {
+  # An error thrown outside Fail is the run's failure too: recorded here, a
+  # cleanup error below cannot take its place (run 46421341090).
+  if (-not $script:result.Contains('failure') -or -not $script:result.failure) {
+    $script:result.failure = $_.Exception.Message
+  }
+  throw
 } finally {
+  # The run's own failure leads any cleanup error raised below.
+  $failurePrefix = if ($script:result.Contains('failure') -and $script:result.failure) { "$($script:result.failure); " } else { '' }
   $cleanupErrors = [System.Collections.Generic.List[string]]::new()
   try {
     RestoreIfeo
@@ -1799,6 +1816,6 @@ process.exit(1)
     $cleanupErrors.Add("SaveResult: failed to save result.json: $($_.Exception.Message)")
   }
   if ($cleanupErrors.Count -gt 0) {
-    throw "cleanup failed: $($cleanupErrors -join '; ')"
+    throw "${failurePrefix}cleanup failed: $($cleanupErrors -join '; ')"
   }
 }
