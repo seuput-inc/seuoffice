@@ -16,6 +16,9 @@ function extractFunction(source, name) {
   return source.slice(start, end + 2)
 }
 
+// The root-side script privileged steps run under sudo (a variable, not a function).
+const boundedGroupSh = macRunner.match(/^bounded_group_sh='[\s\S]*?^'$/m)?.[0] ?? ''
+
 test('mac-runner.sh clears ad-hoc Safe Storage keychain items after swap relaunches so the next ad-hoc hop never hits SecurityAgent', () => {
   const fn = extractFunction(macRunner, 'clear_adhoc_keychain_items')
   assert.match(fn, /seuoffice Safe Storage/)
@@ -134,6 +137,7 @@ test('mac_ui_check and mac_ui_update fail closed inside if ! conditions when AX 
   if (process.platform === 'win32') return
   const fnCheck = extractFunction(macRunner, 'mac_ui_check')
   const fnUpdate = extractFunction(macRunner, 'mac_ui_update')
+  const fnBounded = extractFunction(macRunner, 'run_bounded')
   const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-ui-check-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
 
@@ -188,6 +192,9 @@ ud="${udDir}"
 to_receipt="\${TO_RECEIPT:-}"
 unmodified_mode="\${UNMODIFIED_MODE:-false}"
 keychain_pw_file="\${KEYCHAIN_PW_FILE:-}"
+timeout_failed=
+run_with_timeout() { shift; "$@"; }
+${fnBounded}
 ${fnCheck}
 ${fnUpdate}
 ${snippet}
@@ -275,6 +282,7 @@ test('ensure_g6_keychain_pw uses -A ACL (never -T "$app") and is re-seeded after
   const fnEnsureDir = extractFunction(macRunner, 'ensure_secrets_dir')
   const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
   const fnKeychain = extractFunction(macRunner, 'ensure_g6_keychain_pw')
+  const fnBounded = extractFunction(macRunner, 'run_bounded')
 
   // Never bind the disposable runner keychain item to Electron's CDHash via -T.
   const nonCommentLines = fnKeychain
@@ -341,8 +349,11 @@ exit 0
       `
 secrets_dir="${secretsDir}"
 keychain_pw_file="${pwFile}"
+timeout_failed=
+result() { printf '%s\\n' "$1"; }
 ${fnEnsureDir}
 ${fnTimeout}
+${fnBounded}
 ${fnKeychain}
 ensure_g6_keychain_pw
 `,
@@ -378,6 +389,8 @@ test('EXIT trap stops feed server first, bounds hanging sudo/security cleanup, a
   const fnCleanupTls = extractFunction(macRunner, 'cleanup_proxy_tls')
   const fnCleanupSecrets = extractFunction(macRunner, 'cleanup_secrets')
   const fnCleanupWork = extractFunction(macRunner, 'cleanup_work')
+  const fnRemove = extractFunction(macRunner, 'remove_paths_verified')
+  const fnFinish = extractFunction(macRunner, 'finish_exit')
   const fnForceStop = extractFunction(macRunner, 'force_stop')
 
   const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-exit-'))
@@ -424,16 +437,19 @@ result() { printf '%s\\n' "$1"; }
 ask_quit() { echo called > "${markerFile}"; }
 wait_until() { return 0; }
 clear_adhoc_keychain_items() { return 0; }
+${boundedGroupSh}
 ${fnTimeout}
 ${fnStopFeed}
 ${fnForceStop}
 ${fnCaPresent}
 ${fnCleanupTls}
+${fnRemove}
 ${fnCleanupSecrets}
 ${fnCleanupWork}
+${fnFinish}
 sleep 60 >/dev/null 2>&1 </dev/null &
 feed=$!
-trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work; if [ "$exit_rc" -eq 0 ] && [ -n "\${cleanup_failed:-}" ]; then rm -f "$out/result.json" 2>/dev/null || true; exit 1; fi; exit "$exit_rc"' EXIT
+${macRunner.match(/^trap '.*' EXIT$/m)[0]}
 echo "FEED_PID=$feed"
 exit 1
 `,
@@ -654,6 +670,7 @@ proxy_ca_installed=true
 cleanup_failed=
 CLEANUP_PROXY_TLS_TIMEOUT=5
 result() { printf '%s\\n' "$1"; }
+${boundedGroupSh}
 ${fnTimeout}
 ${fnCaPresent}
 ${fnCleanupTls}
@@ -698,6 +715,7 @@ proxy_ca_installed=true
 cleanup_failed=
 CLEANUP_PROXY_TLS_TIMEOUT=5
 result() { printf '%s\\n' "$1"; }
+${boundedGroupSh}
 ${fnTimeout}
 ${fnCaPresent}
 ${fnCleanupTls}
@@ -720,6 +738,7 @@ test('P1-2: run_with_timeout kills entire detached process tree and setup_proxy_
   const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
   const fnEnsureSecrets = extractFunction(macRunner, 'ensure_secrets_dir')
   const fnSetupTls = extractFunction(macRunner, 'setup_proxy_tls')
+  const fnBounded = extractFunction(macRunner, 'run_bounded')
 
   assert.match(fnTimeout, /detached:\s*true/)
   assert.match(fnTimeout, /process\.kill\(-child\.pid/)
@@ -786,9 +805,12 @@ proxy_cert=
 proxy_key=
 proxy_ca_installed=false
 SETUP_PROXY_TLS_TIMEOUT=1
+timeout_failed=
 result() { printf '%s\\n' "$1"; }
+${boundedGroupSh}
 ${fnEnsureSecrets}
 ${fnTimeout}
+${fnBounded}
 ${fnSetupTls}
 if setup_proxy_tls; then echo "UNEXPECTED_PASS"; exit 0; fi
 echo "TIMED_OUT_CLEANLY installed=$proxy_ca_installed sha1=$proxy_ca_sha1"
@@ -806,4 +828,395 @@ exit 44
   assert.ok(elapsedMs < 10000, `setup_proxy_tls hung too long (${elapsedMs}ms)`)
   assert.match(setupRes.stdout, /FAILED: timed out or failed installing temporary proxy CA/)
   assert.match(setupRes.stdout, /TIMED_OUT_CLEANLY installed=true sha1=[0-9A-F]{40}/)
+})
+
+// Runs a bash snippet under the same strict options as mac-runner.sh.
+function runStrict(script, { env = {}, timeout = 20000 } = {}) {
+  return spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', script], {
+    encoding: 'utf8',
+    timeout,
+    env: { ...process.env, ...env },
+  })
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function waitDead(pid, ms = 2000) {
+  const end = Date.now() + ms
+  while (isAlive(pid) && Date.now() < end) sleepMs(50)
+  return !isAlive(pid)
+}
+
+function writeStub(path, body) {
+  writeFileSync(path, body)
+  chmodSync(path, 0o755)
+}
+
+test('P1-a: proxy_ca_present reports a residual CA found early in a long trust or certificate listing', (t) => {
+  if (process.platform === 'win32') return
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const fnCaPresent = extractFunction(macRunner, 'proxy_ca_present')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-ca-long-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  mkdirSync(binDir)
+  const filler = join(root, 'filler.txt')
+  writeFileSync(filler, 'Cert 1: Some Other Root Certificate Authority Entry\n'.repeat(40000))
+  const harness = `
+proxy_ca_cn="SeuOffice Migration Runner CA"
+proxy_ca_sha1="DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF"
+${fnTimeout}
+${fnCaPresent}
+if proxy_ca_present; then echo PRESENT; else echo ABSENT; fi
+`
+  const env = { PATH: `${binDir}:${process.env.PATH ?? ''}` }
+
+  // The CA name heads a megabyte of admin trust settings; System.keychain has no match.
+  writeStub(
+    join(binDir, 'security'),
+    `#!/bin/sh
+if [ "$1" = "find-certificate" ]; then exit 44; fi
+if [ "$1" = "dump-trust-settings" ]; then
+  echo "Cert 0: SeuOffice Migration Runner CA"
+  cat "${filler}"
+  exit 0
+fi
+exit 1
+`,
+  )
+  const trust = runStrict(harness, { env })
+  assert.equal(trust.status, 0, trust.stderr + trust.stdout)
+  assert.match(trust.stdout, /^PRESENT$/m)
+
+  // The lowercase SHA-1 heads a megabyte of certificate listing without the CA name.
+  writeStub(
+    join(binDir, 'security'),
+    `#!/bin/sh
+if [ "$1" = "find-certificate" ]; then
+  echo "SHA-1 hash: deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+  cat "${filler}"
+  exit 0
+fi
+if [ "$1" = "dump-trust-settings" ]; then
+  echo "SecTrustSettingsCopyCertificates: No Trust Settings were found." >&2
+  exit 1
+fi
+exit 1
+`,
+  )
+  const cert = runStrict(harness, { env })
+  assert.equal(cert.status, 0, cert.stderr + cert.stdout)
+  assert.match(cert.stdout, /^PRESENT$/m)
+})
+
+test('P1-b: a timed-out privileged CA cleanup leaves no process of its tree running', (t) => {
+  if (process.platform === 'win32') return
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const fnCaPresent = extractFunction(macRunner, 'proxy_ca_present')
+  const fnCleanupTls = extractFunction(macRunner, 'cleanup_proxy_tls')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-ca-tree-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  const caFile = join(root, 'ca.pem')
+  const securityPid = join(root, 'security.pid')
+  const grandchildPid = join(root, 'grandchild.pid')
+  mkdirSync(binDir)
+  writeFileSync(caFile, 'dummy-ca\n')
+  writeStub(
+    join(binDir, 'sudo'),
+    `#!/bin/sh
+if [ "$1" = "-n" ]; then shift; fi
+exec "$@"
+`,
+  )
+  writeStub(
+    join(binDir, 'security'),
+    `#!/bin/sh
+if [ "$1" = "remove-trusted-cert" ]; then
+  echo $$ > "${securityPid}"
+  sleep 60 &
+  echo $! > "${grandchildPid}"
+  wait
+fi
+exit 0
+`,
+  )
+  const res = runStrict(
+    `
+proxy_ca="${caFile}"
+proxy_ca_cn="SeuOffice Migration Runner CA"
+proxy_ca_sha1="DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF"
+proxy_ca_installed=true
+cleanup_failed=
+CLEANUP_PROXY_TLS_TIMEOUT=4
+result() { printf '%s\\n' "$1"; }
+${boundedGroupSh}
+${fnTimeout}
+${fnCaPresent}
+${fnCleanupTls}
+if cleanup_proxy_tls; then echo UNEXPECTED_PASS; exit 0; fi
+exit 9
+`,
+    { env: { PATH: `${binDir}:${process.env.PATH ?? ''}` } },
+  )
+  assert.equal(res.status, 9, res.stderr + res.stdout)
+  assert.match(res.stdout, /FAILED: temporary proxy CA cleanup failed/)
+  const pids = [securityPid, grandchildPid].map((f) => Number(readFileSync(f, 'utf8').trim()))
+  for (const pid of pids) {
+    const dead = waitDead(pid)
+    if (!dead) process.kill(pid, 'SIGKILL')
+    assert.ok(dead, `process ${pid} of the privileged cleanup tree survived its timeout`)
+  }
+})
+
+test('P1-b: run_with_timeout sweeps processes a finished command left behind', (t) => {
+  if (process.platform === 'win32') return
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-sweep-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const pidFile = join(root, 'straggler.pid')
+  const res = runStrict(`
+${fnTimeout}
+rc=0
+run_with_timeout 10 /bin/sh -c 'sleep 60 >/dev/null 2>&1 & echo $! > "${pidFile}"; exit 0' || rc=$?
+echo "RC=$rc"
+`)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.match(res.stdout, /RC=0/)
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  const dead = waitDead(pid)
+  if (!dead) process.kill(pid, 'SIGKILL')
+  assert.ok(dead, 'a process left by the bounded command must not outlive it')
+})
+
+test('P1-c: UI driver, profile verify and openssl calls have deadlines and a missed one is recorded as a failure', (t) => {
+  if (process.platform === 'win32') return
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const fnBounded = extractFunction(macRunner, 'run_bounded')
+  const fnCheck = extractFunction(macRunner, 'mac_ui_check')
+  const fnUpdate = extractFunction(macRunner, 'mac_ui_update')
+  const fnEnsureDir = extractFunction(macRunner, 'ensure_secrets_dir')
+  const fnKeychain = extractFunction(macRunner, 'ensure_g6_keychain_pw')
+  const fnSetupTls = extractFunction(macRunner, 'setup_proxy_tls')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-deadline-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  const secretsDir = join(root, 'secrets')
+  mkdirSync(binDir)
+  const hang = `#!/bin/sh
+sleep 60
+`
+  const uiStub = join(root, 'mac-ui')
+  writeStub(uiStub, hang)
+  writeStub(join(binDir, 'openssl'), hang)
+  writeStub(join(binDir, 'security'), '#!/bin/sh\nexit 0\n')
+  const env = {
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    MAC_UI_CHECK_TIMEOUT: '1',
+    MAC_UI_UPDATE_TIMEOUT: '1',
+    OPENSSL_TIMEOUT: '1',
+  }
+  const prelude = `
+result() { printf '%s\\n' "$1"; }
+build_mac_ui_driver() { return 0; }
+mac_ui_bin="${uiStub}"
+app_pid=12345
+here="${root}"
+ud="${root}"
+to_receipt=
+unmodified_mode=false
+keychain_pw_file="${join(secretsDir, 'g6-keychain.pw')}"
+secrets_dir="${secretsDir}"
+proxy_ca=
+proxy_ca_cn="SeuOffice Migration Runner CA"
+proxy_ca_sha1=
+proxy_cert=
+proxy_key=
+proxy_ca_installed=false
+timeout_failed=
+${boundedGroupSh}
+${fnTimeout}
+${fnBounded}
+${fnCheck}
+${fnUpdate}
+${fnEnsureDir}
+${fnKeychain}
+${fnSetupTls}
+`
+  for (const call of [
+    'mac_ui_check "doc.docx" "0.13.0" ""',
+    'mac_ui_update "0.13.0" "0.13.1"',
+    'ensure_g6_keychain_pw',
+    'setup_proxy_tls',
+  ]) {
+    const startedAt = Date.now()
+    const res = runStrict(
+      `${prelude}
+if ${call}; then echo UNEXPECTED_PASS; exit 0; fi
+echo "RECORDED=$timeout_failed"
+exit 7
+`,
+      { env },
+    )
+    const elapsedMs = Date.now() - startedAt
+    assert.equal(res.status, 7, `${call}: ${res.stderr}${res.stdout}`)
+    assert.ok(elapsedMs < 10000, `${call} ignored its deadline (${elapsedMs}ms)`)
+    assert.match(res.stdout, /FAILED: .*timed out after 1s/, call)
+    assert.match(res.stdout, /RECORDED=.+/, call)
+  }
+  assert.throws(
+    () => readFileSync(join(secretsDir, 'g6-keychain.pw')),
+    'a timed-out password generation must not leave a partial password file',
+  )
+
+  // A recorded deadline miss blocks the passing receipt.
+  const gate = macRunner.slice(
+    macRunner.indexOf('result "second update checked $next_version"'),
+    macRunner.indexOf('result passed'),
+  )
+  assert.match(gate, /timeout_failed/)
+})
+
+test('P1-d: secret, work and WebView store removal verifies absence and fails closed', (t) => {
+  if (process.platform === 'win32') return
+  const fnRemove = extractFunction(macRunner, 'remove_paths_verified')
+  const fnCleanupSecrets = extractFunction(macRunner, 'cleanup_secrets')
+  const fnCleanupWork = extractFunction(macRunner, 'cleanup_work')
+  const fnInstallFrom = extractFunction(macRunner, 'install_from')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-rm-'))
+  const locked = []
+  t.after(() => {
+    for (const dir of locked) chmodSync(dir, 0o700)
+    rmSync(root, { recursive: true, force: true })
+  })
+  const lockedDir = (dir) => {
+    mkdirSync(join(dir, 'locked'), { recursive: true })
+    writeFileSync(join(dir, 'locked', 'secret'), 'x')
+    chmodSync(join(dir, 'locked'), 0o500)
+    locked.push(join(dir, 'locked'))
+    return dir
+  }
+  const secretsDir = lockedDir(join(root, 'secrets'))
+  const workDir = lockedDir(join(root, 'work'))
+  const webkit = lockedDir(join(root, 'WebKit', 'com.seuput.seuoffice'))
+  const binDir = join(root, 'bin')
+  const dittoMarker = join(root, 'ditto-called')
+  mkdirSync(binDir)
+  writeStub(join(binDir, 'ditto'), `#!/bin/sh\necho called > "${dittoMarker}"\n`)
+  const res = runStrict(
+    `
+result() { printf '%s\\n' "$1"; }
+clear_adhoc_keychain_items() { return 0; }
+cleanup_failed=
+secrets_dir="${secretsDir}"
+work_dir="${workDir}"
+app="${join(root, 'Applications', 'SeuOffice.app')}"
+default_webkit="${webkit}"
+from_zip="${join(root, 'from.zip')}"
+unmodified_mode=true
+${fnRemove}
+${fnCleanupSecrets}
+${fnCleanupWork}
+${fnInstallFrom}
+if cleanup_secrets; then echo SECRETS_PASS; fi
+if cleanup_work; then echo WORK_PASS; fi
+if (install_from); then echo INSTALL_PASS; fi
+echo "REASON=$cleanup_failed"
+`,
+    { env: { PATH: `${binDir}:${process.env.PATH ?? ''}` } },
+  )
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.doesNotMatch(res.stdout, /SECRETS_PASS|WORK_PASS|INSTALL_PASS/)
+  assert.match(res.stdout, /REASON=.*secret/)
+  assert.match(res.stdout, /REASON=.*work/)
+  assert.match(res.stdout, /FAILED: .*WebView store/)
+  assert.throws(
+    () => readFileSync(dittoMarker),
+    'install must not proceed over a residual WebView store',
+  )
+})
+
+test('P1-e: a run invalidates an earlier passing receipt before anything can fail, and a failing exit removes it', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-receipt-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const out = join(root, 'out')
+  const home = join(root, 'home')
+  const runnerTemp = join(root, 'runner-temp')
+  mkdirSync(out)
+  mkdirSync(home)
+  mkdirSync(runnerTemp)
+  const stale = [
+    'result.json',
+    'result.txt',
+    'to-yml-evidence.json',
+    'next-yml-evidence.json',
+    'to-receipt.json',
+    'next-receipt.json',
+  ]
+  const seedStale = () => {
+    for (const name of stale) writeFileSync(join(out, name), '{"passed":true}\n')
+  }
+
+  // 1. Not even a GitHub-hosted runner: the earlier receipt is already gone.
+  seedStale()
+  const guard = spawnSync('/bin/bash', [macRunnerPath, 'v0', 'to.zip', '0.0.1', out, '', ''], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_ACTIONS: '', RUNNER_ENVIRONMENT: '', RUNNER_TEMP: '' },
+  })
+  assert.notEqual(guard.status, 0)
+  for (const name of stale) {
+    assert.throws(
+      () => readFileSync(join(out, name)),
+      `${name} from an earlier run must be invalidated`,
+    )
+  }
+
+  // 2. A run that fails later (the default profile cannot be proven absent) leaves no receipt either.
+  seedStale()
+  const blocked = spawnSync('/bin/bash', [macRunnerPath, 'v0', 'to.zip', '0.0.1', out, '', ''], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env: {
+      ...process.env,
+      HOME: home,
+      GITHUB_ACTIONS: 'true',
+      RUNNER_ENVIRONMENT: 'github-hosted',
+      RUNNER_TEMP: runnerTemp,
+    },
+  })
+  assert.notEqual(blocked.status, 0, blocked.stderr + blocked.stdout)
+  assert.throws(() => readFileSync(join(out, 'result.json')))
+  assert.doesNotMatch(readFileSync(join(out, 'result.txt'), 'utf8'), /passed/)
+
+  // 3. The exit handler drops a receipt whenever the run's final status is a failure.
+  const fnFinish = extractFunction(macRunner, 'finish_exit')
+  for (const [rc, cleanup, expected] of [
+    ['3', '', 3],
+    ['0', 'secret files cleanup failed', 1],
+  ]) {
+    writeFileSync(join(out, 'result.json'), '{"passed":true}\n')
+    const res = runStrict(
+      `
+out="${out}"
+cleanup_failed="${cleanup}"
+timeout_failed=
+${fnFinish}
+finish_exit ${rc}
+`,
+    )
+    assert.equal(res.status, expected, res.stderr + res.stdout)
+    assert.throws(() => readFileSync(join(out, 'result.json')), `receipt kept after exit ${rc}`)
+  }
 })
