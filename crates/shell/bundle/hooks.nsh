@@ -336,6 +336,39 @@ Var SeuOfficePagesUpdateMode
   Quit
 !macroend
 
+; Clears an attempt's restore state: .reg.pending first, and only once it is
+; really gone the Uninstall key backup, the RunOnce entry and its script.
+; Delete leaves a file a scan holds, so the file is looked for afterwards. A
+; .reg.pending left without the rest (or without the committed attempt's
+; marker, which callers remove after this) sends the next install to a
+; rollback branch that imports the old Uninstall key over the healthy one or
+; deletes it, so then everything stays for RunOnce or the next install to
+; finish. $R7 is 1 when .reg.pending is still there, else 0.
+!macro SeuOfficeClearRestoreState
+  Delete "${SEUOFFICE_UNINSTALL_PENDING}"
+  ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
+    StrCpy $R7 "1"
+  ${Else}
+    StrCpy $R7 "0"
+    Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+    DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
+    Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+  ${EndIf}
+!macroend
+
+; Whether HKCU\${SEUOFFICE_UNINSTALL_KEY} is still there after DeleteRegKey,
+; whose error flag is no answer: it is also set for a key that was already
+; gone. EnumRegKey fails only when the key cannot be opened. OUT is 1 or 0.
+!macro SeuOfficeUninstallKeyLeft OUT
+  ClearErrors
+  EnumRegKey ${OUT} HKCU "${SEUOFFICE_UNINSTALL_KEY}" 0
+  ${If} ${Errors}
+    StrCpy ${OUT} "0"
+  ${Else}
+    StrCpy ${OUT} "1"
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; electron-updater's flag; Tauri's own is /UPDATE
   !insertmacro SeuOfficeHasArg "--updated" $0
@@ -378,6 +411,8 @@ Var SeuOfficePagesUpdateMode
   ; 3. If uncommitted Electron->Tauri delete-only marker, remove any failed Tauri key and clean up.
   ; 4. If .reg.pending is absent, any leftover .reg is an orphan from before RunOnce/Rename or
   ;    after commit/restore cleanup and is safe to delete.
+  ; A step that does not go through (a key or .reg.pending that stays) stops the install with
+  ; .reg.pending, the attempt marker, the backup and RunOnce in place for the next try.
   ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
     StrCpy $R0 ""
     StrCpy $R1 ""
@@ -392,10 +427,10 @@ Var SeuOfficePagesUpdateMode
     ${EndIf}
     ${If} $R0 != ""
     ${AndIf} ${FileExists} "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      !insertmacro SeuOfficeClearRestoreState
+      ${If} $R7 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The finished install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
+      ${EndIf}
       Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$R0"
     ${ElseIf} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
       nsExec::Exec '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}"'
@@ -403,15 +438,20 @@ Var SeuOfficePagesUpdateMode
       ${If} $1 != 0
         !insertmacro SeuOfficeKeepInstalled "An unrecovered previous uninstall backup exists in ${SEUOFFICE_UNINSTALL_BACKUP}."
       ${EndIf}
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      !insertmacro SeuOfficeClearRestoreState
+      ${If} $R7 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The restored install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
+      ${EndIf}
     ${ElseIf} $R1 == "delete-only"
       DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_KEY}"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      !insertmacro SeuOfficeUninstallKeyLeft $1
+      ${If} $1 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The failed install's uninstall registration could not be removed."
+      ${EndIf}
+      !insertmacro SeuOfficeClearRestoreState
+      ${If} $R7 == "1"
+        !insertmacro SeuOfficeKeepInstalled "The restored install's restore state ${SEUOFFICE_UNINSTALL_PENDING} could not be removed."
+      ${EndIf}
     ${Else}
       !insertmacro SeuOfficeKeepInstalled "An unrecovered uninstall restore state exists without ${SEUOFFICE_UNINSTALL_BACKUP}."
     ${EndIf}
@@ -579,20 +619,16 @@ Var SeuOfficePagesUpdateMode
     ${If} ${Errors}
     ${OrIfNot} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"
       Delete "${SEUOFFICE_UNINSTALL_PENDING_TMP}"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
+      ; a .reg.pending that stays keeps RunOnce: nothing moved, its restore is a no-op
+      !insertmacro SeuOfficeClearRestoreState
       !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be committed."
     ${EndIf}
     ClearErrors
     Rename "$INSTDIR" "$INSTDIR.previous"
     ${If} ${Errors}
     ${OrIfNot} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
-      Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-      Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-      DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-      Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+      ; a .reg.pending that stays keeps RunOnce: the folder did not move, its restore is a no-op
+      !insertmacro SeuOfficeClearRestoreState
       !insertmacro SeuOfficeKeepInstalled "A file of the installed version is in use."
     ${EndIf}
     StrCpy $SeuOfficePrevious "$INSTDIR.previous"
@@ -766,7 +802,11 @@ Var SeuOfficePagesUpdateMode
       ; (on Electron->Tauri rollback, the Electron entry was left in place)
       ${If} $R8 == "0"
         DeleteRegKey HKCU "${SEUOFFICE_UNINSTALL_KEY}"
-        ${If} $SeuOfficeHadUninstall == "1"
+        !insertmacro SeuOfficeUninstallKeyLeft $0
+        ${If} $0 == "1"
+          DetailPrint "Rollback could not remove the failed uninstall registration; preserving backup and RunOnce recovery."
+          StrCpy $R8 "1"
+        ${ElseIf} $SeuOfficeHadUninstall == "1"
           ${If} ${FileExists} "${SEUOFFICE_UNINSTALL_BACKUP}"
             nsExec::Exec '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}"'
             Pop $0
@@ -782,10 +822,10 @@ Var SeuOfficePagesUpdateMode
       ${EndIf}
       ; Only delete the backup, pending marker, and RunOnce recovery path after both directory and registry restore succeeded.
       ${If} $R8 == "0"
-        Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-        Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-        DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-        Delete "${SEUOFFICE_RESTORE_SCRIPT}"
+        !insertmacro SeuOfficeClearRestoreState
+        ${If} $R7 == "1"
+          DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed; RunOnce finishes the cleanup at the next sign-in."
+        ${EndIf}
         ; the previous version starts and its updater sees the failed install
         nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--updated"
         SetErrorLevel 3
@@ -798,15 +838,18 @@ Var SeuOfficePagesUpdateMode
 
   ; the install stands: write static and per-attempt completion markers, then clear
   ; pending/backup files BEFORE removing RunOnce so crashes never orphan backups without RunOnce.
+  ; A .reg.pending that stays keeps the attempt marker and RunOnce: RunOnce's committed branch
+  ; or the next install's finishes the cleanup without touching the new Uninstall key.
   FileOpen $6 "$INSTDIR\${SEUOFFICE_COMPLETE_MARK}" w
   FileClose $6
   FileOpen $6 "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" w
   FileClose $6
-  Delete "${SEUOFFICE_UNINSTALL_PENDING}"
-  Delete "${SEUOFFICE_UNINSTALL_BACKUP}"
-  DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"
-  Delete "${SEUOFFICE_RESTORE_SCRIPT}"
-  Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+  !insertmacro SeuOfficeClearRestoreState
+  ${If} $R7 == "1"
+    DetailPrint "${SEUOFFICE_UNINSTALL_PENDING} could not be removed; RunOnce finishes the cleanup at the next sign-in."
+  ${Else}
+    Delete "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt"
+  ${EndIf}
   ${If} $SeuOfficePrevious != ""
     RMDir /r "$SeuOfficePrevious"
   ${EndIf}
