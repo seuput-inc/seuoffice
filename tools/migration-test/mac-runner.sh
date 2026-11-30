@@ -1182,8 +1182,18 @@ update_path() {
   fi
   result "[$mode] seeded"
 
-  # the document open again, the way a person has it when the update comes
+  # the document open again, the way a person has it when the update comes.
+  # The undecided recovery copy seeded above makes the old app ask about it
+  # first ("Documents with unsaved content") and hold the document until the
+  # list is answered; a person answers "Decide later" (launch-list.mjs).
   start_app "$doc"
+  if ! run_bounded "old app launch list" "${LAUNCH_LIST_TIMEOUT:-120}" \
+    node "$here/probe.mjs" launch-list --port "$port" --timeout 90 >"$out/launch-list-$mode.json"; then
+    diagnose "$mode-launch-list"
+    result "FAILED: [$mode] the old app's crash-recovery launch list was not answered: $(cat "$out/launch-list-$mode.json" 2>/dev/null)"
+    exit 1
+  fi
+  result "[$mode] old app launch list: $(cat "$out/launch-list-$mode.json")"
   wait_docs_page || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   sleep 5
   if [ "$mode" = unsaved ]; then
