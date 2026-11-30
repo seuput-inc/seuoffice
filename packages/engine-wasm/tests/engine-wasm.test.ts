@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   EngineError,
   engineCall,
   engineInvoke,
+  engineModule,
   engineReady,
   initEngineSync,
   revive,
@@ -65,5 +66,45 @@ describe('revive', () => {
         undefined,
       ),
     ).toEqual({ a: Infinity, b: [-Infinity, NaN] })
+  })
+})
+
+describe('initEngine module sharing', () => {
+  // Minimal valid empty WebAssembly module (magic + version 1)
+  const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+
+  it('retains the compiled WebAssembly.Module and accepts a precompiled module directly', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/index')
+    expect(fresh.engineModule()).toBeNull()
+    const precompiled = new WebAssembly.Module(EMPTY_WASM)
+    await fresh.initEngine(precompiled)
+    expect(fresh.engineReady()).toBe(true)
+    expect(fresh.engineModule()).toBe(precompiled)
+  })
+
+  it('initEngineSync also retains the compiled WebAssembly.Module', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/index')
+    fresh.initEngineSync(EMPTY_WASM)
+    expect(fresh.engineReady()).toBe(true)
+    expect(fresh.engineModule()).toBeInstanceOf(WebAssembly.Module)
+  })
+
+  it('compiles a non-wasm-MIME Response without cloning the body stream', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/index')
+    const response = new Response(EMPTY_WASM, {
+      headers: { 'content-type': 'application/octet-stream' },
+    })
+    const cloneSpy = vi.spyOn(response, 'clone')
+    await fresh.initEngine(response)
+    expect(cloneSpy).not.toHaveBeenCalled()
+    expect(fresh.engineReady()).toBe(true)
+    expect(fresh.engineModule()).toBeInstanceOf(WebAssembly.Module)
+  })
+
+  it('keeps engineModule exported on static import too', () => {
+    expect(typeof engineModule).toBe('function')
   })
 })

@@ -9,9 +9,9 @@
 // - A page or a worker: `await initDocxEngine(url)` once, before the first
 //   call (the editor mounts after it). `@seuoffice/docx-engine/engine-url` is
 //   the URL of the wasm file the bundler emits.
-import { engineReady, initEngine, initEngineSync } from '@seuoffice/engine-wasm'
+import { engineModule, engineReady, initEngine, initEngineSync } from '@seuoffice/engine-wasm'
 
-/** A URL, a fetch response or the bytes of the wasm file. */
+/** A URL, a fetch response, raw bytes, or an already-compiled WebAssembly.Module. */
 export type DocxEngineSource = Parameters<typeof initEngine>[0]
 
 /** Instantiate the engine from its bytes, synchronously. A second call does nothing. */
@@ -19,7 +19,7 @@ export function initDocxEngineSync(bytes: BufferSource): void {
   initEngineSync(bytes)
 }
 
-/** Instantiate the engine from a URL, a response or its bytes. Await it before the first call. A second call does nothing. */
+/** Instantiate the engine from a URL, a response, bytes, or a compiled module. Await it before the first call. A second call does nothing. */
 export function initDocxEngine(source: DocxEngineSource): Promise<void> {
   return initEngine(source)
 }
@@ -27,4 +27,9 @@ export function initDocxEngine(source: DocxEngineSource): Promise<void> {
 /** Whether the engine has been started. */
 export function docxEngineReady(): boolean {
   return engineReady()
+}
+
+/** The compiled WebAssembly module for sharing with same-origin workers without recompiling. */
+export function docxEngineModule(): WebAssembly.Module | null {
+  return engineModule()
 }
