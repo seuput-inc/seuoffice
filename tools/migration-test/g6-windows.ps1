@@ -466,8 +466,13 @@ try {
           Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue
           throw 'kill-installer did not observe RunOnce registration and .previous backup within 60s'
         }
-        Stop-Process -Id $installer.Id -Force
+        # The held handle keeps the PID; Kill() exits with -1, so any other
+        # exit code means the installer ended on its own first.
+        $installer.Kill()
         if (!$installer.WaitForExit(30000)) { throw 'killed installer did not terminate' }
+        if ($installer.ExitCode -ne -1) {
+          throw "kill-installer: the installer ended on its own (exit code $($installer.ExitCode)) before it was killed"
+        }
         $expectedCmd = "`"$env:SystemRoot\System32\cmd.exe`" /c `"$restoreScript`""
         if ($cmd -ine $expectedCmd) {
           throw "unexpected RunOnce command: $cmd (expected $expectedCmd)"
