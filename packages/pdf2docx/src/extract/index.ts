@@ -129,6 +129,11 @@ export interface ExtractOptions {
    * content-lost guard.
    */
   cellData?: boolean
+  /**
+   * skip the eager scale-2 fallback render on scanned pages when the caller
+   * will run OCR first and render the scale-2 fallback lazily only if OCR declines.
+   */
+  deferScannedRender?: boolean
 }
 
 /** ToUnicode quality gate: this share of bad code points marks the page degraded */
@@ -557,6 +562,9 @@ function readImages(
   /** page /Rotate in quarter turns: GetRenderedBitmap ignores it, so the pixels
    * turn here to land upright in the display-space box (P27) */
   rotation = 0,
+  /** when a box alone guarantees a scanned page whose images will be discarded,
+   * keep its geometry without decoding/PNG-encoding the scan bitmap */
+  skipPayloadBox?: (box: Rect) => boolean,
 ): ExtractedImage[] {
   const images: ExtractedImage[] = []
   const count = m._FPDFPage_CountObjects(page)
@@ -660,7 +668,26 @@ function readImages(
       const axisAligned = Math.abs(mb) + Math.abs(mc) < 1e-3 * (Math.abs(ma) + Math.abs(md))
       if (shrinks && axisAligned) cropBox = visible
     }
-    if (skipBox !== undefined && skipBox(cropBox ?? box)) return
+    const effectiveBox = cropBox ?? box
+    if (skipBox !== undefined && skipBox(effectiveBox)) return
+    if (skipPayloadBox !== undefined && skipPayloadBox(effectiveBox)) {
+      const [naturalW, naturalH] = withAlloc(m, 8, (p) =>
+        m._FPDFImageObj_GetImagePixelSize(obj, p, p + 4)
+          ? [m.HEAPU32[p >> 2]!, m.HEAPU32[(p >> 2) + 1]!]
+          : [0, 0],
+      )
+      if (naturalW > 0 && naturalH > 0) {
+        images.push({
+          box: effectiveBox,
+          data: new Uint8Array(0),
+          mime: 'image/png',
+          pixelWidth: naturalW,
+          pixelHeight: naturalH,
+          z,
+        })
+        return
+      }
+    }
     const crop: CropWindow | null = cropBox
       ? {
           left: (cropBox.x0 - box.x0) / (box.x1 - box.x0),
@@ -2901,7 +2928,27 @@ export function extractPage(
       intersectArea(box, { x0: 0, y0: 0, x1: widthPt, y1: heightPt }) / pageAreaRaw >=
         OCR_SCAN_IMAGE_COVER
     const ocrSkip = ocrTextRecovered ? coversPage : undefined
-    let images = readImages(m, doc, page, bgActive ? bgStack.count : 0, ocrSkip, rotation)
+    const skipScanImagePayload =
+      options.deferScannedRender === true && !hasRealText && !ocrTextRecovered && !bgActive
+        ? (rawBox: Rect): boolean => {
+            const b: Rect = { ...rawBox }
+            if (shifted) shiftRect(b, dx, dy)
+            if (rotation === 1 || rotation === 2 || rotation === 3) {
+              rotateToDisplay(rotation, widthPt, heightPt).rect(b)
+            }
+            const displayArea = rectArea(pageRect)
+            return displayArea > 0 && intersectArea(b, pageRect) / displayArea > SCANNED_IMAGE_COVER
+          }
+        : undefined
+    let images = readImages(
+      m,
+      doc,
+      page,
+      bgActive ? bgStack.count : 0,
+      ocrSkip,
+      rotation,
+      skipScanImagePayload,
+    )
     const patternFills = readPatternFills(
       m,
       doc,
@@ -3047,9 +3094,11 @@ export function extractPage(
       rotatedDropped = before - chars.length
     }
     const needsRender = quality.scanned || quality.degraded
-    const render = needsRender
-      ? (renderPagePng(m, page, options.renderScale ?? 2) ?? undefined)
-      : undefined
+    const deferRender = options.deferScannedRender === true && quality.scanned && !quality.degraded
+    const render =
+      needsRender && !deferRender
+        ? (renderPagePng(m, page, options.renderScale ?? 2) ?? undefined)
+        : undefined
     // control-code chars on an otherwise-healthy page (one mojibake heading
     // on a valid CJK page) leave the stream AFTER the quality verdict — they
     // render as tofu in Word and shift every following span. The hyphen

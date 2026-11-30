@@ -106,6 +106,26 @@ describe('encodeRgbaPng', () => {
     expect((await decode(png)).width).toBe(w)
   })
 
+  it('handles an opaque grey prefix transitioning into colour or translucency', async () => {
+    // 256 opaque greys followed by one coloured pixel exceeds PALETTE_MAX -> RGB
+    const w = 17
+    const h = 16
+    const rgba = new Uint8Array(w * h * 4)
+    for (let i = 0; i < 256; i++) rgba.set([i, i, i, 255], i * 4)
+    for (let i = 256; i < w * h; i++) rgba.set([255, 0, 0, 255], i * 4)
+    const pngRgb = encodeRgbaPng(rgba, w, h)
+    expect(ihdr(pngRgb).colorType).toBe(2)
+    expect((await decode(pngRgb)).width).toBe(w)
+
+    // 4 opaque greys followed by 1 coloured pixel stays indexed (5-entry palette, 4-bit)
+    const small = new Uint8Array(5 * 4)
+    for (let i = 0; i < 4; i++) small.set([i * 40, i * 40, i * 40, 255], i * 4)
+    small.set([10, 200, 30, 255], 4 * 4)
+    const pngIdx = encodeRgbaPng(small, 5, 1)
+    expect(ihdr(pngIdx)).toMatchObject({ bitDepth: 4, colorType: 3 })
+    expect((await decode(pngIdx)).width).toBe(5)
+  })
+
   it('rejects a size mismatch', () => {
     expect(() => encodeRgbaPng(new Uint8Array(10), 2, 2)).toThrow(/expected/)
   })

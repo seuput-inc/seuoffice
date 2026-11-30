@@ -19,7 +19,7 @@ import {
 import type { ExtractedPage, PdfiumModule } from './extract'
 import type { IrPage, PageBlock, PageRender, TextBlock } from './ir'
 import { coverageRatio, type Rect } from './geometry'
-import { recognizeScannedPage, tryOcrScannedPage, type PageOcr } from './ocr'
+import { recognizeScannedPage, tryOcrScannedPage, type OcrRecognition, type PageOcr } from './ocr'
 
 export interface ConvertOptions {
   /** initialized @embedpdf/pdfium module (see package header comment) */
@@ -321,6 +321,7 @@ export async function extractIrDocument(
             renderScale: opts.renderScale,
             rasterizeVectorRegions: !opts.cellData,
             cellData: opts.cellData,
+            deferScannedRender: Boolean(opts.ocr),
           }),
         )
       }
@@ -353,6 +354,7 @@ export async function extractIrDocument(
       // one ordered-list run state for the whole document: a list split by a
       // page break keeps its numbering when the run continues on the next page
       const listSeq: ListSeq = { next: 0 }
+      let prefetchedHi: { index: number; render: PageRender | undefined } | undefined
 
       for (let i = 0; i < total; i++) {
         const extracted = extractedPages[i]!
@@ -372,14 +374,41 @@ export async function extractIrDocument(
         // (Electron, CLI) the conversion never yields mid-document.
         let ocrConfidence: number | undefined
         if (page.scanned && opts.ocr) {
+          const hiScale = Math.max(opts.renderScale ?? 2, 3)
           const hiRender =
-            renderPageByIndexPng(m, doc, i, Math.max(opts.renderScale ?? 2, 3)) ?? undefined
+            prefetchedHi && prefetchedHi.index === i
+              ? prefetchedHi.render
+              : (renderPageByIndexPng(m, doc, i, hiScale) ?? undefined)
+          prefetchedHi = undefined
           const answer = recognizeScannedPage(extracted, opts.ocr, hiRender)
-          const recognition = answer instanceof Promise ? await answer : answer
+          let recognition: OcrRecognition | null
+          if (answer instanceof Promise) {
+            // While an async OCR engine (such as the native OCR helper over worker IPC)
+            // runs out-of-process, pre-render the next scanned page so PDFium + PNG work
+            // overlaps with OS OCR instead of leaving the worker idle between pages.
+            let nextScanned = -1
+            for (let j = i + 1; j < total; j++) {
+              if (extractedPages[j]!.scanned && !extractedPages[j]!.degraded) {
+                nextScanned = j
+                break
+              }
+            }
+            if (nextScanned >= 0) {
+              prefetchedHi = {
+                index: nextScanned,
+                render: renderPageByIndexPng(m, doc, nextScanned, hiScale) ?? undefined,
+              }
+            }
+            recognition = await answer
+          } else {
+            recognition = answer
+          }
           const recovered = tryOcrScannedPage(extracted, recognition, listSeq)
           if (recovered) {
             page = recovered.page
             ocrConfidence = recovered.confidence
+          } else if (!page.render) {
+            page.render = renderPageByIndexPng(m, doc, i, opts.renderScale ?? 2) ?? undefined
           }
         }
 
