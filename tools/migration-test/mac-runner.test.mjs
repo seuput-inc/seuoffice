@@ -576,7 +576,7 @@ test('P1-1: keychain and CA cleanup verify absence and forbid silent PASS when r
   if (process.platform === 'win32') return
 
   // Cleanup must run explicitly BEFORE `result passed` / `result.json`.
-  const resultPassedIdx = macRunner.indexOf('result passed')
+  const resultPassedIdx = macRunner.indexOf('run_passed=true')
   const secondCheckedIdx = macRunner.indexOf('result "second update checked $next_version"')
   assert.notEqual(resultPassedIdx, -1)
   assert.notEqual(secondCheckedIdx, -1)
@@ -1083,7 +1083,7 @@ exit 7
   // A recorded deadline miss blocks the passing receipt.
   const gate = macRunner.slice(
     macRunner.indexOf('result "second update checked $next_version"'),
-    macRunner.indexOf('result passed'),
+    macRunner.indexOf('run_passed=true'),
   )
   assert.match(gate, /timeout_failed/)
 })
@@ -1169,19 +1169,26 @@ test('P1-e: a run invalidates an earlier passing receipt before anything can fai
     for (const name of stale) writeFileSync(join(out, name), '{"passed":true}\n')
   }
 
-  // 1. Not even a GitHub-hosted runner: the earlier receipt is already gone.
+  // 1. Not a GitHub-hosted runner: the host guard stops the run before it deletes
+  // or creates anything, so a developer machine keeps every file as it was.
   seedStale()
-  const guard = spawnSync('/bin/bash', [macRunnerPath, 'v0', 'to.zip', '0.0.1', out, '', ''], {
-    encoding: 'utf8',
-    env: { ...process.env, GITHUB_ACTIONS: '', RUNNER_ENVIRONMENT: '', RUNNER_TEMP: '' },
-  })
-  assert.notEqual(guard.status, 0)
+  const fresh = join(root, 'never-created')
+  for (const target of [out, fresh]) {
+    const guard = spawnSync('/bin/bash', [macRunnerPath, 'v0', 'to.zip', '0.0.1', target, '', ''], {
+      encoding: 'utf8',
+      env: { ...process.env, GITHUB_ACTIONS: '', RUNNER_ENVIRONMENT: '', RUNNER_TEMP: '' },
+    })
+    assert.notEqual(guard.status, 0)
+    assert.match(guard.stderr, /GitHub-hosted runner/)
+  }
   for (const name of stale) {
-    assert.throws(
-      () => readFileSync(join(out, name)),
-      `${name} from an earlier run must be invalidated`,
+    assert.equal(
+      readFileSync(join(out, name), 'utf8'),
+      '{"passed":true}\n',
+      `${name} must not be touched off a GitHub-hosted runner`,
     )
   }
+  assert.throws(() => readFileSync(fresh), 'the output folder must not be created off a runner')
 
   // 2. A run that fails later (the default profile cannot be proven absent) leaves no receipt either.
   seedStale()
@@ -1202,6 +1209,7 @@ test('P1-e: a run invalidates an earlier passing receipt before anything can fai
 
   // 3. The exit handler drops a receipt whenever the run's final status is a failure.
   const fnFinish = extractFunction(macRunner, 'finish_exit')
+  const fnPathAbsent = extractFunction(macRunner, 'path_absent')
   for (const [rc, cleanup, expected] of [
     ['3', '', 3],
     ['0', 'secret files cleanup failed', 1],
@@ -1210,13 +1218,264 @@ test('P1-e: a run invalidates an earlier passing receipt before anything can fai
     const res = runStrict(
       `
 out="${out}"
+run_passed=true
 cleanup_failed="${cleanup}"
 timeout_failed=
+${fnPathAbsent}
 ${fnFinish}
 finish_exit ${rc}
 `,
     )
     assert.equal(res.status, expected, res.stderr + res.stdout)
     assert.throws(() => readFileSync(join(out, 'result.json')), `receipt kept after exit ${rc}`)
+  }
+})
+
+test('P1-f: a surviving process group is a failure (125) even when the command exited with an absence code', () => {
+  if (process.platform === 'win32') return
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  // Mock a process group that outlives every kill: the group never reads as gone.
+  const survivor = fnTimeout.replace(
+    'const groupGone = () => {',
+    'const groupGone = () => false\n    const realGroupGone = () => {',
+  )
+  assert.notEqual(survivor, fnTimeout, 'groupGone not found in run_with_timeout')
+  const res = runStrict(`
+${survivor}
+rc=0
+run_with_timeout 10 /bin/sh -c 'exit 44' 2>/dev/null || rc=$?
+echo "RC=$rc"
+`)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.match(
+    res.stdout,
+    /^RC=125$/m,
+    'exit 44 means "not found" to callers; a surviving group must not read as that',
+  )
+})
+
+test('P1-g: an absence that cannot be checked (permission denied) is not an absence', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const fnPathAbsent = extractFunction(macRunner, 'path_absent')
+  const fnRemove = extractFunction(macRunner, 'remove_paths_verified')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-absent-'))
+  const sealed = join(root, 'sealed')
+  t.after(() => {
+    chmodSync(sealed, 0o700)
+    rmSync(root, { recursive: true, force: true })
+  })
+  mkdirSync(join(sealed, 'store'), { recursive: true })
+  writeFileSync(join(sealed, 'store', 'residue'), 'x')
+  chmodSync(sealed, 0o000)
+  const res = runStrict(`
+result() { printf '%s\\n' "$1"; }
+cleanup_failed=
+${fnPathAbsent}
+${fnRemove}
+for p in "${join(root, 'missing')}" "${join(root)}" "${join(sealed, 'store')}"; do
+  rc=0; path_absent "$p" || rc=$?; echo "ABSENT_RC=$rc"
+done
+if remove_paths_verified "sealed store" "${join(sealed, 'store')}"; then echo REMOVE_PASS; fi
+echo "REASON=$cleanup_failed"
+`)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.deepEqual(
+    [...res.stdout.matchAll(/ABSENT_RC=(\d+)/g)].map((m) => m[1]),
+    ['0', '1', '2'],
+    'missing, present and unreadable paths',
+  )
+  assert.doesNotMatch(res.stdout, /REMOVE_PASS/)
+  assert.match(res.stdout, /REASON=.*sealed store/)
+})
+
+test('P1-h: the passing receipt is written only after every store is proven absent and every cleanup and write succeeded', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const fnPathAbsent = extractFunction(macRunner, 'path_absent')
+  const fnRemove = extractFunction(macRunner, 'remove_paths_verified')
+  const fnReceipt = extractFunction(macRunner, 'write_receipt')
+  const fnFinish = extractFunction(macRunner, 'finish_exit')
+  const unlock = []
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-pass-'))
+  t.after(() => {
+    for (const dir of unlock) chmodSync(dir, 0o700)
+    rmSync(root, { recursive: true, force: true })
+  })
+  const run = (name, { rc = 0, passed = true, cleanup = '', setup = () => {} } = {}) => {
+    const dir = join(root, name)
+    const out = join(dir, 'out')
+    const ud = join(dir, 'Application Support', 'seuoffice')
+    const webkit = join(dir, 'WebKit', 'com.seuput.seuoffice')
+    for (const store of [ud, webkit]) {
+      mkdirSync(join(store, 'Default'), { recursive: true })
+      writeFileSync(join(store, 'Default', 'data'), 'x')
+    }
+    mkdirSync(out, { recursive: true })
+    writeFileSync(join(out, 'notes.tsv'), '')
+    writeFileSync(join(out, 'result.txt'), '')
+    setup({ out, ud, webkit })
+    const res = runStrict(`
+out="${out}"
+default_ud="${ud}"
+default_webkit="${webkit}"
+from=v0.12.40 to_version=0.13.0 next_version=0.13.1 channel=latest
+to_receipt= next_receipt=
+adhoc_keychain_cleared=true feed_rewritten=false resigned=false
+run_passed=${passed}
+cleanup_failed="${cleanup}"
+timeout_failed=
+quit_failed=
+result() { printf '%s\\n' "$1" >>"$out/result.txt"; }
+${fnPathAbsent}
+${fnRemove}
+${fnReceipt}
+${fnFinish}
+finish_exit ${rc}
+`)
+    let receipt = null
+    try {
+      receipt = JSON.parse(readFileSync(join(out, 'result.json'), 'utf8'))
+    } catch {}
+    return { res, receipt, out, ud, webkit }
+  }
+
+  // Everything clean: the stores are removed and proven gone, then the receipt is written.
+  const ok = run('ok')
+  assert.equal(ok.res.status, 0, ok.res.stderr + ok.res.stdout)
+  assert.equal(ok.receipt?.passed, true)
+  assert.throws(() => readFileSync(join(ok.webkit, 'Default', 'data')), 'WebKit store left behind')
+  assert.throws(() => readFileSync(join(ok.ud, 'Default', 'data')), 'profile left behind')
+  assert.match(readFileSync(join(ok.out, 'result.txt'), 'utf8'), /^passed$/m)
+
+  const failing = {
+    // the last WebKit store cannot be removed
+    'webkit-residue': {
+      setup: ({ webkit }) => {
+        chmodSync(join(webkit, 'Default'), 0o500)
+        unlock.push(join(webkit, 'Default'))
+      },
+    },
+    // the WebKit store cannot even be checked
+    'webkit-unreadable': {
+      setup: ({ webkit }) => {
+        const parent = join(webkit, '..')
+        chmodSync(parent, 0o000)
+        unlock.push(parent)
+      },
+    },
+    // a cleanup step of the exit handler failed
+    'cleanup-failed': { cleanup: 'synthetic keychain item still present or deletion failed' },
+    // the output folder refuses the receipt
+    'out-read-only': {
+      setup: ({ out }) => {
+        chmodSync(out, 0o500)
+        unlock.push(out)
+      },
+    },
+    // the run never reached its end
+    'not-passed': { passed: false },
+  }
+  for (const [name, opts] of Object.entries(failing)) {
+    const r = run(name, opts)
+    assert.notEqual(r.res.status, 0, `${name}: ${r.res.stderr}${r.res.stdout}`)
+    assert.equal(r.receipt, null, `${name}: a passing receipt was left behind`)
+    assert.throws(
+      () => readFileSync(join(r.out, 'result.json.tmp')),
+      `${name}: partial receipt left`,
+    )
+    assert.doesNotMatch(readFileSync(join(r.out, 'result.txt'), 'utf8'), /^passed$/m, name)
+  }
+})
+
+test('P1-h: a cleanup failure in the exit trap leaves no passing receipt', (t) => {
+  if (process.platform === 'win32') return
+  const names = [
+    'path_absent',
+    'remove_paths_verified',
+    'cleanup_secrets',
+    'cleanup_work',
+    'stop_feed_server',
+    'force_stop',
+    'write_receipt',
+    'finish_exit',
+  ]
+  const fns = names.map((name) => extractFunction(macRunner, name)).join('\n')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-trap-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const out = join(root, 'out')
+  mkdirSync(out)
+  writeFileSync(join(out, 'notes.tsv'), '')
+  const res = runStrict(`
+app="/nonexistent/SeuOffice.app"
+out="${out}"
+secrets_dir="${join(root, 'secrets')}"
+work_dir="${join(root, 'work')}"
+default_ud="${join(root, 'ud')}"
+default_webkit="${join(root, 'webkit')}"
+from=v0 to_version=0.13.0 next_version= channel=latest to_receipt= next_receipt=
+adhoc_keychain_cleared=true feed_rewritten=false resigned=false
+cleanup_failed= timeout_failed= quit_failed=
+result() { printf '%s\\n' "$1" >>"$out/result.txt"; }
+clear_adhoc_keychain_items() { cleanup_failed="synthetic keychain item still present"; return 1; }
+cleanup_proxy_tls() { return 0; }
+${fns}
+${macRunner.match(/^trap '.*' EXIT$/m)[0]}
+run_passed=true
+exit 0
+`)
+  assert.equal(res.status, 1, res.stderr + res.stdout)
+  assert.throws(
+    () => readFileSync(join(out, 'result.json')),
+    'receipt written despite a failed cleanup',
+  )
+})
+
+test('P1-i: a trust listing cut by a deadline or a surviving process is not proof of absence', () => {
+  if (process.platform === 'win32') return
+  const fnCaPresent = extractFunction(macRunner, 'proxy_ca_present')
+  for (const rc of [124, 125]) {
+    const res = runStrict(`
+proxy_ca_cn="SeuOffice Migration Runner CA"
+proxy_ca_sha1="DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF"
+run_with_timeout() {
+  shift
+  if [ "$1 $2" = "security find-certificate" ]; then return 44; fi
+  echo "SecTrustSettingsCopyCertificates: No Trust Settings were found."
+  return ${rc}
+}
+${fnCaPresent}
+if proxy_ca_present; then echo PRESENT; else echo ABSENT; fi
+`)
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.match(res.stdout, /^PRESENT$/m, `trust listing ended with ${rc}`)
+  }
+})
+
+test('P1-i: force_stop proves no app process outlives the run', (t) => {
+  if (process.platform === 'win32') return
+  const fnForceStop = extractFunction(macRunner, 'force_stop')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-force-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  mkdirSync(binDir)
+  writeStub(join(binDir, 'pkill'), '#!/bin/sh\nexit 0\n')
+  // 0: a process that survives every kill; 3: pgrep itself failed
+  for (const pgrepRc of [0, 3]) {
+    writeStub(join(binDir, 'pgrep'), `#!/bin/sh\nexit ${pgrepRc}\n`)
+    const res = runStrict(
+      `
+app="/nonexistent/SeuOffice.app"
+cleanup_failed=
+result() { printf '%s\\n' "$1"; }
+ask_quit() { :; }
+wait_until() { return 1; }
+clear_adhoc_keychain_items() { return 0; }
+${fnForceStop}
+force_stop || true
+echo "REASON=$cleanup_failed"
+`,
+      { env: { PATH: `${binDir}:${process.env.PATH ?? ''}` } },
+    )
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.match(res.stdout, /REASON=.*SeuOffice process/, `pgrep exit ${pgrepRc}`)
   }
 })
