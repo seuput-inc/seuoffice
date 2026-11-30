@@ -633,50 +633,148 @@ function topLevelLinesOutsideMacros(source) {
   return lines
 }
 
-function guiInitBody() {
-  const start = hooks.indexOf('!macro MUI_FUNCTION_GUIINIT')
+function macroBody(name) {
+  const start = hooks.indexOf(`!macro ${name}`)
   if (start === -1) return null
-  const body = hooks.slice(start, hooks.indexOf('!macroend', start))
-  return body.slice(
-    body.indexOf('Function .onGUIInit') + 'Function .onGUIInit'.length,
-    body.indexOf('FunctionEnd'),
-  )
+  const body = hooks.slice(hooks.indexOf('\n', start) + 1, hooks.indexOf('!macroend', start))
+  return body.split('\n')
 }
 
-// NSIS FileFunc GetOptions: the option's first character is the delimiter and
-// the name matches without regard to case.
-const hasOption = (cmdline, option) => cmdline.toLowerCase().includes(option.toLowerCase())
+function guiInitLines() {
+  const lines = macroBody('MUI_FUNCTION_GUIINIT')
+  if (lines === null) return []
+  const trimmed = lines.map((line) => line.trim())
+  return lines.slice(trimmed.indexOf('Function .onGUIInit') + 1, trimmed.indexOf('FunctionEnd'))
+}
 
-// The installer's start as the template runs it: .onInit reads /P and /UPDATE,
-// then .onGUIInit (hooks.nsh's), then the welcome page's pre function
-// SkipIfPassive. Returns whether the welcome page waits for a click.
-function welcomePageShown(cmdline) {
-  const vars = {
-    $PassiveMode: hasOption(cmdline, '/P') ? '1' : '',
-    $UpdateMode: hasOption(cmdline, '/UPDATE') ? '1' : '',
-  }
-  const body = guiInitBody()
-  if (body !== null) {
-    let errors = false
-    const stack = []
-    const active = () => stack.every(Boolean)
-    for (const raw of body.split('\n')) {
-      const line = raw.trim()
-      if (!line || line.startsWith(';')) continue
-      if (/^!(ifdef|endif|insertmacro MUI_GUIINIT_OUTERDIALOG)\b/.test(line)) continue
-      if (line.startsWith('Call ')) continue
-      let m
-      if (line === '${EndIf}') stack.pop()
-      else if (line === '${IfNot} ${Errors}') stack.push(active() && !errors)
-      else if (!active()) continue
-      else if (line === 'ClearErrors') errors = false
-      else if ((m = /^\$\{GetOptions\} \$CMDLINE "([^"]+)" \$\d$/.exec(line)))
-        errors = !hasOption(cmdline, m[1])
-      else if ((m = /^StrCpy (\$\w+) (\S+)$/.exec(line))) vars[m[1]] = m[2]
-      else throw new Error(`unhandled .onGUIInit instruction in test simulator: ${line}`)
+// Runs a few lines of NSIS: the instructions hooks.nsh uses where the template
+// starts and enters the install section. `parameters` is what ${GetParameters}
+// gives: the command line without the installer's own path.
+function runNsis(lines, vars, parameters) {
+  const code = []
+  const expand = (raw) => {
+    for (const line of raw) {
+      const trimmed = line.trim()
+      const m = /^!insertmacro (\w+)(.*)$/.exec(trimmed)
+      if (m && m[1] !== 'MUI_GUIINIT_OUTERDIALOG') {
+        const body = macroBody(m[1])
+        if (body === null) throw new Error(`unknown macro ${m[1]}`)
+        const params = /^!macro \w+ (.*)$/
+          .exec(hooks.slice(hooks.indexOf(`!macro ${m[1]}`)).split('\n')[0])[1]
+          .split(/\s+/)
+        const args = m[2].trim().match(/"[^"]*"|\S+/g) ?? []
+        expand(
+          body.map((l) =>
+            params.reduce(
+              (acc, p, i) => acc.replaceAll(`\${${p}}`, args[i].replace(/^"|"$/g, '')),
+              l,
+            ),
+          ),
+        )
+      } else if (trimmed && !trimmed.startsWith(';')) code.push(trimmed)
     }
   }
-  return vars.$PassiveMode !== '1'
+  expand(lines)
+
+  const stack = []
+  const value = (token) =>
+    token
+      .replace(/^"|"$/g, '')
+      .replace(/\$(R\d|\d|PassiveMode|UpdateMode)\b/g, (_, name) => vars[`$${name}`] ?? '')
+  const tokens = (line) => line.match(/"[^"]*"|\S+/g)
+  // the line that closes the block opened at `from` (blocks of one kind nest)
+  const matching = (from, open, close) => {
+    let depth = 0
+    for (let i = from; i < code.length; i += 1) {
+      if (open.some((prefix) => code[i].startsWith(prefix))) depth += 1
+      if (code[i] === close && --depth === 0) return i
+    }
+    throw new Error(`no ${close} for line ${from}`)
+  }
+  // FileFunc's ${GetOptions}: the option's first character is the delimiter,
+  // the rest matches without regard to case and may run on ("--updatedX")
+  const getOptionFound = (option) =>
+    parameters
+      .replace(/"[^"]*"/g, '')
+      .toLowerCase()
+      .includes(option.toLowerCase())
+  const IF = ['${If} ', '${IfNot} ']
+  let errors = false
+  const loops = []
+  let steps = 0
+  for (let pc = 0; pc < code.length; pc += 1) {
+    if (++steps > 10000) throw new Error('NSIS simulator loop')
+    const line = code[pc]
+    const t = tokens(line)
+    if (
+      /^!(ifdef|endif)\b/.test(line) ||
+      t[0] === 'Call' ||
+      line.startsWith('!insertmacro MUI_GUIINIT_OUTERDIALOG')
+    )
+      continue
+    if (t[0] === 'ClearErrors') errors = false
+    else if (t[0] === '${GetOptions}' && t[1] === '$CMDLINE') errors = !getOptionFound(value(t[2]))
+    else if (line === '${IfNot} ${Errors}') {
+      if (errors) pc = matching(pc, IF, '${EndIf}')
+    } else if (t[0] === 'Push') stack.push(value(t[1]))
+    else if (t[0] === 'Pop') vars[t[1]] = stack.pop()
+    else if (t[0] === '${GetParameters}') vars[t[1]] = parameters
+    else if (t[0] === 'StrLen') vars[t[1]] = String(value(t[2]).length)
+    else if (t[0] === 'StrCpy') {
+      const src = value(t[2])
+      vars[t[1]] = t.length > 3 ? src.substr(Number(value(t[4] ?? '0')), Number(value(t[3]))) : src
+    } else if (t[0] === 'IntOp' && t[3] === '+')
+      vars[t[1]] = String(Number(value(t[2])) + Number(value(t[4])))
+    else if (line === '${Do}') loops.push(pc)
+    else if (line === '${Loop}') pc = loops.at(-1)
+    else if (line === '${Break}') {
+      pc = matching(loops.pop(), ['${Do}'], '${Loop}')
+    } else if (t[0] === '${If}' && t.length === 4 && ['S==', '==', '='].includes(t[2])) {
+      const [a, b] = [value(t[1]), value(t[3])]
+      const holds =
+        t[2] === 'S=='
+          ? a === b
+          : t[2] === '=='
+            ? a.toLowerCase() === b.toLowerCase()
+            : Number(a) === Number(b)
+      if (!holds) pc = matching(pc, IF, '${EndIf}')
+    } else if (line === '${EndIf}') continue
+    else throw new Error(`unhandled instruction in NSIS simulator: ${line}`)
+  }
+  return vars
+}
+
+// The installer's start as the Tauri 2.12 template runs it: .onInit reads /P
+// and /UPDATE (${GetOptions}, first character the delimiter, any case), then
+// .onGUIInit (hooks.nsh's). Every page of the template (welcome, directory,
+// finish; the reinstall page leaves at once) is skipped by SkipIfPassive, and
+// its WebView2 section, before the install section, installs a missing runtime
+// unless $UpdateMode is 1.
+function installerStart(parameters) {
+  const option = (name) => ` ${parameters}`.toLowerCase().includes(` ${name.toLowerCase()}`)
+  const vars = {
+    $PassiveMode: option('/P') ? '1' : '',
+    $UpdateMode: option('/UPDATE') ? '1' : '',
+    $0: 'kept',
+    $R0: 'r0',
+    $R4: 'r4',
+  }
+  runNsis(guiInitLines(), vars, parameters)
+  assert.equal(vars.$R0, 'r0', '.onGUIInit must keep $R0')
+  assert.equal(vars.$R4, 'r4', '.onGUIInit must keep $R4')
+  return {
+    pagesShown: vars.$PassiveMode !== '1',
+    webview2Bootstrap: vars.$UpdateMode !== '1',
+  }
+}
+
+// The start of NSIS_HOOK_PREINSTALL, up to its first ${EndIf}: whether the
+// install section treats the run as an update.
+function preinstallUpdateMode(parameters) {
+  const lines = macroBody('NSIS_HOOK_PREINSTALL')
+  const vars = { $UpdateMode: '', $0: '' }
+  runNsis(lines.slice(0, lines.findIndex((l) => l.trim() === '${EndIf}') + 1), vars, parameters)
+  return vars.$UpdateMode === '1'
 }
 
 test('hooks.nsh names the template variables only inside macros', () => {
@@ -687,22 +785,48 @@ test('hooks.nsh names the template variables only inside macros', () => {
 })
 
 test('hooks.nsh: an update started by the app shows no wizard page, a direct run keeps the wizard', () => {
-  // electron-updater's install(false, true) from the Electron build, and the CEF build's own updater
-  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --updated --force-run'), false)
-  assert.equal(
-    welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --updated /UPDATE --force-run'),
-    false,
-  )
-  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --updated'), false)
-  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" /P'), false)
-  // a person running the installer
-  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe"'), true)
-  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --force-run'), true)
+  // electron-updater's install(false, true) in the Electron build: no page, and
+  // WebView2 is still installed when it is missing (the first CEF install)
+  assert.deepEqual(installerStart('--updated --force-run'), {
+    pagesShown: false,
+    webview2Bootstrap: true,
+  })
+  assert.deepEqual(installerStart('--force-run --updated'), {
+    pagesShown: false,
+    webview2Bootstrap: true,
+  })
+  // the CEF build's own updater: /UPDATE skips the WebView2 section as before
+  assert.deepEqual(installerStart('--updated /UPDATE --force-run'), {
+    pagesShown: false,
+    webview2Bootstrap: false,
+  })
+  assert.deepEqual(installerStart('/P'), { pagesShown: false, webview2Bootstrap: true })
+  // a person running the installer, and arguments that only look like --updated
+  for (const parameters of [
+    '',
+    '--force-run',
+    '--updatedX --force-run',
+    '--updated=1',
+    '--UPDATED',
+    'x--updated',
+  ]) {
+    assert.deepEqual(
+      installerStart(parameters),
+      { pagesShown: true, webview2Bootstrap: true },
+      parameters,
+    )
+  }
+
+  // the install section reads --updated the same way
+  assert.equal(preinstallUpdateMode('--updated --force-run'), true)
+  assert.equal(preinstallUpdateMode('--force-run --updated'), true)
+  assert.equal(preinstallUpdateMode('--updatedX --force-run'), false)
+  assert.equal(preinstallUpdateMode('--force-run'), false)
 
   // MUI writes .onGUIInit from this macro: the redefinition must replace MUI2's, keeping its body
   const undef = hooks.indexOf('!macroundef MUI_FUNCTION_GUIINIT')
   assert.ok(undef !== -1 && undef < hooks.indexOf('!macro MUI_FUNCTION_GUIINIT'))
-  const body = guiInitBody()
+  const body = guiInitLines().join('\n')
   assert.match(body, /!insertmacro MUI_GUIINIT_OUTERDIALOG ""/)
   assert.match(body, /Call "\$\{MUI_PAGE_FUNCTION_GUIINIT\}"/)
   assert.match(body, /Call "\$\{MUI_CUSTOMFUNCTION_GUIINIT\}"/)
