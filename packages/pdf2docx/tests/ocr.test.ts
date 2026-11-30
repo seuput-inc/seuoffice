@@ -248,4 +248,43 @@ describe('pipeline integration', () => {
     const parsed = await parseDocx(result.docx)
     expect(parsed.blocks.filter((b) => b.type === 'image')).toHaveLength(1)
   })
+
+  it('recovers and lazily falls back across multi-page scanned PDFs with an async OCR engine', async () => {
+    const { PDFDocument } = await import('pdf-lib')
+    const single = await PDFDocument.load(await buildScannedPdf())
+    const multi = await PDFDocument.create()
+    for (let i = 0; i < 3; i++) {
+      const [page] = await multi.copyPages(single, [0])
+      multi.addPage(page)
+    }
+    const bytes = await multi.save()
+    const pdfium = await loadPdfium()
+    const seenSizes: number[] = []
+    let call = 0
+    const engine: PageOcr = async (png) => {
+      const index = call++
+      seenSizes.push(png.length)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (index === 1) return null
+      return {
+        lines: [
+          {
+            text: `Recovered page ${index + 1} text via async OCR`,
+            confidence: 0.94,
+            box: nbox(0.1, 0.8, 0.7, 0.84),
+          },
+        ],
+        paperShare: 0.95,
+      }
+    }
+    const { extractIrDocument } = await import('../src/pipeline')
+    const ir = await extractIrDocument(bytes, { pdfium, renderScale: 1, ocr: engine })
+    expect(seenSizes).toHaveLength(3)
+    expect(seenSizes.every((len) => len > 0)).toBe(true)
+    expect(ir.pageResults.map((r) => r.status)).toEqual(['ocr', 'scanned', 'ocr'])
+    // Page 2 fell back lazily and still carries its scale-1 fallback bitmap render.
+    expect(ir.irPages[1]!.render?.data.length).toBeGreaterThan(0)
+    expect(ir.irPages[0]!.ocrRecovered).toBe(true)
+    expect(ir.irPages[2]!.ocrRecovered).toBe(true)
+  })
 })

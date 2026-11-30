@@ -65,9 +65,32 @@ interface Analysis {
 function analyse(rgba: Uint8Array): Analysis {
   let opaque = true
   let grey = true
+  // Fast path for opaque greyscale scans: track distinct grey values in a
+  // 256-byte table instead of allocating a Map and hashing millions of pixels.
+  const greySeen = new Uint8Array(256)
+  const greyPalette: number[] = []
+  let i = 0
+  for (; i < rgba.length; i += 4) {
+    const r = rgba[i]!
+    const g = rgba[i + 1]!
+    const b = rgba[i + 2]!
+    const a = rgba[i + 3]!
+    if (a !== 255 || r !== g || g !== b) break
+    if (greySeen[r] === 0) {
+      greySeen[r] = 1
+      greyPalette.push(((r << 24) | (r << 16) | (r << 8) | 255) >>> 0)
+    }
+  }
+  if (i >= rgba.length) {
+    return { opaque: true, grey: true, palette: greyPalette }
+  }
+
+  let palette: number[] | undefined = greyPalette.length <= PALETTE_MAX ? greyPalette : undefined
   const seen = new Map<number, number>()
-  let palette: number[] | undefined = []
-  for (let i = 0; i < rgba.length; i += 4) {
+  if (palette !== undefined) {
+    for (let j = 0; j < palette.length; j++) seen.set(palette[j]!, j)
+  }
+  for (; i < rgba.length; i += 4) {
     const r = rgba[i]!
     const g = rgba[i + 1]!
     const b = rgba[i + 2]!
@@ -158,7 +181,7 @@ export function encodeRgbaPng(rgba: Uint8Array, width: number, height: number): 
   } else if (grey && opaque) {
     ihdr = [8, COLOR_GREY]
     raw = scanlines(height, width, (row, y) => {
-      for (let x = 0; x < width; x++) row[x] = rgba[(y * width + x) * 4]!
+      for (let x = 0, p = y * width * 4; x < width; x++, p += 4) row[x] = rgba[p]!
     })
   } else if (grey) {
     ihdr = [8, COLOR_GREY_ALPHA]
