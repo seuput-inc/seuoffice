@@ -230,9 +230,10 @@ export async function initEngine(
     resolved = await fetch(source)
   }
   if (resolved instanceof Response) {
-    // WebAssembly.instantiateStreaming strictly requires the exact MIME essence
-    // `application/wasm` with no parameters (e.g. `; charset=utf-8` throws TypeError).
-    const contentType = resolved.headers.get('content-type')?.trim().toLowerCase()
+    // WebAssembly.instantiateStreaming strictly requires the exact lowercase MIME
+    // type `application/wasm` with no parameters or uppercase characters (Node rejects
+    // `Application/Wasm` and `application/wasm; charset=utf-8` with TypeError).
+    const contentType = resolved.headers.get('content-type')?.trim()
     if (
       resolved.ok &&
       contentType === 'application/wasm' &&
