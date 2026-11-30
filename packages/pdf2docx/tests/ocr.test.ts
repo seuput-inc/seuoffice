@@ -380,4 +380,51 @@ describe('pipeline integration', () => {
     expect(ocr).not.toHaveBeenCalled()
     expect(JSON.stringify(ir.irPages[0]!.blocks)).toContain('A')
   })
+
+  it('preserves scanned detection and OCR for a clipped scaled Form XObject image', async () => {
+    const {
+      PDFDocument,
+      PDFName,
+      pushGraphicsState,
+      popGraphicsState,
+      concatTransformationMatrix,
+      drawObject,
+    } = await import('pdf-lib')
+    const { encodeRgbaPng } = await import('../src/extract/png')
+    const doc = await PDFDocument.create()
+    const page = doc.addPage([612, 792])
+    const rgba = new Uint8Array(128 * 128 * 4).fill(255)
+    const png = encodeRgbaPng(rgba, 128, 128)
+    const embedded = await doc.embedPng(png)
+    // Embed the 128x128 image at a 1x1 unit matrix inside a Form XObject, then
+    // clip and scale the Form XObject so horizontal 10%-35% covers the full 612x792 page.
+    const formStream = doc.context.formXObject(
+      [
+        pushGraphicsState(),
+        concatTransformationMatrix(1, 0, 0, 1, 0, 0),
+        drawObject('Im0'),
+        popGraphicsState(),
+      ],
+      {
+        BBox: [0, 0, 1, 1],
+        Resources: { XObject: { Im0: embedded.ref } },
+      },
+    )
+    const formRef = doc.context.register(formStream)
+    const formName = page.node.newXObject('Fm0', formRef)
+    const contentStream = doc.context.flateStream(
+      `q 0 0 612 792 re W n 2448 0 0 792 -244.8 0 cm /${formName.decodeText()} Do Q`,
+    )
+    page.node.set(PDFName.of('Contents'), doc.context.register(contentStream))
+    const bytes = await doc.save()
+
+    const pdfium = await loadPdfium()
+    const { extractIrDocument } = await import('../src/pipeline')
+    const ocr = vi.fn<PageOcr>(async () => null)
+    const ir = await extractIrDocument(bytes, { pdfium, renderScale: 1, ocr })
+    expect(ocr).toHaveBeenCalledTimes(1)
+    expect(ir.pageResults[0]!.status).toBe('scanned')
+    expect(ir.irPages[0]!.scanned).toBe(true)
+    expect(ir.irPages[0]!.render?.data.length).toBeGreaterThan(0)
+  })
 })
