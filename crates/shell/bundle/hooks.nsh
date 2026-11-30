@@ -71,6 +71,7 @@ Var SeuOfficeAttempt
 
 ; ---- an update shows only its progress ----
 
+Var SeuOfficeUpdated
 Var SeuOfficePagesUpdateMode
 
 ; Whether the installer's arguments hold ARG as a whole argument, matched with
@@ -200,12 +201,15 @@ Var SeuOfficePagesUpdateMode
 ; silent install (/S) shows no pages and has no .onGUIInit. Started without
 ; --updated the wizard is unchanged.
 ;
-; Passive mode has one more effect in the template, undone for an update
-; here:
+; Passive mode has two more effects in the template, both undone for an
+; update here:
 ; - Its reinstall page, passive, uninstalls an installed Tauri build of the
 ;   same version (a retry after an interrupted update) with that version's
 ;   uninstaller unless $UpdateMode is 1, before NSIS_HOOK_PREINSTALL has set
 ;   the folder aside. $UpdateMode is 1 for the pages, as /UPDATE has it.
+; - Its CheckIfAppIsRunning closes a running app without asking
+;   (RmForceShutdown) when passive. NSIS_HOOK_PREINSTALL asks the person to
+;   close it instead (SeuOfficeAskToCloseApp).
 ;
 ; $UpdateMode before the WebView2 section would skip it, and it installs the
 ; runtime when it is missing: the first update from the Electron build must
@@ -225,6 +229,7 @@ Var SeuOfficePagesUpdateMode
     !endif
     !insertmacro SeuOfficeHasArg "--updated" $0
     ${If} $0 = 1
+      StrCpy $SeuOfficeUpdated 1
       StrCpy $PassiveMode 1
       ${If} $UpdateMode <> 1
         StrCpy $UpdateMode 1
@@ -238,6 +243,43 @@ Var SeuOfficePagesUpdateMode
       StrCpy $UpdateMode 0
     ${EndIf}
   SectionEnd
+!macroend
+
+; Whether a process runs EXE, found the way the template's
+; CheckIfAppIsRunning finds it (Restart Manager): $R1 is 1 or 0. Changes
+; $0-$3 and $R0.
+!macro SeuOfficeAppRunning EXE
+  StrCpy $R1 0
+  !insertmacro RestartManager_StartSession $R0
+  ${If} $R0 != ""
+    !insertmacro RestartManager_RegisterFile $R0 "${EXE}"
+    ${If} $0 = 0
+      System::Call 'RSTRTMGR::RmGetList(p R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+      ${If} $0 = ${ERROR_MORE_DATA}
+        StrCpy $R1 1
+      ${EndIf}
+    ${EndIf}
+    !insertmacro RestartManager_EndSession $R0
+  ${EndIf}
+!macroend
+
+; An update started from the app (--updated) finds the app open: reopened
+; while the update downloaded, or a window left open. The person closes it,
+; with the app's own chance to save, and the update goes on; nothing is
+; closed for them. Cancel ends the update before anything is written: the
+; open app stays as it is and its updater offers the update again.
+!macro SeuOfficeAskToCloseApp
+  ${Do}
+    !insertmacro SeuOfficeAppRunning "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${If} $R1 <> 1
+      ${Break}
+    ${EndIf}
+    ${IfNot} ${Cmd} `MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "${PRODUCTNAME} is still open. Save your work and close ${PRODUCTNAME}, then click Retry to finish the update.$\r$\n$\r$\nCancel stops the update; the installed version stays as it is." IDRETRY`
+      DetailPrint "${PRODUCTNAME} is still open; the update stopped. The installed version stays."
+      SetErrorLevel 5
+      Quit
+    ${EndIf}
+  ${Loop}
 !macroend
 
 ; ---- the Electron install and the previous version ----
@@ -303,8 +345,13 @@ Var SeuOfficePagesUpdateMode
   !insertmacro SeuOfficeFindElectronInstall
   ${If} $R9 != ""
     DetailPrint "Taking over the Electron install in $R9"
-    !insertmacro CheckIfAppIsRunning "$R9\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
     StrCpy $INSTDIR $R9
+  ${EndIf}
+  ; An update in a window asks; the template's check, after this hook, then
+  ; finds nothing: the folder it looks in has been set aside below, or held
+  ; no app.
+  ${If} $SeuOfficeUpdated = 1
+    !insertmacro SeuOfficeAskToCloseApp
   ${Else}
     !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ${EndIf}
