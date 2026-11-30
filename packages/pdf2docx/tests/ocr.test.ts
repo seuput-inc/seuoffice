@@ -287,4 +287,97 @@ describe('pipeline integration', () => {
     expect(ir.irPages[0]!.ocrRecovered).toBe(true)
     expect(ir.irPages[2]!.ocrRecovered).toBe(true)
   })
+
+  it('still invokes sync and async OCR with lower-scale render when scale-3 allocation fails', async () => {
+    const bytes = await buildScannedPdf()
+    const basePdfium = await loadPdfium()
+    const failHiRes = () => {
+      let lowerScaleAllocations = 0
+      const wrapped = new Proxy(basePdfium, {
+        get(target, prop, receiver) {
+          if (prop === '_FPDFBitmap_Create') {
+            return (w: number, h: number, alpha: number) => {
+              // Reject scale-3 full-page allocation (~1836x2376), allow scale-1 (~612x792).
+              if (w > 1000 || h > 1000) return 0
+              lowerScaleAllocations++
+              return target._FPDFBitmap_Create(w, h, alpha)
+            }
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+      return { wrapped, allocations: () => lowerScaleAllocations }
+    }
+    const { extractIrDocument } = await import('../src/pipeline')
+
+    // Sync OCR recovery path
+    const syncCase = failHiRes()
+    const syncOcr = vi.fn<OcrEngine>(() => ({ lines: [CJK_LINE, LATIN_LINE], paperShare: 0.95 }))
+    const syncIr = await extractIrDocument(bytes, {
+      pdfium: syncCase.wrapped,
+      renderScale: 1,
+      ocr: syncOcr,
+    })
+    expect(syncOcr).toHaveBeenCalledTimes(1)
+    expect(syncIr.pageResults[0]!.status).toBe('ocr')
+    expect(syncCase.allocations()).toBe(1)
+
+    // Async OCR recovery path + fallback reuse path
+    const asyncRecover = failHiRes()
+    const asyncOcr = vi.fn<PageOcr>(async () => ({
+      lines: [CJK_LINE, LATIN_LINE],
+      paperShare: 0.95,
+    }))
+    const asyncIr = await extractIrDocument(bytes, {
+      pdfium: asyncRecover.wrapped,
+      renderScale: 1,
+      ocr: asyncOcr,
+    })
+    expect(asyncOcr).toHaveBeenCalledTimes(1)
+    expect(asyncIr.pageResults[0]!.status).toBe('ocr')
+    expect(asyncRecover.allocations()).toBe(1)
+
+    const asyncFallback = failHiRes()
+    const nullOcr = vi.fn<PageOcr>(async () => null)
+    const fallbackIr = await extractIrDocument(bytes, {
+      pdfium: asyncFallback.wrapped,
+      renderScale: 1,
+      ocr: nullOcr,
+    })
+    expect(nullOcr).toHaveBeenCalledTimes(1)
+    expect(fallbackIr.pageResults[0]!.status).toBe('scanned')
+    expect(fallbackIr.irPages[0]!.render?.data.length).toBeGreaterThan(0)
+    // Lower-scale fallback render must be reused instead of rendered twice.
+    expect(asyncFallback.allocations()).toBe(1)
+  })
+
+  it('does not misclassify a 1-char editable page as scanned when image bitmap decode fails', async () => {
+    const { PDFDocument, StandardFonts } = await import('pdf-lib')
+    const { encodeRgbaPng } = await import('../src/extract/png')
+    const doc = await PDFDocument.create()
+    const page = doc.addPage([612, 792])
+    const png = encodeRgbaPng(new Uint8Array([255, 255, 255, 255]), 1, 1)
+    const embedded = await doc.embedPng(png)
+    page.drawImage(embedded, { x: 0, y: 0, width: 612, height: 792 })
+    const font = await doc.embedFont(StandardFonts.Helvetica)
+    page.drawText('A', { x: 72, y: 700, size: 12, font })
+    const bytes = await doc.save()
+
+    const basePdfium = await loadPdfium()
+    const wrapped = new Proxy(basePdfium, {
+      get(target, prop, receiver) {
+        if (prop === '_FPDFImageObj_GetRenderedBitmap') {
+          return () => 0
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const { extractIrDocument } = await import('../src/pipeline')
+    const ocr = vi.fn<PageOcr>(async () => ({ lines: [LATIN_LINE], paperShare: 0.95 }))
+    const ir = await extractIrDocument(bytes, { pdfium: wrapped, renderScale: 1, ocr })
+    expect(ir.pageResults[0]!.status).toBe('ok')
+    expect(ir.irPages[0]!.scanned).toBe(false)
+    expect(ocr).not.toHaveBeenCalled()
+    expect(JSON.stringify(ir.irPages[0]!.blocks)).toContain('A')
+  })
 })
