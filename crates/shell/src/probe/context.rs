@@ -68,7 +68,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         if !done {
             missing.push(name.clone());
         }
-        destroy_and_wait(ctx, &opened);
+        destroy_and_wait(ctx, &opened)?;
         std::thread::sleep(Duration::from_millis(500));
     }
     if missing.is_empty() {

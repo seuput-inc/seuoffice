@@ -216,7 +216,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         &app_url("shell", "p7-frame.html"),
         2000,
     );
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
 
     // a main-frame navigation the policy refuses
     let refuse = "probe-p7-refuse";
@@ -240,7 +240,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         &app_url("shell", "refused-target.html"),
         1500,
     );
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
 
     // sub-resources over http: allowed by one policy, refused by the other
     for (tag, policy) in [
@@ -269,7 +269,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             "p7.net",
             json!({ "tag": tag, "page_done": wait_done(&net, from, 25) }),
         );
-        destroy_and_wait(ctx, &opened);
+        destroy_and_wait(ctx, &opened)?;
     }
 
     // a request to a shell scheme the policy refuses
@@ -286,6 +286,6 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         json!({ "page_done": wait_done(scheme, from, 25) }),
     );
     std::thread::sleep(Duration::from_millis(1000));
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
