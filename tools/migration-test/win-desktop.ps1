@@ -317,6 +317,34 @@ function New-ProcessTrace([scriptblock]$Read, [scriptblock]$StartCanary, [script
   return $trace
 }
 
+# Takes every queued event of the given sources out of a PowerShell event
+# queue ($ExecutionContext.Events.ReceivedEvents) in one step, under the
+# queue's own lock, and returns them in arrival order; events of other sources
+# stay queued. Events are taken by position, never by EventIdentifier:
+# PowerShell numbers events without a lock (PSEventManager.GetNextEventId),
+# so two events raised at once on different threads can share an identifier,
+# and Remove-Event -EventIdentifier then removes both, the one not read yet
+# included (and fails on the second removal: run 46421341090).
+function Receive-QueuedEvents($queue, [string[]]$SourceIdentifiers) {
+  $taken = [System.Collections.Generic.List[object]]::new()
+  [System.Threading.Monitor]::Enter($queue.SyncRoot)
+  try {
+    $i = 0
+    while ($i -lt $queue.Count) {
+      $queued = $queue[$i]
+      if ($SourceIdentifiers -ccontains $queued.SourceIdentifier) {
+        $taken.Add($queued)
+        $queue.RemoveAt($i)
+      } else {
+        $i++
+      }
+    }
+  } finally {
+    [System.Threading.Monitor]::Exit($queue.SyncRoot)
+  }
+  return $taken.ToArray()
+}
+
 # The trace on Windows: Win32_ProcessStartTrace and Win32_ProcessStopTrace,
 # the kernel's process start and exit events, which also report processes
 # that live for a moment. It needs an administrator; without one, or when a
@@ -331,12 +359,15 @@ function Start-ProcessTrace {
   try {
     $null = Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier $sources.start -ErrorAction Stop
     $null = Register-CimIndicationEvent -ClassName Win32_ProcessStopTrace -SourceIdentifier $sources.stop -ErrorAction Stop
+    # Closures do not see this script's functions, so they hold the drain.
+    $receive = ${function:Receive-QueuedEvents}
+    $queue = $ExecutionContext.Events.ReceivedEvents
+    $names = @($sources.start, $sources.stop)
     $read = {
-      foreach ($event in @(Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier })) {
-        $trace = $event.SourceEventArgs.NewEvent
-        Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction Stop
+      foreach ($queued in @(& $receive $queue $names)) {
+        $trace = $queued.SourceEventArgs.NewEvent
         [pscustomobject]@{
-          Kind = if ($event.SourceIdentifier -eq $sources.start) { 'start' } else { 'stop' }
+          Kind = if ($queued.SourceIdentifier -eq $sources.start) { 'start' } else { 'stop' }
           Id = $trace.ProcessID; ParentId = $trace.ParentProcessID; Name = $trace.ProcessName
           Time = if ($null -ne $trace.TIME_CREATED) { [datetime]::FromFileTimeUtc([long]$trace.TIME_CREATED) } else { $null }
         }
@@ -353,7 +384,8 @@ function Start-ProcessTrace {
       foreach ($name in $sources.Values) {
         try { Unregister-Event -SourceIdentifier $name -ErrorAction Stop } catch { $errors.Add($_.Exception.Message) }
       }
-      Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier } | Remove-Event
+      # After unregistering, so the drain takes what the subscriptions left queued.
+      try { $null = & $receive $queue $names } catch { $errors.Add($_.Exception.Message) }
       if ($errors.Count -gt 0) { throw ($errors -join '; ') }
     }.GetNewClosure()
     # Real-time trace buffers are flushed about once a second, so records
