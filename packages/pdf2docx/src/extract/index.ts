@@ -812,6 +812,33 @@ function renderImageObjRgba(
   return withRenderedImageBitmap(m, doc, page, obj, scale, (bitmap) => bitmapToRgba(m, bitmap))
 }
 
+function readRenderedBitmapSize(
+  m: PdfiumModule,
+  doc: number,
+  page: number,
+  obj: number,
+  scale: number,
+): { width: number; height: number } | null {
+  return withRenderedImageBitmap(m, doc, page, obj, scale, (bitmap) => {
+    const width = m._FPDFBitmap_GetWidth(bitmap)
+    const height = m._FPDFBitmap_GetHeight(bitmap)
+    const format = m._FPDFBitmap_GetFormat(bitmap)
+    const buffer = m._FPDFBitmap_GetBuffer(bitmap)
+    if (
+      width <= 0 ||
+      height <= 0 ||
+      !buffer ||
+      (format !== BITMAP_FORMAT_BGRA &&
+        format !== BITMAP_FORMAT_BGRX &&
+        format !== BITMAP_FORMAT_BGR &&
+        format !== BITMAP_FORMAT_GRAY)
+    ) {
+      return null
+    }
+    return { width, height }
+  })
+}
+
 /**
  * Verify that a page-covering image object actually decodes via PDFium (or raw
  * JPEG passthrough) without copying its RGBA buffer or PNG-encoding it, so a
@@ -833,24 +860,7 @@ function probeScanImagePayload(
       ? [m.HEAPU32[p >> 2]!, m.HEAPU32[(p >> 2) + 1]!]
       : [0, 0],
   )
-  const rendered = withRenderedImageBitmap(m, doc, page, obj, 1, (bitmap) => {
-    const width = m._FPDFBitmap_GetWidth(bitmap)
-    const height = m._FPDFBitmap_GetHeight(bitmap)
-    const format = m._FPDFBitmap_GetFormat(bitmap)
-    const buffer = m._FPDFBitmap_GetBuffer(bitmap)
-    if (
-      width <= 0 ||
-      height <= 0 ||
-      !buffer ||
-      (format !== BITMAP_FORMAT_BGRA &&
-        format !== BITMAP_FORMAT_BGRX &&
-        format !== BITMAP_FORMAT_BGR &&
-        format !== BITMAP_FORMAT_GRAY)
-    ) {
-      return null
-    }
-    return { width, height }
-  })
+  let rendered = readRenderedBitmapSize(m, doc, page, obj, 1)
   if (!rendered) {
     const filters = imageFilters(m, obj)
     const needsSurgery =
@@ -862,6 +872,21 @@ function probeScanImagePayload(
     return null
   }
   if (crop !== null) {
+    // Match extractImagePayload: when a Form XObject places an image with a tiny
+    // local matrix (e.g. 1x1) and scales the form up, scale-1 renders a 1px bitmap
+    // where fractional cropping collapses to empty; upscale before validating crop.
+    const gain = Math.max(
+      naturalW / Math.max(1, rendered.width),
+      naturalH / Math.max(1, rendered.height),
+    )
+    if (gain > RERENDER_MIN_GAIN) {
+      const scale = Math.min(
+        gain,
+        RERENDER_MAX_PX / Math.max(1, rendered.width),
+        RERENDER_MAX_PX / Math.max(1, rendered.height),
+      )
+      if (scale > 1) rendered = readRenderedBitmapSize(m, doc, page, obj, scale) ?? rendered
+    }
     const x0 = Math.max(0, Math.min(rendered.width, Math.round(crop.left * rendered.width)))
     const x1 = Math.max(0, Math.min(rendered.width, Math.round((1 - crop.right) * rendered.width)))
     const y0 = Math.max(0, Math.min(rendered.height, Math.round(crop.top * rendered.height)))
@@ -869,7 +894,12 @@ function probeScanImagePayload(
       0,
       Math.min(rendered.height, Math.round((1 - crop.bottom) * rendered.height)),
     )
-    if (x1 <= x0 || y1 <= y0) return null
+    const w = x1 - x0
+    const h = y1 - y0
+    if (w <= 0 || h <= 0) return null
+    return rotation === 1 || rotation === 3
+      ? { pixelWidth: h, pixelHeight: w }
+      : { pixelWidth: w, pixelHeight: h }
   }
   return { pixelWidth: naturalW || rendered.width, pixelHeight: naturalH || rendered.height }
 }
