@@ -691,10 +691,57 @@ $cases | ConvertTo-Json -Compress
   },
 )
 
+// PowerShell numbers queued events without a lock, so two process trace
+// events raised at once can share an EventIdentifier (run 46421341090:
+// "Event with identifier '53' does not exist"). The identifier is forced
+// equal here through its internal setter.
+test(
+  'trace events are drained from the real PowerShell queue exactly once, in order, even when two share an EventIdentifier; other sources stay queued (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['Receive-QueuedEvents'],
+      String.raw`
+$queue = $ExecutionContext.Events.ReceivedEvents
+$identifier = [System.Management.Automation.PSEventArgs].GetProperty('EventIdentifier')
+$names = @('g6-start', 'g6-stop')
+$data = { param($events) @($events | ForEach-Object { [string]$_.MessageData }) }
+$start1 = New-Event -SourceIdentifier g6-start -MessageData 'start-1'
+$null = New-Event -SourceIdentifier other -MessageData 'foreign'
+$stop1 = New-Event -SourceIdentifier g6-stop -MessageData 'stop-1'
+$identifier.SetValue($stop1, $start1.EventIdentifier)
+$null = New-Event -SourceIdentifier g6-start -MessageData 'start-2'
+$first = @(& $data @(Receive-QueuedEvents $queue $names))
+$empty = @(& $data @(Receive-QueuedEvents $queue $names))
+# An event that arrives after a drain under an identifier already read is
+# still read by the next drain, never removed unread.
+$late = New-Event -SourceIdentifier g6-stop -MessageData 'stop-2'
+$identifier.SetValue($late, $start1.EventIdentifier)
+$second = @(& $data @(Receive-QueuedEvents $queue $names))
+@{
+  first = $first; empty = $empty; second = $second
+  left = @(& $data @(Get-Event))
+} | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out.first, ['start-1', 'stop-1', 'start-2'])
+    assert.deepEqual(out.empty, [])
+    assert.deepEqual(out.second, ['stop-2'])
+    assert.deepEqual(out.left, ['foreign'])
+    // Removal by identifier is what lost or double-removed the twins.
+    const code = winDesktop
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n')
+    assert.doesNotMatch(code, /\bRemove-Event\b/)
+  },
+)
+
 // Functions that trace process starts and exits and rebuild a lineage from them.
 const lineageFns = [
   'Get-ProcessParentMap',
   'Test-SameProcess',
+  'Receive-QueuedEvents',
   'New-ProcessTrace',
   'Start-ProcessTrace',
   'Close-ProcessTrace',
