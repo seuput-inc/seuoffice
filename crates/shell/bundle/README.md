@@ -37,6 +37,8 @@ Electron 판은 명령줄을 앱 실행 파일로 돌렸다(`ELECTRON_RUN_AS_NOD
 
 업데이트로 설치할 때 설치 폴더를 `<폴더>.previous`로 옮긴 뒤 새 판을 깐다. 새 판을 `--updated`로 띄우고 90초 안에 `%APPDATA%\seuoffice\shell-started.txt`에 그 판 번호가 적히기를 기다린다(`src/host/os.rs`가 시작할 때 적는다). 적히지 않으면 새 파일을 지우고 이전 폴더를 되돌려 띄운다. 설치 프로그램이 도중에 끝나면, 다음 로그인 때 RunOnce가 `%LOCALAPPDATA%\seuoffice-restore-previous.cmd`로 이전 폴더를 되돌린다. 설치가 끝난 표시(`.seuoffice-install-complete`)가 있으면 아무것도 하지 않는다. 옛 폴더를 통째로 옮기지 못하면(안의 파일을 다른 프로그램이 열고 있을 때) 설치 프로그램은 새 파일을 하나도 쓰지 않고 멈추고, 업데이트였다면 옛 판을 다시 띄운다. 이 길은 넘어가기 시험의 `lock-file`이 본다.
 
+앱의 업데이트가 `--updated`로 띄운 설치 프로그램은 마법사 없이 진행 화면만 보인다(`hooks.nsh`의 `.onGUIInit`, 템플릿의 passive). 이때 앱이 다시 열려 있으면 템플릿처럼 묻지 않고 끄지 않고, 저장하고 닫은 뒤 다시 시도하라고 묻는다. 취소하면 아무것도 쓰지 않고 끝나며(종료 코드 5) 열린 앱은 그대로다. 같은 판의 Tauri 항목이 남은 채로 다시 업데이트하면(중간에 끊긴 업데이트를 다시 할 때) 템플릿의 재설치 화면이 그 판의 제거기를 돌려 옛 폴더를 옮기기 전에 지웠다. 그래서 페이지 동안만 `$UpdateMode`를 켜 두고, WebView2 섹션 앞의 숨은 섹션에서 되돌린다.
+
 ## 차분 업데이트
 
 Electron 판처럼 업데이트는 바뀐 블록만 내려받는다(`src/host/update/differential.rs`, `feed.rs`). 옛 파일은 마지막 설치가 캐시에 남긴 설치 프로그램(`%LOCALAPPDATA%\seuoffice-updater\installer.exe`, `hooks.nsh`가 설치 뒤 복사한다)이나 마지막 macOS 업데이트의 zip(`~/Library/Caches/seuoffice-updater/update.zip`)이다. 옛 블록맵은 그 옆 `current.blockmap`, 없으면 릴리스의 옛 판 `.blockmap`이다. 어디서든 어긋나면 파일 전체를 받는다.
