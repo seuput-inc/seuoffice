@@ -51,7 +51,14 @@ if (-not $roaming -or -not $env:APPDATA -or
   throw 'BLOCKED: ambiguous default application data directory'
 }
 $ud = Join-Path $roaming 'seuoffice'
-$env:SEUOFFICE_USER_DATA = $ud
+if ($NoFeedRewrite) {
+  # Leave SEUOFFICE_USER_DATA unset in unmodified mode so Tauri uses its real
+  # default WebView2 store (%LOCALAPPDATA%\com.seuput.seuoffice\EBWebView) rather
+  # than diverting to a scratch subdirectory under $ud.
+  [Environment]::SetEnvironmentVariable('SEUOFFICE_USER_DATA', $null, 'Process')
+} else {
+  $env:SEUOFFICE_USER_DATA = $ud
+}
 $result = [ordered]@{
   from = $From; to = $ToVersion; next = $NextVersion; channel = $Channel; fault = $Fault
   feedRewritten = $false
@@ -69,7 +76,10 @@ function Step($name, $data) {
   Write-Host "== $name"
 }
 function Save {
-  $script:result | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $Out 'result.json')
+  $path = Join-Path $Out 'result.json'
+  $script:result | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+  # read it back: evidence that cannot be parsed is not evidence
+  $null = Get-Content -Raw -LiteralPath $path -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
 }
 function Fail($message) {
   $script:result.failure = $message
@@ -125,13 +135,713 @@ function StopApp {
   Start-Sleep 2
 }
 $script:secretsDir = Join-Path $env:RUNNER_TEMP "g6-secrets-$PID"
+$script:workDir = Join-Path $env:RUNNER_TEMP "g6-work-$PID"
+$script:webviewStatePaths = @(
+  (Join-Path $env:LOCALAPPDATA 'com.seuput.seuoffice'),
+  (Join-Path $env:LOCALAPPDATA 'SeuOffice\EBWebView'),
+  (Join-Path $roaming 'com.seuput.seuoffice')
+)
 $script:proxyCaPem = $null
 $script:proxyCaThumbprint = $null
 $script:proxyServerCert = $null
 $script:proxyServerKey = $null
 
+# The parent link and start time (UTC) of every running process. Windows
+# keeps the parent PID on a child after its parent exits, so children of an
+# exited member are found too.
+function Get-ProcessParentMap {
+  if ($IsWindows) {
+    Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -ErrorAction Stop |
+      ForEach-Object {
+        $started = if ($_.CreationDate) { ([datetime]$_.CreationDate).ToUniversalTime() } else { $null }
+        [pscustomobject]@{ Id = [int]$_.ProcessId; ParentId = [int]$_.ParentProcessId; Started = $started }
+      }
+    return
+  }
+  # Exited processes waiting to be reaped are left out, as Windows lists none.
+  $rows = & env LC_ALL=C ps -A -o pid= -o ppid= -o stat= -o lstart=
+  if ($LASTEXITCODE -ne 0) { throw "ps exited $LASTEXITCODE while listing processes" }
+  foreach ($row in $rows) {
+    $fields = -split $row
+    if ($fields.Count -ne 8 -or $fields[2].StartsWith('Z')) { continue }
+    $started = [datetime]::ParseExact(($fields[4..7] -join ' '), 'MMM d HH:mm:ss yyyy',
+      [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal).ToUniversalTime()
+    [pscustomobject]@{ Id = [int]$fields[0]; ParentId = [int]$fields[1]; Started = $started }
+  }
+}
+
+# A process and every process it started, each held by a Process object so a
+# member that exits keeps its PID from being reused while the tree is alive.
+function New-ProcessTree([System.Diagnostics.Process]$root) {
+  $started = $null
+  try { $started = $root.StartTime } catch [System.InvalidOperationException] { }
+  # Keyed by PID; an ordered dictionary would read an int key as a position.
+  $tree = @{ Root = $root; Members = @{}; Tolerance = [TimeSpan]::FromSeconds(3) }
+  $tree.Members[$root.Id] = @{ Process = $root; Started = $started }
+  Update-ProcessTree $tree
+  return $tree
+}
+
+# Adds processes whose parent is a member. A process that started before its
+# supposed parent is an unrelated one holding a recycled PID and is skipped.
+function Update-ProcessTree($tree) {
+  $links = @(Get-ProcessParentMap)
+  do {
+    $added = $false
+    foreach ($link in $links) {
+      if ($tree.Members.Contains($link.Id) -or -not $tree.Members.Contains($link.ParentId)) { continue }
+      $parent = $tree.Members[$link.ParentId]
+      if ($null -eq $parent.Started) { continue }
+      try {
+        $child = [System.Diagnostics.Process]::GetProcessById($link.Id)
+        $null = $child.Handle
+        $started = $child.StartTime
+      } catch {
+        # The process ended after the listing; anything else is a real error.
+        $inner = $_.Exception.InnerException
+        if ($inner -is [System.ArgumentException] -or $inner -is [System.InvalidOperationException]) { continue }
+        throw
+      }
+      # Only the listed process itself, started no earlier than its parent: a
+      # process that took the PID since the listing, or an earlier holder's
+      # child, is not a member.
+      $opened = [pscustomobject]@{ Id = $link.Id; Started = $started.ToUniversalTime() }
+      if ($null -eq $link.Started -or -not (Test-SameProcess $opened $link $tree.Tolerance) -or $started -lt $parent.Started) {
+        $child.Dispose()
+        continue
+      }
+      $tree.Members[$link.Id] = @{ Process = $child; Started = $started }
+      $added = $true
+    }
+  } while ($added)
+}
+
+# Releases the members the tree opened. The root belongs to the caller.
+function Close-ProcessTree($tree) {
+  if (-not $tree) { return }
+  foreach ($member in @($tree.Members.Values)) {
+    if (-not [object]::ReferenceEquals($member.Process, $tree.Root)) { $member.Process.Dispose() }
+  }
+}
+
+# Kill a tracked process tree, then confirm that none of its members is still
+# running. Only a tree tracked while its root ran holds the children that
+# outlived their parent, so a bare process is refused. Members that are still
+# running are named.
+function Stop-ProcessTree([hashtable]$tree, [int]$timeoutMs = 15000) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $killErrors = [System.Collections.Generic.List[string]]::new()
+  do {
+    # A member can start a child just before it is killed: look again
+    # until a pass finds no new member.
+    $before = $tree.Members.Count
+    foreach ($member in @($tree.Members.Values)) {
+      if ($member.Process.HasExited) { continue }
+      try { $member.Process.Kill($true) } catch { $killErrors.Add("$($member.Process.Id): $($_.Exception.Message)") }
+    }
+    foreach ($member in @($tree.Members.Values)) {
+      $remaining = [Math]::Max(0, $timeoutMs - [int]$clock.ElapsedMilliseconds)
+      $null = $member.Process.WaitForExit($remaining)
+    }
+    Update-ProcessTree $tree
+  } while ($tree.Members.Count -gt $before -and $clock.ElapsedMilliseconds -lt $timeoutMs)
+  $survivors = @($tree.Members.Values | Where-Object { -not $_.Process.HasExited } | ForEach-Object { $_.Process.Id })
+  if ($survivors.Count -gt 0) {
+    $detail = if ($killErrors.Count -gt 0) { " (kill errors: $($killErrors -join '; '))" } else { '' }
+    throw "processes $($survivors -join ', ') in the tree of process $($tree.Root.Id) are still running after the tree was killed$detail"
+  }
+}
+
+# Kills a process tree on a failure path and describes the outcome for the
+# failure message, so the original failure is still the one reported.
+function Stop-ProcessTreeStatus([hashtable]$tree) {
+  try {
+    Stop-ProcessTree $tree
+    return 'process tree killed'
+  } catch {
+    return "process tree kill failed: $($_.Exception.Message)"
+  }
+}
+
+# Wait with a deadline. On timeout the whole process tree is killed and the
+# run fails, so a hung child can never stall the job until the runner limit.
+function Wait-ProcessExitBounded([System.Diagnostics.Process]$proc, [int]$timeoutMs, [string]$label) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $tree = New-ProcessTree $proc
+  try {
+    while ($true) {
+      $remaining = $timeoutMs - [int]$clock.ElapsedMilliseconds
+      if ($remaining -le 0) { break }
+      if ($proc.WaitForExit([Math]::Min(250, $remaining))) { return }
+      Update-ProcessTree $tree
+    }
+    $killed = Stop-ProcessTreeStatus $tree
+    Fail "timed out after ${timeoutMs}ms waiting for $label ($killed)"
+  } finally {
+    Close-ProcessTree $tree
+  }
+}
+
+# A process is named by its PID and start time (UTC) together, never by its
+# PID alone: Windows hands the PID of an exited process to the next one. Two
+# observations name the same process when the PIDs match, the start times are
+# within the tolerance and, where both carry one, the parent PIDs match
+# (Windows never changes a process's parent PID). An observation without a
+# start time cannot name a process, so comparing it fails.
+function Test-SameProcess($a, $b, [TimeSpan]$tolerance) {
+  if ([int]$a.Id -ne [int]$b.Id) { return $false }
+  if ($null -eq $a.Started -or $null -eq $b.Started) { throw "the start time of process $($a.Id) is unknown" }
+  if ($null -ne $a.ParentId -and $null -ne $b.ParentId -and [int]$a.ParentId -ne [int]$b.ParentId) { return $false }
+  return [Math]::Abs((([datetime]$a.Started) - ([datetime]$b.Started)).TotalMilliseconds) -le $tolerance.TotalMilliseconds
+}
+
+# A record of every process start and exit since it was opened: kind, PID,
+# parent PID, image name and time (UTC). The installer's descendants are
+# rebuilt from it, so a grandchild whose parent started and exited before the
+# first look at the installer, or between two looks, is still found, and the
+# exits tell which process held a PID when a child named it as its parent.
+# -Read returns the records that arrived since its last call; -StartCanary
+# starts a short-lived child of this shell, used as a barrier
+# (Sync-ProcessTrace).
+function New-ProcessTrace([scriptblock]$Read, [scriptblock]$StartCanary, [scriptblock]$Close, [int]$SettleMs = 0) {
+  $trace = @{
+    Read = $Read; StartCanary = $StartCanary; Close = $Close; SettleMs = $SettleMs
+    # How far two observations of one process's start time may be apart.
+    Tolerance = [TimeSpan]::FromSeconds(3)
+    Records = [System.Collections.Generic.List[object]]::new()
+    Opened = [datetime]::UtcNow
+  }
+  # Listed once the source is live, so every process missing here starts
+  # later and has a start record.
+  $trace.Existing = @(Get-ProcessParentMap)
+  return $trace
+}
+
+# The trace on Windows: Win32_ProcessStartTrace and Win32_ProcessStopTrace,
+# the kernel's process start and exit events, which also report processes
+# that live for a moment. It needs an administrator; without one, or when a
+# subscription fails, the run cannot prove what the installer started and
+# stops.
+function Start-ProcessTrace {
+  if (-not $IsWindows) { throw 'process tracing needs Windows' }
+  if (-not (IsAdmin)) { throw 'process tracing (Win32_ProcessStartTrace, Win32_ProcessStopTrace) needs an administrator' }
+  $source = "g6-process-trace-$PID-$([guid]::NewGuid().ToString('N'))"
+  $sources = @{ start = "$source-start"; stop = "$source-stop" }
+  $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+  try {
+    $null = Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier $sources.start -ErrorAction Stop
+    $null = Register-CimIndicationEvent -ClassName Win32_ProcessStopTrace -SourceIdentifier $sources.stop -ErrorAction Stop
+    $read = {
+      foreach ($event in @(Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier })) {
+        $trace = $event.SourceEventArgs.NewEvent
+        Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction Stop
+        [pscustomobject]@{
+          Kind = if ($event.SourceIdentifier -eq $sources.start) { 'start' } else { 'stop' }
+          Id = $trace.ProcessID; ParentId = $trace.ParentProcessID; Name = $trace.ProcessName
+          Time = if ($null -ne $trace.TIME_CREATED) { [datetime]::FromFileTimeUtc([long]$trace.TIME_CREATED) } else { $null }
+        }
+      }
+    }.GetNewClosure()
+    $canary = {
+      $psi = [System.Diagnostics.ProcessStartInfo]::new($cmd, '/d /c exit 0')
+      $psi.UseShellExecute = $false
+      $psi.CreateNoWindow = $true
+      [System.Diagnostics.Process]::Start($psi)
+    }.GetNewClosure()
+    $close = {
+      $errors = [System.Collections.Generic.List[string]]::new()
+      foreach ($name in $sources.Values) {
+        try { Unregister-Event -SourceIdentifier $name -ErrorAction Stop } catch { $errors.Add($_.Exception.Message) }
+      }
+      Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier } | Remove-Event
+      if ($errors.Count -gt 0) { throw ($errors -join '; ') }
+    }.GetNewClosure()
+    # Real-time trace buffers are flushed about once a second, so records
+    # logged on other processors can arrive after a later canary's record.
+    return (New-ProcessTrace -Read $read -StartCanary $canary -Close $close -SettleMs 2000)
+  } catch {
+    foreach ($name in $sources.Values) { Unregister-Event -SourceIdentifier $name -ErrorAction SilentlyContinue }
+    throw
+  }
+}
+
+function Close-ProcessTrace($trace) {
+  if (-not $trace) { return }
+  & $trace.Close
+}
+
+# Adds the records that arrived since the last read. A record without a kind,
+# PID, parent or time, or older than the trace, is not evidence.
+function Read-ProcessTrace($trace) {
+  foreach ($event in @(& $trace.Read)) {
+    if ($null -eq $event -or @('start', 'stop') -cnotcontains $event.Kind -or $null -eq $event.Id -or
+        $null -eq $event.ParentId -or $null -eq $event.Time -or [int]$event.Id -le 0 -or
+        ([datetime]$event.Time).ToUniversalTime() -lt $trace.Opened.AddMinutes(-5)) {
+      throw "malformed process trace record: $($event | ConvertTo-Json -Compress)"
+    }
+    $time = ([datetime]$event.Time).ToUniversalTime()
+    $trace.Records.Add([pscustomobject]@{
+      Index = $trace.Records.Count; Kind = [string]$event.Kind; Id = [int]$event.Id; ParentId = [int]$event.ParentId
+      Name = [string]$event.Name; Time = $time; Started = if ($event.Kind -eq 'start') { $time } else { $null }
+    })
+  }
+}
+
+# A barrier: start a canary, then wait for the start and the exit record of
+# that very process (its PID, start time and this shell as its parent), read
+# after it started, and let the trace settle. Every process started or ended
+# before the barrier then has its records read, or a record was lost. A
+# canary that does not show up means the trace cannot be trusted, and this
+# fails.
+function Sync-ProcessTrace($trace, [int]$timeoutMs = 30000) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $from = $trace.Records.Count
+  $canary = & $trace.StartCanary
+  if (-not $canary) { throw 'could not start the process trace canary' }
+  try {
+    # Read at once: the held process keeps its PID and start time.
+    $identity = [pscustomobject]@{ Id = $canary.Id; ParentId = $PID; Started = $canary.StartTime.ToUniversalTime() }
+    if (-not $canary.WaitForExit($timeoutMs)) {
+      $canary.Kill()
+      $null = $canary.WaitForExit(5000)
+    }
+    while ($true) {
+      Read-ProcessTrace $trace
+      $starts = [System.Collections.Generic.List[object]]::new()
+      for ($i = $from; $i -lt $trace.Records.Count; $i++) {
+        $record = $trace.Records[$i]
+        if ($record.Kind -eq 'start' -and (Test-SameProcess $record $identity $trace.Tolerance)) { $starts.Add($record) }
+      }
+      if ($starts.Count -gt 1) {
+        throw "the process trace reported $($starts.Count) starts of canary process $($identity.Id); which one is the canary cannot be told"
+      }
+      if ($starts.Count -eq 1) {
+        $stopped = $false
+        for ($i = $from; $i -lt $trace.Records.Count -and -not $stopped; $i++) {
+          $record = $trace.Records[$i]
+          $stopped = $record.Kind -eq 'stop' -and $record.Id -eq $identity.Id -and $record.Time -ge $starts[0].Time
+        }
+        if ($stopped) { break }
+      }
+      if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+        throw "the process trace did not report the start and exit of canary process $($identity.Id) within ${timeoutMs}ms; what the installer started cannot be proven"
+      }
+      Start-Sleep -Milliseconds 50
+    }
+  } finally {
+    $canary.Dispose()
+  }
+  if ($trace.SettleMs -gt 0) { Start-Sleep -Milliseconds $trace.SettleMs }
+  Read-ProcessTrace $trace
+}
+
+# Replays the trace in time order: every process known to have run since
+# tracing began, oldest first, with the process that held its parent PID when
+# it started (Parent) and the time it ended (Ended), when known. The processes
+# listed when tracing began enter at their start times, and a start record of
+# one of them is merged with it. A start record ends the earlier holder of its
+# PID, whose exit record may still be on the way. A start under a parent PID
+# that no process held at that time has no Parent; Get-ProcessLineage decides
+# when that matters.
+function Get-ProcessTimeline($trace) {
+  $entries = [System.Collections.Generic.List[object]]::new()
+  foreach ($listed in $trace.Existing) {
+    $entries.Add([pscustomobject]@{
+      Kind = 'start'; Id = [int]$listed.Id; ParentId = [int]$listed.ParentId; Name = '(running when tracing began)'
+      Started = $listed.Started; Time = if ($null -eq $listed.Started) { [datetime]::MinValue } else { $listed.Started }
+      Order = -1; Recorded = $false
+    })
+  }
+  foreach ($record in $trace.Records) {
+    $entries.Add([pscustomobject]@{
+      Kind = $record.Kind; Id = $record.Id; ParentId = $record.ParentId; Name = $record.Name
+      Started = $record.Started; Time = $record.Time; Order = $record.Index; Recorded = $true
+    })
+  }
+  $holders = @{}
+  $processes = [System.Collections.Generic.List[object]]::new()
+  foreach ($entry in @($entries | Sort-Object Time, Order)) {
+    $current = $holders[$entry.Id]
+    if ($entry.Kind -eq 'stop') {
+      if ($null -ne $current) {
+        $current.Ended = $entry.Time
+        $holders.Remove($entry.Id)
+      }
+      continue
+    }
+    if ($null -ne $current) {
+      if ($null -ne $current.Started -and $null -ne $entry.Started -and (Test-SameProcess $current $entry $trace.Tolerance)) {
+        if ($entry.Recorded -and -not $current.Recorded) {
+          $current.Recorded = $true
+          $current.Name = $entry.Name
+        }
+        continue
+      }
+      $current.Ended = $entry.Time
+    }
+    $process = [pscustomobject]@{
+      Key = $processes.Count; Id = $entry.Id; ParentId = $entry.ParentId; Name = $entry.Name; Started = $entry.Started
+      Ended = $null; Recorded = $entry.Recorded; Parent = $holders[$entry.ParentId]
+    }
+    $holders[$entry.Id] = $process
+    $processes.Add($process)
+  }
+  return $processes.ToArray()
+}
+
+# The processes of a lineage: the root and every process started under it,
+# oldest first. A process started after the root under a parent PID that no
+# process held then as far as the trace shows means a record was lost: the
+# lineage cannot be proven complete, so this fails.
+function Get-ProcessLineage($timeline, $root) {
+  $inLineage = @{}
+  $members = [System.Collections.Generic.List[object]]::new()
+  foreach ($process in $timeline) {
+    if ($process.Key -ne $root.Key) {
+      if ($null -eq $process.Started -or $process.Started -lt $root.Started) { continue }
+      if ($null -eq $process.Parent) {
+        throw "process $($process.Id) ($($process.Name)) started under process $($process.ParentId), which was not running then as far as the trace shows: a record was lost"
+      }
+      if (-not $inLineage.ContainsKey($process.Parent.Key)) { continue }
+    }
+    $inLineage[$process.Key] = $true
+    $members.Add($process)
+  }
+  return $members.ToArray()
+}
+
+# Opens the listed process if it still runs and is the one listed (same PID
+# and start time), holding a handle on Windows so its PID cannot be recycled
+# while it is used; $null once it has exited.
+function Open-ListedProcess($listed, [TimeSpan]$tolerance) {
+  try {
+    $proc = [System.Diagnostics.Process]::GetProcessById($listed.Id)
+  } catch {
+    if ($_.Exception.InnerException -is [System.ArgumentException]) { return $null }
+    throw
+  }
+  try {
+    if ($IsWindows) { $null = $proc.Handle }
+    if ($proc.HasExited) {
+      $proc.Dispose()
+      return $null
+    }
+    $started = $proc.StartTime
+    if ($null -eq $started) {
+      # Off Windows an exited child waiting to be reaped has no start time;
+      # on Windows the held handle always has one.
+      if ($IsWindows) { throw "the start time of process $($listed.Id) cannot be read" }
+      $proc.Dispose()
+      return $null
+    }
+    $started = $started.ToUniversalTime()
+  } catch {
+    $proc.Dispose()
+    if ($_.Exception.InnerException -is [System.InvalidOperationException]) { return $null }
+    throw
+  }
+  if (-not (Test-SameProcess ([pscustomobject]@{ Id = $proc.Id; Started = $started }) $listed $tolerance)) {
+    $proc.Dispose()
+    return $null
+  }
+  return $proc
+}
+
+# Whether the listed process runs one of the allowed images. A process whose
+# image cannot be read is not allowed.
+function Test-ProcessPathAllowed($listed, [TimeSpan]$tolerance, [string[]]$AllowPaths) {
+  $proc = Open-ListedProcess $listed $tolerance
+  if (-not $proc) { return $false }
+  try {
+    $path = $proc.Path
+  } catch {
+    return $false
+  } finally {
+    $proc.Dispose()
+  }
+  if (-not $path) { return $false }
+  $full = [IO.Path]::GetFullPath($path)
+  foreach ($allow in $AllowPaths) {
+    if ($full -ieq [IO.Path]::GetFullPath($allow)) { return $true }
+  }
+  return $false
+}
+
+# The lineage of a process: it and everything started under it, rebuilt from
+# the trace on every look. The process must still be running (or held open)
+# when this is called.
+function New-ProcessLineage($trace, [System.Diagnostics.Process]$root) {
+  if ($IsWindows) { $null = $root.Handle }
+  return @{ Trace = $trace; Process = $root; Started = $root.StartTime.ToUniversalTime() }
+}
+
+# The running processes of a lineage. The listing is taken before a barrier,
+# so every listed process that started since tracing began has its start
+# record read by then: one that matches no process of the trace alive at the
+# listing, or more than one, fails. Members running one of -AllowPaths, and
+# everything started under them, are left out.
+function Get-LineageSurvivors($lineage, [string[]]$AllowPaths = @()) {
+  $trace = $lineage.Trace
+  $tolerance = $trace.Tolerance
+  $listedAt = [datetime]::UtcNow
+  $listing = @(Get-ProcessParentMap)
+  Sync-ProcessTrace $trace
+  $timeline = @(Get-ProcessTimeline $trace)
+  $byId = @{}
+  foreach ($process in $timeline) {
+    if (-not $byId.ContainsKey($process.Id)) { $byId[$process.Id] = [System.Collections.Generic.List[object]]::new() }
+    $byId[$process.Id].Add($process)
+  }
+  $rootIdentity = [pscustomobject]@{ Id = $lineage.Process.Id; Started = $lineage.Started }
+  $roots = @($byId[$rootIdentity.Id] | Where-Object { $_ -and $_.Recorded -and (Test-SameProcess $_ $rootIdentity $tolerance) })
+  if ($roots.Count -ne 1) {
+    throw "process $($rootIdentity.Id) has $($roots.Count) matching start records, so the processes it started cannot be tracked"
+  }
+  $members = @(Get-ProcessLineage $timeline $roots[0])
+  $isMember = @{}
+  foreach ($member in $members) { $isMember[$member.Key] = $true }
+  $live = @{}
+  foreach ($listed in $listing) {
+    $alive = @($byId[[int]$listed.Id] | Where-Object { $_ -and ($null -eq $_.Ended -or $_.Ended -ge $listedAt) })
+    if ($null -eq $listed.Started) {
+      if (@($alive | Where-Object Recorded).Count -gt 0) { throw "the start time of process $($listed.Id) cannot be read" }
+      continue
+    }
+    $matched = @($alive | Where-Object { $null -ne $_.Started -and (Test-SameProcess $_ $listed $tolerance) })
+    if ($matched.Count -ne 1) {
+      $what = if ($matched.Count -eq 0) { 'has no start record: a start record was lost' } else { "matches $($matched.Count) start records, so which one it is cannot be told" }
+      throw "process $($listed.Id), started at $($listed.Started.ToString('o')) under process $($listed.ParentId), $what"
+    }
+    if ($isMember.ContainsKey($matched[0].Key)) { $live[$matched[0].Key] = $listed }
+  }
+  $allowed = @{}
+  $survivors = [System.Collections.Generic.List[object]]::new()
+  # Oldest first: a member's parent is decided before the member.
+  foreach ($member in $members) {
+    $listed = $live[$member.Key]
+    $isAllowed = $null -ne $member.Parent -and $allowed.ContainsKey($member.Parent.Key)
+    if (-not $isAllowed -and $null -ne $listed -and $AllowPaths.Count -gt 0) {
+      $isAllowed = Test-ProcessPathAllowed $listed $tolerance $AllowPaths
+    }
+    if ($isAllowed) {
+      $allowed[$member.Key] = $true
+    } elseif ($null -ne $listed) {
+      $survivors.Add([pscustomobject]@{ Id = $listed.Id; ParentId = $listed.ParentId; Started = $listed.Started; Name = $member.Name })
+    }
+  }
+  return @{ Members = $members; Survivors = $survivors.ToArray() }
+}
+
+function Format-LineageProcesses($processes) {
+  (@($processes) | ForEach-Object { "$($_.Id) ($($_.Name))" }) -join ', '
+}
+
+# Kills every process of the lineage, each only after it is opened as the
+# very process listed. Returns the PIDs of the lineage's processes and the
+# processes it killed, once a listing checked by a barrier finds none of them
+# running; whatever still runs at the deadline is named in the error, with
+# any kill errors.
+function Stop-InstallerLineage($lineage, [int]$timeoutMs = 15000) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $killErrors = [System.Collections.Generic.List[string]]::new()
+  $killed = [System.Collections.Generic.List[object]]::new()
+  while ($true) {
+    $state = Get-LineageSurvivors $lineage
+    if ($state.Survivors.Count -eq 0) {
+      return @{ Processes = @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique); Killed = $killed.ToArray() }
+    }
+    if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+      $detail = if ($killErrors.Count -gt 0) { " (kill errors: $($killErrors -join '; '))" } else { '' }
+      throw "processes $(Format-LineageProcesses $state.Survivors) started under process $($lineage.Process.Id) are still running after they were killed$detail"
+    }
+    $opened = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+    try {
+      foreach ($survivor in $state.Survivors) {
+        $proc = Open-ListedProcess $survivor $lineage.Trace.Tolerance
+        if (-not $proc) { continue }
+        $opened.Add($proc)
+        try {
+          $proc.Kill($true)
+          $killed.Add($survivor)
+        } catch {
+          $killErrors.Add("$($survivor.Id): $($_.Exception.Message)")
+        }
+      }
+      foreach ($proc in $opened) {
+        $null = $proc.WaitForExit([Math]::Max(0, $timeoutMs - [int]$clock.ElapsedMilliseconds))
+      }
+    } finally {
+      foreach ($proc in $opened) { $proc.Dispose() }
+    }
+  }
+}
+
+# Kills a lineage on a failure path and describes the outcome for the failure
+# message, so the original failure is still the one reported.
+function Stop-InstallerLineageStatus($lineage) {
+  try {
+    $null = Stop-InstallerLineage $lineage
+    return 'installer processes killed'
+  } catch {
+    return "installer process kill failed: $($_.Exception.Message)"
+  }
+}
+
+# The kill-installer fault: the installer must still run when it is killed and
+# end by that kill (.NET kills with exit code -1 on Windows, SIGKILL
+# elsewhere). An installer that ended on its own first did not crash as the
+# fault requires, so this fails. Returns the PIDs of the lineage's processes.
+function Stop-InstallerAsCrash($lineage, [int]$timeoutMs) {
+  $installer = $lineage.Process
+  $stopped = Stop-InstallerLineage $lineage $timeoutMs
+  $root = [pscustomobject]@{ Id = $installer.Id; Started = $lineage.Started }
+  $rootKilled = @($stopped.Killed | Where-Object { Test-SameProcess $_ $root $lineage.Trace.Tolerance }).Count -gt 0
+  $null = $installer.WaitForExit(5000)
+  $exitCode = if ($installer.HasExited) { $installer.ExitCode } else { $null }
+  $killCode = if ($IsWindows) { -1 } else { 137 }
+  if (-not $rootKilled -or $exitCode -ne $killCode) {
+    throw "the installer ended on its own (exit code $exitCode) before it was killed"
+  }
+  return $stopped.Processes
+}
+
+# Waits until no process of the lineage runs other than -AllowPaths and what
+# those started; at the deadline the ones still running are named.
+function Wait-LineageEnded($lineage, [int]$timeoutMs, [string[]]$AllowPaths = @()) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($true) {
+    $state = Get-LineageSurvivors $lineage $AllowPaths
+    if ($state.Survivors.Count -eq 0) { return }
+    if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+      throw "processes $(Format-LineageProcesses $state.Survivors) started under process $($lineage.Process.Id) are still running"
+    }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
+# A process started under an installer that is still running fails the run;
+# the whole lineage is killed first so nothing keeps changing the install.
+function Assert-LineageEnded($lineage, [int]$timeoutMs, [string]$label, [string[]]$AllowPaths = @()) {
+  try {
+    Wait-LineageEnded $lineage $timeoutMs $AllowPaths
+  } catch {
+    $message = $_.Exception.Message
+    $killed = Stop-InstallerLineageStatus $lineage
+    Fail "${label}: $message ($killed)"
+  }
+}
+
+# Wait for the update installer with a deadline, polling so the caller can
+# answer its dialogs from -OnTick. Every poll reads the new trace records;
+# completeness comes from the records, not from the poll interval. On timeout
+# every process started under the installer is killed, the kill is verified,
+# and the run fails.
+function Wait-InstallerExit($lineage, [int]$timeoutMs, [string]$label, [scriptblock]$OnTick) {
+  $installer = $lineage.Process
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  while (-not $installer.HasExited) {
+    if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+      $killed = Stop-InstallerLineageStatus $lineage
+      Fail "$label did not end within ${timeoutMs}ms ($killed)"
+    }
+    if ($OnTick) { & $OnTick }
+    $null = $installer.WaitForExit(500)
+    Read-ProcessTrace $lineage.Trace
+  }
+  Read-ProcessTrace $lineage.Trace
+}
+
+# Poll -Ready every $intervalMs while the installer runs, reading the new
+# trace records before every look, the successful one included. Returns the
+# first non-empty result of -Ready, or $null once the installer exits or the
+# deadline passes; the caller tells those apart by the installer's state.
+function Wait-InstallerState($lineage, [int]$timeoutMs, [int]$intervalMs, [scriptblock]$Ready) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  while (-not $lineage.Process.HasExited -and $clock.ElapsedMilliseconds -lt $timeoutMs) {
+    Read-ProcessTrace $lineage.Trace
+    $state = & $Ready
+    if ($state) { return $state }
+    $null = $lineage.Process.WaitForExit($intervalMs)
+  }
+  Read-ProcessTrace $lineage.Trace
+  return $null
+}
+
+# Absent means the provider reports the path as not found. Any other lookup
+# error is raised, so an unreadable leftover never counts as removed.
+function Assert-PathAbsent([string]$path, [string]$label) {
+  try {
+    $null = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    return
+  }
+  throw "$label still present at $path"
+}
+
+function Remove-PathVerified([string]$path, [string]$label) {
+  if (-not $path) { return }
+  if (Test-Path -LiteralPath $path) {
+    Remove-Item -Recurse -Force -LiteralPath $path -ErrorAction Stop
+  }
+  Assert-PathAbsent $path $label
+}
+
+function Invoke-BoundedProcess([string]$filePath, [string[]]$arguments, [int]$timeoutMs, [string]$label) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $filePath
+  $quoted = foreach ($arg in $arguments) {
+    if ($arg.Length -eq 0 -or $arg -match '[\s"]') {
+      '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    } else {
+      $arg
+    }
+  }
+  $psi.Arguments = $quoted -join ' '
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = [System.Diagnostics.Process]::new()
+  $proc.StartInfo = $psi
+  $tree = $null
+  try {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    if (-not $proc.Start()) { Fail "failed to start process to $label" }
+    $tree = New-ProcessTree $proc
+    $proc.StandardInput.Close()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    # One deadline covers the exit and the end of both output streams: a child
+    # that inherited the pipes keeps them open after the process exits.
+    $streams = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($outTask, $errTask))
+    while (-not ($proc.HasExited -and $streams.IsCompleted)) {
+      $remaining = $timeoutMs - [int]$clock.ElapsedMilliseconds
+      if ($remaining -le 0) {
+        $killed = Stop-ProcessTreeStatus $tree
+        Fail "timed out after ${timeoutMs}ms while trying to $label ($killed)"
+      }
+      $slice = [Math]::Min(100, $remaining)
+      if ($proc.HasExited) { $null = $streams.Wait($slice) } else { $null = $proc.WaitForExit($slice) }
+      Update-ProcessTree $tree
+    }
+    $stderr = $errTask.GetAwaiter().GetResult()
+    $null = $outTask.GetAwaiter().GetResult()
+    if ($proc.ExitCode -ne 0) {
+      $detail = if ($stderr) { ": $($stderr.Trim())" } else { '' }
+      Fail "failed to $label (exit $($proc.ExitCode))$detail"
+    }
+  } finally {
+    Close-ProcessTree $tree
+    $proc.Dispose()
+  }
+}
+
 function EnsureProxyTls {
   if ($script:proxyServerCert -and $script:proxyServerKey -and $script:proxyCaThumbprint) { return }
+  if (-not (IsAdmin)) {
+    Fail 'administrator privileges are required to import the ephemeral runner proxy CA silently into Cert:\LocalMachine\Root'
+  }
   $opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
   $openssl = if ($opensslCmd) { $opensslCmd.Source } elseif (Test-Path 'C:\Program Files\Git\usr\bin\openssl.exe') { 'C:\Program Files\Git\usr\bin\openssl.exe' } else { $null }
   if (-not $openssl) { Fail 'openssl is required for isolated GitHub HTTPS proxy in unmodified mode' }
@@ -139,42 +849,69 @@ function EnsureProxyTls {
   New-Item -ItemType Directory -Force -Path $tlsDir | Out-Null
   $caKey = Join-Path $tlsDir 'ca.key'
   $caPem = Join-Path $tlsDir 'ca.pem'
+  $caCer = Join-Path $tlsDir 'ca.cer'
   $srvKey = Join-Path $tlsDir 'server.key'
   $srvCsr = Join-Path $tlsDir 'server.csr'
   $srvExt = Join-Path $tlsDir 'server.ext'
   $srvCert = Join-Path $tlsDir 'server.pem'
-  & $openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=SeuOffice Migration Runner CA' -keyout $caKey -out $caPem 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'failed to generate ephemeral runner proxy CA' }
-  Set-Content -Encoding ascii -LiteralPath $srvExt -Value "subjectAltName=DNS:github.com,DNS:api.github.com`n"
-  & $openssl req -newkey rsa:2048 -nodes -subj '/CN=github.com' -keyout $srvKey -out $srvCsr 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'failed to generate ephemeral runner proxy CSR' }
-  & $openssl x509 -req -in $srvCsr -CA $caPem -CAkey $caKey -CAcreateserial -days 1 -extfile $srvExt -out $srvCert 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'failed to sign ephemeral runner proxy server certificate' }
-  $imported = Import-Certificate -FilePath $caPem -CertStoreLocation 'Cert:\CurrentUser\Root'
+  Invoke-BoundedProcess $openssl @(
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=SeuOffice Migration Runner CA',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+    '-keyout', $caKey, '-out', $caPem
+  ) 30000 'generate ephemeral runner proxy CA'
+  $srvExtContent = @(
+    'basicConstraints=CA:FALSE'
+    'keyUsage=digitalSignature,keyEncipherment'
+    'extendedKeyUsage=serverAuth'
+    'subjectAltName=DNS:github.com,DNS:api.github.com'
+  ) -join "`n"
+  Set-Content -Encoding ascii -LiteralPath $srvExt -Value ($srvExtContent + "`n")
+  Invoke-BoundedProcess $openssl @(
+    'req', '-newkey', 'rsa:2048', '-nodes',
+    '-subj', '/CN=github.com',
+    '-keyout', $srvKey, '-out', $srvCsr
+  ) 30000 'generate ephemeral runner proxy CSR'
+  Invoke-BoundedProcess $openssl @(
+    'x509', '-req', '-in', $srvCsr,
+    '-CA', $caPem, '-CAkey', $caKey, '-CAcreateserial',
+    '-days', '1', '-extfile', $srvExt, '-out', $srvCert
+  ) 30000 'sign ephemeral runner proxy server certificate'
+  Invoke-BoundedProcess $openssl @(
+    'x509', '-in', $caPem, '-outform', 'DER', '-out', $caCer
+  ) 30000 'convert ephemeral runner proxy CA to DER'
+  # Import into LocalMachine\Root instead of CurrentUser\Root: CurrentUser\Root
+  # raises a modal CryptUI confirmation dialog on interactive desktops and hangs CI.
+  $imported = Import-Certificate -FilePath $caCer -CertStoreLocation 'Cert:\LocalMachine\Root'
   $script:proxyCaPem = $caPem
   $script:proxyCaThumbprint = $imported.Thumbprint
   $script:proxyServerCert = $srvCert
   $script:proxyServerKey = $srvKey
 }
 
+# The proxy TLS keys in $script:secretsDir are removed by the final cleanup
+# on their own, so a failure there is not reported as a CA cleanup failure.
 function CleanupProxyTls {
-  try {
-    if ($script:proxyCaThumbprint) {
-      $certPath = "Cert:\CurrentUser\Root\$($script:proxyCaThumbprint)"
-      if (Test-Path -LiteralPath $certPath) {
-        Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
-      }
-      $script:proxyCaThumbprint = $null
+  if ($script:proxyCaThumbprint) {
+    $certPath = "Cert:\LocalMachine\Root\$($script:proxyCaThumbprint)"
+    if (Test-Path -LiteralPath $certPath) {
+      Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
     }
-  } finally {
-    if ($script:secretsDir -and (Test-Path -LiteralPath $script:secretsDir)) {
-      Remove-Item -Recurse -Force -LiteralPath $script:secretsDir -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $certPath) {
+      throw "ephemeral proxy CA still present in $certPath after removal"
     }
+    $script:proxyCaThumbprint = $null
   }
 }
 
-function WaitForProxyReady {
+function WaitForProxyReady([string]$errLogPath = $null) {
   for ($i = 0; $i -lt 50; $i++) {
+    if ($script:feed -and $script:feed.HasExited) {
+      $rawErr = if ($errLogPath -and (Test-Path -LiteralPath $errLogPath)) { Get-Content -Raw -LiteralPath $errLogPath } else { $null }
+      $detail = if ($rawErr) { ": $($rawErr.Trim())" } else { '' }
+      Fail "isolated GitHub HTTPS proxy exited early (exit $($script:feed.ExitCode))$detail"
+    }
     try {
       $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$FeedPort/__health" -TimeoutSec 2 -UseBasicParsing
       if ($resp.StatusCode -eq 200) { return }
@@ -221,7 +958,7 @@ function Hashes($name) {
     Sort-Object | Set-Content (Join-Path $Out "userdata-$name.txt")
 }
 function Feed($installer, $version, $yml, $previousInstaller = $null, $previousVersion = $null) {
-  $dir = Join-Path $Out "feed-$version"
+  $dir = Join-Path $script:workDir "feed-$version"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $make = @('make', '--file', $installer, '--version', $version, '--out', $dir)
   if ($yml) { $make += @('--yml', $yml) }
@@ -232,6 +969,7 @@ function Feed($installer, $version, $yml, $previousInstaller = $null, $previousV
   }
   if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue; $script:feed = $null }
   $logPath = Join-Path $Out "feed-$version.log"
+  $errLogPath = Join-Path $Out "feed-$version.err.log"
   if ($NoFeedRewrite) {
     EnsureProxyTls
     $proxyArgs = @(
@@ -241,14 +979,15 @@ function Feed($installer, $version, $yml, $previousInstaller = $null, $previousV
       '--cert', $script:proxyServerCert, '--key', $script:proxyServerKey
     )
     if ($previousVersion) {
-      $prevDir = Join-Path $Out "feed-$previousVersion"
+      $prevDir = Join-Path $script:workDir "feed-$previousVersion"
       $proxyArgs += @('--prev-version', $previousVersion, '--prev-dir', $prevDir)
     }
-    $script:feed = Start-Process node -ArgumentList $proxyArgs -PassThru -NoNewWindow -RedirectStandardOutput $logPath
-    WaitForProxyReady
+    $script:feed = Start-Process node -ArgumentList $proxyArgs -PassThru -NoNewWindow -RedirectStandardOutput $logPath -RedirectStandardError $errLogPath
+    WaitForProxyReady $errLogPath
+    Step 'proxy-ready' @{ port = $FeedPort; version = $version }
   } else {
     $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
-      -PassThru -NoNewWindow -RedirectStandardOutput $logPath
+      -PassThru -NoNewWindow -RedirectStandardOutput $logPath -RedirectStandardError $errLogPath
     $script:result.feedRewritten = $true
     & node (Join-Path $here 'feed.mjs') point --resources (Join-Path (InstallDir) 'resources') --url "http://127.0.0.1:$FeedPort/" |
       Out-Null
@@ -440,6 +1179,10 @@ $script:ifeoHadKey = $false
 $script:ifeoHadDebugger = $false
 $script:ifeoPreviousDebugger = $null
 $held = $null
+$installerLineage = $null
+$processTrace = $null
+# Every lineage the run started; none may still be running when it passes.
+$trackedLineages = [System.Collections.Generic.List[object]]::new()
 
 function RestoreIfeo {
   if (-not $script:ifeoOwned) { return }
@@ -473,6 +1216,45 @@ function RestoreIfeo {
   $script:ifeoOwned = $false
 }
 
+# Enumerates the key's value names, so an empty value still counts as present,
+# and any lookup or enumeration error is reported as not cleared.
+function Test-RunOnceCleared([string]$keyPath, [string]$valueName) {
+  try {
+    $key = Get-Item -LiteralPath $keyPath -ErrorAction Stop
+    $names = @($key.GetValueNames())
+  } catch {
+    return [ordered]@{ cleared = $false; error = "cannot enumerate ${keyPath}: $($_.Exception.Message)" }
+  }
+  if ($names -icontains $valueName) {
+    return [ordered]@{ cleared = $false; error = $null }
+  }
+  return [ordered]@{ cleared = $true; error = $null }
+}
+
+function Resolve-RunOnceCommand([string]$command, [string]$expectedScript) {
+  if ([string]::IsNullOrWhiteSpace($command)) {
+    Fail 'RunOnce recovery command is empty'
+  }
+  if ($command -notmatch '^"([^"]+)"\s+/c\s+"([^"]+)"$') {
+    Fail "unexpected RunOnce command format: $command"
+  }
+  $exeArg = $Matches[1]
+  $scriptArg = $Matches[2]
+  $expectedCmdExe = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\cmd.exe'))
+  $expectedScriptFull = [IO.Path]::GetFullPath($expectedScript)
+  $expectedCommand = "`"$expectedCmdExe`" /c `"$expectedScriptFull`""
+  if ([IO.Path]::GetFullPath($exeArg) -ine $expectedCmdExe -or
+      [IO.Path]::GetFullPath($scriptArg) -ine $expectedScriptFull -or
+      $command -ine $expectedCommand) {
+    Fail "unexpected RunOnce command: $command (expected $expectedCommand)"
+  }
+  return @{
+    Executable = $exeArg
+    Arguments = @('/c', "`"$scriptArg`"")
+    Script = $scriptArg
+  }
+}
+
 if ($NoFeedRewrite -and (-not $ToYml -or ($Next -and -not $NextYml))) {
   throw 'NoFeedRewrite requires original channel YML feeds (-ToYml and -NextYml)'
 }
@@ -485,6 +1267,13 @@ try {
   }
   if (@(Get-ChildItem -LiteralPath $roaming -Force -ErrorAction Stop | Where-Object { $_.Name -ieq 'seuoffice' }).Count -ne 0) {
     throw 'default SeuOffice profile already exists'
+  }
+  if ($NoFeedRewrite) {
+    foreach ($webviewDir in $script:webviewStatePaths) {
+      if (Test-Path -LiteralPath $webviewDir) {
+        throw "pre-existing Tauri WebView2 state at $webviewDir"
+      }
+    }
   }
 } catch {
   $result.blocked = "Cannot prove the default profile absent: $($_.Exception.Message)"
@@ -502,9 +1291,10 @@ try {
   }
 
   # 1. the Electron build to start from (both latest and stable channels supported)
-  $dl = Join-Path $Out 'from'
+  $dl = Join-Path $script:workDir 'from'
   New-Item -ItemType Directory -Force -Path $dl | Out-Null
-  gh release download $From --repo seuput-inc/seuoffice --dir $dl --pattern 'SeuOffice-Setup-*.exe' --clobber
+  $dlPattern = if ($Channel -eq 'stable') { 'SeuOffice-Setup-*-stable.exe' } else { 'SeuOffice-Setup-*.exe' }
+  gh release download $From --repo seuput-inc/seuoffice --dir $dl --pattern $dlPattern --clobber
   if ($Channel -eq 'stable') {
     $fromExe = Get-ChildItem $dl -Filter 'SeuOffice-Setup-*-stable.exe' | Select-Object -First 1
   } else {
@@ -513,7 +1303,8 @@ try {
   }
   if (-not $fromExe) { Fail "no Windows installer for channel $Channel in release $From" }
   $p = Start-Process -FilePath $fromExe.FullName -ArgumentList '/S', '/currentuser' -PassThru
-  $p.WaitForExit()
+  $null = $p.Handle
+  Wait-ProcessExitBounded $p 600000 'install of the origin Electron build'
   $fromVersion = ExeVersion
   Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion }
 
@@ -552,8 +1343,18 @@ try {
 
   # 3. the update, through the app's dialog
   Feed $To $ToVersion $ToYml
+  # Trace every process start and exit from before the app can start the
+  # installer, so what the installer starts is known even when it exits at once.
+  try {
+    $processTrace = Start-ProcessTrace
+  } catch {
+    $result.blocked = "Cannot trace processes: $($_.Exception.Message)"
+    Fail $result.blocked
+  }
   $null = StartApp @() -UseProxy:$NoFeedRewrite
-  $installersBefore = @(Get-Process | ForEach-Object Id)
+  # The installer starts from here on. It may reuse the PID of a process
+  # seen before, so its start time decides, not its PID.
+  $installerSearchFrom = [datetime]::UtcNow
   $held = $null
   if ($Fault -eq 'lock-file') {
     # read share only: the file can be read, not renamed, moved or deleted,
@@ -570,11 +1371,18 @@ try {
   $installer = $null
   for ($i = 0; $i -lt 120 -and -not $installer; $i++) {
     $installer = Get-Process | Where-Object {
-      $installersBefore -notcontains $_.Id -and $_.Path -and $_.Path -match '-updater\\pending\\'
+      $_.Path -and $_.Path -match '-updater\\pending\\' -and
+        $(try { $_.StartTime.ToUniversalTime() -ge $installerSearchFrom } catch { $false })
     } | Select-Object -First 1
     if (-not $installer) { Start-Sleep -Milliseconds 500 }
   }
   if (-not $installer) { Fail 'the update did not start an installer' }
+  # read the exit code later: the handle must be taken while the process runs
+  $null = $installer.Handle
+  # Everything the installer starts, rebuilt from the trace: a child
+  # that exits before any look still links its own children.
+  $installerLineage = New-ProcessLineage $processTrace $installer
+  $trackedLineages.Add(@{ Lineage = $installerLineage; Label = 'the update installer' })
   $ifeoMarker = Join-Path $Out 'ifeo-blocked.json'
   $ifeoExpectedExe = [IO.Path]::GetFullPath((Exe))
   $ifeoAttempt = "hop1-$ToVersion-$([guid]::NewGuid().ToString('N'))"
@@ -631,45 +1439,79 @@ process.exit(1)
     Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $debuggerCmd -ErrorAction Stop
     $script:ifeoOwned = $true
   }
-  # read the exit code later: the handle must be taken while the process runs
-  if ($installer) { $null = $installer.Handle }
-  $answered = @()
+  $answered = [System.Collections.Generic.List[string]]::new()
   if ($Fault -eq 'kill-installer' -and $installer) {
-    Start-Sleep 5
-    Stop-Process -Id $installer.Id -Force
-    Step 'installer-killed' @{ }
-    # A killed CEF installer leaves its recovery for the next sign-in
-    # (crates/shell/bundle/hooks.nsh): a RunOnce value that runs a script.
-    # Do what that sign-in does: Windows deletes the value, then runs it.
-    # No value means the installer was killed before it set the old version
-    # aside (or an Electron installer, which has no recovery).
+    # Wait until hooks.nsh registers RunOnce recovery and moves the previous
+    # install aside, then kill the installer to simulate a mid-install crash.
     $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
-    $command = (Get-ItemProperty $runOnce -ErrorAction SilentlyContinue).SeuOfficeRestorePrevious
     $script = Join-Path $env:LOCALAPPDATA 'seuoffice-restore-previous.cmd'
+    $killClock = [Diagnostics.Stopwatch]::StartNew()
+    $command = Wait-InstallerState $installerLineage 60000 100 {
+      $prop = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
+      $hasCmd = ($null -ne $prop -and $null -ne $prop.PSObject.Properties['SeuOfficeRestorePrevious'] -and [string]$prop.SeuOfficeRestorePrevious)
+      $hasPrevious = Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf
+      $hasScript = Test-Path -LiteralPath $script -PathType Leaf
+      if ($hasCmd -and $hasPrevious -and $hasScript) { [string]$prop.SeuOfficeRestorePrevious }
+    }
+    if (-not $command) {
+      if ($installer.HasExited) {
+        Fail "kill-installer did not observe RunOnce registration and .previous backup before installer exited ($($installer.ExitCode))"
+      }
+      $killed = Stop-InstallerLineageStatus $installerLineage
+      Fail "kill-installer did not observe RunOnce registration and .previous backup within 60s ($killed)"
+    }
+    # A crash takes the installer's processes down with it: none of them may
+    # keep changing the install while the recovery runs. The kill is recorded
+    # only once the installer itself ended by the kill and no process started
+    # under it, rebuilt from the trace after a barrier, is still running.
+    try {
+      $killedProcesses = @(Stop-InstallerAsCrash $installerLineage 30000)
+    } catch {
+      Fail "kill-installer could not kill the installer's processes: $($_.Exception.Message)"
+    }
+    Step 'installer-killed' @{
+      seconds = $killClock.Elapsed.TotalSeconds
+      trackedProcesses = $killedProcesses
+    }
+    # Re-read RunOnce after the installer process has exited and validate the
+    # exact registered executable, switch, and recovery script path before
+    # executing the registered command as Windows sign-in RunOnce does.
+    $postExitProp = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
+    $command = if ($null -ne $postExitProp -and $null -ne $postExitProp.PSObject.Properties['SeuOfficeRestorePrevious']) {
+      [string]$postExitProp.SeuOfficeRestorePrevious
+    } else {
+      $null
+    }
+    if (-not $command) {
+      Fail 'kill-installer did not preserve RunOnce recovery after installer exit'
+    }
+    $parsedRunOnce = Resolve-RunOnceCommand $command $script
     $recovery = [ordered]@{
       registered = [bool]$command
       runOnceRegistered = [bool]$command
+      runOnceCommandVerified = $true
       command = $command
-      script = (Test-Path $script)
+      script = (Test-Path -LiteralPath $parsedRunOnce.Script -PathType Leaf)
       runOnceExitCode = $null
+      runOnceCleared = $false
       previousAppRestored = $false
       uninstallKeyRestored = $false
     }
-    if ($command) {
-      Remove-ItemProperty $runOnce -Name SeuOfficeRestorePrevious
-      & cmd.exe /c $script
-      $recovery.exit = $LASTEXITCODE
-      $recovery.runOnceExitCode = $LASTEXITCODE
-      $recovery.scriptLeft = Test-Path $script
-      $recovery.previousLeft = Test-Path "$(InstallDir).previous"
-      $recovery.previousAppRestored = ((ExeVersion) -eq $fromVersion)
-      $recovery.uninstallKeyRestored = (UninstallKeyMatches $fromVersion)
-    }
+    Remove-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction Stop
+    $restoreProc = Start-Process -FilePath $parsedRunOnce.Executable -ArgumentList $parsedRunOnce.Arguments -PassThru -NoNewWindow
+    $null = $restoreProc.Handle
+    Wait-ProcessExitBounded $restoreProc 300000 'the registered RunOnce recovery command'
+    $recovery.exit = $restoreProc.ExitCode
+    $recovery.runOnceExitCode = $restoreProc.ExitCode
+    $runOnceCheck = Test-RunOnceCleared $runOnce 'SeuOfficeRestorePrevious'
+    $recovery.runOnceCleared = ($runOnceCheck.cleared -eq $true)
+    $recovery.runOnceQueryError = $runOnceCheck.error
+    $recovery.scriptLeft = Test-Path -LiteralPath $parsedRunOnce.Script
+    $recovery.previousLeft = Test-Path -LiteralPath "$(InstallDir).previous"
+    $recovery.previousAppRestored = ((ExeVersion) -eq $fromVersion)
+    $recovery.uninstallKeyRestored = (UninstallKeyMatches $fromVersion)
     Step 'sign-in-recovery' $recovery
-    if (-not $command) {
-      Fail 'kill-installer did not register RunOnce recovery'
-    }
-    if ($recovery.runOnceExitCode -ne 0 -or $recovery.scriptLeft -or $recovery.previousLeft -or -not $recovery.previousAppRestored -or -not $recovery.uninstallKeyRestored) {
+    if ($recovery.runOnceExitCode -ne 0 -or $recovery.scriptLeft -or $recovery.previousLeft -or -not $recovery.runOnceCleared -or -not $recovery.previousAppRestored -or -not $recovery.uninstallKeyRestored) {
       Fail 'the sign-in recovery did not put the previous version and Uninstall key back'
     }
   } elseif ($Fault -eq 'block-start' -and $installer) {
@@ -677,25 +1519,17 @@ process.exit(1)
     # wrapper directly records intercepting the new SeuOffice.exe launch, then
     # restore and verify our owned IFEO entry before hooks.nsh rolls back and
     # auto-restarts the previous SeuOffice.exe.
-    $stageClock = [Diagnostics.Stopwatch]::StartNew()
-    $newPlaced = $false
-    while ($stageClock.Elapsed.TotalSeconds -lt 180 -and -not $installer.HasExited) {
-      if ((Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf) -and
-          (Test-Path -LiteralPath (Exe) -PathType Leaf) -and
-          ((ExeVersion) -eq $ToVersion)) {
-        $newPlaced = $true
-        break
-      }
-      Start-Sleep -Milliseconds 250
+    $newPlaced = Wait-InstallerState $installerLineage 180000 250 {
+      (Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Exe) -PathType Leaf) -and
+        ((ExeVersion) -eq $ToVersion)
     }
     if (-not $newPlaced) {
       RestoreIfeo
-      if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
-      Fail "block-start installer never staged v$ToVersion beside .previous"
+      $killed = Stop-InstallerLineageStatus $installerLineage
+      Fail "block-start installer never staged v$ToVersion beside .previous ($killed)"
     }
-    $interceptClock = [Diagnostics.Stopwatch]::StartNew()
-    $blockedEvent = $null
-    while ($interceptClock.Elapsed.TotalSeconds -lt 120 -and -not $installer.HasExited) {
+    $blockedEvent = Wait-InstallerState $installerLineage 120000 250 {
       if (Test-Path -LiteralPath $ifeoMarker -PathType Leaf) {
         $candidateEvent = Get-Content -Raw -LiteralPath $ifeoMarker | ConvertFrom-Json
         $eventArgs = @($candidateEvent.args)
@@ -708,16 +1542,14 @@ process.exit(1)
             ([string]$candidateEvent.attempt -ceq $ifeoAttempt) -and
             ($eventArgs -contains '--updated') -and
             (-not $hasHelperTypeArg)) {
-          $blockedEvent = $candidateEvent
-          break
+          $candidateEvent
         }
       }
-      Start-Sleep -Milliseconds 250
     }
     if (-not $blockedEvent) {
       RestoreIfeo
-      if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
-      Fail "block-start did not observe IFEO blocker intercepting $ifeoExpectedExe v$ToVersion --updated for attempt $ifeoAttempt"
+      $killed = Stop-InstallerLineageStatus $installerLineage
+      Fail "block-start did not observe IFEO blocker intercepting $ifeoExpectedExe v$ToVersion --updated for attempt $ifeoAttempt ($killed)"
     }
     if (AppProcesses) {
       RestoreIfeo
@@ -733,25 +1565,21 @@ process.exit(1)
       at = $blockedEvent.at
     }
     RestoreIfeo
-    for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
-      Start-Sleep -Milliseconds 500
-    }
-    if (-not $installer.HasExited) {
-      Stop-Process -Id $installer.Id -Force
-      Fail 'block-start installer did not end within 10 minutes'
-    }
+    Wait-InstallerExit $installerLineage 600000 'the block-start installer' $null
     Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
+    # Only the app it started again, and what that app started, may outlive it.
+    Assert-LineageEnded $installerLineage 30000 'the block-start installer left processes running' @((Exe))
   } elseif ($installer) {
     # an update waits up to 90 s for the new app's start mark; 10 min is a hang
-    for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
-      if ($Fault -eq 'lock-file') { $answered += [MigrationDialogs]::Answer($installer.Id, 'stays as it is') }
-      Start-Sleep -Milliseconds 500
+    $answerDialogs = if ($Fault -eq 'lock-file') {
+      { foreach ($reply in [MigrationDialogs]::Answer($installer.Id, 'stays as it is')) { $answered.Add($reply) } }
+    } else {
+      $null
     }
-    if (-not $installer.HasExited) {
-      Stop-Process -Id $installer.Id -Force
-      Fail 'the installer did not end within 10 minutes'
-    }
+    Wait-InstallerExit $installerLineage 600000 'the installer' $answerDialogs
     Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
+    # Only the app it started, and what that app started, may outlive it.
+    Assert-LineageEnded $installerLineage 30000 'the installer left processes running' @((Exe))
   }
   RestoreIfeo
   for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++) { Start-Sleep 1 }
@@ -759,6 +1587,8 @@ process.exit(1)
   $started = [bool](AppProcesses)
   if ($held) { $held.Dispose(); $held = $null }
   StopApp
+  # With the app stopped, nothing the installer started may still run.
+  Assert-LineageEnded $installerLineage 30000 'processes started by the installer outlived the app'
   $version = ExeVersion
   $files = if (Test-Path (InstallDir)) { @(Get-ChildItem (InstallDir) | ForEach-Object Name) } else { @() }
   $uninstallRestored = (UninstallKeyMatches $fromVersion)
@@ -804,11 +1634,13 @@ process.exit(1)
   if ($Fault -eq 'none' -and $Next) {
     Feed $Next $NextVersion $NextYml $To $ToVersion
     $t = [Diagnostics.Stopwatch]::StartNew()
+    $updaterApp = if ($NoFeedRewrite) { StartApp @() -NoCdp -UseProxy } else { StartApp @() }
+    # The app starts the second installer: everything under the app is tracked.
+    $secondLineage = New-ProcessLineage $processTrace $updaterApp
+    $trackedLineages.Add(@{ Lineage = $secondLineage; Label = 'the second update' })
     if ($NoFeedRewrite) {
-      $candProc = StartApp @() -NoCdp -UseProxy
-      UiTriggerSecondUpdate $candProc $NextVersion
+      UiTriggerSecondUpdate $updaterApp $NextVersion
     } else {
-      $null = StartApp @()
       & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
       if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }
     }
@@ -844,6 +1676,7 @@ process.exit(1)
       Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $NextVersion)
     }
     StopApp
+    Assert-LineageEnded $secondLineage 30000 'processes started by the second update outlived the app'
     Step 'second-update' @{ version = (ExeVersion) }
   }
   $toYmlVerified = [bool]($script:result.channelYmlEvidence.Contains('to') -and $script:result.channelYmlEvidence['to'].verified -eq $true)
@@ -851,13 +1684,89 @@ process.exit(1)
   $nextYmlVerified = (-not $nextYmlRequired) -or [bool]($script:result.channelYmlEvidence.Contains('next') -and $script:result.channelYmlEvidence['next'].verified -eq $true)
   $script:result.originalChannelYmlUsed = $toYmlVerified -and $nextYmlVerified
   $result.unmodifiedCandidate = (-not $result.feedRewritten) -and (-not $result.resigned) -and $result.originalChannelYmlUsed
+  # The pass is the last gate: no process started under an installer runs.
+  foreach ($tracked in $trackedLineages) {
+    Assert-LineageEnded $tracked.Lineage 30000 "$($tracked.Label) left processes running"
+  }
+  Step 'installer-processes-ended' @{ lineages = @($trackedLineages | ForEach-Object { $_.Label }) }
   $result.passed = $true
 } finally {
-  try { RestoreIfeo } finally {
-    CleanupProxyTls
-    if ($held) { $held.Dispose() }
-    if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
+  $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+  try {
+    RestoreIfeo
+  } catch {
+    $cleanupErrors.Add("RestoreIfeo: $($_.Exception.Message)")
+  }
+  try {
+    if ($held) {
+      $held.Dispose()
+      $held = $null
+    }
+  } catch {
+    $cleanupErrors.Add("ReleaseHeldFile: $($_.Exception.Message)")
+  }
+  try {
+    Close-ProcessTrace $processTrace
+    $processTrace = $null
+  } catch {
+    $cleanupErrors.Add("CloseProcessTrace: $($_.Exception.Message)")
+  }
+  try {
+    if ($script:feed) {
+      Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue
+      $script:feed = $null
+    }
+  } catch {
+    $cleanupErrors.Add("StopFeedProxy: $($_.Exception.Message)")
+  }
+  try {
     StopApp
+  } catch {
+    $cleanupErrors.Add("StopApp: $($_.Exception.Message)")
+  }
+  try {
+    CleanupProxyTls
+  } catch {
+    $script:result.caCleanupFailed = $true
+    $cleanupErrors.Add("CleanupProxyTls: $($_.Exception.Message)")
+  }
+  try {
+    Remove-PathVerified $script:secretsDir 'proxy TLS secrets'
+  } catch {
+    $cleanupErrors.Add("RemoveSecretsDir: $($_.Exception.Message)")
+  }
+  try {
+    Remove-PathVerified $script:workDir 'staged installers'
+  } catch {
+    $cleanupErrors.Add("RemoveWorkDir: $($_.Exception.Message)")
+  }
+  try {
+    if ($NoFeedRewrite) {
+      # every path is tried even when an earlier one fails
+      foreach ($webviewDir in $script:webviewStatePaths) {
+        try {
+          Remove-PathVerified $webviewDir 'Tauri WebView2 state'
+        } catch {
+          $cleanupErrors.Add("RemoveWebViewState: $($_.Exception.Message)")
+        }
+      }
+    }
+  } catch {
+    $cleanupErrors.Add("RemoveWebViewState: $($_.Exception.Message)")
+  }
+  if ($cleanupErrors.Count -gt 0) {
+    $script:result.passed = $false
+    $script:result.cleanupErrors = @($cleanupErrors)
+    if (-not $script:result.Contains('failure') -or -not $script:result.failure) {
+      $script:result.failure = ($cleanupErrors -join '; ')
+    }
+  }
+  try {
     Save
+  } catch {
+    $cleanupErrors.Add("SaveResult: failed to save result.json: $($_.Exception.Message)")
+  }
+  if ($cleanupErrors.Count -gt 0) {
+    throw "cleanup failed: $($cleanupErrors -join '; ')"
   }
 }
