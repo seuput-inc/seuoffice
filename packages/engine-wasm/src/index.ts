@@ -230,8 +230,11 @@ export async function initEngine(
     resolved = await fetch(source)
   }
   if (resolved instanceof Response) {
-    const contentType = resolved.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+    // WebAssembly.instantiateStreaming strictly requires the exact MIME essence
+    // `application/wasm` with no parameters (e.g. `; charset=utf-8` throws TypeError).
+    const contentType = resolved.headers.get('content-type')?.trim().toLowerCase()
     if (
+      resolved.ok &&
       contentType === 'application/wasm' &&
       typeof WebAssembly.instantiateStreaming === 'function'
     ) {
@@ -239,7 +242,7 @@ export async function initEngine(
       if (!engine) adopt(instance, module)
       return
     }
-    // a server that does not answer application/wasm: compile the bytes instead
+    // a server that does not answer an exact application/wasm MIME type: compile the bytes instead
     resolved = await resolved.arrayBuffer()
   }
   const { module, instance } = await WebAssembly.instantiate(resolved, imports())

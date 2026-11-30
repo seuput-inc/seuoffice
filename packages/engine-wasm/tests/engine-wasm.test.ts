@@ -104,6 +104,32 @@ describe('initEngine module sharing', () => {
     expect(fresh.engineModule()).toBeInstanceOf(WebAssembly.Module)
   })
 
+  it('falls back to bytes for parameterized application/wasm Content-Type headers', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/index')
+    const response = new Response(EMPTY_WASM, {
+      headers: { 'content-type': 'application/wasm; charset=utf-8' },
+    })
+    const cloneSpy = vi.spyOn(response, 'clone')
+    await fresh.initEngine(response)
+    expect(cloneSpy).not.toHaveBeenCalled()
+    expect(fresh.engineReady()).toBe(true)
+    expect(fresh.engineModule()).toBeInstanceOf(WebAssembly.Module)
+  })
+
+  it('streams an exact application/wasm Response without cloning the body stream', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/index')
+    const response = new Response(EMPTY_WASM, {
+      headers: { 'content-type': 'application/wasm' },
+    })
+    const cloneSpy = vi.spyOn(response, 'clone')
+    await fresh.initEngine(response)
+    expect(cloneSpy).not.toHaveBeenCalled()
+    expect(fresh.engineReady()).toBe(true)
+    expect(fresh.engineModule()).toBeInstanceOf(WebAssembly.Module)
+  })
+
   it('keeps engineModule exported on static import too', () => {
     expect(typeof engineModule).toBe('function')
   })
