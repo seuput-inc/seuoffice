@@ -41,6 +41,10 @@ function extractRestoreBatchLines() {
   return lines
 }
 
+// cmd.exe reads a batch file one line at a time and reopens it for every
+// line, so a script that deletes itself and then needs another line ends with
+// "The batch file cannot be found." and exit code 1. `(goto) 2>nul` ends the
+// batch context while the rest of its already-read line still runs.
 function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
   const labels = new Map()
   lines.forEach((line, idx) => {
@@ -50,77 +54,150 @@ function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
   let ip = 0
   let lastErrorLevel = 0
   let steps = 0
+  let scriptDeleted = false
   const calls = []
   const resolveTarget = (raw) => raw.replace(/^"|"$/g, '')
-  while (ip < lines.length) {
-    if (++steps > 200) throw new Error('restore batch loop detected')
-    const line = lines[ip].trim()
-    ip += 1
-    if (!line || line === '@echo off' || line.startsWith(':')) continue
+  const jump = (label) => {
+    if (!labels.has(label.toLowerCase())) throw new Error(`missing batch label: ${label}`)
+    ip = labels.get(label.toLowerCase())
+  }
+  // Runs one command; returns { exitCode } when the script exits, 'jump' after a goto.
+  const run = (line) => {
     let m
     if ((m = /^goto (\S+)$/i.exec(line))) {
-      ip = labels.get(m[1].toLowerCase())
-      continue
+      jump(m[1])
+      return 'jump'
     }
     if ((m = /^if exist "([^"]+)" goto (\S+)$/i.exec(line))) {
-      if (state.files.has(m[1])) ip = labels.get(m[2].toLowerCase())
-      continue
+      if (!state.files.has(m[1])) return undefined
+      jump(m[2])
+      return 'jump'
     }
     if ((m = /^if not exist "([^"]+)" goto (\S+)$/i.exec(line))) {
-      if (!state.files.has(m[1])) ip = labels.get(m[2].toLowerCase())
-      continue
+      if (state.files.has(m[1])) return undefined
+      jump(m[2])
+      return 'jump'
     }
     if ((m = /^if errorlevel 1 goto (\S+)$/i.exec(line))) {
-      if (lastErrorLevel >= 1) ip = labels.get(m[1].toLowerCase())
-      continue
+      if (lastErrorLevel < 1) return undefined
+      jump(m[1])
+      return 'jump'
+    }
+    if (line === '(goto) 2>nul') {
+      batchEnded = true
+      return undefined
     }
     if (line.includes('findstr.exe" /x /c:"delete-only"')) {
       lastErrorLevel = state.deleteOnly ? 0 : 1
-      continue
+      return undefined
     }
     if ((m = /^if exist "([^"]+)" del \/f \/q "([^"]+)"(?: >nul 2>&1)?$/i.exec(line))) {
       if (state.files.has(m[1])) state.files.delete(m[2])
       lastErrorLevel = 0
-      continue
+      return undefined
     }
     if ((m = /^del \/f \/q "([^"]+)"(?: >nul 2>&1)?$/i.exec(line))) {
       state.files.delete(m[1])
       lastErrorLevel = 0
-      continue
+      return undefined
     }
     if (/^del "%~f0"$/i.test(line)) {
       state.files.delete('%~f0')
-      lastErrorLevel = 0
-      continue
+      scriptDeleted = true
+      return undefined
     }
     if ((m = /^exit \/b (\d+)$/i.exec(line))) {
-      return { exitCode: Number(m[1]), calls }
+      return { exitCode: Number(m[1]) }
     }
     if (line.includes('reg.exe" delete ')) {
       calls.push('reg-delete')
       lastErrorLevel = 0
-      continue
+      return undefined
     }
     if (line.includes('reg.exe" import ')) {
       calls.push('reg-import')
       lastErrorLevel = regImportExit
-      continue
+      return undefined
     }
     if (line.includes('reg.exe" add ') && line.includes('SEUOFFICE_RUNONCE')) {
       calls.push('runonce-reregister')
       state.runOnceRegistered = true
       lastErrorLevel = 0
-      continue
+      return undefined
     }
     if (line.startsWith('rmdir ') || line.startsWith('move ')) {
       calls.push(resolveTarget(line))
       lastErrorLevel = 0
-      continue
+      return undefined
     }
     throw new Error(`unhandled batch instruction in test simulator: ${line}`)
   }
-  return { exitCode: 0, calls }
+  let batchEnded = false
+  while (ip < lines.length) {
+    if (++steps > 200) throw new Error('restore batch loop detected')
+    if (scriptDeleted) {
+      return { exitCode: 1, calls, error: 'The batch file cannot be found.' }
+    }
+    const line = lines[ip].trim()
+    ip += 1
+    if (!line || line === '@echo off' || line.startsWith(':')) continue
+    for (const command of line.split(' & ')) {
+      const result = run(command.trim())
+      if (result === 'jump') break
+      if (result) return { ...result, calls }
+    }
+    if (batchEnded) return { exitCode: lastErrorLevel, calls }
+  }
+  return { exitCode: lastErrorLevel, calls }
 }
+
+test('hooks.nsh RunOnce restore script exits 0 after a restore and deletes itself without a read error', () => {
+  const lines = extractRestoreBatchLines()
+  // the simulator has no folders: the move back succeeds and the exe check after it finds
+  // the restored exe, which is put in place up front
+  const restoredPrevious = {
+    files: new Set([
+      '$INSTDIR.previous\\${MAINBINARYNAME}.exe',
+      '$INSTDIR\\${MAINBINARYNAME}.exe',
+      '${SEUOFFICE_UNINSTALL_PENDING}',
+      '${SEUOFFICE_UNINSTALL_BACKUP}',
+      '%~f0',
+    ]),
+    runOnceRegistered: false,
+  }
+  const restored = simulateRestoreBatch(lines, restoredPrevious, { regImportExit: 0 })
+  assert.deepEqual(
+    { exitCode: restored.exitCode, error: restored.error },
+    { exitCode: 0, error: undefined },
+  )
+  assert.ok(restored.calls.includes('reg-import'))
+  assert.equal(restoredPrevious.files.has('%~f0'), false)
+  assert.equal(restoredPrevious.runOnceRegistered, false)
+
+  const committed = {
+    files: new Set(['$INSTDIR\\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt', '%~f0']),
+    runOnceRegistered: false,
+  }
+  const committedRun = simulateRestoreBatch(lines, committed, { regImportExit: 0 })
+  assert.deepEqual(
+    { exitCode: committedRun.exitCode, error: committedRun.error },
+    { exitCode: 0, error: undefined },
+  )
+  assert.equal(committed.files.has('%~f0'), false)
+
+  // a failed restore keeps the script for the re-registered RunOnce entry and exits 1
+  const failed = {
+    files: new Set(['${SEUOFFICE_UNINSTALL_PENDING}', '${SEUOFFICE_UNINSTALL_BACKUP}', '%~f0']),
+    runOnceRegistered: false,
+  }
+  const failedRun = simulateRestoreBatch(lines, failed, { regImportExit: 1 })
+  assert.deepEqual(
+    { exitCode: failedRun.exitCode, error: failedRun.error },
+    { exitCode: 1, error: undefined },
+  )
+  assert.ok(failed.files.has('%~f0'))
+  assert.equal(failed.runOnceRegistered, true)
+})
 
 test('hooks.nsh RunOnce separates attempt completion from old .seuoffice-install-complete and retries reg import until exit 0', () => {
   const lines = extractRestoreBatchLines()
