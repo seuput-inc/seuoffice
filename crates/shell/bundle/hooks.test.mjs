@@ -1022,6 +1022,25 @@ test('hooks.nsh: an update started by the app shows no wizard page, a direct run
   assert.match(body, /Call "\$\{MUI_CUSTOMFUNCTION_GUIINIT\}"/)
 })
 
+test('hooks.nsh: an update never runs the uninstaller of an installed build of the same version before the folder is set aside', () => {
+  // a retry after an interrupted update from the Electron build leaves the
+  // Tauri entry of this version; its uninstaller would delete the files the
+  // install section is about to set aside as the previous version
+  for (const parameters of [
+    '--updated --force-run',
+    '--force-run --updated',
+    '--updated /UPDATE --force-run',
+  ]) {
+    const start = installerStart(parameters, { sameVersionInstalled: true })
+    assert.equal(start.uninstallsSameVersion, false, parameters)
+    assert.equal(start.pagesShown, false, parameters)
+  }
+  // WebView2 is still installed on the first update from Electron
+  assert.equal(installerStart('--updated --force-run').webview2Bootstrap, true)
+  // the template's own passive reinstall (/P) is unchanged
+  assert.equal(installerStart('/P', { sameVersionInstalled: true }).uninstallsSameVersion, true)
+})
+
 test('hooks.nsh reads --updated as Windows splits the command line', () => {
   const setup = '"C:\\Program Files\\Setup.exe"'
   const cases = [

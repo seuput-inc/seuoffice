@@ -71,6 +71,8 @@ Var SeuOfficeAttempt
 
 ; ---- an update shows only its progress ----
 
+Var SeuOfficePagesUpdateMode
+
 ; Whether the installer's arguments hold ARG as a whole argument, matched with
 ; case, as the app compares its own (std::env::args() == "--updated"): split
 ; by Windows' rules as Rust's std reads them (CommandLineToArgvW): the program
@@ -198,11 +200,19 @@ Var SeuOfficeAttempt
 ; silent install (/S) shows no pages and has no .onGUIInit. Started without
 ; --updated the wizard is unchanged.
 ;
-; Only $PassiveMode here. $UpdateMode before the sections would skip the
-; template's WebView2 section, which installs the runtime when it is missing:
-; the first update from the Electron build must still get it, as before. The
-; CEF build's own updates pass /UPDATE, which .onInit reads, and skip it as
-; before. NSIS_HOOK_PREINSTALL sets $UpdateMode for --updated.
+; Passive mode has one more effect in the template, undone for an update
+; here:
+; - Its reinstall page, passive, uninstalls an installed Tauri build of the
+;   same version (a retry after an interrupted update) with that version's
+;   uninstaller unless $UpdateMode is 1, before NSIS_HOOK_PREINSTALL has set
+;   the folder aside. $UpdateMode is 1 for the pages, as /UPDATE has it.
+;
+; $UpdateMode before the WebView2 section would skip it, and it installs the
+; runtime when it is missing: the first update from the Electron build must
+; still get it, as before. The hidden section below, which the template's
+; sections follow, puts $UpdateMode back for it; NSIS_HOOK_PREINSTALL sets it
+; again for --updated. The CEF build's own updates pass /UPDATE, which .onInit
+; reads, and skip the WebView2 section as before.
 !macroundef MUI_FUNCTION_GUIINIT
 !macro MUI_FUNCTION_GUIINIT
   Function .onGUIInit
@@ -216,8 +226,18 @@ Var SeuOfficeAttempt
     !insertmacro SeuOfficeHasArg "--updated" $0
     ${If} $0 = 1
       StrCpy $PassiveMode 1
+      ${If} $UpdateMode <> 1
+        StrCpy $UpdateMode 1
+        StrCpy $SeuOfficePagesUpdateMode 1
+      ${EndIf}
     ${EndIf}
   FunctionEnd
+
+  Section "-SeuOfficePagesDone"
+    ${If} $SeuOfficePagesUpdateMode = 1
+      StrCpy $UpdateMode 0
+    ${EndIf}
+  SectionEnd
 !macroend
 
 ; ---- the Electron install and the previous version ----
