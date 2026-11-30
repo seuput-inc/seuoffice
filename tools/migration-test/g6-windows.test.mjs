@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 const script = readFileSync(join(import.meta.dirname, 'g6-windows.ps1'), 'utf8')
+const winDesktop = readFileSync(join(import.meta.dirname, 'win-desktop.ps1'), 'utf8')
 
 test('g6-windows.ps1 initializes IFEO ownership state before try and restores safely without deleting unowned keys', () => {
   const beforeTry = script.slice(0, script.indexOf('\ntry {'))
@@ -53,4 +54,91 @@ test('g6-windows.ps1 seeds Electron localStorage via temporary loopback CDP, reo
   // Must ensure the bridge running into the update loop is NOT launched with --remote-debugging-port.
   assert.match(script, /--remote-debugging-port=9229/)
   assert.match(script, /non-CDP|without --remote-debugging-port/i)
+})
+
+test('win-desktop.ps1 imports ephemeral proxy CA into LocalMachine\\Root silently with X.509v3 extensions and bounded openssl', () => {
+  // Cert:\CurrentUser\Root triggers a modal CryptUI dialog on interactive Windows desktops and hangs CI.
+  assert.doesNotMatch(
+    winDesktop,
+    /Cert:\\CurrentUser\\Root/i,
+    'win-desktop.ps1 must never touch Cert:\\CurrentUser\\Root',
+  )
+  assert.match(winDesktop, /Import-Certificate\b[\s\S]*Cert:\\LocalMachine\\Root/)
+  assert.match(winDesktop, /Cert:\\LocalMachine\\Root\\\$\(\$script:proxyCaThumbprint\)/)
+
+  const ensureStart = winDesktop.indexOf('function EnsureProxyTls')
+  const ensureEnd = winDesktop.indexOf('\nfunction CleanupProxyTls', ensureStart)
+  assert.ok(ensureStart >= 0 && ensureEnd > ensureStart, 'EnsureProxyTls function must exist')
+  const ensureBody = winDesktop.slice(ensureStart, ensureEnd)
+  assert.match(ensureBody, /\bIsAdmin\b/)
+  assert.match(ensureBody, /basicConstraints=critical,CA:TRUE/)
+  assert.match(ensureBody, /keyUsage=critical,keyCertSign,cRLSign/)
+  assert.match(ensureBody, /extendedKeyUsage=serverAuth/)
+  assert.match(ensureBody, /subjectAltName=DNS:github\.com,DNS:api\.github\.com/)
+  assert.match(ensureBody, /Invoke-BoundedProcess/)
+
+  assert.match(winDesktop, /function Invoke-BoundedProcess\b/)
+  assert.match(winDesktop, /StandardInput\.Close\(\)/)
+  assert.match(winDesktop, /WaitForExit\(\$timeoutMs\)/)
+  assert.match(winDesktop, /-RedirectStandardError\s+\$errLogPath/)
+  assert.match(winDesktop, /Step\s+'proxy-ready'/)
+})
+
+test('win-desktop.ps1 stages large installers and feed copies outside $Out in a temporary workDir cleaned in finally', () => {
+  assert.match(winDesktop, /\$script:workDir\s*=\s*Join-Path\s+\$env:RUNNER_TEMP\b/)
+  assert.doesNotMatch(
+    winDesktop,
+    /Join-Path\s+\$Out\s+'from'/,
+    'downloaded origin installers must not live inside uploaded $Out',
+  )
+  assert.doesNotMatch(
+    winDesktop,
+    /Join-Path\s+\$Out\s+"feed-\$version"/,
+    'copied feed installers must not live inside uploaded $Out',
+  )
+  assert.doesNotMatch(
+    winDesktop,
+    /Join-Path\s+\$Out\s+"feed-\$previousVersion"/,
+    'previous feed directory must live in $script:workDir, not $Out',
+  )
+  assert.match(winDesktop, /\$dl\s*=\s*Join-Path\s+\$script:workDir\s+'from'/)
+  assert.match(winDesktop, /\$dir\s*=\s*Join-Path\s+\$script:workDir\s+"feed-\$version"/)
+  assert.match(
+    winDesktop,
+    /\$prevDir\s*=\s*Join-Path\s+\$script:workDir\s+"feed-\$previousVersion"/,
+  )
+  assert.match(winDesktop, /\$logPath\s*=\s*Join-Path\s+\$Out\s+"feed-\$version\.log"/)
+  assert.match(winDesktop, /\$errLogPath\s*=\s*Join-Path\s+\$Out\s+"feed-\$version\.err\.log"/)
+
+  const finallyBlock = winDesktop.slice(winDesktop.lastIndexOf('} finally {'))
+  assert.match(finallyBlock, /Remove-Item\b[\s\S]*\$script:workDir/)
+})
+
+test('win-desktop.ps1 leaves SEUOFFICE_USER_DATA unset in NoFeedRewrite mode so Tauri uses its real default WebView2 store', () => {
+  assert.doesNotMatch(
+    winDesktop,
+    /^\$env:SEUOFFICE_USER_DATA\s*=\s*\$ud\s*$/m,
+    'SEUOFFICE_USER_DATA must not be set unconditionally, or Tauri diverts WebView2 out of %LOCALAPPDATA%\\com.seuput.seuoffice',
+  )
+  assert.match(
+    winDesktop,
+    /if \(\$NoFeedRewrite\)[\s\S]*SetEnvironmentVariable\('SEUOFFICE_USER_DATA',\s*\$null,\s*'Process'\)/,
+  )
+  assert.match(winDesktop, /com\.seuput\.seuoffice/)
+})
+
+test('win-desktop.ps1 kill-installer waits for RunOnce registration and .previous backup instead of a blind 5s sleep', () => {
+  assert.doesNotMatch(
+    winDesktop,
+    /if \(\$Fault -eq 'kill-installer' -and \$installer\)\s*\{\s*Start-Sleep 5/,
+    'kill-installer must wait for RunOnce and .previous backup rather than blindly sleeping 5s',
+  )
+  const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
+  const killEnd = winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart)
+  assert.ok(killStart >= 0 && killEnd > killStart, 'kill-installer branch must exist')
+  const killBody = winDesktop.slice(killStart, killEnd)
+  assert.match(killBody, /SeuOfficeRestorePrevious/)
+  assert.match(killBody, /seuoffice-restore-previous\.cmd/)
+  assert.match(killBody, /\.previous/)
+  assert.match(killBody, /WaitForExit\(30000\)/)
 })
