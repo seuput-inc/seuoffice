@@ -31,6 +31,17 @@
 set -euo pipefail
 from=$1 to_zip=$2 to_version=$3 out=$4 next_zip=$5 next_version=$6
 to_receipt=${7:-} next_receipt=${8:-}
+# Invalidate an earlier run's receipt and the evidence it was built from before
+# anything can fail, so only a run that passes end to end leaves result.json.
+if [ -d "$out" ]; then
+  for stale in result.json result.json.tmp result.txt to-yml-evidence.json next-yml-evidence.json to-receipt.json next-receipt.json; do
+    rm -f -- "$out/$stale" 2>/dev/null || true
+    if [ -e "$out/$stale" ] || [ -L "$out/$stale" ]; then
+      echo "Cannot invalidate the earlier run's $out/$stale" >&2
+      exit 1
+    fi
+  done
+fi
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "Migration requires a GitHub-hosted runner and RUNNER_TEMP" >&2; exit 1; }
 default_ud="$HOME/Library/Application Support/seuoffice"
 default_webkit="$HOME/Library/WebKit/com.seuput.seuoffice"
@@ -111,7 +122,9 @@ ensure_secrets_dir() {
 # macOS has no GNU timeout; enforce a hard wall-clock limit over a detached
 # process group so EXIT cleanup and authorization-sensitive commands (security,
 # osascript, sudo) and their entire child tree can never stall a job until
-# GitHub Actions' 60-minute timeout (run 46357919847).
+# GitHub Actions' 60-minute timeout (run 46357919847). When the command ends,
+# whatever it left in its group is killed, and the group must be empty before
+# returning: 124 on timeout, 125 when a process of the group survived.
 run_with_timeout() {
   local seconds=$1; shift
   node -e '
@@ -120,21 +133,44 @@ run_with_timeout() {
     const [cmd, ...args] = process.argv.slice(2)
     const child = spawn(cmd, args, { stdio: "inherit", detached: true })
     let timedOut = false
+    let finishing = false
     const killTree = (sig) => {
       if (child.pid) {
         try { process.kill(-child.pid, sig) } catch {}
       }
       try { child.kill(sig) } catch {}
     }
+    const groupGone = () => {
+      try {
+        process.kill(-child.pid, 0)
+        return false
+      } catch (err) {
+        return err.code === "ESRCH"
+      }
+    }
+    const finish = (code) => {
+      if (finishing) return
+      finishing = true
+      if (!child.pid) process.exit(code)
+      killTree("SIGKILL")
+      const deadline = Date.now() + 3000
+      const poll = () => {
+        if (groupGone()) process.exit(code)
+        if (Date.now() > deadline) {
+          process.stderr.write(`run_with_timeout: processes of ${cmd} survived the end of the command\n`)
+          process.exit(code === 0 ? 125 : code)
+        }
+        killTree("SIGKILL")
+        setTimeout(poll, 50)
+      }
+      poll()
+    }
     process.on("SIGTERM", () => killTree("SIGTERM"))
     process.on("SIGINT", () => killTree("SIGINT"))
     const timer = setTimeout(() => {
       timedOut = true
       killTree("SIGTERM")
-      setTimeout(() => {
-        killTree("SIGKILL")
-        process.exit(124)
-      }, 1000).unref()
+      setTimeout(() => finish(124), 1000).unref()
     }, ms)
     timer.unref()
     child.on("error", (err) => {
@@ -144,54 +180,108 @@ run_with_timeout() {
     })
     child.on("exit", (code, signal) => {
       clearTimeout(timer)
-      if (timedOut) {
-        killTree("SIGKILL")
-        process.exit(124)
-      }
-      process.exit(code ?? (signal ? 128 : 1))
+      finish(timedOut ? 124 : (code ?? (signal ? 128 : 1)))
     })
   ' "$seconds" "$@"
 }
+
+# One command under a deadline; a missed deadline or a surviving process is
+# recorded in timeout_failed, which blocks the passing receipt even when the
+# caller tolerates the exit status.
+run_bounded() {
+  local label=$1 seconds=$2 rc=0
+  shift 2
+  run_with_timeout "$seconds" "$@" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    timeout_failed="${timeout_failed:+${timeout_failed}; }$label exceeded ${seconds}s"
+    result "FAILED: $label timed out after ${seconds}s"
+  elif [ "$rc" -eq 125 ]; then
+    timeout_failed="${timeout_failed:+${timeout_failed}; }$label left processes running"
+    result "FAILED: $label left processes running after it ended"
+  fi
+  return "$rc"
+}
+timeout_failed=
+
+# The root side of a privileged step, run as `sudo -n /bin/sh -c "$bounded_group_sh"
+# _ <seconds> <command...>`. The command runs in a process group of its own (set
+# -m), so a missed deadline, or a TERM that sudo relays from run_with_timeout,
+# kills every process of its tree: killing only the shell that started it left
+# security running as root. The group must be empty before the shell exits;
+# exit 125 when it is not.
+bounded_group_sh='
+limit=$1
+shift
+set -m
+"$@" </dev/null >/dev/null 2>&1 &
+job=$!
+(sleep "$limit"; kill -TERM -- "-$job" 2>/dev/null; sleep 1; kill -KILL -- "-$job" 2>/dev/null) </dev/null >/dev/null 2>&1 &
+watcher=$!
+set +m
+reap() {
+  kill -KILL -- "-$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  kill -KILL -- "-$job" 2>/dev/null
+  n=0
+  while kill -0 -- "-$job" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -ge 30 ] && return 1
+    kill -KILL -- "-$job" 2>/dev/null
+    sleep 0.1
+  done
+  return 0
+}
+trap "reap; exit 143" TERM INT HUP
+wait "$job"
+rc=$?
+reap || exit 125
+exit "$rc"
+'
 
 setup_proxy_tls() {
   if [ "$proxy_ca_installed" = true ]; then return 0; fi
   ensure_secrets_dir
   local tls_dir="$secrets_dir/proxy-tls"
+  local openssl_timeout=${OPENSSL_TIMEOUT:-60}
   (umask 077; mkdir -p "$tls_dir" && chmod 700 "$tls_dir")
   proxy_ca="$tls_dir/ca.pem"
   proxy_cert="$tls_dir/server.pem"
   proxy_key="$tls_dir/server.key"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  run_bounded "temporary proxy CA generation" "$openssl_timeout" openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
     -subj "/CN=$proxy_ca_cn" \
-    -keyout "$tls_dir/ca.key" -out "$proxy_ca" >/dev/null 2>&1
-  proxy_ca_sha1=$(openssl x509 -in "$proxy_ca" -noout -fingerprint -sha1 \
-    | sed 's/^.*=//; s/://g' | tr '[:lower:]' '[:upper:]')
+    -keyout "$tls_dir/ca.key" -out "$proxy_ca" 2>/dev/null || {
+    result "FAILED: could not generate temporary proxy CA"
+    return 1
+  }
+  local fingerprint
+  fingerprint=$(run_bounded "temporary proxy CA fingerprint" "$openssl_timeout" openssl x509 -in "$proxy_ca" -noout -fingerprint -sha1) || {
+    result "FAILED: could not compute temporary proxy CA SHA-1 fingerprint"
+    return 1
+  }
+  proxy_ca_sha1=$(printf '%s\n' "${fingerprint#*=}" | tr -d ':' | tr '[:lower:]' '[:upper:]')
   if [ -z "$proxy_ca_sha1" ]; then
     result "FAILED: could not compute temporary proxy CA SHA-1 fingerprint"
     return 1
   fi
   printf 'subjectAltName=DNS:github.com,DNS:api.github.com\n' >"$tls_dir/server.ext"
-  openssl req -newkey rsa:2048 -nodes \
+  run_bounded "temporary proxy server key generation" "$openssl_timeout" openssl req -newkey rsa:2048 -nodes \
     -subj '/CN=github.com' \
-    -keyout "$proxy_key" -out "$tls_dir/server.csr" >/dev/null 2>&1
-  openssl x509 -req -in "$tls_dir/server.csr" -CA "$proxy_ca" -CAkey "$tls_dir/ca.key" \
-    -CAcreateserial -days 1 -extfile "$tls_dir/server.ext" -out "$proxy_cert" >/dev/null 2>&1
+    -keyout "$proxy_key" -out "$tls_dir/server.csr" 2>/dev/null || {
+    result "FAILED: could not generate temporary proxy server key"
+    return 1
+  }
+  run_bounded "temporary proxy server certificate signing" "$openssl_timeout" openssl x509 -req -in "$tls_dir/server.csr" -CA "$proxy_ca" -CAkey "$tls_dir/ca.key" \
+    -CAcreateserial -days 1 -extfile "$tls_dir/server.ext" -out "$proxy_cert" 2>/dev/null || {
+    result "FAILED: could not sign temporary proxy server certificate"
+    return 1
+  }
   local timeout=${SETUP_PROXY_TLS_TIMEOUT:-30}
   local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
   # Mark installed before invoking sudo so EXIT always attempts removal and
   # verifies absence even if add-trusted-cert partially wrote before timing out.
   proxy_ca_installed=true
-  if ! run_with_timeout "$timeout" sudo -n /bin/sh -c '
-    security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$1" >/dev/null 2>&1 </dev/null &
-    pid=$!
-    (sleep "$2"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
-    watcher=$!
-    wait "$pid"
-    rc=$?
-    kill "$watcher" 2>/dev/null || true
-    wait "$watcher" 2>/dev/null || true
-    exit "$rc"
-  ' _ "$proxy_ca" "$inner_timeout" </dev/null; then
+  if ! run_with_timeout "$timeout" sudo -n /bin/sh -c "$bounded_group_sh" _ "$inner_timeout" \
+    security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$proxy_ca" </dev/null; then
     result "FAILED: timed out or failed installing temporary proxy CA ($proxy_ca_cn / $proxy_ca_sha1)"
     return 1
   fi
@@ -199,32 +289,27 @@ setup_proxy_tls() {
 
 # Returns 0 if the owned temporary CA (by SHA-1 or CN) is still present in
 # System.keychain or admin trust settings, or if verification itself fails;
-# returns 1 only when absence is explicitly confirmed.
+# returns 1 only when absence is explicitly confirmed. The listings are matched
+# with shell patterns, not `printf | grep -q`: grep -q exits at the first match,
+# printf then dies of SIGPIPE on a long listing, and pipefail turned a CA that
+# was found into an absent one.
 proxy_ca_present() {
-  local cert_out trust_out cert_rc=0 trust_rc=0
+  local cert_out trust_out upper cert_rc=0 trust_rc=0
   cert_out=$(run_with_timeout 10 security find-certificate -a -Z -c "$proxy_ca_cn" /Library/Keychains/System.keychain 2>/dev/null </dev/null) || cert_rc=$?
   if [ "$cert_rc" -ne 0 ] && [ "$cert_rc" -ne 44 ]; then
     return 0
   fi
-  if [ -n "${proxy_ca_sha1:-}" ] && printf '%s\n' "$cert_out" | tr '[:lower:]' '[:upper:]' | grep -qF "$proxy_ca_sha1"; then
-    return 0
-  fi
-  if [ -n "${proxy_ca_cn:-}" ] && printf '%s\n' "$cert_out" | grep -qF "$proxy_ca_cn"; then
-    return 0
-  fi
+  upper=$(printf '%s\n' "$cert_out" | tr '[:lower:]' '[:upper:]')
+  case "$upper" in *"${proxy_ca_sha1:-}"*) [ -z "${proxy_ca_sha1:-}" ] || return 0 ;; esac
+  case "$cert_out" in *"${proxy_ca_cn:-}"*) [ -z "${proxy_ca_cn:-}" ] || return 0 ;; esac
   trust_out=$(run_with_timeout 10 security dump-trust-settings -d 2>&1 </dev/null) || trust_rc=$?
   if [ "$trust_rc" -ne 0 ]; then
-    if printf '%s\n' "$trust_out" | grep -qF "No Trust Settings were found"; then
-      return 1
-    fi
+    case "$trust_out" in *"No Trust Settings were found"*) return 1 ;; esac
     return 0
   fi
-  if [ -n "${proxy_ca_cn:-}" ] && printf '%s\n' "$trust_out" | grep -qF "$proxy_ca_cn"; then
-    return 0
-  fi
-  if [ -n "${proxy_ca_sha1:-}" ] && printf '%s\n' "$trust_out" | tr '[:lower:]' '[:upper:]' | grep -qF "$proxy_ca_sha1"; then
-    return 0
-  fi
+  case "$trust_out" in *"${proxy_ca_cn:-}"*) [ -z "${proxy_ca_cn:-}" ] || return 0 ;; esac
+  upper=$(printf '%s\n' "$trust_out" | tr '[:lower:]' '[:upper:]')
+  case "$upper" in *"${proxy_ca_sha1:-}"*) [ -z "${proxy_ca_sha1:-}" ] || return 0 ;; esac
   return 1
 }
 
@@ -234,27 +319,16 @@ cleanup_proxy_tls() {
   local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
   local remove_rc=0
   if [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
-    # Bound removal both inside sudo (root can kill a wedged security child) and
+    # Bound removal both inside sudo (root kills the whole security tree) and
     # outside via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
-    run_with_timeout "$timeout" sudo -n /bin/sh -c '
-      ca_file=$1 ca_sha1=$2 inner=$3
-      (
-        rc=0
-        security remove-trusted-cert -d "$ca_file" >/dev/null 2>&1 </dev/null || rc=$?
-        if [ -n "$ca_sha1" ]; then
-          security delete-certificate -Z "$ca_sha1" /Library/Keychains/System.keychain >/dev/null 2>&1 </dev/null || true
-        fi
-        exit "$rc"
-      ) &
-      pid=$!
-      (sleep "$inner"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
-      watcher=$!
-      wait "$pid"
-      rc=$?
-      kill "$watcher" 2>/dev/null || true
-      wait "$watcher" 2>/dev/null || true
+    run_with_timeout "$timeout" sudo -n /bin/sh -c "$bounded_group_sh" _ "$inner_timeout" /bin/sh -c '
+      rc=0
+      security remove-trusted-cert -d "$1" || rc=$?
+      if [ -n "$2" ]; then
+        security delete-certificate -Z "$2" /Library/Keychains/System.keychain || true
+      fi
       exit "$rc"
-    ' _ "$proxy_ca" "${proxy_ca_sha1:-}" "$inner_timeout" >/dev/null 2>&1 </dev/null || remove_rc=$?
+    ' _ "$proxy_ca" "${proxy_ca_sha1:-}" >/dev/null 2>&1 </dev/null || remove_rc=$?
   else
     remove_rc=1
   fi
@@ -269,16 +343,32 @@ cleanup_proxy_tls() {
   return 0
 }
 
-cleanup_secrets() {
-  if [ -n "${secrets_dir:-}" ] && [ -d "$secrets_dir" ]; then
-    rm -rf "$secrets_dir" || true
+# Removes each path and proves it gone; a removal error or a residual path is a
+# cleanup failure (cleanup_failed), never ignored.
+remove_paths_verified() {
+  local label=$1 path residual=
+  shift
+  for path in "$@"; do
+    [ -n "$path" ] || continue
+    rm -rf -- "$path" 2>/dev/null || true
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      residual="${residual:+${residual}, }$path"
+    fi
+  done
+  if [ -n "$residual" ]; then
+    cleanup_failed="${cleanup_failed:+${cleanup_failed}; }$label cleanup failed or still present ($residual)"
+    result "FAILED: $label cleanup failed or still present ($residual)"
+    return 1
   fi
+  return 0
+}
+
+cleanup_secrets() {
+  remove_paths_verified "secret files" "${secrets_dir:-}"
 }
 
 cleanup_work() {
-  if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
-    rm -rf "$work_dir" || true
-  fi
+  remove_paths_verified "work dir" "${work_dir:-}"
 }
 
 stop_feed_server() {
@@ -561,7 +651,7 @@ if args[1] == "update" {
     click(["Cancel", "취소"])
 }
 SWIFT
-  /usr/bin/xcrun swiftc "$swift_src" -o "$mac_ui_bin" || {
+  run_bounded "native macOS UI driver compile" "${MAC_UI_BUILD_TIMEOUT:-600}" /usr/bin/xcrun swiftc "$swift_src" -o "$mac_ui_bin" || {
     result "FAILED: could not compile native macOS WKWebView Accessibility UI driver"
     return 1
   }
@@ -570,7 +660,10 @@ SWIFT
 mac_ui_check() {
   local doc=$1 expected_version=$2 fixture=${3:-}
   build_mac_ui_driver || return $?
-  "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version" || return $?
+  # The driver's own waits add up to about 270 s (60 + 90 + 4 x 30); the
+  # deadline also covers AX calls that block past those waits.
+  run_bounded "native WKWebView UI check" "${MAC_UI_CHECK_TIMEOUT:-420}" \
+    "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version" || return $?
   if [ -n "${to_receipt:-}" ] || [ "${unmodified_mode:-false}" = true ]; then
     if [ -z "$fixture" ] || [ ! -f "$fixture" ]; then
       result "FAILED: missing candidate profile fixture ($fixture)"
@@ -580,10 +673,10 @@ mac_ui_check() {
       result "FAILED: missing candidate keychain password file"
       return 1
     fi
-    node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
+    run_bounded "G6 profile verify" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
       --macos-keychain-password-stdin --wait-storage-seconds 20 <"$keychain_pw_file" >/dev/null || return $?
   elif [ -n "$fixture" ] && [ -f "$fixture" ] && [ -n "${keychain_pw_file:-}" ] && [ -f "$keychain_pw_file" ]; then
-    node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
+    run_bounded "G6 profile verify" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" verify --profile "$ud" --fixture "$fixture" \
       --macos-keychain-password-stdin --wait-storage-seconds 20 <"$keychain_pw_file" >/dev/null || return $?
   fi
   return 0
@@ -592,13 +685,25 @@ mac_ui_check() {
 mac_ui_update() {
   local current_version=$1 offered_version=$2
   build_mac_ui_driver || return $?
-  "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version" || return $?
+  # The driver's own waits add up to about 370 s (60 + 10 + 300).
+  run_bounded "native WKWebView UI update" "${MAC_UI_UPDATE_TIMEOUT:-480}" \
+    "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version" || return $?
 }
 
 ensure_g6_keychain_pw() {
   ensure_secrets_dir
   if [ ! -f "$keychain_pw_file" ]; then
-    (umask 077; openssl rand -base64 16 >"$keychain_pw_file")
+    local old_umask gen_rc=0
+    old_umask=$(umask)
+    umask 077
+    run_bounded "keychain password generation" "${OPENSSL_TIMEOUT:-60}" \
+      openssl rand -base64 -out "$keychain_pw_file" 16 || gen_rc=$?
+    umask "$old_umask"
+    if [ "$gen_rc" -ne 0 ] || [ ! -s "$keychain_pw_file" ]; then
+      rm -f "$keychain_pw_file"
+      result "FAILED: could not generate the synthetic keychain password"
+      return 1
+    fi
   fi
   local pw del_rc=0
   pw=$(cat "$keychain_pw_file")
@@ -760,7 +865,22 @@ force_stop() {
   clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
-trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work; if [ "$exit_rc" -eq 0 ] && [ -n "${cleanup_failed:-}" ]; then rm -f "$out/result.json" 2>/dev/null || true; exit 1; fi; exit "$exit_rc"' EXIT
+# The run's final status: a cleanup or deadline failure turns a passing exit
+# into a failing one, and any failing exit drops the receipt.
+finish_exit() {
+  local rc=$1
+  if [ "$rc" -eq 0 ] && { [ -n "${cleanup_failed:-}" ] || [ -n "${timeout_failed:-}" ]; }; then
+    rc=1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f -- "$out/result.json" "$out/result.json.tmp" 2>/dev/null || true
+    if [ -e "$out/result.json" ] || [ -L "$out/result.json" ]; then
+      echo "Cannot remove the receipt of a failed run: $out/result.json" >&2
+    fi
+  fi
+  exit "$rc"
+}
+trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work; finish_exit "$exit_rc"' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
@@ -872,8 +992,8 @@ if [ "$unmodified_mode" = true ]; then
 fi
 install_from() {
   clear_adhoc_keychain_items
-  rm -rf "$app" "$(dirname "$app")/.SeuOffice.app.update" "$(dirname "$app")/.SeuOffice.app.previous" \
-    "$HOME/Library/WebKit/com.seuput.seuoffice"
+  remove_paths_verified "previous install and WebView store" "$app" "$(dirname "$app")/.SeuOffice.app.update" \
+    "$(dirname "$app")/.SeuOffice.app.previous" "$default_webkit" || exit 1
   ditto -x -k "$from_zip" /Applications
   if [ "$unmodified_mode" != true ]; then
     feed_rewritten=true
@@ -900,12 +1020,12 @@ update_path() {
   sleep 10
   probe seed --out "$seed"
   if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
-    node "$here/g6-profile.mjs" seed-ls --port "$port" --out "$ls_file" >/dev/null
+    run_bounded "G6 localStorage seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed-ls --port "$port" --out "$ls_file" >/dev/null
   fi
   stop_app "$mode-seeded"
   if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
     ensure_g6_keychain_pw
-    node "$here/g6-profile.mjs" seed --profile "$ud" --project "$work_dir/g6-project-$mode" \
+    run_bounded "G6 profile seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed --profile "$ud" --project "$work_dir/g6-project-$mode" \
       --doc "$doc" --ls-file "$ls_file" --out "$fixture" \
       --macos-keychain-password-stdin <"$keychain_pw_file" >/dev/null
   fi
@@ -970,7 +1090,7 @@ make_feed "$work_dir/feed" "$to_zip" "$to_version" "${TO_YML:-}"
 start_feed_server "$work_dir/feed" "$to_version" "$out/feed.log"
 
 update_path clean "$default_ud"
-rm -rf "$default_ud" "$default_webkit"
+remove_paths_verified "default profile and WebView store" "$default_ud" "$default_webkit" || exit 1
 assert_default_paths_absent
 update_path unsaved "$default_ud"
 result "checked $to_version"
@@ -1017,7 +1137,9 @@ fi
 stop_feed_server
 clear_adhoc_keychain_items || exit 1
 cleanup_proxy_tls || exit 1
-[ -z "$quit_failed" ] && [ -z "${cleanup_failed:-}" ] || exit 1
+cleanup_secrets || exit 1
+cleanup_work || exit 1
+[ -z "$quit_failed" ] && [ -z "${cleanup_failed:-}" ] && [ -z "${timeout_failed:-}" ] || exit 1
 result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
 result passed
 node - "$out/result.json" "$from" "$to_version" "$next_version" "$channel" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "$out/to-yml-evidence.json" "$out/next-yml-evidence.json" "$feed_rewritten" "$resigned" <<'NODE'
@@ -1036,7 +1158,8 @@ const channelYmlEvidence = {
   ...(toYmlEvidence ? { to: toYmlEvidence } : {}),
   ...(nextYmlEvidence ? { next: nextYmlEvidence } : {}),
 }
-fs.writeFileSync(output, JSON.stringify({
+// Written beside the receipt and renamed into place, so a partial write is never a receipt.
+fs.writeFileSync(`${output}.tmp`, JSON.stringify({
   from, to, next, channel, passed: true,
   feedRewritten,
   resigned,
@@ -1059,4 +1182,5 @@ fs.writeFileSync(output, JSON.stringify({
   },
   notes,
 }, null, 2) + '\n')
+fs.renameSync(`${output}.tmp`, output)
 NODE
