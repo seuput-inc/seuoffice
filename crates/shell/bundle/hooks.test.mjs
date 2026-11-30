@@ -42,19 +42,28 @@ function extractRestoreBatchLines() {
 }
 
 // cmd.exe reads a batch file one line at a time and reopens it for every
-// line, so a script that deletes itself and then needs another line ends with
-// "The batch file cannot be found." and exit code 1. `(goto) 2>nul` ends the
-// batch context while the rest of its already-read line still runs.
+// line, so a script that deletes itself while its batch context is still
+// active ends with "The batch file cannot be found." and exit code 1.
+// `(goto) 2>nul` ends the batch context while the rest of its already-read
+// line still runs, so the simulator accepts a self-delete only after it.
+// state.files: files that exist; state.lockedFiles: files `del` cannot remove
+// (del still exits 0); state.uninstallKey: whether the Uninstall key exists
+// (default true); state.regDeleteFails: `reg delete` leaves the key in place.
 function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
   const labels = new Map()
   lines.forEach((line, idx) => {
     const trimmed = line.trim()
     if (trimmed.startsWith(':')) labels.set(trimmed.slice(1).toLowerCase(), idx)
   })
+  state.uninstallKey ??= true
+  const locked = state.lockedFiles ?? new Set()
+  const del = (file) => {
+    if (!locked.has(file)) state.files.delete(file)
+  }
   let ip = 0
   let lastErrorLevel = 0
   let steps = 0
-  let scriptDeleted = false
+  let batchEnded = false
   const calls = []
   const resolveTarget = (raw) => raw.replace(/^"|"$/g, '')
   const jump = (label) => {
@@ -83,6 +92,11 @@ function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
       jump(m[1])
       return 'jump'
     }
+    if ((m = /^if not errorlevel 1 goto (\S+)$/i.exec(line))) {
+      if (lastErrorLevel >= 1) return undefined
+      jump(m[1])
+      return 'jump'
+    }
     if (line === '(goto) 2>nul') {
       batchEnded = true
       return undefined
@@ -92,18 +106,18 @@ function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
       return undefined
     }
     if ((m = /^if exist "([^"]+)" del \/f \/q "([^"]+)"(?: >nul 2>&1)?$/i.exec(line))) {
-      if (state.files.has(m[1])) state.files.delete(m[2])
+      if (state.files.has(m[1])) del(m[2])
       lastErrorLevel = 0
       return undefined
     }
     if ((m = /^del \/f \/q "([^"]+)"(?: >nul 2>&1)?$/i.exec(line))) {
-      state.files.delete(m[1])
+      del(m[1])
       lastErrorLevel = 0
       return undefined
     }
     if (/^del "%~f0"$/i.test(line)) {
       state.files.delete('%~f0')
-      scriptDeleted = true
+      if (!batchEnded) return { exitCode: 1, error: 'The batch file cannot be found.' }
       return undefined
     }
     if ((m = /^exit \/b (\d+)$/i.exec(line))) {
@@ -111,12 +125,22 @@ function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
     }
     if (line.includes('reg.exe" delete ')) {
       calls.push('reg-delete')
-      lastErrorLevel = 0
+      if (state.regDeleteFails && state.uninstallKey) {
+        lastErrorLevel = 1
+      } else {
+        lastErrorLevel = state.uninstallKey ? 0 : 1
+        state.uninstallKey = false
+      }
+      return undefined
+    }
+    if (line.includes('reg.exe" query ')) {
+      lastErrorLevel = state.uninstallKey ? 0 : 1
       return undefined
     }
     if (line.includes('reg.exe" import ')) {
       calls.push('reg-import')
       lastErrorLevel = regImportExit
+      if (regImportExit === 0) state.uninstallKey = true
       return undefined
     }
     if (line.includes('reg.exe" add ') && line.includes('SEUOFFICE_RUNONCE')) {
@@ -132,12 +156,8 @@ function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
     }
     throw new Error(`unhandled batch instruction in test simulator: ${line}`)
   }
-  let batchEnded = false
   while (ip < lines.length) {
     if (++steps > 200) throw new Error('restore batch loop detected')
-    if (scriptDeleted) {
-      return { exitCode: 1, calls, error: 'The batch file cannot be found.' }
-    }
     const line = lines[ip].trim()
     ip += 1
     if (!line || line === '@echo off' || line.startsWith(':')) continue
@@ -150,6 +170,24 @@ function simulateRestoreBatch(lines, state, { regImportExit = 0 } = {}) {
   }
   return { exitCode: lastErrorLevel, calls }
 }
+
+const SELF_DELETE_LINE = '(goto) 2>nul & del "%~f0" & exit /b 0'
+
+test('hooks.nsh RunOnce restore script ends the batch before it deletes itself on both success lines', () => {
+  const lines = extractRestoreBatchLines()
+  // the only lines that name the script itself are the two success lines, each
+  // ending the batch context before the delete and nothing read after it
+  const selfDeletes = lines.flatMap((line, idx) => (line.includes('%~f0') ? [idx] : []))
+  assert.deepEqual(
+    selfDeletes.map((idx) => lines[idx]),
+    [SELF_DELETE_LINE, SELF_DELETE_LINE],
+  )
+  assert.deepEqual(
+    selfDeletes.map((idx) => lines[idx + 1]),
+    [':committed', ':retry'],
+    'each success line must be the last line of its branch',
+  )
+})
 
 test('hooks.nsh RunOnce restore script exits 0 after a restore and deletes itself without a read error', () => {
   const lines = extractRestoreBatchLines()
@@ -693,6 +731,100 @@ test('hooks.nsh crash window 3: RunOnce never deletes Uninstall key unless .reg.
   assert.ok(deleteOnlyRun.calls.includes('reg-delete'))
   assert.equal(deleteOnlyState.files.has('${SEUOFFICE_UNINSTALL_PENDING}'), false)
   assert.equal(deleteOnlyState.files.has('%~f0'), false)
+})
+
+// Every step of the RunOnce script is checked: a failed step keeps .reg.pending,
+// the attempt marker, and the script, registers RunOnce again, and exits 1.
+function expectRetry(run, state, kept) {
+  assert.deepEqual({ exitCode: run.exitCode, error: run.error }, { exitCode: 1, error: undefined })
+  assert.equal(state.runOnceRegistered, true, 'a failed step must register RunOnce again')
+  for (const file of [...kept, '%~f0']) assert.ok(state.files.has(file), `${file} must be kept`)
+}
+
+test('hooks.nsh RunOnce delete-only restore retries when the Uninstall key is still there', () => {
+  const lines = extractRestoreBatchLines()
+  const state = {
+    files: new Set(['${SEUOFFICE_UNINSTALL_PENDING}', '%~f0']),
+    runOnceRegistered: false,
+    deleteOnly: true,
+    regDeleteFails: true,
+  }
+  expectRetry(simulateRestoreBatch(lines, state), state, ['${SEUOFFICE_UNINSTALL_PENDING}'])
+  assert.equal(state.uninstallKey, true)
+
+  state.regDeleteFails = false
+  state.runOnceRegistered = false
+  const retried = simulateRestoreBatch(lines, state)
+  assert.equal(retried.exitCode, 0)
+  assert.equal(state.uninstallKey, false)
+  assert.equal(state.files.has('${SEUOFFICE_UNINSTALL_PENDING}'), false)
+  assert.equal(state.files.has('%~f0'), false)
+})
+
+test('hooks.nsh RunOnce reg import restore retries without importing over a key it could not delete', () => {
+  const lines = extractRestoreBatchLines()
+  const state = {
+    files: new Set(['${SEUOFFICE_UNINSTALL_PENDING}', '${SEUOFFICE_UNINSTALL_BACKUP}', '%~f0']),
+    runOnceRegistered: false,
+    regDeleteFails: true,
+  }
+  const run = simulateRestoreBatch(lines, state)
+  expectRetry(run, state, ['${SEUOFFICE_UNINSTALL_PENDING}', '${SEUOFFICE_UNINSTALL_BACKUP}'])
+  assert.equal(run.calls.includes('reg-import'), false)
+})
+
+test('hooks.nsh RunOnce committed cleanup keeps the attempt marker until .reg.pending is gone', () => {
+  const lines = extractRestoreBatchLines()
+  const marker = '$INSTDIR\\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt'
+  const committed = () => ({
+    files: new Set([
+      marker,
+      '${SEUOFFICE_UNINSTALL_PENDING}',
+      '${SEUOFFICE_UNINSTALL_PENDING_TMP}',
+      '${SEUOFFICE_UNINSTALL_BACKUP}',
+      '%~f0',
+    ]),
+    runOnceRegistered: false,
+  })
+  // a .reg.pending left without its marker sends the next installer to the
+  // delete-only branch, which removes the healthy Uninstall key
+  const pendingLocked = { ...committed(), lockedFiles: new Set(['${SEUOFFICE_UNINSTALL_PENDING}']) }
+  const run = simulateRestoreBatch(lines, pendingLocked)
+  expectRetry(run, pendingLocked, [marker, '${SEUOFFICE_UNINSTALL_PENDING}'])
+  assert.equal(run.calls.includes('reg-delete'), false)
+
+  pendingLocked.lockedFiles.clear()
+  pendingLocked.runOnceRegistered = false
+  assert.equal(simulateRestoreBatch(lines, pendingLocked).exitCode, 0)
+  assert.deepEqual([...pendingLocked.files], [])
+
+  for (const file of [
+    '${SEUOFFICE_UNINSTALL_PENDING_TMP}',
+    '${SEUOFFICE_UNINSTALL_BACKUP}',
+    marker,
+  ]) {
+    const state = { ...committed(), lockedFiles: new Set([file]) }
+    expectRetry(simulateRestoreBatch(lines, state), state, [file])
+  }
+})
+
+test('hooks.nsh RunOnce restore retries when a leftover backup or staging file cannot be removed', () => {
+  const lines = extractRestoreBatchLines()
+  for (const file of ['${SEUOFFICE_UNINSTALL_PENDING_TMP}', '${SEUOFFICE_UNINSTALL_BACKUP}']) {
+    const state = {
+      files: new Set([file, '%~f0']),
+      runOnceRegistered: false,
+      lockedFiles: new Set([file]),
+    }
+    expectRetry(simulateRestoreBatch(lines, state), state, [file])
+  }
+  // after a restore, a backup that cannot be removed also keeps the script
+  const restored = {
+    files: new Set(['${SEUOFFICE_UNINSTALL_PENDING}', '${SEUOFFICE_UNINSTALL_BACKUP}', '%~f0']),
+    runOnceRegistered: false,
+    lockedFiles: new Set(['${SEUOFFICE_UNINSTALL_BACKUP}']),
+  }
+  expectRetry(simulateRestoreBatch(lines, restored), restored, ['${SEUOFFICE_UNINSTALL_BACKUP}'])
 })
 
 // The template (Tauri 2.12 installer.nsi) includes hooks.nsh before it declares

@@ -449,9 +449,14 @@ Var SeuOfficePagesUpdateMode
     ; written first, so no moment exists without it. Checks a per-attempt completion marker
     ; (not the previous version's static .seuoffice-install-complete) and checks .reg.pending
     ; BEFORE ever deleting HKCU\...\Uninstall\SeuOffice so recovery is fully idempotent.
-    ; Exit code: 0 only from :done and :committed, the two lines reached after the restore (or
-    ; the committed attempt's cleanup) went through; :retry keeps the script for the RunOnce
-    ; entry it writes again and exits 1. cmd reads a batch file one line at a time, so a script
+    ; Exit code: 0 only from :done and :committed, the two lines reached after every step of
+    ; the restore (or the committed attempt's cleanup) went through; any failed step jumps to
+    ; :retry, which keeps .reg.pending, the attempt marker and the script for the RunOnce entry
+    ; it writes again and exits 1. del exits 0 on a file it cannot remove and reg delete fails
+    ; on a key that is already gone, so each delete is checked by looking for what it removed
+    ; (if exist, reg query). The committed branch removes the attempt marker last: a
+    ; .reg.pending left without it would send the next install to the rollback branches, which
+    ; import the old Uninstall key over the healthy one or remove it. cmd reads a batch file one line at a time, so a script
     ; that deletes itself and then reads another line ends with "The batch file cannot be
     ; found." and exit code 1: (goto) ends the batch first, and the rest of that line, already
     ; read, deletes the file and sets the exit code.
@@ -470,25 +475,34 @@ Var SeuOfficePagesUpdateMode
     FileWrite $6 '"$SYSDIR\findstr.exe" /x /c:"delete-only" "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
     FileWrite $6 'if errorlevel 1 goto retry$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" delete "HKCU\${SEUOFFICE_UNINSTALL_KEY}" /f >nul 2>&1$\r$\n'
+    FileWrite $6 '"$SYSDIR\reg.exe" query "HKCU\${SEUOFFICE_UNINSTALL_KEY}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if not errorlevel 1 goto retry$\r$\n'
     FileWrite $6 'goto reg_clear_pending$\r$\n'
     FileWrite $6 ':reg_import$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" delete "HKCU\${SEUOFFICE_UNINSTALL_KEY}" /f >nul 2>&1$\r$\n'
+    FileWrite $6 '"$SYSDIR\reg.exe" query "HKCU\${SEUOFFICE_UNINSTALL_KEY}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if not errorlevel 1 goto retry$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" import "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 'if errorlevel 1 goto retry$\r$\n'
     FileWrite $6 ':reg_clear_pending$\r$\n'
     FileWrite $6 'del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
-    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
     FileWrite $6 ':done$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING_TMP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" goto retry$\r$\n'
     FileWrite $6 '(goto) 2>nul & del "%~f0" & exit /b 0$\r$\n'
     FileWrite $6 ':committed$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" del /f /q "${SEUOFFICE_UNINSTALL_PENDING_TMP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_PENDING_TMP}" goto retry$\r$\n'
     FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" del /f /q "${SEUOFFICE_UNINSTALL_BACKUP}" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "${SEUOFFICE_UNINSTALL_BACKUP}" goto retry$\r$\n'
     FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" del /f /q "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" >nul 2>&1$\r$\n'
+    FileWrite $6 'if exist "$INSTDIR\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" goto retry$\r$\n'
     FileWrite $6 '(goto) 2>nul & del "%~f0" & exit /b 0$\r$\n'
     FileWrite $6 ':retry$\r$\n'
     FileWrite $6 '"$SYSDIR\reg.exe" add "HKCU\${SEUOFFICE_RUNONCE}" /v "${SEUOFFICE_RESTORE_VALUE}" /t REG_SZ /d "\"$SYSDIR\cmd.exe\" /c \"${SEUOFFICE_RESTORE_SCRIPT}\"" /f >nul 2>&1$\r$\n'
