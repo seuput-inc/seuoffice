@@ -51,7 +51,14 @@ if (-not $roaming -or -not $env:APPDATA -or
   throw 'BLOCKED: ambiguous default application data directory'
 }
 $ud = Join-Path $roaming 'seuoffice'
-$env:SEUOFFICE_USER_DATA = $ud
+if ($NoFeedRewrite) {
+  # Leave SEUOFFICE_USER_DATA unset in unmodified mode so Tauri uses its real
+  # default WebView2 store (%LOCALAPPDATA%\com.seuput.seuoffice\EBWebView) rather
+  # than diverting to a scratch subdirectory under $ud.
+  [Environment]::SetEnvironmentVariable('SEUOFFICE_USER_DATA', $null, 'Process')
+} else {
+  $env:SEUOFFICE_USER_DATA = $ud
+}
 $result = [ordered]@{
   from = $From; to = $ToVersion; next = $NextVersion; channel = $Channel; fault = $Fault
   feedRewritten = $false
@@ -125,13 +132,55 @@ function StopApp {
   Start-Sleep 2
 }
 $script:secretsDir = Join-Path $env:RUNNER_TEMP "g6-secrets-$PID"
+$script:workDir = Join-Path $env:RUNNER_TEMP "g6-work-$PID"
 $script:proxyCaPem = $null
 $script:proxyCaThumbprint = $null
 $script:proxyServerCert = $null
 $script:proxyServerKey = $null
 
+function Invoke-BoundedProcess([string]$filePath, [string[]]$arguments, [int]$timeoutMs, [string]$label) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $filePath
+  $quoted = foreach ($arg in $arguments) {
+    if ($arg.Length -eq 0 -or $arg -match '[\s"]') {
+      '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    } else {
+      $arg
+    }
+  }
+  $psi.Arguments = $quoted -join ' '
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = [System.Diagnostics.Process]::new()
+  $proc.StartInfo = $psi
+  try {
+    if (-not $proc.Start()) { Fail "failed to start process to $label" }
+    $proc.StandardInput.Close()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit($timeoutMs)) {
+      try { $proc.Kill() } catch { }
+      Fail "timed out after ${timeoutMs}ms while trying to $label"
+    }
+    $stderr = $errTask.GetAwaiter().GetResult()
+    $null = $outTask.GetAwaiter().GetResult()
+    if ($proc.ExitCode -ne 0) {
+      $detail = if ($stderr) { ": $($stderr.Trim())" } else { '' }
+      Fail "failed to $label (exit $($proc.ExitCode))$detail"
+    }
+  } finally {
+    $proc.Dispose()
+  }
+}
+
 function EnsureProxyTls {
   if ($script:proxyServerCert -and $script:proxyServerKey -and $script:proxyCaThumbprint) { return }
+  if (-not (IsAdmin)) {
+    Fail 'administrator privileges are required to import the ephemeral runner proxy CA silently into Cert:\LocalMachine\Root'
+  }
   $opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
   $openssl = if ($opensslCmd) { $opensslCmd.Source } elseif (Test-Path 'C:\Program Files\Git\usr\bin\openssl.exe') { 'C:\Program Files\Git\usr\bin\openssl.exe' } else { $null }
   if (-not $openssl) { Fail 'openssl is required for isolated GitHub HTTPS proxy in unmodified mode' }
@@ -139,18 +188,41 @@ function EnsureProxyTls {
   New-Item -ItemType Directory -Force -Path $tlsDir | Out-Null
   $caKey = Join-Path $tlsDir 'ca.key'
   $caPem = Join-Path $tlsDir 'ca.pem'
+  $caCer = Join-Path $tlsDir 'ca.cer'
   $srvKey = Join-Path $tlsDir 'server.key'
   $srvCsr = Join-Path $tlsDir 'server.csr'
   $srvExt = Join-Path $tlsDir 'server.ext'
   $srvCert = Join-Path $tlsDir 'server.pem'
-  & $openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=SeuOffice Migration Runner CA' -keyout $caKey -out $caPem 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'failed to generate ephemeral runner proxy CA' }
-  Set-Content -Encoding ascii -LiteralPath $srvExt -Value "subjectAltName=DNS:github.com,DNS:api.github.com`n"
-  & $openssl req -newkey rsa:2048 -nodes -subj '/CN=github.com' -keyout $srvKey -out $srvCsr 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'failed to generate ephemeral runner proxy CSR' }
-  & $openssl x509 -req -in $srvCsr -CA $caPem -CAkey $caKey -CAcreateserial -days 1 -extfile $srvExt -out $srvCert 2>$null
-  if ($LASTEXITCODE -ne 0) { Fail 'failed to sign ephemeral runner proxy server certificate' }
-  $imported = Import-Certificate -FilePath $caPem -CertStoreLocation 'Cert:\CurrentUser\Root'
+  Invoke-BoundedProcess $openssl @(
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=SeuOffice Migration Runner CA',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+    '-keyout', $caKey, '-out', $caPem
+  ) 30000 'generate ephemeral runner proxy CA'
+  $srvExtContent = @(
+    'basicConstraints=CA:FALSE'
+    'keyUsage=digitalSignature,keyEncipherment'
+    'extendedKeyUsage=serverAuth'
+    'subjectAltName=DNS:github.com,DNS:api.github.com'
+  ) -join "`n"
+  Set-Content -Encoding ascii -LiteralPath $srvExt -Value ($srvExtContent + "`n")
+  Invoke-BoundedProcess $openssl @(
+    'req', '-newkey', 'rsa:2048', '-nodes',
+    '-subj', '/CN=github.com',
+    '-keyout', $srvKey, '-out', $srvCsr
+  ) 30000 'generate ephemeral runner proxy CSR'
+  Invoke-BoundedProcess $openssl @(
+    'x509', '-req', '-in', $srvCsr,
+    '-CA', $caPem, '-CAkey', $caKey, '-CAcreateserial',
+    '-days', '1', '-extfile', $srvExt, '-out', $srvCert
+  ) 30000 'sign ephemeral runner proxy server certificate'
+  Invoke-BoundedProcess $openssl @(
+    'x509', '-in', $caPem, '-outform', 'DER', '-out', $caCer
+  ) 30000 'convert ephemeral runner proxy CA to DER'
+  # Import into LocalMachine\Root instead of CurrentUser\Root: CurrentUser\Root
+  # raises a modal CryptUI confirmation dialog on interactive desktops and hangs CI.
+  $imported = Import-Certificate -FilePath $caCer -CertStoreLocation 'Cert:\LocalMachine\Root'
   $script:proxyCaPem = $caPem
   $script:proxyCaThumbprint = $imported.Thumbprint
   $script:proxyServerCert = $srvCert
@@ -160,7 +232,7 @@ function EnsureProxyTls {
 function CleanupProxyTls {
   try {
     if ($script:proxyCaThumbprint) {
-      $certPath = "Cert:\CurrentUser\Root\$($script:proxyCaThumbprint)"
+      $certPath = "Cert:\LocalMachine\Root\$($script:proxyCaThumbprint)"
       if (Test-Path -LiteralPath $certPath) {
         Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
       }
@@ -173,8 +245,13 @@ function CleanupProxyTls {
   }
 }
 
-function WaitForProxyReady {
+function WaitForProxyReady([string]$errLogPath = $null) {
   for ($i = 0; $i -lt 50; $i++) {
+    if ($script:feed -and $script:feed.HasExited) {
+      $rawErr = if ($errLogPath -and (Test-Path -LiteralPath $errLogPath)) { Get-Content -Raw -LiteralPath $errLogPath } else { $null }
+      $detail = if ($rawErr) { ": $($rawErr.Trim())" } else { '' }
+      Fail "isolated GitHub HTTPS proxy exited early (exit $($script:feed.ExitCode))$detail"
+    }
     try {
       $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$FeedPort/__health" -TimeoutSec 2 -UseBasicParsing
       if ($resp.StatusCode -eq 200) { return }
@@ -221,7 +298,7 @@ function Hashes($name) {
     Sort-Object | Set-Content (Join-Path $Out "userdata-$name.txt")
 }
 function Feed($installer, $version, $yml, $previousInstaller = $null, $previousVersion = $null) {
-  $dir = Join-Path $Out "feed-$version"
+  $dir = Join-Path $script:workDir "feed-$version"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $make = @('make', '--file', $installer, '--version', $version, '--out', $dir)
   if ($yml) { $make += @('--yml', $yml) }
@@ -232,6 +309,7 @@ function Feed($installer, $version, $yml, $previousInstaller = $null, $previousV
   }
   if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue; $script:feed = $null }
   $logPath = Join-Path $Out "feed-$version.log"
+  $errLogPath = Join-Path $Out "feed-$version.err.log"
   if ($NoFeedRewrite) {
     EnsureProxyTls
     $proxyArgs = @(
@@ -241,14 +319,15 @@ function Feed($installer, $version, $yml, $previousInstaller = $null, $previousV
       '--cert', $script:proxyServerCert, '--key', $script:proxyServerKey
     )
     if ($previousVersion) {
-      $prevDir = Join-Path $Out "feed-$previousVersion"
+      $prevDir = Join-Path $script:workDir "feed-$previousVersion"
       $proxyArgs += @('--prev-version', $previousVersion, '--prev-dir', $prevDir)
     }
-    $script:feed = Start-Process node -ArgumentList $proxyArgs -PassThru -NoNewWindow -RedirectStandardOutput $logPath
-    WaitForProxyReady
+    $script:feed = Start-Process node -ArgumentList $proxyArgs -PassThru -NoNewWindow -RedirectStandardOutput $logPath -RedirectStandardError $errLogPath
+    WaitForProxyReady $errLogPath
+    Step 'proxy-ready' @{ port = $FeedPort; version = $version }
   } else {
     $script:feed = Start-Process node -ArgumentList (Join-Path $here 'feed.mjs'), 'serve', '--dir', $dir, '--port', $FeedPort `
-      -PassThru -NoNewWindow -RedirectStandardOutput $logPath
+      -PassThru -NoNewWindow -RedirectStandardOutput $logPath -RedirectStandardError $errLogPath
     $script:result.feedRewritten = $true
     & node (Join-Path $here 'feed.mjs') point --resources (Join-Path (InstallDir) 'resources') --url "http://127.0.0.1:$FeedPort/" |
       Out-Null
@@ -486,6 +565,13 @@ try {
   if (@(Get-ChildItem -LiteralPath $roaming -Force -ErrorAction Stop | Where-Object { $_.Name -ieq 'seuoffice' }).Count -ne 0) {
     throw 'default SeuOffice profile already exists'
   }
+  if ($NoFeedRewrite) {
+    foreach ($webviewDir in @((Join-Path $env:LOCALAPPDATA 'com.seuput.seuoffice'), (Join-Path $roaming 'com.seuput.seuoffice'))) {
+      if (Test-Path -LiteralPath $webviewDir) {
+        throw "pre-existing Tauri WebView2 state at $webviewDir"
+      }
+    }
+  }
 } catch {
   $result.blocked = "Cannot prove the default profile absent: $($_.Exception.Message)"
   Fail $result.blocked
@@ -502,9 +588,10 @@ try {
   }
 
   # 1. the Electron build to start from (both latest and stable channels supported)
-  $dl = Join-Path $Out 'from'
+  $dl = Join-Path $script:workDir 'from'
   New-Item -ItemType Directory -Force -Path $dl | Out-Null
-  gh release download $From --repo seuput-inc/seuoffice --dir $dl --pattern 'SeuOffice-Setup-*.exe' --clobber
+  $dlPattern = if ($Channel -eq 'stable') { 'SeuOffice-Setup-*-stable.exe' } else { 'SeuOffice-Setup-*.exe' }
+  gh release download $From --repo seuput-inc/seuoffice --dir $dl --pattern $dlPattern --clobber
   if ($Channel -eq 'stable') {
     $fromExe = Get-ChildItem $dl -Filter 'SeuOffice-Setup-*-stable.exe' | Select-Object -First 1
   } else {
@@ -635,17 +722,36 @@ process.exit(1)
   if ($installer) { $null = $installer.Handle }
   $answered = @()
   if ($Fault -eq 'kill-installer' -and $installer) {
-    Start-Sleep 5
+    # Wait until hooks.nsh registers RunOnce recovery and moves the previous
+    # install aside, then kill the installer to simulate a mid-install crash.
+    $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+    $script = Join-Path $env:LOCALAPPDATA 'seuoffice-restore-previous.cmd'
+    $killClock = [Diagnostics.Stopwatch]::StartNew()
+    $command = $null
+    while ($killClock.Elapsed.TotalSeconds -lt 60) {
+      if ($installer.HasExited) {
+        Fail "kill-installer did not observe RunOnce registration and .previous backup before installer exited ($($installer.ExitCode))"
+      }
+      $prop = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
+      $hasCmd = ($null -ne $prop -and $null -ne $prop.PSObject.Properties['SeuOfficeRestorePrevious'] -and [string]$prop.SeuOfficeRestorePrevious)
+      $hasPrevious = Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf
+      $hasScript = Test-Path -LiteralPath $script -PathType Leaf
+      if ($hasCmd -and $hasPrevious -and $hasScript) {
+        $command = [string]$prop.SeuOfficeRestorePrevious
+        break
+      }
+      Start-Sleep -Milliseconds 100
+    }
+    if (-not $command) {
+      Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue
+      Fail 'kill-installer did not observe RunOnce registration and .previous backup within 60s'
+    }
     Stop-Process -Id $installer.Id -Force
-    Step 'installer-killed' @{ }
-    # A killed CEF installer leaves its recovery for the next sign-in
+    if (-not $installer.WaitForExit(30000)) { Fail 'killed installer did not terminate within 30s' }
+    Step 'installer-killed' @{ seconds = $killClock.Elapsed.TotalSeconds }
+    # A killed installer leaves its recovery for the next sign-in
     # (crates/shell/bundle/hooks.nsh): a RunOnce value that runs a script.
     # Do what that sign-in does: Windows deletes the value, then runs it.
-    # No value means the installer was killed before it set the old version
-    # aside (or an Electron installer, which has no recovery).
-    $runOnce = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
-    $command = (Get-ItemProperty $runOnce -ErrorAction SilentlyContinue).SeuOfficeRestorePrevious
-    $script = Join-Path $env:LOCALAPPDATA 'seuoffice-restore-previous.cmd'
     $recovery = [ordered]@{
       registered = [bool]$command
       runOnceRegistered = [bool]$command
@@ -858,6 +964,9 @@ process.exit(1)
     if ($held) { $held.Dispose() }
     if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
     StopApp
+    if ($script:workDir -and (Test-Path -LiteralPath $script:workDir)) {
+      Remove-Item -Recurse -Force -LiteralPath $script:workDir -ErrorAction SilentlyContinue
+    }
     Save
   }
 }
