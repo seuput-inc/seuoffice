@@ -356,17 +356,18 @@ cleanup_proxy_tls() {
   local timeout=${CLEANUP_PROXY_TLS_TIMEOUT:-15}
   local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
   local remove_rc=0
-  if [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
-    # Bound removal both inside sudo (root kills the whole security tree) and
-    # outside via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
-    run_with_timeout "$timeout" sudo -n /bin/sh -c "$bounded_group_sh" _ "$inner_timeout" /bin/sh -c '
-      rc=0
-      security remove-trusted-cert -d "$1" || rc=$?
-      if [ -n "$2" ]; then
-        security delete-certificate -Z "$2" /Library/Keychains/System.keychain || true
-      fi
-      exit "$rc"
-    ' _ "$proxy_ca" "${proxy_ca_sha1:-}" >/dev/null 2>&1 </dev/null || remove_rc=$?
+  if [ -n "${proxy_ca_sha1:-}" ]; then
+    # Delete the certificate by its SHA-1 as root. `security remove-trusted-cert
+    # -d` is not used: on hosted runners it raises a SecurityAgent prompt even
+    # as root, never returns and leaves the certificate (run 46421341090). With
+    # the certificate gone the admin domain reports no trust settings for it;
+    # the inert record keyed by its SHA-1 cannot be removed without that prompt
+    # and nothing can match it once the certificate and its key are deleted.
+    # Bounded both inside sudo (root kills the whole security tree) and outside
+    # via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
+    run_with_timeout "$timeout" sudo -n /bin/sh -c "$bounded_group_sh" _ "$inner_timeout" \
+      security delete-certificate -Z "$proxy_ca_sha1" /Library/Keychains/System.keychain \
+      >/dev/null 2>&1 </dev/null || remove_rc=$?
   else
     remove_rc=1
   fi

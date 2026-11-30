@@ -943,7 +943,7 @@ exec "$@"
   writeStub(
     join(binDir, 'security'),
     `#!/bin/sh
-if [ "$1" = "remove-trusted-cert" ]; then
+if [ "$1" = "delete-certificate" ]; then
   echo $$ > "${securityPid}"
   sleep 60 &
   echo $! > "${grandchildPid}"
@@ -1800,4 +1800,91 @@ update_path clean "$default_ud"
     )
     assert.doesNotMatch(failed.stdout, /WAIT_DOCS|PROBE_UPDATE/)
   }
+})
+
+// Run 46421341090 and a probe on a hosted macOS runner: as root,
+// `security remove-trusted-cert -d` raises a SecurityAgent prompt nobody can
+// answer and never returns, so the certificate stayed; `security
+// delete-certificate -Z <SHA-1>` on System.keychain returns at once and the
+// admin domain then reports no trust settings for it.
+test('the temporary proxy CA is removed by deleting its certificate as root, never through the prompting trust removal, and residue still fails', (t) => {
+  if (process.platform === 'win32') return
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const fnCaPresent = extractFunction(macRunner, 'proxy_ca_present')
+  const fnCleanupTls = extractFunction(macRunner, 'cleanup_proxy_tls')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-ca-delete-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  const caFile = join(root, 'ca.pem')
+  const installed = join(root, 'installed')
+  const calls = join(root, 'calls.log')
+  mkdirSync(binDir)
+  writeFileSync(caFile, 'dummy-ca\n')
+  writeStub(join(binDir, 'sudo'), '#!/bin/sh\n[ "$1" = "-n" ] && shift\nexec "$@"\n')
+  writeStub(
+    join(binDir, 'security'),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${calls}"
+case "$1" in
+  remove-trusted-cert) sleep 60 ;;
+  delete-certificate)
+    [ "$2" = -Z ] && [ "$3" = "$CA_SHA1" ] && [ "$4" = /Library/Keychains/System.keychain ] || exit 2
+    [ "\${DELETE_FAILS:-}" = 1 ] && exit 1
+    rm -f "${installed}"
+    exit 0 ;;
+  find-certificate)
+    [ -f "${installed}" ] || exit 44
+    printf 'SHA-1 hash: %s\\n    "labl"<blob>="SeuOffice Migration Runner CA"\\n' "$CA_SHA1"
+    exit 0 ;;
+  dump-trust-settings)
+    if [ -f "${installed}" ]; then printf 'Number of trusted certs = 1\\nCert 0: SeuOffice Migration Runner CA\\n'; exit 0; fi
+    echo 'SecTrustSettingsCopyCertificates: No Trust Settings were found.' >&2
+    exit 1 ;;
+esac
+exit 0
+`,
+  )
+  const sha1 = 'FA702853192515C32766D8CD0B7AFEDA71BB5700'
+  const run = (env, sha = sha1) => {
+    writeFileSync(installed, '')
+    writeFileSync(calls, '')
+    const startedAt = Date.now()
+    const res = runStrict(
+      `
+proxy_ca="${caFile}"
+proxy_ca_cn="SeuOffice Migration Runner CA"
+proxy_ca_sha1="${sha}"
+proxy_ca_installed=true
+cleanup_failed=
+CLEANUP_PROXY_TLS_TIMEOUT=8
+result() { printf 'RESULT %s\\n' "$1"; }
+${boundedGroupSh}
+${fnTimeout}
+${fnCaPresent}
+${fnCleanupTls}
+rc=0
+cleanup_proxy_tls || rc=$?
+echo "RC=$rc INSTALLED=$proxy_ca_installed FAILED=$cleanup_failed"
+`,
+      { env: { PATH: `${binDir}:${process.env.PATH ?? ''}`, CA_SHA1: sha1, ...env } },
+    )
+    return { res, elapsedMs: Date.now() - startedAt, calls: readFileSync(calls, 'utf8') }
+  }
+
+  const ok = run({})
+  assert.equal(ok.res.status, 0, ok.res.stderr + ok.res.stdout)
+  assert.match(ok.res.stdout, /RC=0 INSTALLED=false FAILED=$/m, ok.res.stdout)
+  assert.ok(ok.elapsedMs < 6000, `cleanup waited on a prompt (${ok.elapsedMs}ms)`)
+  assert.doesNotMatch(ok.calls, /remove-trusted-cert/)
+
+  const kept = run({ DELETE_FAILS: '1' })
+  assert.match(
+    kept.res.stdout,
+    /RC=1 INSTALLED=true FAILED=temporary proxy CA cleanup failed/,
+    kept.res.stdout,
+  )
+
+  const unknown = run({}, '')
+  assert.match(unknown.res.stdout, /RC=1 INSTALLED=true /, unknown.res.stdout)
+  assert.doesNotMatch(unknown.calls, /delete-certificate/)
 })
