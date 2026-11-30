@@ -131,6 +131,7 @@ pub(crate) fn on_run_event(app: &AppHandle, event: &RunEvent) {
             state.explicit,
             cfg!(target_os = "macos"),
             crate::headless::is_headless(),
+            crate::probe::request().is_some(),
             keeps_quick_look_in_tray(),
         )
     {
@@ -174,10 +175,16 @@ pub(crate) fn on_run_event(app: &AppHandle, event: &RunEvent) {
 }
 
 /// `window-all-closed`: the last window ends the app, except on macOS, in a
-/// headless run (which ends itself) and while Quick Look stays in the tray,
-/// unless a quit was asked for.
-fn last_window_quits(explicit: bool, macos: bool, headless: bool, in_tray: bool) -> bool {
-    explicit || !(macos || headless || in_tray)
+/// headless or `--probe` run (which ends itself) and while Quick Look stays in
+/// the tray, unless a quit was asked for.
+fn last_window_quits(
+    explicit: bool,
+    macos: bool,
+    headless: bool,
+    probe: bool,
+    in_tray: bool,
+) -> bool {
+    explicit || !(macos || headless || probe || in_tray)
 }
 
 /// `shouldKeepQuickLookInTray()`: Windows with Quick Look's Explorer preview
@@ -307,20 +314,25 @@ pub(crate) fn on_window_destroyed(app: &AppHandle, destroyed_label: &str) {
     if !last_user_window_closed(live.keys().map(String::as_str), destroyed_label) {
         return;
     }
-    let should_exit = {
+    let should_exit = || {
         let state = STATE.lock().unwrap_or_else(|error| error.into_inner());
         state.phase == Phase::Running
             && last_window_quits(
                 state.explicit,
                 cfg!(target_os = "macos"),
                 crate::headless::is_headless(),
+                crate::probe::request().is_some(),
                 keeps_quick_look_in_tray(),
             )
     };
-    if should_exit {
+    if should_exit() {
         let exit_app = app.clone();
         if let Err(error) = app.run_on_main_thread(move || {
-            for window in exit_app.windows().into_values() {
+            let live = exit_app.windows();
+            if live.keys().any(|label| !is_service_window(label)) || !should_exit() {
+                return;
+            }
+            for window in live.into_values() {
                 if is_service_window(window.label()) {
                     let _ = window.close();
                 }
@@ -715,18 +727,20 @@ mod tests {
     }
 
     #[test]
-    fn the_last_window_quits_except_on_macos_and_headless_until_a_quit_is_asked() {
-        assert!(last_window_quits(false, false, false, false));
-        assert!(!last_window_quits(false, true, false, false));
-        assert!(!last_window_quits(false, false, true, false));
-        assert!(last_window_quits(true, true, false, false));
-        assert!(last_window_quits(true, false, true, false));
+    fn the_last_window_quits_except_on_macos_headless_and_probe_until_a_quit_is_asked() {
+        assert!(last_window_quits(false, false, false, false, false));
+        assert!(!last_window_quits(false, true, false, false, false));
+        assert!(!last_window_quits(false, false, true, false, false));
+        assert!(!last_window_quits(false, false, false, true, false));
+        assert!(last_window_quits(true, true, false, false, false));
+        assert!(last_window_quits(true, false, true, false, false));
+        assert!(last_window_quits(true, false, false, true, false));
     }
 
     #[test]
     fn a_quick_look_tray_keeps_the_app_after_the_last_window_until_a_quit_is_asked() {
-        assert!(!last_window_quits(false, false, false, true));
-        assert!(last_window_quits(true, false, false, true));
+        assert!(!last_window_quits(false, false, false, false, true));
+        assert!(last_window_quits(true, false, false, false, true));
     }
 
     #[test]
