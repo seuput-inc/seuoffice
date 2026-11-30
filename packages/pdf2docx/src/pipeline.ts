@@ -374,13 +374,21 @@ export async function extractIrDocument(
         // (Electron, CLI) the conversion never yields mid-document.
         let ocrConfidence: number | undefined
         if (page.scanned && opts.ocr) {
-          const hiScale = Math.max(opts.renderScale ?? 2, 3)
+          const fallbackScale = opts.renderScale ?? 2
+          const hiScale = Math.max(fallbackScale, 3)
           const hiRender =
             prefetchedHi && prefetchedHi.index === i
               ? prefetchedHi.render
               : (renderPageByIndexPng(m, doc, i, hiScale) ?? undefined)
           prefetchedHi = undefined
-          const answer = recognizeScannedPage(extracted, opts.ocr, hiRender)
+          // If the scale-3 render failed (e.g. bitmap allocation failure), lazily
+          // build the lower-scale fallback render before OCR so both sync and async
+          // OCR paths still receive the fallback bitmap and reuse it if OCR declines.
+          let fallbackRender: PageRender | undefined = extracted.render
+          if (!hiRender && !fallbackRender) {
+            fallbackRender = renderPageByIndexPng(m, doc, i, fallbackScale) ?? undefined
+          }
+          const answer = recognizeScannedPage(extracted, opts.ocr, hiRender ?? fallbackRender)
           let recognition: OcrRecognition | null
           if (answer instanceof Promise) {
             // While an async OCR engine (such as the native OCR helper over worker IPC)
@@ -408,7 +416,8 @@ export async function extractIrDocument(
             page = recovered.page
             ocrConfidence = recovered.confidence
           } else if (!page.render) {
-            page.render = renderPageByIndexPng(m, doc, i, opts.renderScale ?? 2) ?? undefined
+            page.render =
+              fallbackRender ?? renderPageByIndexPng(m, doc, i, fallbackScale) ?? undefined
           }
         }
 

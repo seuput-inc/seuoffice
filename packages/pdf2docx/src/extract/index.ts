@@ -670,24 +670,6 @@ function readImages(
     }
     const effectiveBox = cropBox ?? box
     if (skipBox !== undefined && skipBox(effectiveBox)) return
-    if (skipPayloadBox !== undefined && skipPayloadBox(effectiveBox)) {
-      const [naturalW, naturalH] = withAlloc(m, 8, (p) =>
-        m._FPDFImageObj_GetImagePixelSize(obj, p, p + 4)
-          ? [m.HEAPU32[p >> 2]!, m.HEAPU32[(p >> 2) + 1]!]
-          : [0, 0],
-      )
-      if (naturalW > 0 && naturalH > 0) {
-        images.push({
-          box: effectiveBox,
-          data: new Uint8Array(0),
-          mime: 'image/png',
-          pixelWidth: naturalW,
-          pixelHeight: naturalH,
-          z,
-        })
-        return
-      }
-    }
     const crop: CropWindow | null = cropBox
       ? {
           left: (cropBox.x0 - box.x0) / (box.x1 - box.x0),
@@ -696,6 +678,20 @@ function readImages(
           bottom: (cropBox.y0 - box.y0) / (box.y1 - box.y0),
         }
       : null
+    if (skipPayloadBox !== undefined && skipPayloadBox(effectiveBox)) {
+      const probed = probeScanImagePayload(m, doc, page, obj, box, crop, alpha, rotation, mirror)
+      if (probed) {
+        images.push({
+          box: effectiveBox,
+          data: new Uint8Array(0),
+          mime: 'image/png',
+          pixelWidth: probed.pixelWidth,
+          pixelHeight: probed.pixelHeight,
+          z,
+        })
+      }
+      return
+    }
     const image = extractImagePayload(m, doc, page, obj, box, crop, alpha, rotation, mirror)
     if (image) images.push({ ...image, ...(cropBox ? { box: cropBox } : {}), z })
   }
@@ -747,20 +743,14 @@ const RERENDER_MIN_GAIN = 1.3
  */
 const RENDER_MAX_TOTAL_PX = 24_000_000
 
-/**
- * Render the image object through PDFium (transforms + soft masks applied).
- * GetRenderedBitmap sizes its output from the object matrix (device size); for
- * a transparent image that PNG is the ONLY payload we can emit, so when the
- * natural pixel size is clearly larger the matrix is temporarily scaled up to
- * render near natural resolution, then restored.
- */
-function renderImageObjRgba(
+function withRenderedImageBitmap<T>(
   m: PdfiumModule,
   doc: number,
   page: number,
   obj: number,
   scale: number,
-): { rgba: Uint8Array; width: number; height: number } | null {
+  fn: (bitmap: number) => T,
+): T | null {
   // clamp the requested scale so the output stays under the total-pixel cap
   const extents = withAlloc(m, 6 * 4, (f6) => {
     if (!m._FPDFPageObj_GetMatrix(obj, f6)) return null
@@ -790,7 +780,7 @@ function renderImageObjRgba(
     const bitmap = m._FPDFImageObj_GetRenderedBitmap(doc, page, obj)
     if (!bitmap) return null
     try {
-      return bitmapToRgba(m, bitmap)
+      return fn(bitmap)
     } finally {
       m._FPDFBitmap_Destroy(bitmap)
     }
@@ -803,6 +793,85 @@ function renderImageObjRgba(
       })
     }
   }
+}
+
+/**
+ * Render the image object through PDFium (transforms + soft masks applied).
+ * GetRenderedBitmap sizes its output from the object matrix (device size); for
+ * a transparent image that PNG is the ONLY payload we can emit, so when the
+ * natural pixel size is clearly larger the matrix is temporarily scaled up to
+ * render near natural resolution, then restored.
+ */
+function renderImageObjRgba(
+  m: PdfiumModule,
+  doc: number,
+  page: number,
+  obj: number,
+  scale: number,
+): { rgba: Uint8Array; width: number; height: number } | null {
+  return withRenderedImageBitmap(m, doc, page, obj, scale, (bitmap) => bitmapToRgba(m, bitmap))
+}
+
+/**
+ * Verify that a page-covering image object actually decodes via PDFium (or raw
+ * JPEG passthrough) without copying its RGBA buffer or PNG-encoding it, so a
+ * broken image object never misclassifies an editable page as scanned.
+ */
+function probeScanImagePayload(
+  m: PdfiumModule,
+  doc: number,
+  page: number,
+  obj: number,
+  box: Rect,
+  crop: CropWindow | null,
+  gsAlpha: number,
+  rotation: number,
+  mirror: Mirror,
+): { pixelWidth: number; pixelHeight: number } | null {
+  const [naturalW, naturalH] = withAlloc(m, 8, (p) =>
+    m._FPDFImageObj_GetImagePixelSize(obj, p, p + 4)
+      ? [m.HEAPU32[p >> 2]!, m.HEAPU32[(p >> 2) + 1]!]
+      : [0, 0],
+  )
+  const rendered = withRenderedImageBitmap(m, doc, page, obj, 1, (bitmap) => {
+    const width = m._FPDFBitmap_GetWidth(bitmap)
+    const height = m._FPDFBitmap_GetHeight(bitmap)
+    const format = m._FPDFBitmap_GetFormat(bitmap)
+    const buffer = m._FPDFBitmap_GetBuffer(bitmap)
+    if (
+      width <= 0 ||
+      height <= 0 ||
+      !buffer ||
+      (format !== BITMAP_FORMAT_BGRA &&
+        format !== BITMAP_FORMAT_BGRX &&
+        format !== BITMAP_FORMAT_BGR &&
+        format !== BITMAP_FORMAT_GRAY)
+    ) {
+      return null
+    }
+    return { width, height }
+  })
+  if (!rendered) {
+    const filters = imageFilters(m, obj)
+    const needsSurgery =
+      crop !== null || gsAlpha < IMAGE_OPAQUE_ALPHA || rotation !== 0 || mirror.x || mirror.y
+    if (!needsSurgery && filters.length === 1 && filters[0] === 'DCTDecode') {
+      const raw = tryRawJpeg(m, obj, box, naturalW, naturalH)
+      if (raw) return { pixelWidth: raw.pixelWidth, pixelHeight: raw.pixelHeight }
+    }
+    return null
+  }
+  if (crop !== null) {
+    const x0 = Math.max(0, Math.min(rendered.width, Math.round(crop.left * rendered.width)))
+    const x1 = Math.max(0, Math.min(rendered.width, Math.round((1 - crop.right) * rendered.width)))
+    const y0 = Math.max(0, Math.min(rendered.height, Math.round(crop.top * rendered.height)))
+    const y1 = Math.max(
+      0,
+      Math.min(rendered.height, Math.round((1 - crop.bottom) * rendered.height)),
+    )
+    if (x1 <= x0 || y1 <= y0) return null
+  }
+  return { pixelWidth: naturalW || rendered.width, pixelHeight: naturalH || rendered.height }
 }
 
 /**
