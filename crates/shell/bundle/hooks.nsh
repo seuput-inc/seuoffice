@@ -71,6 +71,40 @@ Var SeuOfficeAttempt
 
 ; ---- an update shows only its progress ----
 
+; Whether the installer's arguments hold ARG as a whole argument, matched with
+; case, as the app compares its own (std::env::args() == "--updated"):
+; ${GetOptions} would also take "--updatedX". OUT is 1 or 0 and must not be one
+; of $R0-$R4, which this keeps.
+!macro SeuOfficeHasArg ARG OUT
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  ${GetParameters} $R0
+  StrCpy $R0 " $R0 "
+  StrLen $R1 " ${ARG} "
+  StrCpy $R2 0
+  StrCpy $R3 0
+  ${Do}
+    StrCpy $R4 $R0 $R1 $R2
+    ${If} $R4 S== " ${ARG} "
+      StrCpy $R3 1
+      ${Break}
+    ${EndIf}
+    ${If} $R4 == ""
+      ${Break}
+    ${EndIf}
+    IntOp $R2 $R2 + 1
+  ${Loop}
+  StrCpy ${OUT} $R3
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+!macroend
+
 ; electron-updater starts this installer with --updated and, for an update in
 ; a window, without /P or /S ("--updated --force-run"); the CEF build's own
 ; updater adds /UPDATE (crates/shell/src/host/update/feed.rs). Tauri's template
@@ -85,8 +119,14 @@ Var SeuOfficeAttempt
 ; .onGUIInit, which runs after .onInit and before the first page, from the macro
 ; below when the first language file is included, after those declarations. It
 ; is MUI2's own (Contrib\Modern UI 2\Interface.nsh) plus the update check. A
-; silent install (/S) shows no pages and has no .onGUIInit; NSIS_HOOK_PREINSTALL
-; reads --updated for it. Started without --updated the wizard is unchanged.
+; silent install (/S) shows no pages and has no .onGUIInit. Started without
+; --updated the wizard is unchanged.
+;
+; Only $PassiveMode here. $UpdateMode before the sections would skip the
+; template's WebView2 section, which installs the runtime when it is missing:
+; the first update from the Electron build must still get it, as before. The
+; CEF build's own updates pass /UPDATE, which .onInit reads, and skip it as
+; before. NSIS_HOOK_PREINSTALL sets $UpdateMode for --updated.
 !macroundef MUI_FUNCTION_GUIINIT
 !macro MUI_FUNCTION_GUIINIT
   Function .onGUIInit
@@ -97,11 +137,9 @@ Var SeuOfficeAttempt
     !ifdef MUI_CUSTOMFUNCTION_GUIINIT
       Call "${MUI_CUSTOMFUNCTION_GUIINIT}"
     !endif
-    ClearErrors
-    ${GetOptions} $CMDLINE "--updated" $0
-    ${IfNot} ${Errors}
+    !insertmacro SeuOfficeHasArg "--updated" $0
+    ${If} $0 = 1
       StrCpy $PassiveMode 1
-      StrCpy $UpdateMode 1
     ${EndIf}
   FunctionEnd
 !macroend
@@ -161,9 +199,8 @@ Var SeuOfficeAttempt
 
 !macro NSIS_HOOK_PREINSTALL
   ; electron-updater's flag; Tauri's own is /UPDATE
-  ClearErrors
-  ${GetOptions} $CMDLINE "--updated" $0
-  ${IfNot} ${Errors}
+  !insertmacro SeuOfficeHasArg "--updated" $0
+  ${If} $0 = 1
     StrCpy $UpdateMode 1
   ${EndIf}
 
