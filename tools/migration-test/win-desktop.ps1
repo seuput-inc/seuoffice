@@ -158,12 +158,13 @@ function Get-ProcessParentMap {
       }
     return
   }
-  $rows = & env LC_ALL=C ps -A -o pid= -o ppid= -o lstart=
+  # Exited processes waiting to be reaped are left out, as Windows lists none.
+  $rows = & env LC_ALL=C ps -A -o pid= -o ppid= -o stat= -o lstart=
   if ($LASTEXITCODE -ne 0) { throw "ps exited $LASTEXITCODE while listing processes" }
   foreach ($row in $rows) {
     $fields = -split $row
-    if ($fields.Count -ne 7) { continue }
-    $started = [datetime]::ParseExact(($fields[3..6] -join ' '), 'MMM d HH:mm:ss yyyy',
+    if ($fields.Count -ne 8 -or $fields[2].StartsWith('Z')) { continue }
+    $started = [datetime]::ParseExact(($fields[4..7] -join ' '), 'MMM d HH:mm:ss yyyy',
       [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal).ToUniversalTime()
     [pscustomobject]@{ Id = [int]$fields[0]; ParentId = [int]$fields[1]; Started = $started }
   }
@@ -175,7 +176,7 @@ function New-ProcessTree([System.Diagnostics.Process]$root) {
   $started = $null
   try { $started = $root.StartTime } catch [System.InvalidOperationException] { }
   # Keyed by PID; an ordered dictionary would read an int key as a position.
-  $tree = @{ Root = $root; Members = @{} }
+  $tree = @{ Root = $root; Members = @{}; Tolerance = [TimeSpan]::FromSeconds(3) }
   $tree.Members[$root.Id] = @{ Process = $root; Started = $started }
   Update-ProcessTree $tree
   return $tree
@@ -201,7 +202,11 @@ function Update-ProcessTree($tree) {
         if ($inner -is [System.ArgumentException] -or $inner -is [System.InvalidOperationException]) { continue }
         throw
       }
-      if ($started -lt $parent.Started.AddMilliseconds(-100)) {
+      # Only the listed process itself, started no earlier than its parent: a
+      # process that took the PID since the listing, or an earlier holder's
+      # child, is not a member.
+      $opened = [pscustomobject]@{ Id = $link.Id; Started = $started.ToUniversalTime() }
+      if ($null -eq $link.Started -or -not (Test-SameProcess $opened $link $tree.Tolerance) -or $started -lt $parent.Started) {
         $child.Dispose()
         continue
       }
@@ -277,48 +282,63 @@ function Wait-ProcessExitBounded([System.Diagnostics.Process]$proc, [int]$timeou
   }
 }
 
-# A record of every process start since it was opened: PID, parent PID, image
-# name and start time (UTC). The installer's descendants are rebuilt from it,
-# so a grandchild whose parent started and exited before the first look at the
-# installer, or between two looks, is still found. -Read returns the records
-# that arrived since its last call; -StartCanary starts a short-lived child of
-# this shell, used as a barrier (Sync-ProcessStartRecorder).
-function New-ProcessStartRecorder([scriptblock]$Read, [scriptblock]$StartCanary, [scriptblock]$Close, [int]$SettleMs = 0) {
-  $recorder = @{
-    Read = $Read; StartCanary = $StartCanary; Close = $Close; SettleMs = $SettleMs
-    # How far a record's time may be from a process's start time and still
-    # name the same process; a recycled PID goes to the nearest record.
-    Tolerance = [TimeSpan]::FromSeconds(3)
-    Starts = [System.Collections.Generic.List[object]]::new()
-    ById = @{}
-    Existing = [System.Collections.Generic.HashSet[int]]::new()
-    Opened = [datetime]::UtcNow
-    SyncedAt = $null
-  }
-  # Listed once the source is live, so every process missing here starts
-  # later and has a record.
-  foreach ($link in @(Get-ProcessParentMap)) { $null = $recorder.Existing.Add($link.Id) }
-  return $recorder
+# A process is named by its PID and start time (UTC) together, never by its
+# PID alone: Windows hands the PID of an exited process to the next one. Two
+# observations name the same process when the PIDs match, the start times are
+# within the tolerance and, where both carry one, the parent PIDs match
+# (Windows never changes a process's parent PID). An observation without a
+# start time cannot name a process, so comparing it fails.
+function Test-SameProcess($a, $b, [TimeSpan]$tolerance) {
+  if ([int]$a.Id -ne [int]$b.Id) { return $false }
+  if ($null -eq $a.Started -or $null -eq $b.Started) { throw "the start time of process $($a.Id) is unknown" }
+  if ($null -ne $a.ParentId -and $null -ne $b.ParentId -and [int]$a.ParentId -ne [int]$b.ParentId) { return $false }
+  return [Math]::Abs((([datetime]$a.Started) - ([datetime]$b.Started)).TotalMilliseconds) -le $tolerance.TotalMilliseconds
 }
 
-# The recorder on Windows: Win32_ProcessStartTrace, the kernel's process
-# start events, which also report processes that live for a moment. It needs
-# an administrator; without one, or when the subscription fails, the run
-# cannot prove what the installer started and stops.
-function Start-ProcessStartRecorder {
-  if (-not $IsWindows) { throw 'process start tracing needs Windows' }
-  if (-not (IsAdmin)) { throw 'process start tracing (Win32_ProcessStartTrace) needs an administrator' }
-  $source = "g6-process-start-$PID-$([guid]::NewGuid().ToString('N'))"
+# A record of every process start and exit since it was opened: kind, PID,
+# parent PID, image name and time (UTC). The installer's descendants are
+# rebuilt from it, so a grandchild whose parent started and exited before the
+# first look at the installer, or between two looks, is still found, and the
+# exits tell which process held a PID when a child named it as its parent.
+# -Read returns the records that arrived since its last call; -StartCanary
+# starts a short-lived child of this shell, used as a barrier
+# (Sync-ProcessTrace).
+function New-ProcessTrace([scriptblock]$Read, [scriptblock]$StartCanary, [scriptblock]$Close, [int]$SettleMs = 0) {
+  $trace = @{
+    Read = $Read; StartCanary = $StartCanary; Close = $Close; SettleMs = $SettleMs
+    # How far two observations of one process's start time may be apart.
+    Tolerance = [TimeSpan]::FromSeconds(3)
+    Records = [System.Collections.Generic.List[object]]::new()
+    Opened = [datetime]::UtcNow
+  }
+  # Listed once the source is live, so every process missing here starts
+  # later and has a start record.
+  $trace.Existing = @(Get-ProcessParentMap)
+  return $trace
+}
+
+# The trace on Windows: Win32_ProcessStartTrace and Win32_ProcessStopTrace,
+# the kernel's process start and exit events, which also report processes
+# that live for a moment. It needs an administrator; without one, or when a
+# subscription fails, the run cannot prove what the installer started and
+# stops.
+function Start-ProcessTrace {
+  if (-not $IsWindows) { throw 'process tracing needs Windows' }
+  if (-not (IsAdmin)) { throw 'process tracing (Win32_ProcessStartTrace, Win32_ProcessStopTrace) needs an administrator' }
+  $source = "g6-process-trace-$PID-$([guid]::NewGuid().ToString('N'))"
+  $sources = @{ start = "$source-start"; stop = "$source-stop" }
   $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
-  $null = Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier $source -ErrorAction Stop
   try {
+    $null = Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier $sources.start -ErrorAction Stop
+    $null = Register-CimIndicationEvent -ClassName Win32_ProcessStopTrace -SourceIdentifier $sources.stop -ErrorAction Stop
     $read = {
-      foreach ($event in @(Get-Event | Where-Object { $_.SourceIdentifier -eq $source })) {
+      foreach ($event in @(Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier })) {
         $trace = $event.SourceEventArgs.NewEvent
         Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction Stop
         [pscustomobject]@{
+          Kind = if ($event.SourceIdentifier -eq $sources.start) { 'start' } else { 'stop' }
           Id = $trace.ProcessID; ParentId = $trace.ParentProcessID; Name = $trace.ProcessName
-          Created = if ($null -ne $trace.TIME_CREATED) { [datetime]::FromFileTimeUtc([long]$trace.TIME_CREATED) } else { $null }
+          Time = if ($null -ne $trace.TIME_CREATED) { [datetime]::FromFileTimeUtc([long]$trace.TIME_CREATED) } else { $null }
         }
       }
     }.GetNewClosure()
@@ -329,130 +349,169 @@ function Start-ProcessStartRecorder {
       [System.Diagnostics.Process]::Start($psi)
     }.GetNewClosure()
     $close = {
-      Unregister-Event -SourceIdentifier $source -ErrorAction Stop
-      Get-Event | Where-Object { $_.SourceIdentifier -eq $source } | Remove-Event
+      $errors = [System.Collections.Generic.List[string]]::new()
+      foreach ($name in $sources.Values) {
+        try { Unregister-Event -SourceIdentifier $name -ErrorAction Stop } catch { $errors.Add($_.Exception.Message) }
+      }
+      Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier } | Remove-Event
+      if ($errors.Count -gt 0) { throw ($errors -join '; ') }
     }.GetNewClosure()
     # Real-time trace buffers are flushed about once a second, so records
     # logged on other processors can arrive after a later canary's record.
-    return (New-ProcessStartRecorder -Read $read -StartCanary $canary -Close $close -SettleMs 2000)
+    return (New-ProcessTrace -Read $read -StartCanary $canary -Close $close -SettleMs 2000)
   } catch {
-    Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+    foreach ($name in $sources.Values) { Unregister-Event -SourceIdentifier $name -ErrorAction SilentlyContinue }
     throw
   }
 }
 
-function Close-ProcessStartRecorder($recorder) {
-  if (-not $recorder) { return }
-  & $recorder.Close
+function Close-ProcessTrace($trace) {
+  if (-not $trace) { return }
+  & $trace.Close
 }
 
-# Adds the records that arrived since the last read. A record without a PID,
-# parent or start time, or older than the recorder, is not evidence.
-function Read-ProcessStarts($recorder) {
-  foreach ($start in @(& $recorder.Read)) {
-    if ($null -eq $start -or $null -eq $start.Id -or $null -eq $start.ParentId -or $null -eq $start.Created -or
-        [int]$start.Id -le 0 -or ([datetime]$start.Created).ToUniversalTime() -lt $recorder.Opened.AddMinutes(-5)) {
-      throw "malformed process start record: $($start | ConvertTo-Json -Compress)"
+# Adds the records that arrived since the last read. A record without a kind,
+# PID, parent or time, or older than the trace, is not evidence.
+function Read-ProcessTrace($trace) {
+  foreach ($event in @(& $trace.Read)) {
+    if ($null -eq $event -or @('start', 'stop') -cnotcontains $event.Kind -or $null -eq $event.Id -or
+        $null -eq $event.ParentId -or $null -eq $event.Time -or [int]$event.Id -le 0 -or
+        ([datetime]$event.Time).ToUniversalTime() -lt $trace.Opened.AddMinutes(-5)) {
+      throw "malformed process trace record: $($event | ConvertTo-Json -Compress)"
     }
-    $record = [pscustomobject]@{
-      Index = $recorder.Starts.Count; Id = [int]$start.Id; ParentId = [int]$start.ParentId
-      Name = [string]$start.Name; Created = ([datetime]$start.Created).ToUniversalTime()
-    }
-    $recorder.Starts.Add($record)
-    if (-not $recorder.ById.ContainsKey($record.Id)) { $recorder.ById[$record.Id] = [System.Collections.Generic.List[object]]::new() }
-    $recorder.ById[$record.Id].Add($record)
+    $time = ([datetime]$event.Time).ToUniversalTime()
+    $trace.Records.Add([pscustomobject]@{
+      Index = $trace.Records.Count; Kind = [string]$event.Kind; Id = [int]$event.Id; ParentId = [int]$event.ParentId
+      Name = [string]$event.Name; Time = $time; Started = if ($event.Kind -eq 'start') { $time } else { $null }
+    })
   }
 }
 
-# The record of the process with this PID that started at $started: the
-# nearest record of that PID within the tolerance, or $null.
-function Find-ProcessStart($recorder, [int]$id, $started) {
-  if ($null -eq $started -or -not $recorder.ById.ContainsKey($id)) { return $null }
-  $best = $null
-  $bestGap = 0
-  foreach ($start in $recorder.ById[$id]) {
-    $gap = [Math]::Abs(($start.Created - $started).TotalMilliseconds)
-    if ($gap -le $recorder.Tolerance.TotalMilliseconds -and ($null -eq $best -or $gap -lt $bestGap)) {
-      $best = $start
-      $bestGap = $gap
-    }
-  }
-  return $best
-}
-
-# A barrier: start a canary and wait for its own record, then let the trace
-# settle. Every process started before the barrier then has its record read,
-# or the record was lost. A canary that never shows up means the trace cannot
-# be trusted, and this fails.
-function Sync-ProcessStartRecorder($recorder, [int]$timeoutMs = 30000) {
+# A barrier: start a canary, then wait for the start and the exit record of
+# that very process (its PID, start time and this shell as its parent), read
+# after it started, and let the trace settle. Every process started or ended
+# before the barrier then has its records read, or a record was lost. A
+# canary that does not show up means the trace cannot be trusted, and this
+# fails.
+function Sync-ProcessTrace($trace, [int]$timeoutMs = 30000) {
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
-  $barrier = [datetime]::UtcNow
-  $canary = & $recorder.StartCanary
-  if (-not $canary) { throw 'could not start the process start trace canary' }
+  $from = $trace.Records.Count
+  $canary = & $trace.StartCanary
+  if (-not $canary) { throw 'could not start the process trace canary' }
   try {
-    $canaryId = $canary.Id
+    # Read at once: the held process keeps its PID and start time.
+    $identity = [pscustomobject]@{ Id = $canary.Id; ParentId = $PID; Started = $canary.StartTime.ToUniversalTime() }
+    if (-not $canary.WaitForExit($timeoutMs)) {
+      $canary.Kill()
+      $null = $canary.WaitForExit(5000)
+    }
     while ($true) {
-      Read-ProcessStarts $recorder
-      $seen = @(Find-ProcessStart $recorder $canaryId $barrier | Where-Object { $_.ParentId -eq $PID })
-      if ($seen.Count -gt 0) { break }
+      Read-ProcessTrace $trace
+      $starts = [System.Collections.Generic.List[object]]::new()
+      for ($i = $from; $i -lt $trace.Records.Count; $i++) {
+        $record = $trace.Records[$i]
+        if ($record.Kind -eq 'start' -and (Test-SameProcess $record $identity $trace.Tolerance)) { $starts.Add($record) }
+      }
+      if ($starts.Count -gt 1) {
+        throw "the process trace reported $($starts.Count) starts of canary process $($identity.Id); which one is the canary cannot be told"
+      }
+      if ($starts.Count -eq 1) {
+        $stopped = $false
+        for ($i = $from; $i -lt $trace.Records.Count -and -not $stopped; $i++) {
+          $record = $trace.Records[$i]
+          $stopped = $record.Kind -eq 'stop' -and $record.Id -eq $identity.Id -and $record.Time -ge $starts[0].Time
+        }
+        if ($stopped) { break }
+      }
       if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
-        throw "the process start trace did not report canary process $canaryId within ${timeoutMs}ms; what the installer started cannot be proven"
+        throw "the process trace did not report the start and exit of canary process $($identity.Id) within ${timeoutMs}ms; what the installer started cannot be proven"
       }
       Start-Sleep -Milliseconds 50
     }
   } finally {
-    if (-not $canary.WaitForExit(5000)) {
-      $canary.Kill()
-      $null = $canary.WaitForExit(5000)
-    }
     $canary.Dispose()
   }
-  if ($recorder.SettleMs -gt 0) { Start-Sleep -Milliseconds $recorder.SettleMs }
-  Read-ProcessStarts $recorder
-  $recorder.SyncedAt = $barrier
+  if ($trace.SettleMs -gt 0) { Start-Sleep -Milliseconds $trace.SettleMs }
+  Read-ProcessTrace $trace
 }
 
-# The records of the root and of every process started under it, oldest
-# first, each with the index of its parent's record. A record's parent is the
-# latest start of its parent PID before it, so a recycled PID never links an
-# unrelated process, and a parent that has exited still links its children.
-# A process started after the root under a parent that was neither recorded
-# nor running when tracing began means a record was lost: the lineage cannot
-# be proven complete, so this fails.
-function Get-ProcessLineage($recorder, $root) {
-  $latest = @{}
+# Replays the trace in time order: every process known to have run since
+# tracing began, oldest first, with the process that held its parent PID when
+# it started (Parent) and the time it ended (Ended), when known. The processes
+# listed when tracing began enter at their start times, and a start record of
+# one of them is merged with it. A start record ends the earlier holder of its
+# PID, whose exit record may still be on the way. A start under a parent PID
+# that no process held at that time has no Parent; Get-ProcessLineage decides
+# when that matters.
+function Get-ProcessTimeline($trace) {
+  $entries = [System.Collections.Generic.List[object]]::new()
+  foreach ($listed in $trace.Existing) {
+    $entries.Add([pscustomobject]@{
+      Kind = 'start'; Id = [int]$listed.Id; ParentId = [int]$listed.ParentId; Name = '(running when tracing began)'
+      Started = $listed.Started; Time = if ($null -eq $listed.Started) { [datetime]::MinValue } else { $listed.Started }
+      Order = -1; Recorded = $false
+    })
+  }
+  foreach ($record in $trace.Records) {
+    $entries.Add([pscustomobject]@{
+      Kind = $record.Kind; Id = $record.Id; ParentId = $record.ParentId; Name = $record.Name
+      Started = $record.Started; Time = $record.Time; Order = $record.Index; Recorded = $true
+    })
+  }
+  $holders = @{}
+  $processes = [System.Collections.Generic.List[object]]::new()
+  foreach ($entry in @($entries | Sort-Object Time, Order)) {
+    $current = $holders[$entry.Id]
+    if ($entry.Kind -eq 'stop') {
+      if ($null -ne $current) {
+        $current.Ended = $entry.Time
+        $holders.Remove($entry.Id)
+      }
+      continue
+    }
+    if ($null -ne $current) {
+      if ($null -ne $current.Started -and $null -ne $entry.Started -and (Test-SameProcess $current $entry $trace.Tolerance)) {
+        if ($entry.Recorded -and -not $current.Recorded) {
+          $current.Recorded = $true
+          $current.Name = $entry.Name
+        }
+        continue
+      }
+      $current.Ended = $entry.Time
+    }
+    $process = [pscustomobject]@{
+      Key = $processes.Count; Id = $entry.Id; ParentId = $entry.ParentId; Name = $entry.Name; Started = $entry.Started
+      Ended = $null; Recorded = $entry.Recorded; Parent = $holders[$entry.ParentId]
+    }
+    $holders[$entry.Id] = $process
+    $processes.Add($process)
+  }
+  return $processes.ToArray()
+}
+
+# The processes of a lineage: the root and every process started under it,
+# oldest first. A process started after the root under a parent PID that no
+# process held then as far as the trace shows means a record was lost: the
+# lineage cannot be proven complete, so this fails.
+function Get-ProcessLineage($timeline, $root) {
   $inLineage = @{}
   $members = [System.Collections.Generic.List[object]]::new()
-  foreach ($start in @($recorder.Starts | Sort-Object Created, Index)) {
-    $parentIndex = $null
-    $member = $false
-    if ($start.Index -eq $root.Index) {
-      $member = $true
-    } elseif ($start.Created -ge $root.Created) {
-      $parent = $latest[$start.ParentId]
-      if ($null -ne $parent) {
-        if ($inLineage.ContainsKey($parent.Index)) {
-          $member = $true
-          $parentIndex = $parent.Index
-        }
-      } elseif (-not $recorder.Existing.Contains($start.ParentId)) {
-        throw "process $($start.Id) ($($start.Name)) started under process $($start.ParentId), which has no start record and was not running when tracing began: a start record was lost"
+  foreach ($process in $timeline) {
+    if ($process.Key -ne $root.Key) {
+      if ($null -eq $process.Started -or $process.Started -lt $root.Started) { continue }
+      if ($null -eq $process.Parent) {
+        throw "process $($process.Id) ($($process.Name)) started under process $($process.ParentId), which was not running then as far as the trace shows: a record was lost"
       }
+      if (-not $inLineage.ContainsKey($process.Parent.Key)) { continue }
     }
-    if ($member) {
-      $inLineage[$start.Index] = $true
-      $members.Add([pscustomobject]@{
-        Index = $start.Index; Id = $start.Id; ParentId = $start.ParentId; Name = $start.Name
-        Created = $start.Created; ParentIndex = $parentIndex
-      })
-    }
-    $latest[$start.Id] = $start
+    $inLineage[$process.Key] = $true
+    $members.Add($process)
   }
   return $members.ToArray()
 }
 
-# Opens the listed process if it still runs and is the one listed (same
-# start time), holding a handle on Windows so its PID cannot be recycled
+# Opens the listed process if it still runs and is the one listed (same PID
+# and start time), holding a handle on Windows so its PID cannot be recycled
 # while it is used; $null once it has exited.
 function Open-ListedProcess($listed, [TimeSpan]$tolerance) {
   try {
@@ -481,7 +540,7 @@ function Open-ListedProcess($listed, [TimeSpan]$tolerance) {
     if ($_.Exception.InnerException -is [System.InvalidOperationException]) { return $null }
     throw
   }
-  if ([Math]::Abs(($started - $listed.Started).TotalMilliseconds) -gt $tolerance.TotalMilliseconds) {
+  if (-not (Test-SameProcess ([pscustomobject]@{ Id = $proc.Id; Started = $started }) $listed $tolerance)) {
     $proc.Dispose()
     return $null
   }
@@ -509,112 +568,104 @@ function Test-ProcessPathAllowed($listed, [TimeSpan]$tolerance, [string[]]$Allow
 }
 
 # The lineage of a process: it and everything started under it, rebuilt from
-# the recorder on every look. The process must still be running (or held
-# open) when this is called.
-function New-ProcessLineage($recorder, [System.Diagnostics.Process]$root) {
+# the trace on every look. The process must still be running (or held open)
+# when this is called.
+function New-ProcessLineage($trace, [System.Diagnostics.Process]$root) {
   if ($IsWindows) { $null = $root.Handle }
-  return @{ Recorder = $recorder; Process = $root; Started = $root.StartTime.ToUniversalTime() }
+  return @{ Trace = $trace; Process = $root; Started = $root.StartTime.ToUniversalTime() }
 }
 
-# The running processes of a lineage, from a listing taken after the last
-# barrier. A running process belongs to it when it is the process of a member
-# record (same PID, start time within the tolerance). A running process
-# started since tracing began without a record is a lost record when it
-# started before the barrier; after it, its record may still be on the way,
-# so it counts as a member when its parent is one and as undecided when its
-# parent is unknown. Members running one of -AllowPaths, and everything
-# started under them, are left out.
+# The running processes of a lineage. The listing is taken before a barrier,
+# so every listed process that started since tracing began has its start
+# record read by then: one that matches no process of the trace alive at the
+# listing, or more than one, fails. Members running one of -AllowPaths, and
+# everything started under them, are left out.
 function Get-LineageSurvivors($lineage, [string[]]$AllowPaths = @()) {
-  $recorder = $lineage.Recorder
-  $tolerance = $recorder.Tolerance
-  $root = Find-ProcessStart $recorder $lineage.Process.Id $lineage.Started
-  if (-not $root) {
-    throw "process $($lineage.Process.Id) has no start record, so the processes it started cannot be tracked"
+  $trace = $lineage.Trace
+  $tolerance = $trace.Tolerance
+  $listedAt = [datetime]::UtcNow
+  $listing = @(Get-ProcessParentMap)
+  Sync-ProcessTrace $trace
+  $timeline = @(Get-ProcessTimeline $trace)
+  $byId = @{}
+  foreach ($process in $timeline) {
+    if (-not $byId.ContainsKey($process.Id)) { $byId[$process.Id] = [System.Collections.Generic.List[object]]::new() }
+    $byId[$process.Id].Add($process)
   }
-  $members = @(Get-ProcessLineage $recorder $root)
-  $memberIndexes = @{}
-  foreach ($member in $members) { $memberIndexes[$member.Index] = $member }
+  $rootIdentity = [pscustomobject]@{ Id = $lineage.Process.Id; Started = $lineage.Started }
+  $roots = @($byId[$rootIdentity.Id] | Where-Object { $_ -and $_.Recorded -and (Test-SameProcess $_ $rootIdentity $tolerance) })
+  if ($roots.Count -ne 1) {
+    throw "process $($rootIdentity.Id) has $($roots.Count) matching start records, so the processes it started cannot be tracked"
+  }
+  $members = @(Get-ProcessLineage $timeline $roots[0])
+  $isMember = @{}
+  foreach ($member in $members) { $isMember[$member.Key] = $true }
   $live = @{}
-  $unrecorded = [System.Collections.Generic.List[object]]::new()
-  foreach ($listed in @(Get-ProcessParentMap)) {
+  foreach ($listed in $listing) {
+    $alive = @($byId[[int]$listed.Id] | Where-Object { $_ -and ($null -eq $_.Ended -or $_.Ended -ge $listedAt) })
     if ($null -eq $listed.Started) {
-      if ($recorder.ById.ContainsKey($listed.Id)) { throw "the start time of process $($listed.Id) cannot be read" }
+      if (@($alive | Where-Object Recorded).Count -gt 0) { throw "the start time of process $($listed.Id) cannot be read" }
       continue
     }
-    $start = Find-ProcessStart $recorder $listed.Id $listed.Started
-    if ($start) {
-      if ($memberIndexes.ContainsKey($start.Index)) { $live[$start.Index] = $listed }
-      continue
+    $matched = @($alive | Where-Object { $null -ne $_.Started -and (Test-SameProcess $_ $listed $tolerance) })
+    if ($matched.Count -ne 1) {
+      $what = if ($matched.Count -eq 0) { 'has no start record: a start record was lost' } else { "matches $($matched.Count) start records, so which one it is cannot be told" }
+      throw "process $($listed.Id), started at $($listed.Started.ToString('o')) under process $($listed.ParentId), $what"
     }
-    if ($listed.Started -lt $recorder.Opened) { continue }
-    $unrecorded.Add($listed)
+    if ($isMember.ContainsKey($matched[0].Key)) { $live[$matched[0].Key] = $listed }
   }
   $allowed = @{}
   $survivors = [System.Collections.Generic.List[object]]::new()
   # Oldest first: a member's parent is decided before the member.
   foreach ($member in $members) {
-    $listed = $live[$member.Index]
-    $isAllowed = $null -ne $member.ParentIndex -and $allowed.ContainsKey($member.ParentIndex)
+    $listed = $live[$member.Key]
+    $isAllowed = $null -ne $member.Parent -and $allowed.ContainsKey($member.Parent.Key)
     if (-not $isAllowed -and $null -ne $listed -and $AllowPaths.Count -gt 0) {
       $isAllowed = Test-ProcessPathAllowed $listed $tolerance $AllowPaths
     }
     if ($isAllowed) {
-      $allowed[$member.Index] = $true
+      $allowed[$member.Key] = $true
     } elseif ($null -ne $listed) {
-      $survivors.Add([pscustomobject]@{ Id = $listed.Id; Started = $listed.Started; Name = $member.Name })
+      $survivors.Add([pscustomobject]@{ Id = $listed.Id; ParentId = $listed.ParentId; Started = $listed.Started; Name = $member.Name })
     }
   }
-  $undecided = [System.Collections.Generic.List[object]]::new()
-  foreach ($listed in $unrecorded) {
-    # The parent at its start: the latest record of the parent PID before it,
-    # or a process that was running when tracing began.
-    $parent = $null
-    if ($recorder.ById.ContainsKey($listed.ParentId)) {
-      foreach ($start in $recorder.ById[$listed.ParentId]) {
-        if ($start.Created -le $listed.Started + $tolerance -and ($null -eq $parent -or $start.Created -gt $parent.Created)) { $parent = $start }
-      }
-    }
-    if ($null -eq $parent -and $recorder.Existing.Contains($listed.ParentId)) { continue }
-    if ($null -ne $parent -and -not $memberIndexes.ContainsKey($parent.Index)) { continue }
-    if ($listed.Started -lt $recorder.SyncedAt - $tolerance) {
-      throw "process $($listed.Id), started at $($listed.Started.ToString('o')) under process $($listed.ParentId), has no start record: a start record was lost"
-    }
-    if ($null -eq $parent) {
-      $undecided.Add([pscustomobject]@{ Id = $listed.Id; Started = $listed.Started; Name = '(parent unknown, record pending)' })
-    } elseif (-not $allowed.ContainsKey($parent.Index) -and -not ($AllowPaths.Count -gt 0 -and (Test-ProcessPathAllowed $listed $tolerance $AllowPaths))) {
-      $survivors.Add([pscustomobject]@{ Id = $listed.Id; Started = $listed.Started; Name = '(record pending)' })
-    }
-  }
-  return @{ Members = $members; Survivors = $survivors.ToArray(); Undecided = $undecided.ToArray() }
+  return @{ Members = $members; Survivors = $survivors.ToArray() }
 }
 
 function Format-LineageProcesses($processes) {
   (@($processes) | ForEach-Object { "$($_.Id) ($($_.Name))" }) -join ', '
 }
 
-# Kills every process of the lineage. Returns the PIDs of its records once a
-# listing taken after a barrier finds none of them running; whatever still
-# runs at the deadline is named in the error, with any kill errors.
+# Kills every process of the lineage, each only after it is opened as the
+# very process listed. Returns the PIDs of the lineage's processes and the
+# processes it killed, once a listing checked by a barrier finds none of them
+# running; whatever still runs at the deadline is named in the error, with
+# any kill errors.
 function Stop-InstallerLineage($lineage, [int]$timeoutMs = 15000) {
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   $killErrors = [System.Collections.Generic.List[string]]::new()
+  $killed = [System.Collections.Generic.List[object]]::new()
   while ($true) {
-    Sync-ProcessStartRecorder $lineage.Recorder
     $state = Get-LineageSurvivors $lineage
-    if ($state.Survivors.Count -eq 0 -and $state.Undecided.Count -eq 0) {
-      return @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique)
+    if ($state.Survivors.Count -eq 0) {
+      return @{ Processes = @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique); Killed = $killed.ToArray() }
     }
     if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
       $detail = if ($killErrors.Count -gt 0) { " (kill errors: $($killErrors -join '; '))" } else { '' }
-      throw "processes $(Format-LineageProcesses (@($state.Survivors) + @($state.Undecided))) started under process $($lineage.Process.Id) are still running after they were killed$detail"
+      throw "processes $(Format-LineageProcesses $state.Survivors) started under process $($lineage.Process.Id) are still running after they were killed$detail"
     }
     $opened = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
     try {
       foreach ($survivor in $state.Survivors) {
-        $proc = Open-ListedProcess $survivor $lineage.Recorder.Tolerance
+        $proc = Open-ListedProcess $survivor $lineage.Trace.Tolerance
         if (-not $proc) { continue }
         $opened.Add($proc)
-        try { $proc.Kill($true) } catch { $killErrors.Add("$($survivor.Id): $($_.Exception.Message)") }
+        try {
+          $proc.Kill($true)
+          $killed.Add($survivor)
+        } catch {
+          $killErrors.Add("$($survivor.Id): $($_.Exception.Message)")
+        }
       }
       foreach ($proc in $opened) {
         $null = $proc.WaitForExit([Math]::Max(0, $timeoutMs - [int]$clock.ElapsedMilliseconds))
@@ -636,16 +687,33 @@ function Stop-InstallerLineageStatus($lineage) {
   }
 }
 
+# The kill-installer fault: the installer must still run when it is killed and
+# end by that kill (.NET kills with exit code -1 on Windows, SIGKILL
+# elsewhere). An installer that ended on its own first did not crash as the
+# fault requires, so this fails. Returns the PIDs of the lineage's processes.
+function Stop-InstallerAsCrash($lineage, [int]$timeoutMs) {
+  $installer = $lineage.Process
+  $stopped = Stop-InstallerLineage $lineage $timeoutMs
+  $root = [pscustomobject]@{ Id = $installer.Id; Started = $lineage.Started }
+  $rootKilled = @($stopped.Killed | Where-Object { Test-SameProcess $_ $root $lineage.Trace.Tolerance }).Count -gt 0
+  $null = $installer.WaitForExit(5000)
+  $exitCode = if ($installer.HasExited) { $installer.ExitCode } else { $null }
+  $killCode = if ($IsWindows) { -1 } else { 137 }
+  if (-not $rootKilled -or $exitCode -ne $killCode) {
+    throw "the installer ended on its own (exit code $exitCode) before it was killed"
+  }
+  return $stopped.Processes
+}
+
 # Waits until no process of the lineage runs other than -AllowPaths and what
 # those started; at the deadline the ones still running are named.
 function Wait-LineageEnded($lineage, [int]$timeoutMs, [string[]]$AllowPaths = @()) {
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   while ($true) {
-    Sync-ProcessStartRecorder $lineage.Recorder
     $state = Get-LineageSurvivors $lineage $AllowPaths
-    if ($state.Survivors.Count -eq 0 -and $state.Undecided.Count -eq 0) { return }
+    if ($state.Survivors.Count -eq 0) { return }
     if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
-      throw "processes $(Format-LineageProcesses (@($state.Survivors) + @($state.Undecided))) started under process $($lineage.Process.Id) are still running"
+      throw "processes $(Format-LineageProcesses $state.Survivors) started under process $($lineage.Process.Id) are still running"
     }
     Start-Sleep -Milliseconds 500
   }
@@ -664,7 +732,7 @@ function Assert-LineageEnded($lineage, [int]$timeoutMs, [string]$label, [string[
 }
 
 # Wait for the update installer with a deadline, polling so the caller can
-# answer its dialogs from -OnTick. Every poll reads the new start records;
+# answer its dialogs from -OnTick. Every poll reads the new trace records;
 # completeness comes from the records, not from the poll interval. On timeout
 # every process started under the installer is killed, the kill is verified,
 # and the run fails.
@@ -678,24 +746,24 @@ function Wait-InstallerExit($lineage, [int]$timeoutMs, [string]$label, [scriptbl
     }
     if ($OnTick) { & $OnTick }
     $null = $installer.WaitForExit(500)
-    Read-ProcessStarts $lineage.Recorder
+    Read-ProcessTrace $lineage.Trace
   }
-  Read-ProcessStarts $lineage.Recorder
+  Read-ProcessTrace $lineage.Trace
 }
 
 # Poll -Ready every $intervalMs while the installer runs, reading the new
-# start records before every look, the successful one included. Returns the
+# trace records before every look, the successful one included. Returns the
 # first non-empty result of -Ready, or $null once the installer exits or the
 # deadline passes; the caller tells those apart by the installer's state.
 function Wait-InstallerState($lineage, [int]$timeoutMs, [int]$intervalMs, [scriptblock]$Ready) {
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   while (-not $lineage.Process.HasExited -and $clock.ElapsedMilliseconds -lt $timeoutMs) {
-    Read-ProcessStarts $lineage.Recorder
+    Read-ProcessTrace $lineage.Trace
     $state = & $Ready
     if ($state) { return $state }
     $null = $lineage.Process.WaitForExit($intervalMs)
   }
-  Read-ProcessStarts $lineage.Recorder
+  Read-ProcessTrace $lineage.Trace
   return $null
 }
 
@@ -1112,7 +1180,7 @@ $script:ifeoHadDebugger = $false
 $script:ifeoPreviousDebugger = $null
 $held = $null
 $installerLineage = $null
-$processStarts = $null
+$processTrace = $null
 # Every lineage the run started; none may still be running when it passes.
 $trackedLineages = [System.Collections.Generic.List[object]]::new()
 
@@ -1275,16 +1343,18 @@ try {
 
   # 3. the update, through the app's dialog
   Feed $To $ToVersion $ToYml
-  # Record every process start from before the app can start the installer,
-  # so what the installer starts is known even when it exits at once.
+  # Trace every process start and exit from before the app can start the
+  # installer, so what the installer starts is known even when it exits at once.
   try {
-    $processStarts = Start-ProcessStartRecorder
+    $processTrace = Start-ProcessTrace
   } catch {
-    $result.blocked = "Cannot record process starts: $($_.Exception.Message)"
+    $result.blocked = "Cannot trace processes: $($_.Exception.Message)"
     Fail $result.blocked
   }
   $null = StartApp @() -UseProxy:$NoFeedRewrite
-  $installersBefore = @(Get-Process | ForEach-Object Id)
+  # The installer starts from here on. It may reuse the PID of a process
+  # seen before, so its start time decides, not its PID.
+  $installerSearchFrom = [datetime]::UtcNow
   $held = $null
   if ($Fault -eq 'lock-file') {
     # read share only: the file can be read, not renamed, moved or deleted,
@@ -1301,16 +1371,17 @@ try {
   $installer = $null
   for ($i = 0; $i -lt 120 -and -not $installer; $i++) {
     $installer = Get-Process | Where-Object {
-      $installersBefore -notcontains $_.Id -and $_.Path -and $_.Path -match '-updater\\pending\\'
+      $_.Path -and $_.Path -match '-updater\\pending\\' -and
+        $(try { $_.StartTime.ToUniversalTime() -ge $installerSearchFrom } catch { $false })
     } | Select-Object -First 1
     if (-not $installer) { Start-Sleep -Milliseconds 500 }
   }
   if (-not $installer) { Fail 'the update did not start an installer' }
   # read the exit code later: the handle must be taken while the process runs
   $null = $installer.Handle
-  # Everything the installer starts, rebuilt from the start records: a child
+  # Everything the installer starts, rebuilt from the trace: a child
   # that exits before any look still links its own children.
-  $installerLineage = New-ProcessLineage $processStarts $installer
+  $installerLineage = New-ProcessLineage $processTrace $installer
   $trackedLineages.Add(@{ Lineage = $installerLineage; Label = 'the update installer' })
   $ifeoMarker = Join-Path $Out 'ifeo-blocked.json'
   $ifeoExpectedExe = [IO.Path]::GetFullPath((Exe))
@@ -1391,10 +1462,10 @@ process.exit(1)
     }
     # A crash takes the installer's processes down with it: none of them may
     # keep changing the install while the recovery runs. The kill is recorded
-    # only once no process started under the installer, rebuilt from the
-    # start records after a barrier, is still running.
+    # only once the installer itself ended by the kill and no process started
+    # under it, rebuilt from the trace after a barrier, is still running.
     try {
-      $killedProcesses = @(Stop-InstallerLineage $installerLineage 30000)
+      $killedProcesses = @(Stop-InstallerAsCrash $installerLineage 30000)
     } catch {
       Fail "kill-installer could not kill the installer's processes: $($_.Exception.Message)"
     }
@@ -1565,7 +1636,7 @@ process.exit(1)
     $t = [Diagnostics.Stopwatch]::StartNew()
     $updaterApp = if ($NoFeedRewrite) { StartApp @() -NoCdp -UseProxy } else { StartApp @() }
     # The app starts the second installer: everything under the app is tracked.
-    $secondLineage = New-ProcessLineage $processStarts $updaterApp
+    $secondLineage = New-ProcessLineage $processTrace $updaterApp
     $trackedLineages.Add(@{ Lineage = $secondLineage; Label = 'the second update' })
     if ($NoFeedRewrite) {
       UiTriggerSecondUpdate $updaterApp $NextVersion
@@ -1635,10 +1706,10 @@ process.exit(1)
     $cleanupErrors.Add("ReleaseHeldFile: $($_.Exception.Message)")
   }
   try {
-    Close-ProcessStartRecorder $processStarts
-    $processStarts = $null
+    Close-ProcessTrace $processTrace
+    $processTrace = $null
   } catch {
-    $cleanupErrors.Add("CloseProcessStartRecorder: $($_.Exception.Message)")
+    $cleanupErrors.Add("CloseProcessTrace: $($_.Exception.Message)")
   }
   try {
     if ($script:feed) {

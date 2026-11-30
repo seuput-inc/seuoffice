@@ -143,7 +143,7 @@ test('win-desktop.ps1 kill-installer waits for RunOnce registration and .previou
   assert.match(killBody, /SeuOfficeRestorePrevious/)
   assert.match(killBody, /seuoffice-restore-previous\.cmd/)
   assert.match(killBody, /\.previous/)
-  assert.match(killBody, /Stop-InstallerLineage\s+\$installerLineage\s+30000/)
+  assert.match(killBody, /Stop-InstallerAsCrash\s+\$installerLineage\s+30000/)
 })
 
 test('win-desktop.ps1 kill-installer re-reads RunOnce after installer exit, strictly validates command/args, runs registered command, and verifies cleanup (P0)', () => {
@@ -175,7 +175,7 @@ test('win-desktop.ps1 kill-installer re-reads RunOnce after installer exit, stri
   const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
   const killEnd = winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart)
   const killBody = winDesktop.slice(killStart, killEnd)
-  const waitExitIdx = killBody.indexOf('Stop-InstallerLineage $installerLineage 30000')
+  const waitExitIdx = killBody.indexOf('Stop-InstallerAsCrash $installerLineage 30000')
   assert.ok(waitExitIdx > 0)
   const afterWait = killBody.slice(waitExitIdx)
   // Must re-read RunOnce from registry AFTER the installer tree is gone and run the validated registered command, not hardcoded `& cmd.exe /c $script`.
@@ -216,7 +216,7 @@ test('win-desktop.ps1 isolates finally cleanup steps, verifies CA removal, persi
   for (const call of [
     /RestoreIfeo/,
     /\$held\.Dispose\(\)/,
-    /Close-ProcessStartRecorder/,
+    /Close-ProcessTrace/,
     /Stop-Process -Id \$script:feed\.Id/,
     /StopApp/,
     /CleanupProxyTls/,
@@ -274,6 +274,7 @@ const needsPwsh = { skip: hasPwsh ? false : 'pwsh is not installed' }
 // waits on a process loads them with the function under test.
 const treeFns = [
   'Get-ProcessParentMap',
+  'Test-SameProcess',
   'New-ProcessTree',
   'Update-ProcessTree',
   'Close-ProcessTree',
@@ -378,6 +379,31 @@ $cases | ConvertTo-Json -Compress -Depth 4
   },
 )
 
+// Opens the process a test script spawned, named in its PID file by PID and
+// spawn time, only while that very process runs: a process that took the PID
+// later is never reported alive or killed.
+const openSpawned = String.raw`
+function Open-Spawned([string]$pidFile) {
+  $id, $at = (Get-Content -Raw -LiteralPath $pidFile).Trim() -split ' '
+  $spawned = [pscustomobject]@{ Id = [int]$id; Started = [datetime]::UnixEpoch.AddMilliseconds([long]$at) }
+  try {
+    $proc = [System.Diagnostics.Process]::GetProcessById($spawned.Id)
+    $started = [pscustomobject]@{ Id = $proc.Id; Started = $proc.StartTime.ToUniversalTime() }
+  } catch {
+    return $null
+  }
+  if ($proc.HasExited -or -not (Test-SameProcess $started $spawned ([TimeSpan]::FromSeconds(3)))) {
+    $proc.Dispose()
+    return $null
+  }
+  return $proc
+}
+function Stop-Spawned([string]$pidFile) {
+  $proc = Open-Spawned $pidFile
+  if ($proc) { try { $proc.Kill() } finally { $proc.Dispose() } }
+}
+`
+
 test(
   'Wait-ProcessExitBounded kills the whole process tree on timeout and fails; no unbounded process waits remain (P1)',
   needsPwsh,
@@ -386,22 +412,24 @@ test(
     try {
       const out = runPs(
         [...treeFns, 'Wait-ProcessExitBounded'],
-        String.raw`
+        openSpawned +
+          String.raw`
 $pidFile = Join-Path $env:TREE_DIR 'child.pid'
 $parentJs = Join-Path $env:TREE_DIR 'parent.cjs'
-Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});require('fs').writeFileSync(process.argv[2],String(c.pid));setTimeout(()=>{},60000)"
+Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});require('fs').writeFileSync(process.argv[2],c.pid+' '+Date.now());setTimeout(()=>{},60000)"
 $parent = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($parentJs, $pidFile) -PassThru -NoNewWindow
 $null = $parent.Handle
 for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath $pidFile); $i++) { Start-Sleep -Milliseconds 100 }
-$childPid = [int](Get-Content -Raw -LiteralPath $pidFile)
 $failure = $null
 try { Wait-ProcessExitBounded $parent 500 'stuck recovery command' } catch { $failure = $_.Exception.Message }
 $childAlive = $true
 for ($i = 0; $i -lt 50; $i++) {
-  if (-not (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) { $childAlive = $false; break }
+  $child = Open-Spawned $pidFile
+  if (-not $child) { $childAlive = $false; break }
+  $child.Dispose()
   Start-Sleep -Milliseconds 100
 }
-if ($childAlive) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+if ($childAlive) { Stop-Spawned $pidFile }
 $quickJs = Join-Path $env:TREE_DIR 'quick.cjs'
 Set-Content -LiteralPath $quickJs -Value 'process.exit(7)'
 $quick = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($quickJs) -PassThru -NoNewWindow
@@ -510,7 +538,7 @@ test(
 function RestoreIfeo { }
 function StopApp { }
 function CleanupProxyTls { }
-function Close-ProcessStartRecorder($recorder) { }
+function Close-ProcessTrace($trace) { }
 $held = $null
 $processStarts = $null
 $script:feed = $null
@@ -580,18 +608,20 @@ test(
     try {
       const out = runPs(
         [...treeFns, 'Invoke-BoundedProcess'],
-        String.raw`
+        openSpawned +
+          String.raw`
 $pidFile = Join-Path $env:PIPE_DIR 'child.pid'
 $parentJs = Join-Path $env:PIPE_DIR 'parent.cjs'
 # The child inherits stdout and stderr and outlives its parent by far.
-Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},20000)'],{stdio:['ignore','inherit','inherit']});require('fs').writeFileSync(process.argv[2],String(c.pid));setTimeout(()=>process.exit(0),300)"
+Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},20000)'],{stdio:['ignore','inherit','inherit']});require('fs').writeFileSync(process.argv[2],c.pid+' '+Date.now());setTimeout(()=>process.exit(0),300)"
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $failure = $null
 try { Invoke-BoundedProcess $env:NODE_EXE @($parentJs, $pidFile) 1500 'run a child that keeps the pipes' } catch { $failure = $_.Exception.Message }
 $elapsedMs = $clock.ElapsedMilliseconds
-$childPid = [int](Get-Content -Raw -LiteralPath $pidFile)
-$childAlive = [bool](Get-Process -Id $childPid -ErrorAction SilentlyContinue)
-if ($childAlive) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+$child = Open-Spawned $pidFile
+$childAlive = [bool]$child
+if ($child) { $child.Dispose() }
+Stop-Spawned $pidFile
 
 $okJs = Join-Path $env:PIPE_DIR 'ok.cjs'
 Set-Content -LiteralPath $okJs -Value "process.stdout.write('x'.repeat(200000));process.exit(0)"
@@ -618,15 +648,59 @@ try { Invoke-BoundedProcess $env:NODE_EXE @($badJs) 30000 'run a failing command
   },
 )
 
-// Functions that record process starts and rebuild a lineage from them.
+test(
+  'a bounded command tree takes in only the listed child itself, started no earlier than its parent, never a process that took its PID (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      treeFns,
+      String.raw`
+$root = Start-Process -FilePath $env:NODE_EXE -ArgumentList @('-e', 'setTimeout(()=>{},30000)') -PassThru
+$null = $root.Handle
+Start-Sleep -Milliseconds 200
+$other = Start-Process -FilePath $env:NODE_EXE -ArgumentList @('-e', 'setTimeout(()=>{},30000)') -PassThru
+$null = $other.Handle
+$cases = [ordered]@{}
+try {
+  $otherStarted = $other.StartTime.ToUniversalTime()
+  $tree = New-ProcessTree $root
+  # The listing named an earlier holder of the PID, ten seconds older.
+  $script:links = @([pscustomobject]@{ Id = $other.Id; ParentId = $root.Id; Started = $otherStarted.AddSeconds(-10) })
+  function Get-ProcessParentMap { $script:links }
+  Update-ProcessTree $tree
+  $cases.recycled = $tree.Members.Contains($other.Id)
+  # A child listed under the root that started before it.
+  $script:links = @([pscustomobject]@{ Id = $root.Id; ParentId = $other.Id; Started = $root.StartTime.ToUniversalTime() })
+  $earlier = New-ProcessTree $other
+  Update-ProcessTree $earlier
+  $cases.olderChild = $earlier.Members.Contains($root.Id)
+  Close-ProcessTree $earlier
+  # The listed child itself.
+  $script:links = @([pscustomobject]@{ Id = $other.Id; ParentId = $root.Id; Started = $otherStarted })
+  Update-ProcessTree $tree
+  $cases.listed = $tree.Members.Contains($other.Id)
+  Close-ProcessTree $tree
+} finally {
+  $root.Kill()
+  $other.Kill()
+}
+$cases | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out, { recycled: false, olderChild: false, listed: true })
+  },
+)
+
+// Functions that trace process starts and exits and rebuild a lineage from them.
 const lineageFns = [
   'Get-ProcessParentMap',
-  'New-ProcessStartRecorder',
-  'Start-ProcessStartRecorder',
-  'Close-ProcessStartRecorder',
-  'Read-ProcessStarts',
-  'Find-ProcessStart',
-  'Sync-ProcessStartRecorder',
+  'Test-SameProcess',
+  'New-ProcessTrace',
+  'Start-ProcessTrace',
+  'Close-ProcessTrace',
+  'Read-ProcessTrace',
+  'Sync-ProcessTrace',
+  'Get-ProcessTimeline',
   'Get-ProcessLineage',
   'Open-ListedProcess',
   'Test-ProcessPathAllowed',
@@ -635,20 +709,340 @@ const lineageFns = [
   'Format-LineageProcesses',
   'Stop-InstallerLineage',
   'Stop-InstallerLineageStatus',
+  'Stop-InstallerAsCrash',
   'Wait-LineageEnded',
   'Wait-InstallerExit',
   'Wait-InstallerState',
 ]
 
+// An injected machine: Get-ProcessParentMap returns $script:listing, the
+// trace returns what is queued, and every canary reports its start and exit
+// as soon as it starts (records held back in $late arrive with it). Times
+// are seconds after $t0.
+const fakeTrace = String.raw`
+$script:listing = @()
+function Get-ProcessParentMap { $script:listing }
+$queue = [System.Collections.Generic.List[object]]::new()
+$late = [System.Collections.Generic.List[object]]::new()
+$script:nextCanary = 90000
+$t0 = [datetime]::UtcNow.AddSeconds(-60)
+function Lst([int]$id, [int]$parent, $s) {
+  [pscustomobject]@{ Id = $id; ParentId = $parent; Started = if ($null -eq $s) { $null } else { $t0.AddSeconds($s) } }
+}
+function Rec([string]$kind, [int]$id, [int]$parent, [string]$name, [double]$s) {
+  [pscustomobject]@{ Kind = $kind; Id = $id; ParentId = $parent; Name = $name; Time = $t0.AddSeconds($s) }
+}
+function New-FakeCanary([int]$id, [datetime]$started) {
+  $canary = [pscustomobject]@{ Id = $id; StartTime = $started }
+  $canary | Add-Member ScriptMethod WaitForExit { param($ms) $true }
+  $canary | Add-Member ScriptMethod Kill { }
+  $canary | Add-Member ScriptMethod Dispose { }
+  $canary
+}
+function New-FakeTrace($existing) {
+  $script:listing = @($existing)
+  $queue.Clear()
+  $late.Clear()
+  New-ProcessTrace -Read { $queue.ToArray(); $queue.Clear() } -StartCanary {
+    $id = ++$script:nextCanary
+    $now = [datetime]::UtcNow
+    $queue.AddRange($late)
+    $late.Clear()
+    $queue.Add([pscustomobject]@{ Kind = 'start'; Id = $id; ParentId = $PID; Name = 'canary'; Time = $now })
+    $queue.Add([pscustomobject]@{ Kind = 'stop'; Id = $id; ParentId = $PID; Name = 'canary'; Time = $now.AddMilliseconds(5) })
+    New-FakeCanary $id $now
+  } -Close { }
+}
+function New-FakeLineage($trace, [int]$id, [double]$s) {
+  @{ Trace = $trace; Process = [pscustomobject]@{ Id = $id }; Started = $t0.AddSeconds($s) }
+}
+function Get-Outcome($lineage) {
+  try {
+    $state = Get-LineageSurvivors $lineage
+    'survivors: ' + ((@($state.Survivors) | ForEach-Object { $_.Id } | Sort-Object) -join ',')
+  } catch {
+    'error: ' + $_.Exception.Message
+  }
+}
+`
+
+test(
+  'the trace rebuilds a lineage: exited parents still link children, a PID taken over links to its new holder only, and lost or malformed records and a silent trace fail closed (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      lineageFns,
+      fakeTrace +
+        String.raw`
+$cases = [ordered]@{}
+$tolerance = [TimeSpan]::FromSeconds(3)
+$a = [pscustomobject]@{ Id = 7; ParentId = 1; Started = $t0 }
+$cases.same = @(
+  (Test-SameProcess $a ([pscustomobject]@{ Id = 7; ParentId = 1; Started = $t0.AddSeconds(3) }) $tolerance),
+  (Test-SameProcess $a ([pscustomobject]@{ Id = 7; ParentId = 1; Started = $t0.AddMilliseconds(3001) }) $tolerance),
+  (Test-SameProcess $a ([pscustomobject]@{ Id = 8; ParentId = 1; Started = $t0 }) $tolerance),
+  (Test-SameProcess $a ([pscustomobject]@{ Id = 7; ParentId = 2; Started = $t0 }) $tolerance),
+  (Test-SameProcess $a ([pscustomobject]@{ Id = 7; Started = $t0 }) $tolerance)
+)
+$cases.noStart = $null
+try { $null = Test-SameProcess $a ([pscustomobject]@{ Id = 7; Started = $null }) $tolerance } catch { $cases.noStart = $_.Exception.Message }
+
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100))
+$queue.AddRange(@(
+  (Rec start 100 50 'installer' 1), (Rec start 200 100 'mid' 2), (Rec start 400 200 'gc' 3), (Rec stop 200 100 'mid' 4),
+  # PID 200 is taken by an unrelated process once the middle child exited.
+  (Rec start 200 50 'unrelated' 10), (Rec start 300 200 'unrelated-child' 11), (Rec start 500 400 'great-grandchild' 12),
+  # PID 600 is taken over without an exit record: the new start ends the old holder.
+  (Rec start 600 100 'helper' 13), (Rec start 600 50 'unrelated-helper' 14), (Rec start 700 600 'unrelated-helper-child' 15)
+))
+Read-ProcessTrace $trace
+$timeline = @(Get-ProcessTimeline $trace)
+$root = @($timeline | Where-Object { $_.Id -eq 100 })[0]
+$cases.members = @(Get-ProcessLineage $timeline $root | ForEach-Object { "$($_.Id):$($_.Name)" })
+$cases.helperEnded = (@($timeline | Where-Object { $_.Name -eq 'helper' })[0].Ended - $t0).TotalSeconds
+
+# A process started after the root under a parent nobody held: the parent's
+# start record was lost.
+$queue.Add((Rec start 800 999 'orphan' 16))
+Read-ProcessTrace $trace
+$cases.lost = $null
+try { $null = Get-ProcessLineage @(Get-ProcessTimeline $trace) $root } catch { $cases.lost = $_.Exception.Message }
+
+$cases.malformed = @(
+  foreach ($bad in @(
+    [pscustomobject]@{ Kind = 'start'; Id = 0; ParentId = 1; Name = 'bad'; Time = $t0 },
+    [pscustomobject]@{ Kind = 'start'; Id = 710; ParentId = 1; Name = 'no-time'; Time = $null },
+    [pscustomobject]@{ Kind = 'begin'; Id = 711; ParentId = 1; Name = 'no-kind'; Time = $t0 },
+    [pscustomobject]@{ Kind = 'stop'; Id = 712; ParentId = $null; Name = 'no-parent'; Time = $t0 }
+  )) {
+    $queue.Clear()
+    $queue.Add($bad)
+    try { Read-ProcessTrace $trace; 'accepted' } catch { $_.Exception.Message }
+  }
+)
+$queue.Clear()
+
+# A trace that never reports the canary cannot prove anything.
+$silent = New-ProcessTrace -Read { } -StartCanary { [System.Diagnostics.Process]::Start($env:NODE_EXE, '-e 0') } -Close { }
+$cases.silent = $null
+try { Sync-ProcessTrace $silent 500 } catch { $cases.silent = $_.Exception.Message }
+# Where the kernel trace does not exist, the trace refuses to start.
+$cases.noTrace = $null
+if (-not $IsWindows) { try { $null = Start-ProcessTrace } catch { $cases.noTrace = $_.Exception.Message } }
+$cases | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.same, [true, false, false, false, true])
+    assert.match(out.noStart ?? '', /start time of process 7 is unknown/)
+    assert.deepEqual(out.members, [
+      '100:installer',
+      '200:mid',
+      '400:gc',
+      '500:great-grandchild',
+      '600:helper',
+    ])
+    assert.equal(out.helperEnded, 14)
+    assert.match(out.lost ?? '', /800 \(orphan\).*999.*record was lost/)
+    assert.equal(out.malformed.length, 4)
+    for (const message of out.malformed) assert.match(message, /malformed process trace record/)
+    assert.match(out.silent ?? '', /start and exit of canary process \d+ within 500ms/)
+    if (process.platform !== 'win32') assert.match(out.noTrace ?? '', /needs Windows/)
+  },
+)
+
+test(
+  'a recycled PID never names another process: reuse of a running-at-start or recorded parent, a stale record of a child PID, and a stale canary record fail closed (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      lineageFns,
+      fakeTrace +
+        String.raw`
+$cases = [ordered]@{}
+# PID 200 ran when tracing began and exited; a middle child of the installer
+# took PID 200 and its start record was lost. Its child 300 still runs.
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 200 50 -100))
+$queue.AddRange(@((Rec start 100 50 'installer' 1), (Rec stop 200 50 'old' 1.5), (Rec start 300 200 'gc' 3), (Rec stop 100 50 'installer' 4)))
+$script:listing = @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 300 200 3))
+$cases.existingReused = Get-Outcome (New-FakeLineage $trace 100 1)
+# Without that exit, process 200 is the one that ran when tracing began and
+# 300 is its child, not the installer's.
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 200 50 -100))
+$queue.AddRange(@((Rec start 100 50 'installer' 1), (Rec start 300 200 'gc' 3), (Rec stop 100 50 'installer' 4)))
+$script:listing = @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 200 50 -100), (Lst 300 200 3))
+$cases.existingRuns = Get-Outcome (New-FakeLineage $trace 100 1)
+# The same with a recorded earlier holder of PID 200.
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100))
+$queue.AddRange(@((Rec start 200 50 'old' 0.5), (Rec start 100 50 'installer' 1), (Rec stop 200 50 'old' 1.5), (Rec start 300 200 'gc' 3), (Rec stop 100 50 'installer' 4)))
+$script:listing = @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 300 200 3))
+$cases.recordedReused = Get-Outcome (New-FakeLineage $trace 100 1)
+
+# An unrelated process 300 started two seconds before the installer's own
+# child 300, whose start record was lost.
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100))
+$queue.AddRange(@((Rec start 100 50 'installer' 1), (Rec start 300 50 'unrelated' 1.5), (Rec stop 300 50 'unrelated' 2), (Rec stop 100 50 'installer' 4)))
+$script:listing = @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 300 100 3.5))
+$cases.staleChild = Get-Outcome (New-FakeLineage $trace 100 1)
+# Its exit record lost as well: the parent PID still tells them apart.
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100))
+$queue.AddRange(@((Rec start 100 50 'installer' 1), (Rec start 300 50 'unrelated' 1.5), (Rec stop 100 50 'installer' 4)))
+$script:listing = @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 300 100 3.5))
+$cases.staleChildNoExit = Get-Outcome (New-FakeLineage $trace 100 1)
+# Both start records read: the running 300 is the installer's child.
+$trace = New-FakeTrace @((Lst $PID 1 -100), (Lst 50 1 -100))
+$queue.AddRange(@((Rec start 100 50 'installer' 1), (Rec start 300 50 'unrelated' 1.5), (Rec stop 300 50 'unrelated' 2), (Rec start 300 100 'child' 3.5), (Rec stop 100 50 'installer' 4)))
+$script:listing = @((Lst $PID 1 -100), (Lst 50 1 -100), (Lst 300 100 3.5))
+$cases.recordedChild = Get-Outcome (New-FakeLineage $trace 100 1)
+
+# The canary takes the PID of an earlier child of this shell whose records
+# were read; no record of the new canary arrives.
+$staleCanary = [System.Collections.Generic.List[object]]::new()
+$trace = New-ProcessTrace -Read { $staleCanary.ToArray(); $staleCanary.Clear() } -StartCanary { New-FakeCanary 4444 ([datetime]::UtcNow) } -Close { }
+$now = [datetime]::UtcNow
+$staleCanary.Add([pscustomobject]@{ Kind = 'start'; Id = 4444; ParentId = $PID; Name = 'old-child'; Time = $now.AddSeconds(-1) })
+$staleCanary.Add([pscustomobject]@{ Kind = 'stop'; Id = 4444; ParentId = $PID; Name = 'old-child'; Time = $now.AddSeconds(-0.5) })
+Read-ProcessTrace $trace
+$cases.staleCanary = $null
+try { Sync-ProcessTrace $trace 500 } catch { $cases.staleCanary = $_.Exception.Message }
+# Its start arrives but not its exit, or it arrives under another parent.
+$trace.StartCanary = {
+  $started = [datetime]::UtcNow
+  $staleCanary.Add([pscustomobject]@{ Kind = 'start'; Id = 4445; ParentId = $PID; Name = 'canary'; Time = $started })
+  New-FakeCanary 4445 $started
+}
+$cases.noExit = $null
+try { Sync-ProcessTrace $trace 500 } catch { $cases.noExit = $_.Exception.Message }
+$trace.StartCanary = {
+  $started = [datetime]::UtcNow
+  $staleCanary.Add([pscustomobject]@{ Kind = 'start'; Id = 4446; ParentId = 1; Name = 'canary'; Time = $started })
+  $staleCanary.Add([pscustomobject]@{ Kind = 'stop'; Id = 4446; ParentId = 1; Name = 'canary'; Time = $started.AddMilliseconds(5) })
+  New-FakeCanary 4446 $started
+}
+$cases.otherParent = $null
+try { Sync-ProcessTrace $trace 500 } catch { $cases.otherParent = $_.Exception.Message }
+$cases | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.match(
+      out.existingReused,
+      /^error: process 300 \(gc\) started under process 200, which was not running then.*record was lost/,
+    )
+    assert.equal(out.existingRuns, 'survivors: ')
+    assert.match(
+      out.recordedReused,
+      /^error: process 300 \(gc\) started under process 200, which was not running then/,
+    )
+    assert.match(
+      out.staleChild,
+      /^error: process 300, started at .* under process 100, has no start record/,
+    )
+    assert.match(
+      out.staleChildNoExit,
+      /^error: process 300, started at .* under process 100, has no start record/,
+    )
+    assert.equal(out.recordedChild, 'survivors: 300')
+    assert.match(out.staleCanary ?? '', /start and exit of canary process 4444 within 500ms/)
+    assert.match(out.noExit ?? '', /start and exit of canary process 4445 within 500ms/)
+    assert.match(out.otherParent ?? '', /start and exit of canary process 4446 within 500ms/)
+  },
+)
+
+test(
+  'PID reuse, one lost start or exit record and any arrival order never hide a running member: each case names it or fails (P1)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      lineageFns,
+      fakeTrace +
+        String.raw`
+# The world: the installer 100 (under 50) starts a middle child M, which
+# starts C and exits; the installer exits too, and C still runs. M may take
+# the PID of an earlier process X (recorded, or running when tracing began)
+# that started D, which still runs; C may take the PID of an earlier
+# unrelated process U. Then at most one record is lost (or U's exit and C's
+# start together), and the records arrive in time order, reversed, shuffled,
+# or with M's and C's records only during the barrier.
+$rng = [System.Random]::new(20261130)
+$results = [System.Collections.Generic.List[object]]::new()
+foreach ($x in 'none', 'recorded', 'existing') {
+  foreach ($u in $false, $true) {
+    $losses = @('', 'rStart', 'mStart', 'mStop', 'cStart')
+    if ($x -ne 'none') { $losses += @('xStop', 'dStart') }
+    if ($x -eq 'recorded') { $losses += 'xStart' }
+    if ($u) { $losses += @('uStart', 'uStop', 'uStop+cStart') }
+    foreach ($loss in $losses) {
+      foreach ($order in 'time', 'reversed', 'shuffled', 'late') {
+        $m = if ($x -eq 'none') { 210 } else { 200 }
+        $existing = @((Lst $PID 1 -100), (Lst 50 1 -100))
+        if ($x -eq 'existing') { $existing += (Lst 200 50 -30) }
+        $records = [ordered]@{}
+        if ($x -eq 'recorded') { $records.xStart = Rec start 200 50 'x' 0.5 }
+        $records.rStart = Rec start 100 50 'installer' 1
+        if ($x -ne 'none') {
+          $records.dStart = Rec start 400 200 'd' 1.2
+          $records.xStop = Rec stop 200 50 'x' 1.5
+        }
+        if ($u) {
+          $records.uStart = Rec start 300 50 'u' 1.3
+          $records.uStop = Rec stop 300 50 'u' 1.8
+        }
+        $records.mStart = Rec start $m 100 'mid' 2
+        $records.cStart = Rec start 300 $m 'c' 2.5
+        $records.mStop = Rec stop $m 100 'mid' 3
+        $records.rStop = Rec stop 100 50 'installer' 4
+        foreach ($lost in $loss -split '\+') { if ($lost) { $records.Remove($lost) } }
+        $trace = New-FakeTrace $existing
+        $arriving = @($records.Values)
+        if ($order -eq 'reversed') { [array]::Reverse($arriving) }
+        if ($order -eq 'shuffled') { $arriving = @($arriving | Sort-Object { $rng.Next() }) }
+        if ($order -eq 'late') {
+          $held = @($arriving | Where-Object { $_.Name -in 'mid', 'c' })
+          [array]::Reverse($held)
+          $late.AddRange($held)
+          $arriving = @($arriving | Where-Object { $_.Name -notin 'mid', 'c' })
+        }
+        $queue.AddRange($arriving)
+        $script:listing = @($existing | Where-Object { $_.Id -ne 200 }) + @((Lst 300 $m 2.5))
+        if ($x -ne 'none') { $script:listing += (Lst 400 200 1.2) }
+        $results.Add([pscustomobject]@{ case = "x=$x u=$u lost=$loss order=$order"; loss = $loss; outcome = Get-Outcome (New-FakeLineage $trace 100 1) })
+      }
+    }
+  }
+}
+@{ results = $results } | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.ok(out.results.length > 100, `too few cases: ${out.results.length}`)
+    for (const { case: name, loss, outcome } of out.results) {
+      if (loss === '') {
+        assert.equal(outcome, 'survivors: 300', name)
+      } else {
+        assert.ok(
+          outcome.startsWith('error: ') || outcome.split(': ')[1].split(',').includes('300'),
+          `${name}: ${outcome}`,
+        )
+      }
+    }
+    // A lost start of the middle child or of a running process is always found.
+    for (const { case: name, loss, outcome } of out.results) {
+      if (['mStart', 'cStart', 'dStart', 'uStop+cStart'].includes(loss)) {
+        assert.match(outcome, /^error: .*(record was lost|has no start record)/, name)
+      }
+    }
+  },
+)
+
 // Node scripts standing in for an installer and what it starts. Each writes a
-// marker named after its PID and, unless G6_LOSE names its role, a start
-// record: the injected stand-in for Win32_ProcessStartTrace, which macOS and
-// Linux do not have. The parent is the process that started it (G6_PARENT),
-// as Windows reports it, even when that parent has already exited.
+// marker named after its PID with the parent that started it and its start
+// time and, unless G6_LOSE names its role, a start record: the injected
+// stand-in for Win32_ProcessStartTrace, which macOS and Linux do not have. The
+// parent is the process that started it (G6_PARENT), as Windows reports it,
+// even when that parent has already exited.
 function writeLineageScripts(dir) {
   const lib = `const fs=require('fs'),path=require('path'),cp=require('child_process');
-function recFor(id,parent,role){fs.writeFileSync(path.join(process.env.G6_DIR,id+'.proc'),'');
-if(process.env.G6_LOSE!==role)fs.appendFileSync(process.env.G6_START_LOG,JSON.stringify({Id:id,ParentId:parent,Name:role,Created:Date.now()})+'\\n')}
+function recFor(id,parent,role){const created=Date.now(),marker=path.join(process.env.G6_DIR,id+'.proc');
+fs.writeFileSync(marker+'.tmp',JSON.stringify({ParentId:parent,Created:created}));fs.renameSync(marker+'.tmp',marker);
+if(process.env.G6_LOSE!==role)fs.appendFileSync(process.env.G6_START_LOG,JSON.stringify({Id:id,ParentId:parent,Name:role,Created:created})+'\\n')}
 function rec(role){recFor(process.pid,Number(process.env.G6_PARENT||process.ppid),role)}
 function start(exe,args,opts={}){return cp.spawn(exe,args,{stdio:'ignore',windowsHide:true,env:{...process.env,G6_PARENT:String(process.pid)},...opts})}
 function script(name){return path.join(process.env.G6_DIR,name)}
@@ -673,32 +1067,69 @@ recFor(app.pid,process.pid,'app');note('app.pid',app.pid);start(process.execPath
   for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), lib + body)
 }
 
-// The machine, as far as the start records and the process listing go, is
-// this shell and the processes the test starts.
-const testRecorder = String.raw`
+// The machine, as far as the trace and the process listing go, is this shell
+// and the processes the test starts, each named by its PID and start time.
+// Exit records are emulated: a test process whose start was read is reported
+// ended once a listing no longer shows it.
+const testTrace = String.raw`
 $env:G6_DIR = $env:LINEAGE_DIR
 $env:G6_START_LOG = Join-Path $env:LINEAGE_DIR 'starts.jsonl'
 $null = New-Item -ItemType File -Force -Path $env:G6_START_LOG
-$testStarted = [datetime]::Now.AddSeconds(-1)
+$tolerance = [TimeSpan]::FromSeconds(3)
 $realParentMap = (Get-Item Function:\Get-ProcessParentMap).ScriptBlock
-function Get-ProcessParentMap {
-  $known = [System.Collections.Generic.HashSet[int]]::new()
-  $null = $known.Add($PID)
-  foreach ($marker in Get-ChildItem -LiteralPath $env:G6_DIR -Filter '*.proc') { $null = $known.Add([int]$marker.BaseName) }
-  & $realParentMap | Where-Object { $known.Contains($_.Id) }
+function Get-TestMarks {
+  foreach ($marker in Get-ChildItem -LiteralPath $env:G6_DIR -Filter '*.proc') {
+    $mark = Get-Content -Raw -LiteralPath $marker.FullName | ConvertFrom-Json
+    [pscustomobject]@{ Id = [int]$marker.BaseName; ParentId = [int]$mark.ParentId; Started = [datetime]::UnixEpoch.AddMilliseconds($mark.Created) }
+  }
 }
-$readState = @{ Lines = 0 }
-function New-TestRecorder {
-  New-ProcessStartRecorder -Read {
+# A test process keeps the parent that started it, as Windows reports it.
+function Get-ProcessParentMap {
+  $marks = @{}
+  foreach ($mark in Get-TestMarks) { $marks[$mark.Id] = $mark }
+  foreach ($listed in & $realParentMap) {
+    if ($listed.Id -eq $PID) { $listed; continue }
+    $mark = $marks[$listed.Id]
+    if ($mark -and (Test-SameProcess ([pscustomobject]@{ Id = $mark.Id; Started = $mark.Started }) $listed $tolerance)) {
+      [pscustomobject]@{ Id = $listed.Id; ParentId = $mark.ParentId; Started = $listed.Started }
+    }
+  }
+}
+$readState = @{ Lines = 0; Running = @{} }
+function New-TestTrace {
+  New-ProcessTrace -Read {
     $lines = [IO.File]::ReadAllText($env:G6_START_LOG).Split([char]10)
     for ($i = $readState.Lines; $i -lt $lines.Count - 1; $i++) {
       $start = $lines[$i] | ConvertFrom-Json
-      [pscustomobject]@{ Id = $start.Id; ParentId = $start.ParentId; Name = $start.Name; Created = [datetime]::UnixEpoch.AddMilliseconds($start.Created) }
+      $record = [pscustomobject]@{ Kind = 'start'; Id = [int]$start.Id; ParentId = [int]$start.ParentId; Name = $start.Name; Time = [datetime]::UnixEpoch.AddMilliseconds($start.Created) }
+      $readState.Running[$record.Id] = $record
+      $record
     }
     $readState.Lines = [Math]::Max($readState.Lines, $lines.Count - 1)
+    $listed = @{}
+    foreach ($process in & $realParentMap) { $listed[$process.Id] = $process }
+    $seen = [datetime]::UtcNow
+    foreach ($record in @($readState.Running.Values)) {
+      $process = $listed[$record.Id]
+      if (-not $process -or -not (Test-SameProcess ([pscustomobject]@{ Id = $process.Id; Started = $process.Started }) ([pscustomobject]@{ Id = $record.Id; Started = $record.Time }) $tolerance)) {
+        $readState.Running.Remove($record.Id)
+        [pscustomobject]@{ Kind = 'stop'; Id = $record.Id; ParentId = $record.ParentId; Name = $record.Name; Time = $seen }
+      }
+    }
   } -StartCanary { [System.Diagnostics.Process]::Start($env:NODE_EXE, (Join-Path $env:G6_DIR 'canary.cjs')) } -Close { }
 }
-function Test-Alive([int]$id) { [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
+# A test process by its marker: the same PID with another start time is not it.
+function Open-TestProcess([int]$id) {
+  $mark = @(Get-TestMarks | Where-Object { $_.Id -eq $id })
+  if ($mark.Count -ne 1) { throw "no marker of test process $id" }
+  Open-ListedProcess ([pscustomobject]@{ Id = $id; Started = $mark[0].Started }) $tolerance
+}
+function Test-Alive([int]$id) {
+  $proc = Open-TestProcess $id
+  if (-not $proc) { return $false }
+  $proc.Dispose()
+  return $true
+}
 function Read-Pid([string]$name) {
   $path = Join-Path $env:G6_DIR $name
   for ($i = 0; $i -lt 150 -and -not (Test-Path -LiteralPath $path); $i++) { Start-Sleep -Milliseconds 100 }
@@ -710,75 +1141,52 @@ function Start-Node([string[]]$arguments) {
   $null = $p.Handle
   $p
 }
-# Kills what the test started and still runs, never a recycled PID.
+# Kills what the test started and still runs, each only when it is the
+# process its marker names, never a process that took its PID.
 function Remove-TestProcesses {
-  foreach ($marker in Get-ChildItem -LiteralPath $env:G6_DIR -Filter '*.proc') {
-    $p = Get-Process -Id ([int]$marker.BaseName) -ErrorAction SilentlyContinue
-    if ($p -and $p.StartTime -ge $testStarted -and @($env:NODE_EXE, $env:G6_APP_EXE) -contains $p.Path) { $p.Kill($true) }
+  foreach ($mark in @(Get-TestMarks)) {
+    $proc = Open-TestProcess $mark.Id
+    if (-not $proc) { continue }
+    try { $proc.Kill() } finally { $proc.Dispose() }
   }
 }
 `
 
 test(
-  'start records rebuild a lineage: exited parents still link children, recycled PIDs do not, and lost or malformed records and a silent trace fail closed (P1)',
+  'the test cleanup kills a test process only when its PID and start time match its marker (P1)',
   needsPwsh,
   () => {
-    const out = runPs(
-      lineageFns,
-      String.raw`
-function Get-ProcessParentMap { [pscustomobject]@{ Id = 50; ParentId = 1; Started = [datetime]::UtcNow.AddHours(-1) } }
-$queue = [System.Collections.Generic.List[object]]::new()
-$recorder = New-ProcessStartRecorder -Read { $queue.ToArray(); $queue.Clear() } -StartCanary { } -Close { }
-$t0 = $recorder.Opened.AddSeconds(1)
-function Add-Start($id, $parent, $name, $seconds) {
-  $queue.Add([pscustomobject]@{ Id = $id; ParentId = $parent; Name = $name; Created = $t0.AddSeconds($seconds) })
-}
-Add-Start 100 50 'installer' 0
-Add-Start 200 100 'mid' 1
-Add-Start 400 200 'gc' 2
-# PID 200 is recycled by an unrelated process once the middle child exited.
-Add-Start 200 50 'unrelated' 10
-Add-Start 300 200 'unrelated-child' 11
-Add-Start 500 400 'great-grandchild' 12
-Read-ProcessStarts $recorder
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-cleanup-'))
+    try {
+      const out = runPs(
+        lineageFns,
+        testTrace +
+          String.raw`
 $cases = [ordered]@{}
-$root = Find-ProcessStart $recorder 100 $t0.AddMilliseconds(40)
-$cases.members = @(Get-ProcessLineage $recorder $root | ForEach-Object { "$($_.Id):$($_.Name)" })
-$cases.recycled = (Find-ProcessStart $recorder 200 $t0.AddSeconds(10.4)).Name
-$cases.original = (Find-ProcessStart $recorder 200 $t0.AddSeconds(1.2)).Name
-$cases.between = $null -eq (Find-ProcessStart $recorder 200 $t0.AddSeconds(6))
-# A process started after the root under a parent nobody recorded.
-Add-Start 600 999 'orphan' 13
-Read-ProcessStarts $recorder
-$cases.lost = $null
-try { $null = Get-ProcessLineage $recorder $root } catch { $cases.lost = $_.Exception.Message }
-$queue.Add([pscustomobject]@{ Id = 0; ParentId = 1; Name = 'bad'; Created = $t0 })
-$cases.malformed = $null
-try { Read-ProcessStarts $recorder } catch { $cases.malformed = $_.Exception.Message }
-$queue.Clear()
-$queue.Add([pscustomobject]@{ Id = 700; ParentId = 1; Name = 'no-time'; Created = $null })
-$cases.noTime = $null
-try { Read-ProcessStarts $recorder } catch { $cases.noTime = $_.Exception.Message }
-$queue.Clear()
-# A trace that never reports the canary cannot prove anything.
-$silent = New-ProcessStartRecorder -Read { } -StartCanary { [System.Diagnostics.Process]::Start($env:NODE_EXE, '-e 0') } -Close { }
-$cases.silent = $null
-try { Sync-ProcessStartRecorder $silent 500 } catch { $cases.silent = $_.Exception.Message }
-# Where Win32_ProcessStartTrace does not exist, the recorder refuses to start.
-$cases.noTrace = $null
-if (-not $IsWindows) { try { $null = Start-ProcessStartRecorder } catch { $cases.noTrace = $_.Exception.Message } }
-$cases | ConvertTo-Json -Compress -Depth 4
+$other = Start-Node @('-e', 'setTimeout(()=>{},30000)')
+try {
+  Start-Sleep -Milliseconds 300
+  $marker = Join-Path $env:G6_DIR "$($other.Id).proc"
+  $otherStarted = [DateTimeOffset]::new($other.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+  # A test process that held this PID ten seconds before it.
+  Set-Content -LiteralPath $marker -Value (@{ ParentId = $PID; Created = $otherStarted - 10000 } | ConvertTo-Json -Compress)
+  Remove-TestProcesses
+  $cases.recycledKilled = $other.WaitForExit(1000)
+  Set-Content -LiteralPath $marker -Value (@{ ParentId = $PID; Created = $otherStarted } | ConvertTo-Json -Compress)
+  Remove-TestProcesses
+  $cases.ownKilled = $other.WaitForExit(5000)
+} finally {
+  if (-not $other.HasExited) { $other.Kill() }
+}
+$cases | ConvertTo-Json -Compress
 `,
-    )
-    assert.deepEqual(out.members, ['100:installer', '200:mid', '400:gc', '500:great-grandchild'])
-    assert.equal(out.recycled, 'unrelated')
-    assert.equal(out.original, 'mid')
-    assert.equal(out.between, true)
-    assert.match(out.lost ?? '', /600 \(orphan\).*999.*start record was lost/)
-    assert.match(out.malformed ?? '', /malformed process start record/)
-    assert.match(out.noTime ?? '', /malformed process start record/)
-    assert.match(out.silent ?? '', /canary process \d+ within 500ms/)
-    if (process.platform !== 'win32') assert.match(out.noTrace ?? '', /needs Windows/)
+        { LINEAGE_DIR: dir },
+      )
+      assert.equal(out.recycledKilled, false, 'a process that took a test PID must not be killed')
+      assert.equal(out.ownKilled, true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   },
 )
 
@@ -791,11 +1199,11 @@ test(
     try {
       const out = runPs(
         lineageFns,
-        testRecorder +
+        testTrace +
           String.raw`
 $cases = [ordered]@{}
 try {
-  $recorder = New-TestRecorder
+  $trace = New-TestTrace
   $installerJs = Join-Path $env:G6_DIR 'installer.cjs'
 
   # Before the first look: nothing looks at the installer until the middle
@@ -805,10 +1213,10 @@ try {
   $mid = Read-Pid 'first.mid.pid'
   Wait-Gone $mid
   $midGoneFirst = -not (Test-Alive $mid)
-  $lineage = New-ProcessLineage $recorder $installer
+  $lineage = New-ProcessLineage $trace $installer
   $failure = $null
   $tracked = @()
-  try { $tracked = @(Stop-InstallerLineage $lineage 10000) } catch { $failure = $_.Exception.Message }
+  try { $tracked = @((Stop-InstallerLineage $lineage 10000).Processes) } catch { $failure = $_.Exception.Message }
   $cases.first = @{
     midGoneFirst = $midGoneFirst; failure = $failure; trackedGc = $tracked -contains $gc
     trackedMid = $tracked -contains $mid; gcAlive = (Test-Alive $gc); installerExited = $installer.HasExited
@@ -817,10 +1225,10 @@ try {
   # Between two looks 2 s apart: the middle child starts after 700 ms and
   # exits at once. Every look reads the records first, the successful one too.
   $installer = Start-Node @($installerJs, 'between', 'exit', '700')
-  $lineage = New-ProcessLineage $recorder $installer
+  $lineage = New-ProcessLineage $trace $installer
   $sequence = [System.Collections.Generic.List[string]]::new()
-  $innerRead = $recorder.Read
-  $recorder.Read = { $sequence.Add('read'); & $innerRead }.GetNewClosure()
+  $innerRead = $trace.Read
+  $trace.Read = { $sequence.Add('read'); & $innerRead }.GetNewClosure()
   $gcFile = Join-Path $env:G6_DIR 'between.gc.pid'
   $midFile = Join-Path $env:G6_DIR 'between.mid.pid'
   $ready = Wait-InstallerState $lineage 15000 2000 {
@@ -830,10 +1238,10 @@ try {
       [int](Get-Content -Raw -LiteralPath $gcFile)
     }
   }
-  $recorder.Read = $innerRead
+  $trace.Read = $innerRead
   $failure = $null
   $tracked = @()
-  try { $tracked = @(Stop-InstallerLineage $lineage 10000) } catch { $failure = $_.Exception.Message }
+  try { $tracked = @((Stop-InstallerLineage $lineage 10000).Processes) } catch { $failure = $_.Exception.Message }
   $cases.between = @{
     looks = @($sequence | Where-Object { $_ -eq 'look' }).Count; lastTwo = @($sequence)[-2..-1]
     failure = $failure; trackedGc = $tracked -contains $ready; gcAlive = (Test-Alive $ready)
@@ -846,35 +1254,33 @@ try {
   $gc = Read-Pid 'lostmid.gc.pid'
   Wait-Gone (Read-Pid 'lostmid.mid.pid')
   $failure = $null
-  try { $null = Stop-InstallerLineage (New-ProcessLineage $recorder $installer) 5000 } catch { $failure = $_.Exception.Message }
+  try { $null = Stop-InstallerLineage (New-ProcessLineage $trace $installer) 5000 } catch { $failure = $_.Exception.Message }
   $cases.lostMid = @{ failure = $failure }
   Remove-TestProcesses
 
-  # The grandchild's record is lost while it runs under a live member, and it
-  # started well before the barrier.
+  # The grandchild's record is lost while it runs under a live member.
   $env:G6_LOSE = 'gc'
   $installer = Start-Node @($installerJs, 'lostgc', 'stay')
   $env:G6_LOSE = $null
   $gc = Read-Pid 'lostgc.gc.pid'
-  Start-Sleep -Milliseconds 4500
   $failure = $null
-  try { $null = Stop-InstallerLineage (New-ProcessLineage $recorder $installer) 5000 } catch { $failure = $_.Exception.Message }
+  try { $null = Stop-InstallerLineage (New-ProcessLineage $trace $installer) 5000 } catch { $failure = $_.Exception.Message }
   $cases.lostGc = @{ failure = $failure; gc = $gc }
   Remove-TestProcesses
 
   # A root without its own record cannot be tracked.
   $bare = Start-Node @('-e', 'setTimeout(()=>{},60000)')
   $failure = $null
-  try { $null = Stop-InstallerLineage (New-ProcessLineage $recorder $bare) 3000 } catch { $failure = $_.Exception.Message }
+  try { $null = Stop-InstallerLineage (New-ProcessLineage $trace $bare) 3000 } catch { $failure = $_.Exception.Message }
   $cases.bareRoot = $failure
   $bare.Kill($true)
 
   # The wait ends with $null when the installer exits first or the deadline passes.
   $quick = Start-Node @('-e', 'process.exit(0)')
-  $cases.exited = Wait-InstallerState (New-ProcessLineage $recorder $quick) 15000 100 { $null }
+  $cases.exited = Wait-InstallerState (New-ProcessLineage $trace $quick) 15000 100 { $null }
   $slow = Start-Node @('-e', 'setTimeout(()=>{},60000)')
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  $cases.timedOut = Wait-InstallerState (New-ProcessLineage $recorder $slow) 600 100 { $null }
+  $cases.timedOut = Wait-InstallerState (New-ProcessLineage $trace $slow) 600 100 { $null }
   $cases.timeoutMs = $clock.ElapsedMilliseconds
   $slow.Kill($true)
 } finally {
@@ -904,15 +1310,66 @@ $cases | ConvertTo-Json -Compress -Depth 4
       assert.equal(out.between.trackedGc, true)
       assert.equal(out.between.gcAlive, false)
 
-      assert.match(out.lostMid.failure ?? '', /no start record.*start record was lost/)
+      assert.match(out.lostMid.failure ?? '', /which was not running then.*record was lost/)
       assert.match(
         out.lostGc.failure ?? '',
-        new RegExp(`process ${out.lostGc.gc},.*no start record`),
+        new RegExp(`process ${out.lostGc.gc},.*has no start record`),
       )
-      assert.match(out.bareRoot ?? '', /has no start record/)
+      assert.match(out.bareRoot ?? '', /has 0 matching start records/)
       assert.equal(out.exited, null)
       assert.equal(out.timedOut, null)
       assert.ok(out.timeoutMs < 600 + 5000, `deadline overrun: ${out.timeoutMs}ms`)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'kill-installer counts only an installer that was still running and ended by the kill; one that ended on its own fails (P1)',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-crash-'))
+    writeLineageScripts(dir)
+    try {
+      const out = runPs(
+        lineageFns,
+        testTrace +
+          String.raw`
+$cases = [ordered]@{}
+try {
+  $trace = New-TestTrace
+  $installer = Start-Node @((Join-Path $env:G6_DIR 'installer.cjs'), 'crash', 'stay')
+  $gc = Read-Pid 'crash.gc.pid'
+  $mid = Read-Pid 'crash.mid.pid'
+  $failure = $null
+  $tracked = @()
+  try { $tracked = @(Stop-InstallerAsCrash (New-ProcessLineage $trace $installer) 10000) } catch { $failure = $_.Exception.Message }
+  $cases.killed = @{
+    failure = $failure; tracked = ($tracked -contains $gc) -and ($tracked -contains $mid) -and ($tracked -contains $installer.Id)
+    gcAlive = (Test-Alive $gc); midAlive = (Test-Alive $mid)
+  }
+
+  # The installer ends on its own while the first barrier runs: nothing kills it.
+  $quick = Start-Node @((Join-Path $env:G6_DIR 'quick.cjs'))
+  $lineage = New-ProcessLineage $trace $quick
+  $innerCanary = $trace.StartCanary
+  $trace.StartCanary = { $null = $quick.WaitForExit(10000); & $innerCanary }.GetNewClosure()
+  $cases.ownExit = $null
+  try { $null = Stop-InstallerAsCrash $lineage 10000 } catch { $cases.ownExit = $_.Exception.Message }
+  $trace.StartCanary = $innerCanary
+} finally {
+  Remove-TestProcesses
+}
+$cases | ConvertTo-Json -Compress -Depth 4
+`,
+        { LINEAGE_DIR: dir },
+      )
+      assert.equal(out.killed.failure, null)
+      assert.equal(out.killed.tracked, true)
+      assert.equal(out.killed.gcAlive, false)
+      assert.equal(out.killed.midAlive, false)
+      assert.match(out.ownExit ?? '', /ended on its own \(exit code 4\) before it was killed/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -932,28 +1389,31 @@ test(
     try {
       const out = runPs(
         lineageFns,
-        testRecorder +
+        testTrace +
           String.raw`
 $cases = [ordered]@{}
 try {
-  $recorder = New-TestRecorder
+  $trace = New-TestTrace
   $installer = Start-Node @((Join-Path $env:G6_DIR 'installer-app.cjs'))
   $app = Read-Pid 'app.pid'
   $webview = Read-Pid 'webview.gc.pid'
   $stray = Read-Pid 'stray.gc.pid'
-  $lineage = New-ProcessLineage $recorder $installer
+  $lineage = New-ProcessLineage $trace $installer
   # The installer itself ends; what it started runs on.
   $installer.Kill()
   $null = $installer.WaitForExit(5000)
   $cases.stray = $null
   try { Wait-LineageEnded $lineage 1000 @($env:G6_APP_EXE) } catch { $cases.stray = $_.Exception.Message }
-  Stop-Process -Id $stray -Force
+  $strayProcess = Open-TestProcess $stray
+  $strayProcess.Kill()
+  $null = $strayProcess.WaitForExit(5000)
+  $strayProcess.Dispose()
   Wait-Gone $stray
   $cases.allowed = $null
   try { Wait-LineageEnded $lineage 1000 @($env:G6_APP_EXE) } catch { $cases.allowed = $_.Exception.Message }
   $cases.strict = $null
   try { Wait-LineageEnded $lineage 1000 } catch { $cases.strict = $_.Exception.Message }
-  $cases.tracked = @(Stop-InstallerLineage $lineage 10000)
+  $cases.tracked = @((Stop-InstallerLineage $lineage 10000).Processes)
   $cases.appAlive = Test-Alive $app
   $cases.webviewAlive = Test-Alive $webview
   $cases.ids = @{ app = $app; webview = $webview; stray = $stray }
@@ -988,24 +1448,24 @@ test(
     try {
       const out = runPs(
         [...lineageFns, 'Stop-ProcessTree'],
-        testRecorder +
+        testTrace +
           String.raw`
 $cases = [ordered]@{}
 try {
-  $recorder = New-TestRecorder
+  $trace = New-TestTrace
   $installer = Start-Node @((Join-Path $env:G6_DIR 'installer.cjs'), 'slow', 'stay')
   $gc = Read-Pid 'slow.gc.pid'
   $mid = Read-Pid 'slow.mid.pid'
   $ticks = [System.Collections.Generic.List[int]]::new()
   $cases.failure = $null
-  try { Wait-InstallerExit (New-ProcessLineage $recorder $installer) 1500 'the installer' { $ticks.Add(1) } } catch { $cases.failure = $_.Exception.Message }
+  try { Wait-InstallerExit (New-ProcessLineage $trace $installer) 1500 'the installer' { $ticks.Add(1) } } catch { $cases.failure = $_.Exception.Message }
   $cases.installerExited = $installer.HasExited
   $cases.midAlive = Test-Alive $mid
   $cases.gcAlive = Test-Alive $gc
   $cases.ticks = $ticks.Count
 
   $quick = Start-Node @((Join-Path $env:G6_DIR 'quick.cjs'))
-  Wait-InstallerExit (New-ProcessLineage $recorder $quick) 30000 'the quick installer' $null
+  Wait-InstallerExit (New-ProcessLineage $trace $quick) 30000 'the quick installer' $null
   $cases.quickExit = $quick.ExitCode
 } finally {
   Remove-TestProcesses
@@ -1038,26 +1498,29 @@ $cases | ConvertTo-Json -Compress
   },
 )
 
-test('the run records process starts before the installer can start and passes only after every installer lineage ended (P1)', () => {
-  const recorderStarted = winDesktop.indexOf('$processStarts = Start-ProcessStartRecorder')
+test('the run traces processes before the installer can start, finds the installer by start time, kills it as a crash, and passes only after every installer lineage ended (P1)', () => {
+  const traceStarted = winDesktop.indexOf('$processTrace = Start-ProcessTrace')
   const updateTriggered = winDesktop.indexOf(
     "& node (Join-Path $here 'probe.mjs') update --port $Port --version $ToVersion",
   )
-  assert.ok(recorderStarted > 0 && recorderStarted < winDesktop.indexOf('$installersBefore = '))
-  assert.ok(recorderStarted < updateTriggered)
+  const searchFrom = winDesktop.indexOf('$installerSearchFrom = [datetime]::UtcNow')
+  assert.ok(traceStarted > 0 && traceStarted < searchFrom && searchFrom < updateTriggered)
+  assert.match(winDesktop, /StartTime\.ToUniversalTime\(\) -ge \$installerSearchFrom/)
+  assert.doesNotMatch(winDesktop, /installersBefore/)
   const start = winDesktop.slice(
-    winDesktop.indexOf('function Start-ProcessStartRecorder'),
-    winDesktop.indexOf('function Close-ProcessStartRecorder'),
+    winDesktop.indexOf('function Start-ProcessTrace'),
+    winDesktop.indexOf('function Close-ProcessTrace'),
   )
   assert.match(start, /IsAdmin/)
   assert.match(start, /Register-CimIndicationEvent\s+-ClassName\s+Win32_ProcessStartTrace\b/)
+  assert.match(start, /Register-CimIndicationEvent\s+-ClassName\s+Win32_ProcessStopTrace\b/)
 
   const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
   const killBody = winDesktop.slice(
     killStart,
     winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart),
   )
-  const kill = killBody.indexOf('Stop-InstallerLineage $installerLineage')
+  const kill = killBody.indexOf('Stop-InstallerAsCrash $installerLineage')
   assert.ok(kill > 0 && kill < killBody.indexOf("Step 'installer-killed'"))
   assert.doesNotMatch(winDesktop, /New-ProcessTree\s+\$installer\b/)
   assert.doesNotMatch(winDesktop, /Stop-ProcessTree(Status)?\s+\$installer/)
