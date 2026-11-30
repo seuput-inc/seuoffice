@@ -317,6 +317,34 @@ function New-ProcessTrace([scriptblock]$Read, [scriptblock]$StartCanary, [script
   return $trace
 }
 
+# Takes every queued event of the given sources out of a PowerShell event
+# queue ($ExecutionContext.Events.ReceivedEvents) in one step, under the
+# queue's own lock, and returns them in arrival order; events of other sources
+# stay queued. Events are taken by position, never by EventIdentifier:
+# PowerShell numbers events without a lock (PSEventManager.GetNextEventId),
+# so two events raised at once on different threads can share an identifier,
+# and Remove-Event -EventIdentifier then removes both, the one not read yet
+# included (and fails on the second removal: run 46421341090).
+function Receive-QueuedEvents($queue, [string[]]$SourceIdentifiers) {
+  $taken = [System.Collections.Generic.List[object]]::new()
+  [System.Threading.Monitor]::Enter($queue.SyncRoot)
+  try {
+    $i = 0
+    while ($i -lt $queue.Count) {
+      $queued = $queue[$i]
+      if ($SourceIdentifiers -ccontains $queued.SourceIdentifier) {
+        $taken.Add($queued)
+        $queue.RemoveAt($i)
+      } else {
+        $i++
+      }
+    }
+  } finally {
+    [System.Threading.Monitor]::Exit($queue.SyncRoot)
+  }
+  return $taken.ToArray()
+}
+
 # The trace on Windows: Win32_ProcessStartTrace and Win32_ProcessStopTrace,
 # the kernel's process start and exit events, which also report processes
 # that live for a moment. It needs an administrator; without one, or when a
@@ -331,12 +359,15 @@ function Start-ProcessTrace {
   try {
     $null = Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier $sources.start -ErrorAction Stop
     $null = Register-CimIndicationEvent -ClassName Win32_ProcessStopTrace -SourceIdentifier $sources.stop -ErrorAction Stop
+    # Closures do not see this script's functions, so they hold the drain.
+    $receive = ${function:Receive-QueuedEvents}
+    $queue = $ExecutionContext.Events.ReceivedEvents
+    $names = @($sources.start, $sources.stop)
     $read = {
-      foreach ($event in @(Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier })) {
-        $trace = $event.SourceEventArgs.NewEvent
-        Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction Stop
+      foreach ($queued in @(& $receive $queue $names)) {
+        $trace = $queued.SourceEventArgs.NewEvent
         [pscustomobject]@{
-          Kind = if ($event.SourceIdentifier -eq $sources.start) { 'start' } else { 'stop' }
+          Kind = if ($queued.SourceIdentifier -eq $sources.start) { 'start' } else { 'stop' }
           Id = $trace.ProcessID; ParentId = $trace.ParentProcessID; Name = $trace.ProcessName
           Time = if ($null -ne $trace.TIME_CREATED) { [datetime]::FromFileTimeUtc([long]$trace.TIME_CREATED) } else { $null }
         }
@@ -353,7 +384,8 @@ function Start-ProcessTrace {
       foreach ($name in $sources.Values) {
         try { Unregister-Event -SourceIdentifier $name -ErrorAction Stop } catch { $errors.Add($_.Exception.Message) }
       }
-      Get-Event | Where-Object { $sources.Values -contains $_.SourceIdentifier } | Remove-Event
+      # After unregistering, so the drain takes what the subscriptions left queued.
+      try { $null = & $receive $queue $names } catch { $errors.Add($_.Exception.Message) }
       if ($errors.Count -gt 0) { throw ($errors -join '; ') }
     }.GetNewClosure()
     # Real-time trace buffers are flushed about once a second, so records
@@ -637,18 +669,23 @@ function Format-LineageProcesses($processes) {
 }
 
 # Kills every process of the lineage, each only after it is opened as the
-# very process listed. Returns the PIDs of the lineage's processes and the
-# processes it killed, once a listing checked by a barrier finds none of them
-# running; whatever still runs at the deadline is named in the error, with
-# any kill errors.
+# very process listed. Returns the PIDs of the lineage's processes, the
+# processes running at the first look and the processes it killed, once a
+# listing checked by a barrier finds none of them running; whatever still
+# runs at the deadline is named in the error, with any kill errors.
 function Stop-InstallerLineage($lineage, [int]$timeoutMs = 15000) {
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   $killErrors = [System.Collections.Generic.List[string]]::new()
   $killed = [System.Collections.Generic.List[object]]::new()
+  $running = $null
   while ($true) {
     $state = Get-LineageSurvivors $lineage
+    if ($null -eq $running) { $running = @($state.Survivors) }
     if ($state.Survivors.Count -eq 0) {
-      return @{ Processes = @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique); Killed = $killed.ToArray() }
+      return @{
+        Processes = @($state.Members | ForEach-Object { $_.Id } | Sort-Object -Unique)
+        Running = $running; Killed = $killed.ToArray()
+      }
     }
     if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
       $detail = if ($killErrors.Count -gt 0) { " (kill errors: $($killErrors -join '; '))" } else { '' }
@@ -677,11 +714,14 @@ function Stop-InstallerLineage($lineage, [int]$timeoutMs = 15000) {
 }
 
 # Kills a lineage on a failure path and describes the outcome for the failure
-# message, so the original failure is still the one reported.
+# message, so the original failure is still the one reported. The processes
+# running before the kill are named: on a timeout they are what the installer
+# waited on.
 function Stop-InstallerLineageStatus($lineage) {
   try {
-    $null = Stop-InstallerLineage $lineage
-    return 'installer processes killed'
+    $stopped = Stop-InstallerLineage $lineage
+    if ($stopped.Running.Count -eq 0) { return 'installer processes killed: none was running' }
+    return "installer processes killed: $(Format-LineageProcesses $stopped.Running)"
   } catch {
     return "installer process kill failed: $($_.Exception.Message)"
   }
@@ -1690,7 +1730,16 @@ process.exit(1)
   }
   Step 'installer-processes-ended' @{ lineages = @($trackedLineages | ForEach-Object { $_.Label }) }
   $result.passed = $true
+} catch {
+  # An error thrown outside Fail is the run's failure too: recorded here, a
+  # cleanup error below cannot take its place (run 46421341090).
+  if (-not $script:result.Contains('failure') -or -not $script:result.failure) {
+    $script:result.failure = $_.Exception.Message
+  }
+  throw
 } finally {
+  # The run's own failure leads any cleanup error raised below.
+  $failurePrefix = if ($script:result.Contains('failure') -and $script:result.failure) { "$($script:result.failure); " } else { '' }
   $cleanupErrors = [System.Collections.Generic.List[string]]::new()
   try {
     RestoreIfeo
@@ -1767,6 +1816,6 @@ process.exit(1)
     $cleanupErrors.Add("SaveResult: failed to save result.json: $($_.Exception.Message)")
   }
   if ($cleanupErrors.Count -gt 0) {
-    throw "cleanup failed: $($cleanupErrors -join '; ')"
+    throw "${failurePrefix}cleanup failed: $($cleanupErrors -join '; ')"
   }
 }
