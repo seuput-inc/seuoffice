@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::harness::{Ctx, Direct, app_url, destroy, open_direct, scheme_url, wait_done};
+use super::harness::{Ctx, Direct, app_url, destroy_and_wait, open_direct, scheme_url, wait_done};
 use super::log::record;
 use super::schemes::STANDINS;
 use crate::app_scheme;
@@ -68,7 +68,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         if !done {
             missing.push(name.clone());
         }
-        destroy(ctx, &label);
+        destroy_and_wait(ctx, &opened);
         std::thread::sleep(Duration::from_millis(500));
     }
     if missing.is_empty() {

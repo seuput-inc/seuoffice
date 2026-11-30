@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tauri::Manager;
 
 use super::harness::{
-    Ctx, Direct, Opened, app_url, destroy, eval, open_direct, page_of, platform, record_op,
-    wait_done, wait_load,
+    Ctx, Direct, Opened, app_url, destroy_and_wait, eval, open_direct, page_of, platform,
+    record_op, wait_done, wait_load,
 };
 use super::log::{self, record};
 use crate::native::{
@@ -163,7 +163,7 @@ const CORNER: Rect = Rect {
 
 fn evaluate_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-main";
-    open_page(ctx, label, "po-engine.html", true, None)?;
+    let opened = open_page(ctx, label, "po-engine.html", true, None)?;
     evaluate(ctx, label, "eval.sync", "1 + 1");
     evaluate(
         ctx,
@@ -242,13 +242,13 @@ fn evaluate_suite(ctx: &Ctx) -> Result<(), String> {
             ..CaptureSpec::default()
         },
     );
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
 fn hidden_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-hidden";
-    open_page(ctx, label, "po-engine.html", false, None)?;
+    let opened = open_page(ctx, label, "po-engine.html", false, None)?;
     evaluate(
         ctx,
         label,
@@ -273,13 +273,13 @@ fn hidden_suite(ctx: &Ctx) -> Result<(), String> {
             ..CaptureSpec::default()
         },
     );
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
 fn viewport_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-viewport";
-    open_page(ctx, label, "po-engine.html", false, None)?;
+    let opened = open_page(ctx, label, "po-engine.html", false, None)?;
     with_page(ctx, label, "viewport.set", |page| {
         unit(page.blocking(Duration::from_secs(30), |done| {
             page.set_viewport(
@@ -308,24 +308,24 @@ fn viewport_suite(ctx: &Ctx) -> Result<(), String> {
             ..CaptureSpec::default()
         },
     );
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
 fn scripts_off_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-nojs";
     let policy = RequestPolicy::allow_all().with_javascript(false);
-    open_page(ctx, label, "po-engine.html", false, Some(policy))?;
+    let opened = open_page(ctx, label, "po-engine.html", false, Some(policy))?;
     // the page's own script sets this flag; it must not have run
     evaluate(ctx, label, "nojs.flag", "typeof window.__probeLoaded");
     evaluate(ctx, label, "nojs.sync", "1 + 1");
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
 fn csp_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-csp";
-    open_page(ctx, label, "po-csp.html", false, None)?;
+    let opened = open_page(ctx, label, "po-csp.html", false, None)?;
     with_page(ctx, label, "csp.run_script", |page| {
         unit(page.blocking(Duration::from_secs(30), |done| {
             page.run_script("window.__csp = 1;", None, done)
@@ -333,7 +333,7 @@ fn csp_suite(ctx: &Ctx) -> Result<(), String> {
     });
     evaluate(ctx, label, "csp.read", "window.__csp");
     evaluate(ctx, label, "csp.sync", "1 + 1");
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
@@ -354,7 +354,7 @@ fn wait_quiet(ctx: &Ctx, label: &str, name: &str, quiet_ms: u32) {
 
 fn quiet_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-quiet";
-    open_page(ctx, label, "po-quiet.html", false, None)?;
+    let opened = open_page(ctx, label, "po-quiet.html", false, None)?;
     wait_quiet(ctx, label, "quiet.idle", 300);
     // a request already in flight when the call is made
     evaluate(
@@ -374,7 +374,7 @@ fn quiet_suite(ctx: &Ctx) -> Result<(), String> {
     );
     wait_quiet(ctx, label, "quiet.after", 300);
     std::thread::sleep(Duration::from_millis(500));
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
@@ -397,7 +397,7 @@ fn key(ctx: &Ctx, label: &str, name: &str, key: &str, code: &str) {
 
 fn input_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-input";
-    open_page(ctx, label, "po-input.html", true, None)?;
+    let opened = open_page(ctx, label, "po-input.html", true, None)?;
     let focus = "(() => { const t = document.getElementById('t'); t.focus(); t.setSelectionRange(0, 0); return document.activeElement.id })()";
     let value = "document.getElementById('t').value";
     evaluate(ctx, label, "input.focus", focus);
@@ -449,13 +449,13 @@ fn input_suite(ctx: &Ctx) -> Result<(), String> {
         "input.key.space.read",
         "[document.getElementById('ce').textContent, navigator.userActivation ? navigator.userActivation.isActive : null, window.__keys.slice(-1)]",
     );
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }
 
 fn init_script_suite(ctx: &Ctx) -> Result<(), String> {
     let label = "probe-po-init";
-    open_page(ctx, label, "blank.html", false, None)?;
+    let opened = open_page(ctx, label, "blank.html", false, None)?;
     with_page(ctx, label, "init.add", |page| {
         unit(page.blocking(Duration::from_secs(30), |done| {
             page.add_init_script("window.__initMarker = 42;", done)
@@ -477,6 +477,6 @@ fn init_script_suite(ctx: &Ctx) -> Result<(), String> {
         navigated.map(|()| Value::Null),
     );
     wait_done(label, from, 20);
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }

@@ -17,7 +17,8 @@ use serde_json::json;
 use tauri::Manager;
 
 use super::harness::{
-    Ctx, Direct, Opened, app_url, destroy, open_direct, record_op, scheme_url, wait_done, wait_load,
+    Ctx, Direct, Opened, app_url, destroy_and_wait, open_direct, record_op, scheme_url, wait_done,
+    wait_load,
 };
 use super::log::{self, record};
 use crate::native::{Blocks, RequestPolicy};
@@ -215,7 +216,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         &app_url("shell", "p7-frame.html"),
         2000,
     );
-    destroy(ctx, label);
+    destroy_and_wait(ctx, &opened);
 
     // a main-frame navigation the policy refuses
     let refuse = "probe-p7-refuse";
@@ -239,7 +240,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         &app_url("shell", "refused-target.html"),
         1500,
     );
-    destroy(ctx, refuse);
+    destroy_and_wait(ctx, &opened);
 
     // sub-resources over http: allowed by one policy, refused by the other
     for (tag, policy) in [
@@ -262,13 +263,13 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             &format!("{}?port={port}&tag={tag}", app_url("shell", "p7-net.html")),
         );
         spec.policy = Some(policy);
-        open_direct(ctx, spec)?;
+        let opened = open_direct(ctx, spec)?;
         record(
             "rust",
             "p7.net",
             json!({ "tag": tag, "page_done": wait_done(&net, from, 25) }),
         );
-        destroy(ctx, &net);
+        destroy_and_wait(ctx, &opened);
     }
 
     // a request to a shell scheme the policy refuses
@@ -278,13 +279,13 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     spec.policy = Some(RequestPolicy::new(|request| {
         !request.url.contains("html-asset")
     }));
-    open_direct(ctx, spec)?;
+    let opened = open_direct(ctx, spec)?;
     record(
         "rust",
         "p7.scheme",
         json!({ "page_done": wait_done(scheme, from, 25) }),
     );
     std::thread::sleep(Duration::from_millis(1000));
-    destroy(ctx, scheme);
+    destroy_and_wait(ctx, &opened);
     Ok(())
 }

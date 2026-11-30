@@ -291,6 +291,20 @@ pub fn destroy(ctx: &Ctx, label: &str) {
     });
 }
 
+/// Destroy `opened` and wait for its `Retired` event (`WindowEvent::Destroyed`) to drain.
+/// On macOS, tao identifies windows by the raw `NSWindow` pointer; building a new window before
+/// the previous window's queued `Destroyed` event is dispatched can reuse the same address in
+/// `tauri-runtime-wry`'s `window_id_map`, causing the stale `Destroyed` event to retire the
+/// newly built window before its policy rules or initial navigation complete.
+pub fn destroy_and_wait(ctx: &Ctx, opened: &Opened) {
+    destroy(ctx, &opened.label);
+    let _ = wait_retired(&opened.timeline, Duration::from_secs(5));
+}
+
+fn wait_retired(timeline: &Timeline, timeout: Duration) -> bool {
+    timeline.wait_kind("Retired", 0, timeout)
+}
+
 /// The page operations of the webview behind `label`.
 pub fn page_of(ctx: &Ctx, label: &str) -> Result<PageOps, String> {
     ctx.app
@@ -340,4 +354,24 @@ pub fn keep<T: Send + 'static>(store: &Mutex<Vec<T>>, value: T) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .push(value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_retired_waits_for_async_retirement_before_next_window() {
+        let timeline = Arc::new(Timeline::default());
+        let writer = timeline.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            writer.push("Retired", json!({ "outcome": "Retired" }));
+        });
+        assert!(wait_retired(&timeline, Duration::from_secs(2)));
+        handle.join().unwrap();
+
+        let empty = Timeline::default();
+        assert!(!wait_retired(&empty, Duration::from_millis(20)));
+    }
 }
