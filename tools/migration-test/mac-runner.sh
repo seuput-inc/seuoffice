@@ -33,8 +33,12 @@ from=$1 to_zip=$2 to_version=$3 out=$4 next_zip=$5 next_version=$6
 to_receipt=${7:-} next_receipt=${8:-}
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "Migration requires a GitHub-hosted runner and RUNNER_TEMP" >&2; exit 1; }
 default_ud="$HOME/Library/Application Support/seuoffice"
+default_webkit="$HOME/Library/WebKit/com.seuput.seuoffice"
 ud="$default_ud"
-export SEUOFFICE_USER_DATA="$ud"
+# Keep SEUOFFICE_USER_DATA unset for default-profile runs so Tauri uses the
+# default WKWebView data store (~/Library/WebKit/com.seuput.seuoffice/WebsiteData/Default)
+# that g6-profile.mjs verifies, rather than a named per-env identifier store.
+unset SEUOFFICE_USER_DATA
 here=$(cd "$(dirname "$0")" && pwd)
 app=/Applications/SeuOffice.app
 bundle_id=com.seuput.seuoffice
@@ -47,25 +51,35 @@ mkdir -p "$out" "$work_dir/from"
 [ -z "$to_receipt" ] || cp "$to_receipt" "$out/to-receipt.json"
 [ -z "$next_receipt" ] || cp "$next_receipt" "$out/next-receipt.json"
 result() { printf '%s\n' "$1" >>"$out/result.txt"; echo "== $1"; }
-if ! node - "$default_ud" <<'NODE'
+assert_default_paths_absent() {
+  if ! node - "$default_ud" "$default_webkit" <<'NODE'
 const fs = require('node:fs')
 const path = require('node:path')
-const target = process.argv[2]
-const parent = path.dirname(target)
-if (!path.isAbsolute(target) || fs.realpathSync(parent) !== parent) throw new Error('ambiguous default profile parent')
-fs.readdirSync(parent)
-try {
-  fs.lstatSync(target)
-  throw new Error('default SeuOffice profile already exists')
-} catch (error) {
-  if (error.code !== 'ENOENT') throw error
+const targets = process.argv.slice(2)
+for (let i = 0; i < targets.length; i++) {
+  const target = targets[i]
+  const parent = path.dirname(target)
+  if (!path.isAbsolute(target)) throw new Error(`non-absolute default path: ${target}`)
+  if (i === 0 || fs.existsSync(parent)) {
+    if (fs.realpathSync(parent) !== parent) throw new Error(`ambiguous default parent: ${parent}`)
+    fs.readdirSync(parent)
+  }
+  try {
+    fs.lstatSync(target)
+    throw new Error(`default SeuOffice path already exists: ${target}`)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
 }
 NODE
-then
-  result "BLOCKED: cannot prove the default profile absent"
-  exit 1
-fi
+  then
+    result "BLOCKED: cannot prove the default profile and WebKit store absent"
+    exit 1
+  fi
+}
+assert_default_paths_absent
 result "ephemeral runner default profile: $default_ud; initially absent"
+result "ephemeral runner default WebKit store: $default_webkit; initially absent"
 if [ -e "$app" ] || [ -L "$app" ]; then
   result "BLOCKED: $app already exists"
   exit 1
@@ -82,31 +96,43 @@ probe() { node "$here/probe.mjs" "$@" --port "$port"; }
 secrets_dir="$RUNNER_TEMP/g6-secrets-$$"
 keychain_pw_file="$secrets_dir/g6-keychain.pw"
 proxy_ca=
+proxy_ca_cn="SeuOffice Migration Runner CA"
+proxy_ca_sha1=
 proxy_cert=
 proxy_key=
 proxy_ca_installed=false
 proxy_active=false
+cleanup_failed=
 
 ensure_secrets_dir() {
   (umask 077; mkdir -p "$secrets_dir" && chmod 700 "$secrets_dir")
 }
 
-# macOS has no GNU timeout; enforce a hard wall-clock limit so EXIT cleanup and
-# authorization-sensitive commands (security, osascript, sudo) can never stall a
-# job until GitHub Actions' 60-minute timeout (run 46357919847).
+# macOS has no GNU timeout; enforce a hard wall-clock limit over a detached
+# process group so EXIT cleanup and authorization-sensitive commands (security,
+# osascript, sudo) and their entire child tree can never stall a job until
+# GitHub Actions' 60-minute timeout (run 46357919847).
 run_with_timeout() {
   local seconds=$1; shift
   node -e '
     const { spawn } = require("node:child_process")
     const ms = Math.max(1, Number(process.argv[1]) * 1000)
     const [cmd, ...args] = process.argv.slice(2)
-    const child = spawn(cmd, args, { stdio: "inherit" })
+    const child = spawn(cmd, args, { stdio: "inherit", detached: true })
     let timedOut = false
+    const killTree = (sig) => {
+      if (child.pid) {
+        try { process.kill(-child.pid, sig) } catch {}
+      }
+      try { child.kill(sig) } catch {}
+    }
+    process.on("SIGTERM", () => killTree("SIGTERM"))
+    process.on("SIGINT", () => killTree("SIGINT"))
     const timer = setTimeout(() => {
       timedOut = true
-      try { child.kill("SIGTERM") } catch {}
+      killTree("SIGTERM")
       setTimeout(() => {
-        try { child.kill("SIGKILL") } catch {}
+        killTree("SIGKILL")
         process.exit(124)
       }, 1000).unref()
     }, ms)
@@ -118,7 +144,10 @@ run_with_timeout() {
     })
     child.on("exit", (code, signal) => {
       clearTimeout(timer)
-      if (timedOut) process.exit(124)
+      if (timedOut) {
+        killTree("SIGKILL")
+        process.exit(124)
+      }
       process.exit(code ?? (signal ? 128 : 1))
     })
   ' "$seconds" "$@"
@@ -133,35 +162,111 @@ setup_proxy_tls() {
   proxy_cert="$tls_dir/server.pem"
   proxy_key="$tls_dir/server.key"
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-    -subj '/CN=SeuOffice Migration Runner CA' \
+    -subj "/CN=$proxy_ca_cn" \
     -keyout "$tls_dir/ca.key" -out "$proxy_ca" >/dev/null 2>&1
+  proxy_ca_sha1=$(openssl x509 -in "$proxy_ca" -noout -fingerprint -sha1 \
+    | sed 's/^.*=//; s/://g' | tr '[:lower:]' '[:upper:]')
+  if [ -z "$proxy_ca_sha1" ]; then
+    result "FAILED: could not compute temporary proxy CA SHA-1 fingerprint"
+    return 1
+  fi
   printf 'subjectAltName=DNS:github.com,DNS:api.github.com\n' >"$tls_dir/server.ext"
   openssl req -newkey rsa:2048 -nodes \
     -subj '/CN=github.com' \
     -keyout "$proxy_key" -out "$tls_dir/server.csr" >/dev/null 2>&1
   openssl x509 -req -in "$tls_dir/server.csr" -CA "$proxy_ca" -CAkey "$tls_dir/ca.key" \
     -CAcreateserial -days 1 -extfile "$tls_dir/server.ext" -out "$proxy_cert" >/dev/null 2>&1
-  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$proxy_ca"
+  local timeout=${SETUP_PROXY_TLS_TIMEOUT:-30}
+  local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
+  # Mark installed before invoking sudo so EXIT always attempts removal and
+  # verifies absence even if add-trusted-cert partially wrote before timing out.
   proxy_ca_installed=true
+  if ! run_with_timeout "$timeout" sudo -n /bin/sh -c '
+    security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$1" >/dev/null 2>&1 </dev/null &
+    pid=$!
+    (sleep "$2"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
+    watcher=$!
+    wait "$pid"
+    rc=$?
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    exit "$rc"
+  ' _ "$proxy_ca" "$inner_timeout" </dev/null; then
+    result "FAILED: timed out or failed installing temporary proxy CA ($proxy_ca_cn / $proxy_ca_sha1)"
+    return 1
+  fi
+}
+
+# Returns 0 if the owned temporary CA (by SHA-1 or CN) is still present in
+# System.keychain or admin trust settings, or if verification itself fails;
+# returns 1 only when absence is explicitly confirmed.
+proxy_ca_present() {
+  local cert_out trust_out cert_rc=0 trust_rc=0
+  cert_out=$(run_with_timeout 10 security find-certificate -a -Z -c "$proxy_ca_cn" /Library/Keychains/System.keychain 2>/dev/null </dev/null) || cert_rc=$?
+  if [ "$cert_rc" -ne 0 ] && [ "$cert_rc" -ne 44 ]; then
+    return 0
+  fi
+  if [ -n "${proxy_ca_sha1:-}" ] && printf '%s\n' "$cert_out" | tr '[:lower:]' '[:upper:]' | grep -qF "$proxy_ca_sha1"; then
+    return 0
+  fi
+  if [ -n "${proxy_ca_cn:-}" ] && printf '%s\n' "$cert_out" | grep -qF "$proxy_ca_cn"; then
+    return 0
+  fi
+  trust_out=$(run_with_timeout 10 security dump-trust-settings -d 2>&1 </dev/null) || trust_rc=$?
+  if [ "$trust_rc" -ne 0 ]; then
+    if printf '%s\n' "$trust_out" | grep -qF "No Trust Settings were found"; then
+      return 1
+    fi
+    return 0
+  fi
+  if [ -n "${proxy_ca_cn:-}" ] && printf '%s\n' "$trust_out" | grep -qF "$proxy_ca_cn"; then
+    return 0
+  fi
+  if [ -n "${proxy_ca_sha1:-}" ] && printf '%s\n' "$trust_out" | tr '[:lower:]' '[:upper:]' | grep -qF "$proxy_ca_sha1"; then
+    return 0
+  fi
+  return 1
 }
 
 cleanup_proxy_tls() {
-  if [ "$proxy_ca_installed" = true ] && [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
-    local timeout=${CLEANUP_PROXY_TLS_TIMEOUT:-15}
-    local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
+  if [ "$proxy_ca_installed" != true ]; then return 0; fi
+  local timeout=${CLEANUP_PROXY_TLS_TIMEOUT:-15}
+  local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
+  local remove_rc=0
+  if [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
     # Bound removal both inside sudo (root can kill a wedged security child) and
     # outside via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
     run_with_timeout "$timeout" sudo -n /bin/sh -c '
-      security remove-trusted-cert -d "$1" >/dev/null 2>&1 </dev/null &
+      ca_file=$1 ca_sha1=$2 inner=$3
+      (
+        rc=0
+        security remove-trusted-cert -d "$ca_file" >/dev/null 2>&1 </dev/null || rc=$?
+        if [ -n "$ca_sha1" ]; then
+          security delete-certificate -Z "$ca_sha1" /Library/Keychains/System.keychain >/dev/null 2>&1 </dev/null || true
+        fi
+        exit "$rc"
+      ) &
       pid=$!
-      (sleep "$2"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
+      (sleep "$inner"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
       watcher=$!
-      wait "$pid" 2>/dev/null || true
+      wait "$pid"
+      rc=$?
       kill "$watcher" 2>/dev/null || true
       wait "$watcher" 2>/dev/null || true
-    ' _ "$proxy_ca" "$inner_timeout" >/dev/null 2>&1 </dev/null || true
-    proxy_ca_installed=false
+      exit "$rc"
+    ' _ "$proxy_ca" "${proxy_ca_sha1:-}" "$inner_timeout" >/dev/null 2>&1 </dev/null || remove_rc=$?
+  else
+    remove_rc=1
   fi
+  if [ "$remove_rc" -ne 0 ] || proxy_ca_present; then
+    cleanup_failed="${cleanup_failed:+${cleanup_failed}; }temporary proxy CA cleanup failed or CA still present ($proxy_ca_cn / ${proxy_ca_sha1:-unknown})"
+    if declare -F result >/dev/null 2>&1; then
+      result "FAILED: temporary proxy CA cleanup failed or CA still present ($proxy_ca_cn / ${proxy_ca_sha1:-unknown})"
+    fi
+    return 1
+  fi
+  proxy_ca_installed=false
+  return 0
 }
 
 cleanup_secrets() {
@@ -236,9 +341,27 @@ verify_channel_yml() {
   fi
 }
 
+assert_default_profile_env() {
+  if [ "$unmodified_mode" = true ]; then
+    if [ "$ud" != "$default_ud" ]; then
+      result "FAILED: unmodified candidate must use default profile ($default_ud), got $ud"
+      exit 1
+    fi
+    if [ -n "${SEUOFFICE_USER_DATA:-}" ]; then
+      result "FAILED: SEUOFFICE_USER_DATA must be unset for unmodified candidate so Tauri uses the default WKWebView store"
+      exit 1
+    fi
+  fi
+}
+
 start_app() {
+  assert_default_profile_env
+  local -a env_cmd=(env)
+  if [ "$ud" = "$default_ud" ]; then
+    env_cmd+=(-u SEUOFFICE_USER_DATA)
+  fi
   if [ "$unmodified_mode" = true ] && [ "$proxy_active" = true ]; then
-    HTTPS_PROXY=http://127.0.0.1:8765 https_proxy=http://127.0.0.1:8765 \
+    "${env_cmd[@]}" HTTPS_PROXY=http://127.0.0.1:8765 https_proxy=http://127.0.0.1:8765 \
       HTTP_PROXY=http://127.0.0.1:8765 http_proxy=http://127.0.0.1:8765 \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       NODE_EXTRA_CA_CERTS="$proxy_ca" \
@@ -246,22 +369,27 @@ start_app() {
       --proxy-server=http://127.0.0.1:8765 "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   else
-    "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain "$@" >>"$out/app.log" 2>&1 </dev/null &
+    "${env_cmd[@]}" "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   fi
 }
 
 # Launch the updated app (Tauri WKWebView) without Chromium CDP flags.
 start_candidate_app() {
+  assert_default_profile_env
+  local -a env_cmd=(env)
+  if [ "$ud" = "$default_ud" ]; then
+    env_cmd+=(-u SEUOFFICE_USER_DATA)
+  fi
   if [ "$unmodified_mode" = true ] && [ "$proxy_active" = true ]; then
-    HTTPS_PROXY=http://127.0.0.1:8765 https_proxy=http://127.0.0.1:8765 \
+    "${env_cmd[@]}" HTTPS_PROXY=http://127.0.0.1:8765 https_proxy=http://127.0.0.1:8765 \
       HTTP_PROXY=http://127.0.0.1:8765 http_proxy=http://127.0.0.1:8765 \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       NODE_EXTRA_CA_CERTS="$proxy_ca" \
       "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   else
-    "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 </dev/null &
+    "${env_cmd[@]}" "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   fi
 }
@@ -472,7 +600,7 @@ ensure_g6_keychain_pw() {
   if [ ! -f "$keychain_pw_file" ]; then
     (umask 077; openssl rand -base64 16 >"$keychain_pw_file")
   fi
-  local pw
+  local pw del_rc=0
   pw=$(cat "$keychain_pw_file")
   # Ad-hoc signed Tauri candidates change CDHash on every build/hop, so binding
   # the synthetic runner item with -T "$app" triggers a blocking SecurityAgent
@@ -480,11 +608,17 @@ ensure_g6_keychain_pw() {
   # stalling both the first quit request and the WKWebView AX check. Use -A on
   # this disposable runner (already excluded from real keychain continuity).
   if declare -F run_with_timeout >/dev/null 2>&1; then
-    run_with_timeout 15 security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || true
+    run_with_timeout 15 security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || del_rc=$?
+    if [ "$del_rc" -ne 0 ] && [ "$del_rc" -ne 44 ]; then
+      return "$del_rc"
+    fi
     printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s"\n' "$pw" \
       | run_with_timeout 15 security -i >/dev/null
   else
-    security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || true
+    security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || del_rc=$?
+    if [ "$del_rc" -ne 0 ] && [ "$del_rc" -ne 44 ]; then
+      return "$del_rc"
+    fi
     printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s"\n' "$pw" \
       | security -i >/dev/null
   fi
@@ -576,19 +710,45 @@ stop_app() {
 # the sealed AI key across every update in probe seed/check.
 adhoc_keychain_cleared=false
 clear_adhoc_keychain_items() {
-  adhoc_keychain_cleared=true
-  local service count
+  local service count rc verify_rc failed=false
   for service in "seuoffice Safe Storage" "SeuOffice Safe Storage"; do
     count=0
     while [ "$count" -lt 20 ]; do
+      rc=0
       if declare -F run_with_timeout >/dev/null 2>&1; then
-        run_with_timeout 10 security delete-generic-password -s "$service" >/dev/null 2>&1 </dev/null || break
+        run_with_timeout 10 security delete-generic-password -s "$service" >/dev/null 2>&1 </dev/null || rc=$?
       else
-        security delete-generic-password -s "$service" >/dev/null 2>&1 </dev/null || break
+        security delete-generic-password -s "$service" >/dev/null 2>&1 </dev/null || rc=$?
       fi
-      count=$((count + 1))
+      if [ "$rc" -eq 0 ]; then
+        count=$((count + 1))
+        continue
+      fi
+      if [ "$rc" -eq 44 ]; then
+        break
+      fi
+      failed=true
+      break
     done
+    verify_rc=0
+    if declare -F run_with_timeout >/dev/null 2>&1; then
+      run_with_timeout 10 security find-generic-password -s "$service" >/dev/null 2>&1 </dev/null || verify_rc=$?
+    else
+      security find-generic-password -s "$service" >/dev/null 2>&1 </dev/null || verify_rc=$?
+    fi
+    if [ "$verify_rc" -ne 44 ]; then
+      failed=true
+    fi
   done
+  if [ "$failed" = true ]; then
+    cleanup_failed="${cleanup_failed:+${cleanup_failed}; }synthetic keychain item still present or deletion failed"
+    if declare -F result >/dev/null 2>&1; then
+      result "FAILED: synthetic keychain cleanup failed or item still present"
+    fi
+    return 1
+  fi
+  adhoc_keychain_cleared=true
+  return 0
 }
 # the last resort of the exit trap: nothing may outlive the run
 force_stop() {
@@ -600,12 +760,12 @@ force_stop() {
   clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
-trap 'stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work' EXIT
+trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work; if [ "$exit_rc" -eq 0 ] && [ -n "${cleanup_failed:-}" ]; then rm -f "$out/result.json" 2>/dev/null || true; exit 1; fi; exit "$exit_rc"' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
 ui_buttons() {
-  osascript <<'APPLESCRIPT' 2>&1
+  run_with_timeout 35 osascript <<'APPLESCRIPT' 2>&1
 with timeout of 30 seconds
   tell application "System Events"
     if not (exists process "SeuOffice") then return "no-process"
@@ -627,7 +787,7 @@ end timeout
 APPLESCRIPT
 }
 ui_click() {
-  osascript - "$1" <<'APPLESCRIPT' 2>&1
+  run_with_timeout 35 osascript - "$1" <<'APPLESCRIPT' 2>&1
 on run argv
   set wanted to item 1 of argv
   with timeout of 30 seconds
@@ -647,7 +807,7 @@ end run
 APPLESCRIPT
 }
 ui_dump() {
-  osascript -e 'with timeout of 30 seconds' -e 'tell application "System Events" to tell process "SeuOffice" to return entire contents of window 1' -e 'end timeout' 2>&1
+  run_with_timeout 35 osascript -e 'with timeout of 30 seconds' -e 'tell application "System Events" to tell process "SeuOffice" to return entire contents of window 1' -e 'end timeout' 2>&1 </dev/null
 }
 prompt_up() { ui_buttons >"$out/ui-buttons.txt" 2>&1 && grep -q 'Save' "$out/ui-buttons.txt" && grep -q 'Cancel' "$out/ui-buttons.txt"; }
 prompt_gone() { [ "$(ui_buttons 2>&1)" = no-sheet ]; }
@@ -727,7 +887,11 @@ wait_docs_page() { wait_until 60 bash -c "curl -fsS --max-time 5 http://127.0.0.
 update_path() {
   local mode=$1 doc="$out/migration-test-$1.docx" seed="$out/seed-$1.json" ls_file="$out/g6-ls-$1.json" fixture="$out/g6-fixture-$1.json" marker from_version
   ud=$2
-  export SEUOFFICE_USER_DATA="$ud"
+  if [ "$ud" = "$default_ud" ]; then
+    unset SEUOFFICE_USER_DATA
+  else
+    export SEUOFFICE_USER_DATA="$ud"
+  fi
   install_from
   from_version=$(version)
   result "[$mode] installed $from_version ($channel)"
@@ -805,7 +969,9 @@ fi
 make_feed "$work_dir/feed" "$to_zip" "$to_version" "${TO_YML:-}"
 start_feed_server "$work_dir/feed" "$to_version" "$out/feed.log"
 
-update_path clean "$RUNNER_TEMP/profile-clean"
+update_path clean "$default_ud"
+rm -rf "$default_ud" "$default_webkit"
+assert_default_paths_absent
 update_path unsaved "$default_ud"
 result "checked $to_version"
 
@@ -848,7 +1014,10 @@ fi
 stop_app second-checked
 result "second update checked $next_version"
 fi
-[ -z "$quit_failed" ] || exit 1
+stop_feed_server
+clear_adhoc_keychain_items || exit 1
+cleanup_proxy_tls || exit 1
+[ -z "$quit_failed" ] && [ -z "${cleanup_failed:-}" ] || exit 1
 result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
 result passed
 node - "$out/result.json" "$from" "$to_version" "$next_version" "$channel" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "$out/to-yml-evidence.json" "$out/next-yml-evidence.json" "$feed_rewritten" "$resigned" <<'NODE'
