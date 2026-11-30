@@ -281,14 +281,28 @@ fn build(
 
 /// Destroy a window by label, on the UI thread.
 pub fn destroy(ctx: &Ctx, label: &str) {
+    let _ = destroy_checked(ctx, label);
+}
+
+fn destroy_checked(ctx: &Ctx, label: &str) -> Result<(), String> {
     let app = ctx.app.clone();
     let name = label.to_owned();
     record("rust", "win.destroy", json!({ "label": label }));
-    let _ = ctx.app.run_on_main_thread(move || {
-        if let Some(window) = app.get_webview_window(&name) {
-            let _ = window.destroy();
-        }
-    });
+    let (send, receive) = mpsc::sync_channel(1);
+    ctx.app
+        .run_on_main_thread(move || {
+            let outcome = match app.get_webview_window(&name) {
+                Some(window) => window
+                    .destroy()
+                    .map_err(|error| format!("destroying window '{name}' failed: {error}")),
+                None => Ok(()),
+            };
+            let _ = send.send(outcome);
+        })
+        .map_err(|error| format!("scheduling destroy for window '{label}' failed: {error}"))?;
+    receive
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| format!("destroying window '{label}' timed out on UI thread"))?
 }
 
 /// Destroy `opened` and wait for its `Retired` event (`WindowEvent::Destroyed`) to drain.
@@ -296,9 +310,31 @@ pub fn destroy(ctx: &Ctx, label: &str) {
 /// the previous window's queued `Destroyed` event is dispatched can reuse the same address in
 /// `tauri-runtime-wry`'s `window_id_map`, causing the stale `Destroyed` event to retire the
 /// newly built window before its policy rules or initial navigation complete.
-pub fn destroy_and_wait(ctx: &Ctx, opened: &Opened) {
-    destroy(ctx, &opened.label);
-    let _ = wait_retired(&opened.timeline, Duration::from_secs(5));
+/// Returns `Err` if destruction fails or `Retired` does not arrive within 5 seconds so the
+/// caller aborts instead of opening the next window.
+pub fn destroy_and_wait(ctx: &Ctx, opened: &Opened) -> Result<(), String> {
+    destroy_and_wait_with(
+        || destroy_checked(ctx, &opened.label),
+        &opened.timeline,
+        &opened.label,
+        Duration::from_secs(5),
+    )
+}
+
+fn destroy_and_wait_with(
+    destroy_window: impl FnOnce() -> Result<(), String>,
+    timeline: &Timeline,
+    label: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    destroy_window()?;
+    if !wait_retired(timeline, timeout) {
+        return Err(format!(
+            "window '{label}' did not retire within {}s",
+            timeout.as_secs()
+        ));
+    }
+    Ok(())
 }
 
 fn wait_retired(timeline: &Timeline, timeout: Duration) -> bool {
@@ -361,17 +397,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wait_retired_waits_for_async_retirement_before_next_window() {
+    fn destroy_and_wait_waits_for_async_retirement_before_next_window() {
         let timeline = Arc::new(Timeline::default());
         let writer = timeline.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(15));
             writer.push("Retired", json!({ "outcome": "Retired" }));
         });
-        assert!(wait_retired(&timeline, Duration::from_secs(2)));
+        assert!(
+            destroy_and_wait_with(|| Ok(()), &timeline, "probe-ok", Duration::from_secs(2)).is_ok()
+        );
         handle.join().unwrap();
+    }
 
-        let empty = Timeline::default();
-        assert!(!wait_retired(&empty, Duration::from_millis(20)));
+    #[test]
+    fn destroy_and_wait_propagates_destroy_errors_immediately() {
+        let timeline = Timeline::default();
+        let err = destroy_and_wait_with(
+            || Err("destroy rejected".to_owned()),
+            &timeline,
+            "probe-err",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err, "destroy rejected");
+    }
+
+    #[test]
+    fn destroy_and_wait_errors_when_retirement_times_out() {
+        let timeline = Timeline::default();
+        let err = destroy_and_wait_with(
+            || Ok(()),
+            &timeline,
+            "probe-stuck",
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert!(err.contains("probe-stuck"));
+        assert!(err.contains("did not retire"));
     }
 }

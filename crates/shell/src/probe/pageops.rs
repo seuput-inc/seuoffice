@@ -42,9 +42,9 @@ pub fn run(ctx: &Ctx, probe: &str) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut problems = Vec::new();
-    for (name, suite) in [
-        ("evaluate", evaluate_suite as fn(&Ctx) -> Result<(), String>),
+    type SuiteFn = fn(&Ctx) -> Result<(), String>;
+    let suites: [(&str, SuiteFn); 8] = [
+        ("evaluate", evaluate_suite),
         ("hidden", hidden_suite),
         ("viewport", viewport_suite),
         ("scripts-off", scripts_off_suite),
@@ -52,22 +52,32 @@ pub fn run(ctx: &Ctx, probe: &str) -> Result<(), String> {
         ("quiet", quiet_suite),
         ("input", input_suite),
         ("init-script", init_script_suite),
-    ] {
+    ];
+    run_suites(
+        suites
+            .into_iter()
+            .map(|(name, suite)| (name, move || suite(ctx))),
+    )
+}
+
+fn run_suites<F>(suites: impl IntoIterator<Item = (&'static str, F)>) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    for (name, suite) in suites {
         record("rust", "po.suite", json!({ "suite": name }));
-        if let Err(error) = suite(ctx) {
+        if let Err(error) = suite() {
             record(
                 "rust",
                 "po.suite.failed",
                 json!({ "suite": name, "error": error }),
             );
-            problems.push(format!("{name}: {error}"));
+            // Stop immediately rather than opening the next suite's window while the failed
+            // suite's window may still be unretired.
+            return Err(format!("{name}: {error}"));
         }
     }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
-    }
+    Ok(())
 }
 
 /// Open a fixture page and wait for it to load (and report, when its scripts run).
@@ -86,7 +96,11 @@ fn open_page(
     spec.policy = policy;
     let opened = open_direct(ctx, spec)?;
     if !wait_load(&opened, 0, 40) {
-        return Err(format!("{page} did not finish loading"));
+        let teardown = destroy_and_wait(ctx, &opened);
+        return Err(match teardown {
+            Ok(()) => format!("{page} did not finish loading"),
+            Err(error) => format!("{page} did not finish loading; teardown failed: {error}"),
+        });
     }
     if scripts && !wait_done(label, from, 20) {
         record(
@@ -242,7 +256,7 @@ fn evaluate_suite(ctx: &Ctx) -> Result<(), String> {
             ..CaptureSpec::default()
         },
     );
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -273,7 +287,7 @@ fn hidden_suite(ctx: &Ctx) -> Result<(), String> {
             ..CaptureSpec::default()
         },
     );
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -308,7 +322,7 @@ fn viewport_suite(ctx: &Ctx) -> Result<(), String> {
             ..CaptureSpec::default()
         },
     );
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -319,7 +333,7 @@ fn scripts_off_suite(ctx: &Ctx) -> Result<(), String> {
     // the page's own script sets this flag; it must not have run
     evaluate(ctx, label, "nojs.flag", "typeof window.__probeLoaded");
     evaluate(ctx, label, "nojs.sync", "1 + 1");
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -333,7 +347,7 @@ fn csp_suite(ctx: &Ctx) -> Result<(), String> {
     });
     evaluate(ctx, label, "csp.read", "window.__csp");
     evaluate(ctx, label, "csp.sync", "1 + 1");
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -374,7 +388,7 @@ fn quiet_suite(ctx: &Ctx) -> Result<(), String> {
     );
     wait_quiet(ctx, label, "quiet.after", 300);
     std::thread::sleep(Duration::from_millis(500));
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -449,7 +463,7 @@ fn input_suite(ctx: &Ctx) -> Result<(), String> {
         "input.key.space.read",
         "[document.getElementById('ce').textContent, navigator.userActivation ? navigator.userActivation.isActive : null, window.__keys.slice(-1)]",
     );
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
 }
 
@@ -477,6 +491,63 @@ fn init_script_suite(ctx: &Ctx) -> Result<(), String> {
         navigated.map(|()| Value::Null),
     );
     wait_done(label, from, 20);
-    destroy_and_wait(ctx, &opened);
+    destroy_and_wait(ctx, &opened)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    type TestSuite<'a> = (&'static str, Box<dyn FnOnce() -> Result<(), String> + 'a>);
+
+    #[test]
+    fn run_suites_stops_before_next_suite_when_a_suite_fails() {
+        let ran = RefCell::new(Vec::new());
+        let suites: [TestSuite<'_>; 2] = [
+            (
+                "first",
+                Box::new(|| {
+                    ran.borrow_mut().push("first");
+                    Err("window 'probe-po-main' did not retire within 5s".to_owned())
+                }),
+            ),
+            (
+                "second",
+                Box::new(|| {
+                    ran.borrow_mut().push("second");
+                    Ok(())
+                }),
+            ),
+        ];
+        let err = run_suites(suites).unwrap_err();
+        assert_eq!(*ran.borrow(), vec!["first"]);
+        assert!(err.contains("first:"));
+        assert!(err.contains("did not retire"));
+    }
+
+    #[test]
+    fn run_suites_runs_every_suite_when_each_succeeds() {
+        let ran = RefCell::new(Vec::new());
+        let suites: [TestSuite<'_>; 2] = [
+            (
+                "first",
+                Box::new(|| {
+                    ran.borrow_mut().push("first");
+                    Ok(())
+                }),
+            ),
+            (
+                "second",
+                Box::new(|| {
+                    ran.borrow_mut().push("second");
+                    Ok(())
+                }),
+            ),
+        ];
+        let res = run_suites(suites);
+        assert!(res.is_ok());
+        assert_eq!(*ran.borrow(), vec!["first", "second"]);
+    }
 }
