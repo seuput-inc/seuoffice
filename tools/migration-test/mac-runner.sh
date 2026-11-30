@@ -41,7 +41,8 @@ bundle_id=com.seuput.seuoffice
 port=9229
 # how long the first quit request has to end the app
 first_window=${QUIT_FIRST_WINDOW:-30}
-mkdir -p "$out/from"
+work_dir="$RUNNER_TEMP/migration-work-$$"
+mkdir -p "$out" "$work_dir/from"
 : >"$out/notes.tsv"
 [ -z "$to_receipt" ] || cp "$to_receipt" "$out/to-receipt.json"
 [ -z "$next_receipt" ] || cp "$next_receipt" "$out/next-receipt.json"
@@ -90,6 +91,39 @@ ensure_secrets_dir() {
   (umask 077; mkdir -p "$secrets_dir" && chmod 700 "$secrets_dir")
 }
 
+# macOS has no GNU timeout; enforce a hard wall-clock limit so EXIT cleanup and
+# authorization-sensitive commands (security, osascript, sudo) can never stall a
+# job until GitHub Actions' 60-minute timeout (run 46357919847).
+run_with_timeout() {
+  local seconds=$1; shift
+  node -e '
+    const { spawn } = require("node:child_process")
+    const ms = Math.max(1, Number(process.argv[1]) * 1000)
+    const [cmd, ...args] = process.argv.slice(2)
+    const child = spawn(cmd, args, { stdio: "inherit" })
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      try { child.kill("SIGTERM") } catch {}
+      setTimeout(() => {
+        try { child.kill("SIGKILL") } catch {}
+        process.exit(124)
+      }, 1000).unref()
+    }, ms)
+    timer.unref()
+    child.on("error", (err) => {
+      clearTimeout(timer)
+      process.stderr.write(`run_with_timeout: ${err.message}\n`)
+      process.exit(127)
+    })
+    child.on("exit", (code, signal) => {
+      clearTimeout(timer)
+      if (timedOut) process.exit(124)
+      process.exit(code ?? (signal ? 128 : 1))
+    })
+  ' "$seconds" "$@"
+}
+
 setup_proxy_tls() {
   if [ "$proxy_ca_installed" = true ]; then return 0; fi
   ensure_secrets_dir
@@ -113,7 +147,19 @@ setup_proxy_tls() {
 
 cleanup_proxy_tls() {
   if [ "$proxy_ca_installed" = true ] && [ -n "$proxy_ca" ] && [ -f "$proxy_ca" ]; then
-    sudo security remove-trusted-cert -d "$proxy_ca" >/dev/null 2>&1 || true
+    local timeout=${CLEANUP_PROXY_TLS_TIMEOUT:-15}
+    local inner_timeout=$((timeout > 3 ? timeout - 3 : 1))
+    # Bound removal both inside sudo (root can kill a wedged security child) and
+    # outside via run_with_timeout so a stuck SecurityAgent never hangs EXIT.
+    run_with_timeout "$timeout" sudo -n /bin/sh -c '
+      security remove-trusted-cert -d "$1" >/dev/null 2>&1 </dev/null &
+      pid=$!
+      (sleep "$2"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
+      watcher=$!
+      wait "$pid" 2>/dev/null || true
+      kill "$watcher" 2>/dev/null || true
+      wait "$watcher" 2>/dev/null || true
+    ' _ "$proxy_ca" "$inner_timeout" >/dev/null 2>&1 </dev/null || true
     proxy_ca_installed=false
   fi
 }
@@ -121,6 +167,26 @@ cleanup_proxy_tls() {
 cleanup_secrets() {
   if [ -n "${secrets_dir:-}" ] && [ -d "$secrets_dir" ]; then
     rm -rf "$secrets_dir" || true
+  fi
+}
+
+cleanup_work() {
+  if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
+    rm -rf "$work_dir" || true
+  fi
+}
+
+stop_feed_server() {
+  if [ -n "${feed:-}" ]; then
+    kill "$feed" 2>/dev/null || true
+    local i
+    for i in 1 2 3 4 5; do
+      kill -0 "$feed" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -9 "$feed" 2>/dev/null || true
+    wait "$feed" 2>/dev/null || true
+    feed=
   fi
 }
 
@@ -138,27 +204,23 @@ wait_proxy_ready() {
 
 start_feed_server() {
   local dir=$1 version=$2 log_file=$3 prev_version=${4:-} prev_dir=${5:-}
-  if [ -n "${feed:-}" ]; then
-    kill "$feed" 2>/dev/null || true
-    wait "$feed" 2>/dev/null || true
-    feed=
-  fi
+  stop_feed_server
   if [ "$unmodified_mode" = true ]; then
     setup_proxy_tls
     proxy_active=true
     if [ -n "$prev_version" ] && [ -n "$prev_dir" ]; then
       node "$here/feed.mjs" proxy --dir "$dir" --port 8765 --version "$version" \
         --repo seuput-inc/seuoffice --cert "$proxy_cert" --key "$proxy_key" \
-        --prev-version "$prev_version" --prev-dir "$prev_dir" >"$log_file" 2>&1 &
+        --prev-version "$prev_version" --prev-dir "$prev_dir" >"$log_file" 2>&1 </dev/null &
     else
       node "$here/feed.mjs" proxy --dir "$dir" --port 8765 --version "$version" \
-        --repo seuput-inc/seuoffice --cert "$proxy_cert" --key "$proxy_key" >"$log_file" 2>&1 &
+        --repo seuput-inc/seuoffice --cert "$proxy_cert" --key "$proxy_key" >"$log_file" 2>&1 </dev/null &
     fi
     feed=$!
     wait_proxy_ready
   else
     proxy_active=false
-    node "$here/feed.mjs" serve --dir "$dir" --port 8765 >"$log_file" 2>&1 &
+    node "$here/feed.mjs" serve --dir "$dir" --port 8765 >"$log_file" 2>&1 </dev/null &
     feed=$!
   fi
 }
@@ -181,10 +243,10 @@ start_app() {
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       NODE_EXTRA_CA_CERTS="$proxy_ca" \
       "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain \
-      --proxy-server=http://127.0.0.1:8765 "$@" >>"$out/app.log" 2>&1 &
+      --proxy-server=http://127.0.0.1:8765 "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   else
-    "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain "$@" >>"$out/app.log" 2>&1 &
+    "$app/Contents/MacOS/SeuOffice" --remote-debugging-port=$port --use-mock-keychain "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   fi
 }
@@ -196,10 +258,10 @@ start_candidate_app() {
       HTTP_PROXY=http://127.0.0.1:8765 http_proxy=http://127.0.0.1:8765 \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       NODE_EXTRA_CA_CERTS="$proxy_ca" \
-      "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 &
+      "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   else
-    "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 &
+    "$app/Contents/MacOS/SeuOffice" "$@" >>"$out/app.log" 2>&1 </dev/null &
     app_pid=$!
   fi
 }
@@ -207,8 +269,8 @@ start_candidate_app() {
 mac_ui_bin=
 build_mac_ui_driver() {
   if [ -n "$mac_ui_bin" ] && [ -x "$mac_ui_bin" ]; then return 0; fi
-  local swift_src="$out/mac-ui.swift"
-  mac_ui_bin="$out/mac-ui"
+  local swift_src="$work_dir/mac-ui.swift"
+  mac_ui_bin="$work_dir/mac-ui"
   cat <<'SWIFT' >"$swift_src"
 import AppKit
 import ApplicationServices
@@ -285,6 +347,12 @@ func click(_ labels: [String]) {
     }
 }
 func checkMenu() {
+    if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+       ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.CoreServicesUIAgent", "com.apple.UserNotificationCenter"].contains(front) {
+        stop("system authorization prompt (\(front)) requires user intervention", 3)
+    }
+    _ = app.activate()
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(target, kAXMenuBarAttribute as CFString, &value) == .success,
           let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { stop("no native menu bar", 3) }
@@ -402,13 +470,23 @@ mac_ui_update() {
 ensure_g6_keychain_pw() {
   ensure_secrets_dir
   if [ ! -f "$keychain_pw_file" ]; then
-    (umask 077; /usr/bin/openssl rand -base64 16 >"$keychain_pw_file")
+    (umask 077; openssl rand -base64 16 >"$keychain_pw_file")
   fi
   local pw
   pw=$(cat "$keychain_pw_file")
-  if ! /usr/bin/security find-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -w >/dev/null 2>&1; then
-    printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -T /usr/bin/security -T "%s" -w "%s"\n' "$app" "$pw" \
-      | /usr/bin/security -i >/dev/null
+  # Ad-hoc signed Tauri candidates change CDHash on every build/hop, so binding
+  # the synthetic runner item with -T "$app" triggers a blocking SecurityAgent
+  # prompt on the swapped bundle (run 46357919847), blocking seuoffice-core and
+  # stalling both the first quit request and the WKWebView AX check. Use -A on
+  # this disposable runner (already excluded from real keychain continuity).
+  if declare -F run_with_timeout >/dev/null 2>&1; then
+    run_with_timeout 15 security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || true
+    printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s"\n' "$pw" \
+      | run_with_timeout 15 security -i >/dev/null
+  else
+    security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || true
+    printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s"\n' "$pw" \
+      | security -i >/dev/null
   fi
 }
 
@@ -432,7 +510,19 @@ diagnose() {
 
 # ---- quitting ----
 quit_target=
-ask_quit() { osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true; }
+ask_quit() {
+  if declare -F run_with_timeout >/dev/null 2>&1; then
+    run_with_timeout 10 osascript \
+      -e 'with timeout of 5 seconds' \
+      -e "tell application id \"$bundle_id\" to quit" \
+      -e 'end timeout' >/dev/null 2>&1 </dev/null || true
+  else
+    osascript \
+      -e 'with timeout of 5 seconds' \
+      -e "tell application id \"$bundle_id\" to quit" \
+      -e 'end timeout' >/dev/null 2>&1 </dev/null || true
+  fi
+}
 quit_done() { if [ -n "$quit_target" ]; then ! kill -0 "$quit_target" 2>/dev/null; else ! pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null; fi; }
 wait_until() {
   local seconds=$1; shift
@@ -487,20 +577,30 @@ stop_app() {
 adhoc_keychain_cleared=false
 clear_adhoc_keychain_items() {
   adhoc_keychain_cleared=true
-  local service
+  local service count
   for service in "seuoffice Safe Storage" "SeuOffice Safe Storage"; do
-    while security delete-generic-password -s "$service" >/dev/null 2>&1; do :; done
+    count=0
+    while [ "$count" -lt 20 ]; do
+      if declare -F run_with_timeout >/dev/null 2>&1; then
+        run_with_timeout 10 security delete-generic-password -s "$service" >/dev/null 2>&1 </dev/null || break
+      else
+        security delete-generic-password -s "$service" >/dev/null 2>&1 </dev/null || break
+      fi
+      count=$((count + 1))
+    done
   done
 }
 # the last resort of the exit trap: nothing may outlive the run
 force_stop() {
-  ask_quit
-  wait_until 10 quit_done || true
-  pkill -9 -f "$app/Contents/MacOS/SeuOffice" || true
+  if pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null 2>&1; then
+    ask_quit
+    wait_until 10 quit_done || true
+    pkill -9 -f "$app/Contents/MacOS/SeuOffice" || true
+  fi
   clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
-trap 'force_stop; cleanup_proxy_tls; cleanup_secrets; if [ -n "${feed:-}" ]; then kill "$feed" 2>/dev/null || true; fi' EXIT
+trap 'stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
@@ -641,7 +741,7 @@ update_path() {
   stop_app "$mode-seeded"
   if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
     ensure_g6_keychain_pw
-    node "$here/g6-profile.mjs" seed --profile "$ud" --project "$out/g6-project-$mode" \
+    node "$here/g6-profile.mjs" seed --profile "$ud" --project "$work_dir/g6-project-$mode" \
       --doc "$doc" --ls-file "$ls_file" --out "$fixture" \
       --macos-keychain-password-stdin <"$keychain_pw_file" >/dev/null
   fi
@@ -669,6 +769,9 @@ update_path() {
   [ "$(version)" = "$to_version" ] || { result "[$mode] still $(version) after the update"; exit 1; }
   result "[$mode] updated to $to_version"
 
+  if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+    ensure_g6_keychain_pw
+  fi
   start_candidate_app
   sleep 10
   if ! mac_ui_check "$doc" "$to_version" "$fixture"; then
@@ -686,29 +789,37 @@ update_path() {
   result "[$mode] the document that was open keeps its text"
 }
 
-gh release download "$from" --repo seuput-inc/seuoffice --dir "$out/from" --pattern 'SeuOffice-*-arm64-mac*.zip' --clobber
 if [ "$channel" = stable ]; then
-  from_zip=$(find "$out/from" -maxdepth 1 -type f -name 'SeuOffice-*-arm64-mac-stable.zip' | sort | head -1)
+  from_pattern='SeuOffice-*-arm64-mac-stable.zip'
 else
-  from_zip=$(find "$out/from" -maxdepth 1 -type f -name 'SeuOffice-*-arm64-mac.zip' ! -name '*-stable.zip' | sort | head -1)
+  from_pattern='SeuOffice-*-arm64-mac.zip'
+fi
+gh release download "$from" --repo seuput-inc/seuoffice --dir "$work_dir/from" --pattern "$from_pattern" --clobber
+if [ "$channel" = stable ]; then
+  from_zip=$(find "$work_dir/from" -maxdepth 1 -type f -name 'SeuOffice-*-arm64-mac-stable.zip' | sort | head -1)
+else
+  from_zip=$(find "$work_dir/from" -maxdepth 1 -type f -name 'SeuOffice-*-arm64-mac.zip' ! -name '*-stable.zip' | sort | head -1)
 fi
 [ -n "$from_zip" ] && [ -f "$from_zip" ] || { result "FAILED: no macOS archive for channel $channel in release $from"; exit 1; }
 
-make_feed "$out/feed" "$to_zip" "$to_version" "${TO_YML:-}"
-start_feed_server "$out/feed" "$to_version" "$out/feed.log"
+make_feed "$work_dir/feed" "$to_zip" "$to_version" "${TO_YML:-}"
+start_feed_server "$work_dir/feed" "$to_version" "$out/feed.log"
 
 update_path clean "$RUNNER_TEMP/profile-clean"
 update_path unsaved "$default_ud"
 result "checked $to_version"
 
 if [ -n "$next_zip" ]; then
-make_feed "$out/feed-next" "$next_zip" "$next_version" "${NEXT_YML:-}"
-start_feed_server "$out/feed-next" "$next_version" "$out/feed-next.log" "$to_version" "$out/feed"
+make_feed "$work_dir/feed-next" "$next_zip" "$next_version" "${NEXT_YML:-}"
+start_feed_server "$work_dir/feed-next" "$next_version" "$out/feed-next.log" "$to_version" "$work_dir/feed"
 if [ "$unmodified_mode" != true ]; then
   feed_rewritten=true
   resigned=true
   node "$here/feed.mjs" point --resources "$app/Contents/Resources" --url http://127.0.0.1:8765/ >/dev/null
   codesign --force --deep -s - "$app"
+fi
+if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+  ensure_g6_keychain_pw
 fi
 start_candidate_app
 if ! mac_ui_update "$to_version" "$next_version"; then
@@ -724,6 +835,9 @@ sleep 10
 stop_app second-updated
 clear_adhoc_keychain_items
 [ "$(version)" = "$next_version" ] || { result "still $(version) after the second update"; exit 1; }
+if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+  ensure_g6_keychain_pw
+fi
 start_candidate_app
 sleep 10
 if ! mac_ui_check "$out/migration-test-unsaved.docx" "$next_version" "$out/g6-fixture-unsaved.json"; then

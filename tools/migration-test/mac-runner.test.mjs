@@ -262,3 +262,200 @@ test('mac-runner.sh stores temporary TLS keys and keychain password outside arti
   assert.doesNotMatch(macRunner, /\$out\/g6-keychain\.pw/)
   assert.match(macRunner, /trap '.*cleanup_proxy_tls; cleanup_secrets;.*' EXIT/)
 })
+
+test('ensure_g6_keychain_pw uses -A ACL (never -T "$app") and is re-seeded after clear_adhoc_keychain_items before every candidate launch', (t) => {
+  if (process.platform === 'win32') return
+  const fnEnsureDir = extractFunction(macRunner, 'ensure_secrets_dir')
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const fnKeychain = extractFunction(macRunner, 'ensure_g6_keychain_pw')
+
+  // Never bind the disposable runner keychain item to Electron's CDHash via -T.
+  const nonCommentLines = fnKeychain
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n')
+  assert.doesNotMatch(nonCommentLines, /-T\b/)
+  assert.match(
+    nonCommentLines,
+    /add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w/,
+  )
+
+  // Must re-seed after clear_adhoc_keychain_items before start_candidate_app in both Hop 1 and Hop 2.
+  const hop1Updated = macRunner.indexOf('result "[$mode] updated to $to_version"')
+  const hop1Start = macRunner.indexOf('start_candidate_app', hop1Updated)
+  assert.notEqual(hop1Updated, -1)
+  assert.notEqual(hop1Start, -1)
+  assert.match(
+    macRunner.slice(hop1Updated, hop1Start),
+    /\bensure_g6_keychain_pw\b/,
+    'must re-seed -A keychain item before Hop 1 candidate check launch',
+  )
+
+  const hop2Clear = macRunner.indexOf('stop_app second-updated')
+  const hop2Start = macRunner.indexOf('start_candidate_app', hop2Clear)
+  assert.notEqual(hop2Clear, -1)
+  assert.notEqual(hop2Start, -1)
+  assert.match(
+    macRunner.slice(hop2Clear, hop2Start),
+    /\bensure_g6_keychain_pw\b/,
+    'must re-seed -A keychain item before Hop 2 candidate check launch',
+  )
+
+  // Behavioral check: stub security and verify delete + stdin piped to `security -i` uses -A with the stored password.
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-keychain-acl-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  const secretsDir = join(root, 'secrets')
+  const pwFile = join(secretsDir, 'g6-keychain.pw')
+  const argsLog = join(root, 'security-args.log')
+  const stdinLog = join(root, 'security-stdin.log')
+  mkdirSync(binDir)
+
+  const securityStub = join(binDir, 'security')
+  writeFileSync(
+    securityStub,
+    `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "${argsLog}"
+if [ "$1" = "-i" ]; then
+  cat >> "${stdinLog}"
+fi
+exit 0
+`,
+  )
+  chmodSync(securityStub, 0o755)
+
+  const res = spawnSync(
+    '/bin/bash',
+    [
+      '-euo',
+      'pipefail',
+      '-c',
+      `
+secrets_dir="${secretsDir}"
+keychain_pw_file="${pwFile}"
+${fnEnsureDir}
+${fnTimeout}
+${fnKeychain}
+ensure_g6_keychain_pw
+`,
+    ],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+    },
+  )
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  const pw = readFileSync(pwFile, 'utf8').trim()
+  assert.ok(pw.length >= 16, 'expected generated base64 password')
+  const argsLines = readFileSync(argsLog, 'utf8').trim().split('\n')
+  assert.equal(argsLines[0], 'delete-generic-password -s seuoffice Safe Storage -a seuoffice Key')
+  assert.equal(argsLines[1], '-i')
+  const stdinContent = readFileSync(stdinLog, 'utf8').trim()
+  assert.equal(
+    stdinContent,
+    `add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "${pw}"`,
+  )
+})
+
+test('EXIT trap stops feed server first, bounds hanging sudo/security cleanup, and never relaunches a stopped app', (t) => {
+  if (process.platform === 'win32') return
+  assert.match(
+    macRunner,
+    /trap 'stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work' EXIT/,
+  )
+
+  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+  const fnStopFeed = extractFunction(macRunner, 'stop_feed_server')
+  const fnCleanupTls = extractFunction(macRunner, 'cleanup_proxy_tls')
+  const fnCleanupSecrets = extractFunction(macRunner, 'cleanup_secrets')
+  const fnCleanupWork = extractFunction(macRunner, 'cleanup_work')
+  const fnForceStop = extractFunction(macRunner, 'force_stop')
+
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-exit-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  const secretsDir = join(root, 'secrets')
+  const workDir = join(root, 'work')
+  const caFile = join(secretsDir, 'ca.pem')
+  const markerFile = join(root, 'ask-quit-called')
+  mkdirSync(binDir)
+  mkdirSync(secretsDir)
+  mkdirSync(workDir)
+  writeFileSync(caFile, 'dummy-ca\n')
+
+  // Stub sudo to hang for 60 seconds, simulating a wedged SecurityAgent/authd dialog.
+  const sudoStub = join(binDir, 'sudo')
+  writeFileSync(
+    sudoStub,
+    `#!/bin/sh
+sleep 60
+`,
+  )
+  chmodSync(sudoStub, 0o755)
+
+  const startedAt = Date.now()
+  const res = spawnSync(
+    '/bin/bash',
+    [
+      '-euo',
+      'pipefail',
+      '-c',
+      `
+app="/nonexistent/SeuOffice.app"
+secrets_dir="${secretsDir}"
+work_dir="${workDir}"
+proxy_ca="${caFile}"
+proxy_ca_installed=true
+CLEANUP_PROXY_TLS_TIMEOUT=1
+ask_quit() { echo called > "${markerFile}"; }
+wait_until() { return 0; }
+clear_adhoc_keychain_items() { :; }
+${fnTimeout}
+${fnStopFeed}
+${fnForceStop}
+${fnCleanupTls}
+${fnCleanupSecrets}
+${fnCleanupWork}
+sleep 60 >/dev/null 2>&1 </dev/null &
+feed=$!
+trap 'stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work' EXIT
+echo "FEED_PID=$feed"
+exit 1
+`,
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+    },
+  )
+  const elapsedMs = Date.now() - startedAt
+  assert.equal(res.status, 1, res.stderr + res.stdout)
+  assert.ok(elapsedMs < 10000, `EXIT trap hung too long (${elapsedMs}ms)`)
+
+  const feedPidMatch = res.stdout.match(/FEED_PID=(\d+)/)
+  assert.ok(feedPidMatch, `missing FEED_PID in stdout: ${res.stdout}`)
+  const feedPid = Number(feedPidMatch[1])
+  assert.throws(() => process.kill(feedPid, 0), 'feed process must be killed by EXIT trap')
+  assert.throws(
+    () => readFileSync(markerFile),
+    'force_stop must not invoke ask_quit when app is not running',
+  )
+  assert.throws(() => readFileSync(caFile), 'cleanup_secrets must delete secrets_dir')
+  assert.throws(() => readFileSync(workDir), 'cleanup_work must delete work_dir')
+})
+
+test('mac-runner.sh keeps downloaded release archives and feed zips outside artifact output dir and downloads only the requested channel', () => {
+  assert.match(macRunner, /work_dir="\$RUNNER_TEMP\/migration-work-\$\$"/)
+  assert.doesNotMatch(macRunner, /\$out\/from["'\s/]/)
+  assert.doesNotMatch(macRunner, /\$out\/feed["'\s/]/)
+  assert.doesNotMatch(macRunner, /\$out\/feed-next["'\s/]/)
+  assert.doesNotMatch(macRunner, /\$out\/mac-ui["'\s./]/)
+  assert.doesNotMatch(macRunner, /\$out\/g6-project-/)
+  assert.doesNotMatch(macRunner, /--pattern 'SeuOffice-\*-arm64-mac\*\.zip'/)
+  assert.match(
+    macRunner,
+    /gh release download "\$from" .*--dir "\$work_dir\/from" --pattern "\$from_pattern"/,
+  )
+})
