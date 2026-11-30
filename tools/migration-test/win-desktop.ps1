@@ -146,21 +146,156 @@ $script:proxyCaThumbprint = $null
 $script:proxyServerCert = $null
 $script:proxyServerKey = $null
 
-# Kill a process and every process it started, then confirm the root is gone.
-function Stop-ProcessTree([System.Diagnostics.Process]$proc) {
-  if (-not $proc.HasExited) { $proc.Kill($true) }
-  if (-not $proc.WaitForExit(15000)) {
-    throw "process $($proc.Id) is still running after the process tree was killed"
+# The parent link of every running process. Windows keeps the parent PID on a
+# child after its parent exits, so children of an exited member are found too.
+function Get-ProcessParentMap {
+  if ($IsWindows) {
+    Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop |
+      ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; ParentId = [int]$_.ParentProcessId } }
+    return
+  }
+  $rows = & ps -A -o pid= -o ppid=
+  if ($LASTEXITCODE -ne 0) { throw "ps exited $LASTEXITCODE while listing processes" }
+  foreach ($row in $rows) {
+    $fields = -split $row
+    if ($fields.Count -eq 2) { [pscustomobject]@{ Id = [int]$fields[0]; ParentId = [int]$fields[1] } }
+  }
+}
+
+# A process and every process it started, each held by a Process object so a
+# member that exits keeps its PID from being reused while the tree is alive.
+function New-ProcessTree([System.Diagnostics.Process]$root) {
+  $started = $null
+  try { $started = $root.StartTime } catch [System.InvalidOperationException] { }
+  # Keyed by PID; an ordered dictionary would read an int key as a position.
+  $tree = @{ Root = $root; Members = @{} }
+  $tree.Members[$root.Id] = @{ Process = $root; Started = $started }
+  Update-ProcessTree $tree
+  return $tree
+}
+
+# Adds processes whose parent is a member. A process that started before its
+# supposed parent is an unrelated one holding a recycled PID and is skipped.
+function Update-ProcessTree($tree) {
+  $links = @(Get-ProcessParentMap)
+  do {
+    $added = $false
+    foreach ($link in $links) {
+      if ($tree.Members.Contains($link.Id) -or -not $tree.Members.Contains($link.ParentId)) { continue }
+      $parent = $tree.Members[$link.ParentId]
+      if ($null -eq $parent.Started) { continue }
+      try {
+        $child = [System.Diagnostics.Process]::GetProcessById($link.Id)
+        $null = $child.Handle
+        $started = $child.StartTime
+      } catch {
+        # The process ended after the listing; anything else is a real error.
+        $inner = $_.Exception.InnerException
+        if ($inner -is [System.ArgumentException] -or $inner -is [System.InvalidOperationException]) { continue }
+        throw
+      }
+      if ($started -lt $parent.Started.AddMilliseconds(-100)) {
+        $child.Dispose()
+        continue
+      }
+      $tree.Members[$link.Id] = @{ Process = $child; Started = $started }
+      $added = $true
+    }
+  } while ($added)
+}
+
+# Releases the members the tree opened. The root belongs to the caller.
+function Close-ProcessTree($tree) {
+  if (-not $tree) { return }
+  foreach ($member in @($tree.Members.Values)) {
+    if (-not [object]::ReferenceEquals($member.Process, $tree.Root)) { $member.Process.Dispose() }
+  }
+}
+
+# Kill a process and every process it started, then confirm that none of them
+# is still running. Pass a tree tracked while it ran to also cover children
+# that outlived their parent. Members that are still running are named.
+function Stop-ProcessTree($target, [int]$timeoutMs = 15000) {
+  $owned = $target -is [System.Diagnostics.Process]
+  $tree = if ($owned) { New-ProcessTree $target } else { $target }
+  try {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $killErrors = [System.Collections.Generic.List[string]]::new()
+    do {
+      # A member can start a child just before it is killed: look again
+      # until a pass finds no new member.
+      $before = $tree.Members.Count
+      foreach ($member in @($tree.Members.Values)) {
+        if ($member.Process.HasExited) { continue }
+        try { $member.Process.Kill($true) } catch { $killErrors.Add("$($member.Process.Id): $($_.Exception.Message)") }
+      }
+      foreach ($member in @($tree.Members.Values)) {
+        $remaining = [Math]::Max(0, $timeoutMs - [int]$clock.ElapsedMilliseconds)
+        $null = $member.Process.WaitForExit($remaining)
+      }
+      Update-ProcessTree $tree
+    } while ($tree.Members.Count -gt $before -and $clock.ElapsedMilliseconds -lt $timeoutMs)
+    $survivors = @($tree.Members.Values | Where-Object { -not $_.Process.HasExited } | ForEach-Object { $_.Process.Id })
+    if ($survivors.Count -gt 0) {
+      $detail = if ($killErrors.Count -gt 0) { " (kill errors: $($killErrors -join '; '))" } else { '' }
+      throw "processes $($survivors -join ', ') in the tree of process $($tree.Root.Id) are still running after the tree was killed$detail"
+    }
+  } finally {
+    if ($owned) { Close-ProcessTree $tree }
+  }
+}
+
+# Kills a process tree on a failure path and describes the outcome for the
+# failure message, so the original failure is still the one reported.
+function Stop-ProcessTreeStatus($target) {
+  try {
+    Stop-ProcessTree $target
+    return 'process tree killed'
+  } catch {
+    return "process tree kill failed: $($_.Exception.Message)"
   }
 }
 
 # Wait with a deadline. On timeout the whole process tree is killed and the
 # run fails, so a hung child can never stall the job until the runner limit.
 function Wait-ProcessExitBounded([System.Diagnostics.Process]$proc, [int]$timeoutMs, [string]$label) {
-  if ($proc.WaitForExit($timeoutMs)) { return }
-  $killed = 'process tree killed'
-  try { Stop-ProcessTree $proc } catch { $killed = "process tree kill failed: $($_.Exception.Message)" }
-  Fail "timed out after ${timeoutMs}ms waiting for $label ($killed)"
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $tree = New-ProcessTree $proc
+  try {
+    while ($true) {
+      $remaining = $timeoutMs - [int]$clock.ElapsedMilliseconds
+      if ($remaining -le 0) { break }
+      if ($proc.WaitForExit([Math]::Min(1000, $remaining))) { return }
+      Update-ProcessTree $tree
+    }
+    $killed = Stop-ProcessTreeStatus $tree
+    Fail "timed out after ${timeoutMs}ms waiting for $label ($killed)"
+  } finally {
+    Close-ProcessTree $tree
+  }
+}
+
+# Wait for the update installer with a deadline, polling so the caller can
+# answer its dialogs from -OnTick. On timeout the installer and every process
+# it started are killed, the kill is verified, and the run fails.
+function Wait-InstallerExit([System.Diagnostics.Process]$installer, [int]$timeoutMs, [string]$label, [scriptblock]$OnTick) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $tree = New-ProcessTree $installer
+  try {
+    for ($tick = 1; -not $installer.HasExited; $tick++) {
+      if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+        $killed = Stop-ProcessTreeStatus $tree
+        Fail "$label did not end within ${timeoutMs}ms ($killed)"
+      }
+      if ($OnTick) { & $OnTick }
+      $null = $installer.WaitForExit(500)
+      # Listing every process is not free; every few ticks is enough to
+      # keep children that outlive their parent in the tree.
+      if ($tick % 4 -eq 0) { Update-ProcessTree $tree }
+    }
+  } finally {
+    Close-ProcessTree $tree
+  }
 }
 
 # Absent means the provider reports the path as not found. Any other lookup
@@ -200,15 +335,26 @@ function Invoke-BoundedProcess([string]$filePath, [string[]]$arguments, [int]$ti
   $psi.RedirectStandardError = $true
   $proc = [System.Diagnostics.Process]::new()
   $proc.StartInfo = $psi
+  $tree = $null
   try {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
     if (-not $proc.Start()) { Fail "failed to start process to $label" }
+    $tree = New-ProcessTree $proc
     $proc.StandardInput.Close()
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
-    if (-not $proc.WaitForExit($timeoutMs)) {
-      $killed = 'process tree killed'
-      try { Stop-ProcessTree $proc } catch { $killed = "process tree kill failed: $($_.Exception.Message)" }
-      Fail "timed out after ${timeoutMs}ms while trying to $label ($killed)"
+    # One deadline covers the exit and the end of both output streams: a child
+    # that inherited the pipes keeps them open after the process exits.
+    $streams = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($outTask, $errTask))
+    while (-not ($proc.HasExited -and $streams.IsCompleted)) {
+      $remaining = $timeoutMs - [int]$clock.ElapsedMilliseconds
+      if ($remaining -le 0) {
+        $killed = Stop-ProcessTreeStatus $tree
+        Fail "timed out after ${timeoutMs}ms while trying to $label ($killed)"
+      }
+      $slice = [Math]::Min(100, $remaining)
+      if ($proc.HasExited) { $null = $streams.Wait($slice) } else { $null = $proc.WaitForExit($slice) }
+      Update-ProcessTree $tree
     }
     $stderr = $errTask.GetAwaiter().GetResult()
     $null = $outTask.GetAwaiter().GetResult()
@@ -217,6 +363,7 @@ function Invoke-BoundedProcess([string]$filePath, [string[]]$arguments, [int]$ti
       Fail "failed to $label (exit $($proc.ExitCode))$detail"
     }
   } finally {
+    Close-ProcessTree $tree
     $proc.Dispose()
   }
 }
@@ -804,7 +951,7 @@ process.exit(1)
   }
   # read the exit code later: the handle must be taken while the process runs
   if ($installer) { $null = $installer.Handle }
-  $answered = @()
+  $answered = [System.Collections.Generic.List[string]]::new()
   if ($Fault -eq 'kill-installer' -and $installer) {
     # Wait until hooks.nsh registers RunOnce recovery and moves the previous
     # install aside, then kill the installer to simulate a mid-install crash.
@@ -827,11 +974,12 @@ process.exit(1)
       Start-Sleep -Milliseconds 100
     }
     if (-not $command) {
-      Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue
-      Fail 'kill-installer did not observe RunOnce registration and .previous backup within 60s'
+      $killed = Stop-ProcessTreeStatus $installer
+      Fail "kill-installer did not observe RunOnce registration and .previous backup within 60s ($killed)"
     }
-    Stop-Process -Id $installer.Id -Force
-    if (-not $installer.WaitForExit(30000)) { Fail 'killed installer did not terminate within 30s' }
+    # A crash takes the installer's children down with it: none of them may
+    # keep changing the install while the recovery runs.
+    Stop-ProcessTree $installer 30000
     Step 'installer-killed' @{ seconds = $killClock.Elapsed.TotalSeconds }
     # Re-read RunOnce after the installer process has exited and validate the
     # exact registered executable, switch, and recovery script path before
@@ -892,8 +1040,8 @@ process.exit(1)
     }
     if (-not $newPlaced) {
       RestoreIfeo
-      if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
-      Fail "block-start installer never staged v$ToVersion beside .previous"
+      $killed = Stop-ProcessTreeStatus $installer
+      Fail "block-start installer never staged v$ToVersion beside .previous ($killed)"
     }
     $interceptClock = [Diagnostics.Stopwatch]::StartNew()
     $blockedEvent = $null
@@ -918,8 +1066,8 @@ process.exit(1)
     }
     if (-not $blockedEvent) {
       RestoreIfeo
-      if (-not $installer.HasExited) { Stop-Process -Id $installer.Id -Force -ErrorAction SilentlyContinue }
-      Fail "block-start did not observe IFEO blocker intercepting $ifeoExpectedExe v$ToVersion --updated for attempt $ifeoAttempt"
+      $killed = Stop-ProcessTreeStatus $installer
+      Fail "block-start did not observe IFEO blocker intercepting $ifeoExpectedExe v$ToVersion --updated for attempt $ifeoAttempt ($killed)"
     }
     if (AppProcesses) {
       RestoreIfeo
@@ -935,24 +1083,16 @@ process.exit(1)
       at = $blockedEvent.at
     }
     RestoreIfeo
-    for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
-      Start-Sleep -Milliseconds 500
-    }
-    if (-not $installer.HasExited) {
-      Stop-Process -Id $installer.Id -Force
-      Fail 'block-start installer did not end within 10 minutes'
-    }
+    Wait-InstallerExit $installer 600000 'the block-start installer' $null
     Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
   } elseif ($installer) {
     # an update waits up to 90 s for the new app's start mark; 10 min is a hang
-    for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
-      if ($Fault -eq 'lock-file') { $answered += [MigrationDialogs]::Answer($installer.Id, 'stays as it is') }
-      Start-Sleep -Milliseconds 500
+    $answerDialogs = if ($Fault -eq 'lock-file') {
+      { foreach ($reply in [MigrationDialogs]::Answer($installer.Id, 'stays as it is')) { $answered.Add($reply) } }
+    } else {
+      $null
     }
-    if (-not $installer.HasExited) {
-      Stop-Process -Id $installer.Id -Force
-      Fail 'the installer did not end within 10 minutes'
-    }
+    Wait-InstallerExit $installer 600000 'the installer' $answerDialogs
     Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
   }
   RestoreIfeo
