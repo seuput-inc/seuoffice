@@ -76,7 +76,23 @@ mkdir -p "$out" "$work_dir/from"
 : >"$out/notes.tsv"
 [ -z "$to_receipt" ] || cp "$to_receipt" "$out/to-receipt.json"
 [ -z "$next_receipt" ] || cp "$next_receipt" "$out/next-receipt.json"
-result() { printf '%s\n' "$1" >>"$out/result.txt"; echo "== $1"; }
+# A refused write of the summary or of evidence the receipt is built from (a
+# read-only file, a full disk) is recorded in write_failed, which blocks the
+# passing receipt even where the caller ignores the status.
+write_failed=
+append_line() {
+  if ! printf '%s\n' "$2" >>"$1"; then
+    write_failed="${write_failed:+${write_failed}; }$1"
+    echo "Cannot write $1" >&2
+    return 1
+  fi
+}
+result() {
+  local rc=0
+  append_line "$out/result.txt" "$1" || rc=$?
+  echo "== $1" || rc=$?
+  return "$rc"
+}
 assert_default_paths_absent() {
   if ! node - "$default_ud" "$default_webkit" <<'NODE'
 const fs = require('node:fs')
@@ -511,7 +527,7 @@ build_mac_ui_driver() {
   if [ -n "$mac_ui_bin" ] && [ -x "$mac_ui_bin" ]; then return 0; fi
   local swift_src="$work_dir/mac-ui.swift"
   mac_ui_bin="$work_dir/mac-ui"
-  cat <<'SWIFT' >"$swift_src"
+  cat <<'SWIFT' >"$swift_src" || { result "FAILED: could not write the native macOS UI driver source"; return 1; }
 import AppKit
 import ApplicationServices
 
@@ -771,20 +787,30 @@ diagnose() {
 
 # ---- quitting ----
 quit_target=
+# The request to quit. osascript's own error (the app already gone, a quit the
+# app called off) is left to settle_quit, which judges the quit by whether the
+# process ends; a missed deadline (124) or a process of its group that survived
+# (125) is recorded by run_bounded and returned unchanged.
 ask_quit() {
-  if declare -F run_with_timeout >/dev/null 2>&1; then
-    run_with_timeout 10 osascript \
-      -e 'with timeout of 5 seconds' \
-      -e "tell application id \"$bundle_id\" to quit" \
-      -e 'end timeout' >/dev/null 2>&1 </dev/null || true
+  local rc=0
+  run_bounded "quit request" 10 osascript \
+    -e 'with timeout of 5 seconds' \
+    -e "tell application id \"$bundle_id\" to quit" \
+    -e 'end timeout' 2>/dev/null </dev/null || rc=$?
+  case "$rc" in 124|125) return "$rc" ;; esac
+  return 0
+}
+# pgrep exits 1 only when it found no process; any other failure leaves the
+# app's end unproven.
+quit_done() {
+  local rc=0
+  if [ -n "$quit_target" ]; then
+    ! kill -0 "$quit_target" 2>/dev/null
   else
-    osascript \
-      -e 'with timeout of 5 seconds' \
-      -e "tell application id \"$bundle_id\" to quit" \
-      -e 'end timeout' >/dev/null 2>&1 </dev/null || true
+    pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ]
   fi
 }
-quit_done() { if [ -n "$quit_target" ]; then ! kill -0 "$quit_target" 2>/dev/null; else ! pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null; fi; }
 wait_until() {
   local seconds=$1; shift
   for _ in $(seq "$seconds"); do "$@" && return 0; sleep 1; done
@@ -798,11 +824,11 @@ quit_failed=
 settle_quit() {
   local label=$1 quitting=$2 how=$3 first=no second_sent=no second=no rc=0 verdict note reason
   quit_target=${4:-}
-  if [ "$how" = ask ]; then ask_quit; fi
+  if [ "$how" = ask ]; then ask_quit || return $?; fi
   if wait_until "$first_window" quit_done; then first=yes; fi
   verdict=$(node "$here/quit-policy.mjs" "$quitting" "$first") || rc=$?
   if [ "$rc" = 10 ]; then
-    ask_quit
+    ask_quit || return $?
     second_sent=yes
     if wait_until "$first_window" quit_done; then second=yes; fi
     rc=0
@@ -811,9 +837,9 @@ settle_quit() {
   if [ "$rc" = 0 ]; then
     note=$(node -p 'JSON.parse(process.argv[1]).note ?? ""' "$verdict")
     if [ -n "$note" ]; then
-      printf '%s\t%s\t%s\n' "$label" "$quitting" "$note" >>"$out/notes.tsv"
-      result "$note"
-      result "  (the quit of $quitting, $label)"
+      append_line "$out/notes.tsv" "$label"$'\t'"$quitting"$'\t'"$note" || return $?
+      result "$note" || return $?
+      result "  (the quit of $quitting, $label)" || return $?
     fi
     return 0
   fi
@@ -825,7 +851,14 @@ settle_quit() {
   quit_target=
 }
 stop_app() {
-  if ! pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null; then return 0; fi
+  local rc=0
+  pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then return 0; fi
+  if [ "$rc" -ne 0 ]; then
+    quit_failed="cannot tell whether SeuOffice is running (${1:-stop}, pgrep exit $rc)"
+    result "FAILED: $quit_failed"
+    return "$rc"
+  fi
   settle_quit "${1:-stop}" "$(version)" ask
 }
 # The swap relaunches the updated bundle without --use-mock-keychain, so an
@@ -955,7 +988,7 @@ write_receipt() {
 NODE
 }
 # The run's final status, the last step of the exit trap. A run passes only when
-# it reached its end (run_passed), every cleanup and deadline held, the default
+# it reached its end (run_passed), every cleanup, deadline and write held, the default
 # profile and every WebKit store are removed and proven absent, and the summary
 # and the receipt were written. Nothing but the "passed" line follows the
 # receipt, and any failing exit removes it.
@@ -967,12 +1000,12 @@ finish_exit() {
   if [ "$rc" -eq 0 ]; then
     remove_paths_verified "default profile and WebView store" "${default_ud:-}" "${default_webkit:-}" || rc=1
   fi
-  if [ "$rc" -eq 0 ] && { [ -n "${quit_failed:-}" ] || [ -n "${cleanup_failed:-}" ] || [ -n "${timeout_failed:-}" ]; }; then
+  if [ "$rc" -eq 0 ] && { [ -n "${quit_failed:-}" ] || [ -n "${cleanup_failed:-}" ] || [ -n "${timeout_failed:-}" ] || [ -n "${write_failed:-}" ]; }; then
     rc=1
   fi
   if [ "$rc" -eq 0 ]; then
     if ! { result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)" &&
-      write_receipt && result passed; }; then
+      write_receipt && result passed && [ -z "${write_failed:-}" ]; }; then
       rc=1
       result "FAILED: could not write the summary or the receipt" 2>/dev/null || true
     fi
@@ -990,7 +1023,7 @@ trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_proxy_tls; clean
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
 ui_buttons() {
-  run_with_timeout 35 osascript <<'APPLESCRIPT' 2>&1
+  run_bounded "System Events sheet query" 35 osascript <<'APPLESCRIPT' 2>&1
 with timeout of 30 seconds
   tell application "System Events"
     if not (exists process "SeuOffice") then return "no-process"
@@ -1012,7 +1045,7 @@ end timeout
 APPLESCRIPT
 }
 ui_click() {
-  run_with_timeout 35 osascript - "$1" <<'APPLESCRIPT' 2>&1
+  run_bounded "System Events sheet answer" 35 osascript - "$1" <<'APPLESCRIPT' 2>&1
 on run argv
   set wanted to item 1 of argv
   with timeout of 30 seconds
@@ -1035,13 +1068,26 @@ ui_dump() {
   run_with_timeout 35 osascript -e 'with timeout of 30 seconds' -e 'tell application "System Events" to tell process "SeuOffice" to return entire contents of window 1' -e 'end timeout' 2>&1 </dev/null
 }
 prompt_up() { ui_buttons >"$out/ui-buttons.txt" 2>&1 && grep -q 'Save' "$out/ui-buttons.txt" && grep -q 'Cancel' "$out/ui-buttons.txt"; }
-prompt_gone() { [ "$(ui_buttons 2>&1)" = no-sheet ]; }
+# in this shell, not a command substitution, so a failure ui_buttons records is kept
+prompt_gone() { ui_buttons >"$out/ui-buttons.txt" 2>&1 && [ "$(cat "$out/ui-buttons.txt")" = no-sheet ]; }
 doc_has() { unzip -p "$1" word/document.xml 2>/dev/null | grep -qF -- "$2"; }
 app_alive() { kill -0 "$app_pid" 2>/dev/null; }
 # the update log may hold an earlier run's lines (it is not under the profile this run chose):
 # only what was written since update_log_mark counts
 update_log_mark=0
-no_install_began() { ! tail -n "+$((update_log_mark + 1))" "$ud/update-log.txt" 2>/dev/null | grep -q 'phase will-quit'; }
+# Read whole, not piped into grep -q: grep stops at the first match, tail then
+# dies of SIGPIPE, and pipefail under `!` turned a begun install into none. No
+# log yet means nothing began; a log that cannot be read proves nothing.
+no_install_began() {
+  local log_file="$ud/update-log.txt" lines rc=0
+  lines=$(tail -n "+$((update_log_mark + 1))" "$log_file" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    path_absent "$log_file"
+    return
+  fi
+  case "$lines" in *"phase will-quit"*) return 1 ;; esac
+  return 0
+}
 
 unsaved_fail() {
   diagnose "unsaved-$1"
@@ -1244,6 +1290,6 @@ clear_adhoc_keychain_items || exit 1
 cleanup_proxy_tls || exit 1
 cleanup_secrets || exit 1
 cleanup_work || exit 1
-[ -z "$quit_failed" ] && [ -z "${cleanup_failed:-}" ] && [ -z "${timeout_failed:-}" ] || exit 1
+[ -z "$quit_failed" ] && [ -z "${cleanup_failed:-}" ] && [ -z "${timeout_failed:-}" ] && [ -z "${write_failed:-}" ] || exit 1
 # The receipt is written by the exit trap (finish_exit) after its own cleanup.
 run_passed=true

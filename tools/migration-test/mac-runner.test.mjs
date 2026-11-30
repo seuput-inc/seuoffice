@@ -1479,3 +1479,263 @@ echo "REASON=$cleanup_failed"
     assert.match(res.stdout, /REASON=.*SeuOffice process/, `pgrep exit ${pgrepRc}`)
   }
 })
+
+// Extracts the receipt helpers a passing exit needs, with the real result().
+function receiptHarness() {
+  return [
+    'path_absent',
+    'remove_paths_verified',
+    'append_line',
+    'result',
+    'write_receipt',
+    'finish_exit',
+  ]
+    .map((name) => extractFunction(macRunner, name))
+    .join('\n')
+}
+
+function receiptOut(root, name) {
+  const dir = join(root, name)
+  const out = join(dir, 'out')
+  mkdirSync(out, { recursive: true })
+  writeFileSync(join(out, 'notes.tsv'), '')
+  writeFileSync(join(out, 'result.txt'), '')
+  return {
+    out,
+    prelude: `
+out="${out}"
+default_ud="${join(dir, 'ud')}"
+default_webkit="${join(dir, 'webkit')}"
+from=v0.12.40 to_version=0.13.0 next_version= channel=latest
+to_receipt= next_receipt=
+adhoc_keychain_cleared=true feed_rewritten=false resigned=false
+run_passed=true cleanup_failed= timeout_failed= quit_failed= write_failed=
+`,
+  }
+}
+
+test('P1-j: a refused write of the summary or an evidence file blocks the passing receipt', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-write-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fns = receiptHarness()
+
+  // result() itself reports the refused write and records it.
+  {
+    const { out, prelude } = receiptOut(root, 'result-rc')
+    chmodSync(join(out, 'result.txt'), 0o400)
+    const res = runStrict(`${prelude}
+${fns}
+rc=0
+result "a line" || rc=$?
+echo "RC=$rc"
+echo "WRITE=$write_failed"
+`)
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.doesNotMatch(res.stdout, /^RC=0$/m, 'a refused summary write must not read as success')
+    assert.match(res.stdout, /^WRITE=.*result\.txt/m)
+  }
+
+  // the summary is read-only at the exit: no receipt, a failing exit
+  {
+    const { out, prelude } = receiptOut(root, 'read-only-summary')
+    chmodSync(join(out, 'result.txt'), 0o400)
+    const res = runStrict(`${prelude}
+${fns}
+finish_exit 0
+`)
+    assert.notEqual(res.status, 0, res.stderr + res.stdout)
+    assert.throws(
+      () => readFileSync(join(out, 'result.json')),
+      'receipt written beside a refused summary',
+    )
+  }
+
+  // a line lost earlier, where the caller ignored the status, still blocks the receipt
+  {
+    const { out, prelude } = receiptOut(root, 'lost-line')
+    const res = runStrict(`${prelude}
+${fns}
+chmod 400 "$out/result.txt"
+if ! result "[clean] checked 0.13.0"; then :; fi
+chmod 600 "$out/result.txt"
+finish_exit 0
+`)
+    assert.notEqual(res.status, 0, res.stderr + res.stdout)
+    assert.throws(() => readFileSync(join(out, 'result.json')), 'receipt written after a lost line')
+  }
+
+  // a quit note that cannot be recorded (notes.tsv feeds the receipt) blocks it too
+  {
+    const { out, prelude } = receiptOut(root, 'lost-note')
+    const fnSettle = extractFunction(macRunner, 'settle_quit')
+    const res = runStrict(`${prelude}
+here="${import.meta.dirname}"
+first_window=1
+calls=0
+ask_quit() { :; }
+diagnose() { :; }
+# the first request does not end the app (0.12.43), the second does
+wait_until() { calls=$((calls + 1)); [ "$calls" -ge 2 ]; }
+${fns}
+${fnSettle}
+chmod 400 "$out/notes.tsv"
+settle_quit stop 0.12.43 ask || true
+chmod 600 "$out/notes.tsv"
+finish_exit 0
+`)
+    assert.notEqual(res.status, 0, res.stderr + res.stdout)
+    assert.throws(() => readFileSync(join(out, 'result.json')), 'receipt written after a lost note')
+  }
+})
+
+test('P1-k: a quit request whose osascript group survives or misses its deadline is a failure, never success', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-askquit-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fns = [receiptHarness(), extractFunction(macRunner, 'run_bounded')].join('\n')
+  const fnAsk = extractFunction(macRunner, 'ask_quit')
+  const fnSettle = extractFunction(macRunner, 'settle_quit')
+  for (const [rc, fails] of [
+    [125, true],
+    [124, true],
+    // osascript's own error (the app already gone): settle_quit judges by the process
+    [1, false],
+    [0, false],
+  ]) {
+    const { out, prelude } = receiptOut(root, `rc-${rc}`)
+    const res = runStrict(`${prelude}
+bundle_id=com.seuput.seuoffice
+here="${import.meta.dirname}"
+first_window=1
+run_with_timeout() { shift; [ "$1" = osascript ] || return 99; return ${rc}; }
+diagnose() { :; }
+wait_until() { return 0; }
+${fns}
+${fnAsk}
+${fnSettle}
+arc=0
+ask_quit || arc=$?
+echo "ASK=$arc"
+src=0
+settle_quit stop 0.12.44 ask || src=$?
+echo "SETTLE=$src"
+finish_exit 0
+`)
+    const receipt = (() => {
+      try {
+        return readFileSync(join(out, 'result.json'), 'utf8')
+      } catch {
+        return null
+      }
+    })()
+    if (fails) {
+      assert.match(res.stdout, new RegExp(`^ASK=${rc}$`, 'm'), res.stderr + res.stdout)
+      assert.match(res.stdout, new RegExp(`^SETTLE=${rc}$`, 'm'), res.stderr + res.stdout)
+      assert.notEqual(res.status, 0, `osascript ${rc}: ${res.stderr}${res.stdout}`)
+      assert.equal(receipt, null, `osascript ${rc}: a passing receipt was issued`)
+    } else {
+      assert.match(res.stdout, /^ASK=0$/m, res.stderr + res.stdout)
+      assert.equal(res.status, 0, `osascript ${rc}: ${res.stderr}${res.stdout}`)
+      assert.notEqual(receipt, null, `osascript ${rc}: no receipt`)
+    }
+  }
+})
+
+test('P1-k: an unverifiable process listing never reads as a quit app', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-pgrep-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const binDir = join(root, 'bin')
+  mkdirSync(binDir)
+  writeStub(join(binDir, 'pgrep'), '#!/bin/sh\nexit "${PGREP_RC:-3}"\n')
+  const fnDone = extractFunction(macRunner, 'quit_done')
+  const fnStop = extractFunction(macRunner, 'stop_app')
+  for (const pgrepRc of [2, 3]) {
+    const res = runStrict(
+      `
+app="/nonexistent/SeuOffice.app"
+quit_target=
+quit_failed=
+result() { printf '%s\\n' "$1"; }
+version() { echo 0.13.0; }
+settle_quit() { echo SETTLE_CALLED; }
+${fnDone}
+${fnStop}
+if quit_done; then echo DONE; else echo NOT_DONE; fi
+src=0
+stop_app probe || src=$?
+echo "STOP=$src"
+`,
+      { env: { PATH: `${binDir}:${process.env.PATH ?? ''}`, PGREP_RC: String(pgrepRc) } },
+    )
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.match(res.stdout, /^NOT_DONE$/m, `pgrep exit ${pgrepRc} read as a quit app`)
+    assert.doesNotMatch(res.stdout, /^STOP=0$/m, `stop_app passed on pgrep exit ${pgrepRc}`)
+  }
+})
+
+test('P1-k: the unsaved-changes checks fail closed on unreadable logs, cut listings and surviving osascript groups', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-unsaved-'))
+  const ud = join(root, 'ud')
+  mkdirSync(ud)
+  t.after(() => {
+    chmodSync(join(ud, 'update-log.txt'), 0o600)
+    rmSync(root, { recursive: true, force: true })
+  })
+  const log = join(ud, 'update-log.txt')
+  const fnInstall = extractFunction(macRunner, 'no_install_began')
+  const fnAbsent = extractFunction(macRunner, 'path_absent')
+  const check = () =>
+    runStrict(`
+ud="${ud}"
+update_log_mark=0
+${fnAbsent}
+${fnInstall}
+if no_install_began; then echo NO_INSTALL; else echo INSTALL; fi
+`)
+  // the install began, and a long log follows the line (grep -q stops early)
+  writeFileSync(log, 'phase will-quit\n' + 'phase download progress 50%\n'.repeat(200000))
+  let res = check()
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.match(res.stdout, /^INSTALL$/m, 'an install that began must be seen in a long log')
+  // a log that exists but cannot be read proves nothing
+  writeFileSync(log, 'phase checking\n')
+  chmodSync(log, 0o000)
+  res = check()
+  assert.match(res.stdout, /^INSTALL$/m, 'an unreadable log must not read as no install')
+  chmodSync(log, 0o600)
+  // no log yet: nothing began
+  rmSync(log)
+  res = check()
+  assert.match(res.stdout, /^NO_INSTALL$/m, res.stderr + res.stdout)
+  writeFileSync(log, '')
+
+  // the sheet query printed "no-sheet" but its group survived: not a closed sheet
+  const out = join(root, 'out')
+  mkdirSync(out)
+  const fns = ['run_bounded', 'ui_buttons', 'ui_click', 'prompt_gone']
+    .map((name) => extractFunction(macRunner, name))
+    .join('\n')
+  res = runStrict(`
+out="${out}"
+timeout_failed=
+result() { printf '%s\\n' "$1"; }
+run_with_timeout() { cat >/dev/null; echo no-sheet; return 125; }
+${fns}
+if prompt_gone; then echo GONE; else echo NOT_GONE; fi
+echo "T1=$timeout_failed"
+timeout_failed=
+run_with_timeout() { cat >/dev/null; echo "clicked Cancel"; return 125; }
+crc=0
+ui_click Cancel >"$out/ui-click.txt" 2>&1 || crc=$?
+echo "CLICK=$crc"
+echo "T2=$timeout_failed"
+`)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.match(res.stdout, /^NOT_GONE$/m, 'a surviving sheet query must not read as a closed sheet')
+  assert.match(res.stdout, /^T1=.+left processes running/m)
+  assert.match(res.stdout, /^CLICK=125$/m)
+  assert.match(res.stdout, /^T2=.+left processes running/m)
+})
