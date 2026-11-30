@@ -143,7 +143,7 @@ test('win-desktop.ps1 kill-installer waits for RunOnce registration and .previou
   assert.match(killBody, /SeuOfficeRestorePrevious/)
   assert.match(killBody, /seuoffice-restore-previous\.cmd/)
   assert.match(killBody, /\.previous/)
-  assert.match(killBody, /Stop-ProcessTree\s+\$installer\s+30000/)
+  assert.match(killBody, /Stop-ProcessTree\s+\$installerTree\s+30000/)
 })
 
 test('win-desktop.ps1 kill-installer re-reads RunOnce after installer exit, strictly validates command/args, runs registered command, and verifies cleanup (P0)', () => {
@@ -175,7 +175,7 @@ test('win-desktop.ps1 kill-installer re-reads RunOnce after installer exit, stri
   const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
   const killEnd = winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart)
   const killBody = winDesktop.slice(killStart, killEnd)
-  const waitExitIdx = killBody.indexOf('Stop-ProcessTree $installer 30000')
+  const waitExitIdx = killBody.indexOf('Stop-ProcessTree $installerTree 30000')
   assert.ok(waitExitIdx > 0)
   const afterWait = killBody.slice(waitExitIdx)
   // Must re-read RunOnce from registry AFTER the installer tree is gone and run the validated registered command, not hardcoded `& cmd.exe /c $script`.
@@ -509,7 +509,9 @@ test(
 function RestoreIfeo { }
 function StopApp { }
 function CleanupProxyTls { }
+function Close-ProcessTree($tree) { }
 $held = $null
+$installerTree = $null
 $script:feed = $null
 $script:workDir = '/work'
 $script:secretsDir = '/secrets'
@@ -633,7 +635,9 @@ for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath $pidFile); $i++) { Sta
 $childPid = [int](Get-Content -Raw -LiteralPath $pidFile)
 $ticks = [System.Collections.Generic.List[int]]::new()
 $failure = $null
-try { Wait-InstallerExit $installer 1500 'the installer' { $ticks.Add(1) } } catch { $failure = $_.Exception.Message }
+$tree = New-ProcessTree $installer
+try { Wait-InstallerExit $tree 1500 'the installer' { $ticks.Add(1) } } catch { $failure = $_.Exception.Message }
+Close-ProcessTree $tree
 # Stop-ProcessTree verified the tree, so the child must already be gone.
 $childAlive = [bool](Get-Process -Id $childPid -ErrorAction SilentlyContinue)
 if ($childAlive) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
@@ -642,7 +646,9 @@ $quickJs = Join-Path $env:INST_DIR 'quick.cjs'
 Set-Content -LiteralPath $quickJs -Value 'setTimeout(()=>process.exit(4),200)'
 $quick = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($quickJs) -PassThru -NoNewWindow
 $null = $quick.Handle
-Wait-InstallerExit $quick 30000 'the quick installer' $null
+$quickTree = New-ProcessTree $quick
+Wait-InstallerExit $quickTree 30000 'the quick installer' $null
+Close-ProcessTree $quickTree
 
 # A member that does not die is reported by PID instead of counted as stopped.
 function Update-ProcessTree($tree) { }
@@ -675,6 +681,138 @@ try { Stop-ProcessTree $fakeTree 300 } catch { $survivor = $_.Exception.Message 
 
     // No installer timeout or failure path may stop only the parent process.
     assert.doesNotMatch(winDesktop, /Stop-Process\s+-Id\s+\$installer\.Id/)
-    assert.equal(winDesktop.match(/Wait-InstallerExit\s+\$installer\s+600000/g)?.length, 2)
+    assert.equal(winDesktop.match(/Wait-InstallerExit\s+\$installerTree\s+600000/g)?.length, 2)
+  },
+)
+
+test(
+  'the installer tree is tracked from discovery: a grandchild orphaned by an exited child is killed and verified before installer-killed (P1)',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-orphan-'))
+    try {
+      const out = runPs(
+        [...treeFns, 'Wait-InstallerState'],
+        String.raw`
+$midJs = Join-Path $env:ORPHAN_DIR 'mid.cjs'
+$installerJs = Join-Path $env:ORPHAN_DIR 'installer.cjs'
+# The middle child starts a detached grandchild and exits, so the grandchild
+# outlives its parent while the installer itself keeps running.
+Set-Content -LiteralPath $midJs -Value "const fs=require('fs');const g=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore',detached:true});g.unref();fs.writeFileSync(process.argv[3],String(process.pid));fs.writeFileSync(process.argv[2],String(g.pid));setTimeout(()=>process.exit(0),1500)"
+Set-Content -LiteralPath $installerJs -Value "require('child_process').spawn(process.execPath,process.argv.slice(2),{stdio:'ignore'});setTimeout(()=>{},60000)"
+function Start-Installer([string]$tag) {
+  $gc = Join-Path $env:ORPHAN_DIR "$tag.gc.pid"
+  $mid = Join-Path $env:ORPHAN_DIR "$tag.mid.pid"
+  $p = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($installerJs, $midJs, $gc, $mid) -PassThru -NoNewWindow
+  $null = $p.Handle
+  return @{ Process = $p; Gc = $gc; Mid = $mid }
+}
+function Test-Alive([int]$id) { [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
+# Ready once the grandchild is running and its parent has exited.
+function Orphaned($run) {
+  if (-not ((Test-Path -LiteralPath $run.Gc) -and (Test-Path -LiteralPath $run.Mid))) { return $null }
+  if (Test-Alive ([int](Get-Content -Raw -LiteralPath $run.Mid))) { return $null }
+  return [int](Get-Content -Raw -LiteralPath $run.Gc)
+}
+$cases = [ordered]@{}
+
+# Tracked from discovery, as the kill-installer fault does.
+$run = Start-Installer 'tracked'
+$tree = New-ProcessTree $run.Process
+$gcPid = Wait-InstallerState $tree 15000 100 { Orphaned $run }
+$killFailure = $null
+try { Stop-ProcessTree $tree 10000 } catch { $killFailure = $_.Exception.Message }
+$cases.tracked = @{
+  ready = [bool]$gcPid; tracked = $tree.Members.ContainsKey([int]$gcPid)
+  killFailure = $killFailure; gcAlive = (Test-Alive $gcPid); installerExited = $run.Process.HasExited
+}
+Close-ProcessTree $tree
+if ($gcPid -and (Test-Alive $gcPid)) { Stop-Process -Id $gcPid -Force -ErrorAction SilentlyContinue }
+
+# A tree first built at kill time cannot see the orphan: the scenario is real.
+$run = Start-Installer 'late'
+for ($i = 0; $i -lt 150 -and -not ($late = Orphaned $run); $i++) { Start-Sleep -Milliseconds 100 }
+$lateTree = New-ProcessTree $run.Process
+$cases.lateTracked = $lateTree.Members.ContainsKey([int]$late)
+try { Stop-ProcessTree $lateTree 10000 } catch { }
+Close-ProcessTree $lateTree
+$cases.lateGcAlive = Test-Alive $late
+if ($late -and (Test-Alive $late)) { Stop-Process -Id $late -Force -ErrorAction SilentlyContinue }
+
+# A bare process is refused: the tree must come from the caller's tracking.
+$bare = Start-Process -FilePath $env:NODE_EXE -ArgumentList @('-e', 'setTimeout(()=>{},60000)') -PassThru -NoNewWindow
+$cases.bareRefused = $false
+try { Stop-ProcessTree $bare 5000 } catch { $cases.bareRefused = $true }
+$bare.Kill($true)
+
+# The wait ends with $null when the installer exits first or the deadline passes.
+$quick = Start-Process -FilePath $env:NODE_EXE -ArgumentList @('-e', 'process.exit(0)') -PassThru -NoNewWindow
+$null = $quick.Handle
+$quickTree = New-ProcessTree $quick
+$cases.exited = Wait-InstallerState $quickTree 15000 100 { $null }
+Close-ProcessTree $quickTree
+$slow = Start-Process -FilePath $env:NODE_EXE -ArgumentList @('-e', 'setTimeout(()=>{},60000)') -PassThru -NoNewWindow
+$null = $slow.Handle
+$slowTree = New-ProcessTree $slow
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$cases.timedOut = Wait-InstallerState $slowTree 600 100 { $null }
+$cases.timeoutMs = $clock.ElapsedMilliseconds
+Stop-ProcessTree $slowTree 5000
+Close-ProcessTree $slowTree
+$cases | ConvertTo-Json -Compress -Depth 4
+`,
+        { ORPHAN_DIR: dir },
+      )
+      assert.equal(out.tracked.ready, true)
+      assert.equal(out.tracked.tracked, true, 'the orphaned grandchild must stay in the tree')
+      assert.equal(out.tracked.killFailure, null)
+      assert.equal(out.tracked.gcAlive, false, 'the orphaned grandchild must be killed')
+      assert.equal(out.tracked.installerExited, true)
+      assert.equal(out.lateTracked, false, 'the scenario must hide the orphan from a late tree')
+      assert.equal(out.lateGcAlive, true)
+      assert.equal(out.bareRefused, true)
+      assert.equal(out.exited, null)
+      assert.equal(out.timedOut, null)
+      assert.ok(out.timeoutMs < 600 + 5000, `deadline overrun: ${out.timeoutMs}ms`)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // Every installer wait and kill uses the tree tracked since discovery, and
+    // installer-killed is recorded only after the verified kill of that tree.
+    const discovered = winDesktop.indexOf(
+      "if (-not $installer) { Fail 'the update did not start an installer' }",
+    )
+    const treeCreated = winDesktop.indexOf(
+      '$installerTree = New-ProcessTree $installer',
+      discovered,
+    )
+    assert.ok(
+      discovered > 0 && treeCreated > discovered,
+      'the tree must start right after discovery',
+    )
+    assert.ok(
+      treeCreated < winDesktop.indexOf("Step 'installer-started'", discovered),
+      'tracking must start before anything else runs',
+    )
+    assert.doesNotMatch(winDesktop, /Stop-ProcessTree(Status)?\s+\$installer\b(?!Tree)/)
+    assert.doesNotMatch(winDesktop, /Wait-InstallerExit\s+\$installer\b(?!Tree)/)
+    const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
+    const killBody = winDesktop.slice(
+      killStart,
+      winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart),
+    )
+    assert.match(killBody, /Wait-InstallerState\s+\$installerTree\b/)
+    assert.doesNotMatch(killBody, /Start-Sleep/, 'every poll must also update the tree')
+    const kill = killBody.indexOf('Stop-ProcessTree $installerTree')
+    assert.ok(kill > 0 && kill < killBody.indexOf("Step 'installer-killed'"))
+    const blockStart = winDesktop.indexOf("} elseif ($Fault -eq 'block-start' -and $installer)")
+    const blockBody = winDesktop.slice(
+      blockStart,
+      winDesktop.indexOf('} elseif ($installer)', blockStart),
+    )
+    assert.doesNotMatch(blockBody, /Start-Sleep/, 'every poll must also update the tree')
+    const finallyBlock = winDesktop.slice(winDesktop.lastIndexOf('} finally {'))
+    assert.match(finallyBlock, /Close-ProcessTree\s+\$installerTree\b/)
   },
 )
