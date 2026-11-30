@@ -356,11 +356,6 @@ test('hooks.nsh seuoffice_failed verifies directory rename and reg import before
   )
 })
 
-test('hooks.nsh removes the uninstall backup file after a committed install', () => {
-  const afterStarted = hooks.slice(hooks.indexOf('seuoffice_started:'))
-  assert.match(afterStarted, /Delete\s+"\$\{SEUOFFICE_UNINSTALL_BACKUP\}"/)
-})
-
 test('hooks.nsh crash window 1: backup created before RunOnce registration and atomic .reg.pending staging never lock out retries', () => {
   const preinstall = hooks.slice(
     hooks.indexOf('!macro NSIS_HOOK_PREINSTALL'),
@@ -635,18 +630,18 @@ test('hooks.nsh crash window 2: committed install cleans backups before RunOnce 
   const writeAttempt = afterStarted.indexOf(
     'FileOpen $6 "$INSTDIR\\${SEUOFFICE_ATTEMPT_PREFIX}$SeuOfficeAttempt" w',
   )
-  const delPending = afterStarted.indexOf('Delete "${SEUOFFICE_UNINSTALL_PENDING}"')
-  const delBackup = afterStarted.indexOf('Delete "${SEUOFFICE_UNINSTALL_BACKUP}"')
-  const delRunOnce = afterStarted.indexOf(
+  const clear = afterStarted.indexOf('!insertmacro SeuOfficeClearRestoreState')
+  assert.ok(writeAttempt !== -1 && writeAttempt < clear)
+  const cleanup = (macroBody('SeuOfficeClearRestoreState') ?? []).join('\n')
+  const delPending = cleanup.indexOf('Delete "${SEUOFFICE_UNINSTALL_PENDING}"')
+  const delBackup = cleanup.indexOf('Delete "${SEUOFFICE_UNINSTALL_BACKUP}"')
+  const delRunOnce = cleanup.indexOf(
     'DeleteRegValue HKCU "${SEUOFFICE_RUNONCE}" "${SEUOFFICE_RESTORE_VALUE}"',
   )
-  const delScript = afterStarted.indexOf('Delete "${SEUOFFICE_RESTORE_SCRIPT}"')
-  assert.ok(writeAttempt !== -1 && delPending !== -1 && delBackup !== -1 && delRunOnce !== -1)
+  const delScript = cleanup.indexOf('Delete "${SEUOFFICE_RESTORE_SCRIPT}"')
+  assert.ok(delPending !== -1 && delBackup !== -1 && delRunOnce !== -1)
   assert.ok(
-    writeAttempt < delPending &&
-      delPending < delBackup &&
-      delBackup < delRunOnce &&
-      delRunOnce < delScript,
+    delPending < delBackup && delBackup < delRunOnce && delRunOnce < delScript,
     'committed cleanup must remove .reg.pending and .reg BEFORE deleting RunOnce so crashes never orphan backups without RunOnce',
   )
 
@@ -907,7 +902,11 @@ function expandMacros(lines, stubs) {
 // the template starts and enters the install section. `stubs` maps a macro to
 // a function of the variables and its raw arguments (return 'quit' to end the
 // installer); `messageBox` answers a MessageBox with the button's ID name.
-function runNsis(lines, vars, { stubs = {}, messageBox, silent = false } = {}) {
+// `world`, when given, is the user's files and HKCU for the file and registry
+// instructions: files (paths), contents (path -> lines), locked (files Delete,
+// RMDir and Rename leave in place), keys, stuckKeys (keys DeleteRegKey leaves),
+// values ('key\\name'), exec (nsExec command -> exit code), started.
+function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } = {}) {
   const code = expandMacros(lines, stubs)
   const nextBranch = new Map()
   const endIf = new Map()
@@ -946,6 +945,8 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false } = {}) {
       return was
     }
     if (expr === '${Silent}') return silent
+    const exists = /^\$\{FileExists\} ("[^"]*")$/.exec(expr)
+    if (exists) return world.files.has(value(exists[1]))
     const cmd = /^\$\{Cmd\} `(.*)`$/.exec(expr)
     if (cmd) {
       const box = /^MessageBox (\S+) ("[^"]*") (ID\w+)$/.exec(cmd[1])
@@ -993,6 +994,85 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false } = {}) {
       .includes(option.toLowerCase())
   const result = { quit: false, errorLevel: undefined, details: [] }
   const stack = []
+  const reading = new Map()
+  // NSIS's Delete, RMDir and Rename set the error flag on what they cannot
+  // remove or move; DeleteRegKey also on a key that is not there
+  const fileOrRegistry = (t) => {
+    const under = (dir) => [...world.files].filter((f) => f === dir || f.startsWith(`${dir}\\`))
+    const [op, a, b] = t.slice(1).map(value)
+    switch (t[0]) {
+      case 'Delete':
+        if (world.locked.has(op)) errors = true
+        else world.files.delete(op)
+        return true
+      case 'RMDir': {
+        for (const f of under(a)) {
+          if (world.locked.has(f)) errors = true
+          else world.files.delete(f)
+        }
+        return true
+      }
+      case 'Rename': {
+        const moved = under(op)
+        if (moved.length === 0 || moved.some((f) => world.locked.has(f))) {
+          errors = true
+          return true
+        }
+        for (const f of moved) {
+          world.files.delete(f)
+          world.files.add(a + f.slice(op.length))
+        }
+        return true
+      }
+      case 'FileOpen':
+        if (b === 'w') {
+          world.files.add(a)
+          world.contents.set(a, [])
+        } else if (!world.files.has(a)) {
+          errors = true
+          vars[t[1]] = ''
+          return true
+        }
+        vars[t[1]] = a
+        reading.set(a, 0)
+        return true
+      case 'FileRead': {
+        const at = reading.get(op)
+        const line = (world.contents.get(op) ?? [])[at]
+        vars[t[2]] = line === undefined ? '' : `${line}\r\n`
+        reading.set(op, at + 1)
+        return true
+      }
+      case 'FileWrite':
+        world.contents.get(op).push(a.replace(/\r\n$/, ''))
+        return true
+      case 'FileClose':
+      case 'SetOutPath':
+        return true
+      case '${TrimNewLines}':
+        vars[t[2]] = op.replace(/[\r\n]+$/, '')
+        return true
+      case 'DeleteRegValue':
+        world.values.delete(`${a}\\${b}`)
+        return true
+      case 'DeleteRegKey':
+        if (!world.keys.has(a) || world.stuckKeys.has(a)) errors = true
+        else world.keys.delete(a)
+        return true
+      case 'EnumRegKey':
+        vars[t[1]] = ''
+        if (!world.keys.has(b)) errors = true
+        return true
+      case 'nsExec::Exec':
+        stack.push(String(world.exec(op)))
+        return true
+      case 'nsis_tauri_utils::RunAsUser':
+        world.started.push(op)
+        return true
+      default:
+        return false
+    }
+  }
   let steps = 0
   for (let pc = 0; pc < code.length;) {
     if (++steps > 100000) throw new Error('NSIS simulator loop')
@@ -1062,6 +1142,8 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false } = {}) {
       }
       if (!(t[3] in ops)) throw new Error(`unhandled IntOp: ${line}`)
       vars[t[1]] = String(ops[t[3]])
+    } else if (world && fileOrRegistry(t)) {
+      // done by fileOrRegistry
     } else if (t[0] === 'DetailPrint') result.details.push(value(t[1]))
     else if (t[0] === 'SetErrorLevel') result.errorLevel = Number(value(t[1]))
     else if (t[0] === 'Quit') {
@@ -1378,5 +1460,218 @@ test('hooks.nsh reads --updated as Windows splits the command line', () => {
       windowsArgs(cmdline).slice(1).includes('--updated'),
       JSON.stringify(cmdline),
     )
+  }
+})
+
+// ---- the installer's own cleanup of the restore state ----
+
+const INSTDIR = 'C:\\Users\\me\\AppData\\Local\\SeuOffice'
+const PENDING = '${SEUOFFICE_UNINSTALL_PENDING}'
+const BACKUP = '${SEUOFFICE_UNINSTALL_BACKUP}'
+const SCRIPT = '${SEUOFFICE_RESTORE_SCRIPT}'
+const UNINSTALL_KEY = '${SEUOFFICE_UNINSTALL_KEY}'
+const RUNONCE = '${SEUOFFICE_RUNONCE}\\${SEUOFFICE_RESTORE_VALUE}'
+const EXE = `${INSTDIR}\\\${MAINBINARYNAME}.exe`
+const attemptMarker = (attempt) => `${INSTDIR}\\\${SEUOFFICE_ATTEMPT_PREFIX}${attempt}`
+
+// The user's files and HKCU while an attempt's restore state is in place:
+// .reg.pending names the attempt and its mode, RunOnce runs the script, and
+// the installed version's Uninstall key is there.
+function restoreWorld(attempt, mode, { locked = [], stuckKeys = [], files = [] } = {}) {
+  const world = {
+    files: new Set([PENDING, SCRIPT, EXE, ...files]),
+    contents: new Map([[PENDING, [attempt, mode]]]),
+    locked: new Set(locked),
+    keys: new Set([UNINSTALL_KEY]),
+    stuckKeys: new Set(stuckKeys),
+    values: new Set([RUNONCE]),
+    started: [],
+    imports: 0,
+    exec: (command) => {
+      if (command.includes('reg.exe" import ')) {
+        world.imports += 1
+        world.keys.add(UNINSTALL_KEY)
+      }
+      return 0
+    },
+  }
+  if (mode === 'backup') world.files.add(BACKUP)
+  return world
+}
+
+function linesBetween(macro, from, to) {
+  const lines = macroBody(macro)
+  const start = lines.findIndex((l) => l.trim() === from)
+  const end = lines.findIndex((l, i) => i > start && l.trim() === to)
+  assert.ok(start !== -1 && end !== -1, `${macro} must hold ${from} before ${to}`)
+  return lines.slice(start, end)
+}
+
+const keepInstalled = { SeuOfficeKeepInstalled: () => 'quit' }
+
+// NSIS_HOOK_PREINSTALL's reconciliation of an earlier attempt's restore state,
+// as the next installer runs it.
+function reconcileOnNextInstall(world) {
+  const lines = linesBetween(
+    'NSIS_HOOK_PREINSTALL',
+    '${If} ${FileExists} "${SEUOFFICE_UNINSTALL_PENDING}"',
+    '${If} ${FileExists} "$INSTDIR\\${MAINBINARYNAME}.exe"',
+  )
+  return runNsis(lines, { $INSTDIR: INSTDIR }, { stubs: keepInstalled, world })
+}
+
+// NSIS_HOOK_POSTINSTALL once the new version stands, up to the updater cache.
+function commitInstall(world, attempt) {
+  const lines = linesBetween(
+    'NSIS_HOOK_POSTINSTALL',
+    'FileOpen $6 "$INSTDIR\\${SEUOFFICE_COMPLETE_MARK}" w',
+    'CreateDirectory "${SEUOFFICE_UPDATER_CACHE}"',
+  )
+  const vars = {
+    $INSTDIR: INSTDIR,
+    $SeuOfficeAttempt: attempt,
+    $SeuOfficePrevious: `${INSTDIR}.previous`,
+    $SeuOfficeOldKey: '',
+  }
+  return runNsis(lines, vars, { world })
+}
+
+function assertRecoveryKept(world, attemptFile) {
+  for (const file of [PENDING, SCRIPT, ...(attemptFile ? [attemptFile] : [])]) {
+    assert.ok(world.files.has(file), `${file} must be kept`)
+  }
+  assert.ok(world.values.has(RUNONCE), 'the RunOnce entry must be kept')
+}
+
+test('hooks.nsh: a committed install that cannot remove .reg.pending keeps the attempt marker and RunOnce, and the next install keeps the healthy Uninstall key', () => {
+  for (const mode of ['delete-only', 'backup']) {
+    const attempt = '0.13.0-100-200'
+    const marker = attemptMarker(attempt)
+    const world = restoreWorld(attempt, mode, {
+      locked: [PENDING],
+      files: [`${INSTDIR}.previous\\\${MAINBINARYNAME}.exe`],
+    })
+    commitInstall(world, attempt)
+    assertRecoveryKept(world, marker)
+    if (mode === 'backup') assert.ok(world.files.has(BACKUP), 'the backup must be kept')
+    // the previous version is no longer needed: RunOnce takes the committed branch
+    assert.equal(world.files.has(`${INSTDIR}.previous\\\${MAINBINARYNAME}.exe`), false)
+
+    // the next installer, .reg.pending still held: it stops before writing anything
+    const held = reconcileOnNextInstall(world)
+    assert.equal(held.quit, true, `${mode}: the next install must stop`)
+    assert.ok(world.keys.has(UNINSTALL_KEY), `${mode}: the healthy Uninstall key must stay`)
+    assert.equal(world.imports, 0, `${mode}: the old key must not be imported over it`)
+    assertRecoveryKept(world, marker)
+
+    // once .reg.pending can go, the committed state is cleared and the install goes on
+    world.locked.clear()
+    const freed = reconcileOnNextInstall(world)
+    assert.equal(freed.quit, false)
+    assert.ok(world.keys.has(UNINSTALL_KEY))
+    assert.equal(world.imports, 0)
+    assert.deepEqual(
+      [...world.files].sort(),
+      [EXE, `${INSTDIR}\\\${SEUOFFICE_COMPLETE_MARK}`].sort(),
+    )
+    assert.equal(world.values.has(RUNONCE), false)
+  }
+})
+
+test('hooks.nsh: a committed install clears its restore state when .reg.pending goes', () => {
+  const attempt = '0.13.0-100-200'
+  const world = restoreWorld(attempt, 'backup')
+  commitInstall(world, attempt)
+  assert.deepEqual([...world.files].sort(), [EXE, `${INSTDIR}\\\${SEUOFFICE_COMPLETE_MARK}`].sort())
+  assert.equal(world.values.has(RUNONCE), false)
+})
+
+test('hooks.nsh: the next install keeps an interrupted attempt restore state when a step of its cleanup fails', () => {
+  // delete-only: the failed Tauri key cannot be removed (DeleteRegKey's error
+  // flag is no proof, as it is also set on a key that is gone)
+  const stuck = restoreWorld('0.13.0-1-2', 'delete-only', { stuckKeys: [UNINSTALL_KEY] })
+  assert.equal(reconcileOnNextInstall(stuck).quit, true)
+  assertRecoveryKept(stuck)
+
+  // delete-only and backup: .reg.pending cannot be removed after the restore
+  for (const mode of ['delete-only', 'backup']) {
+    const world = restoreWorld('0.13.0-1-2', mode, { locked: [PENDING] })
+    assert.equal(reconcileOnNextInstall(world).quit, true, mode)
+    assertRecoveryKept(world)
+    if (mode === 'backup') assert.ok(world.files.has(BACKUP))
+  }
+
+  // the same attempts go through once nothing is held
+  const deleteOnly = restoreWorld('0.13.0-1-2', 'delete-only')
+  assert.equal(reconcileOnNextInstall(deleteOnly).quit, false)
+  assert.equal(deleteOnly.keys.has(UNINSTALL_KEY), false)
+  assert.deepEqual([...deleteOnly.files], [EXE])
+  assert.equal(deleteOnly.values.has(RUNONCE), false)
+  const backup = restoreWorld('0.13.0-1-2', 'backup')
+  assert.equal(reconcileOnNextInstall(backup).quit, false)
+  assert.equal(backup.imports, 1)
+  assert.deepEqual([...backup.files], [EXE])
+})
+
+test('hooks.nsh: a rollback keeps RunOnce recovery while the failed key or .reg.pending is still there', () => {
+  const failed = macroBody('NSIS_HOOK_POSTINSTALL')
+  const lines = failed.slice(
+    failed.findIndex((l) => l.trim() === 'seuoffice_failed:') + 1,
+    failed.findIndex((l) => l.trim() === 'seuoffice_started:'),
+  )
+  const rollback = (mode, options) => {
+    const world = restoreWorld('0.13.0-1-2', mode, {
+      ...options,
+      files: [`${INSTDIR}.previous\\\${MAINBINARYNAME}.exe`],
+    })
+    world.files.delete(EXE)
+    world.files.add(`${INSTDIR}\\new.dll`)
+    const vars = {
+      $INSTDIR: INSTDIR,
+      $SeuOfficePrevious: `${INSTDIR}.previous`,
+      $SeuOfficeHadUninstall: mode === 'backup' ? '1' : '0',
+    }
+    return { world, result: runNsis(lines, vars, { world }) }
+  }
+
+  // the failed Tauri key stays: nothing is imported over it and RunOnce stays
+  for (const mode of ['delete-only', 'backup']) {
+    const { world, result } = rollback(mode, { stuckKeys: [UNINSTALL_KEY] })
+    assert.equal(result.errorLevel, 4, mode)
+    assert.equal(world.imports, 0)
+    assertRecoveryKept(world)
+  }
+
+  // the restore went through but .reg.pending is held: the previous version
+  // starts, and RunOnce finishes the cleanup
+  const { world, result } = rollback('backup', { locked: [PENDING] })
+  assert.equal(result.errorLevel, 3)
+  assert.deepEqual(world.started, [EXE])
+  assertRecoveryKept(world)
+  assert.ok(world.files.has(BACKUP))
+
+  const clean = rollback('backup', {})
+  assert.equal(clean.result.errorLevel, 3)
+  assert.deepEqual([...clean.world.files], [EXE])
+  assert.equal(clean.world.values.has(RUNONCE), false)
+})
+
+test('hooks.nsh: an install that cannot set the folder aside keeps RunOnce while .reg.pending is held', () => {
+  const lines = linesBetween(
+    'NSIS_HOOK_PREINSTALL',
+    'Rename "$INSTDIR" "$INSTDIR.previous"',
+    'StrCpy $SeuOfficePrevious "$INSTDIR.previous"',
+  )
+  for (const [locked, kept] of [
+    [[EXE, PENDING], true],
+    [[EXE], false],
+  ]) {
+    const world = restoreWorld('0.13.0-1-2', 'backup', { locked })
+    const result = runNsis(lines, { $INSTDIR: INSTDIR }, { stubs: keepInstalled, world })
+    assert.equal(result.quit, true)
+    assert.equal(world.files.has(PENDING), kept)
+    assert.equal(world.files.has(BACKUP), kept)
+    assert.equal(world.files.has(SCRIPT), kept)
+    assert.equal(world.values.has(RUNONCE), kept)
   }
 })
