@@ -904,7 +904,8 @@ function expandMacros(lines, stubs) {
 // installer); `messageBox` answers a MessageBox with the button's ID name.
 // `world`, when given, is the user's files and HKCU for the file and registry
 // instructions: files (paths), contents (path -> lines), locked (files Delete,
-// RMDir and Rename leave in place), keys, stuckKeys (keys DeleteRegKey leaves),
+// RMDir and Rename leave in place), unreadable and unwritable (files FileOpen
+// cannot open to read or to write), keys, stuckKeys (keys DeleteRegKey leaves),
 // values ('key\\name'), exec (nsExec command -> exit code), started.
 function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } = {}) {
   const code = expandMacros(lines, stubs)
@@ -1025,6 +1026,11 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } 
         return true
       }
       case 'FileOpen':
+        if ((b === 'w' ? world.unwritable : world.unreadable)?.has(a)) {
+          errors = true
+          vars[t[1]] = ''
+          return true
+        }
         if (b === 'w') {
           world.files.add(a)
           world.contents.set(a, [])
@@ -1477,11 +1483,17 @@ const attemptMarker = (attempt) => `${INSTDIR}\\\${SEUOFFICE_ATTEMPT_PREFIX}${at
 // The user's files and HKCU while an attempt's restore state is in place:
 // .reg.pending names the attempt and its mode, RunOnce runs the script, and
 // the installed version's Uninstall key is there.
-function restoreWorld(attempt, mode, { locked = [], stuckKeys = [], files = [] } = {}) {
+function restoreWorld(
+  attempt,
+  mode,
+  { locked = [], unreadable = [], unwritable = [], stuckKeys = [], files = [] } = {},
+) {
   const world = {
     files: new Set([PENDING, SCRIPT, EXE, ...files]),
     contents: new Map([[PENDING, [attempt, mode]]]),
     locked: new Set(locked),
+    unreadable: new Set(unreadable),
+    unwritable: new Set(unwritable),
     keys: new Set([UNINSTALL_KEY]),
     stuckKeys: new Set(stuckKeys),
     values: new Set([RUNONCE]),
@@ -1575,6 +1587,56 @@ test('hooks.nsh: a committed install that cannot remove .reg.pending keeps the a
       [EXE, `${INSTDIR}\\\${SEUOFFICE_COMPLETE_MARK}`].sort(),
     )
     assert.equal(world.values.has(RUNONCE), false)
+  }
+})
+
+test('hooks.nsh: the next install touches no Uninstall key before it has read both lines of .reg.pending', () => {
+  for (const mode of ['delete-only', 'backup']) {
+    // a scan holds .reg.pending against reading and deleting alike, after a
+    // committed install kept its restore state or while an attempt is open
+    for (const committed of [true, false]) {
+      const attempt = '0.13.0-100-200'
+      const world = restoreWorld(attempt, mode, { locked: [PENDING], unreadable: [PENDING] })
+      if (committed) world.files.add(attemptMarker(attempt))
+      const result = reconcileOnNextInstall(world)
+      assert.equal(result.quit, true, `${mode}: the next install must stop`)
+      assert.ok(world.keys.has(UNINSTALL_KEY), `${mode}: the Uninstall key must stay`)
+      assert.equal(world.imports, 0, `${mode}: nothing may be imported`)
+      assertRecoveryKept(world, committed ? attemptMarker(attempt) : undefined)
+      if (mode === 'backup') assert.ok(world.files.has(BACKUP))
+    }
+
+    // a .reg.pending cut short or with an unknown mode is no answer either
+    for (const contents of [[], ['0.13.0-1-2'], ['', mode], ['0.13.0-1-2', 'other']]) {
+      const world = restoreWorld('0.13.0-1-2', mode)
+      world.contents.set(PENDING, contents)
+      assert.equal(reconcileOnNextInstall(world).quit, true, `${mode} ${contents}`)
+      assert.ok(world.keys.has(UNINSTALL_KEY))
+      assert.equal(world.imports, 0)
+      assertRecoveryKept(world)
+    }
+  }
+})
+
+test('hooks.nsh: a committed install that writes no attempt marker while .reg.pending is held keeps the previous version for RunOnce', () => {
+  for (const mode of ['delete-only', 'backup']) {
+    const attempt = '0.13.0-100-200'
+    const previous = `${INSTDIR}.previous\\\${MAINBINARYNAME}.exe`
+    const world = restoreWorld(attempt, mode, {
+      locked: [PENDING],
+      unwritable: [attemptMarker(attempt)],
+      files: [previous],
+    })
+    commitInstall(world, attempt)
+    assert.equal(world.files.has(attemptMarker(attempt)), false)
+    assertRecoveryKept(world)
+    // RunOnce's restore then moves the folder back together with the key
+    assert.ok(world.files.has(previous), `${mode}: the previous version must stay`)
+
+    // a marker that is written lets the previous version go
+    const marked = restoreWorld(attempt, mode, { locked: [PENDING], files: [previous] })
+    commitInstall(marked, attempt)
+    assert.equal(marked.files.has(previous), false)
   }
 })
 
