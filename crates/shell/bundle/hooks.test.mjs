@@ -633,148 +633,338 @@ function topLevelLinesOutsideMacros(source) {
   return lines
 }
 
+function macroHeader(name) {
+  return new RegExp(`^!macro ${name}\\b.*$`, 'm').exec(hooks)
+}
+
 function macroBody(name) {
-  const start = hooks.indexOf(`!macro ${name}`)
-  if (start === -1) return null
-  const body = hooks.slice(hooks.indexOf('\n', start) + 1, hooks.indexOf('!macroend', start))
-  return body.split('\n')
+  const header = macroHeader(name)
+  if (header === null) return null
+  const start = header.index + header[0].length + 1
+  return hooks.slice(start, hooks.indexOf('!macroend', start)).split('\n')
 }
 
 function guiInitLines() {
-  const lines = macroBody('MUI_FUNCTION_GUIINIT')
-  if (lines === null) return []
+  const lines = macroBody('MUI_FUNCTION_GUIINIT') ?? []
   const trimmed = lines.map((line) => line.trim())
   return lines.slice(trimmed.indexOf('Function .onGUIInit') + 1, trimmed.indexOf('FunctionEnd'))
 }
 
-// Runs a few lines of NSIS: the instructions hooks.nsh uses where the template
-// starts and enters the install section. `parameters` is what ${GetParameters}
-// gives: the command line without the installer's own path.
-function runNsis(lines, vars, parameters) {
+// The sections MUI_FUNCTION_GUIINIT declares: MUI inserts it with the first
+// language, before every section of the template, so they run first.
+function sectionsBeforeTemplate() {
+  const lines = macroBody('MUI_FUNCTION_GUIINIT') ?? []
+  const trimmed = lines.map((line) => line.trim())
+  const body = []
+  let inside = false
+  for (const [i, line] of trimmed.entries()) {
+    if (line.startsWith('Section ')) inside = true
+    else if (line === 'SectionEnd') inside = false
+    else if (inside) body.push(lines[i])
+  }
+  return body
+}
+
+const TOKEN = /`[^`]*`|"[^"]*"|'[^']*'|\S+/g
+const unquote = (token) => token.replace(/^(["'`])([\s\S]*)\1$/, '$2')
+const ESCAPES = { t: '\t', r: '\r', n: '\n', '"': '"', "'": "'", '`': '`', $: '$' }
+
+// Expands the hooks' macros, except those `stubs` stand in for (the template's
+// and the plug-ins'); MUI's own outer-dialog setup does nothing here.
+function expandMacros(lines, stubs) {
   const code = []
   const expand = (raw) => {
     for (const line of raw) {
       const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith(';')) continue
       const m = /^!insertmacro (\w+)(.*)$/.exec(trimmed)
-      if (m && m[1] !== 'MUI_GUIINIT_OUTERDIALOG') {
-        const body = macroBody(m[1])
-        if (body === null) throw new Error(`unknown macro ${m[1]}`)
-        const params = /^!macro \w+ (.*)$/
-          .exec(hooks.slice(hooks.indexOf(`!macro ${m[1]}`)).split('\n')[0])[1]
-          .split(/\s+/)
-        const args = m[2].trim().match(/"[^"]*"|\S+/g) ?? []
-        expand(
-          body.map((l) =>
-            params.reduce(
-              (acc, p, i) => acc.replaceAll(`\${${p}}`, args[i].replace(/^"|"$/g, '')),
-              l,
-            ),
-          ),
-        )
-      } else if (trimmed && !trimmed.startsWith(';')) code.push(trimmed)
+      if (!m || m[1] in stubs) {
+        code.push(trimmed)
+        continue
+      }
+      if (m[1] === 'MUI_GUIINIT_OUTERDIALOG') continue
+      const body = macroBody(m[1])
+      if (body === null) throw new Error(`unknown macro ${m[1]}`)
+      const params = macroHeader(m[1])[0].split(/\s+/).slice(2)
+      const args = (m[2].trim().match(TOKEN) ?? []).map(unquote)
+      expand(body.map((l) => params.reduce((acc, p, i) => acc.replaceAll(`\${${p}}`, args[i]), l)))
     }
   }
   expand(lines)
+  return code
+}
 
-  const stack = []
-  const value = (token) =>
-    token
-      .replace(/^"|"$/g, '')
-      .replace(/\$(R\d|\d|PassiveMode|UpdateMode)\b/g, (_, name) => vars[`$${name}`] ?? '')
-  const tokens = (line) => line.match(/"[^"]*"|\S+/g)
-  // the line that closes the block opened at `from` (blocks of one kind nest)
-  const matching = (from, open, close) => {
-    let depth = 0
-    for (let i = from; i < code.length; i += 1) {
-      if (open.some((prefix) => code[i].startsWith(prefix))) depth += 1
-      if (code[i] === close && --depth === 0) return i
+// Runs NSIS lines: LogicLib's blocks and the instructions hooks.nsh uses where
+// the template starts and enters the install section. `stubs` maps a macro to
+// a function of the variables and its raw arguments (return 'quit' to end the
+// installer); `messageBox` answers a MessageBox with the button's ID name.
+function runNsis(lines, vars, { stubs = {}, messageBox, silent = false } = {}) {
+  const code = expandMacros(lines, stubs)
+  const nextBranch = new Map()
+  const endIf = new Map()
+  const loopStart = new Map()
+  const loopEnd = new Map()
+  const blocks = []
+  code.forEach((line, i) => {
+    if (/^\$\{If(Not)?\} /.test(line)) blocks.push({ branches: [i] })
+    else if (/^\$\{ElseIf\} /.test(line) || line === '${Else}') blocks.at(-1).branches.push(i)
+    else if (line === '${EndIf}') {
+      const { branches } = blocks.pop()
+      branches.forEach((at, k) => {
+        nextBranch.set(at, branches[k + 1] ?? i)
+        endIf.set(at, i)
+      })
+    } else if (line === '${Do}') blocks.push({ start: i, breaks: [] })
+    else if (line === '${Break}') blocks.findLast((b) => b.breaks).breaks.push(i)
+    else if (line === '${Loop}') {
+      const { start, breaks } = blocks.pop()
+      loopStart.set(i, start)
+      for (const b of breaks) loopEnd.set(b, i)
     }
-    throw new Error(`no ${close} for line ${from}`)
+  })
+  assert.equal(blocks.length, 0, 'unclosed LogicLib block')
+
+  const value = (token) =>
+    unquote(token).replace(/\$\\(.)|\$(R\d|\d|[A-Za-z_]\w*)/g, (all, esc, name) =>
+      esc !== undefined ? (ESCAPES[esc] ?? all) : (vars[`$${name}`] ?? ''),
+    )
+  const tokens = (line) => line.match(TOKEN)
+  let errors = false
+  const condition = (expr) => {
+    if (expr === '${Errors}') {
+      const was = errors
+      errors = false
+      return was
+    }
+    if (expr === '${Silent}') return silent
+    const cmd = /^\$\{Cmd\} `(.*)`$/.exec(expr)
+    if (cmd) {
+      const box = /^MessageBox (\S+) ("[^"]*") (ID\w+)$/.exec(cmd[1])
+      if (!box) throw new Error(`unhandled command condition: ${expr}`)
+      return messageBox(value(box[2]), box[1]) === box[3]
+    }
+    const t = tokens(expr)
+    if (t.length !== 3) throw new Error(`unhandled condition: ${expr}`)
+    const [a, b] = [value(t[0]), value(t[2])]
+    const ops = {
+      'S==': () => a === b,
+      '==': () => a.toLowerCase() === b.toLowerCase(),
+      '!=': () => a.toLowerCase() !== b.toLowerCase(),
+      '=': () => Number(a) === Number(b),
+      '<>': () => Number(a) !== Number(b),
+    }
+    if (!(t[1] in ops)) throw new Error(`unhandled operator: ${expr}`)
+    return ops[t[1]]()
   }
+  // the header at `at` with its ${OrIf}/${AndIf} lines: [holds, first body line]
+  const header = (at) => {
+    const m = /^\$\{(If|IfNot|ElseIf)\} (.*)$/.exec(code[at])
+    let holds = condition(m[2]) !== (m[1] === 'IfNot')
+    let i = at + 1
+    for (let c; (c = /^\$\{(Or|And)If(Not)?\} (.*)$/.exec(code[i] ?? '')); i += 1) {
+      if ((c[1] === 'Or') !== holds) holds = condition(c[3]) !== (c[2] === 'Not')
+    }
+    return [holds, i]
+  }
+  const enter = (at) => {
+    for (;;) {
+      if (code[at] === '${EndIf}' || code[at] === '${Else}') return at + 1
+      const [holds, body] = header(at)
+      if (holds) return body
+      at = nextBranch.get(at)
+    }
+  }
+
   // FileFunc's ${GetOptions}: the option's first character is the delimiter,
   // the rest matches without regard to case and may run on ("--updatedX")
   const getOptionFound = (option) =>
-    parameters
+    (vars.$CMDLINE ?? '')
       .replace(/"[^"]*"/g, '')
       .toLowerCase()
       .includes(option.toLowerCase())
-  const IF = ['${If} ', '${IfNot} ']
-  let errors = false
-  const loops = []
+  const result = { quit: false, errorLevel: undefined, details: [] }
+  const stack = []
   let steps = 0
-  for (let pc = 0; pc < code.length; pc += 1) {
-    if (++steps > 10000) throw new Error('NSIS simulator loop')
+  for (let pc = 0; pc < code.length;) {
+    if (++steps > 100000) throw new Error('NSIS simulator loop')
     const line = code[pc]
+    if (/^\$\{If(Not)?\} /.test(line)) {
+      pc = enter(pc)
+      continue
+    }
+    if (/^\$\{ElseIf\} /.test(line) || line === '${Else}') {
+      pc = endIf.get(pc) + 1
+      continue
+    }
+    if (line === '${Loop}') {
+      pc = loopStart.get(pc) + 1
+      continue
+    }
+    if (line === '${Break}') {
+      pc = loopEnd.get(pc) + 1
+      continue
+    }
+    pc += 1
     const t = tokens(line)
     if (
+      line === '${EndIf}' ||
+      line === '${Do}' ||
       /^!(ifdef|endif)\b/.test(line) ||
-      t[0] === 'Call' ||
-      line.startsWith('!insertmacro MUI_GUIINIT_OUTERDIALOG')
+      t[0] === 'Call'
     )
       continue
-    if (t[0] === 'ClearErrors') errors = false
+    if (t[0] === '!insertmacro') {
+      if (stubs[t[1]](vars, t.slice(2)) === 'quit') {
+        result.quit = true
+        return result
+      }
+    } else if (t[0] === 'ClearErrors') errors = false
     else if (t[0] === '${GetOptions}' && t[1] === '$CMDLINE') errors = !getOptionFound(value(t[2]))
-    else if (line === '${IfNot} ${Errors}') {
-      if (errors) pc = matching(pc, IF, '${EndIf}')
+    else if (t[0] === '${GetParameters}') {
+      // FileFunc: the command line after the program's path and the spaces after it
+      const cmdline = vars.$CMDLINE ?? ''
+      const end = cmdline.startsWith('"') ? cmdline.indexOf('"', 1) : cmdline.indexOf(' ')
+      vars[t[1]] = end === -1 ? '' : cmdline.slice(end + 1).replace(/^ +/, '')
     } else if (t[0] === 'Push') stack.push(value(t[1]))
     else if (t[0] === 'Pop') vars[t[1]] = stack.pop()
-    else if (t[0] === '${GetParameters}') vars[t[1]] = parameters
     else if (t[0] === 'StrLen') vars[t[1]] = String(value(t[2]).length)
     else if (t[0] === 'StrCpy') {
-      const src = value(t[2])
-      vars[t[1]] = t.length > 3 ? src.substr(Number(value(t[4] ?? '0')), Number(value(t[3]))) : src
-    } else if (t[0] === 'IntOp' && t[3] === '+')
-      vars[t[1]] = String(Number(value(t[2])) + Number(value(t[4])))
-    else if (line === '${Do}') loops.push(pc)
-    else if (line === '${Loop}') pc = loops.at(-1)
-    else if (line === '${Break}') {
-      pc = matching(loops.pop(), ['${Do}'], '${Loop}')
-    } else if (t[0] === '${If}' && t.length === 4 && ['S==', '==', '='].includes(t[2])) {
-      const [a, b] = [value(t[1]), value(t[3])]
-      const holds =
-        t[2] === 'S=='
-          ? a === b
-          : t[2] === '=='
-            ? a.toLowerCase() === b.toLowerCase()
-            : Number(a) === Number(b)
-      if (!holds) pc = matching(pc, IF, '${EndIf}')
-    } else if (line === '${EndIf}') continue
-    else throw new Error(`unhandled instruction in NSIS simulator: ${line}`)
+      // StrCpy user_var str [maxlen] [start_offset]
+      let text = value(t[2])
+      if (t.length > 4) {
+        let offset = Number(value(t[4]))
+        if (offset < 0) offset += text.length
+        text = text.slice(Math.max(0, offset))
+      }
+      const max = t.length > 3 ? value(t[3]) : ''
+      if (max !== '') {
+        const n = Number(max)
+        text = n >= 0 ? text.slice(0, n) : text.slice(0, Math.max(0, text.length + n))
+      }
+      vars[t[1]] = text
+    } else if (t[0] === 'IntOp') {
+      const [a, b] = [Number(value(t[2])), Number(value(t[4]))]
+      const ops = {
+        '+': a + b,
+        '-': a - b,
+        '*': a * b,
+        '/': Math.trunc(a / b),
+        '%': a % b,
+      }
+      if (!(t[3] in ops)) throw new Error(`unhandled IntOp: ${line}`)
+      vars[t[1]] = String(ops[t[3]])
+    } else if (t[0] === 'DetailPrint') result.details.push(value(t[1]))
+    else if (t[0] === 'SetErrorLevel') result.errorLevel = Number(value(t[1]))
+    else if (t[0] === 'Quit') {
+      result.quit = true
+      return result
+    } else throw new Error(`unhandled instruction in NSIS simulator: ${line}`)
   }
-  return vars
+  return result
 }
 
-// The installer's start as the Tauri 2.12 template runs it: .onInit reads /P
-// and /UPDATE (${GetOptions}, first character the delimiter, any case), then
-// .onGUIInit (hooks.nsh's). Every page of the template (welcome, directory,
-// finish; the reinstall page leaves at once) is skipped by SkipIfPassive, and
-// its WebView2 section, before the install section, installs a missing runtime
-// unless $UpdateMode is 1.
-function installerStart(parameters) {
+const SETUP = 'C:\\Users\\me\\Downloads\\SeuOffice-Setup-0.13.0.exe'
+const commandLine = (parameters) => `"${SETUP}" ${parameters}`
+
+// The template's .onInit (Tauri 2.12 installer.nsi): /P and /UPDATE with
+// ${GetOptions} (first character the delimiter, any case).
+function onInit(parameters) {
   const option = (name) => ` ${parameters}`.toLowerCase().includes(` ${name.toLowerCase()}`)
-  const vars = {
+  return {
+    $CMDLINE: commandLine(parameters),
     $PassiveMode: option('/P') ? '1' : '',
     $UpdateMode: option('/UPDATE') ? '1' : '',
-    $0: 'kept',
-    $R0: 'r0',
-    $R4: 'r4',
   }
-  runNsis(guiInitLines(), vars, parameters)
+}
+
+// The installer's start as the Tauri 2.12 template runs it: .onInit, then
+// .onGUIInit (hooks.nsh's). Every page of the template (welcome, directory,
+// finish) is skipped by SkipIfPassive. Its reinstall page, when a Tauri build
+// of this same version is installed, takes PageLeaveReinstall's choice
+// passively, and that choice (SemverCompare 0, radio state 0) runs the
+// installed build's uninstaller unless $UpdateMode is 1. Then the sections in
+// order: the hooks' own, then the WebView2 one, which installs a missing
+// runtime unless $UpdateMode is 1.
+function installerStart(parameters, { sameVersionInstalled = false } = {}) {
+  const vars = { ...onInit(parameters), $0: 'kept', $R0: 'r0', $R4: 'r4', $R6: 'r6' }
+  runNsis(guiInitLines(), vars)
   assert.equal(vars.$R0, 'r0', '.onGUIInit must keep $R0')
   assert.equal(vars.$R4, 'r4', '.onGUIInit must keep $R4')
-  return {
-    pagesShown: vars.$PassiveMode !== '1',
-    webview2Bootstrap: vars.$UpdateMode !== '1',
-  }
+  assert.equal(vars.$R6, 'r6', '.onGUIInit must keep $R6')
+  const pagesShown = vars.$PassiveMode !== '1'
+  const uninstallsSameVersion = sameVersionInstalled && !pagesShown && vars.$UpdateMode !== '1'
+  runNsis(sectionsBeforeTemplate(), vars)
+  return { vars, pagesShown, webview2Bootstrap: vars.$UpdateMode !== '1', uninstallsSameVersion }
+}
+
+function startSummary(parameters) {
+  const { pagesShown, webview2Bootstrap } = installerStart(parameters)
+  return { pagesShown, webview2Bootstrap }
 }
 
 // The start of NSIS_HOOK_PREINSTALL, up to its first ${EndIf}: whether the
 // install section treats the run as an update.
 function preinstallUpdateMode(parameters) {
   const lines = macroBody('NSIS_HOOK_PREINSTALL')
-  const vars = { $UpdateMode: '', $0: '' }
-  runNsis(lines.slice(0, lines.findIndex((l) => l.trim() === '${EndIf}') + 1), vars, parameters)
+  const vars = { $CMDLINE: commandLine(parameters), $UpdateMode: '', $0: '' }
+  runNsis(lines.slice(0, lines.findIndex((l) => l.trim() === '${EndIf}') + 1), vars)
   return vars.$UpdateMode === '1'
+}
+
+// Rust's std::env::args() on Windows (library/std/src/sys/args/windows.rs),
+// which the app reads its own arguments with.
+function windowsArgs(cmdline) {
+  const args = []
+  const space = (c) => c === ' ' || c === '\t'
+  let i = 0
+  let cur = ''
+  let inQuotes = false
+  for (; i < cmdline.length; i += 1) {
+    const c = cmdline[i]
+    if (c === '"') inQuotes = !inQuotes
+    else if (space(c) && !inQuotes) break
+    else cur += c
+  }
+  args.push(cur)
+  while (space(cmdline[i])) i += 1
+  cur = ''
+  inQuotes = false
+  while (i < cmdline.length) {
+    const c = cmdline[i++]
+    if (space(c) && !inQuotes) {
+      args.push(cur)
+      cur = ''
+      while (space(cmdline[i])) i += 1
+    } else if (c === '\\') {
+      let n = 1
+      while (cmdline[i] === '\\') {
+        n += 1
+        i += 1
+      }
+      if (cmdline[i] === '"') {
+        cur += '\\'.repeat(n >> 1)
+        if (n % 2 === 1) {
+          cur += '"'
+          i += 1
+        }
+      } else cur += '\\'.repeat(n)
+    } else if (c === '"' && inQuotes) {
+      if (cmdline[i] === '"') {
+        cur += '"'
+        i += 1
+      } else if (i < cmdline.length) inQuotes = false
+      else break
+    } else if (c === '"') inQuotes = true
+    else cur += c
+  }
+  if (cur !== '' || inQuotes) args.push(cur)
+  return args
+}
+
+function hooksSeeUpdated(cmdline) {
+  const vars = { $CMDLINE: cmdline, $0: '' }
+  runNsis(['!insertmacro SeuOfficeHasArg "--updated" $0'], vars)
+  return vars.$0 === '1'
 }
 
 test('hooks.nsh names the template variables only inside macros', () => {
@@ -787,20 +977,20 @@ test('hooks.nsh names the template variables only inside macros', () => {
 test('hooks.nsh: an update started by the app shows no wizard page, a direct run keeps the wizard', () => {
   // electron-updater's install(false, true) in the Electron build: no page, and
   // WebView2 is still installed when it is missing (the first CEF install)
-  assert.deepEqual(installerStart('--updated --force-run'), {
+  assert.deepEqual(startSummary('--updated --force-run'), {
     pagesShown: false,
     webview2Bootstrap: true,
   })
-  assert.deepEqual(installerStart('--force-run --updated'), {
+  assert.deepEqual(startSummary('--force-run --updated'), {
     pagesShown: false,
     webview2Bootstrap: true,
   })
   // the CEF build's own updater: /UPDATE skips the WebView2 section as before
-  assert.deepEqual(installerStart('--updated /UPDATE --force-run'), {
+  assert.deepEqual(startSummary('--updated /UPDATE --force-run'), {
     pagesShown: false,
     webview2Bootstrap: false,
   })
-  assert.deepEqual(installerStart('/P'), { pagesShown: false, webview2Bootstrap: true })
+  assert.deepEqual(startSummary('/P'), { pagesShown: false, webview2Bootstrap: true })
   // a person running the installer, and arguments that only look like --updated
   for (const parameters of [
     '',
@@ -811,7 +1001,7 @@ test('hooks.nsh: an update started by the app shows no wizard page, a direct run
     'x--updated',
   ]) {
     assert.deepEqual(
-      installerStart(parameters),
+      startSummary(parameters),
       { pagesShown: true, webview2Bootstrap: true },
       parameters,
     )
@@ -830,4 +1020,48 @@ test('hooks.nsh: an update started by the app shows no wizard page, a direct run
   assert.match(body, /!insertmacro MUI_GUIINIT_OUTERDIALOG ""/)
   assert.match(body, /Call "\$\{MUI_PAGE_FUNCTION_GUIINIT\}"/)
   assert.match(body, /Call "\$\{MUI_CUSTOMFUNCTION_GUIINIT\}"/)
+})
+
+test('hooks.nsh reads --updated as Windows splits the command line', () => {
+  const setup = '"C:\\Program Files\\Setup.exe"'
+  const cases = [
+    [`${setup} --updated`, true],
+    [`${setup} --force-run\t--updated`, true],
+    [`${setup}\t--updated`, true],
+    [`${setup} "--updated" --force-run`, true],
+    [`${setup} "--upd"ated`, true],
+    [`${setup} --updated""`, true],
+    [`${setup} "a\\\\" --updated`, true],
+    ['C:\\Setup.exe --updated', true],
+    [`${setup} "--updated --force-run"`, false],
+    [`${setup} --x="a --updated b"`, false],
+    [`${setup} \\"--updated\\"`, false],
+    [`${setup} "a\\" --updated"`, false],
+    [`${setup} --updated\\`, false],
+    [`${setup} --updatedX`, false],
+    [`${setup} --UPDATED`, false],
+    ['"C:\\a --updated b\\Setup.exe" --force-run', false],
+  ]
+  for (const [cmdline, expected] of cases) {
+    assert.equal(windowsArgs(cmdline).slice(1).includes('--updated'), expected, `std: ${cmdline}`)
+    assert.equal(hooksSeeUpdated(cmdline), expected, cmdline)
+  }
+
+  // any mix of the characters the rules turn on agrees with the app's reading
+  const pieces = ['--updated', '--updated', ' ', ' ', '\t', '"', '"', '\\', 'x', '--force-run']
+  let seed = 7
+  const random = (n) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed % n
+  }
+  for (let round = 0; round < 300; round += 1) {
+    let cmdline = random(2) === 0 ? `${setup} ` : 'Setup.exe '
+    const count = 1 + random(8)
+    for (let k = 0; k < count; k += 1) cmdline += pieces[random(pieces.length)]
+    assert.equal(
+      hooksSeeUpdated(cmdline),
+      windowsArgs(cmdline).slice(1).includes('--updated'),
+      JSON.stringify(cmdline),
+    )
+  }
 })

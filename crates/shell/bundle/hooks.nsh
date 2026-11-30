@@ -72,32 +72,108 @@ Var SeuOfficeAttempt
 ; ---- an update shows only its progress ----
 
 ; Whether the installer's arguments hold ARG as a whole argument, matched with
-; case, as the app compares its own (std::env::args() == "--updated"):
-; ${GetOptions} would also take "--updatedX". OUT is 1 or 0 and must not be one
-; of $R0-$R4, which this keeps.
+; case, as the app compares its own (std::env::args() == "--updated"): split
+; by Windows' rules as Rust's std reads them (CommandLineToArgvW): the program
+; name ends at a space or tab outside quotes; then spaces and tabs outside
+; quotes separate arguments, a quote opens or closes a quoted part, two quotes
+; inside one are a literal quote, and backslashes before a quote are halved,
+; an odd one escaping the quote. ${GetOptions} would also take "--updatedX".
+; OUT is 1 or 0 and must not be one of $R0-$R6, which this keeps.
 !macro SeuOfficeHasArg ARG OUT
   Push $R0
   Push $R1
   Push $R2
   Push $R3
   Push $R4
-  ${GetParameters} $R0
-  StrCpy $R0 " $R0 "
-  StrLen $R1 " ${ARG} "
-  StrCpy $R2 0
+  Push $R5
+  Push $R6
+  ; $R0 the command line, $R1 the position, $R2 the argument so far, $R3 the
+  ; answer, $R4 the character, $R5 a count, $R6 1 inside quotes
+  StrCpy $R0 $CMDLINE
+  StrCpy $R1 0
+  StrCpy $R2 ""
   StrCpy $R3 0
+  StrCpy $R6 0
   ${Do}
-    StrCpy $R4 $R0 $R1 $R2
-    ${If} $R4 S== " ${ARG} "
-      StrCpy $R3 1
+    StrCpy $R4 $R0 1 $R1
+    ${If} $R4 == ""
       ${Break}
+    ${ElseIf} $R4 == '"'
+      IntOp $R6 1 - $R6
+    ${ElseIf} $R6 = 0
+      ${If} $R4 == " "
+      ${OrIf} $R4 == "$\t"
+        ${Break}
+      ${EndIf}
+    ${EndIf}
+    IntOp $R1 $R1 + 1
+  ${Loop}
+  StrCpy $R6 0
+  ${Do}
+    StrCpy $R4 $R0 1 $R1
+    IntOp $R1 $R1 + 1
+    StrCpy $R5 0
+    ${If} $R6 = 0
+      ${If} $R4 == " "
+      ${OrIf} $R4 == "$\t"
+        StrCpy $R5 1
+      ${EndIf}
     ${EndIf}
     ${If} $R4 == ""
       ${Break}
+    ${ElseIf} $R5 = 1
+      ${If} $R2 S== "${ARG}"
+        StrCpy $R3 1
+      ${EndIf}
+      StrCpy $R2 ""
+    ${ElseIf} $R4 == "\"
+      ${Do}
+        IntOp $R5 $R5 + 1
+        StrCpy $R4 $R0 1 $R1
+        ${If} $R4 != "\"
+          ${Break}
+        ${EndIf}
+        IntOp $R1 $R1 + 1
+      ${Loop}
+      ${If} $R4 == '"'
+        IntOp $R4 $R5 % 2
+        IntOp $R5 $R5 / 2
+      ${Else}
+        StrCpy $R4 0
+      ${EndIf}
+      ${Do}
+        ${If} $R5 = 0
+          ${Break}
+        ${EndIf}
+        StrCpy $R2 "$R2\"
+        IntOp $R5 $R5 - 1
+      ${Loop}
+      ${If} $R4 = 1
+        StrCpy $R2 '$R2"'
+        IntOp $R1 $R1 + 1
+      ${EndIf}
+    ${ElseIf} $R4 == '"'
+      ${If} $R6 = 1
+        StrCpy $R4 $R0 1 $R1
+        ${If} $R4 == '"'
+          StrCpy $R2 '$R2"'
+          IntOp $R1 $R1 + 1
+        ${Else}
+          StrCpy $R6 0
+        ${EndIf}
+      ${Else}
+        StrCpy $R6 1
+      ${EndIf}
+    ${Else}
+      StrCpy $R2 "$R2$R4"
     ${EndIf}
-    IntOp $R2 $R2 + 1
   ${Loop}
+  ${If} $R2 S== "${ARG}"
+    StrCpy $R3 1
+  ${EndIf}
   StrCpy ${OUT} $R3
+  Pop $R6
+  Pop $R5
   Pop $R4
   Pop $R3
   Pop $R2
