@@ -197,9 +197,10 @@ Var SeuOfficePagesUpdateMode
 ; $PassiveMode: the template declares it after including this file. MUI writes
 ; .onGUIInit, which runs after .onInit and before the first page, from the macro
 ; below when the first language file is included, after those declarations. It
-; is MUI2's own (Contrib\Modern UI 2\Interface.nsh) plus the update check. A
-; silent install (/S) shows no pages and has no .onGUIInit. Started without
-; --updated the wizard is unchanged.
+; is MUI2's own (Contrib\Modern UI 2\Interface.nsh of NSIS 3.13, zlib/libpng
+; license, see NOTICE) plus the update check. A silent install (/S) shows no
+; pages and has no .onGUIInit. Started without --updated the wizard is
+; unchanged.
 ;
 ; Passive mode has two more effects in the template, both undone for an
 ; update here:
