@@ -82,7 +82,7 @@ test('win-desktop.ps1 imports ephemeral proxy CA into LocalMachine\\Root silentl
 
   assert.match(winDesktop, /function Invoke-BoundedProcess\b/)
   assert.match(winDesktop, /StandardInput\.Close\(\)/)
-  assert.match(winDesktop, /WaitForExit\(\$timeoutMs\)/)
+  assert.match(winDesktop, /\$streams\.Wait\(\$slice\)/)
   assert.match(winDesktop, /-RedirectStandardError\s+\$errLogPath/)
   assert.match(winDesktop, /Step\s+'proxy-ready'/)
 })
@@ -143,7 +143,7 @@ test('win-desktop.ps1 kill-installer waits for RunOnce registration and .previou
   assert.match(killBody, /SeuOfficeRestorePrevious/)
   assert.match(killBody, /seuoffice-restore-previous\.cmd/)
   assert.match(killBody, /\.previous/)
-  assert.match(killBody, /WaitForExit\(30000\)/)
+  assert.match(killBody, /Stop-ProcessTree\s+\$installer\s+30000/)
 })
 
 test('win-desktop.ps1 kill-installer re-reads RunOnce after installer exit, strictly validates command/args, runs registered command, and verifies cleanup (P0)', () => {
@@ -175,10 +175,10 @@ test('win-desktop.ps1 kill-installer re-reads RunOnce after installer exit, stri
   const killStart = winDesktop.indexOf("if ($Fault -eq 'kill-installer' -and $installer)")
   const killEnd = winDesktop.indexOf("} elseif ($Fault -eq 'block-start'", killStart)
   const killBody = winDesktop.slice(killStart, killEnd)
-  const waitExitIdx = killBody.indexOf('WaitForExit(30000)')
+  const waitExitIdx = killBody.indexOf('Stop-ProcessTree $installer 30000')
   assert.ok(waitExitIdx > 0)
   const afterWait = killBody.slice(waitExitIdx)
-  // Must re-read RunOnce from registry AFTER WaitForExit and run the validated registered command, not hardcoded `& cmd.exe /c $script`.
+  // Must re-read RunOnce from registry AFTER the installer tree is gone and run the validated registered command, not hardcoded `& cmd.exe /c $script`.
   assert.match(afterWait, /Get-ItemProperty\b[\s\S]*SeuOfficeRestorePrevious/)
   assert.match(afterWait, /Resolve-RunOnceCommand\b/)
   assert.doesNotMatch(
@@ -268,6 +268,17 @@ const hasPwsh =
     encoding: 'utf8',
   }).status === 0
 const needsPwsh = { skip: hasPwsh ? false : 'pwsh is not installed' }
+
+// Functions that track and stop a process tree; every behavior check that
+// waits on a process loads them with the function under test.
+const treeFns = [
+  'Get-ProcessParentMap',
+  'New-ProcessTree',
+  'Update-ProcessTree',
+  'Close-ProcessTree',
+  'Stop-ProcessTree',
+  'Stop-ProcessTreeStatus',
+]
 
 // Loads the named top-level functions (and optionally the body of the final
 // cleanup finally block as $finallyBlock) from win-desktop.ps1, then runs
@@ -373,7 +384,7 @@ test(
     const dir = mkdtempSync(join(tmpdir(), 'g6-win-tree-'))
     try {
       const out = runPs(
-        ['Stop-ProcessTree', 'Wait-ProcessExitBounded'],
+        [...treeFns, 'Wait-ProcessExitBounded'],
         String.raw`
 $pidFile = Join-Path $env:TREE_DIR 'child.pid'
 $parentJs = Join-Path $env:TREE_DIR 'parent.cjs'
@@ -425,7 +436,7 @@ Wait-ProcessExitBounded $quick 30000 'quick command'
     assert.match(winDesktop, /Wait-ProcessExitBounded\s+\$p\s+\d+\s+'install/)
     const boundedStart = winDesktop.indexOf('function Invoke-BoundedProcess')
     const boundedBody = winDesktop.slice(boundedStart, winDesktop.indexOf('\n}\n', boundedStart))
-    assert.match(boundedBody, /Stop-ProcessTree\s+\$proc/)
+    assert.match(boundedBody, /Stop-ProcessTreeStatus\s+\$tree/)
     assert.doesNotMatch(boundedBody, /try \{ \$proc\.Kill\(\) \} catch \{ \}/)
   },
 )
@@ -555,5 +566,115 @@ $cases | ConvertTo-Json -Compress -Depth 5
 
     // A result.json that could not be written must end the run non-zero.
     assert.match(out.save.thrown ?? '', /result\.json|disk full/)
+  },
+)
+
+test(
+  'Invoke-BoundedProcess keeps its deadline when a child holds the output pipes, kills that child, and fails (P1)',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-pipe-'))
+    try {
+      const out = runPs(
+        [...treeFns, 'Invoke-BoundedProcess'],
+        String.raw`
+$pidFile = Join-Path $env:PIPE_DIR 'child.pid'
+$parentJs = Join-Path $env:PIPE_DIR 'parent.cjs'
+# The child inherits stdout and stderr and outlives its parent by far.
+Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},20000)'],{stdio:['ignore','inherit','inherit']});require('fs').writeFileSync(process.argv[2],String(c.pid));setTimeout(()=>process.exit(0),300)"
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$failure = $null
+try { Invoke-BoundedProcess $env:NODE_EXE @($parentJs, $pidFile) 1500 'run a child that keeps the pipes' } catch { $failure = $_.Exception.Message }
+$elapsedMs = $clock.ElapsedMilliseconds
+$childPid = [int](Get-Content -Raw -LiteralPath $pidFile)
+$childAlive = [bool](Get-Process -Id $childPid -ErrorAction SilentlyContinue)
+if ($childAlive) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+
+$okJs = Join-Path $env:PIPE_DIR 'ok.cjs'
+Set-Content -LiteralPath $okJs -Value "process.stdout.write('x'.repeat(200000));process.exit(0)"
+$okFailure = $null
+try { Invoke-BoundedProcess $env:NODE_EXE @($okJs) 30000 'run a quick command' } catch { $okFailure = $_.Exception.Message }
+$badJs = Join-Path $env:PIPE_DIR 'bad.cjs'
+Set-Content -LiteralPath $badJs -Value "process.stderr.write('broken');process.exit(3)"
+$badFailure = $null
+try { Invoke-BoundedProcess $env:NODE_EXE @($badJs) 30000 'run a failing command' } catch { $badFailure = $_.Exception.Message }
+@{ failure = $failure; elapsedMs = $elapsedMs; childAlive = $childAlive; okFailure = $okFailure; badFailure = $badFailure } | ConvertTo-Json -Compress
+`,
+        { PIPE_DIR: dir },
+      )
+      assert.match(out.failure ?? '', /timed out after 1500ms/)
+      assert.match(out.failure, /keeps the pipes/)
+      assert.match(out.failure, /process tree killed/)
+      assert.ok(out.elapsedMs < 1500 + 5000, `deadline overrun: ${out.elapsedMs}ms`)
+      assert.equal(out.childAlive, false, 'the child holding the pipes must be killed')
+      assert.equal(out.okFailure, null)
+      assert.match(out.badFailure ?? '', /exit 3\): broken/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'Wait-InstallerExit kills the whole installer tree on timeout, verifies nothing survived, and fails (P1)',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-win-inst-'))
+    try {
+      const out = runPs(
+        [...treeFns, 'Wait-InstallerExit'],
+        String.raw`
+$pidFile = Join-Path $env:INST_DIR 'child.pid'
+$parentJs = Join-Path $env:INST_DIR 'installer.cjs'
+Set-Content -LiteralPath $parentJs -Value "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});require('fs').writeFileSync(process.argv[2],String(c.pid));setTimeout(()=>{},60000)"
+$installer = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($parentJs, $pidFile) -PassThru -NoNewWindow
+$null = $installer.Handle
+for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath $pidFile); $i++) { Start-Sleep -Milliseconds 100 }
+$childPid = [int](Get-Content -Raw -LiteralPath $pidFile)
+$ticks = [System.Collections.Generic.List[int]]::new()
+$failure = $null
+try { Wait-InstallerExit $installer 1500 'the installer' { $ticks.Add(1) } } catch { $failure = $_.Exception.Message }
+# Stop-ProcessTree verified the tree, so the child must already be gone.
+$childAlive = [bool](Get-Process -Id $childPid -ErrorAction SilentlyContinue)
+if ($childAlive) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+
+$quickJs = Join-Path $env:INST_DIR 'quick.cjs'
+Set-Content -LiteralPath $quickJs -Value 'setTimeout(()=>process.exit(4),200)'
+$quick = Start-Process -FilePath $env:NODE_EXE -ArgumentList @($quickJs) -PassThru -NoNewWindow
+$null = $quick.Handle
+Wait-InstallerExit $quick 30000 'the quick installer' $null
+
+# A member that does not die is reported by PID instead of counted as stopped.
+function Update-ProcessTree($tree) { }
+$stubborn = [pscustomobject]@{ Id = 4242; HasExited = $false }
+$stubborn | Add-Member ScriptMethod Kill { param($all) }
+$stubborn | Add-Member ScriptMethod WaitForExit { param($ms) $false }
+$stubborn | Add-Member ScriptMethod Dispose { }
+$fakeTree = @{ Root = $stubborn; Members = @{ 4242 = @{ Process = $stubborn; Started = [datetime]::Now } } }
+$survivor = $null
+try { Stop-ProcessTree $fakeTree 300 } catch { $survivor = $_.Exception.Message }
+@{
+  failure = $failure; installerExited = $installer.HasExited; childAlive = $childAlive
+  ticks = $ticks.Count; quickExit = $quick.ExitCode; survivor = $survivor
+} | ConvertTo-Json -Compress
+`,
+        { INST_DIR: dir },
+      )
+      assert.match(out.failure ?? '', /the installer/)
+      assert.match(out.failure, /1500ms/)
+      assert.match(out.failure, /process tree killed/)
+      assert.equal(out.installerExited, true)
+      assert.equal(out.childAlive, false, 'the installer child must be killed with the tree')
+      assert.ok(out.ticks > 0, 'the caller must get a tick to answer dialogs')
+      assert.equal(out.quickExit, 4)
+      assert.match(out.survivor ?? '', /4242/)
+      assert.match(out.survivor, /still running/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // No installer timeout or failure path may stop only the parent process.
+    assert.doesNotMatch(winDesktop, /Stop-Process\s+-Id\s+\$installer\.Id/)
+    assert.equal(winDesktop.match(/Wait-InstallerExit\s+\$installer\s+600000/g)?.length, 2)
   },
 )
