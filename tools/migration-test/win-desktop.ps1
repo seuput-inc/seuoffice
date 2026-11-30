@@ -133,6 +133,11 @@ function StopApp {
 }
 $script:secretsDir = Join-Path $env:RUNNER_TEMP "g6-secrets-$PID"
 $script:workDir = Join-Path $env:RUNNER_TEMP "g6-work-$PID"
+$script:webviewStatePaths = @(
+  (Join-Path $env:LOCALAPPDATA 'com.seuput.seuoffice'),
+  (Join-Path $env:LOCALAPPDATA 'SeuOffice\EBWebView'),
+  (Join-Path $roaming 'com.seuput.seuoffice')
+)
 $script:proxyCaPem = $null
 $script:proxyCaThumbprint = $null
 $script:proxyServerCert = $null
@@ -235,6 +240,9 @@ function CleanupProxyTls {
       $certPath = "Cert:\LocalMachine\Root\$($script:proxyCaThumbprint)"
       if (Test-Path -LiteralPath $certPath) {
         Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+      }
+      if (Test-Path -LiteralPath $certPath) {
+        throw "ephemeral proxy CA still present in $certPath after removal"
       }
       $script:proxyCaThumbprint = $null
     }
@@ -552,6 +560,30 @@ function RestoreIfeo {
   $script:ifeoOwned = $false
 }
 
+function Resolve-RunOnceCommand([string]$command, [string]$expectedScript) {
+  if ([string]::IsNullOrWhiteSpace($command)) {
+    Fail 'RunOnce recovery command is empty'
+  }
+  if ($command -notmatch '^"([^"]+)"\s+/c\s+"([^"]+)"$') {
+    Fail "unexpected RunOnce command format: $command"
+  }
+  $exeArg = $Matches[1]
+  $scriptArg = $Matches[2]
+  $expectedCmdExe = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32\cmd.exe'))
+  $expectedScriptFull = [IO.Path]::GetFullPath($expectedScript)
+  $expectedCommand = "`"$expectedCmdExe`" /c `"$expectedScriptFull`""
+  if ([IO.Path]::GetFullPath($exeArg) -ine $expectedCmdExe -or
+      [IO.Path]::GetFullPath($scriptArg) -ine $expectedScriptFull -or
+      $command -ine $expectedCommand) {
+    Fail "unexpected RunOnce command: $command (expected $expectedCommand)"
+  }
+  return @{
+    Executable = $exeArg
+    Arguments = @('/c', "`"$scriptArg`"")
+    Script = $scriptArg
+  }
+}
+
 if ($NoFeedRewrite -and (-not $ToYml -or ($Next -and -not $NextYml))) {
   throw 'NoFeedRewrite requires original channel YML feeds (-ToYml and -NextYml)'
 }
@@ -566,7 +598,7 @@ try {
     throw 'default SeuOffice profile already exists'
   }
   if ($NoFeedRewrite) {
-    foreach ($webviewDir in @((Join-Path $env:LOCALAPPDATA 'com.seuput.seuoffice'), (Join-Path $roaming 'com.seuput.seuoffice'))) {
+    foreach ($webviewDir in $script:webviewStatePaths) {
       if (Test-Path -LiteralPath $webviewDir) {
         throw "pre-existing Tauri WebView2 state at $webviewDir"
       }
@@ -749,33 +781,43 @@ process.exit(1)
     Stop-Process -Id $installer.Id -Force
     if (-not $installer.WaitForExit(30000)) { Fail 'killed installer did not terminate within 30s' }
     Step 'installer-killed' @{ seconds = $killClock.Elapsed.TotalSeconds }
-    # A killed installer leaves its recovery for the next sign-in
-    # (crates/shell/bundle/hooks.nsh): a RunOnce value that runs a script.
-    # Do what that sign-in does: Windows deletes the value, then runs it.
+    # Re-read RunOnce after the installer process has exited and validate the
+    # exact registered executable, switch, and recovery script path before
+    # executing the registered command as Windows sign-in RunOnce does.
+    $postExitProp = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
+    $command = if ($null -ne $postExitProp -and $null -ne $postExitProp.PSObject.Properties['SeuOfficeRestorePrevious']) {
+      [string]$postExitProp.SeuOfficeRestorePrevious
+    } else {
+      $null
+    }
+    if (-not $command) {
+      Fail 'kill-installer did not preserve RunOnce recovery after installer exit'
+    }
+    $parsedRunOnce = Resolve-RunOnceCommand $command $script
     $recovery = [ordered]@{
       registered = [bool]$command
       runOnceRegistered = [bool]$command
+      runOnceCommandVerified = $true
       command = $command
-      script = (Test-Path $script)
+      script = (Test-Path -LiteralPath $parsedRunOnce.Script -PathType Leaf)
       runOnceExitCode = $null
+      runOnceCleared = $false
       previousAppRestored = $false
       uninstallKeyRestored = $false
     }
-    if ($command) {
-      Remove-ItemProperty $runOnce -Name SeuOfficeRestorePrevious
-      & cmd.exe /c $script
-      $recovery.exit = $LASTEXITCODE
-      $recovery.runOnceExitCode = $LASTEXITCODE
-      $recovery.scriptLeft = Test-Path $script
-      $recovery.previousLeft = Test-Path "$(InstallDir).previous"
-      $recovery.previousAppRestored = ((ExeVersion) -eq $fromVersion)
-      $recovery.uninstallKeyRestored = (UninstallKeyMatches $fromVersion)
-    }
+    Remove-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction Stop
+    $restoreProc = Start-Process -FilePath $parsedRunOnce.Executable -ArgumentList $parsedRunOnce.Arguments -Wait -PassThru -NoNewWindow
+    $recovery.exit = $restoreProc.ExitCode
+    $recovery.runOnceExitCode = $restoreProc.ExitCode
+    $afterProp = Get-ItemProperty -LiteralPath $runOnce -Name SeuOfficeRestorePrevious -ErrorAction SilentlyContinue
+    $hasAfterRunOnce = ($null -ne $afterProp -and $null -ne $afterProp.PSObject.Properties['SeuOfficeRestorePrevious'] -and [string]$afterProp.SeuOfficeRestorePrevious)
+    $recovery.runOnceCleared = (-not $hasAfterRunOnce)
+    $recovery.scriptLeft = Test-Path -LiteralPath $parsedRunOnce.Script
+    $recovery.previousLeft = Test-Path -LiteralPath "$(InstallDir).previous"
+    $recovery.previousAppRestored = ((ExeVersion) -eq $fromVersion)
+    $recovery.uninstallKeyRestored = (UninstallKeyMatches $fromVersion)
     Step 'sign-in-recovery' $recovery
-    if (-not $command) {
-      Fail 'kill-installer did not register RunOnce recovery'
-    }
-    if ($recovery.runOnceExitCode -ne 0 -or $recovery.scriptLeft -or $recovery.previousLeft -or -not $recovery.previousAppRestored -or -not $recovery.uninstallKeyRestored) {
+    if ($recovery.runOnceExitCode -ne 0 -or $recovery.scriptLeft -or $recovery.previousLeft -or -not $recovery.runOnceCleared -or -not $recovery.previousAppRestored -or -not $recovery.uninstallKeyRestored) {
       Fail 'the sign-in recovery did not put the previous version and Uninstall key back'
     }
   } elseif ($Fault -eq 'block-start' -and $installer) {
@@ -959,14 +1001,70 @@ process.exit(1)
   $result.unmodifiedCandidate = (-not $result.feedRewritten) -and (-not $result.resigned) -and $result.originalChannelYmlUsed
   $result.passed = $true
 } finally {
-  try { RestoreIfeo } finally {
-    CleanupProxyTls
-    if ($held) { $held.Dispose() }
-    if ($script:feed) { Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue }
-    StopApp
-    if ($script:workDir -and (Test-Path -LiteralPath $script:workDir)) {
-      Remove-Item -Recurse -Force -LiteralPath $script:workDir -ErrorAction SilentlyContinue
+  $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+  try {
+    RestoreIfeo
+  } catch {
+    $cleanupErrors.Add("RestoreIfeo: $($_.Exception.Message)")
+  }
+  try {
+    if ($held) {
+      $held.Dispose()
+      $held = $null
     }
+  } catch {
+    $cleanupErrors.Add("ReleaseHeldFile: $($_.Exception.Message)")
+  }
+  try {
+    if ($script:feed) {
+      Stop-Process -Id $script:feed.Id -Force -ErrorAction SilentlyContinue
+      $script:feed = $null
+    }
+  } catch {
+    $cleanupErrors.Add("StopFeedProxy: $($_.Exception.Message)")
+  }
+  try {
+    StopApp
+  } catch {
+    $cleanupErrors.Add("StopApp: $($_.Exception.Message)")
+  }
+  try {
+    CleanupProxyTls
+  } catch {
+    $script:result.caCleanupFailed = $true
+    $cleanupErrors.Add("CleanupProxyTls: $($_.Exception.Message)")
+  }
+  try {
+    if ($script:workDir -and (Test-Path -LiteralPath $script:workDir)) {
+      Remove-Item -Recurse -Force -LiteralPath $script:workDir -ErrorAction Stop
+    }
+  } catch {
+    $cleanupErrors.Add("RemoveWorkDir: $($_.Exception.Message)")
+  }
+  try {
+    if ($NoFeedRewrite) {
+      foreach ($webviewDir in $script:webviewStatePaths) {
+        if (Test-Path -LiteralPath $webviewDir) {
+          Remove-Item -Recurse -Force -LiteralPath $webviewDir -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  } catch {
+    $cleanupErrors.Add("RemoveWebViewState: $($_.Exception.Message)")
+  }
+  if ($cleanupErrors.Count -gt 0) {
+    $script:result.passed = $false
+    $script:result.cleanupErrors = @($cleanupErrors)
+    if (-not $script:result.Contains('failure') -or -not $script:result.failure) {
+      $script:result.failure = ($cleanupErrors -join '; ')
+    }
+  }
+  try {
     Save
+  } catch {
+    Write-Warning "failed to save result.json: $($_.Exception.Message)"
+  }
+  if ($cleanupErrors.Count -gt 0) {
+    throw "cleanup failed: $($cleanupErrors -join '; ')"
   }
 }
