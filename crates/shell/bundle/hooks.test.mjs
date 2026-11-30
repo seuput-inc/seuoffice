@@ -617,3 +617,93 @@ test('hooks.nsh crash window 3: RunOnce never deletes Uninstall key unless .reg.
   assert.equal(deleteOnlyState.files.has('${SEUOFFICE_UNINSTALL_PENDING}'), false)
   assert.equal(deleteOnlyState.files.has('%~f0'), false)
 })
+
+// The template (Tauri 2.12 installer.nsi) includes hooks.nsh before it declares
+// `Var PassiveMode` and `Var UpdateMode`, so hooks.nsh may name them only inside
+// macro bodies, which resolve variables where they are inserted.
+function topLevelLinesOutsideMacros(source) {
+  const lines = []
+  let depth = 0
+  for (const raw of source.split('\n')) {
+    const line = raw.trim()
+    if (line.startsWith('!macro ')) depth += 1
+    else if (line === '!macroend') depth -= 1
+    else if (depth === 0 && !line.startsWith(';')) lines.push(line)
+  }
+  return lines
+}
+
+function guiInitBody() {
+  const start = hooks.indexOf('!macro MUI_FUNCTION_GUIINIT')
+  if (start === -1) return null
+  const body = hooks.slice(start, hooks.indexOf('!macroend', start))
+  return body.slice(
+    body.indexOf('Function .onGUIInit') + 'Function .onGUIInit'.length,
+    body.indexOf('FunctionEnd'),
+  )
+}
+
+// NSIS FileFunc GetOptions: the option's first character is the delimiter and
+// the name matches without regard to case.
+const hasOption = (cmdline, option) => cmdline.toLowerCase().includes(option.toLowerCase())
+
+// The installer's start as the template runs it: .onInit reads /P and /UPDATE,
+// then .onGUIInit (hooks.nsh's), then the welcome page's pre function
+// SkipIfPassive. Returns whether the welcome page waits for a click.
+function welcomePageShown(cmdline) {
+  const vars = {
+    $PassiveMode: hasOption(cmdline, '/P') ? '1' : '',
+    $UpdateMode: hasOption(cmdline, '/UPDATE') ? '1' : '',
+  }
+  const body = guiInitBody()
+  if (body !== null) {
+    let errors = false
+    const stack = []
+    const active = () => stack.every(Boolean)
+    for (const raw of body.split('\n')) {
+      const line = raw.trim()
+      if (!line || line.startsWith(';')) continue
+      if (/^!(ifdef|endif|insertmacro MUI_GUIINIT_OUTERDIALOG)\b/.test(line)) continue
+      if (line.startsWith('Call ')) continue
+      let m
+      if (line === '${EndIf}') stack.pop()
+      else if (line === '${IfNot} ${Errors}') stack.push(active() && !errors)
+      else if (!active()) continue
+      else if (line === 'ClearErrors') errors = false
+      else if ((m = /^\$\{GetOptions\} \$CMDLINE "([^"]+)" \$\d$/.exec(line)))
+        errors = !hasOption(cmdline, m[1])
+      else if ((m = /^StrCpy (\$\w+) (\S+)$/.exec(line))) vars[m[1]] = m[2]
+      else throw new Error(`unhandled .onGUIInit instruction in test simulator: ${line}`)
+    }
+  }
+  return vars.$PassiveMode !== '1'
+}
+
+test('hooks.nsh names the template variables only inside macros', () => {
+  const outside = topLevelLinesOutsideMacros(hooks).filter((line) =>
+    /\$(PassiveMode|UpdateMode)\b/.test(line),
+  )
+  assert.deepEqual(outside, [])
+})
+
+test('hooks.nsh: an update started by the app shows no wizard page, a direct run keeps the wizard', () => {
+  // electron-updater's install(false, true) from the Electron build, and the CEF build's own updater
+  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --updated --force-run'), false)
+  assert.equal(
+    welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --updated /UPDATE --force-run'),
+    false,
+  )
+  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --updated'), false)
+  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" /P'), false)
+  // a person running the installer
+  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe"'), true)
+  assert.equal(welcomePageShown('"SeuOffice-Setup-0.13.0.exe" --force-run'), true)
+
+  // MUI writes .onGUIInit from this macro: the redefinition must replace MUI2's, keeping its body
+  const undef = hooks.indexOf('!macroundef MUI_FUNCTION_GUIINIT')
+  assert.ok(undef !== -1 && undef < hooks.indexOf('!macro MUI_FUNCTION_GUIINIT'))
+  const body = guiInitBody()
+  assert.match(body, /!insertmacro MUI_GUIINIT_OUTERDIALOG ""/)
+  assert.match(body, /Call "\$\{MUI_PAGE_FUNCTION_GUIINIT\}"/)
+  assert.match(body, /Call "\$\{MUI_CUSTOMFUNCTION_GUIINIT\}"/)
+})

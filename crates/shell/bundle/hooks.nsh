@@ -3,7 +3,9 @@
 ;
 ; 1. Take over the Electron build's per-user install, the way electron-updater
 ;    starts this installer after "Restart & Install":
-;      SeuOffice-Setup-<v>.exe --updated /S --force-run
+;      SeuOffice-Setup-<v>.exe --updated --force-run
+;    (/S added only for a silent update, apps/shell/src/main/updater.ts). An
+;    update shows only its progress page (.onGUIInit below).
 ;    The Electron install is the HKCU Uninstall key whose DisplayName starts
 ;    with the product name and that is not Tauri's own (Uninstall\SeuOffice);
 ;    its folder is HKCU\Software\<that key>\InstallLocation. This installs into
@@ -66,6 +68,43 @@ Var SeuOfficeOldKey
 Var SeuOfficePrevious
 Var SeuOfficeHadUninstall
 Var SeuOfficeAttempt
+
+; ---- an update shows only its progress ----
+
+; electron-updater starts this installer with --updated and, for an update in
+; a window, without /P or /S ("--updated --force-run"); the CEF build's own
+; updater adds /UPDATE (crates/shell/src/host/update/feed.rs). Tauri's template
+; skips its pages only for /P, which its .onInit reads, so such an update
+; stopped on the welcome page waiting for a click and the app never came back.
+; The Electron build's installer showed only the progress page for an update
+; and then reopened the app (customInstallMode, customFinishPage in
+; apps/shell/build/installer.nsh); Tauri's passive mode is that.
+;
+; A hook cannot add to .onInit, and a function in this file cannot set
+; $PassiveMode: the template declares it after including this file. MUI writes
+; .onGUIInit, which runs after .onInit and before the first page, from the macro
+; below when the first language file is included, after those declarations. It
+; is MUI2's own (Contrib\Modern UI 2\Interface.nsh) plus the update check. A
+; silent install (/S) shows no pages and has no .onGUIInit; NSIS_HOOK_PREINSTALL
+; reads --updated for it. Started without --updated the wizard is unchanged.
+!macroundef MUI_FUNCTION_GUIINIT
+!macro MUI_FUNCTION_GUIINIT
+  Function .onGUIInit
+    !insertmacro MUI_GUIINIT_OUTERDIALOG ""
+    !ifdef MUI_PAGE_FUNCTION_GUIINIT
+      Call "${MUI_PAGE_FUNCTION_GUIINIT}"
+    !endif
+    !ifdef MUI_CUSTOMFUNCTION_GUIINIT
+      Call "${MUI_CUSTOMFUNCTION_GUIINIT}"
+    !endif
+    ClearErrors
+    ${GetOptions} $CMDLINE "--updated" $0
+    ${IfNot} ${Errors}
+      StrCpy $PassiveMode 1
+      StrCpy $UpdateMode 1
+    ${EndIf}
+  FunctionEnd
+!macroend
 
 ; ---- the Electron install and the previous version ----
 
