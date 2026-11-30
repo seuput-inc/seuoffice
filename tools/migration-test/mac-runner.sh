@@ -31,18 +31,33 @@
 set -euo pipefail
 from=$1 to_zip=$2 to_version=$3 out=$4 next_zip=$5 next_version=$6
 to_receipt=${7:-} next_receipt=${8:-}
+# The host guard comes before every deletion or system change: run by mistake on
+# a developer machine, the script must leave everything as it was.
+[ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "Migration requires a GitHub-hosted runner and RUNNER_TEMP" >&2; exit 1; }
+# 0 only when the path is proven absent (lstat says ENOENT); 1 when it exists;
+# 2 when its absence cannot be checked (a parent without permission, an I/O
+# error). `[ -e ]` reads an unreadable parent as absence, which hid residue.
+path_absent() {
+  node -e '
+    try {
+      require("node:fs").lstatSync(process.argv[1])
+      process.exit(1)
+    } catch (error) {
+      process.exit(error.code === "ENOENT" ? 0 : 2)
+    }
+  ' "$1"
+}
 # Invalidate an earlier run's receipt and the evidence it was built from before
 # anything can fail, so only a run that passes end to end leaves result.json.
 if [ -d "$out" ]; then
   for stale in result.json result.json.tmp result.txt to-yml-evidence.json next-yml-evidence.json to-receipt.json next-receipt.json; do
     rm -f -- "$out/$stale" 2>/dev/null || true
-    if [ -e "$out/$stale" ] || [ -L "$out/$stale" ]; then
+    if ! path_absent "$out/$stale"; then
       echo "Cannot invalidate the earlier run's $out/$stale" >&2
       exit 1
     fi
   done
 fi
-[ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "Migration requires a GitHub-hosted runner and RUNNER_TEMP" >&2; exit 1; }
 default_ud="$HOME/Library/Application Support/seuoffice"
 default_webkit="$HOME/Library/WebKit/com.seuput.seuoffice"
 ud="$default_ud"
@@ -91,8 +106,8 @@ NODE
 assert_default_paths_absent
 result "ephemeral runner default profile: $default_ud; initially absent"
 result "ephemeral runner default WebKit store: $default_webkit; initially absent"
-if [ -e "$app" ] || [ -L "$app" ]; then
-  result "BLOCKED: $app already exists"
+if ! path_absent "$app"; then
+  result "BLOCKED: $app already exists or cannot be proven absent"
   exit 1
 fi
 probe() { node "$here/probe.mjs" "$@" --port "$port"; }
@@ -114,6 +129,8 @@ proxy_key=
 proxy_ca_installed=false
 proxy_active=false
 cleanup_failed=
+# set only when the run reaches its end; never read from the environment
+run_passed=false
 
 ensure_secrets_dir() {
   (umask 077; mkdir -p "$secrets_dir" && chmod 700 "$secrets_dir")
@@ -124,7 +141,9 @@ ensure_secrets_dir() {
 # osascript, sudo) and their entire child tree can never stall a job until
 # GitHub Actions' 60-minute timeout (run 46357919847). When the command ends,
 # whatever it left in its group is killed, and the group must be empty before
-# returning: 124 on timeout, 125 when a process of the group survived.
+# returning: 124 on timeout, 125 when a process of the group survived. A
+# survivor always yields 125, whatever the command exited with: callers read
+# some codes (security's 44) as a proven absence.
 run_with_timeout() {
   local seconds=$1; shift
   node -e '
@@ -158,7 +177,7 @@ run_with_timeout() {
         if (groupGone()) process.exit(code)
         if (Date.now() > deadline) {
           process.stderr.write(`run_with_timeout: processes of ${cmd} survived the end of the command\n`)
-          process.exit(code === 0 ? 125 : code)
+          process.exit(125)
         }
         killTree("SIGKILL")
         setTimeout(poll, 50)
@@ -303,6 +322,9 @@ proxy_ca_present() {
   case "$upper" in *"${proxy_ca_sha1:-}"*) [ -z "${proxy_ca_sha1:-}" ] || return 0 ;; esac
   case "$cert_out" in *"${proxy_ca_cn:-}"*) [ -z "${proxy_ca_cn:-}" ] || return 0 ;; esac
   trust_out=$(run_with_timeout 10 security dump-trust-settings -d 2>&1 </dev/null) || trust_rc=$?
+  # A listing cut by the deadline (124), a surviving process (125) or a command
+  # that never ran (127) proves nothing, whatever text it printed first.
+  case "$trust_rc" in 124|125|127) return 0 ;; esac
   if [ "$trust_rc" -ne 0 ]; then
     case "$trust_out" in *"No Trust Settings were found"*) return 1 ;; esac
     return 0
@@ -343,21 +365,21 @@ cleanup_proxy_tls() {
   return 0
 }
 
-# Removes each path and proves it gone; a removal error or a residual path is a
-# cleanup failure (cleanup_failed), never ignored.
+# Removes each path and proves it gone; a removal error, a residual path or an
+# absence that cannot be checked is a cleanup failure (cleanup_failed).
 remove_paths_verified() {
   local label=$1 path residual=
   shift
   for path in "$@"; do
     [ -n "$path" ] || continue
     rm -rf -- "$path" 2>/dev/null || true
-    if [ -e "$path" ] || [ -L "$path" ]; then
+    if ! path_absent "$path"; then
       residual="${residual:+${residual}, }$path"
     fi
   done
   if [ -n "$residual" ]; then
-    cleanup_failed="${cleanup_failed:+${cleanup_failed}; }$label cleanup failed or still present ($residual)"
-    result "FAILED: $label cleanup failed or still present ($residual)"
+    cleanup_failed="${cleanup_failed:+${cleanup_failed}; }$label cleanup failed, still present or not verifiable ($residual)"
+    result "FAILED: $label cleanup failed, still present or not verifiable ($residual)"
     return 1
   fi
   return 0
@@ -855,26 +877,109 @@ clear_adhoc_keychain_items() {
   adhoc_keychain_cleared=true
   return 0
 }
-# the last resort of the exit trap: nothing may outlive the run
+# the last resort of the exit trap: nothing may outlive the run. pgrep exits 1
+# only when it found no process; any other status (a match, or pgrep failing)
+# leaves the absence unproven, and a process still there after the kill is a
+# cleanup failure.
 force_stop() {
-  if pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null 2>&1; then
+  local rc=0 i
+  pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 1 ]; then
     ask_quit
     wait_until 10 quit_done || true
     pkill -9 -f "$app/Contents/MacOS/SeuOffice" || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      rc=0
+      pgrep -f "$app/Contents/MacOS/SeuOffice" >/dev/null 2>&1 || rc=$?
+      [ "$rc" -ne 1 ] || break
+      sleep 0.2
+    done
+    if [ "$rc" -ne 1 ]; then
+      cleanup_failed="${cleanup_failed:+${cleanup_failed}; }SeuOffice processes still running or not verifiable at exit"
+      result "FAILED: SeuOffice processes still running or not verifiable at exit"
+    fi
   fi
   clear_adhoc_keychain_items
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
-# The run's final status: a cleanup or deadline failure turns a passing exit
-# into a failing one, and any failing exit drops the receipt.
+# The receipt of a passing run. Written beside its place and renamed into it,
+# so a partial write is never a receipt; a failed write leaves no temporary file.
+write_receipt() {
+  node - "$out/result.json" "$from" "$to_version" "$next_version" "$channel" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "$out/to-yml-evidence.json" "$out/next-yml-evidence.json" "$feed_rewritten" "$resigned" <<'NODE'
+  const fs = require('node:fs')
+  const [output, from, to, next, channel, toPath, nextPath, notesPath, adhocCleared, toYmlEvPath, nextYmlEvPath, feedRewrittenArg, resignedArg] = process.argv.slice(2)
+  const readJson = (file) => (file && fs.existsSync(file)) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
+  const notes = fs.readFileSync(notesPath, 'utf8').split('\n').filter(Boolean)
+    .map((line) => { const [label, version, note] = line.split('\t'); return { label, version, note } })
+  const feedRewritten = feedRewrittenArg === 'true'
+  const resigned = resignedArg === 'true'
+  const toYmlEvidence = readJson(toYmlEvPath)
+  const nextYmlEvidence = readJson(nextYmlEvPath)
+  const originalChannelYmlUsed = Boolean(toYmlEvidence?.verified) && (!next || Boolean(nextYmlEvidence?.verified))
+  const unmodifiedCandidate = !feedRewritten && !resigned && originalChannelYmlUsed
+  const channelYmlEvidence = {
+    ...(toYmlEvidence ? { to: toYmlEvidence } : {}),
+    ...(nextYmlEvidence ? { next: nextYmlEvidence } : {}),
+  }
+  const body = JSON.stringify({
+    from, to, next, channel, passed: true,
+    feedRewritten,
+    resigned,
+    originalChannelYmlUsed,
+    channelYmlEvidence,
+    unmodifiedCandidate,
+    toReceipt: readJson(toPath), nextReceipt: readJson(nextPath),
+    checks: [
+      'profile-initially-absent', 'seeded', 'candidate-ui-data',
+      ...(next ? ['second-update-ui-data'] : []),
+      'clean-document-update', 'unsaved-document-prompt', 'unsaved-text-kept',
+    ],
+    exclusions: ['real-macos-keychain-continuity'],
+    keychainContinuity: {
+      verified: false,
+      mode: 'ad-hoc-mock-only',
+      excludedFromRealKeychainEvidence: true,
+      adhocKeychainCleared: adhocCleared === 'true',
+      reason: 'ad-hoc/mock only; Developer ID signed build required for real macOS keychain continuity verification',
+    },
+    notes,
+  }, null, 2) + '\n'
+  try {
+    fs.writeFileSync(`${output}.tmp`, body)
+    fs.renameSync(`${output}.tmp`, output)
+  } catch (error) {
+    try { fs.rmSync(`${output}.tmp`, { force: true }) } catch {}
+    process.stderr.write(`Cannot write the receipt ${output}: ${error.message}\n`)
+    process.exit(1)
+  }
+NODE
+}
+# The run's final status, the last step of the exit trap. A run passes only when
+# it reached its end (run_passed), every cleanup and deadline held, the default
+# profile and every WebKit store are removed and proven absent, and the summary
+# and the receipt were written. Nothing but the "passed" line follows the
+# receipt, and any failing exit removes it.
 finish_exit() {
   local rc=$1
-  if [ "$rc" -eq 0 ] && { [ -n "${cleanup_failed:-}" ] || [ -n "${timeout_failed:-}" ]; }; then
+  if [ "$rc" -eq 0 ] && [ "${run_passed:-false}" != true ]; then
     rc=1
+  fi
+  if [ "$rc" -eq 0 ]; then
+    remove_paths_verified "default profile and WebView store" "${default_ud:-}" "${default_webkit:-}" || rc=1
+  fi
+  if [ "$rc" -eq 0 ] && { [ -n "${quit_failed:-}" ] || [ -n "${cleanup_failed:-}" ] || [ -n "${timeout_failed:-}" ]; }; then
+    rc=1
+  fi
+  if [ "$rc" -eq 0 ]; then
+    if ! { result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)" &&
+      write_receipt && result passed; }; then
+      rc=1
+      result "FAILED: could not write the summary or the receipt" 2>/dev/null || true
+    fi
   fi
   if [ "$rc" -ne 0 ]; then
     rm -f -- "$out/result.json" "$out/result.json.tmp" 2>/dev/null || true
-    if [ -e "$out/result.json" ] || [ -L "$out/result.json" ]; then
+    if ! path_absent "$out/result.json" || ! path_absent "$out/result.json.tmp"; then
       echo "Cannot remove the receipt of a failed run: $out/result.json" >&2
     fi
   fi
@@ -1140,47 +1245,5 @@ cleanup_proxy_tls || exit 1
 cleanup_secrets || exit 1
 cleanup_work || exit 1
 [ -z "$quit_failed" ] && [ -z "${cleanup_failed:-}" ] && [ -z "${timeout_failed:-}" ] || exit 1
-result "keychain-continuity: EXCLUDED (ad-hoc/mock only; Developer ID signed build required for real keychain verification)"
-result passed
-node - "$out/result.json" "$from" "$to_version" "$next_version" "$channel" "$to_receipt" "$next_receipt" "$out/notes.tsv" "$adhoc_keychain_cleared" "$out/to-yml-evidence.json" "$out/next-yml-evidence.json" "$feed_rewritten" "$resigned" <<'NODE'
-const fs = require('node:fs')
-const [output, from, to, next, channel, toPath, nextPath, notesPath, adhocCleared, toYmlEvPath, nextYmlEvPath, feedRewrittenArg, resignedArg] = process.argv.slice(2)
-const readJson = (file) => (file && fs.existsSync(file)) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
-const notes = fs.readFileSync(notesPath, 'utf8').split('\n').filter(Boolean)
-  .map((line) => { const [label, version, note] = line.split('\t'); return { label, version, note } })
-const feedRewritten = feedRewrittenArg === 'true'
-const resigned = resignedArg === 'true'
-const toYmlEvidence = readJson(toYmlEvPath)
-const nextYmlEvidence = readJson(nextYmlEvPath)
-const originalChannelYmlUsed = Boolean(toYmlEvidence?.verified) && (!next || Boolean(nextYmlEvidence?.verified))
-const unmodifiedCandidate = !feedRewritten && !resigned && originalChannelYmlUsed
-const channelYmlEvidence = {
-  ...(toYmlEvidence ? { to: toYmlEvidence } : {}),
-  ...(nextYmlEvidence ? { next: nextYmlEvidence } : {}),
-}
-// Written beside the receipt and renamed into place, so a partial write is never a receipt.
-fs.writeFileSync(`${output}.tmp`, JSON.stringify({
-  from, to, next, channel, passed: true,
-  feedRewritten,
-  resigned,
-  originalChannelYmlUsed,
-  channelYmlEvidence,
-  unmodifiedCandidate,
-  toReceipt: readJson(toPath), nextReceipt: readJson(nextPath),
-  checks: [
-    'profile-initially-absent', 'seeded', 'candidate-ui-data',
-    ...(next ? ['second-update-ui-data'] : []),
-    'clean-document-update', 'unsaved-document-prompt', 'unsaved-text-kept',
-  ],
-  exclusions: ['real-macos-keychain-continuity'],
-  keychainContinuity: {
-    verified: false,
-    mode: 'ad-hoc-mock-only',
-    excludedFromRealKeychainEvidence: true,
-    adhocKeychainCleared: adhocCleared === 'true',
-    reason: 'ad-hoc/mock only; Developer ID signed build required for real macOS keychain continuity verification',
-  },
-  notes,
-}, null, 2) + '\n')
-fs.renameSync(`${output}.tmp`, output)
-NODE
+# The receipt is written by the exit trap (finish_exit) after its own cleanup.
+run_passed=true
