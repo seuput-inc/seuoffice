@@ -10,7 +10,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
  * The pages of the app, the shell's own first: a document tab (mode=tab) has the same
  * bridge globals, and which page a read lands on must not depend on whether a tab is open.
  */
-async function pages(port) {
+export async function pages(port) {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`)
   const list = (await res.json()).filter((t) => t.type === 'page' && t.webSocketDebuggerUrl)
   return list.sort(
@@ -57,7 +57,7 @@ async function connect(target) {
   return { send, evaluate, close: () => ws.close() }
 }
 
-async function evaluateIn(target, expression) {
+export async function evaluateIn(target, expression) {
   const session = await connect(target)
   try {
     return await session.evaluate(expression)

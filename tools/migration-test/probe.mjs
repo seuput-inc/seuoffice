@@ -9,6 +9,7 @@
 //   node probe.mjs dirty  --port <p> --marker <text>
 //   node probe.mjs editor --port <p> --marker <text>
 //   node probe.mjs version --port <p>
+//   node probe.mjs launch-list --port <p> [--timeout <s>]
 //
 // seed: run on the old app after it opened the mock document (so the recent
 // list has it). It writes a localStorage key in the shell window, an AI key
@@ -22,13 +23,17 @@
 // dirty: types the marker into the open Word document, key by key as a person does,
 // and exits 1 unless the editor then holds it; the document has unsaved changes.
 // editor: exits 1 unless the open Word document's editor holds the marker.
+// launch-list: answers the old app's crash-recovery launch list with "Decide
+// later" when it shows (launch-list.mjs), or returns once the document page
+// shows without it; exits 1 while the list stays open or when neither comes.
 
 import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { crc32 } from 'node:zlib'
 
-import { evaluate, pageSession } from './cdp.mjs'
+import { evaluate, evaluateIn, pageSession, pages } from './cdp.mjs'
+import { answerLaunchList } from './launch-list.mjs'
 
 const [command, ...rest] = process.argv.slice(2)
 const { values, positionals } = parseArgs({
@@ -257,7 +262,18 @@ if (command === 'make-docx') {
   } finally {
     session.close()
   }
+} else if (command === 'launch-list') {
+  const outcome = await answerLaunchList({
+    pages: () => pages(port),
+    evaluateIn,
+    sleep,
+    timeoutMs: Number(values.timeout) * 1000,
+    docsPage: DOCS_PAGE,
+  })
+  console.log(JSON.stringify(outcome))
 } else {
-  console.error('usage: node probe.mjs make-docx|seed|check|update|dirty|editor|version ...')
+  console.error(
+    'usage: node probe.mjs make-docx|seed|check|update|dirty|editor|version|launch-list ...',
+  )
   process.exit(2)
 }
