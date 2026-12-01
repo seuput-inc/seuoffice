@@ -1160,6 +1160,12 @@ fn is_gone(error: &tauri::Error) -> bool {
     )
 }
 
+/// Whether the runtime already let `window` go (an accepted close): its queries fail. On the
+/// UI thread nothing can change that between this and the next call.
+fn is_closing(window: &tauri::Window) -> bool {
+    window.is_visible().is_err_and(|error| is_gone(&error))
+}
+
 /// The end of a native call on `what`: a window or view that is gone or closing is passed
 /// over, as a quit closes them while the core still tidies up; any other failure is a
 /// defect and stays a panic. `None` is a target no longer there to call.
@@ -1491,10 +1497,19 @@ impl WindowsHost for NativeWindows {
         drop(parking);
         let cx = self.cx.clone();
         on_ui(&self.cx.ui, move || {
-            let webview = cx
-                .windows
-                .webview(view)
-                .unwrap_or_else(|| panic!("view {} is gone", view.0));
+            let Some(webview) = cx.windows.webview(view) else {
+                eprintln!("[tabs] view {} is gone; it is not moved", view.0);
+                return;
+            };
+            // Tauri's reparent waits on the view's own window and panics when the
+            // runtime already let it go: a view of a closing window goes with it
+            if is_closing(&webview.window()) {
+                eprintln!(
+                    "[tabs] view {} is in a closing window; it is not moved",
+                    view.0
+                );
+                return;
+            }
             webview
                 .hide()
                 .unwrap_or_else(|error| panic!("hiding view: {error}"));
@@ -1528,6 +1543,10 @@ impl WindowsHost for NativeWindows {
     fn view_close(&self, view: ViewId) {
         let cx = self.cx.clone();
         on_ui(&self.cx.ui, move || {
+            if cx.windows.webview(view).is_none() {
+                eprintln!("[tabs] view {} is gone; its close is dropped", view.0);
+                return;
+            }
             cx.windows
                 .close_view(view)
                 .unwrap_or_else(|error| panic!("{error}"))
