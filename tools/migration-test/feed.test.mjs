@@ -156,9 +156,11 @@ test('serve logs HEAD requests separately from GET byte transfers', async () => 
     assert.equal(getRange.status, 206)
     assert.equal(await getRange.text(), '0123')
 
-    for (let i = 0; i < 40 && !stdout.includes('range 0 3 bytes 4'); i++) {
-      await new Promise((r) => setTimeout(r, 25))
-    }
+    await waitForOutput(
+      () => stdout,
+      (out) => /^GET \/SeuOffice-Setup-0\.13\.1\.exe range 0 3 (bytes|aborted) 4\n/m.test(out),
+      'the end of the range GET',
+    )
     const lines = stdout.trim().split('\n')
     const getInstallerLines = lines.filter((line) =>
       /^GET\s+\/SeuOffice-Setup-0\.13\.1\.exe\s+(range\s+\d+\s+\d+\s+bytes\s+\d+|bytes\s+\d+)$/.test(
@@ -218,6 +220,24 @@ test('targets', () => {
   assert.throws(() => parseTargets('{"next_tag":"v0.12.44"}'))
   assert.throws(() => parseTargets('{"faults":["boom"]}'))
 })
+
+// The server logs a transfer when it sees the transfer end, which can be after
+// the client already holds the whole response, so a test waits for the line
+// itself instead of sleeping.
+async function waitForOutput(read, done, what, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs
+  while (!done(read())) {
+    if (Date.now() > deadline) throw new Error(`feed output never showed ${what}:\n${read()}`)
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+
+// A whole log line that ends the transfer of a channel YML: its proof, or its abort.
+function ymlTransferLogged(ymlName) {
+  const name = ymlName.replaceAll('.', '\\.')
+  return (out) =>
+    new RegExp(`^(CHANNEL_YML_SERVED /${name} |GET /${name} aborted ).*\n`, 'm').test(out)
+}
 
 async function freePort() {
   return new Promise((resolvePort, rejectPort) => {
@@ -323,7 +343,18 @@ test('serve does not count aborted GET responses as completed byte transfers (P1
   assert.equal(completed.status, 206)
   assert.equal((await completed.arrayBuffer()).byteLength, 1024)
 
-  await new Promise((r) => setTimeout(r, 150))
+  // Every transfer above has ended in a whole line, completed or aborted.
+  await waitForOutput(
+    getStdout,
+    (out) =>
+      [
+        /^GET \/SeuOffice-Setup-0\.13\.1\.exe (bytes|aborted) \d+\n/m,
+        /^GET \/SeuOffice-Setup-0\.13\.1\.exe range 0 16777215 (bytes|aborted) \d+\n/m,
+        /^GET \/SeuOffice-Setup-0\.13\.1\.exe\.blockmap (bytes|aborted) \d+\n/m,
+        /^GET \/SeuOffice-Setup-0\.13\.1\.exe range 0 1023 (bytes|aborted) \d+\n/m,
+      ].every((re) => re.test(out)),
+    'the end of every GET',
+  )
   const lines = getStdout().trim().split('\n')
 
   const completedInstaller = lines.filter((line) =>
@@ -605,7 +636,7 @@ test('proxy serves original GitHub release URLs over TLS CONNECT and verify-yml-
   assert.equal(rangeRes.status, 206)
   assert.equal(rangeRes.body, 'stable')
 
-  await new Promise((r) => setTimeout(r, 100))
+  await waitForOutput(getStdout, ymlTransferLogged('stable.yml'), 'the end of the stable.yml GET')
   writeFileSync(logFile, getStdout())
 
   const verified = JSON.parse(
@@ -866,7 +897,7 @@ test('proxy redirects legacy /SeuPut0705/seuoffice paths to /seuput-inc/seuoffic
     assert.equal(binRes.hops[0].status, 301)
     assert.equal(binRes.body, payload.toString('utf8'))
 
-    await new Promise((r) => setTimeout(r, 100))
+    await waitForOutput(getStdout, ymlTransferLogged(ymlName), `the end of the ${ymlName} GET`)
     const logFile = join(root, `proxy-${channel}.log`)
     writeFileSync(logFile, getStdout())
     const verified = JSON.parse(
