@@ -1673,3 +1673,74 @@ foreach ($v in @('0.13.0', '0.12.61', '0.12.61.0')) {
     }
   },
 )
+
+test(
+  'a press clicks through Invoke, or through Expand on a collapsed popup button WebView2 gives no Invoke, and never re-presses an expanded one (run 46559823181)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['UiPress'],
+      String.raw`
+# Stand-ins for the UI Automation types the function names; the real ones
+# load only on Windows.
+Add-Type -TypeDefinition @'
+using System.Collections.Generic;
+namespace System.Windows.Automation {
+  public enum ExpandCollapseState { Collapsed, Expanded, PartiallyExpanded, LeafNode }
+  public class AutomationPattern { public string Id; public AutomationPattern(string id) { Id = id; } }
+  public class InvokePattern {
+    public static readonly AutomationPattern Pattern = new AutomationPattern("Invoke");
+    public List<string> Log;
+    public void Invoke() { Log.Add("Invoke"); }
+  }
+  public struct ExpandCollapseInfo { public ExpandCollapseState ExpandCollapseState; }
+  public class ExpandCollapsePattern {
+    public static readonly AutomationPattern Pattern = new AutomationPattern("ExpandCollapse");
+    public List<string> Log;
+    public ExpandCollapseInfo Current;
+    public void Expand() { Log.Add("Expand"); }
+  }
+}
+public class FakeNodeInfo { public string Name; }
+public class FakeNode {
+  public FakeNodeInfo Current = new FakeNodeInfo { Name = "Settings" };
+  public List<string> Log = new List<string>();
+  public bool Invoke;
+  public System.Windows.Automation.ExpandCollapseState? Expand;
+  public bool TryGetCurrentPattern(System.Windows.Automation.AutomationPattern p, out object pattern) {
+    pattern = null;
+    if (p.Id == "Invoke" && Invoke) pattern = new System.Windows.Automation.InvokePattern { Log = Log };
+    if (p.Id == "ExpandCollapse" && Expand.HasValue) {
+      var e = new System.Windows.Automation.ExpandCollapsePattern { Log = Log };
+      e.Current.ExpandCollapseState = Expand.Value;
+      pattern = e;
+    }
+    return pattern != null;
+  }
+}
+'@
+$cases = [ordered]@{
+  button = [FakeNode]@{ Invoke = $true }
+  both = [FakeNode]@{ Invoke = $true; Expand = 'Collapsed' }
+  popupClosed = [FakeNode]@{ Expand = 'Collapsed' }
+  popupOpen = [FakeNode]@{ Expand = 'Expanded' }
+  neither = [FakeNode]@{}
+}
+$result = [ordered]@{}
+foreach ($name in $cases.Keys) {
+  $node = $cases[$name]
+  try { UiPress $node; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$name] = [ordered]@{ outcome = $outcome; log = @($node.Log) }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.button, { outcome: 'ok', log: ['Invoke'] })
+    assert.deepEqual(out.both, { outcome: 'ok', log: ['Invoke'] })
+    assert.deepEqual(out.popupClosed, { outcome: 'ok', log: ['Expand'] })
+    assert.deepEqual(out.popupOpen.log, [])
+    assert.match(out.popupOpen.outcome, /^FAIL: .*Expanded, not collapsed.*: Settings$/)
+    assert.deepEqual(out.neither.log, [])
+    assert.match(out.neither.outcome, /^FAIL: .*neither Invoke nor ExpandCollapse: Settings$/)
+  },
+)
