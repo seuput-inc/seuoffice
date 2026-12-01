@@ -1264,7 +1264,10 @@ public static class MigrationDialogs {
     }, IntPtr.Zero);
     return shown.ToArray();
   }
-  public static string[] Answer(int pid, string mustContain) {
+  public static string[] Answer(int pid, string mustContain) { return Boxes(pid, mustContain, true); }
+  // the same boxes, left as they are
+  public static string[] Find(int pid, string mustContain) { return Boxes(pid, mustContain, false); }
+  static string[] Boxes(int pid, string mustContain, bool answer) {
     var answered = new List<string>();
     EnumWindows((h, l) => {
       uint owner;
@@ -1277,7 +1280,7 @@ public static class MigrationDialogs {
       }, IntPtr.Zero);
       if (text.ToString().Contains(mustContain)) {
         answered.Add(Text(h) + ": " + text.ToString().Trim());
-        PostMessage(h, 0x0111, (IntPtr)1, IntPtr.Zero); // WM_COMMAND, IDOK
+        if (answer) PostMessage(h, 0x0111, (IntPtr)1, IntPtr.Zero); // WM_COMMAND, IDOK
       }
       return true;
     }, IntPtr.Zero);
@@ -1686,7 +1689,16 @@ process.exit(1)
     $answerDialogs = if ($Fault -eq 'lock-file') {
       { foreach ($reply in [MigrationDialogs]::Answer($installer.Id, 'stays as it is')) { $answered.Add($reply) } }
     } else {
-      $null
+      # hooks.nsh asks to close an app that is still open and waits for a
+      # click; nothing here answers it, so the run ends now with its text
+      # instead of after the deadline (the box is a product failure)
+      {
+        $box = @([MigrationDialogs]::Find($installer.Id, 'is still open'))
+        if ($box.Count -gt 0) {
+          $killed = Stop-InstallerLineageStatus $installerLineage
+          Fail "the installer asks to close the app that started it: $($box -join ' | ') ($killed)"
+        }
+      }
     }
     Wait-InstallerExit $installerLineage 600000 'the installer' $answerDialogs
     Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
