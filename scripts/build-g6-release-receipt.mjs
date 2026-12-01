@@ -217,6 +217,7 @@ export function buildG6ReleaseReceipt({
         })
         validateWinResultEvidence(win, {
           origin,
+          channel,
           version,
           nextVersion,
           fault,
