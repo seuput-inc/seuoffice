@@ -1744,3 +1744,61 @@ $result | ConvertTo-Json -Compress -Depth 4
     assert.match(out.neither.outcome, /^FAIL: .*neither Invoke nor ExpandCollapse: Settings$/)
   },
 )
+
+test(
+  'the second update dismisses a start prompt and takes the update window the app opened itself, or else asks through the menu (run 46563961309)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['UiWaitFor', 'UiDismissStartPrompt', 'UiDialogAction', 'UiTriggerSecondUpdate'],
+      String.raw`
+Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @'
+namespace System.Windows.Automation {
+  public class ControlType {
+    public static readonly ControlType Button = new ControlType(), Window = new ControlType(), MenuItem = new ControlType();
+  }
+}
+'@
+function Add-Type {}
+function Start-Sleep {}
+function UiSeen { @($script:shown) }
+# A scripted app: what is on screen, and what each press brings up. A start
+# prompt is modal, so nothing behind it can be read while it is up.
+function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$Offscreen) {
+  foreach ($name in $names) {
+    if ($script:shown -contains 'Skip' -and $name -ne 'Skip') { continue }
+    if ($script:shown -contains $name) { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = $name } } }
+  }
+}
+function UiPress($control) {
+  $name = $control.Current.Name
+  $script:pressed.Add($name)
+  $script:shown = @($script:shown | Where-Object { $_ -ne $name }) + @($script:opens[$name])
+}
+$offer = @('Software Update', 'v0.13.1', 'Update Now')
+$result = [ordered]@{}
+$cases = [ordered]@{
+  # the app's own check opened the window while the first-run guide was up
+  appOffered = @{ shown = @('Skip', 'Menu'); opens = @{ Skip = $offer; 'Update Now' = @('Restart & Install') } }
+  menu = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…' = $offer; 'Update Now' = @('Restart & Install') } }
+}
+foreach ($name in $cases.Keys) {
+  $script:shown = $cases[$name].shown
+  $script:opens = $cases[$name].opens
+  $script:pressed = [System.Collections.Generic.List[string]]::new()
+  try { UiTriggerSecondUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed) }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.appOffered, {
+      outcome: 'ok',
+      pressed: ['Skip', 'Update Now', 'Restart & Install'],
+    })
+    assert.deepEqual(out.menu, {
+      outcome: 'ok',
+      pressed: ['Menu', 'Check for Updates…', 'Update Now', 'Restart & Install'],
+    })
+  },
+)

@@ -1174,17 +1174,26 @@ function UiDialogAction($process, [string]$version, [string[]]$labels) {
     return (UiControl $process $labels $button $dialog)
   }
 }
+# Dismisses what the app may show over Home when it starts, the first-run
+# guide (Skip) or the recovery prompt (Decide later), and says whether it did.
+# Both are modal to the page: nothing behind them is in the UI Automation tree
+# until they close.
+function UiDismissStartPrompt($process) {
+  $button = [System.Windows.Automation.ControlType]::Button
+  $skip = UiControl $process @('Skip', '건너뛰기') $button
+  if ($skip) { UiPress $skip; Start-Sleep -Milliseconds 300; return $true }
+  $recovery = UiControl $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
+  if ($recovery) {
+    $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
+    if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $true }
+  }
+  return $false
+}
 function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, [string]$fixturePath) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
   $null = UiWaitFor "Recent document row ($docLeaf)" 90 -process $process -read {
-    $skip = UiControl $process @('Skip', '건너뛰기') $button
-    if ($skip) { UiPress $skip; Start-Sleep -Milliseconds 300; return $null }
-    $recovery = UiControl $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
-    if ($recovery) {
-      $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
-      if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $null }
-    }
+    if (UiDismissStartPrompt $process) { return $null }
     # Home lists Recent below Quick start: on a small screen the row is there
     # but scrolled out of the window
     return (UiOnScreen $process @("Select $docLeaf", "$docLeaf 선택") ([System.Windows.Automation.ControlType]::CheckBox))
@@ -1206,19 +1215,26 @@ function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, 
 function UiTriggerSecondUpdate($process, [string]$targetVersion) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
-  if (-not (UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트'))) {
-    $menu = UiWaitFor 'app menu button' 60 { UiControl $process @('Menu', '메뉴') $button }
-    UiPress $menu
-    $check = UiWaitFor 'Check for Updates menu item' 30 {
+  # The app's own first check, 15 s after start, may offer the update before
+  # the menu is used; a start prompt hides the menu until it is dismissed.
+  $first = UiWaitFor "update dialog offering v$targetVersion or app menu button" 60 -process $process -read {
+    if (UiDismissStartPrompt $process) { return $null }
+    if (UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')) { return @{ offered = $true } }
+    $menu = UiControl $process @('Menu', '메뉴') $button
+    if ($menu) { return @{ menu = $menu } }
+  }
+  if ($first.menu) {
+    UiPress $first.menu
+    $check = UiWaitFor 'Check for Updates menu item' 30 -process $process -read {
       UiControl $process @('Check for Updates…', '업데이트 확인…') ([System.Windows.Automation.ControlType]::MenuItem)
     }
     UiPress $check
   }
-  $download = UiWaitFor "update dialog offering v$targetVersion" 120 {
+  $download = UiWaitFor "update dialog offering v$targetVersion" 120 -process $process -read {
     UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
   }
   UiPress $download
-  $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 {
+  $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 -process $process -read {
     UiDialogAction $process $targetVersion @('Restart & Install', '다시 시작 및 설치')
   }
   UiPress $restart
