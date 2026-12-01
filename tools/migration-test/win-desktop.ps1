@@ -110,19 +110,22 @@ function InstallDir {
   }
   Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
 }
+function ReleaseVersion([string]$windowsVersion) {
+  # Electron stamps x.y.z.0 and Tauri x.y.z; only that fourth 0 goes, so 0.13.0 stays 0.13.0
+  $windowsVersion -replace '^(\d+\.\d+\.\d+)\.0$', '$1'
+}
 function UninstallKeyMatches([string]$expectedVersion) {
   $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
     Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -like 'SeuOffice*' })
   if ($entries.Count -ne 1) { return $false }
   $props = Get-ItemProperty $entries[0].PSPath -ErrorAction SilentlyContinue
-  if (-not $props -or ($props.DisplayVersion -replace '\.0$', '') -ne $expectedVersion) { return $false }
+  if (-not $props -or (ReleaseVersion $props.DisplayVersion) -ne $expectedVersion) { return $false }
   return $true
 }
 function Exe { Join-Path (InstallDir) 'SeuOffice.exe' }
 function ExeVersion {
   $exe = Exe
-  # the exe carries x.y.z.0; the release and the app call it x.y.z
-  if (Test-Path $exe) { (Get-Item $exe).VersionInfo.ProductVersion -replace '\.0$', '' } else { $null }
+  if (Test-Path $exe) { ReleaseVersion (Get-Item $exe).VersionInfo.ProductVersion } else { $null }
 }
 function AppProcesses {
   $dir = InstallDir
