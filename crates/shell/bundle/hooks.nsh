@@ -22,8 +22,9 @@
 ;    leaves a RunOnce entry (a script in %LOCALAPPDATA%) that puts the
 ;    previous folder back at the next sign-in unless the install finished.
 ;    When the previous folder cannot be set aside whole (a file in it is
-;    held open), the install stops before writing anything and the installed
-;    version stays.
+;    held open) within a few tries, the install stops before writing
+;    anything and the installed version stays; an update starts it again
+;    without waiting for anyone to answer.
 ;
 ; 3. What the Electron build's build/installer.nsh registered besides the
 ;    associations Tauri writes: the per-type icons, Explorer's New menu for
@@ -44,6 +45,10 @@
 ; how long an update waits for the new app's start mark, in half seconds
 !define SEUOFFICE_START_WAIT 180
 !define SEUOFFICE_PATH_MAX 7900
+; a file held for a moment (a scan) lets the folder go after a few tries, a second apart
+!define SEUOFFICE_SET_ASIDE_TRIES 10
+; how long an update that keeps the installed version shows why, in milliseconds
+!define SEUOFFICE_KEEP_NOTICE_MS 10000
 ; RunOnce takes 260 characters at most: the entry runs this script
 !define SEUOFFICE_RESTORE_SCRIPT "$LOCALAPPDATA\seuoffice-restore-previous.cmd"
 !define SEUOFFICE_UNINSTALL_BACKUP "$LOCALAPPDATA\seuoffice-uninstall-previous.reg"
@@ -320,14 +325,22 @@ Var SeuOfficePagesUpdateMode
 
 ; Nothing new was written: the installed version stays, and is started again
 ; when an update had closed it, so the person is back where they were. Its
-; updater then finds the version unchanged and reports the failed install.
+; updater then finds the version unchanged, reports the failed install and
+; offers the update again. An update asks nothing here: it may have been left
+; to run with no one at the screen, and a message box would keep the app
+; closed until someone answered it. The reason stays on its progress page for
+; a moment instead. An installer a person started shows it in a message box.
 !macro SeuOfficeKeepInstalled REASON
   DetailPrint "${REASON} The installed version stays."
-  ${IfNot} ${Silent}
-    MessageBox MB_ICONSTOP|MB_OK "${REASON}$\r$\n$\r$\nThe installed version of ${PRODUCTNAME} stays as it is. Close the program that uses it and try again."
-  ${EndIf}
   ${If} $UpdateMode = 1
+    ${IfNot} ${Silent}
+      Sleep ${SEUOFFICE_KEEP_NOTICE_MS}
+    ${EndIf}
     nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--updated"
+  ${Else}
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP|MB_OK "${REASON}$\r$\n$\r$\nThe installed version of ${PRODUCTNAME} stays as it is. Close the program that uses it and try again."
+    ${EndIf}
   ${EndIf}
   ; Quit, not Abort: Abort in the install section leaves the window open on
   ; its "aborted" page, which an update started from the app would leave
@@ -632,15 +645,28 @@ Var SeuOfficePagesUpdateMode
       !insertmacro SeuOfficeClearRestoreState
       !insertmacro SeuOfficeKeepInstalled "Previous uninstall restore state could not be committed."
     ${EndIf}
-    ClearErrors
-    Rename "$INSTDIR" "$INSTDIR.previous"
-    ${If} ${Errors}
-    ${OrIfNot} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
+    ; a file another program holds keeps the folder in place: a few tries, then
+    ; the install stops before writing anything rather than waiting on it
+    StrCpy $R8 0
+    ${Do}
+      ClearErrors
+      Rename "$INSTDIR" "$INSTDIR.previous"
+      ${IfNot} ${Errors}
+      ${AndIf} ${FileExists} "$INSTDIR.previous\${MAINBINARYNAME}.exe"
+        StrCpy $SeuOfficePrevious "$INSTDIR.previous"
+        ${Break}
+      ${EndIf}
+      IntOp $R8 $R8 + 1
+      ${If} $R8 >= ${SEUOFFICE_SET_ASIDE_TRIES}
+        ${Break}
+      ${EndIf}
+      Sleep 1000
+    ${Loop}
+    ${If} $SeuOfficePrevious == ""
       ; a .reg.pending that stays keeps RunOnce: the folder did not move, its restore is a no-op
       !insertmacro SeuOfficeClearRestoreState
       !insertmacro SeuOfficeKeepInstalled "A file of the installed version is in use."
     ${EndIf}
-    StrCpy $SeuOfficePrevious "$INSTDIR.previous"
   ${EndIf}
   CreateDirectory "$INSTDIR"
   SetOutPath $INSTDIR
