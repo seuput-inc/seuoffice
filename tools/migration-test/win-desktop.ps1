@@ -774,6 +774,19 @@ function Assert-LineageEnded($lineage, [int]$timeoutMs, [string]$label, [string[
   }
 }
 
+# hooks.nsh asks to close an app that is still open and waits for a click.
+# Nothing here answers it: a box shown by any process the app started (the
+# installer of its own update) ends the run with its text (a product failure).
+function Assert-NoStillOpenBox($lineage) {
+  foreach ($survivor in @((Get-LineageSurvivors $lineage).Survivors)) {
+    $box = @([MigrationDialogs]::Find([int]$survivor.Id, 'is still open'))
+    if ($box.Count -gt 0) {
+      $killed = Stop-InstallerLineageStatus $lineage
+      Fail "the installer of the app's own update asks to close the app: $($box -join ' | ') ($killed)"
+    }
+  }
+}
+
 # Wait for the update installer with a deadline, polling so the caller can
 # answer its dialogs from -OnTick. Every poll reads the new trace records;
 # completeness comes from the records, not from the poll interval. On timeout
@@ -1817,11 +1830,19 @@ process.exit(1)
       blockMap = ($blockMapRequests.Count -gt 0)
     }
     Step 'second-update-download' $download
-    for ($i = 0; $i -lt 180 -and (ExeVersion) -ne $NextVersion; $i++) { Start-Sleep 1 }
+    for ($i = 0; $i -lt 180 -and (ExeVersion) -ne $NextVersion; $i++) {
+      Assert-NoStillOpenBox $secondLineage
+      Start-Sleep 1
+    }
     # the installer starts the new app (--force-run): stop that one, not an earlier one
     for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++) { Start-Sleep 1 }
     Start-Sleep 10
-    if ((ExeVersion) -ne $NextVersion) { Fail "second update installed $(ExeVersion), expected $NextVersion" }
+    if ((ExeVersion) -ne $NextVersion) {
+      # what the app left running and what it shows names a second update that never ran
+      $left = @((Get-LineageSurvivors $secondLineage).Survivors)
+      $windows = @($left | ForEach-Object { [MigrationDialogs]::Describe([int]$_.Id) })
+      Fail "second update installed $(ExeVersion), expected $NextVersion (still running under the app: $(Format-LineageProcesses $left); showing: $($windows -join ' | '))"
+    }
     StopApp
     if ($NoFeedRewrite) {
       $nextProc = StartApp @() -NoCdp
