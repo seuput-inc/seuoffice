@@ -609,7 +609,7 @@ test(
     const out = runPs(
       [],
       String.raw`
-function RestoreIfeo { }
+function RestoreStartBlock { }
 function StopApp { }
 function CleanupProxyTls { }
 function Remove-PathVerified([string]$path, [string]$label) { }
