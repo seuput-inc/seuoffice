@@ -1637,3 +1637,39 @@ test('the run traces processes before the installer can start, finds the install
     gate > 0 && /Assert-LineageEnded \$tracked\.Lineage/.test(winDesktop.slice(gate, passed)),
   )
 })
+
+test(
+  'the installed version reads exactly: only the fourth ".0" a Windows version adds is dropped, never a release patch 0 (run 46547640609)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['ReleaseVersion', 'ExeVersion', 'UninstallKeyMatches'],
+      String.raw`
+function Exe { 'C:\SeuOffice\SeuOffice.exe' }
+function Test-Path { $true }
+function Get-Item { [pscustomobject]@{ VersionInfo = [pscustomobject]@{ ProductVersion = $script:product } } }
+function Get-ChildItem { [pscustomobject]@{ PSPath = 'key'; PSChildName = 'SeuOffice' } }
+function Get-ItemProperty { [pscustomobject]@{ DisplayName = 'SeuOffice'; DisplayVersion = $script:display } }
+$exe = [ordered]@{}
+# Tauri writes the release version itself, Electron the release plus ".0"
+foreach ($v in @('0.13.0', '0.13.1', '0.12.61.0', '0.12.0.0', '0.13.0.1')) { $script:product = $v; $exe[$v] = ExeVersion }
+$key = [ordered]@{}
+foreach ($v in @('0.13.0', '0.12.61', '0.12.61.0')) {
+  $script:display = $v
+  $key[$v] = [ordered]@{ exact = (UninstallKeyMatches ($v -replace '^(\d+\.\d+\.\d+)\.0$', '$1')); short = (UninstallKeyMatches '0.13'); other = (UninstallKeyMatches '0.12.6') }
+}
+@{ exe = $exe; key = $key } | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.exe, {
+      '0.13.0': '0.13.0',
+      '0.13.1': '0.13.1',
+      '0.12.61.0': '0.12.61',
+      '0.12.0.0': '0.12.0',
+      '0.13.0.1': '0.13.0.1',
+    })
+    for (const [display, matches] of Object.entries(out.key)) {
+      assert.deepEqual(matches, { exact: true, short: false, other: false }, display)
+    }
+  },
+)
