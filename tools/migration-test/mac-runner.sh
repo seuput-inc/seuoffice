@@ -537,10 +537,25 @@ func stop(_ reason: String, _ code: Int32 = 1) -> Never {
     exit(code)
 }
 let args = CommandLine.arguments
-guard args.count == 5, ["check", "update"].contains(args[1]), let pid = Int32(args[2]),
-      let app = NSRunningApplication(processIdentifier: pid),
-      app.bundleIdentifier == "com.seuput.seuoffice" else {
+guard args.count == 5, ["check", "update"].contains(args[1]), let pid = Int32(args[2]) else {
     stop("usage: mac-ui check|update <pid> <arg3> <arg4>", 2)
+}
+// A process started from its executable is known to Launch Services only a
+// moment after it starts, so a driver run right after the launch must wait
+// for it (run 46561601889: the second update ran the driver at once and got
+// no application for the pid)
+var registered: NSRunningApplication?
+let registerEnd = ProcessInfo.processInfo.systemUptime + 30
+while registered?.bundleIdentifier == nil {
+    guard kill(pid, 0) == 0 else { stop("process \(pid) exited before it registered as an application") }
+    guard ProcessInfo.processInfo.systemUptime < registerEnd else {
+        stop("process \(pid) did not register as an application within 30 s")
+    }
+    registered = NSRunningApplication(processIdentifier: pid)
+    if registered?.bundleIdentifier == nil { Thread.sleep(forTimeInterval: 0.25) }
+}
+guard let app = registered, app.bundleIdentifier == "com.seuput.seuoffice" else {
+    stop("process \(pid) is \(registered?.bundleIdentifier ?? "unknown"), not com.seuput.seuoffice", 2)
 }
 guard AXIsProcessTrusted() else { stop("Accessibility is not granted to the runner", 3) }
 let target = AXUIElementCreateApplication(pid)
@@ -712,7 +727,7 @@ SWIFT
 mac_ui_check() {
   local doc=$1 expected_version=$2 fixture=${3:-}
   build_mac_ui_driver || return $?
-  # The driver's own waits add up to about 270 s (60 + 90 + 4 x 30); the
+  # The driver's own waits add up to about 300 s (30 + 60 + 90 + 4 x 30); the
   # deadline also covers AX calls that block past those waits.
   run_bounded "native WKWebView UI check" "${MAC_UI_CHECK_TIMEOUT:-420}" \
     "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version" || return $?
@@ -737,7 +752,7 @@ mac_ui_check() {
 mac_ui_update() {
   local current_version=$1 offered_version=$2
   build_mac_ui_driver || return $?
-  # The driver's own waits add up to about 370 s (60 + 10 + 300).
+  # The driver's own waits add up to about 400 s (30 + 60 + 10 + 300).
   run_bounded "native WKWebView UI update" "${MAC_UI_UPDATE_TIMEOUT:-480}" \
     "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version" || return $?
 }
