@@ -1129,12 +1129,25 @@ function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$
     }
   }
 }
+# Presses a control as a click would. WebView2 (Chromium) gives a button that
+# opens a popup (aria-haspopup, aria-expanded: Home's Settings entry)
+# ExpandCollapse instead of Invoke; Expand runs its default action. An already
+# expanded control is not pressed again, which would close what it opened.
 function UiPress($control) {
   $pattern = $null
-  if (-not $control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-    Fail "Windows UI Automation control does not support Invoke: $($control.Current.Name)"
+  if ($control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    $pattern.Invoke()
+    return
   }
-  $pattern.Invoke()
+  if ($control.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+    $state = $pattern.Current.ExpandCollapseState
+    if ($state -ne [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+      Fail "Windows UI Automation control is $state, not collapsed, so it was not pressed: $($control.Current.Name)"
+    }
+    $pattern.Expand()
+    return
+  }
+  Fail "Windows UI Automation control supports neither Invoke nor ExpandCollapse: $($control.Current.Name)"
 }
 function UiScrollIntoView($control) {
   $pattern = $null
