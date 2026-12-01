@@ -869,6 +869,11 @@ function sectionsBeforeTemplate() {
   return body
 }
 
+// hooks.nsh's numeric !defines, which the instructions read as numbers
+const NUMBER_DEFINES = new Map(
+  [...hooks.matchAll(/^!define (\w+) (\d+)$/gm)].map(([, name, number]) => [name, number]),
+)
+
 const TOKEN = /`[^`]*`|"[^"]*"|'[^']*'|\S+/g
 const unquote = (token) => token.replace(/^(["'`])([\s\S]*)\1$/, '$2')
 const ESCAPES = { t: '\t', r: '\r', n: '\n', '"': '"', "'": "'", '`': '`', $: '$' }
@@ -934,9 +939,11 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } 
   assert.equal(blocks.length, 0, 'unclosed LogicLib block')
 
   const value = (token) =>
-    unquote(token).replace(/\$\\(.)|\$(R\d|\d|[A-Za-z_]\w*)/g, (all, esc, name) =>
-      esc !== undefined ? (ESCAPES[esc] ?? all) : (vars[`$${name}`] ?? ''),
-    )
+    unquote(token)
+      .replace(/\$\{(\w+)\}/g, (all, name) => NUMBER_DEFINES.get(name) ?? all)
+      .replace(/\$\\(.)|\$(R\d|\d|[A-Za-z_]\w*)/g, (all, esc, name) =>
+        esc !== undefined ? (ESCAPES[esc] ?? all) : (vars[`$${name}`] ?? ''),
+      )
   const tokens = (line) => line.match(TOKEN)
   let errors = false
   const condition = (expr) => {
@@ -963,6 +970,7 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } 
       '!=': () => a.toLowerCase() !== b.toLowerCase(),
       '=': () => Number(a) === Number(b),
       '<>': () => Number(a) !== Number(b),
+      '>=': () => Number(a) >= Number(b),
     }
     if (!(t[1] in ops)) throw new Error(`unhandled operator: ${expr}`)
     return ops[t[1]]()
@@ -993,7 +1001,7 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } 
       .replace(/"[^"]*"/g, '')
       .toLowerCase()
       .includes(option.toLowerCase())
-  const result = { quit: false, errorLevel: undefined, details: [] }
+  const result = { quit: false, errorLevel: undefined, details: [], sleeps: [] }
   const stack = []
   const reading = new Map()
   // NSIS's Delete, RMDir and Rename set the error flag on what they cannot
@@ -1148,6 +1156,13 @@ function runNsis(lines, vars, { stubs = {}, messageBox, silent = false, world } 
       }
       if (!(t[3] in ops)) throw new Error(`unhandled IntOp: ${line}`)
       vars[t[1]] = String(ops[t[3]])
+    } else if (t[0] === 'Sleep') {
+      result.sleeps.push(Number(value(t[1])))
+      world?.onSleep?.(result.sleeps)
+    } else if (t[0] === 'MessageBox') {
+      // a message box waits until someone answers it
+      if (!messageBox) throw new Error(`a message box with no one to answer it: ${line}`)
+      messageBox(value(t[2]), t[1])
     } else if (world && fileOrRegistry(t)) {
       // done by fileOrRegistry
     } else if (t[0] === 'DetailPrint') result.details.push(value(t[1]))
@@ -1214,9 +1229,14 @@ function preinstallUpdateMode(parameters) {
 // template's CheckIfAppIsRunning (utils.nsh) asks with OK/Cancel only when
 // neither silent nor passive; otherwise it closes the app unasked
 // (RmForceShutdown).
-function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}) {
+function preinstallWithAppOpen(
+  parameters,
+  { silent = false, answers = [], quitsAfterLooks = Infinity } = {},
+) {
   const vars = silent ? onInit(parameters) : installerStart(parameters).vars
-  const app = { open: true }
+  // the app that started the update is still quitting: it is gone once it
+  // has been looked for `quitsAfterLooks` times
+  const app = { open: true, looks: 0 }
   const events = []
   const answer = () => {
     const next = answers.shift()
@@ -1229,6 +1249,8 @@ function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}
       v.$R9 = ''
     },
     SeuOfficeAppRunning: (v) => {
+      app.looks += 1
+      if (app.looks > quitsAfterLooks) app.open = false
       v.$R1 = app.open ? '1' : '0'
     },
     CheckIfAppIsRunning: (v) => {
@@ -1256,7 +1278,7 @@ function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}
       return answer()
     },
   })
-  return { ...result, events, appOpen: app.open }
+  return { ...result, events, appOpen: app.open, sleeps: result.sleeps }
 }
 
 // Rust's std::env::args() on Windows (library/std/src/sys/args/windows.rs),
@@ -1404,6 +1426,31 @@ test('hooks.nsh: an update finding the app open asks the person to close it and 
   assert.deepEqual(preinstallWithAppOpen('/S --updated --force-run', { silent: true }).events, [
     'closed unasked',
   ])
+})
+
+test('hooks.nsh: an update waits a while for the app that started it to finish quitting before it asks', () => {
+  const looks = Number(NUMBER_DEFINES.get('SEUOFFICE_CLOSE_WAIT'))
+  for (const parameters of ['--updated --force-run', '--updated /UPDATE --force-run']) {
+    // electron-updater starts the installer and then quits: still closing at
+    // the first look, gone a few looks later, and nobody is asked
+    const quit = preinstallWithAppOpen(parameters, { quitsAfterLooks: 6 })
+    assert.equal(quit.quit, false, parameters)
+    assert.deepEqual(quit.events, [], parameters)
+    assert.deepEqual(quit.sleeps, Array(6).fill(500), parameters)
+
+    // gone on the last look of the wait: still not asked
+    assert.deepEqual(
+      preinstallWithAppOpen(parameters, { quitsAfterLooks: looks - 1 }).events,
+      [],
+      parameters,
+    )
+
+    // still open after the wait (reopened by the person): asked, the wait bounded
+    const open = preinstallWithAppOpen(parameters, { answers: [{ button: 'IDCANCEL' }] })
+    assert.equal(open.errorLevel, 5, parameters)
+    assert.deepEqual(open.events, ['asked: MB_ICONEXCLAMATION|MB_RETRYCANCEL'], parameters)
+    assert.deepEqual(open.sleeps, Array(looks - 1).fill(500), parameters)
+  }
 })
 
 test('hooks.nsh: an update never runs the uninstaller of an installed build of the same version before the folder is set aside', () => {
@@ -1718,22 +1765,85 @@ test('hooks.nsh: a rollback keeps RunOnce recovery while the failed key or .reg.
   assert.equal(clean.world.values.has(RUNONCE), false)
 })
 
-test('hooks.nsh: an install that cannot set the folder aside keeps RunOnce while .reg.pending is held', () => {
-  const lines = linesBetween(
-    'NSIS_HOOK_PREINSTALL',
-    'Rename "$INSTDIR" "$INSTDIR.previous"',
-    'StrCpy $SeuOfficePrevious "$INSTDIR.previous"',
+// NSIS_HOOK_PREINSTALL setting the installed folder aside, its restore state
+// already in place: the tries, then what the install does when they fail.
+function setAsideLines() {
+  const lines = macroBody('NSIS_HOOK_PREINSTALL')
+  const start = lines.findIndex((l) => l.trim() === 'StrCpy $R8 0')
+  const gaveUp = lines.findIndex(
+    (l) =>
+      l.trim() ===
+      '!insertmacro SeuOfficeKeepInstalled "A file of the installed version is in use."',
   )
+  assert.ok(start !== -1 && gaveUp > start)
+  return lines.slice(start, gaveUp + 2)
+}
+
+test('hooks.nsh: an install that cannot set the folder aside keeps RunOnce while .reg.pending is held', () => {
+  const lines = setAsideLines()
   for (const [locked, kept] of [
     [[EXE, PENDING], true],
     [[EXE], false],
   ]) {
     const world = restoreWorld('0.13.0-1-2', 'backup', { locked })
-    const result = runNsis(lines, { $INSTDIR: INSTDIR }, { stubs: keepInstalled, world })
+    const result = runNsis(
+      lines,
+      { $INSTDIR: INSTDIR, $SeuOfficePrevious: '' },
+      { stubs: keepInstalled, world },
+    )
     assert.equal(result.quit, true)
     assert.equal(world.files.has(PENDING), kept)
     assert.equal(world.files.has(BACKUP), kept)
     assert.equal(world.files.has(SCRIPT), kept)
     assert.equal(world.values.has(RUNONCE), kept)
   }
+})
+
+test('hooks.nsh: an update that finds a file of the installed version held stops after a few tries, waits for no answer and starts the installed version again', () => {
+  const tries = Number(NUMBER_DEFINES.get('SEUOFFICE_SET_ASIDE_TRIES'))
+  const notice = Number(NUMBER_DEFINES.get('SEUOFFICE_KEEP_NOTICE_MS'))
+  for (const silent of [false, true]) {
+    const world = restoreWorld('0.13.0-1-2', 'delete-only', { locked: [EXE] })
+    const result = runNsis(
+      setAsideLines(),
+      { $INSTDIR: INSTDIR, $SeuOfficePrevious: '', $UpdateMode: '1' },
+      { world, silent },
+    )
+    assert.equal(result.quit, true)
+    assert.equal(result.errorLevel, 5)
+    // a try a second apart, then the reason on the progress page for a while
+    // unless silent; never a message box, which would wait for an answer
+    assert.deepEqual(result.sleeps, [...Array(tries - 1).fill(1000), ...(silent ? [] : [notice])])
+    assert.ok(result.details.some((d) => d.endsWith('The installed version stays.')))
+    // nothing moved, and the installed version is started again
+    assert.ok(world.files.has(EXE))
+    assert.equal(world.files.has(`${INSTDIR}.previous\\\${MAINBINARYNAME}.exe`), false)
+    assert.deepEqual(world.started, [EXE])
+  }
+
+  // a person who started the installer is told in a message box
+  const asked = []
+  const world = restoreWorld('0.13.0-1-2', 'delete-only', { locked: [EXE] })
+  const result = runNsis(
+    setAsideLines(),
+    { $INSTDIR: INSTDIR, $SeuOfficePrevious: '', $UpdateMode: '' },
+    { world, messageBox: (text, flags) => asked.push(flags) },
+  )
+  assert.equal(result.errorLevel, 5)
+  assert.deepEqual(asked, ['MB_ICONSTOP|MB_OK'])
+  assert.deepEqual(world.started, [])
+})
+
+test('hooks.nsh: a file held for a moment lets the update set the installed folder aside on a later try', () => {
+  const world = restoreWorld('0.13.0-1-2', 'delete-only', { locked: [EXE] })
+  world.onSleep = (sleeps) => {
+    if (sleeps.length === 3) world.locked.clear()
+  }
+  const vars = { $INSTDIR: INSTDIR, $SeuOfficePrevious: '', $UpdateMode: '1' }
+  const result = runNsis(setAsideLines(), vars, { world })
+  assert.equal(result.quit, false)
+  assert.equal(vars.$SeuOfficePrevious, `${INSTDIR}.previous`)
+  assert.ok(world.files.has(`${INSTDIR}.previous\\\${MAINBINARYNAME}.exe`))
+  assert.equal(world.files.has(EXE), false)
+  assert.deepEqual(world.started, [])
 })
