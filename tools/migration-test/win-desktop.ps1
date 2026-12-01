@@ -128,12 +128,22 @@ function ExeVersion {
   $exe = Exe
   if (Test-Path $exe) { ReleaseVersion (Get-Item $exe).VersionInfo.ProductVersion } else { $null }
 }
+# The image path of a listed process, read once: a process can exit between
+# two reads, and reading the image of one that has gone can throw. $null when
+# the image cannot be read.
+function ProcessImagePath($proc) {
+  try { $proc.Path } catch { $null }
+}
 function AppProcesses {
   $dir = InstallDir
-  Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($dir, 'OrdinalIgnoreCase') }
+  foreach ($proc in Get-Process) {
+    $path = ProcessImagePath $proc
+    if ($path -and $path.StartsWith($dir, 'OrdinalIgnoreCase')) { $proc }
+  }
 }
 function StopApp {
-  AppProcesses | ForEach-Object { $null = $_.CloseMainWindow() }
+  # a process that exits before its window is asked to close is already done
+  AppProcesses | ForEach-Object { try { $null = $_.CloseMainWindow() } catch { } }
   for ($i = 0; $i -lt 20 -and (AppProcesses); $i++) { Start-Sleep 1 }
   AppProcesses | Stop-Process -Force
   Start-Sleep 2
@@ -1516,7 +1526,8 @@ try {
   $installer = $null
   for ($i = 0; $i -lt 120 -and -not $installer; $i++) {
     $installer = Get-Process | Where-Object {
-      $_.Path -and $_.Path -match '-updater\\pending\\' -and
+      $installerImage = ProcessImagePath $_
+      $installerImage -and $installerImage -match '-updater\\pending\\' -and
         $(try { $_.StartTime.ToUniversalTime() -ge $installerSearchFrom } catch { $false })
     } | Select-Object -First 1
     if (-not $installer) { Start-Sleep -Milliseconds 500 }
