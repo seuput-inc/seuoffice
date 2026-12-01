@@ -1802,3 +1802,39 @@ $result | ConvertTo-Json -Compress -Depth 4
     })
   },
 )
+
+test(
+  "the app's own update ends the run on the installer's still-open box and leaves the run alone without one (run 46567035658)",
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['Assert-NoStillOpenBox'],
+      String.raw`
+Add-Type -TypeDefinition @'
+public static class MigrationDialogs {
+  public static int BoxPid;
+  public static string[] Find(int pid, string mustContain) {
+    return pid == BoxPid && mustContain == "is still open" ? new[] { "SeuOffice Setup: SeuOffice is still open." } : new string[0];
+  }
+}
+'@
+function Get-LineageSurvivors($lineage) { @{ Survivors = @([pscustomobject]@{ Id = 10 }, [pscustomobject]@{ Id = 20 }) } }
+function Stop-InstallerLineageStatus($lineage) { $script:stopped++; 'installer processes killed: 20 (SeuOffice-Setup-0.13.1.exe)' }
+$result = [ordered]@{}
+foreach ($case in @(@{ name = 'none'; pid = 0 }, @{ name = 'box'; pid = 20 })) {
+  [MigrationDialogs]::BoxPid = $case.pid
+  $script:stopped = 0
+  try { Assert-NoStillOpenBox @{}; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$case.name] = [ordered]@{ outcome = $outcome; stopped = $script:stopped }
+}
+$result | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out.none, { outcome: 'ok', stopped: 0 })
+    assert.equal(out.box.stopped, 1)
+    assert.match(
+      out.box.outcome,
+      /^FAIL: the installer of the app's own update asks to close the app: SeuOffice Setup: SeuOffice is still open\. \(installer processes killed: 20 /,
+    )
+  },
+)
