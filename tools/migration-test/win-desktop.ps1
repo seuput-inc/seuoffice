@@ -10,12 +10,13 @@
 # -Fault makes the update fail on purpose; the run then checks that the old
 # Electron build still starts with its data:
 #   kill-installer  end the installer a few seconds after it starts
-#   block-start     the updated exe cannot start (an Image File Execution
-#                   Options debugger that does not exist; needs an
-#                   administrator, otherwise the run reports it skipped)
+#   block-start     the updated exe cannot start (execution denied on it once
+#                   the installer has written it, as an application control
+#                   policy or an antivirus block would)
 #   lock-file       a file inside the old install stays open (no delete share,
 #                   as an antivirus scan or a viewer holds it) for the whole
-#                   update; the old version must stay installed and start
+#                   update; the old version must stay installed and start,
+#                   with no one answering the installer
 #
 #   win-desktop.ps1 -From v0.12.20 -To C:\b\SeuOffice-Setup-0.13.0.exe -ToVersion 0.13.0 `
 #     [-Next C:\b\SeuOffice-Setup-0.13.1.exe -NextVersion 0.13.1] [-Fault none] -Out C:\mig\run1
@@ -1121,11 +1122,10 @@ function IsAdmin {
   ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
-# The message box the installer shows when it keeps the installed version
-# (crates/shell/bundle/hooks.nsh, SeuOfficeKeepInstalled): an update from the
-# app installs visibly, so the box waits for a click. Only a box of the
-# installer's process with the expected text is answered (OK), never the
-# installer's own window, which is a dialog too.
+# What the installer's windows say (crates/shell/bundle/hooks.nsh,
+# SeuOfficeKeepInstalled): an update that keeps the installed version shows
+# why on its progress page and waits for no one. Nothing is pressed: a run
+# that needs an answer does not end, and fails.
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -1139,7 +1139,6 @@ public static class MigrationDialogs {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, StringBuilder l, uint flags, uint ms, out IntPtr result);
   static string Class(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
@@ -1152,8 +1151,8 @@ public static class MigrationDialogs {
     if (SendMessageTimeout(h, 0x000D, (IntPtr)s.Capacity, s, 0x0002, 2000, out copied) == IntPtr.Zero) return "";
     return s.ToString();
   }
-  public static string[] Answer(int pid, string mustContain) {
-    var answered = new List<string>();
+  public static string[] Find(int pid, string mustContain) {
+    var found = new List<string>();
     EnumWindows((h, l) => {
       uint owner;
       GetWindowThreadProcessId(h, out owner);
@@ -1164,56 +1163,49 @@ public static class MigrationDialogs {
         return true;
       }, IntPtr.Zero);
       if (text.ToString().Contains(mustContain)) {
-        answered.Add(Text(h) + ": " + text.ToString().Trim());
-        PostMessage(h, 0x0111, (IntPtr)1, IntPtr.Zero); // WM_COMMAND, IDOK
+        found.Add(Text(h) + ": " + text.ToString().Trim());
       }
       return true;
     }, IntPtr.Zero);
-    return answered.ToArray();
+    return found.ToArray();
   }
 }
 '@
-$ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SeuOffice.exe'
-$script:ifeoOwned = $false
-$script:ifeoHadKey = $false
-$script:ifeoHadDebugger = $false
-$script:ifeoPreviousDebugger = $null
+# The new exe's deny ACE while block-start holds it (Block-Start).
+$script:startBlock = $null
 $held = $null
 $installerLineage = $null
 $processTrace = $null
 # Every lineage the run started; none may still be running when it passes.
 $trackedLineages = [System.Collections.Generic.List[object]]::new()
 
-function RestoreIfeo {
-  if (-not $script:ifeoOwned) { return }
-  if ($script:ifeoHadKey) {
-    if ($script:ifeoHadDebugger) {
-      Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction Stop
-    } else {
-      Remove-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction Stop
+# Denies running the exe (execute) to everyone, the way an application control
+# policy or an antivirus keeps a program from starting; reading, renaming and
+# deleting it stay allowed, so the installer can still take it away. An Image
+# File Execution Options debugger does not stop the installer's launch of the
+# new app (run 46551440580: it started under the installer with the debugger
+# set in both registry views).
+function Block-Start([string]$path) {
+  $file = [IO.FileInfo]::new($path)
+  $acl = [IO.FileSystemAclExtensions]::GetAccessControl($file, [Security.AccessControl.AccessControlSections]::Access)
+  $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+    [Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'ExecuteFile', 'Deny')
+  $acl.AddAccessRule($rule)
+  [IO.FileSystemAclExtensions]::SetAccessControl($file, $acl)
+  $script:startBlock = @{ Path = $path; Rule = $rule }
+}
+# Takes the deny ACE away again when the exe it was set on is still there.
+function RestoreStartBlock {
+  if (-not $script:startBlock) { return }
+  $file = [IO.FileInfo]::new($script:startBlock.Path)
+  if ($file.Exists) {
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($file, [Security.AccessControl.AccessControlSections]::Access)
+    # after a rollback the path holds the previous exe, which never had it
+    if ($acl.RemoveAccessRule($script:startBlock.Rule)) {
+      [IO.FileSystemAclExtensions]::SetAccessControl($file, $acl)
     }
-  } elseif (Test-Path -LiteralPath $ifeo) {
-    Remove-Item -Force -LiteralPath $ifeo -ErrorAction Stop
   }
-  # Re-read the registry to confirm restoration before releasing ownership.
-  $keyExists = Test-Path -LiteralPath $ifeo
-  if ($script:ifeoHadKey) {
-    if (-not $keyExists) {
-      throw "IFEO restore verification failed: pre-existing key $ifeo is missing"
-    }
-    $current = Get-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
-    $hasCurrentDebugger = ($null -ne $current -and $null -ne $current.PSObject.Properties['Debugger'])
-    if ($script:ifeoHadDebugger) {
-      if (-not $hasCurrentDebugger -or $current.Debugger -cne $script:ifeoPreviousDebugger) {
-        throw "IFEO restore verification failed: Debugger at $ifeo does not match previous value"
-      }
-    } elseif ($hasCurrentDebugger) {
-      throw "IFEO restore verification failed: Debugger value still present at $ifeo"
-    }
-  } elseif ($keyExists) {
-    throw "IFEO restore verification failed: created key $ifeo still exists"
-  }
-  $script:ifeoOwned = $false
+  $script:startBlock = $null
 }
 
 # Enumerates the key's value names, so an empty value still counts as present,
@@ -1283,11 +1275,6 @@ Step 'profile' @{ location = 'ephemeral runner default profile'; path = $ud; ini
 try {
   if ((Test-Path (Exe)) -and -not $Force) {
     Fail "SeuOffice is installed at $(InstallDir); rerun with -Force to use and change its data"
-  }
-  if ($Fault -eq 'block-start' -and -not (IsAdmin)) {
-    $result.skipped = 'block-start needs an administrator (Image File Execution Options)'
-    Save
-    return
   }
 
   # 1. the Electron build to start from (both latest and stable channels supported)
@@ -1383,63 +1370,8 @@ try {
   # that exits before any look still links its own children.
   $installerLineage = New-ProcessLineage $processTrace $installer
   $trackedLineages.Add(@{ Lineage = $installerLineage; Label = 'the update installer' })
-  $ifeoMarker = Join-Path $Out 'ifeo-blocked.json'
-  $ifeoExpectedExe = [IO.Path]::GetFullPath((Exe))
-  $ifeoAttempt = "hop1-$ToVersion-$([guid]::NewGuid().ToString('N'))"
-  Step 'installer-started' @{ path = $installer.Path; attempt = $ifeoAttempt; seconds = $t.Elapsed.TotalSeconds }
-  # the debugger is set here, not while the old app runs: Windows reads it for
-  # every SeuOffice.exe that starts, the old app's renderer and GPU processes
-  # included (run 43435143003: the update probe then found no page)
-  if ($Fault -eq 'block-start') {
-    $nodeExe = (Get-Command node -ErrorAction Stop).Source
-    $ifeoBlocker = Join-Path $Out 'ifeo-blocker.mjs'
-    if (Test-Path -LiteralPath $ifeoMarker) { Remove-Item -Force -LiteralPath $ifeoMarker }
-    @'
-import { existsSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-const marker = process.argv[2]
-const expectedTarget = process.argv[3] ?? ''
-const expectedVersion = process.argv[4] ?? ''
-const attempt = process.argv[5] ?? ''
-const target = process.argv[6] ?? ''
-const args = process.argv.slice(7)
-const targetMatches =
-  Boolean(target && expectedTarget) &&
-  resolve(target).toLowerCase() === resolve(expectedTarget).toLowerCase()
-const isPrimaryUpdatedLaunch =
-  args.includes('--updated') && !args.some((a) => /^--type=/i.test(a))
-const stagedBesidePrevious = existsSync(join(`${dirname(resolve(expectedTarget))}.previous`, 'SeuOffice.exe'))
-if (targetMatches && isPrimaryUpdatedLaunch && stagedBesidePrevious) {
-  const payload = JSON.stringify({
-    intercepted: true,
-    attempt,
-    expectedVersion,
-    at: new Date().toISOString(),
-    pid: process.pid,
-    target: resolve(target),
-    args,
-  }, null, 2) + '\n'
-  const tmp = `${marker}.${process.pid}.tmp`
-  writeFileSync(tmp, payload)
-  renameSync(tmp, marker)
-}
-process.exit(1)
-'@ | Set-Content -Encoding utf8 -LiteralPath $ifeoBlocker
-    $script:ifeoHadKey = Test-Path -LiteralPath $ifeo
-    if ($script:ifeoHadKey) {
-      $existingIfeo = Get-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue
-      if ($null -ne $existingIfeo -and $null -ne $existingIfeo.PSObject.Properties['Debugger']) {
-        $script:ifeoHadDebugger = $true
-        $script:ifeoPreviousDebugger = $existingIfeo.Debugger
-      }
-    } else {
-      New-Item -Force -Path $ifeo | Out-Null
-    }
-    $debuggerCmd = "`"$nodeExe`" `"$ifeoBlocker`" `"$ifeoMarker`" `"$ifeoExpectedExe`" `"$ToVersion`" `"$ifeoAttempt`""
-    Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $debuggerCmd -ErrorAction Stop
-    $script:ifeoOwned = $true
-  }
-  $answered = [System.Collections.Generic.List[string]]::new()
+  Step 'installer-started' @{ path = $installer.Path; seconds = $t.Elapsed.TotalSeconds }
+  $noticed = [System.Collections.Generic.List[string]]::new()
   if ($Fault -eq 'kill-installer' -and $installer) {
     # Wait until hooks.nsh registers RunOnce recovery and moves the previous
     # install aside, then kill the installer to simulate a mid-install crash.
@@ -1515,73 +1447,58 @@ process.exit(1)
       Fail 'the sign-in recovery did not put the previous version and Uninstall key back'
     }
   } elseif ($Fault -eq 'block-start' -and $installer) {
-    # Wait until the new version is staged beside .previous AND our IFEO blocker
-    # wrapper directly records intercepting the new SeuOffice.exe launch, then
-    # restore and verify our owned IFEO entry before hooks.nsh rolls back and
-    # auto-restarts the previous SeuOffice.exe.
-    $newPlaced = Wait-InstallerState $installerLineage 180000 250 {
-      (Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Exe) -PathType Leaf) -and
-        ((ExeVersion) -eq $ToVersion)
-    }
-    if (-not $newPlaced) {
-      RestoreIfeo
-      $killed = Stop-InstallerLineageStatus $installerLineage
-      Fail "block-start installer never staged v$ToVersion beside .previous ($killed)"
-    }
-    $blockedEvent = Wait-InstallerState $installerLineage 120000 250 {
-      if (Test-Path -LiteralPath $ifeoMarker -PathType Leaf) {
-        $candidateEvent = Get-Content -Raw -LiteralPath $ifeoMarker | ConvertFrom-Json
-        $eventArgs = @($candidateEvent.args)
-        $hasHelperTypeArg = (@($eventArgs | Where-Object { $_ -match '^--type=' }).Count -gt 0)
-        if ($candidateEvent.intercepted -eq $true -and
-            $candidateEvent.target -and
-            ([IO.Path]::GetFullPath([string]$candidateEvent.target) -ieq $ifeoExpectedExe) -and
-            ([string]$candidateEvent.expectedVersion -ceq $ToVersion) -and
-            ((ExeVersion) -ceq $ToVersion) -and
-            ([string]$candidateEvent.attempt -ceq $ifeoAttempt) -and
-            ($eventArgs -contains '--updated') -and
-            (-not $hasHelperTypeArg)) {
-          $candidateEvent
+    # The installer writes the new SeuOffice.exe first, then the rest of the
+    # files, and starts it at the end. Once the new exe is staged beside
+    # .previous and closed, running it is denied, so the installer's launch
+    # fails and hooks.nsh must roll back and start the previous version again.
+    # Either version may read x.y.z or x.y (ExeVersion drops a last ".0").
+    $toShort = $ToVersion -replace '(\.0)+$', ''
+    $blockedExe = Wait-InstallerState $installerLineage 180000 250 {
+      $newExe = Exe
+      if ((Test-Path -LiteralPath (Join-Path "$(InstallDir).previous" 'SeuOffice.exe') -PathType Leaf) -and
+          (Test-Path -LiteralPath $newExe -PathType Leaf) -and
+          (((ExeVersion) -replace '(\.0)+$', '') -eq $toShort)) {
+        # still being written while another handle is open
+        $closed = try { [IO.File]::Open($newExe, 'Open', 'Read', 'None').Dispose(); $true } catch { $false }
+        if ($closed) {
+          Block-Start $newExe
+          $newExe
         }
       }
     }
-    if (-not $blockedEvent) {
-      RestoreIfeo
+    if (-not $blockedExe) {
+      RestoreStartBlock
       $killed = Stop-InstallerLineageStatus $installerLineage
-      Fail "block-start did not observe IFEO blocker intercepting $ifeoExpectedExe v$ToVersion --updated for attempt $ifeoAttempt ($killed)"
+      Fail "block-start installer never staged v$ToVersion beside .previous ($killed)"
     }
-    if (AppProcesses) {
-      RestoreIfeo
-      Fail 'block-start did not block the new SeuOffice.exe launch'
+    Step 'start-blocked' @{ path = $blockedExe; version = $ToVersion; seconds = $t.Elapsed.TotalSeconds }
+    # Until the rollback has put the previous folder back, nothing may run
+    # from the install folder: that would be the new version, started anyway.
+    $script:newVersionRan = $false
+    $watchNewVersion = {
+      if ((Test-Path -LiteralPath "$(InstallDir).previous") -and (AppProcesses)) { $script:newVersionRan = $true }
     }
-    Step 'ifeo-blocked' @{
-      intercepted = $true
-      target = [IO.Path]::GetFullPath([string]$blockedEvent.target)
-      expectedVersion = $ToVersion
-      attempt = [string]$blockedEvent.attempt
-      args = @($blockedEvent.args)
-      pid = $blockedEvent.pid
-      at = $blockedEvent.at
-    }
-    RestoreIfeo
-    Wait-InstallerExit $installerLineage 600000 'the block-start installer' $null
-    Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
+    Wait-InstallerExit $installerLineage 600000 'the block-start installer' $watchNewVersion
+    Step 'installer-ended' @{ exit = $installer.ExitCode; noticed = $noticed; seconds = $t.Elapsed.TotalSeconds }
     # Only the app it started again, and what that app started, may outlive it.
     Assert-LineageEnded $installerLineage 30000 'the block-start installer left processes running' @((Exe))
+    if ($script:newVersionRan) { Fail 'block-start did not block the new SeuOffice.exe launch' }
   } elseif ($installer) {
-    # an update waits up to 90 s for the new app's start mark; 10 min is a hang
-    $answerDialogs = if ($Fault -eq 'lock-file') {
-      { foreach ($reply in [MigrationDialogs]::Answer($installer.Id, 'stays as it is')) { $answered.Add($reply) } }
-    } else {
-      $null
+    # An update waits up to 90 s for the new app's start mark; 10 min is a
+    # hang. One that keeps the installed version waits for no one: it says why
+    # on its progress page and ends within a few tries and its notice.
+    $noticeDialogs = $null
+    $installerLimit = 600000
+    if ($Fault -eq 'lock-file') {
+      $installerLimit = 180000
+      $noticeDialogs = { foreach ($text in [MigrationDialogs]::Find($installer.Id, 'The installed version stays.')) { if (-not $noticed.Contains($text)) { $noticed.Add($text) } } }
     }
-    Wait-InstallerExit $installerLineage 600000 'the installer' $answerDialogs
-    Step 'installer-ended' @{ exit = $installer.ExitCode; answered = $answered; seconds = $t.Elapsed.TotalSeconds }
+    Wait-InstallerExit $installerLineage $installerLimit 'the installer' $noticeDialogs
+    Step 'installer-ended' @{ exit = $installer.ExitCode; noticed = $noticed; seconds = $t.Elapsed.TotalSeconds }
     # Only the app it started, and what that app started, may outlive it.
     Assert-LineageEnded $installerLineage 30000 'the installer left processes running' @((Exe))
   }
-  RestoreIfeo
+  RestoreStartBlock
   for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++) { Start-Sleep 1 }
   Start-Sleep 5
   $started = [bool](AppProcesses)
@@ -1607,10 +1524,11 @@ process.exit(1)
     if (-not $uninstallRestored) { Fail 'block-start rollback did not restore the previous Uninstall key' }
   }
   if ($Fault -eq 'lock-file') {
-    # hooks.nsh: nothing written, exit code 5, the installed version started again
+    # hooks.nsh: nothing written, exit code 5, the installed version started
+    # again, all without an answer from anyone
     if (-not $installer) { Fail 'no installer started' }
     if ($installer.ExitCode -ne 5) { Fail "the installer ended with $($installer.ExitCode), expected 5 (kept the installed version)" }
-    if ($answered.Count -eq 0) { Fail 'the installer did not say it kept the installed version' }
+    if ($noticed.Count -eq 0) { Fail 'the installer did not say it kept the installed version' }
     if (-not $started) { Fail 'the installed version was not started again' }
     if (-not $uninstallRestored) { Fail 'lock-file did not preserve the previous Uninstall key' }
   }
@@ -1693,9 +1611,9 @@ process.exit(1)
 } finally {
   $cleanupErrors = [System.Collections.Generic.List[string]]::new()
   try {
-    RestoreIfeo
+    RestoreStartBlock
   } catch {
-    $cleanupErrors.Add("RestoreIfeo: $($_.Exception.Message)")
+    $cleanupErrors.Add("RestoreStartBlock: $($_.Exception.Message)")
   }
   try {
     if ($held) {
