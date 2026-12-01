@@ -45,6 +45,9 @@
 ; how long an update waits for the new app's start mark, in half seconds
 !define SEUOFFICE_START_WAIT 180
 !define SEUOFFICE_PATH_MAX 7900
+; how long an update waits for the app that started it to finish quitting
+; before it asks about it, in half seconds
+!define SEUOFFICE_CLOSE_WAIT 60
 ; a file held for a moment (a scan) lets the folder go after a few tries, a second apart
 !define SEUOFFICE_SET_ASIDE_TRIES 10
 ; how long an update that keeps the installed version shows why, in milliseconds
@@ -274,7 +277,24 @@ Var SeuOfficePagesUpdateMode
 ; with the app's own chance to save, and the update goes on; nothing is
 ; closed for them. Cancel ends the update before anything is written: the
 ; open app stays as it is and its updater offers the update again.
+; The updater starts this installer and only then quits (electron-updater, and
+; the CEF build's own at its end), so the app is usually still closing when
+; the installer gets here: it is given a while to end by itself, as
+; electron-builder's installer waited for it, and only an app still open
+; after that is asked about.
 !macro SeuOfficeAskToCloseApp
+  StrCpy $R8 0
+  ${Do}
+    !insertmacro SeuOfficeAppRunning "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${If} $R1 <> 1
+      ${Break}
+    ${EndIf}
+    IntOp $R8 $R8 + 1
+    ${If} $R8 >= ${SEUOFFICE_CLOSE_WAIT}
+      ${Break}
+    ${EndIf}
+    Sleep 500
+  ${Loop}
   ${Do}
     !insertmacro SeuOfficeAppRunning "$INSTDIR\${MAINBINARYNAME}.exe"
     ${If} $R1 <> 1
