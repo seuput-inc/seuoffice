@@ -6638,6 +6638,7 @@ dependencies = [
  "sysinfo",
  "tauri",
  "tauri-build",
+ "tauri-runtime",
  "tokio",
  "trash",
  "ttf-parser",

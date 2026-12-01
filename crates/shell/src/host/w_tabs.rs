@@ -1149,6 +1149,31 @@ fn native_window(cx: &HostContext, id: WindowId) -> Option<tauri::Window> {
     cx.app.get_window(&cx.views.label_of_window(id)?)
 }
 
+/// Whether a native call failed because its window or view is no longer there. An accepted
+/// close takes the native window from the runtime at once, while Tauri keeps its label until
+/// `Destroyed` comes round the event loop; in between every query of it fails with
+/// `FailedToReceiveMessage` (run 46563940303: the update restart's quit died on one).
+fn is_gone(error: &tauri::Error) -> bool {
+    matches!(
+        error,
+        tauri::Error::Runtime(_) | tauri::Error::WindowNotFound | tauri::Error::WebviewNotFound
+    )
+}
+
+/// The end of a native call on `what`: a window or view that is gone or closing is passed
+/// over, as a quit closes them while the core still tidies up; any other failure is a
+/// defect and stays a panic. `None` is a target no longer there to call.
+fn settle_native_call(what: &str, outcome: Option<tauri::Result<()>>) {
+    match outcome {
+        Some(Ok(())) => {}
+        None => eprintln!("[tabs] {what} is gone; the call is dropped"),
+        Some(Err(error)) if is_gone(&error) => {
+            eprintln!("[tabs] {what} is closing ({error}); the call is dropped")
+        }
+        Some(Err(error)) => panic!("{what}: {error}"),
+    }
+}
+
 fn window_action(
     host: &NativeWindows,
     id: WindowId,
@@ -1156,8 +1181,8 @@ fn window_action(
 ) {
     let cx = host.cx.clone();
     on_ui(&host.cx.ui, move || {
-        let window = native_window(&cx, id).unwrap_or_else(|| panic!("window {} is gone", id.0));
-        action(window).unwrap_or_else(|error| panic!("window {}: {error}", id.0));
+        let outcome = native_window(&cx, id).map(action);
+        settle_native_call(&format!("window {}", id.0), outcome);
     });
 }
 
@@ -1168,12 +1193,103 @@ fn view_action(
 ) {
     let cx = host.cx.clone();
     on_ui(&host.cx.ui, move || {
-        let view = cx
-            .windows
-            .webview(id)
-            .unwrap_or_else(|| panic!("view {} is gone", id.0));
-        action(view).unwrap_or_else(|error| panic!("view {}: {error}", id.0));
+        let outcome = cx.windows.webview(id).map(action);
+        settle_native_call(&format!("view {}", id.0), outcome);
     });
+}
+
+/// The window queries `window_state` makes, apart from the window they are made of
+trait WindowQueries {
+    fn scale_factor(&self) -> tauri::Result<f64>;
+    fn inner_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>>;
+    fn inner_size(&self) -> tauri::Result<tauri::PhysicalSize<u32>>;
+    fn outer_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>>;
+    fn is_minimized(&self) -> tauri::Result<bool>;
+    fn is_focused(&self) -> tauri::Result<bool>;
+    fn is_visible(&self) -> tauri::Result<bool>;
+    fn title(&self) -> tauri::Result<String>;
+}
+
+impl WindowQueries for tauri::Window {
+    fn scale_factor(&self) -> tauri::Result<f64> {
+        tauri::Window::scale_factor(self)
+    }
+    fn inner_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>> {
+        tauri::Window::inner_position(self)
+    }
+    fn inner_size(&self) -> tauri::Result<tauri::PhysicalSize<u32>> {
+        tauri::Window::inner_size(self)
+    }
+    fn outer_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>> {
+        tauri::Window::outer_position(self)
+    }
+    fn is_minimized(&self) -> tauri::Result<bool> {
+        tauri::Window::is_minimized(self)
+    }
+    fn is_focused(&self) -> tauri::Result<bool> {
+        tauri::Window::is_focused(self)
+    }
+    fn is_visible(&self) -> tauri::Result<bool> {
+        tauri::Window::is_visible(self)
+    }
+    fn title(&self) -> tauri::Result<String> {
+        tauri::Window::title(self)
+    }
+}
+
+/// `isDestroyed()` true: a window that is not there any more
+fn destroyed_window_state() -> WindowState {
+    WindowState {
+        destroyed: true,
+        minimized: false,
+        focused: false,
+        visible: false,
+        content_bounds: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+        position: (0.0, 0.0),
+        title: String::new(),
+    }
+}
+
+fn read_window_state(window: &impl WindowQueries) -> tauri::Result<WindowState> {
+    let scale = window.scale_factor()?;
+    let origin = window.inner_position()?.to_logical::<f64>(scale);
+    let size = window.inner_size()?.to_logical::<f64>(scale);
+    let position = window.outer_position()?.to_logical::<f64>(scale);
+    Ok(WindowState {
+        destroyed: false,
+        minimized: window.is_minimized()?,
+        focused: window.is_focused()?,
+        visible: window.is_visible()?,
+        content_bounds: Rect {
+            x: origin.x,
+            y: origin.y,
+            width: size.width,
+            height: size.height,
+        },
+        position: (position.x, position.y),
+        title: window.title()?,
+    })
+}
+
+/// The state of window `id`, or of a destroyed window when it is gone or its queries fail:
+/// a query fails only once the runtime has let the window go, which an accepted close does
+/// before Tauri forgets it
+fn window_state_of(id: WindowId, window: Option<&impl WindowQueries>) -> WindowState {
+    let Some(window) = window else {
+        return destroyed_window_state();
+    };
+    read_window_state(window).unwrap_or_else(|error| {
+        eprintln!(
+            "[tabs] window {} is closing ({error}); it reads as destroyed",
+            id.0
+        );
+        destroyed_window_state()
+    })
 }
 
 fn monitor_rect(monitor: &tauri::window::Monitor) -> Rect {
@@ -1234,49 +1350,7 @@ impl WindowsHost for NativeWindows {
     fn window_state(&self, id: WindowId) -> WindowState {
         let cx = self.cx.clone();
         on_ui(&self.cx.ui, move || {
-            let Some(window) = native_window(&cx, id) else {
-                return WindowState {
-                    destroyed: true,
-                    minimized: false,
-                    focused: false,
-                    visible: false,
-                    content_bounds: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 0.0,
-                        height: 0.0,
-                    },
-                    position: (0.0, 0.0),
-                    title: String::new(),
-                };
-            };
-            let scale = window.scale_factor().expect("window scale");
-            let origin = window
-                .inner_position()
-                .expect("window content position")
-                .to_logical::<f64>(scale);
-            let size = window
-                .inner_size()
-                .expect("window content size")
-                .to_logical::<f64>(scale);
-            let position = window
-                .outer_position()
-                .expect("window position")
-                .to_logical::<f64>(scale);
-            WindowState {
-                destroyed: false,
-                minimized: window.is_minimized().expect("window minimized state"),
-                focused: window.is_focused().expect("window focus state"),
-                visible: window.is_visible().expect("window visibility"),
-                content_bounds: Rect {
-                    x: origin.x,
-                    y: origin.y,
-                    width: size.width,
-                    height: size.height,
-                },
-                position: (position.x, position.y),
-                title: window.title().expect("window title"),
-            }
+            window_state_of(id, native_window(&cx, id).as_ref())
         })
     }
 
@@ -2345,5 +2419,99 @@ mod tests {
             assert!(text[offset..].starts_with(&format!("{} 0 obj\n", index + 1)));
         }
         assert!(text.contains(&format!("startxref\n{xref}\n")));
+    }
+
+    mod closing_windows {
+        use super::super::{
+            WindowQueries, WindowState, destroyed_window_state, settle_native_call, window_state_of,
+        };
+        use super::WindowId;
+
+        /// A window as the runtime answers for it: live, or let go by an accepted close
+        struct Window {
+            closed: bool,
+        }
+
+        fn answer<T>(closed: bool, value: T) -> tauri::Result<T> {
+            if closed {
+                Err(tauri_runtime::Error::FailedToReceiveMessage.into())
+            } else {
+                Ok(value)
+            }
+        }
+
+        impl WindowQueries for Window {
+            fn scale_factor(&self) -> tauri::Result<f64> {
+                answer(self.closed, 2.0)
+            }
+            fn inner_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>> {
+                answer(self.closed, tauri::PhysicalPosition::new(200, 100))
+            }
+            fn inner_size(&self) -> tauri::Result<tauri::PhysicalSize<u32>> {
+                answer(self.closed, tauri::PhysicalSize::new(1600, 1200))
+            }
+            fn outer_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>> {
+                answer(self.closed, tauri::PhysicalPosition::new(200, 40))
+            }
+            fn is_minimized(&self) -> tauri::Result<bool> {
+                answer(self.closed, false)
+            }
+            fn is_focused(&self) -> tauri::Result<bool> {
+                answer(self.closed, true)
+            }
+            fn is_visible(&self) -> tauri::Result<bool> {
+                answer(self.closed, true)
+            }
+            fn title(&self) -> tauri::Result<String> {
+                answer(self.closed, "SeuOffice".to_owned())
+            }
+        }
+
+        #[test]
+        fn a_window_a_close_let_go_reads_as_destroyed() {
+            let state = window_state_of(WindowId(1), Some(&Window { closed: true }));
+            assert_eq!(state, destroyed_window_state());
+            assert!(state.destroyed);
+            let gone = window_state_of(WindowId(1), None::<&Window>);
+            assert_eq!(gone, destroyed_window_state());
+        }
+
+        #[test]
+        fn a_live_window_reads_in_logical_units() {
+            let state: WindowState = window_state_of(WindowId(1), Some(&Window { closed: false }));
+            assert!(!state.destroyed);
+            assert!(state.focused && state.visible && !state.minimized);
+            assert_eq!(state.position, (100.0, 20.0));
+            assert_eq!(
+                (
+                    state.content_bounds.x,
+                    state.content_bounds.y,
+                    state.content_bounds.width,
+                    state.content_bounds.height
+                ),
+                (100.0, 50.0, 800.0, 600.0)
+            );
+            assert_eq!(state.title, "SeuOffice");
+        }
+
+        #[test]
+        fn a_call_on_a_closing_or_gone_target_is_dropped() {
+            settle_native_call("window 1", Some(Ok(())));
+            settle_native_call("window 1", None);
+            settle_native_call(
+                "window 1",
+                Some(Err(tauri_runtime::Error::FailedToReceiveMessage.into())),
+            );
+            settle_native_call("view 2", Some(Err(tauri::Error::WebviewNotFound)));
+        }
+
+        #[test]
+        #[should_panic(expected = "window 1: ")]
+        fn any_other_failure_of_a_call_is_still_a_defect() {
+            settle_native_call(
+                "window 1",
+                Some(Err(tauri::Error::AssetNotFound("shell.html".into()))),
+            );
+        }
     }
 }
