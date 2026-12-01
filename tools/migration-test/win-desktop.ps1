@@ -1106,7 +1106,8 @@ function UiSeen($process, [int]$limit = 120) {
   }
   return $seen.ToArray()
 }
-function UiControl($process, [string[]]$names, $type, $parent = $null) {
+# A control on screen; -Offscreen also finds one scrolled out of the window.
+function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$Offscreen) {
   if ($process.HasExited) { Fail 'the installed app exited while reading its UI' }
   $roots = if ($null -ne $parent) { @($parent) } else {
     $owner = [System.Windows.Automation.PropertyCondition]::new(
@@ -1122,7 +1123,7 @@ function UiControl($process, [string[]]$names, $type, $parent = $null) {
       foreach ($node in $nodes) {
         try {
           $state = $node.Current
-          if (-not $state.IsOffscreen -and $state.IsEnabled -and (-not $type -or $state.ControlType -eq $type)) { return $node }
+          if (($Offscreen -or -not $state.IsOffscreen) -and $state.IsEnabled -and (-not $type -or $state.ControlType -eq $type)) { return $node }
         } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
       }
     }
@@ -1134,6 +1135,13 @@ function UiPress($control) {
     Fail "Windows UI Automation control does not support Invoke: $($control.Current.Name)"
   }
   $pattern.Invoke()
+}
+function UiScrollIntoView($control) {
+  $pattern = $null
+  if (-not $control.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$pattern)) {
+    Fail "Windows UI Automation control does not support ScrollItem: $($control.Current.Name)"
+  }
+  $pattern.ScrollIntoView()
 }
 function UiDialogAction($process, [string]$version, [string[]]$labels) {
   $button = [System.Windows.Automation.ControlType]::Button
@@ -1155,8 +1163,14 @@ function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, 
       $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
       if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $null }
     }
-    $row = UiControl $process @("Select $docLeaf", "$docLeaf 선택") ([System.Windows.Automation.ControlType]::CheckBox)
+    $rowNames = @("Select $docLeaf", "$docLeaf 선택")
+    $checkBox = [System.Windows.Automation.ControlType]::CheckBox
+    $row = UiControl $process $rowNames $checkBox
     if ($row) { return $row }
+    # Home lists Recent below Quick start: on a small screen the row is there
+    # but scrolled out of the window; scroll it in and read it again on screen
+    $below = UiControl $process $rowNames $checkBox -Offscreen
+    if ($below) { UiScrollIntoView $below; Start-Sleep -Milliseconds 300 }
     return $null
   }
   $settingsBtn = UiWaitFor 'Settings button' 30 { UiControl $process @('Settings', '설정') $button }
