@@ -161,6 +161,8 @@ windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Graphics_Im
 webview2-com = "0.39"
 
 [dev-dependencies]
+# the runtime's own error, to stand in for a window an accepted close let go
+tauri-runtime = "=2.12.2"
 # the fakes of A's, M's and U's hosts for the_batches_register_over_the_stubs
 shell-ipc-a = { path = "../shell-ipc/a", features = ["probe"] }
 shell-ipc-m = { path = "../shell-ipc/m", features = ["probe"] }
