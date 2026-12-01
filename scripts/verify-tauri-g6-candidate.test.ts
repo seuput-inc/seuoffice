@@ -162,12 +162,18 @@ function writePlatformVersionFiles(
   return { channels, bytesByName }
 }
 
+const WIN_INSTALL_DIR = 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice'
+const LOCK_FILE_NOTICE =
+  'SeuOffice Setup : Nullsoft Install System v3.13  Installing  A file of the installed version is in use. The installed version stays.'
+
 function makeWinSteps(
   origin: string,
   fault: 'none' | 'kill-installer' | 'block-start' | 'lock-file',
+  channel: 'latest' | 'stable' = 'latest',
 ) {
   const originVersion = origin.replace(/^v/, '')
   const expectedVersion = fault === 'none' ? VERSION : originVersion
+  const installerName = `SeuOffice-Setup-${VERSION}${channel === 'stable' ? '-stable' : ''}.exe`
   const steps: Array<{ step: string; data?: Record<string, unknown> }> = [
     {
       step: 'profile',
@@ -178,25 +184,25 @@ function makeWinSteps(
       data: {
         exit: 0,
         version: originVersion,
-        dir: 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice',
+        dir: WIN_INSTALL_DIR,
       },
     },
     { step: 'seeded', data: { marker: 'seed' } },
     {
       step: 'installer-started',
       data: {
-        path: 'C:\\temp\\SeuOffice-Setup.exe',
-        attempt: `hop1-${VERSION}-test`,
+        path: `C:\\Users\\runner\\AppData\\Local\\seuoffice-updater\\pending\\${installerName}`,
         seconds: 1.2,
       },
     },
   ]
   if (fault === 'none') {
     steps.push(
-      { step: 'installer-ended', data: { exit: 0, answered: [], seconds: 4.5 } },
+      { step: 'installer-ended', data: { exit: 0, noticed: [], seconds: 4.5 } },
       {
         step: 'after-install',
         data: {
+          installDir: WIN_INSTALL_DIR,
           version: expectedVersion,
           appStartedByInstaller: true,
           autoRestarted: true,
@@ -237,6 +243,7 @@ function makeWinSteps(
       {
         step: 'after-install',
         data: {
+          installDir: WIN_INSTALL_DIR,
           version: expectedVersion,
           appStartedByInstaller: false,
           autoRestarted: false,
@@ -249,21 +256,14 @@ function makeWinSteps(
   } else if (fault === 'block-start') {
     steps.push(
       {
-        step: 'ifeo-blocked',
-        data: {
-          intercepted: true,
-          target: 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice\\SeuOffice.exe',
-          expectedVersion: VERSION,
-          attempt: `hop1-${VERSION}-test`,
-          args: ['--updated'],
-          pid: 4321,
-          at: '2026-11-30T00:00:00.000Z',
-        },
+        step: 'start-blocked',
+        data: { path: `${WIN_INSTALL_DIR}\\SeuOffice.exe`, version: VERSION, seconds: 1.3 },
       },
-      { step: 'installer-ended', data: { exit: 3, answered: [], seconds: 5.1 } },
+      { step: 'installer-ended', data: { exit: 3, noticed: [], seconds: 5.1 } },
       {
         step: 'after-install',
         data: {
+          installDir: WIN_INSTALL_DIR,
           version: expectedVersion,
           appStartedByInstaller: true,
           autoRestarted: true,
@@ -278,20 +278,17 @@ function makeWinSteps(
       {
         step: 'file-held',
         data: {
-          path: 'C:\\Users\\runner\\AppData\\Local\\Programs\\SeuOffice\\resources\\app.asar',
+          path: `${WIN_INSTALL_DIR}\\chrome_100_percent.pak`,
         },
       },
       {
         step: 'installer-ended',
-        data: {
-          exit: 5,
-          answered: ['SeuOffice: installed version stays as it is'],
-          seconds: 2.4,
-        },
+        data: { exit: 5, noticed: [LOCK_FILE_NOTICE], seconds: 2.4 },
       },
       {
         step: 'after-install',
         data: {
+          installDir: WIN_INSTALL_DIR,
           version: expectedVersion,
           appStartedByInstaller: true,
           autoRestarted: true,
@@ -555,7 +552,7 @@ function createVerifiedFixture(options: FixtureOptions = {}) {
                   : {}),
               },
               unmodifiedCandidate: true,
-              steps: makeWinSteps(origin, fault),
+              steps: makeWinSteps(origin, fault, channel),
               toReceipt: makeToReceipt('win32', channel, winTarget.channels),
               nextReceipt: makeNextReceipt('win32', channel, winNext.channels),
             },
@@ -934,81 +931,187 @@ describe('verifyTauriG6Candidate (P0-1, P0-2, P0-3 zero-rebuild G6-verified Taur
     }
   })
 
-  it('rejects block-start without exact candidate IFEO blocker interception evidence (P1-1)', async () => {
+  type WinStep = { step: string; data?: Record<string, unknown> }
+  type WinResult = Record<string, unknown> & { steps: WinStep[] }
+
+  async function expectWinResultRejected(
+    fault: 'none' | 'kill-installer' | 'block-start' | 'lock-file',
+    mutate: (result: WinResult) => void,
+    pattern: RegExp,
+  ) {
+    const fx = createVerifiedFixture({
+      mutateReceipt: (receipt) => {
+        const rows = receipt.results as Array<{
+          platform: string
+          fault?: string
+          result: WinResult
+        }>
+        mutate(rows.find((r) => r.platform === 'win32' && r.fault === fault)!.result)
+      },
+    })
+    await expect(
+      verifyTauriG6Candidate({
+        repo: REPO,
+        version: VERSION,
+        expectedSha: TRUSTED_SHA,
+        candidateRun: CANDIDATE_RUN,
+        g6Run: G6_RUN,
+        workDir: fx.workDir,
+        output: fx.outputDir,
+        execGh: fx.execGh,
+      }),
+    ).rejects.toThrow(pattern)
+  }
+
+  function winStep(result: WinResult, name: string): WinStep {
+    return result.steps.find((s) => s.step === name)!
+  }
+
+  function moveStep(result: WinResult, name: string, after: string) {
+    const step = winStep(result, name)
+    result.steps = result.steps.filter((s) => s !== step)
+    result.steps.splice(result.steps.indexOf(winStep(result, after)) + 1, 0, step)
+  }
+
+  it('rejects block-start without the staged candidate exe execution-deny evidence', async () => {
+    const otherDir = 'C:\\Users\\runner\\AppData\\Local\\Programs\\Other'
     for (const mutate of [
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) =>
-        steps.filter((s) => s.step !== 'ifeo-blocked'),
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.args = ['--type=renderer', '--updated']
-        return steps
+      (r: WinResult) => {
+        r.steps = r.steps.filter((s) => s.step !== 'start-blocked')
       },
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.args = []
-        return steps
+      (r: WinResult) => {
+        const blocked = winStep(r, 'start-blocked')
+        r.steps.splice(r.steps.indexOf(blocked), 0, { ...blocked, data: { ...blocked.data } })
       },
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.expectedVersion = '0.12.12'
-        return steps
+      (r: WinResult) => {
+        winStep(r, 'start-blocked').data!.path = `${otherDir}\\SeuOffice.exe`
       },
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.target = 'C:\\Other\\NotSeuOffice.exe'
-        return steps
+      (r: WinResult) => {
+        winStep(r, 'start-blocked').data!.path = `${WIN_INSTALL_DIR}\\Uninstall SeuOffice.exe`
       },
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.attempt = ''
-        return steps
+      (r: WinResult) => {
+        winStep(r, 'start-blocked').data!.path = 'SeuOffice.exe'
       },
-      // Missing installed.dir paired with another directory's SeuOffice.exe must fail.
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const installed = steps.find((x) => x.step === 'installed')!
-        delete installed.data!.dir
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.target = 'C:\\Other\\SeuOffice.exe'
-        return steps
+      (r: WinResult) => {
+        winStep(r, 'start-blocked').data!.version = ORIGINS[0].slice(1)
       },
-      // Previous-version attempt ID (even if copied into installer-started) or mismatched attempt must fail.
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const started = steps.find((x) => x.step === 'installer-started')!
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        started.data!.attempt = 'hop1-0.12.12-stale'
-        s.data!.attempt = 'hop1-0.12.12-stale'
-        return steps
+      (r: WinResult) => {
+        delete winStep(r, 'start-blocked').data!.version
       },
-      (steps: Array<{ step: string; data?: Record<string, unknown> }>) => {
-        const s = steps.find((x) => x.step === 'ifeo-blocked')!
-        s.data!.attempt = `hop1-${VERSION}-different-attempt`
-        return steps
+      (r: WinResult) => {
+        winStep(r, 'start-blocked').data!.seconds = -1
+      },
+      (r: WinResult) => {
+        delete winStep(r, 'start-blocked').data!.seconds
+      },
+      // The block must land while the candidate installer runs.
+      (r: WinResult) => moveStep(r, 'start-blocked', 'seeded'),
+      (r: WinResult) => moveStep(r, 'start-blocked', 'installer-ended'),
+      (r: WinResult) => {
+        delete winStep(r, 'installed').data!.dir
+      },
+      (r: WinResult) => {
+        winStep(r, 'installed').data!.dir = 'Programs\\SeuOffice'
+      },
+      // The rollback must be read back from the folder that was blocked.
+      (r: WinResult) => {
+        winStep(r, 'after-install').data!.installDir = otherDir
       },
     ]) {
-      const fx = createVerifiedFixture({
-        mutateReceipt: (receipt) => {
-          const rows = receipt.results as Array<{
-            platform: string
-            fault?: string
-            result: { steps?: Array<{ step: string; data?: Record<string, unknown> }> }
-          }>
-          const row = rows.find((r) => r.platform === 'win32' && r.fault === 'block-start')!
-          row.result.steps = mutate(row.result.steps!)
-        },
-      })
-      await expect(
-        verifyTauriG6Candidate({
-          repo: REPO,
-          version: VERSION,
-          expectedSha: TRUSTED_SHA,
-          candidateRun: CANDIDATE_RUN,
-          g6Run: G6_RUN,
-          workDir: fx.workDir,
-          output: fx.outputDir,
-          execGh: fx.execGh,
-        }),
-      ).rejects.toThrow(/direct IFEO blocker interception evidence/)
+      await expectWinResultRejected(
+        'block-start',
+        mutate,
+        /staged candidate exe execution-deny block-start evidence/,
+      )
     }
+  })
+
+  it('rejects block-start evidence from the retired IFEO harness', async () => {
+    await expectWinResultRejected(
+      'block-start',
+      (r) => {
+        r.steps.push({
+          step: 'ifeo-blocked',
+          data: { intercepted: true, target: `${WIN_INSTALL_DIR}\\SeuOffice.exe` },
+        })
+      },
+      /retired IFEO block-start evidence/,
+    )
+  })
+
+  it('rejects a block-start rollback that did not restart the previous app or restore its Uninstall key', async () => {
+    for (const field of [
+      'autoRestarted',
+      'appStartedByInstaller',
+      'previousAppRestored',
+      'uninstallKeyRestored',
+    ]) {
+      await expectWinResultRejected(
+        'block-start',
+        (r) => {
+          winStep(r, 'after-install').data![field] = false
+        },
+        /incomplete block-start rollback or auto-restart/,
+      )
+    }
+  })
+
+  it('rejects a Windows run whose started installer is not the candidate installer of its channel', async () => {
+    const pending = 'C:\\Users\\runner\\AppData\\Local\\seuoffice-updater\\pending'
+    for (const path of [
+      `${pending}\\SeuOffice-Setup-${NEXT_VERSION}.exe`,
+      `${pending}\\SeuOffice-Setup-${VERSION}-stable.exe`,
+      `C:\\temp\\SeuOffice-Setup-${VERSION}.exe`,
+      undefined,
+    ]) {
+      await expectWinResultRejected(
+        'block-start',
+        (r) => {
+          winStep(r, 'installer-started').data!.path = path
+        },
+        /candidate update installer/,
+      )
+    }
+  })
+
+  it('rejects lock-file without exit 5 and the unanswered installed-version-stays notice', async () => {
+    for (const mutate of [
+      (r: WinResult) => {
+        winStep(r, 'installer-ended').data!.noticed = []
+      },
+      (r: WinResult) => {
+        delete winStep(r, 'installer-ended').data!.noticed
+      },
+      (r: WinResult) => {
+        winStep(r, 'installer-ended').data!.noticed = ['SeuOffice Setup : Installing']
+      },
+      // Nobody may answer the installer in an update.
+      (r: WinResult) => {
+        winStep(r, 'installer-ended').data!.answered = ['OK']
+      },
+      (r: WinResult) => {
+        winStep(r, 'installer-ended').data!.exit = 0
+      },
+    ]) {
+      await expectWinResultRejected('lock-file', mutate, /lock-file exit 5/)
+    }
+    await expectWinResultRejected(
+      'lock-file',
+      (r) => {
+        winStep(r, 'file-held').data!.path = 'C:\\Users\\runner\\elsewhere\\file.pak'
+      },
+      /file-held evidence/,
+    )
+  })
+
+  it('rejects a Windows result that reports cleanup errors', async () => {
+    await expectWinResultRejected(
+      'block-start',
+      (r) => {
+        r.cleanupErrors = ['RestoreStartBlock: access denied']
+      },
+      /cleanup errors/,
+    )
   })
 
   it('rejects unregistered RunOnce kill-installer, exit 0 / failed autoRestart block-start, and disk-only blockMap (P0-2)', async () => {
@@ -1287,7 +1390,7 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
   )
   const releaseDoc = readFileSync(join(ROOT, 'docs/seuoffice/판-내기.md'), 'utf8')
 
-  it('records feedRewritten/resigned/unmodifiedCandidate flags, observable IFEO blocker + verified restore, dual-channel origins, WKWebView AX UI, and GET-only completed blockmap logging', () => {
+  it('records feedRewritten/resigned/unmodifiedCandidate flags, staged-exe execution-deny block-start evidence, dual-channel origins, WKWebView AX UI, and GET-only completed blockmap logging', () => {
     const feedScript = readFileSync(join(ROOT, 'tools/migration-test/feed.mjs'), 'utf8')
     expect(macRunner).toContain('unmodified_mode=${UNMODIFIED_CANDIDATE:-false}')
     expect(macRunner).toContain('feed_rewritten=true')
@@ -1320,35 +1423,26 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     expect(winDesktop).toContain('uninstallKeyRestored')
     expect(winDesktop).toContain('blockMapRequests')
     expect(winDesktop).not.toContain('blockMap = Test-Path "$Next.blockmap"')
-    // P1-1: Observable IFEO blocker wrapper (no blind 15s sleep) and verified RestoreIfeo.
-    expect(winDesktop).toContain('function RestoreIfeo')
-    expect(winDesktop).toContain('$script:ifeoOwned = $true')
-    expect(winDesktop).toContain('ifeo-blocker.mjs')
-    expect(winDesktop).toContain('ifeo-blocked.json')
-    expect(winDesktop).toContain("Step 'ifeo-blocked'")
+    // block-start denies running the staged candidate exe and records the
+    // start-blocked evidence the release verifier requires, then takes the
+    // deny ACE away before the rollback is read back.
+    expect(winDesktop).not.toContain('function RestoreIfeo')
+    expect(winDesktop).not.toContain("Step 'ifeo-blocked'")
     expect(winDesktop).not.toContain('Start-Sleep 15')
-    const restoreFnStart = winDesktop.indexOf('function RestoreIfeo')
-    const restoreFnEnd = winDesktop.indexOf('\n}\n', restoreFnStart)
-    const restoreFn = winDesktop.slice(restoreFnStart, restoreFnEnd)
-    expect(restoreFn).toContain('-ErrorAction Stop')
-    expect(restoreFn).toContain('IFEO restore verification failed')
-    expect(restoreFn).not.toContain(
-      'Set-ItemProperty -LiteralPath $ifeo -Name Debugger -Value $script:ifeoPreviousDebugger -ErrorAction SilentlyContinue',
-    )
-    expect(restoreFn).not.toContain(
-      'Remove-ItemProperty -LiteralPath $ifeo -Name Debugger -ErrorAction SilentlyContinue',
-    )
-    expect(restoreFn).not.toContain(
-      'Remove-Item -Force -LiteralPath $ifeo -ErrorAction SilentlyContinue',
+    expect(winDesktop).toContain(
+      "Step 'start-blocked' @{ path = $blockedExe; version = $ToVersion; seconds = $t.Elapsed.TotalSeconds }",
     )
     const blockStartIdx = winDesktop.indexOf("elseif ($Fault -eq 'block-start' -and $installer)")
-    const restoreBeforeWaitIdx = winDesktop.indexOf('RestoreIfeo', blockStartIdx)
     const afterInstallWaitIdx = winDesktop.indexOf(
       'for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++)',
     )
+    const releaseBeforeWaitIdx = winDesktop.lastIndexOf('RestoreStartBlock', afterInstallWaitIdx)
     expect(blockStartIdx).toBeGreaterThan(-1)
-    expect(restoreBeforeWaitIdx).toBeGreaterThan(blockStartIdx)
-    expect(restoreBeforeWaitIdx).toBeLessThan(afterInstallWaitIdx)
+    expect(releaseBeforeWaitIdx).toBeGreaterThan(blockStartIdx)
+    expect(winDesktop).toContain("Step 'after-install' @{")
+    expect(winDesktop).toContain('installDir = (InstallDir)')
+    // lock-file answers nothing and records the notice the verifier requires.
+    expect(winDesktop).toContain("'The installed version stays.'")
     // P1-2: Exclude HEAD and aborted GET responses from completed byte accounting.
     expect(winDesktop).toContain("'^GET\\s+'")
     expect(winDesktop).not.toContain('(GET|HEAD)')
@@ -1360,13 +1454,6 @@ describe('driver metadata flags, HTTP blockmap logging, and workflow/doc contrac
     expect(feedScript).toContain('PROXY_REDIRECT')
     // P0-3: Synchronize seed.json aiKey with g6-profile.mjs fixture key so rollback checks match.
     expect(winDesktop).toContain('$seedData.aiKey = [string]$fixtureData.aiKey.plain')
-    // P1-1: Match exact candidate exe path, version, --updated, attempt, and exclude --type= helpers.
-    expect(winDesktop).toContain('ifeoExpectedExe')
-    expect(winDesktop).toContain('ifeoAttempt')
-    expect(winDesktop).toContain(
-      "Step 'installer-started' @{ path = $installer.Path; attempt = $ifeoAttempt",
-    )
-    expect(winDesktop).toContain('hasHelperTypeArg')
     // P1-2: Keep temporary TLS keys & macOS keychain passwords outside artifact upload dirs.
     expect(winDesktop).toContain('g6-secrets-$PID')
     expect(winDesktop).not.toContain("Join-Path $Out 'proxy-tls'")
