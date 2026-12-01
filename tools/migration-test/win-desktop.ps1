@@ -784,8 +784,11 @@ function Wait-InstallerExit($lineage, [int]$timeoutMs, [string]$label, [scriptbl
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   while (-not $installer.HasExited) {
     if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+      # what the installer shows while it waits: a box nobody answered names the hang
+      $windows = if ('MigrationDialogs' -as [type]) { @([MigrationDialogs]::Describe($installer.Id)) } else { @() }
       $killed = Stop-InstallerLineageStatus $lineage
-      Fail "$label did not end within ${timeoutMs}ms ($killed)"
+      $shown = if ($windows.Count -gt 0) { "; showing: $($windows -join ' | ')" } else { '' }
+      Fail "$label did not end within ${timeoutMs}ms ($killed)$shown"
     }
     if ($OnTick) { & $OnTick }
     $null = $installer.WaitForExit(500)
@@ -1064,14 +1067,44 @@ function ReadDpapiKeyHex([string]$profilePath) {
   $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
   return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
 }
-function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read) {
+function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read, $process = $null) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   do {
     $value = & $read
     if ($value) { return $value }
     Start-Sleep -Milliseconds 500
   } while ($clock.Elapsed.TotalSeconds -lt $seconds)
-  Fail "Windows UI Automation timed out waiting for $what after ${seconds}s"
+  $seen = ''
+  if ($null -ne $process) {
+    $seen = "; seen: $(@(UiSeen $process) -join ' | ')"
+  }
+  Fail "Windows UI Automation timed out waiting for $what after ${seconds}s$seen"
+}
+# What UI Automation shows of the app when an expected control never came:
+# every SeuOffice top-level window (any process, so a window of another
+# instance shows up too) and the named controls under the app's own windows.
+function UiSeen($process, [int]$limit = 120) {
+  $seen = [System.Collections.Generic.List[string]]::new()
+  try {
+    $auto = [System.Windows.Automation.AutomationElement]
+    $apps = @{}
+    Get-Process -Name SeuOffice -ErrorAction SilentlyContinue | ForEach-Object { $apps[[int]$_.Id] = $true }
+    foreach ($top in $auto::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) {
+      try { $state = $top.Current } catch { continue }
+      if (-not $apps.ContainsKey([int]$state.ProcessId)) { continue }
+      $seen.Add("window pid $($state.ProcessId)$(if ($state.ProcessId -eq $process.Id) { ' (started)' }) [$($state.ClassName)] '$($state.Name)' offscreen=$($state.IsOffscreen)")
+      if ($state.ProcessId -ne $process.Id) { continue }
+      foreach ($node in $top.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)) {
+        if ($seen.Count -ge $limit) { break }
+        try { $n = $node.Current } catch { continue }
+        if ($n.Name) { $seen.Add("$($n.ControlType.ProgrammaticName -replace '^ControlType\.', '') '$($n.Name)'$(if ($n.IsOffscreen) { ' offscreen' })") }
+      }
+    }
+    if ($seen.Count -eq 0) { $seen.Add("no SeuOffice window (started pid $($process.Id), exited=$($process.HasExited))") }
+  } catch {
+    $seen.Add("UI Automation read failed: $($_.Exception.Message)")
+  }
+  return $seen.ToArray()
 }
 function UiControl($process, [string[]]$names, $type, $parent = $null) {
   if ($process.HasExited) { Fail 'the installed app exited while reading its UI' }
@@ -1114,7 +1147,7 @@ function UiDialogAction($process, [string]$version, [string[]]$labels) {
 function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, [string]$fixturePath) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
-  $null = UiWaitFor "Recent document row ($docLeaf)" 90 {
+  $null = UiWaitFor "Recent document row ($docLeaf)" 90 -process $process -read {
     $skip = UiControl $process @('Skip', '건너뛰기') $button
     if ($skip) { UiPress $skip; Start-Sleep -Milliseconds 300; return $null }
     $recovery = UiControl $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
@@ -1194,6 +1227,28 @@ public static class MigrationDialogs {
     IntPtr copied;
     if (SendMessageTimeout(h, 0x000D, (IntPtr)s.Capacity, s, 0x0002, 2000, out copied) == IntPtr.Zero) return "";
     return s.ToString();
+  }
+  // every visible top-level window of the process: class, caption and the
+  // text of its static controls and buttons, for a run that waited in vain
+  public static string[] Describe(int pid) {
+    var shown = new List<string>();
+    EnumWindows((h, l) => {
+      uint owner;
+      GetWindowThreadProcessId(h, out owner);
+      if (owner != (uint)pid || !IsWindowVisible(h)) return true;
+      var text = new StringBuilder();
+      EnumChildWindows(h, (c, l2) => {
+        var cls = Class(c);
+        if (cls == "Static" || cls == "Button") {
+          var t = ControlText(c).Trim();
+          if (t.Length > 0) text.Append(cls == "Button" ? "[" + t + "] " : t + " ");
+        }
+        return true;
+      }, IntPtr.Zero);
+      shown.Add(Class(h) + " '" + Text(h) + "': " + text.ToString().Trim());
+      return true;
+    }, IntPtr.Zero);
+    return shown.ToArray();
   }
   public static string[] Answer(int pid, string mustContain) {
     var answered = new List<string>();
