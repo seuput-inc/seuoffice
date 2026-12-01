@@ -289,12 +289,8 @@ test('mac-runner.sh stores temporary TLS keys and keychain password outside arti
   assert.match(macRunner, /trap '.*cleanup_proxy_tls; cleanup_secrets;.*' EXIT/)
 })
 
-test('ensure_g6_keychain_pw uses -A ACL (never -T "$app") and is re-seeded after clear_adhoc_keychain_items before every candidate launch', (t) => {
-  if (process.platform === 'win32') return
-  const fnEnsureDir = extractFunction(macRunner, 'ensure_secrets_dir')
-  const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
+test('ensure_g6_keychain_pw uses -A ACL (never -T "$app") and is re-seeded after clear_adhoc_keychain_items before every candidate launch', () => {
   const fnKeychain = extractFunction(macRunner, 'ensure_g6_keychain_pw')
-  const fnBounded = extractFunction(macRunner, 'run_bounded')
 
   // Never bind the disposable runner keychain item to Electron's CDHash via -T.
   const nonCommentLines = fnKeychain
@@ -327,72 +323,181 @@ test('ensure_g6_keychain_pw uses -A ACL (never -T "$app") and is re-seeded after
     /\bensure_g6_keychain_pw\b/,
     'must re-seed -A keychain item before Hop 2 candidate check launch',
   )
+})
 
-  // Behavioral check: stub security and verify delete + stdin piped to `security -i` uses -A with the stored password.
-  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-keychain-acl-'))
+// Runs 46357919847, 46547640609: the candidate blocked on a SecurityAgent
+// password prompt for the synthetic item. Run 46552185257 showed why: an item
+// `security` adds to the runner's login keychain carries the partition list
+// "apple-tool:" even with -A, so no ad hoc signed app reads it without the
+// prompt. The stub keychain below models that: an item in the login keychain
+// is refused to the ad hoc reader, an item in the run's own keychain is not.
+function keychainHarness(t, { partitionEverywhere = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-keychain-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const binDir = join(root, 'bin')
+  const state = join(root, 'state')
   const secretsDir = join(root, 'secrets')
-  const pwFile = join(secretsDir, 'g6-keychain.pw')
-  const argsLog = join(root, 'security-args.log')
-  const stdinLog = join(root, 'security-stdin.log')
+  const workDir = join(root, 'work')
   mkdirSync(binDir)
-
-  const securityStub = join(binDir, 'security')
-  writeFileSync(
-    securityStub,
-    `#!/bin/sh
-set -eu
-printf '%s\\n' "$*" >> "${argsLog}"
-if [ "$1" = "-i" ]; then
-  cat >> "${stdinLog}"
+  mkdirSync(state)
+  const login = join(root, 'login.keychain-db')
+  writeFileSync(join(state, 'search'), `    "${login}"\n`)
+  // two leftover items of the name, as earlier hops can leave
+  writeFileSync(join(state, 'items'), '2')
+  writeStub(
+    join(binDir, 'security'),
+    `#!/bin/bash
+set -u
+S="${state}"
+printf '%s\\n' "$*" >> "$S/argv"
+case "$1" in
+  list-keychains)
+    if [ "\${4:-}" = "-s" ]; then
+      shift 4
+      : > "$S/search"
+      for k in "$@"; do printf '    "%s"\\n' "$k" >> "$S/search"; done
+    else
+      cat "$S/search"
+    fi ;;
+  set-keychain-settings) [ -f "$2" ] ;;
+  delete-generic-password)
+    n=$(cat "$S/items")
+    [ "$n" -gt 0 ] || exit 44
+    echo $((n - 1)) > "$S/items" ;;
+  delete-keychain)
+    rm -f "$2"
+    grep -vF "$2" "$S/search" > "$S/search.new" || true
+    mv "$S/search.new" "$S/search" ;;
+  -i)
+    while IFS= read -r line; do
+      printf '%s\\n' "$line" >> "$S/stdin"
+      eval "set -- $line"
+      case "$1" in
+        create-keychain) : > "$4" ;;
+        unlock-keychain) [ -f "$4" ] || exit 1 ;;
+        add-generic-password)
+          echo 1 > "$S/items"
+          printf '%s' "$8" > "$S/item-pw"
+          # no keychain named: the default keychain, the login one
+          printf '%s' "\${9:-${login}}" > "$S/item-in" ;;
+      esac
+    done ;;
+  *) exit 1 ;;
+esac
+`,
+  )
+  // the ad hoc reader: refused (the prompt it would get) when the item sits in
+  // a keychain with a partition list
+  writeStub(
+    join(binDir, 'swiftc'),
+    `#!/bin/bash
+out=
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+cat > "$out" <<'READER'
+#!/bin/bash
+S="${state}"
+in=$(cat "$S/item-in" 2>/dev/null)
+if [ ! -f "$S/item-in" ] || [ "$in" = "${login}" ] || [ "${partitionEverywhere}" = true ]; then
+  echo "keychain reader: status -25293" >&2; exit 1
 fi
-exit 0
+[ "$(cat)" = "$(cat "$S/item-pw")" ] || exit 2
+READER
+chmod 755 "$out"
 `,
   )
-  chmodSync(securityStub, 0o755)
-
-  const res = spawnSync(
-    '/bin/bash',
-    [
-      '-euo',
-      'pipefail',
-      '-c',
-      `
+  writeStub(join(binDir, 'codesign'), '#!/bin/sh\nexit 0\n')
+  const fns = [
+    'path_absent',
+    'run_with_timeout',
+    'run_bounded',
+    'ensure_secrets_dir',
+    'make_g6_secret',
+    'read_keychain_search',
+    'ensure_g6_runner_keychain',
+    'check_g6_keychain_item',
+    'ensure_g6_keychain_pw',
+    'cleanup_g6_keychain',
+  ].map((name) => extractFunction(macRunner, name))
+  const decls = macRunner.match(/^g6_keychain=[\s\S]*?^g6_keychain_reader=$/m)?.[0]
+  assert.ok(decls, 'runner keychain declarations not found')
+  const prelude = `
 secrets_dir="${secretsDir}"
-keychain_pw_file="${pwFile}"
+work_dir="${workDir}"
+keychain_pw_file="$secrets_dir/g6-keychain.pw"
 timeout_failed=
+cleanup_failed=
 result() { printf '%s\\n' "$1"; }
-${fnEnsureDir}
-${fnTimeout}
-${fnBounded}
-${fnKeychain}
+${decls}
+${fns.join('\n')}
+`
+  const run = (body) =>
+    runStrict(`${prelude}\n${body}`, { env: { PATH: `${binDir}:${process.env.PATH ?? ''}` } })
+  const read = (name) => readFileSync(join(state, name), 'utf8')
+  return { run, read, login, secretsDir }
+}
+
+test('ensure_g6_keychain_pw seeds the -A item in a keychain of its own that an ad hoc app reads without a prompt, and cleanup restores the search list', (t) => {
+  if (process.platform === 'win32') return
+  const { run, read, login, secretsDir } = keychainHarness(t)
+  const kc = join(secretsDir, 'g6-runner.keychain-db')
+  const res = run(`
 ensure_g6_keychain_pw
-`,
-    ],
-    {
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
-    },
-  )
+ensure_g6_keychain_pw
+cleanup_g6_keychain
+cleanup_g6_keychain
+echo "CLEANUP=$cleanup_failed"
+`)
   assert.equal(res.status, 0, res.stderr + res.stdout)
-  const pw = readFileSync(pwFile, 'utf8').trim()
-  assert.ok(pw.length >= 16, 'expected generated base64 password')
-  const argsLines = readFileSync(argsLog, 'utf8').trim().split('\n')
-  assert.equal(argsLines[0], 'delete-generic-password -s seuoffice Safe Storage -a seuoffice Key')
-  assert.equal(argsLines[1], '-i')
-  const stdinContent = readFileSync(stdinLog, 'utf8').trim()
+  const pw = readFileSync(join(secretsDir, 'g6-keychain.pw'), 'utf8').trim()
+  const kcpw = readFileSync(join(secretsDir, 'g6-runner-keychain.pw'), 'utf8').trim()
+  const stdin = read('stdin').trim().split('\n')
   assert.equal(
-    stdinContent,
-    `add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "${pw}"`,
+    stdin.filter((l) => l.startsWith('create-keychain ')).length,
+    1,
+    'one keychain for the run',
   )
+  assert.equal(stdin[0], `create-keychain -p "${kcpw}" "${kc}"`)
+  const adds = stdin.filter((l) => l.startsWith('add-generic-password '))
+  assert.equal(adds.length, 2)
+  for (const add of adds) {
+    assert.equal(
+      add,
+      `add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "${pw}" "${kc}"`,
+    )
+  }
+  assert.equal(read('item-in'), kc)
+  // the leftovers were all removed before the first add
+  assert.equal(read('items').trim(), '1')
+  const argv = read('argv')
+  assert.ok(!argv.includes(pw) && !argv.includes(kcpw), 'no password on argv')
+  assert.match(argv, new RegExp(`list-keychains -d user -s ${kc} ${login}`))
+  // cleanup: the keychain is gone and the list is the runner's own again
+  assert.equal(read('search'), `    "${login}"\n`)
+  assert.throws(() => readFileSync(kc))
+  assert.match(res.stdout, /CLEANUP=\n/)
+})
+
+test('ensure_g6_keychain_pw fails before any candidate starts when the ad hoc reader would get a prompt', (t) => {
+  if (process.platform === 'win32') return
+  const { run } = keychainHarness(t, { partitionEverywhere: true })
+  const res = run(`
+if ensure_g6_keychain_pw; then echo UNEXPECTED_PASS; fi
+cleanup_g6_keychain
+`)
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  assert.doesNotMatch(res.stdout, /UNEXPECTED_PASS/)
+  assert.match(
+    res.stdout,
+    /FAILED: an ad hoc signed app cannot read the synthetic Safe Storage item without a prompt/,
+  )
+  assert.match(res.stderr, /status -25293/)
 })
 
 test('EXIT trap stops feed server first, bounds hanging sudo/security cleanup, and never relaunches a stopped app', (t) => {
   if (process.platform === 'win32') return
   assert.match(
     macRunner,
-    /trap '.*stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work;.*' EXIT/,
+    /trap '.*stop_feed_server; force_stop; cleanup_g6_keychain; cleanup_proxy_tls; cleanup_secrets; cleanup_work;.*' EXIT/,
   )
 
   const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
@@ -404,6 +509,7 @@ test('EXIT trap stops feed server first, bounds hanging sudo/security cleanup, a
   const fnRemove = extractFunction(macRunner, 'remove_paths_verified')
   const fnFinish = extractFunction(macRunner, 'finish_exit')
   const fnForceStop = extractFunction(macRunner, 'force_stop')
+  const fnCleanupKeychain = extractFunction(macRunner, 'cleanup_g6_keychain')
 
   const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-exit-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -449,10 +555,13 @@ result() { printf '%s\\n' "$1"; }
 ask_quit() { echo called > "${markerFile}"; }
 wait_until() { return 0; }
 clear_adhoc_keychain_items() { return 0; }
+g6_keychain_created=false
+g6_keychain_search=()
 ${boundedGroupSh}
 ${fnTimeout}
 ${fnStopFeed}
 ${fnForceStop}
+${fnCleanupKeychain}
 ${fnCaPresent}
 ${fnCleanupTls}
 ${fnRemove}
@@ -1008,6 +1117,7 @@ test('P1-c: UI driver, profile verify and openssl calls have deadlines and a mis
   const fnUpdate = extractFunction(macRunner, 'mac_ui_update')
   const fnEnsureDir = extractFunction(macRunner, 'ensure_secrets_dir')
   const fnKeychain = extractFunction(macRunner, 'ensure_g6_keychain_pw')
+  const fnMakeSecret = extractFunction(macRunner, 'make_g6_secret')
   const fnSetupTls = extractFunction(macRunner, 'setup_proxy_tls')
   const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-deadline-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -1051,6 +1161,7 @@ ${fnBounded}
 ${fnCheck}
 ${fnUpdate}
 ${fnEnsureDir}
+${fnMakeSecret}
 ${fnKeychain}
 ${fnSetupTls}
 `
@@ -1889,4 +2000,43 @@ echo "RC=$rc INSTALLED=$proxy_ca_installed FAILED=$cleanup_failed"
   const unknown = run({}, '')
   assert.match(unknown.res.stdout, /RC=1 INSTALLED=true /, unknown.res.stdout)
   assert.doesNotMatch(unknown.calls, /delete-certificate/)
+})
+
+test('the native UI driver waits for a just-started process instead of failing it as a usage error', (t) => {
+  // Compiles and runs the real driver, so it needs macOS with a Swift toolchain.
+  if (process.platform !== 'darwin') return
+  const swift = macRunner.match(/cat <<'SWIFT' >"\$swift_src"[^\n]*\n([\s\S]*?)^SWIFT$/m)?.[1]
+  assert.ok(swift, 'driver source not found in mac-runner.sh')
+  const dir = mkdtempSync(join(tmpdir(), 'mac-ui-driver-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'mac-ui.swift'), swift)
+  const built = spawnSync(
+    '/usr/bin/xcrun',
+    ['swiftc', join(dir, 'mac-ui.swift'), '-o', join(dir, 'mac-ui')],
+    {
+      encoding: 'utf8',
+      timeout: 600_000,
+    },
+  )
+  if (built.error || built.status !== 0) {
+    t.skip(`no Swift toolchain: ${built.error?.message ?? built.stderr}`)
+    return
+  }
+  const driver = join(dir, 'mac-ui')
+
+  assert.equal(
+    spawnSync(driver, ['check', 'not-a-pid', 'a', 'b']).status,
+    2,
+    'bad arguments stay a usage error',
+  )
+
+  // A process that never registers with Launch Services and exits after 2 s:
+  // the driver must keep waiting for it, then say that it exited.
+  const child = spawnSync('/bin/sh', ['-c', `sleep 2 & "${driver}" update $! 0.13.0 0.13.1`], {
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.equal(child.status, 1, child.stderr)
+  assert.match(child.stderr, /exited before it registered as an application/)
+  assert.doesNotMatch(child.stderr, /usage:/)
 })

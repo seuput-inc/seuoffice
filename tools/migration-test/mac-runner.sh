@@ -537,10 +537,25 @@ func stop(_ reason: String, _ code: Int32 = 1) -> Never {
     exit(code)
 }
 let args = CommandLine.arguments
-guard args.count == 5, ["check", "update"].contains(args[1]), let pid = Int32(args[2]),
-      let app = NSRunningApplication(processIdentifier: pid),
-      app.bundleIdentifier == "com.seuput.seuoffice" else {
+guard args.count == 5, ["check", "update"].contains(args[1]), let pid = Int32(args[2]) else {
     stop("usage: mac-ui check|update <pid> <arg3> <arg4>", 2)
+}
+// A process started from its executable is known to Launch Services only a
+// moment after it starts, so a driver run right after the launch must wait
+// for it (run 46561601889: the second update ran the driver at once and got
+// no application for the pid)
+var registered: NSRunningApplication?
+let registerEnd = ProcessInfo.processInfo.systemUptime + 30
+while registered?.bundleIdentifier == nil {
+    guard kill(pid, 0) == 0 else { stop("process \(pid) exited before it registered as an application") }
+    guard ProcessInfo.processInfo.systemUptime < registerEnd else {
+        stop("process \(pid) did not register as an application within 30 s")
+    }
+    registered = NSRunningApplication(processIdentifier: pid)
+    if registered?.bundleIdentifier == nil { Thread.sleep(forTimeInterval: 0.25) }
+}
+guard let app = registered, app.bundleIdentifier == "com.seuput.seuoffice" else {
+    stop("process \(pid) is \(registered?.bundleIdentifier ?? "unknown"), not com.seuput.seuoffice", 2)
 }
 guard AXIsProcessTrusted() else { stop("Accessibility is not granted to the runner", 3) }
 let target = AXUIElementCreateApplication(pid)
@@ -575,6 +590,16 @@ func named(_ roots: [AXUIElement], _ roles: Set<String>, _ names: [String]) -> A
         }
     }
 }
+// WebKit exposes a role="button" row as one AXButton named after all its
+// content (the row checkbox's "Select <name>" first) and hides its children
+func row(_ roots: [AXUIElement], _ prefixes: [String]) -> AXUIElement? {
+    find(roots, ["AXButton"]) { node, _ in
+        ["AXTitle", "AXDescription"].contains { key in
+            guard let value = attribute(node, key) as? String else { return false }
+            return prefixes.contains { value.hasPrefix($0) }
+        }
+    }
+}
 func press(_ node: AXUIElement, _ label: String) {
     guard attribute(node, "AXEnabled") as? Bool != false,
           AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else {
@@ -597,9 +622,11 @@ func until(_ seconds: Double, _ reason: String, code: Int32 = 1, _ body: () -> B
 }
 let button: Set<String> = ["AXButton"]
 let text: Set<String> = ["AXStaticText", "AXHeading"]
+// WebKit maps a button with aria-haspopup (Home's Settings) to AXPopUpButton
+let control: Set<String> = ["AXButton", "AXPopUpButton"]
 func click(_ labels: [String]) {
     until(30, labels[0]) {
-        guard let node = named(windows(), button, labels) else { return false }
+        guard let node = named(windows(), control, labels) else { return false }
         press(node, labels[0]); return true
     }
 }
@@ -673,7 +700,8 @@ if args[1] == "update" {
         }
         if let recent = named(roots, ["AXGroup", "AXLandmarkRegion"], ["Recent", "최근 사용"]) {
             if named([recent], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil ||
-                named([recent], text, [doc]) != nil { return true }
+                named([recent], text, [doc]) != nil ||
+                row([recent], ["Select " + doc + " ", doc + " 선택 "]) != nil { return true }
         }
         for window in roots where named([window], text, ["Recent", "최근 사용"]) != nil {
             if named([window], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil { return true }
@@ -699,7 +727,7 @@ SWIFT
 mac_ui_check() {
   local doc=$1 expected_version=$2 fixture=${3:-}
   build_mac_ui_driver || return $?
-  # The driver's own waits add up to about 270 s (60 + 90 + 4 x 30); the
+  # The driver's own waits add up to about 300 s (30 + 60 + 90 + 4 x 30); the
   # deadline also covers AX calls that block past those waits.
   run_bounded "native WKWebView UI check" "${MAC_UI_CHECK_TIMEOUT:-420}" \
     "$mac_ui_bin" check "$app_pid" "$(basename "$doc")" "$expected_version" || return $?
@@ -724,48 +752,158 @@ mac_ui_check() {
 mac_ui_update() {
   local current_version=$1 offered_version=$2
   build_mac_ui_driver || return $?
-  # The driver's own waits add up to about 370 s (60 + 10 + 300).
+  # The driver's own waits add up to about 400 s (30 + 60 + 10 + 300).
   run_bounded "native WKWebView UI update" "${MAC_UI_UPDATE_TIMEOUT:-480}" \
     "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version" || return $?
 }
 
-ensure_g6_keychain_pw() {
-  ensure_secrets_dir
-  if [ ! -f "$keychain_pw_file" ]; then
-    local old_umask gen_rc=0
-    old_umask=$(umask)
-    umask 077
-    run_bounded "keychain password generation" "${OPENSSL_TIMEOUT:-60}" \
-      openssl rand -base64 -out "$keychain_pw_file" 16 || gen_rc=$?
-    umask "$old_umask"
-    if [ "$gen_rc" -ne 0 ] || [ ! -s "$keychain_pw_file" ]; then
-      rm -f "$keychain_pw_file"
-      result "FAILED: could not generate the synthetic keychain password"
+# The synthetic "seuoffice Safe Storage" item lives in a keychain of the run's
+# own, first in the user search list, not in the runner's login keychain. An
+# item `security` adds to the login keychain (version 512) carries the
+# partition list "apple-tool:" whatever its ACL says (-A included), so every
+# ad hoc signed app, whose partition is its own CDHash, gets the SecurityAgent
+# password prompt (run 46552185257: an ad hoc reader is refused with -25293
+# with UI off; runs 46357919847 and 46547640609: the candidate blocked on the
+# prompt, missed its first quit request and failed the UI check). A keychain
+# `security create-keychain` makes has no partition list, so the -A item opens
+# for the candidate the way the app always looks it up (the user search list),
+# and the run checks that before any candidate starts.
+g6_keychain="$secrets_dir/g6-runner.keychain-db"
+g6_keychain_pw_file="$secrets_dir/g6-runner-keychain.pw"
+g6_keychain_created=false
+g6_keychain_search=()
+g6_keychain_reader=
+make_g6_secret() {
+  local file=$1 label=$2 old_umask gen_rc=0
+  [ -s "$file" ] && return 0
+  old_umask=$(umask)
+  umask 077
+  run_bounded "$label generation" "${OPENSSL_TIMEOUT:-60}" \
+    openssl rand -base64 -out "$file" 16 || gen_rc=$?
+  umask "$old_umask"
+  if [ "$gen_rc" -ne 0 ] || [ ! -s "$file" ]; then
+    rm -f "$file"
+    result "FAILED: could not generate the $label"
+    return 1
+  fi
+}
+# The user search list as `security list-keychains` prints it: one quoted path a line
+read_keychain_search() {
+  local listed line
+  listed=$(run_with_timeout 15 security list-keychains -d user </dev/null) || return 1
+  g6_keychain_search=()
+  while IFS= read -r line; do
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line#\"}
+    line=${line%\"}
+    [ -n "$line" ] && g6_keychain_search+=("$line")
+  done <<<"$listed"
+  return 0
+}
+ensure_g6_runner_keychain() {
+  local kcpw rc=0
+  make_g6_secret "$g6_keychain_pw_file" "runner keychain password" || return 1
+  kcpw=$(cat "$g6_keychain_pw_file")
+  if [ "$g6_keychain_created" != true ]; then
+    read_keychain_search || { result "FAILED: could not read the keychain search list"; return 1; }
+    # passwords go through `security -i` on stdin, never on argv
+    printf 'create-keychain -p "%s" "%s"\n' "$kcpw" "$g6_keychain" \
+      | run_with_timeout 15 security -i >/dev/null || rc=$?
+    if [ "$rc" -ne 0 ] || path_absent "$g6_keychain"; then
+      result "FAILED: could not create the runner keychain"
+      return 1
+    fi
+    g6_keychain_created=true
+    run_with_timeout 15 security list-keychains -d user -s "$g6_keychain" ${g6_keychain_search[@]+"${g6_keychain_search[@]}"} </dev/null || rc=$?
+    # no lock timeout, no lock on sleep: a locked keychain prompts for its password
+    run_with_timeout 15 security set-keychain-settings "$g6_keychain" </dev/null || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      result "FAILED: could not put the runner keychain in the search list"
       return 1
     fi
   fi
-  local pw del_rc=0
-  pw=$(cat "$keychain_pw_file")
-  # Ad-hoc signed Tauri candidates change CDHash on every build/hop, so binding
-  # the synthetic runner item with -T "$app" triggers a blocking SecurityAgent
-  # prompt on the swapped bundle (run 46357919847), blocking seuoffice-core and
-  # stalling both the first quit request and the WKWebView AX check. Use -A on
-  # this disposable runner (already excluded from real keychain continuity).
-  if declare -F run_with_timeout >/dev/null 2>&1; then
-    run_with_timeout 15 security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || del_rc=$?
-    if [ "$del_rc" -ne 0 ] && [ "$del_rc" -ne 44 ]; then
-      return "$del_rc"
+  printf 'unlock-keychain -p "%s" "%s"\n' "$kcpw" "$g6_keychain" \
+    | run_with_timeout 15 security -i >/dev/null || { result "FAILED: could not unlock the runner keychain"; return 1; }
+}
+# An ad hoc signed program (a CDHash of its own, as the candidate has) reads the
+# item through the user search list with user interaction off: any prompt the
+# candidate would get fails here instead (-25293 or -25308).
+check_g6_keychain_item() {
+  local src="$work_dir/g6-keychain-read.swift" rc=0
+  if [ -z "$g6_keychain_reader" ] || [ ! -x "$g6_keychain_reader" ]; then
+    mkdir -p "$work_dir"
+    cat <<'SWIFT' >"$src" || { result "FAILED: could not write the keychain reader source"; return 1; }
+import Foundation
+import Security
+
+SecKeychainSetUserInteractionAllowed(false)
+let expected = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+let query: [String: Any] = [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: "seuoffice Safe Storage",
+    kSecAttrAccount as String: "seuoffice Key",
+    kSecReturnData as String: true,
+]
+func fail(_ why: String, _ code: Int32) -> Never { FileHandle.standardError.write(Data("keychain reader: \(why)\n".utf8)); exit(code) }
+var data: CFTypeRef?
+let status = SecItemCopyMatching(query as CFDictionary, &data)
+guard status == errSecSuccess, let bytes = data as? Data else { fail("status \(status)", 1) }
+guard String(decoding: bytes, as: UTF8.self) == expected else { fail("another password", 2) }
+SWIFT
+    g6_keychain_reader="$work_dir/g6-keychain-read"
+    run_bounded "keychain reader build" "${SWIFT_BUILD_TIMEOUT:-300}" swiftc -O "$src" -o "$g6_keychain_reader" </dev/null >/dev/null || rc=$?
+    [ "$rc" -ne 0 ] || run_with_timeout 30 codesign --force -s - "$g6_keychain_reader" </dev/null >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      g6_keychain_reader=
+      result "FAILED: could not build the ad hoc keychain reader"
+      return 1
     fi
-    printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s"\n' "$pw" \
-      | run_with_timeout 15 security -i >/dev/null
-  else
-    security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || del_rc=$?
-    if [ "$del_rc" -ne 0 ] && [ "$del_rc" -ne 44 ]; then
-      return "$del_rc"
-    fi
-    printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s"\n' "$pw" \
-      | security -i >/dev/null
   fi
+  run_with_timeout 15 "$g6_keychain_reader" <"$keychain_pw_file" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    result "FAILED: an ad hoc signed app cannot read the synthetic Safe Storage item without a prompt (reader exit $rc)"
+    return 1
+  fi
+}
+ensure_g6_keychain_pw() {
+  ensure_secrets_dir
+  make_g6_secret "$keychain_pw_file" "synthetic keychain password" || return 1
+  ensure_g6_runner_keychain || return 1
+  local pw del_rc count=0
+  pw=$(cat "$keychain_pw_file")
+  # every item of the name in the search list goes, so the lookup finds this one
+  while [ "$count" -lt 20 ]; do
+    del_rc=0
+    run_with_timeout 15 security delete-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" >/dev/null 2>&1 </dev/null || del_rc=$?
+    [ "$del_rc" -eq 0 ] || break
+    count=$((count + 1))
+  done
+  if [ "$del_rc" -ne 44 ]; then
+    result "FAILED: could not remove an earlier Safe Storage item (security exit $del_rc)"
+    return 1
+  fi
+  # -A: any app may decrypt; the runner keychain adds no partition list
+  printf 'add-generic-password -s "seuoffice Safe Storage" -a "seuoffice Key" -A -w "%s" "%s"\n' "$pw" "$g6_keychain" \
+    | run_with_timeout 15 security -i >/dev/null
+  check_g6_keychain_item
+}
+# Puts the user search list back and removes the runner keychain; called by the
+# exit trap, so it must be safe to call twice.
+cleanup_g6_keychain() {
+  local rc=0 listed
+  [ "$g6_keychain_created" = true ] || return 0
+  if [ "${#g6_keychain_search[@]}" -gt 0 ]; then
+    run_with_timeout 15 security list-keychains -d user -s "${g6_keychain_search[@]}" </dev/null >/dev/null 2>&1 || rc=$?
+  fi
+  run_with_timeout 15 security delete-keychain "$g6_keychain" </dev/null >/dev/null 2>&1 || rc=$?
+  listed=$(run_with_timeout 15 security list-keychains -d user </dev/null 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || grep -qF "$g6_keychain" <<<"$listed" || ! path_absent "$g6_keychain"; then
+    cleanup_failed="${cleanup_failed:+${cleanup_failed}; }runner keychain still present or search list not restored"
+    result "FAILED: runner keychain still present or search list not restored"
+    return 1
+  fi
+  g6_keychain_created=false
 }
 
 make_feed() {
@@ -1019,7 +1157,7 @@ finish_exit() {
   fi
   exit "$rc"
 }
-trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_proxy_tls; cleanup_secrets; cleanup_work; finish_exit "$exit_rc"' EXIT
+trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_g6_keychain; cleanup_proxy_tls; cleanup_secrets; cleanup_work; finish_exit "$exit_rc"' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
@@ -1298,6 +1436,7 @@ result "second update checked $next_version"
 fi
 stop_feed_server
 clear_adhoc_keychain_items || exit 1
+cleanup_g6_keychain || exit 1
 cleanup_proxy_tls || exit 1
 cleanup_secrets || exit 1
 cleanup_work || exit 1
