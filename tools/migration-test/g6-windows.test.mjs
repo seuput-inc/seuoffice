@@ -214,7 +214,7 @@ test('win-desktop.ps1 isolates finally cleanup steps, verifies CA removal, persi
     ...finallyBlock.matchAll(/\n {2}try \{\n([\s\S]*?)\n {2}\} catch \{\n([\s\S]*?)\n {2}\}/g),
   ].map((m) => m[1])
   for (const call of [
-    /RestoreIfeo/,
+    /RestoreStartBlock/,
     /\$held\.Dispose\(\)/,
     /Close-ProcessTrace/,
     /Stop-Process -Id \$script:feed\.Id/,
@@ -535,7 +535,7 @@ test(
     const out = runPs(
       [],
       String.raw`
-function RestoreIfeo { }
+function RestoreStartBlock { }
 function StopApp { }
 function CleanupProxyTls { }
 function Close-ProcessTrace($trace) { }
@@ -1537,4 +1537,53 @@ test('the run traces processes before the installer can start, finds the install
   assert.ok(
     gate > 0 && /Assert-LineageEnded \$tracked\.Lineage/.test(winDesktop.slice(gate, passed)),
   )
+})
+
+// The body of one fault's branch after the installer started.
+function faultBranch(head, next) {
+  const start = winDesktop.indexOf(head)
+  assert.ok(start > 0, head)
+  return winDesktop.slice(start, winDesktop.indexOf(next, start + head.length))
+}
+
+test('win-desktop.ps1 lock-file presses nothing and fails an installer that waits for an answer', () => {
+  // run 46551440580: the posted OK never closed the installer's message box,
+  // which then held the update for 10 minutes
+  assert.doesNotMatch(winDesktop, /PostMessage|SendMessage\(h, 0x0111|\.Answer\(/)
+  const branch = faultBranch('  } elseif ($installer) {', '  RestoreStartBlock\n')
+  assert.match(branch, /\$installerLimit = 180000/)
+  assert.match(
+    branch,
+    /\[MigrationDialogs\]::Find\(\$installer\.Id, 'The installed version stays\.'\)/,
+  )
+  assert.match(
+    winDesktop,
+    /if \(\$noticed\.Count -eq 0\) \{ Fail 'the installer did not say it kept the installed version' \}/,
+  )
+})
+
+test('win-desktop.ps1 block-start denies running the new exe once it is staged and fails when the new version runs anyway', () => {
+  // run 46551440580: with an IFEO debugger in both registry views the
+  // installer still started the new app
+  assert.doesNotMatch(winDesktop, /Image File Execution Options|ifeo/i)
+  const branch = faultBranch(
+    "  } elseif ($Fault -eq 'block-start' -and $installer) {",
+    '  } elseif ($installer) {',
+  )
+  const staged = branch.indexOf('.previous')
+  const closed = branch.indexOf("[IO.File]::Open($newExe, 'Open', 'Read', 'None')")
+  const block = branch.indexOf('Block-Start $newExe')
+  assert.ok(staged > 0 && staged < closed && closed < block, 'block only a staged, closed exe')
+  // ExeVersion may read 0.13 for 0.13.0
+  assert.match(branch, /\(\(ExeVersion\) -replace '\(\\\.0\)\+\$', ''\) -eq \$toShort/)
+  assert.match(branch, /\$script:newVersionRan = \$true/)
+  assert.match(
+    branch,
+    /if \(\$script:newVersionRan\) \{ Fail 'block-start did not block the new SeuOffice\.exe launch' \}/,
+  )
+  const blockFn = winDesktop.slice(
+    winDesktop.indexOf('function Block-Start'),
+    winDesktop.indexOf('function RestoreStartBlock'),
+  )
+  assert.match(blockFn, /'S-1-1-0'\), 'ExecuteFile', 'Deny'\)/)
 })
