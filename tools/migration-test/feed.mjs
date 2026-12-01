@@ -106,7 +106,15 @@ function streamFileResponse({ req, res, filePath, pathname, isHead, rangeHeader,
     res.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
   }
 
-  const stream = isRange ? createReadStream(filePath, { start, end }) : createReadStream(filePath)
+  // Read the (empty) request body to its end. Node destroys an unread request
+  // with its socket when the client closes, so a client that closed right
+  // after it had every byte, before the response's final write completed,
+  // turned a complete transfer into an aborted one.
+  req.resume()
+  // Bounded by the last announced byte, the stream ends as soon as that byte is
+  // read, without one more read to find the end of the file, so res.end()
+  // follows the last chunk before any other I/O is handled.
+  const stream = createReadStream(filePath, { start, end: Math.max(start, end) })
   let bytesSent = 0
   let streamEnded = false
   let aborted = false
