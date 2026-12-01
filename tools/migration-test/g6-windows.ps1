@@ -213,7 +213,6 @@ public static class G6InstallerDialogs {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, StringBuilder l, uint flags, uint ms, out IntPtr result);
   static string Class(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
@@ -224,8 +223,9 @@ public static class G6InstallerDialogs {
     if (SendMessageTimeout(h, 0x000D, (IntPtr)s.Capacity, s, 0x0002, 2000, out copied) == IntPtr.Zero) return "";
     return s.ToString();
   }
-  public static string[] Answer(int pid, string mustContain) {
-    var answered = new List<string>();
+  // what the installer says; nothing is pressed (hooks.nsh asks no one in an update)
+  public static string[] Find(int pid, string mustContain) {
+    var found = new List<string>();
     EnumWindows((h, l) => {
       uint owner;
       GetWindowThreadProcessId(h, out owner);
@@ -236,12 +236,11 @@ public static class G6InstallerDialogs {
         return true;
       }, IntPtr.Zero);
       if (text.ToString().Contains(mustContain)) {
-        answered.Add(Text(h) + ": " + text.ToString().Trim());
-        PostMessage(h, 0x0111, (IntPtr)1, IntPtr.Zero);
+        found.Add(Text(h) + ": " + text.ToString().Trim());
       }
       return true;
     }, IntPtr.Zero);
-    return answered.ToArray();
+    return found.ToArray();
   }
 }
 '@
@@ -488,14 +487,15 @@ try {
         }
         $runOnceExitCode = $restoreExit
       } elseif ($fault -eq 'lock-file') {
-        $answered = @()
-        for ($i = 0; $i -lt 1200 -and -not $installer.HasExited; $i++) {
-          $answered += [G6InstallerDialogs]::Answer($installer.Id, 'stays as it is')
+        # an update that keeps the installed version waits for no answer
+        $noticed = @()
+        for ($i = 0; $i -lt 360 -and -not $installer.HasExited; $i++) {
+          $noticed += [G6InstallerDialogs]::Find($installer.Id, 'The installed version stays.')
           Start-Sleep -Milliseconds 500
         }
         if (!$installer.HasExited) { Stop-Process -Id $installer.Id -Force; throw 'locked-file installer hung' }
         if ($installer.ExitCode -ne 5) { throw "locked-file installer exited $($installer.ExitCode), expected 5" }
-        if ($answered.Count -eq 0) { throw 'locked-file installer did not show the keep-installed message box' }
+        if ($noticed.Count -eq 0) { throw 'locked-file installer did not say it kept the installed version' }
         $installerExitCode = $installer.ExitCode
       } else {
         # Wait until the new version is in place and hooks.nsh has attempted to start it into IFEO,
