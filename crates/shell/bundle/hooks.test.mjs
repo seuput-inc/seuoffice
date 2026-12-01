@@ -1229,9 +1229,14 @@ function preinstallUpdateMode(parameters) {
 // template's CheckIfAppIsRunning (utils.nsh) asks with OK/Cancel only when
 // neither silent nor passive; otherwise it closes the app unasked
 // (RmForceShutdown).
-function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}) {
+function preinstallWithAppOpen(
+  parameters,
+  { silent = false, answers = [], quitsAfterLooks = Infinity } = {},
+) {
   const vars = silent ? onInit(parameters) : installerStart(parameters).vars
-  const app = { open: true }
+  // the app that started the update is still quitting: it is gone once it
+  // has been looked for `quitsAfterLooks` times
+  const app = { open: true, looks: 0 }
   const events = []
   const answer = () => {
     const next = answers.shift()
@@ -1244,6 +1249,8 @@ function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}
       v.$R9 = ''
     },
     SeuOfficeAppRunning: (v) => {
+      app.looks += 1
+      if (app.looks > quitsAfterLooks) app.open = false
       v.$R1 = app.open ? '1' : '0'
     },
     CheckIfAppIsRunning: (v) => {
@@ -1271,7 +1278,7 @@ function preinstallWithAppOpen(parameters, { silent = false, answers = [] } = {}
       return answer()
     },
   })
-  return { ...result, events, appOpen: app.open }
+  return { ...result, events, appOpen: app.open, sleeps: result.sleeps }
 }
 
 // Rust's std::env::args() on Windows (library/std/src/sys/args/windows.rs),
@@ -1419,6 +1426,31 @@ test('hooks.nsh: an update finding the app open asks the person to close it and 
   assert.deepEqual(preinstallWithAppOpen('/S --updated --force-run', { silent: true }).events, [
     'closed unasked',
   ])
+})
+
+test('hooks.nsh: an update waits a while for the app that started it to finish quitting before it asks', () => {
+  const looks = Number(NUMBER_DEFINES.get('SEUOFFICE_CLOSE_WAIT'))
+  for (const parameters of ['--updated --force-run', '--updated /UPDATE --force-run']) {
+    // electron-updater starts the installer and then quits: still closing at
+    // the first look, gone a few looks later, and nobody is asked
+    const quit = preinstallWithAppOpen(parameters, { quitsAfterLooks: 6 })
+    assert.equal(quit.quit, false, parameters)
+    assert.deepEqual(quit.events, [], parameters)
+    assert.deepEqual(quit.sleeps, Array(6).fill(500), parameters)
+
+    // gone on the last look of the wait: still not asked
+    assert.deepEqual(
+      preinstallWithAppOpen(parameters, { quitsAfterLooks: looks - 1 }).events,
+      [],
+      parameters,
+    )
+
+    // still open after the wait (reopened by the person): asked, the wait bounded
+    const open = preinstallWithAppOpen(parameters, { answers: [{ button: 'IDCANCEL' }] })
+    assert.equal(open.errorLevel, 5, parameters)
+    assert.deepEqual(open.events, ['asked: MB_ICONEXCLAMATION|MB_RETRYCANCEL'], parameters)
+    assert.deepEqual(open.sleeps, Array(looks - 1).fill(500), parameters)
+  }
 })
 
 test('hooks.nsh: an update never runs the uninstaller of an installed build of the same version before the folder is set aside', () => {
