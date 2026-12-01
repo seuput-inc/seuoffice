@@ -1887,3 +1887,37 @@ $result | ConvertTo-Json -Compress
     )
   },
 )
+
+test(
+  'AppProcesses reads each image path once and skips processes that exit while it looks',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['AppProcesses', 'ProcessImagePath'],
+      String.raw`
+function InstallDir { 'C:\Users\runner\AppData\Local\Programs\SeuOffice' }
+function Proc([int]$id, [scriptblock]$path) {
+  $p = [pscustomobject]@{ Id = $id }
+  $p | Add-Member ScriptProperty Path $path
+  $p
+}
+$global:exitingReads = 0
+function Get-Process {
+  Proc 1 { 'C:\Users\runner\AppData\Local\Programs\SeuOffice\SeuOffice.exe' }
+  # exits between the first and the second read of Path
+  Proc 2 { $global:exitingReads++; if ($global:exitingReads -eq 1) { 'C:\Users\runner\AppData\Local\Programs\SeuOffice\SeuOffice.exe' } else { $null } }
+  # already gone: reading its image fails
+  Proc 3 { throw [System.InvalidOperationException]::new('No process is associated with this object.') }
+  Proc 4 { $null }
+  Proc 5 { 'C:\Windows\explorer.exe' }
+  Proc 6 { 'c:\users\runner\appdata\local\programs\seuoffice\resources\helper.exe' }
+}
+@{ ids = @(AppProcesses | ForEach-Object { $_.Id }); exitingReads = $global:exitingReads } | ConvertTo-Json -Compress
+`,
+    )
+    // a process seen running from the install folder still counts; one whose
+    // image cannot be read is not the app's
+    assert.deepEqual(out.ids, [1, 2, 6])
+    assert.equal(out.exitingReads, 1)
+  },
+)
