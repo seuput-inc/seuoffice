@@ -239,16 +239,35 @@ function findStep(steps, name) {
   return steps.find((step) => step?.step === name)
 }
 
+function stepIndexes(steps, name) {
+  return steps.flatMap((step, index) => (step?.step === name ? [index] : []))
+}
+
+// An absolute Windows path, lower-cased with backslashes and no trailing
+// separator, or '' when the value is not one.
+function normalizeWinPath(value) {
+  const raw = typeof value === 'string' ? value.trim().replace(/\//g, '\\') : ''
+  return /^[a-z]:\\/i.test(raw) ? raw.replace(/\\+$/, '').toLowerCase() : ''
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 /**
  * Verify measured Windows migration and rollback fault evidence inside a
  * `win-desktop.ps1` result object. Fails closed on missing step payloads,
- * unverified rollback versions/Uninstall keys, unregistered RunOnce, wrong
- * block-start exit code or failed auto-restart, or missing real HTTP server
- * `.blockmap` request proof.
+ * cleanup errors, an installer other than the channel's candidate installer,
+ * unverified rollback versions/Uninstall keys, unregistered RunOnce, a
+ * block-start without the execution deny on the staged candidate exe of the
+ * install folder (or with retired IFEO evidence), wrong block-start exit code
+ * or failed auto-restart, a lock-file run someone answered or that did not say
+ * the installed version stays, or missing real HTTP server `.blockmap` request
+ * proof.
  */
 export function validateWinResultEvidence(
   result,
-  { origin, version, nextVersion, fault, context },
+  { origin, channel, version, nextVersion, fault, context },
 ) {
   const originMatch = ORIGIN_TAG_RE.exec(origin || '')
   if (!originMatch) {
@@ -259,6 +278,17 @@ export function validateWinResultEvidence(
     throw new Error(`missing Windows steps ${context}`)
   }
   const steps = result.steps
+  if (
+    result.cleanupErrors !== undefined &&
+    !(Array.isArray(result.cleanupErrors) && result.cleanupErrors.length === 0)
+  ) {
+    throw new Error(`Windows run reported cleanup errors in ${context}`)
+  }
+  if (!REQUIRED_CHANNELS.includes(channel) || result.channel !== channel) {
+    throw new Error(
+      `Windows result channel ${String(result.channel)} does not match ${String(channel)} in ${context}`,
+    )
+  }
 
   const profileStep = findStep(steps, 'profile')
   if (profileStep?.data?.initiallyAbsent !== true) {
@@ -271,6 +301,17 @@ export function validateWinResultEvidence(
   if (!findStep(steps, 'seeded') || !findStep(steps, 'installer-started')) {
     throw new Error(`missing seed or installer-started step ${context}`)
   }
+  const installerPath = normalizeWinPath(findStep(steps, 'installer-started')?.data?.path)
+  const installerName = `seuoffice-setup-${version}${channel === 'stable' ? '-stable' : ''}.exe`
+  if (
+    stepIndexes(steps, 'installer-started').length !== 1 ||
+    !new RegExp(`-updater\\\\pending\\\\${escapeRegExp(installerName)}$`).test(installerPath)
+  ) {
+    throw new Error(
+      `installer-started is not the ${channel} candidate update installer ${installerName} in ${context} (path=${String(findStep(steps, 'installer-started')?.data?.path)})`,
+    )
+  }
+  const installedDir = normalizeWinPath(installedStep.data.dir)
 
   const expectedAfterVersion = fault === 'none' ? version : originVersion
   const afterInstall = findStep(steps, 'after-install')
@@ -333,42 +374,37 @@ export function validateWinResultEvidence(
   }
 
   if (fault === 'block-start') {
-    const installerStarted = findStep(steps, 'installer-started')?.data
-    const ifeoBlocked = findStep(steps, 'ifeo-blocked')?.data
-    const rawInstalledDir =
-      typeof installedStep?.data?.dir === 'string' ? installedStep.data.dir.trim() : ''
-    const installedDir = /^[a-z]:[\\/]/i.test(rawInstalledDir)
-      ? rawInstalledDir.replace(/[\\/]+$/, '').toLowerCase()
-      : ''
-    const rawTarget = typeof ifeoBlocked?.target === 'string' ? ifeoBlocked.target.trim() : ''
-    const normalizedTarget = rawTarget.replace(/\//g, '\\').toLowerCase()
-    const expectedTarget = installedDir ? `${installedDir.replace(/\//g, '\\')}\\seuoffice.exe` : ''
-    const targetMatches = Boolean(expectedTarget) && normalizedTarget === expectedTarget
-    const startedAttempt =
-      typeof installerStarted?.attempt === 'string' ? installerStarted.attempt.trim() : ''
-    const attemptPrefix = `hop1-${version}-`
-    const attemptMatches =
-      startedAttempt.startsWith(attemptPrefix) &&
-      startedAttempt.length > attemptPrefix.length &&
-      ifeoBlocked?.attempt === startedAttempt
-    const hasUpdatedArg =
-      Array.isArray(ifeoBlocked?.args) &&
-      ifeoBlocked.args.includes('--updated') &&
-      !ifeoBlocked.args.some((arg) => typeof arg === 'string' && /^--type=/i.test(arg))
+    // win-desktop.ps1 denies running the staged candidate SeuOffice.exe in
+    // the install folder while the installer runs, so its launch fails and
+    // hooks.nsh must roll back. The retired IFEO debugger never stopped that
+    // launch (run 46551440580), so its evidence proves nothing.
+    if (findStep(steps, 'ifeo-blocked')) {
+      throw new Error(`retired IFEO block-start evidence is not accepted in ${context}`)
+    }
+    const blockedIndexes = stepIndexes(steps, 'start-blocked')
+    const blockedIndex = blockedIndexes.length === 1 ? blockedIndexes[0] : -1
+    const blocked = steps[blockedIndex]?.data
+    const startedIndex = steps.findIndex((step) => step?.step === 'installer-started')
+    const endedIndexes = stepIndexes(steps, 'installer-ended')
+    const endedIndex = endedIndexes.length === 1 ? endedIndexes[0] : -1
+    const afterIndex = steps.indexOf(afterInstall)
+    const expectedExe = installedDir ? `${installedDir}\\seuoffice.exe` : ''
     if (
-      !ifeoBlocked ||
-      ifeoBlocked.intercepted !== true ||
-      !installedDir ||
-      !targetMatches ||
-      ifeoBlocked.expectedVersion !== version ||
-      !attemptMatches ||
-      !hasUpdatedArg
+      !blocked ||
+      !expectedExe ||
+      normalizeWinPath(blocked.path) !== expectedExe ||
+      blocked.version !== version ||
+      typeof blocked.seconds !== 'number' ||
+      !Number.isFinite(blocked.seconds) ||
+      blocked.seconds < 0 ||
+      !(startedIndex < blockedIndex && blockedIndex < endedIndex && endedIndex < afterIndex) ||
+      normalizeWinPath(afterInstall?.data?.installDir) !== installedDir
     ) {
       throw new Error(
-        `missing or mismatched direct IFEO blocker interception evidence in ${context} (installedDir=${String(installedStep?.data?.dir)}, target=${String(ifeoBlocked?.target)}, expectedVersion=${String(ifeoBlocked?.expectedVersion)}, startedAttempt=${String(installerStarted?.attempt)}, attempt=${String(ifeoBlocked?.attempt)})`,
+        `missing or mismatched staged candidate exe execution-deny block-start evidence in ${context} (installedDir=${String(installedStep?.data?.dir)}, path=${String(blocked?.path)}, version=${String(blocked?.version)}, afterInstallDir=${String(afterInstall?.data?.installDir)})`,
       )
     }
-    const ended = findStep(steps, 'installer-ended')
+    const ended = steps[endedIndex]
     if (ended?.data?.exit !== 3) {
       throw new Error(
         `block-start rollback requires installer exit code 3 in ${context}, got ${String(ended?.data?.exit)}`,
@@ -376,6 +412,7 @@ export function validateWinResultEvidence(
     }
     if (
       afterInstall?.data?.autoRestarted !== true ||
+      afterInstall?.data?.appStartedByInstaller !== true ||
       afterInstall?.data?.previousAppRestored !== true ||
       afterInstall?.data?.uninstallKeyRestored !== true
     ) {
@@ -386,16 +423,29 @@ export function validateWinResultEvidence(
 
   if (fault === 'lock-file') {
     const held = findStep(steps, 'file-held')
-    if (typeof held?.data?.path !== 'string' || !held.data.path) {
-      throw new Error(`missing file-held evidence in ${context}`)
+    if (!installedDir || !normalizeWinPath(held?.data?.path).startsWith(`${installedDir}\\`)) {
+      throw new Error(
+        `missing file-held evidence inside the install folder in ${context} (path=${String(held?.data?.path)})`,
+      )
     }
+    // hooks.nsh asks no one in an update: the installer must end with exit 5
+    // on its own and say on its progress page that the installed version
+    // stays, with nothing answered.
     const ended = findStep(steps, 'installer-ended')
+    const noticed = ended?.data?.noticed
+    const answered = ended?.data?.answered
     if (
       ended?.data?.exit !== 5 ||
-      !Array.isArray(ended?.data?.answered) ||
-      ended.data.answered.length === 0
+      !Array.isArray(noticed) ||
+      noticed.length === 0 ||
+      !noticed.every(
+        (text) => typeof text === 'string' && text.includes('The installed version stays.'),
+      ) ||
+      (answered !== undefined && !(Array.isArray(answered) && answered.length === 0))
     ) {
-      throw new Error(`missing lock-file exit 5 / dialog evidence in ${context}`)
+      throw new Error(
+        `missing lock-file exit 5 / unanswered installed-version-stays notice evidence in ${context}`,
+      )
     }
     if (
       afterInstall?.data?.appStartedByInstaller !== true ||
@@ -589,6 +639,7 @@ export async function validateMigrationReceipt({
         } else {
           validateWinResultEvidence(result, {
             origin,
+            channel,
             version,
             nextVersion: next.version,
             fault,
