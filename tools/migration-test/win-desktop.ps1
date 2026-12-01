@@ -1143,6 +1143,15 @@ function UiScrollIntoView($control) {
   }
   $pattern.ScrollIntoView()
 }
+# A control on screen, or $null after scrolling one that is out of the
+# window into view; the next poll reads it again on screen.
+function UiOnScreen($process, [string[]]$names, $type) {
+  $control = UiControl $process $names $type
+  if ($control) { return $control }
+  $hidden = UiControl $process $names $type -Offscreen
+  if ($hidden) { UiScrollIntoView $hidden; Start-Sleep -Milliseconds 300 }
+  return $null
+}
 function UiDialogAction($process, [string]$version, [string[]]$labels) {
   $button = [System.Windows.Automation.ControlType]::Button
   $dialog = UiControl $process @('Software Update', '소프트웨어 업데이트') ([System.Windows.Automation.ControlType]::Window)
@@ -1163,22 +1172,16 @@ function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, 
       $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
       if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $null }
     }
-    $rowNames = @("Select $docLeaf", "$docLeaf 선택")
-    $checkBox = [System.Windows.Automation.ControlType]::CheckBox
-    $row = UiControl $process $rowNames $checkBox
-    if ($row) { return $row }
     # Home lists Recent below Quick start: on a small screen the row is there
-    # but scrolled out of the window; scroll it in and read it again on screen
-    $below = UiControl $process $rowNames $checkBox -Offscreen
-    if ($below) { UiScrollIntoView $below; Start-Sleep -Milliseconds 300 }
-    return $null
+    # but scrolled out of the window
+    return (UiOnScreen $process @("Select $docLeaf", "$docLeaf 선택") ([System.Windows.Automation.ControlType]::CheckBox))
   }
-  $settingsBtn = UiWaitFor 'Settings button' 30 { UiControl $process @('Settings', '설정') $button }
+  $settingsBtn = UiWaitFor 'Settings button' 30 -process $process -read { UiOnScreen $process @('Settings', '설정') $button }
   UiPress $settingsBtn
-  $aboutBtn = UiWaitFor 'About tab' 30 { UiControl $process @('About', '정보') $button }
+  $aboutBtn = UiWaitFor 'About tab' 30 -process $process -read { UiOnScreen $process @('About', '정보') $button }
   UiPress $aboutBtn
-  $null = UiWaitFor "Settings > About version $expectedVersion" 30 {
-    UiControl $process @($expectedVersion, "$expectedVersion · Beta", "$expectedVersion · 베타") $null
+  $null = UiWaitFor "Settings > About version $expectedVersion" 30 -process $process -read {
+    UiOnScreen $process @($expectedVersion, "$expectedVersion · Beta", "$expectedVersion · 베타") $null
   }
   $cancelBtn = UiControl $process @('Cancel', '취소') $button
   if ($cancelBtn) { UiPress $cancelBtn }
