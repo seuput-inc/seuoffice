@@ -607,9 +607,11 @@ func until(_ seconds: Double, _ reason: String, code: Int32 = 1, _ body: () -> B
 }
 let button: Set<String> = ["AXButton"]
 let text: Set<String> = ["AXStaticText", "AXHeading"]
+// WebKit maps a button with aria-haspopup (Home's Settings) to AXPopUpButton
+let control: Set<String> = ["AXButton", "AXPopUpButton"]
 func click(_ labels: [String]) {
     until(30, labels[0]) {
-        guard let node = named(windows(), button, labels) else { return false }
+        guard let node = named(windows(), control, labels) else { return false }
         press(node, labels[0]); return true
     }
 }
