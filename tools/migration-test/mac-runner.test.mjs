@@ -19,6 +19,18 @@ function extractFunction(source, name) {
 // The root-side script privileged steps run under sudo (a variable, not a function).
 const boundedGroupSh = macRunner.match(/^bounded_group_sh='[\s\S]*?^'$/m)?.[0] ?? ''
 
+// A sudo that runs the command as is, except that the privileged step's
+// /bin/sh runs as bash in POSIX mode, which is what /bin/sh is on macOS. Its
+// job control (set -m) gives the bounded command and its watcher process
+// groups of their own. Debian's /bin/sh (dash) turns job control off without
+// a terminal, so on Linux runners the watcher was never killed early and
+// every privileged step waited out its whole inner deadline.
+const sudoPassthroughStub = `#!/bin/sh
+[ "$1" = "-n" ] && shift
+[ "$1" = /bin/sh ] && { shift; exec /bin/bash --posix "$@"; }
+exec "$@"
+`
+
 test('mac-runner.sh clears ad-hoc Safe Storage keychain items after swap relaunches so the next ad-hoc hop never hits SecurityAgent', () => {
   const fn = extractFunction(macRunner, 'clear_adhoc_keychain_items')
   assert.match(fn, /seuoffice Safe Storage/)
@@ -618,13 +630,7 @@ exit 0
   chmodSync(secResidue, 0o755)
 
   const sudoOk = join(binDir, 'sudo')
-  writeFileSync(
-    sudoOk,
-    `#!/bin/sh
-if [ "$1" = "-n" ]; then shift; fi
-exec "$@"
-`,
-  )
+  writeFileSync(sudoOk, sudoPassthroughStub)
   chmodSync(sudoOk, 0o755)
 
   // Keychain cleanup must fail non-zero and not mark adhoc_keychain_cleared=true.
@@ -933,13 +939,7 @@ test('P1-b: a timed-out privileged CA cleanup leaves no process of its tree runn
   const grandchildPid = join(root, 'grandchild.pid')
   mkdirSync(binDir)
   writeFileSync(caFile, 'dummy-ca\n')
-  writeStub(
-    join(binDir, 'sudo'),
-    `#!/bin/sh
-if [ "$1" = "-n" ]; then shift; fi
-exec "$@"
-`,
-  )
+  writeStub(join(binDir, 'sudo'), sudoPassthroughStub)
   writeStub(
     join(binDir, 'security'),
     `#!/bin/sh
@@ -1820,7 +1820,7 @@ test('the temporary proxy CA is removed by deleting its certificate as root, nev
   const calls = join(root, 'calls.log')
   mkdirSync(binDir)
   writeFileSync(caFile, 'dummy-ca\n')
-  writeStub(join(binDir, 'sudo'), '#!/bin/sh\n[ "$1" = "-n" ] && shift\nexec "$@"\n')
+  writeStub(join(binDir, 'sudo'), sudoPassthroughStub)
   writeStub(
     join(binDir, 'security'),
     `#!/bin/sh
@@ -1856,7 +1856,7 @@ proxy_ca_cn="SeuOffice Migration Runner CA"
 proxy_ca_sha1="${sha}"
 proxy_ca_installed=true
 cleanup_failed=
-CLEANUP_PROXY_TLS_TIMEOUT=8
+CLEANUP_PROXY_TLS_TIMEOUT=20
 result() { printf 'RESULT %s\\n' "$1"; }
 ${boundedGroupSh}
 ${fnTimeout}
@@ -1874,7 +1874,9 @@ echo "RC=$rc INSTALLED=$proxy_ca_installed FAILED=$cleanup_failed"
   const ok = run({})
   assert.equal(ok.res.status, 0, ok.res.stderr + ok.res.stdout)
   assert.match(ok.res.stdout, /RC=0 INSTALLED=false FAILED=$/m, ok.res.stdout)
-  assert.ok(ok.elapsedMs < 6000, `cleanup waited on a prompt (${ok.elapsedMs}ms)`)
+  // A step stuck on the prompt lasts until the inner deadline (17s); a slow
+  // runner finishes the whole prompt-free cleanup far below it.
+  assert.ok(ok.elapsedMs < 12000, `cleanup waited on a prompt (${ok.elapsedMs}ms)`)
   assert.doesNotMatch(ok.calls, /remove-trusted-cert/)
 
   const kept = run({ DELETE_FAILS: '1' })
