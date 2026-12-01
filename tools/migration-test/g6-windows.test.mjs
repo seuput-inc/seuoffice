@@ -1686,3 +1686,204 @@ test('win-desktop.ps1 block-start denies running the new exe once it is staged a
   )
   assert.match(blockFn, /'S-1-1-0'\), 'ExecuteFile', 'Deny'\)/)
 })
+
+test(
+  'the installed version reads exactly: only the fourth ".0" a Windows version adds is dropped, never a release patch 0 (run 46547640609)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['ReleaseVersion', 'ExeVersion', 'UninstallKeyMatches'],
+      String.raw`
+function Exe { 'C:\SeuOffice\SeuOffice.exe' }
+function Test-Path { $true }
+function Get-Item { [pscustomobject]@{ VersionInfo = [pscustomobject]@{ ProductVersion = $script:product } } }
+function Get-ChildItem { [pscustomobject]@{ PSPath = 'key'; PSChildName = 'SeuOffice' } }
+function Get-ItemProperty { [pscustomobject]@{ DisplayName = 'SeuOffice'; DisplayVersion = $script:display } }
+$exe = [ordered]@{}
+# Tauri writes the release version itself, Electron the release plus ".0"
+foreach ($v in @('0.13.0', '0.13.1', '0.12.61.0', '0.12.0.0', '0.13.0.1')) { $script:product = $v; $exe[$v] = ExeVersion }
+$key = [ordered]@{}
+foreach ($v in @('0.13.0', '0.12.61', '0.12.61.0')) {
+  $script:display = $v
+  $key[$v] = [ordered]@{ exact = (UninstallKeyMatches ($v -replace '^(\d+\.\d+\.\d+)\.0$', '$1')); short = (UninstallKeyMatches '0.13'); other = (UninstallKeyMatches '0.12.6') }
+}
+@{ exe = $exe; key = $key } | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.exe, {
+      '0.13.0': '0.13.0',
+      '0.13.1': '0.13.1',
+      '0.12.61.0': '0.12.61',
+      '0.12.0.0': '0.12.0',
+      '0.13.0.1': '0.13.0.1',
+    })
+    for (const [display, matches] of Object.entries(out.key)) {
+      assert.deepEqual(matches, { exact: true, short: false, other: false }, display)
+    }
+  },
+)
+
+test(
+  'a press clicks through Invoke, or through Expand on a collapsed popup button WebView2 gives no Invoke, and never re-presses an expanded one (run 46559823181)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['UiPress'],
+      String.raw`
+# Stand-ins for the UI Automation types the function names; the real ones
+# load only on Windows.
+Add-Type -TypeDefinition @'
+using System.Collections.Generic;
+namespace System.Windows.Automation {
+  public enum ExpandCollapseState { Collapsed, Expanded, PartiallyExpanded, LeafNode }
+  public class AutomationPattern { public string Id; public AutomationPattern(string id) { Id = id; } }
+  public class InvokePattern {
+    public static readonly AutomationPattern Pattern = new AutomationPattern("Invoke");
+    public List<string> Log;
+    public void Invoke() { Log.Add("Invoke"); }
+  }
+  public struct ExpandCollapseInfo { public ExpandCollapseState ExpandCollapseState; }
+  public class ExpandCollapsePattern {
+    public static readonly AutomationPattern Pattern = new AutomationPattern("ExpandCollapse");
+    public List<string> Log;
+    public ExpandCollapseInfo Current;
+    public void Expand() { Log.Add("Expand"); }
+  }
+}
+public class FakeNodeInfo { public string Name; }
+public class FakeNode {
+  public FakeNodeInfo Current = new FakeNodeInfo { Name = "Settings" };
+  public List<string> Log = new List<string>();
+  public bool Invoke;
+  public System.Windows.Automation.ExpandCollapseState? Expand;
+  public bool TryGetCurrentPattern(System.Windows.Automation.AutomationPattern p, out object pattern) {
+    pattern = null;
+    if (p.Id == "Invoke" && Invoke) pattern = new System.Windows.Automation.InvokePattern { Log = Log };
+    if (p.Id == "ExpandCollapse" && Expand.HasValue) {
+      var e = new System.Windows.Automation.ExpandCollapsePattern { Log = Log };
+      e.Current.ExpandCollapseState = Expand.Value;
+      pattern = e;
+    }
+    return pattern != null;
+  }
+}
+'@
+$cases = [ordered]@{
+  button = [FakeNode]@{ Invoke = $true }
+  both = [FakeNode]@{ Invoke = $true; Expand = 'Collapsed' }
+  popupClosed = [FakeNode]@{ Expand = 'Collapsed' }
+  popupOpen = [FakeNode]@{ Expand = 'Expanded' }
+  neither = [FakeNode]@{}
+}
+$result = [ordered]@{}
+foreach ($name in $cases.Keys) {
+  $node = $cases[$name]
+  try { UiPress $node; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$name] = [ordered]@{ outcome = $outcome; log = @($node.Log) }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.button, { outcome: 'ok', log: ['Invoke'] })
+    assert.deepEqual(out.both, { outcome: 'ok', log: ['Invoke'] })
+    assert.deepEqual(out.popupClosed, { outcome: 'ok', log: ['Expand'] })
+    assert.deepEqual(out.popupOpen.log, [])
+    assert.match(out.popupOpen.outcome, /^FAIL: .*Expanded, not collapsed.*: Settings$/)
+    assert.deepEqual(out.neither.log, [])
+    assert.match(out.neither.outcome, /^FAIL: .*neither Invoke nor ExpandCollapse: Settings$/)
+  },
+)
+
+test(
+  'the second update dismisses a start prompt and takes the update window the app opened itself, or else asks through the menu (run 46563961309)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['UiWaitFor', 'UiDismissStartPrompt', 'UiDialogAction', 'UiTriggerSecondUpdate'],
+      String.raw`
+Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @'
+namespace System.Windows.Automation {
+  public class ControlType {
+    public static readonly ControlType Button = new ControlType(), Window = new ControlType(), MenuItem = new ControlType();
+  }
+}
+'@
+function Add-Type {}
+function Start-Sleep {}
+function UiSeen { @($script:shown) }
+# A scripted app: what is on screen, and what each press brings up. A start
+# prompt is modal, so nothing behind it can be read while it is up.
+function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$Offscreen) {
+  foreach ($name in $names) {
+    if ($script:shown -contains 'Skip' -and $name -ne 'Skip') { continue }
+    if ($script:shown -contains $name) { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = $name } } }
+  }
+}
+function UiPress($control) {
+  $name = $control.Current.Name
+  $script:pressed.Add($name)
+  $script:shown = @($script:shown | Where-Object { $_ -ne $name }) + @($script:opens[$name])
+}
+$offer = @('Software Update', 'v0.13.1', 'Update Now')
+$result = [ordered]@{}
+$cases = [ordered]@{
+  # the app's own check opened the window while the first-run guide was up
+  appOffered = @{ shown = @('Skip', 'Menu'); opens = @{ Skip = $offer; 'Update Now' = @('Restart & Install') } }
+  menu = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…' = $offer; 'Update Now' = @('Restart & Install') } }
+}
+foreach ($name in $cases.Keys) {
+  $script:shown = $cases[$name].shown
+  $script:opens = $cases[$name].opens
+  $script:pressed = [System.Collections.Generic.List[string]]::new()
+  try { UiTriggerSecondUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed) }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`,
+    )
+    assert.deepEqual(out.appOffered, {
+      outcome: 'ok',
+      pressed: ['Skip', 'Update Now', 'Restart & Install'],
+    })
+    assert.deepEqual(out.menu, {
+      outcome: 'ok',
+      pressed: ['Menu', 'Check for Updates…', 'Update Now', 'Restart & Install'],
+    })
+  },
+)
+
+test(
+  "the app's own update ends the run on the installer's still-open box and leaves the run alone without one (run 46567035658)",
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['Assert-NoStillOpenBox'],
+      String.raw`
+Add-Type -TypeDefinition @'
+public static class MigrationDialogs {
+  public static int BoxPid;
+  public static string[] Find(int pid, string mustContain) {
+    return pid == BoxPid && mustContain == "is still open" ? new[] { "SeuOffice Setup: SeuOffice is still open." } : new string[0];
+  }
+}
+'@
+function Get-LineageSurvivors($lineage) { @{ Survivors = @([pscustomobject]@{ Id = 10 }, [pscustomobject]@{ Id = 20 }) } }
+function Stop-InstallerLineageStatus($lineage) { $script:stopped++; 'installer processes killed: 20 (SeuOffice-Setup-0.13.1.exe)' }
+$result = [ordered]@{}
+foreach ($case in @(@{ name = 'none'; pid = 0 }, @{ name = 'box'; pid = 20 })) {
+  [MigrationDialogs]::BoxPid = $case.pid
+  $script:stopped = 0
+  try { Assert-NoStillOpenBox @{}; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$case.name] = [ordered]@{ outcome = $outcome; stopped = $script:stopped }
+}
+$result | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out.none, { outcome: 'ok', stopped: 0 })
+    assert.equal(out.box.stopped, 1)
+    assert.match(
+      out.box.outcome,
+      /^FAIL: the installer of the app's own update asks to close the app: SeuOffice Setup: SeuOffice is still open\. \(installer processes killed: 20 /,
+    )
+  },
+)

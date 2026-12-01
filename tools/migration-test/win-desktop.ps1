@@ -111,19 +111,22 @@ function InstallDir {
   }
   Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
 }
+function ReleaseVersion([string]$windowsVersion) {
+  # Electron stamps x.y.z.0 and Tauri x.y.z; only that fourth 0 goes, so 0.13.0 stays 0.13.0
+  $windowsVersion -replace '^(\d+\.\d+\.\d+)\.0$', '$1'
+}
 function UninstallKeyMatches([string]$expectedVersion) {
   $entries = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
     Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -like 'SeuOffice*' })
   if ($entries.Count -ne 1) { return $false }
   $props = Get-ItemProperty $entries[0].PSPath -ErrorAction SilentlyContinue
-  if (-not $props -or ($props.DisplayVersion -replace '\.0$', '') -ne $expectedVersion) { return $false }
+  if (-not $props -or (ReleaseVersion $props.DisplayVersion) -ne $expectedVersion) { return $false }
   return $true
 }
 function Exe { Join-Path (InstallDir) 'SeuOffice.exe' }
 function ExeVersion {
   $exe = Exe
-  # the exe carries x.y.z.0; the release and the app call it x.y.z
-  if (Test-Path $exe) { (Get-Item $exe).VersionInfo.ProductVersion -replace '\.0$', '' } else { $null }
+  if (Test-Path $exe) { ReleaseVersion (Get-Item $exe).VersionInfo.ProductVersion } else { $null }
 }
 function AppProcesses {
   $dir = InstallDir
@@ -772,6 +775,19 @@ function Assert-LineageEnded($lineage, [int]$timeoutMs, [string]$label, [string[
   }
 }
 
+# hooks.nsh asks to close an app that is still open and waits for a click.
+# Nothing here answers it: a box shown by any process the app started (the
+# installer of its own update) ends the run with its text (a product failure).
+function Assert-NoStillOpenBox($lineage) {
+  foreach ($survivor in @((Get-LineageSurvivors $lineage).Survivors)) {
+    $box = @([MigrationDialogs]::Find([int]$survivor.Id, 'is still open'))
+    if ($box.Count -gt 0) {
+      $killed = Stop-InstallerLineageStatus $lineage
+      Fail "the installer of the app's own update asks to close the app: $($box -join ' | ') ($killed)"
+    }
+  }
+}
+
 # Wait for the update installer with a deadline, polling so the caller can
 # answer its dialogs from -OnTick. Every poll reads the new trace records;
 # completeness comes from the records, not from the poll interval. On timeout
@@ -782,8 +798,11 @@ function Wait-InstallerExit($lineage, [int]$timeoutMs, [string]$label, [scriptbl
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
   while (-not $installer.HasExited) {
     if ($clock.ElapsedMilliseconds -ge $timeoutMs) {
+      # what the installer shows while it waits: a box nobody answered names the hang
+      $windows = if ('MigrationDialogs' -as [type]) { @([MigrationDialogs]::Describe($installer.Id)) } else { @() }
       $killed = Stop-InstallerLineageStatus $lineage
-      Fail "$label did not end within ${timeoutMs}ms ($killed)"
+      $shown = if ($windows.Count -gt 0) { "; showing: $($windows -join ' | ')" } else { '' }
+      Fail "$label did not end within ${timeoutMs}ms ($killed)$shown"
     }
     if ($OnTick) { & $OnTick }
     $null = $installer.WaitForExit(500)
@@ -1062,16 +1081,47 @@ function ReadDpapiKeyHex([string]$profilePath) {
   $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
   return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
 }
-function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read) {
+function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read, $process = $null) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   do {
     $value = & $read
     if ($value) { return $value }
     Start-Sleep -Milliseconds 500
   } while ($clock.Elapsed.TotalSeconds -lt $seconds)
-  Fail "Windows UI Automation timed out waiting for $what after ${seconds}s"
+  $seen = ''
+  if ($null -ne $process) {
+    $seen = "; seen: $(@(UiSeen $process) -join ' | ')"
+  }
+  Fail "Windows UI Automation timed out waiting for $what after ${seconds}s$seen"
 }
-function UiControl($process, [string[]]$names, $type, $parent = $null) {
+# What UI Automation shows of the app when an expected control never came:
+# every SeuOffice top-level window (any process, so a window of another
+# instance shows up too) and the named controls under the app's own windows.
+function UiSeen($process, [int]$limit = 120) {
+  $seen = [System.Collections.Generic.List[string]]::new()
+  try {
+    $auto = [System.Windows.Automation.AutomationElement]
+    $apps = @{}
+    Get-Process -Name SeuOffice -ErrorAction SilentlyContinue | ForEach-Object { $apps[[int]$_.Id] = $true }
+    foreach ($top in $auto::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) {
+      try { $state = $top.Current } catch { continue }
+      if (-not $apps.ContainsKey([int]$state.ProcessId)) { continue }
+      $seen.Add("window pid $($state.ProcessId)$(if ($state.ProcessId -eq $process.Id) { ' (started)' }) [$($state.ClassName)] '$($state.Name)' offscreen=$($state.IsOffscreen)")
+      if ($state.ProcessId -ne $process.Id) { continue }
+      foreach ($node in $top.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)) {
+        if ($seen.Count -ge $limit) { break }
+        try { $n = $node.Current } catch { continue }
+        if ($n.Name) { $seen.Add("$($n.ControlType.ProgrammaticName -replace '^ControlType\.', '') '$($n.Name)'$(if ($n.IsOffscreen) { ' offscreen' })") }
+      }
+    }
+    if ($seen.Count -eq 0) { $seen.Add("no SeuOffice window (started pid $($process.Id), exited=$($process.HasExited))") }
+  } catch {
+    $seen.Add("UI Automation read failed: $($_.Exception.Message)")
+  }
+  return $seen.ToArray()
+}
+# A control on screen; -Offscreen also finds one scrolled out of the window.
+function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$Offscreen) {
   if ($process.HasExited) { Fail 'the installed app exited while reading its UI' }
   $roots = if ($null -ne $parent) { @($parent) } else {
     $owner = [System.Windows.Automation.PropertyCondition]::new(
@@ -1087,18 +1137,47 @@ function UiControl($process, [string[]]$names, $type, $parent = $null) {
       foreach ($node in $nodes) {
         try {
           $state = $node.Current
-          if (-not $state.IsOffscreen -and $state.IsEnabled -and (-not $type -or $state.ControlType -eq $type)) { return $node }
+          if (($Offscreen -or -not $state.IsOffscreen) -and $state.IsEnabled -and (-not $type -or $state.ControlType -eq $type)) { return $node }
         } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
       }
     }
   }
 }
+# Presses a control as a click would. WebView2 (Chromium) gives a button that
+# opens a popup (aria-haspopup, aria-expanded: Home's Settings entry)
+# ExpandCollapse instead of Invoke; Expand runs its default action. An already
+# expanded control is not pressed again, which would close what it opened.
 function UiPress($control) {
   $pattern = $null
-  if (-not $control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-    Fail "Windows UI Automation control does not support Invoke: $($control.Current.Name)"
+  if ($control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    $pattern.Invoke()
+    return
   }
-  $pattern.Invoke()
+  if ($control.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+    $state = $pattern.Current.ExpandCollapseState
+    if ($state -ne [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+      Fail "Windows UI Automation control is $state, not collapsed, so it was not pressed: $($control.Current.Name)"
+    }
+    $pattern.Expand()
+    return
+  }
+  Fail "Windows UI Automation control supports neither Invoke nor ExpandCollapse: $($control.Current.Name)"
+}
+function UiScrollIntoView($control) {
+  $pattern = $null
+  if (-not $control.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$pattern)) {
+    Fail "Windows UI Automation control does not support ScrollItem: $($control.Current.Name)"
+  }
+  $pattern.ScrollIntoView()
+}
+# A control on screen, or $null after scrolling one that is out of the
+# window into view; the next poll reads it again on screen.
+function UiOnScreen($process, [string[]]$names, $type) {
+  $control = UiControl $process $names $type
+  if ($control) { return $control }
+  $hidden = UiControl $process $names $type -Offscreen
+  if ($hidden) { UiScrollIntoView $hidden; Start-Sleep -Milliseconds 300 }
+  return $null
 }
 function UiDialogAction($process, [string]$version, [string[]]$labels) {
   $button = [System.Windows.Automation.ControlType]::Button
@@ -1109,27 +1188,36 @@ function UiDialogAction($process, [string]$version, [string[]]$labels) {
     return (UiControl $process $labels $button $dialog)
   }
 }
+# Dismisses what the app may show over Home when it starts, the first-run
+# guide (Skip) or the recovery prompt (Decide later), and says whether it did.
+# Both are modal to the page: nothing behind them is in the UI Automation tree
+# until they close.
+function UiDismissStartPrompt($process) {
+  $button = [System.Windows.Automation.ControlType]::Button
+  $skip = UiControl $process @('Skip', '건너뛰기') $button
+  if ($skip) { UiPress $skip; Start-Sleep -Milliseconds 300; return $true }
+  $recovery = UiControl $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
+  if ($recovery) {
+    $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
+    if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $true }
+  }
+  return $false
+}
 function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, [string]$fixturePath) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
-  $null = UiWaitFor "Recent document row ($docLeaf)" 90 {
-    $skip = UiControl $process @('Skip', '건너뛰기') $button
-    if ($skip) { UiPress $skip; Start-Sleep -Milliseconds 300; return $null }
-    $recovery = UiControl $process @('Documents with unsaved content', '저장하지 않은 내용이 남아 있는 문서') $null
-    if ($recovery) {
-      $later = UiControl $process @('Decide later', '나중에 정하기') $button $recovery
-      if ($later) { UiPress $later; Start-Sleep -Milliseconds 300; return $null }
-    }
-    $row = UiControl $process @("Select $docLeaf", "$docLeaf 선택") ([System.Windows.Automation.ControlType]::CheckBox)
-    if ($row) { return $row }
-    return $null
+  $null = UiWaitFor "Recent document row ($docLeaf)" 90 -process $process -read {
+    if (UiDismissStartPrompt $process) { return $null }
+    # Home lists Recent below Quick start: on a small screen the row is there
+    # but scrolled out of the window
+    return (UiOnScreen $process @("Select $docLeaf", "$docLeaf 선택") ([System.Windows.Automation.ControlType]::CheckBox))
   }
-  $settingsBtn = UiWaitFor 'Settings button' 30 { UiControl $process @('Settings', '설정') $button }
+  $settingsBtn = UiWaitFor 'Settings button' 30 -process $process -read { UiOnScreen $process @('Settings', '설정') $button }
   UiPress $settingsBtn
-  $aboutBtn = UiWaitFor 'About tab' 30 { UiControl $process @('About', '정보') $button }
+  $aboutBtn = UiWaitFor 'About tab' 30 -process $process -read { UiOnScreen $process @('About', '정보') $button }
   UiPress $aboutBtn
-  $null = UiWaitFor "Settings > About version $expectedVersion" 30 {
-    UiControl $process @($expectedVersion, "$expectedVersion · Beta", "$expectedVersion · 베타") $null
+  $null = UiWaitFor "Settings > About version $expectedVersion" 30 -process $process -read {
+    UiOnScreen $process @($expectedVersion, "$expectedVersion · Beta", "$expectedVersion · 베타") $null
   }
   $cancelBtn = UiControl $process @('Cancel', '취소') $button
   if ($cancelBtn) { UiPress $cancelBtn }
@@ -1141,19 +1229,26 @@ function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, 
 function UiTriggerSecondUpdate($process, [string]$targetVersion) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
-  if (-not (UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트'))) {
-    $menu = UiWaitFor 'app menu button' 60 { UiControl $process @('Menu', '메뉴') $button }
-    UiPress $menu
-    $check = UiWaitFor 'Check for Updates menu item' 30 {
+  # The app's own first check, 15 s after start, may offer the update before
+  # the menu is used; a start prompt hides the menu until it is dismissed.
+  $first = UiWaitFor "update dialog offering v$targetVersion or app menu button" 60 -process $process -read {
+    if (UiDismissStartPrompt $process) { return $null }
+    if (UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')) { return @{ offered = $true } }
+    $menu = UiControl $process @('Menu', '메뉴') $button
+    if ($menu) { return @{ menu = $menu } }
+  }
+  if ($first.menu) {
+    UiPress $first.menu
+    $check = UiWaitFor 'Check for Updates menu item' 30 -process $process -read {
       UiControl $process @('Check for Updates…', '업데이트 확인…') ([System.Windows.Automation.ControlType]::MenuItem)
     }
     UiPress $check
   }
-  $download = UiWaitFor "update dialog offering v$targetVersion" 120 {
+  $download = UiWaitFor "update dialog offering v$targetVersion" 120 -process $process -read {
     UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
   }
   UiPress $download
-  $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 {
+  $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 -process $process -read {
     UiDialogAction $process $targetVersion @('Restart & Install', '다시 시작 및 설치')
   }
   UiPress $restart
@@ -1191,6 +1286,29 @@ public static class MigrationDialogs {
     if (SendMessageTimeout(h, 0x000D, (IntPtr)s.Capacity, s, 0x0002, 2000, out copied) == IntPtr.Zero) return "";
     return s.ToString();
   }
+  // every visible top-level window of the process: class, caption and the
+  // text of its static controls and buttons, for a run that waited in vain
+  public static string[] Describe(int pid) {
+    var shown = new List<string>();
+    EnumWindows((h, l) => {
+      uint owner;
+      GetWindowThreadProcessId(h, out owner);
+      if (owner != (uint)pid || !IsWindowVisible(h)) return true;
+      var text = new StringBuilder();
+      EnumChildWindows(h, (c, l2) => {
+        var cls = Class(c);
+        if (cls == "Static" || cls == "Button") {
+          var t = ControlText(c).Trim();
+          if (t.Length > 0) text.Append(cls == "Button" ? "[" + t + "] " : t + " ");
+        }
+        return true;
+      }, IntPtr.Zero);
+      shown.Add(Class(h) + " '" + Text(h) + "': " + text.ToString().Trim());
+      return true;
+    }, IntPtr.Zero);
+    return shown.ToArray();
+  }
+  // the installer's boxes that say mustContain, left as they are
   public static string[] Find(int pid, string mustContain) {
     var found = new List<string>();
     EnumWindows((h, l) => {
@@ -1527,11 +1645,21 @@ try {
     # An update waits up to 90 s for the new app's start mark; 10 min is a
     # hang. One that keeps the installed version waits for no one: it says why
     # on its progress page and ends within a few tries and its notice.
-    $noticeDialogs = $null
     $installerLimit = 600000
-    if ($Fault -eq 'lock-file') {
+    $noticeDialogs = if ($Fault -eq 'lock-file') {
       $installerLimit = 180000
-      $noticeDialogs = { foreach ($text in [MigrationDialogs]::Find($installer.Id, 'The installed version stays.')) { if (-not $noticed.Contains($text)) { $noticed.Add($text) } } }
+      { foreach ($text in [MigrationDialogs]::Find($installer.Id, 'The installed version stays.')) { if (-not $noticed.Contains($text)) { $noticed.Add($text) } } }
+    } else {
+      # hooks.nsh asks to close an app that is still open and waits for a
+      # click; nothing here answers it, so the run ends now with its text
+      # instead of after the deadline (the box is a product failure)
+      {
+        $box = @([MigrationDialogs]::Find($installer.Id, 'is still open'))
+        if ($box.Count -gt 0) {
+          $killed = Stop-InstallerLineageStatus $installerLineage
+          Fail "the installer asks to close the app that started it: $($box -join ' | ') ($killed)"
+        }
+      }
     }
     Wait-InstallerExit $installerLineage $installerLimit 'the installer' $noticeDialogs
     Step 'installer-ended' @{ exit = $installer.ExitCode; noticed = $noticed; seconds = $t.Elapsed.TotalSeconds }
@@ -1619,11 +1747,19 @@ try {
       blockMap = ($blockMapRequests.Count -gt 0)
     }
     Step 'second-update-download' $download
-    for ($i = 0; $i -lt 180 -and (ExeVersion) -ne $NextVersion; $i++) { Start-Sleep 1 }
+    for ($i = 0; $i -lt 180 -and (ExeVersion) -ne $NextVersion; $i++) {
+      Assert-NoStillOpenBox $secondLineage
+      Start-Sleep 1
+    }
     # the installer starts the new app (--force-run): stop that one, not an earlier one
     for ($i = 0; $i -lt 90 -and -not (AppProcesses); $i++) { Start-Sleep 1 }
     Start-Sleep 10
-    if ((ExeVersion) -ne $NextVersion) { Fail "second update installed $(ExeVersion), expected $NextVersion" }
+    if ((ExeVersion) -ne $NextVersion) {
+      # what the app left running and what it shows names a second update that never ran
+      $left = @((Get-LineageSurvivors $secondLineage).Survivors)
+      $windows = @($left | ForEach-Object { [MigrationDialogs]::Describe([int]$_.Id) })
+      Fail "second update installed $(ExeVersion), expected $NextVersion (still running under the app: $(Format-LineageProcesses $left); showing: $($windows -join ' | '))"
+    }
     StopApp
     if ($NoFeedRewrite) {
       $nextProc = StartApp @() -NoCdp
