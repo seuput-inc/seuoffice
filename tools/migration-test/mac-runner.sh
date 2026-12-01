@@ -575,6 +575,16 @@ func named(_ roots: [AXUIElement], _ roles: Set<String>, _ names: [String]) -> A
         }
     }
 }
+// WebKit exposes a role="button" row as one AXButton named after all its
+// content (the row checkbox's "Select <name>" first) and hides its children
+func row(_ roots: [AXUIElement], _ prefixes: [String]) -> AXUIElement? {
+    find(roots, ["AXButton"]) { node, _ in
+        ["AXTitle", "AXDescription"].contains { key in
+            guard let value = attribute(node, key) as? String else { return false }
+            return prefixes.contains { value.hasPrefix($0) }
+        }
+    }
+}
 func press(_ node: AXUIElement, _ label: String) {
     guard attribute(node, "AXEnabled") as? Bool != false,
           AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else {
@@ -673,7 +683,8 @@ if args[1] == "update" {
         }
         if let recent = named(roots, ["AXGroup", "AXLandmarkRegion"], ["Recent", "최근 사용"]) {
             if named([recent], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil ||
-                named([recent], text, [doc]) != nil { return true }
+                named([recent], text, [doc]) != nil ||
+                row([recent], ["Select " + doc + " ", doc + " 선택 "]) != nil { return true }
         }
         for window in roots where named([window], text, ["Recent", "최근 사용"]) != nil {
             if named([window], ["AXCheckBox"], ["Select " + doc, doc + " 선택"]) != nil { return true }
