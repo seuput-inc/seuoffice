@@ -2001,3 +2001,42 @@ echo "RC=$rc INSTALLED=$proxy_ca_installed FAILED=$cleanup_failed"
   assert.match(unknown.res.stdout, /RC=1 INSTALLED=true /, unknown.res.stdout)
   assert.doesNotMatch(unknown.calls, /delete-certificate/)
 })
+
+test('the native UI driver waits for a just-started process instead of failing it as a usage error', (t) => {
+  // Compiles and runs the real driver, so it needs macOS with a Swift toolchain.
+  if (process.platform !== 'darwin') return
+  const swift = macRunner.match(/cat <<'SWIFT' >"\$swift_src"[^\n]*\n([\s\S]*?)^SWIFT$/m)?.[1]
+  assert.ok(swift, 'driver source not found in mac-runner.sh')
+  const dir = mkdtempSync(join(tmpdir(), 'mac-ui-driver-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'mac-ui.swift'), swift)
+  const built = spawnSync(
+    '/usr/bin/xcrun',
+    ['swiftc', join(dir, 'mac-ui.swift'), '-o', join(dir, 'mac-ui')],
+    {
+      encoding: 'utf8',
+      timeout: 600_000,
+    },
+  )
+  if (built.error || built.status !== 0) {
+    t.skip(`no Swift toolchain: ${built.error?.message ?? built.stderr}`)
+    return
+  }
+  const driver = join(dir, 'mac-ui')
+
+  assert.equal(
+    spawnSync(driver, ['check', 'not-a-pid', 'a', 'b']).status,
+    2,
+    'bad arguments stay a usage error',
+  )
+
+  // A process that never registers with Launch Services and exits after 2 s:
+  // the driver must keep waiting for it, then say that it exited.
+  const child = spawnSync('/bin/sh', ['-c', `sleep 2 & "${driver}" update $! 0.13.0 0.13.1`], {
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.equal(child.status, 1, child.stderr)
+  assert.match(child.stderr, /exited before it registered as an application/)
+  assert.doesNotMatch(child.stderr, /usage:/)
+})
