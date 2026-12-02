@@ -122,6 +122,11 @@ impl WindowOps for Platform {
         })
     }
 
+    /// An owned window has no link to end: Win32 destroys it with its owner.
+    fn detach_from_parent(_child: &Window) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The foreground window when it belongs to this process and is one of the app's windows.
     fn key_window_label(app: &AppHandle) -> Result<Option<String>, String> {
         // SAFETY: both calls read system state only.

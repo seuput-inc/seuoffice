@@ -110,6 +110,8 @@ pub trait WindowExt {
     fn begin_modal(&self, owner: &Window) -> Result<(), String>;
     /// End this window's modal relationship.
     fn end_modal(&self) -> Result<(), String>;
+    /// End this window's child-window link to its parent, before it closes.
+    fn detach_from_parent(&self) -> Result<(), String>;
     /// Non-owning access to this exact window; use `with_window` for each use.
     fn native_window_handle(&self) -> Result<WindowHandle, String>;
 }
@@ -128,6 +130,11 @@ impl WindowExt for Window {
     fn end_modal(&self) -> Result<(), String> {
         let window = self.clone();
         on_ui(self, move || Current::end_modal(&window))
+    }
+
+    fn detach_from_parent(&self) -> Result<(), String> {
+        let window = self.clone();
+        on_ui(self, move || Current::detach_from_parent(&window))
     }
 
     fn native_window_handle(&self) -> Result<WindowHandle, String> {

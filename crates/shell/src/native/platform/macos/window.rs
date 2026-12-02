@@ -56,6 +56,15 @@ impl WindowOps for Platform {
         Ok(())
     }
 
+    fn detach_from_parent(child: &Window) -> Result<(), String> {
+        ui_thread()?;
+        let child = native(child)?;
+        if let Some(parent) = child.parentWindow() {
+            parent.removeChildWindow(child);
+        }
+        Ok(())
+    }
+
     fn key_window_label(app: &AppHandle) -> Result<Option<String>, String> {
         let mtm = ui_thread()?;
         let Some(key) = NSApplication::sharedApplication(mtm).keyWindow() else {

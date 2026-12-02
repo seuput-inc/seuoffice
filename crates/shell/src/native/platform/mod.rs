@@ -163,6 +163,12 @@ pub(crate) trait WindowOps {
     /// child ends.
     fn end_modal(child: &Window) -> Result<(), String>;
 
+    /// Before `child` closes: end its child-window link to the window it was created over,
+    /// so the two are never torn down as parent and child at once. macOS `removeChildWindow:`
+    /// (tao links a window created with a parent through `addChildWindow:` and never unlinks
+    /// it). Windows: nothing; an owned window has no link to end before it is destroyed.
+    fn detach_from_parent(child: &Window) -> Result<(), String>;
+
     /// Label of the application window the OS considers key (macOS `NSApp.keyWindow`
     /// cross-checked against the app's windows). Windows: the foreground window of this
     /// process, or `None`.
