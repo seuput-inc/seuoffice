@@ -15,32 +15,35 @@ name: seuoffice desktop release
 #   stable  feeds stable.yml / stable-mac.yml, file names end in -stable. Its
 #           updater only takes the release GitHub marks Latest.
 #
-# Release model (decision 0027). Releases are batched: a push to main builds
-# nothing here. The maintainer starts a release once a batch of merged changes
-# is ready, by running this workflow by hand on main with `release` set
+# Release model (decision 0027, decision 0042). Releases are batched: a push to
+# main builds nothing here. The maintainer starts a release once a batch of
+# merged changes is ready, by running this workflow by hand on main with
+# `release` set:
 #   gh workflow run "seuoffice desktop release" --ref main -f release=true
-# which builds the next version (the highest v* tag plus one patch, or
-# apps/shell/package.json when that is higher) and publishes it as a GitHub
-# PRE-RELEASE only once the CI and seuoffice workflows passed on the same
-# commit. General (latest) installs get it at once; only the newest releases listed by
-# .github/release-keep.json are kept. A tag vX.Y.Z pushed by hand does the same for that
+#   gh workflow run "seuoffice desktop release" --ref main -f release=true -f shell=tauri -f candidate_run=<id> -f g6_run=<id>
+# Electron releases build the next version (the highest v* tag plus one patch, or
+# apps/shell/package.json when that is higher) and publish it as a GitHub
+# PRE-RELEASE once the CI and seuoffice workflows passed on the same commit.
+# Tauri releases never rebuild desktop binaries during publishing: they verify
+# the G6 migration receipt from `g6_run` against `candidate_run`, version, commit
+# SHA, and every file's SHA-256, then publish those exact 14 bytes from
+# `candidate_run` alongside the matching web packages. General (latest) installs
+# get it at once; only the newest releases listed by .github/release-keep.json
+# are kept. A tag vX.Y.Z pushed by hand does the same for Electron at that
 # version. The workflow never promotes a release. The owner promotes one to
 # stable once checked:
 #   gh release edit vX.Y.Z --prerelease=false --latest
 #
-# Signing (repository secrets):
-#   Windows  WIN_CSC_LINK (base64 PFX or https URL), WIN_CSC_KEY_PASSWORD
-#   Mac      CSC_LINK, CSC_KEY_PASSWORD (Developer ID Application certificate),
-#            APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID (notarization)
-# A platform without its secrets is built unsigned (Mac: signed ad hoc). The
-# owner runs seuoffice unsigned for now (decision 0013), so the release job
-# publishes either way and says in the notes which platforms are signed. The
-# app updates itself unsigned on both platforms (Mac: the app's own zip
-# staging, not Squirrel). Once a signed release is out, never publish an
-# unsigned one again: a signed install only takes updates from its signer.
+# Windows signs with WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD when configured.
+# The Apple Silicon bridge is signed ad hoc without notarization. Its updater
+# stages the zip itself instead of using Squirrel.
 #
 # A run started by hand without `release` (on any branch) builds and uploads
 # the artifacts only, at the package.json version.
+# A candidate-branch dispatch with bridge_version, migration_seam=true and
+# release=false instead embeds a fixed generic provider. Those installers and
+# Actions artifacts end in -migration-seam. They cannot feed the release job.
+# Verify their attested files with bridge-artifact.mjs and its loopback argument.
 
 on:
   push:
@@ -51,6 +54,35 @@ on:
         description: Publish the next version as a pre-release (main only)
         type: boolean
         default: false
+      shell:
+        description: Desktop shell to build or publish (electron or tauri)
+        type: choice
+        options: [electron, tauri]
+        default: electron
+      candidate_run:
+        description: Successful Tauri candidate bundle run ID verified by G6 (required for shell=tauri with release=true)
+        type: string
+        required: false
+      g6_run:
+        description: Successful seuoffice migration run ID carrying rust-migration-receipt (required for shell=tauri with release=true)
+        type: string
+        required: false
+      bridge_version:
+        description: Build only the Electron bridge for both platforms (candidate branch only)
+        type: string
+        required: false
+      migration_seam:
+        description: Build a nonpromotable bridge with a fixed loopback feed (requires bridge_version)
+        type: boolean
+        default: false
+      candidate_version:
+        description: Version to build for migration testing (build-only)
+        type: string
+        required: false
+      next_version:
+        description: Higher version to build for the second migration update (build-only)
+        type: string
+        required: false
       preserve_old_releases:
         description: Keep all past releases and their assets (preview pruning only)
         type: boolean
@@ -65,24 +97,68 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  BRIDGE_PROFILE: ${{ inputs.migration_seam && 'migration-seam' || 'release' }}
+  QA_SUFFIX: ${{ inputs.migration_seam && '-migration-seam' || '' }}
+  PACKAGING_CONFIG: ${{ inputs.migration_seam && 'electron-builder.migration-seam.cjs' || 'electron-builder.seuoffice.cjs' }}
+
 jobs:
   version:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.pick.outputs.version }}
       publish: ${{ steps.pick.outputs.publish }}
+      bridge: ${{ steps.pick.outputs.bridge }}
+      shell: ${{ steps.pick.outputs.shell }}
+      candidate_run: ${{ steps.pick.outputs.candidate_run }}
+      g6_run: ${{ steps.pick.outputs.g6_run }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Pick the version
         id: pick
+        env:
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+          NEXT_VERSION: ${{ inputs.next_version }}
+          BRIDGE_VERSION: ${{ inputs.bridge_version }}
+          RELEASE: ${{ inputs.release }}
+          MIGRATION_SEAM: ${{ inputs.migration_seam }}
+          SHELL_CHOICE: ${{ inputs.shell }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          G6_RUN: ${{ inputs.g6_run }}
         run: |
           set -euo pipefail
           base=$(node -p "require('./apps/shell/package.json').version")
           publish=false
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          bridge=false
+          shell=${SHELL_CHOICE:-electron}
+          if [[ "$shell" != electron && "$shell" != tauri ]]; then
+            echo "::error::shell must be electron or tauri, got $shell"
+            exit 1
+          fi
+          if [[ "$shell" = tauri && ( -n "$BRIDGE_VERSION" || "$MIGRATION_SEAM" = true ) ]]; then
+            echo "::error::shell=tauri cannot be combined with bridge_version or migration_seam"
+            exit 1
+          fi
+          if [[ "$MIGRATION_SEAM" = true && -z "$BRIDGE_VERSION" ]]; then
+            echo "::error::migration_seam requires a build-only bridge_version dispatch"
+            exit 1
+          fi
+          if [ -n "$BRIDGE_VERSION" ]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REPOSITORY" != seuput-inc/seuoffice ||
+                  "$GITHUB_REF" != refs/heads/integration/tauri-first-candidate || "$RELEASE" != false ||
+                  -n "$CANDIDATE_VERSION$NEXT_VERSION" || ! "$BRIDGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::bridge requires a nonpublishing candidate branch dispatch without candidate_version or next_version"
+              exit 1
+            fi
+            version=$BRIDGE_VERSION
+            bridge=true
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
             version=${GITHUB_REF_NAME#v}
             publish=true
           elif [ "${{ inputs.release }}" = "true" ]; then
@@ -110,12 +186,41 @@ jobs:
             fi
             publish=true
           else
-            version=$base
+            version=${CANDIDATE_VERSION:-$base}
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $version"; exit 1; }
+          if [ -n "$CANDIDATE_VERSION" ] && [ "$publish" = true ]; then
+            echo "::error::candidate_version is build-only"
+            exit 1
+          fi
+          if [ -n "$NEXT_VERSION" ]; then
+            [ "$publish" = false ] || { echo "::error::next_version is build-only"; exit 1; }
+            node -e 'const parse=s=>{if(!/^\d+\.\d+\.\d+$/.test(s)) throw Error("invalid version");return s.split(".").map(BigInt)};const [v,n]=process.argv.slice(1),a=parse(v),b=parse(n);if(!b.some((x,i)=>x>a[i]&&b.slice(0,i).every((y,j)=>y===a[j]))) throw Error("next_version must be greater")' "$version" "$NEXT_VERSION"
+          fi
+          if [ "$shell" = tauri ] && [ "$publish" = true ]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+              echo "::error::shell=tauri release requires a workflow_dispatch with candidate_run and g6_run"
+              exit 1
+            fi
+            if [[ ! "$CANDIDATE_RUN" =~ ^[1-9][0-9]*$ || ! "$G6_RUN" =~ ^[1-9][0-9]*$ || "$CANDIDATE_RUN" = "$G6_RUN" ]]; then
+              echo "::error::shell=tauri release requires distinct positive numeric candidate_run and g6_run inputs"
+              exit 1
+            fi
+          elif [ -n "$CANDIDATE_RUN" ] || [ -n "$G6_RUN" ]; then
+            echo "::error::candidate_run and g6_run are only valid with shell=tauri and release=true"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "bridge=$bridge" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "version $version, publish $publish"
+          echo "shell=$shell" >> "$GITHUB_OUTPUT"
+          echo "candidate_run=$CANDIDATE_RUN" >> "$GITHUB_OUTPUT"
+          echo "g6_run=$G6_RUN" >> "$GITHUB_OUTPUT"
+          echo "version $version, publish $publish, shell $shell"
+
+      - name: Check bridge signing and receipt validation before packaging
+        if: steps.pick.outputs.bridge == 'true'
+        run: node --test tools/migration-test/bridge-pack-sign.test.mjs tools/migration-test/bridge-artifact.test.mjs
 
       # the update window shows the release body: a release without notes a person
       # can read does not start building
@@ -123,7 +228,46 @@ jobs:
         if: steps.pick.outputs.publish == 'true'
         run: node tools/check-release-notes.mjs "${{ steps.pick.outputs.version }}"
 
+      # Fail fast before building web packages if the G6 receipt or candidate run is invalid.
+      - name: Preflight G6 receipt and candidate run (Tauri release)
+        if: steps.pick.outputs.publish == 'true' && steps.pick.outputs.shell == 'tauri'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.pick.outputs.version }}
+          CANDIDATE_RUN: ${{ steps.pick.outputs.candidate_run }}
+          G6_RUN: ${{ steps.pick.outputs.g6_run }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-tauri-g6-candidate.mjs \
+            --preflight \
+            --repo "$GH_REPO" \
+            --version "$VERSION" \
+            --source-sha "$GITHUB_SHA" \
+            --candidate-run "$CANDIDATE_RUN" \
+            --g6-run "$G6_RUN" \
+            --work-dir "$RUNNER_TEMP/tauri-g6-preflight"
+
+  rust_bundle:
+    # Build the Tauri 2 Rust bundle only for non-publishing runs (shell=tauri
+    # candidate builds, or beside Electron when candidate_version is set for
+    # migration QA). Publishing a Tauri release (shell=tauri, release=true) never
+    # rebuilds here; it promotes the G6-verified bytes from inputs.candidate_run.
+    if: needs.version.outputs.publish != 'true' && (needs.version.outputs.shell == 'tauri' || inputs.candidate_version != '')
+    needs: version
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/seuoffice-rust-bundle.yml
+    with:
+      source_sha: ${{ github.sha }}
+      version: ${{ needs.version.outputs.version }}
+      next_version: ${{ inputs.next_version || '' }}
+    secrets: inherit
+
   windows:
+    if: needs.version.outputs.shell != 'tauri'
     needs: version
     runs-on: windows-latest
     timeout-minutes: 120
@@ -178,10 +322,15 @@ jobs:
       - name: Detect the signing certificate
         id: signing
         env:
+          BRIDGE_BUILD: ${{ needs.version.outputs.bridge }}
           HAS_LINK: ${{ secrets.WIN_CSC_LINK != '' }}
           HAS_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD != '' }}
         run: |
           set -euo pipefail
+          if [[ "$BRIDGE_BUILD" = true && "$HAS_LINK$HAS_PASSWORD" == *true* ]]; then
+            echo "::error::the Rust candidate does not support Windows signing; refusing a differently signed bridge"
+            exit 1
+          fi
           signed=false
           if [ "$HAS_LINK" = "true" ] && [ "$HAS_PASSWORD" = "true" ]; then
             signed=true
@@ -221,7 +370,7 @@ jobs:
       # only the notices are made here (dist:win would compile it again)
       - name: Package (latest channel)
         working-directory: apps/shell
-        run: npm run notices && npx electron-builder --win --config electron-builder.seuoffice.cjs --publish never
+        run: npm run notices && npx electron-builder --win --config "$PACKAGING_CONFIG" --publish never
         env:
           SEUOFFICE_GOOGLE_CLIENT_ID: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_ID || secrets.GENOFFICE_GOOGLE_CLIENT_ID }}
           SEUOFFICE_GOOGLE_CLIENT_SECRET: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_SECRET || secrets.GENOFFICE_GOOGLE_CLIENT_SECRET }}
@@ -231,7 +380,7 @@ jobs:
       # pass 2, the stable channel: reuses the JS pass 1 built, only repackages
       - name: Package (stable channel)
         working-directory: apps/shell
-        run: npx electron-builder --win --config electron-builder.seuoffice.cjs --publish never
+        run: npx electron-builder --win --config "$PACKAGING_CONFIG" --publish never
         env:
           SEUOFFICE_UPDATE_CHANNEL: stable
           BUILD_DIR: release-stable
@@ -303,14 +452,10 @@ jobs:
             built=$(sed -n 's/^version: *//p' "$dir/$feed" | tr -d "'\"\r")
             [ "$built" = "$version" ] || { echo "$feed says $built, package.json $version"; exit 1; }
             has_line "$dir/$feed" "path: $installer" || { echo "$feed path is not $installer"; exit 1; }
-            local update="$dir/win-unpacked/resources/app-update.yml"
-            test -f "$update" || { echo "missing: $update"; exit 1; }
-            for line in "channel: $channel" "repo: seuoffice" "owner: seuput-inc"; do
-              has_line "$update" "$line" || { echo "$update lacks '$line'"; exit 1; }
-            done
+            node tools/migration-test/check-bridge-provider.cjs "$dir/win-unpacked/resources" "$channel" "$BRIDGE_PROFILE" "$dir/$feed"
           }
-          check_flavor "$latest" latest latest.yml "SeuOffice-Setup-$version.exe"
-          check_flavor "$stable" stable stable.yml "SeuOffice-Setup-$version-stable.exe"
+          check_flavor "$latest" latest latest.yml "SeuOffice-Setup-$version$QA_SUFFIX.exe"
+          check_flavor "$stable" stable stable.yml "SeuOffice-Setup-$version-stable$QA_SUFFIX.exe"
 
           # every signable file must be signed, or none: a half-signed build fails
           expected=NotSigned
@@ -320,8 +465,8 @@ jobs:
             echo "::warning::No Windows signing certificate: this build is unsigned (SmartScreen warns on install)."
           fi
           for file in \
-            "$latest/SeuOffice-Setup-$version.exe" \
-            "$stable/SeuOffice-Setup-$version-stable.exe" \
+            "$latest/SeuOffice-Setup-$version$QA_SUFFIX.exe" \
+            "$stable/SeuOffice-Setup-$version-stable$QA_SUFFIX.exe" \
             "$unpacked/SeuOffice.exe" \
             "$unpacked/resources/native/xlsx-sidecar.exe"; do
             status=$(powershell -NoProfile -Command "(Get-AuthenticodeSignature -LiteralPath '$file').Status" | tr -d '\r')
@@ -350,14 +495,18 @@ jobs:
           set -euo pipefail
           version=$(node -p "require('./apps/shell/package.json').version")
           mkdir -p release-files
-          cp "apps/shell/release/SeuOffice-Setup-$version.exe" \
-            "apps/shell/release/SeuOffice-Setup-$version.exe.blockmap" \
+          cp "apps/shell/release/SeuOffice-Setup-$version$QA_SUFFIX.exe" \
+            "apps/shell/release/SeuOffice-Setup-$version$QA_SUFFIX.exe.blockmap" \
             "apps/shell/release/latest.yml" \
-            "apps/shell/release-stable/SeuOffice-Setup-$version-stable.exe" \
-            "apps/shell/release-stable/SeuOffice-Setup-$version-stable.exe.blockmap" \
+            "apps/shell/release-stable/SeuOffice-Setup-$version-stable$QA_SUFFIX.exe" \
+            "apps/shell/release-stable/SeuOffice-Setup-$version-stable$QA_SUFFIX.exe.blockmap" \
             "apps/shell/release-stable/stable.yml" \
             release-files/
           ls -la release-files
+
+      - name: Record the checked Windows bridge build
+        if: needs.version.outputs.bridge == 'true'
+        run: node tools/migration-test/record-bridge-build.mjs "$BRIDGE_PROFILE"
 
       # where the installers came from: this repository, this commit, this workflow
       - name: Attest the build provenance
@@ -365,18 +514,21 @@ jobs:
         with:
           subject-path: |
             release-files/SeuOffice-Setup-*.exe
+            release-files/*.blockmap
             release-files/latest.yml
             release-files/stable.yml
+            ${{ needs.version.outputs.bridge == 'true' && 'release-files/bridge-build.json' || '' }}
 
       - name: Upload the release files
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: seuoffice-windows-x64
+          name: seuoffice-windows-x64${{ env.QA_SUFFIX }}
           path: release-files/
           if-no-files-found: error
           retention-days: 14
 
   mac:
+    if: needs.version.outputs.shell != 'tauri'
     needs: version
     # an Apple Silicon runner: the release Mac package is arm64 only
     runs-on: macos-latest
@@ -385,10 +537,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    outputs:
-      signed: ${{ steps.signing.outputs.signed }}
     env:
-      # never pick up a keychain identity: only CSC_LINK signs, else ad hoc
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - name: Checkout
@@ -423,26 +572,16 @@ jobs:
           key: electron-mac-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
           restore-keys: electron-mac-${{ runner.arch }}-
 
-      # signed=true only when the certificate and the notarization credentials
-      # are all there. A certificate without them fails the packaging step
-      # (electron-builder.seuoffice.cjs); nothing here prints a value.
-      - name: Detect the signing certificate
-        id: signing
+      - name: Require a hosted runner without Developer ID credentials
         env:
-          HAS_LINK: ${{ secrets.CSC_LINK != '' }}
-          HAS_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD != '' }}
-          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
-          HAS_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
-          HAS_TEAM: ${{ secrets.APPLE_TEAM_ID != '' }}
+          HAS_CREDENTIALS: ${{ secrets.CSC_LINK != '' || secrets.CSC_KEY_PASSWORD != '' || secrets.APPLE_ID != '' || secrets.APPLE_APP_SPECIFIC_PASSWORD != '' || secrets.APPLE_TEAM_ID != '' }}
         run: |
           set -euo pipefail
-          signed=false
-          if [ "$HAS_LINK" = "true" ] && [ "$HAS_PASSWORD" = "true" ] &&
-            [ "$HAS_APPLE_ID" = "true" ] && [ "$HAS_APP_PASSWORD" = "true" ] && [ "$HAS_TEAM" = "true" ]; then
-            signed=true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if [ "$HAS_CREDENTIALS" = true ]; then
+            echo "::error::the ad hoc bridge cannot be mixed with Developer ID or notarization"
+            exit 1
           fi
-          echo "signed=$signed" >> "$GITHUB_OUTPUT"
-          echo "signed=$signed"
 
       - name: Install dependencies
         run: npm ci
@@ -464,40 +603,22 @@ jobs:
       # only the notices are made here (dist:mac would compile it again)
       - name: Package (latest channel)
         working-directory: apps/shell
-        # an empty secret arrives as "" and electron-builder reads CSC_LINK="" as a path: unset the empty ones
         run: |
-          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            [ -n "${!name}" ] || unset "$name"
-          done
           npm run notices
-          npx electron-builder --mac --config electron-builder.seuoffice.cjs --publish never
+          npx electron-builder --mac --config "$PACKAGING_CONFIG" --publish never
         env:
           SEUOFFICE_GOOGLE_CLIENT_ID: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_ID || secrets.GENOFFICE_GOOGLE_CLIENT_ID }}
           SEUOFFICE_GOOGLE_CLIENT_SECRET: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_SECRET || secrets.GENOFFICE_GOOGLE_CLIENT_SECRET }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       # pass 2, the stable channel: reuses the JS pass 1 built, only repackages
       - name: Package (stable channel)
         working-directory: apps/shell
-        run: |
-          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            [ -n "${!name}" ] || unset "$name"
-          done
-          npx electron-builder --mac --config electron-builder.seuoffice.cjs --publish never
+        run: npx electron-builder --mac --config "$PACKAGING_CONFIG" --publish never
         env:
           SEUOFFICE_UPDATE_CHANNEL: stable
           BUILD_DIR: release-stable
           SEUOFFICE_GOOGLE_CLIENT_ID: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_ID || secrets.GENOFFICE_GOOGLE_CLIENT_ID }}
           SEUOFFICE_GOOGLE_CLIENT_SECRET: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_SECRET || secrets.GENOFFICE_GOOGLE_CLIENT_SECRET }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: The Google Drive client is in the build
         env:
@@ -513,8 +634,6 @@ jobs:
           }
 
       - name: Check the apps, their feeds, CPU and signatures
-        env:
-          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           set -euo pipefail
           version=$(node -p "require('./apps/shell/package.json').version")
@@ -522,10 +641,6 @@ jobs:
             echo "::error::package.json version is $version, but the tag is $GITHUB_REF_NAME"
             exit 1
           fi
-          if [ "$SIGNED" != "true" ]; then
-            echo "::warning::No Developer ID certificate or notarization credentials: this build is signed ad hoc (Gatekeeper asks the user to allow it)."
-          fi
-
           check_flavor() {
             local dir=$1 channel=$2 feed=$3 suffix=$4
             local app="$dir/mac-arm64/SeuOffice.app"
@@ -558,25 +673,12 @@ jobs:
             built=$(sed -n 's/^version: *//p' "$dir/$feed" | tr -d "'\"")
             [ "$built" = "$version" ] || { echo "$feed says $built, package.json $version"; exit 1; }
             grep -qF "url: $zip" "$dir/$feed" || { echo "$feed does not name $zip"; exit 1; }
-            local update="$app/Contents/Resources/app-update.yml"
-            for line in "channel: $channel" "repo: seuoffice" "owner: seuput-inc"; do
-              grep -Fxq -- "$line" "$update" || { echo "$update lacks '$line'"; exit 1; }
-            done
+            node tools/migration-test/check-bridge-provider.cjs "$app/Contents/Resources" "$channel" "$BRIDGE_PROFILE" "$dir/$feed"
 
-            codesign --verify --deep --strict --verbose=2 "$app"
-            # read the whole report first: grep -q quitting early would break the pipe
-            local signature
-            signature="$(codesign -dv --verbose=2 "$app" 2>&1)"
-            if [ "$SIGNED" = "true" ]; then
-              grep -q 'Authority=Developer ID Application' <<<"$signature" || { echo "$signature"; exit 1; }
-              spctl --assess --type execute --verbose=2 "$app"
-              xcrun stapler validate "$dmg"
-            else
-              grep -q 'Signature=adhoc' <<<"$signature" || { echo "$signature"; exit 1; }
-            fi
+            bash tools/migration-test/check-bridge-mac.sh "$app" "$dir/$zip" "$dmg"
           }
-          check_flavor apps/shell/release latest latest-mac.yml ''
-          check_flavor apps/shell/release-stable stable stable-mac.yml -stable
+          check_flavor apps/shell/release latest latest-mac.yml "$QA_SUFFIX"
+          check_flavor apps/shell/release-stable stable stable-mac.yml "-stable$QA_SUFFIX"
 
       # The packaged app itself, run without a window: a Markdown and a CSV file
       # (the latter through the xlsx sidecar) are exported to PDF
@@ -598,9 +700,14 @@ jobs:
           set -euo pipefail
           mkdir -p release-files
           for dir in apps/shell/release apps/shell/release-stable; do
-            cp "$dir"/*.dmg "$dir"/*.zip "$dir"/*.blockmap "$dir"/*-mac.yml release-files/
+            cp "$dir"/*.dmg "$dir"/*.zip "$dir"/*.blockmap release-files/
           done
+          cp apps/shell/release/latest-mac.yml apps/shell/release-stable/stable-mac.yml release-files/
           ls -la release-files
+
+      - name: Record the checked Mac bridge build
+        if: needs.version.outputs.bridge == 'true'
+        run: node tools/migration-test/record-bridge-build.mjs "$BRIDGE_PROFILE"
 
       - name: Attest the build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -608,12 +715,14 @@ jobs:
           subject-path: |
             release-files/*.dmg
             release-files/*.zip
+            release-files/*.blockmap
             release-files/*-mac.yml
+            ${{ needs.version.outputs.bridge == 'true' && 'release-files/bridge-build.json' || '' }}
 
       - name: Upload the release files
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: seuoffice-mac-arm64
+          name: seuoffice-mac-arm64${{ env.QA_SUFFIX }}
           path: release-files/
           if-no-files-found: error
           retention-days: 14
@@ -622,6 +731,7 @@ jobs:
   # tarballs at the release's version, attached to the same GitHub release
   # instead of an npm registry. A host installs them by URL.
   web:
+    if: needs.version.outputs.bridge != 'true'
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -688,8 +798,19 @@ jobs:
 
   release:
     # the one job that writes: a pre-release carrying both platforms, once CI passed
-    needs: [version, windows, mac, web]
-    if: needs.version.outputs.publish == 'true'
+    needs: [version, windows, mac, rust_bundle, web]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.version.result == 'success' &&
+      needs.version.outputs.publish == 'true' &&
+      needs.version.outputs.bridge != 'true' &&
+      !inputs.migration_seam &&
+      needs.web.result == 'success' &&
+      (
+        (needs.version.outputs.shell == 'tauri' && needs.rust_bundle.result == 'skipped') ||
+        (needs.version.outputs.shell != 'tauri' && needs.windows.result == 'success' && needs.mac.result == 'success')
+      )
     runs-on: ubuntu-latest
     # mostly waiting: the packages finish well before the CI workflow does
     timeout-minutes: 120
@@ -699,8 +820,18 @@ jobs:
     env:
       TAG: v${{ needs.version.outputs.version }}
       GH_TOKEN: ${{ github.token }}
+      # Publish the bridge where existing Electron installs look for it.
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Check the publication and update repository
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = seuput-inc/seuoffice
+          target=seuput-inc/seuoffice
+          # Installed clients read without a token. Reject missing, private,
+          # archived and renamed repositories before publishing a release.
+          curl --fail --silent --show-error "https://api.github.com/repos/$target" |
+            jq -e --arg target "$target" '.full_name == $target and .private == false and .archived == false and .disabled == false'
       # nothing is published for a commit the test workflows reject; a re-run of
       # this job after a CI re-run waits again. A run started by hand counts too:
       # CI skips a Markdown-only push, and `gh workflow run CI --ref main` covers it
@@ -735,6 +866,8 @@ jobs:
         with:
           sparse-checkout: |
             tools/check-release-notes.mjs
+            tools/verify-rust-release.mjs
+            scripts/verify-tauri-g6-candidate.mjs
             scripts/verify-web-release-assets.sh
             docs/seuoffice/판-노트
           sparse-checkout-cone-mode: false
@@ -745,8 +878,10 @@ jobs:
       # job summary.
       - name: Write the release notes
         env:
-          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
-          MAC_SIGNED: ${{ needs.mac.outputs.signed }}
+          RELEASE_SHELL: ${{ needs.version.outputs.shell }}
+          CANDIDATE_RUN: ${{ needs.version.outputs.candidate_run }}
+          G6_RUN: ${{ needs.version.outputs.g6_run }}
+          WINDOWS_SIGNED: ${{ needs.version.outputs.shell == 'tauri' && 'false' || needs.windows.outputs.signed }}
         run: |
           set -euo pipefail
           # the body is what changed, in the person's words: the update window shows
@@ -757,11 +892,17 @@ jobs:
           {
             echo "### $TAG"
             echo
+            echo "셸: $([ "$RELEASE_SHELL" = "tauri" ] && echo "Tauri 2 (Rust)" || echo "Electron")"
+            if [ "$RELEASE_SHELL" = "tauri" ]; then
+              echo
+              echo "검증 후보 실행: $CANDIDATE_RUN, G6 이행 시험 실행: $G6_RUN (재빌드 없이 G6 검증 바이트 게시)"
+            fi
+            echo
             echo "미리보기(pre-release)로 냈다. 일반 채널(latest) 설치본이 바로 받는다. 안정 채널로 올리려면:"
             echo
             echo "    gh release edit $TAG --prerelease=false --latest"
             echo
-            echo "서명: Windows $([ "$WINDOWS_SIGNED" = "true" ] && echo 됨 || echo 없음), Mac $([ "$MAC_SIGNED" = "true" ] && echo 'Developer ID와 공증' || echo '없음(ad hoc)')."
+            echo "서명: Windows $([ "$WINDOWS_SIGNED" = "true" ] && echo 됨 || echo 없음), Mac ad hoc(공증 없음)."
             echo
             echo "웹·임베드·공동 편집 서버·이력 렌더러 묶음(seuoffice-web, seuoffice-embed, seuoffice-collab, seuoffice-history-renderer)도 이 릴리스에 있다."
             echo
@@ -769,6 +910,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish the pre-release
+        env:
+          RELEASE_SHELL: ${{ needs.version.outputs.shell }}
+          CANDIDATE_RUN: ${{ needs.version.outputs.candidate_run }}
+          G6_RUN: ${{ needs.version.outputs.g6_run }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version tag: $TAG"; exit 1; }
@@ -792,10 +937,26 @@ jobs:
             echo "::error::$TAG already names $owner, not this commit $GITHUB_SHA"
             exit 1
           fi
-          gh run download "$GITHUB_RUN_ID" --name seuoffice-windows-x64 --dir dist
-          gh run download "$GITHUB_RUN_ID" --name seuoffice-mac-arm64 --dir dist
-          gh run download "$GITHUB_RUN_ID" --name seuoffice-web-packages --dir dist
           version=${TAG#v}
+          mkdir -p dist
+          if [ "$RELEASE_SHELL" = "tauri" ]; then
+            node scripts/verify-tauri-g6-candidate.mjs \
+              --repo "$GH_REPO" \
+              --version "$version" \
+              --source-sha "$GITHUB_SHA" \
+              --candidate-run "$CANDIDATE_RUN" \
+              --g6-run "$G6_RUN" \
+              --work-dir "$RUNNER_TEMP/tauri-g6-verify" \
+              --output dist
+          else
+            gh run download "$GITHUB_RUN_ID" --name seuoffice-windows-x64 --dir dist
+            gh run download "$GITHUB_RUN_ID" --name seuoffice-mac-arm64 --dir dist
+          fi
+          gh run download "$GITHUB_RUN_ID" --name seuoffice-web-packages --dir dist
+          if compgen -G 'dist/*-migration-seam.*' >/dev/null || compgen -G 'dist/*-qa-loopback*' >/dev/null || [ -e dist/bridge-build.json ]; then
+            echo "::error::refusing a build-only bridge or loopback QA artifact"
+            exit 1
+          fi
           for feed in latest.yml stable.yml latest-mac.yml stable-mac.yml; do
             built=$(sed -n 's/^version: *//p' "dist/$feed" | tr -d "'\"\r")
             [ "$built" = "$version" ] || { echo "::error::$feed says $built, but the tag is $TAG"; exit 1; }

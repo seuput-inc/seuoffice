@@ -204,6 +204,7 @@ export class EpubEditController {
   private readonly versions = new Map<string, number>()
   private changes = 0
   private detachDoc: (() => void) | null = null
+  private observer: MutationObserver | null = null
 
   constructor(
     private readonly host: EditHost,
@@ -330,7 +331,31 @@ export class EpubEditController {
       win.addEventListener('click', onClick, true)
       offs.push(() => win.removeEventListener('click', onClick, true))
     }
+    // WebKit suppresses DOM event listeners inside `sandbox="allow-same-origin"` frames
+    // without `allow-scripts`; a parent-realm MutationObserver still observes text edits.
+    const Observer = globalThis.MutationObserver ?? doc.defaultView?.MutationObserver
+    if (Observer && doc.body) {
+      const observer = new Observer((records) => this.collectDomMutations(records))
+      observer.observe(doc.body, { subtree: true, characterData: true, childList: true })
+      this.observer = observer
+      offs.push(() => {
+        observer.disconnect()
+        if (this.observer === observer) this.observer = null
+      })
+    }
     this.detachDoc = () => offs.forEach((off) => off())
+  }
+
+  private collectDomMutations(records: readonly MutationRecord[]): void {
+    const live = this.live
+    if (!live || !live.map || !this.editableNow()) return
+    for (const record of records) {
+      const state = this.blockOf(record.target)
+      if (!state || this.pending.has(state.info.id)) continue
+      if (!sameText(domPlainText(state.el, state.roles), blockPlainText(live.map, state.xml))) {
+        this.markPending(state.info.id)
+      }
+    }
   }
 
   private setupBlocks(): void {
@@ -417,6 +442,7 @@ export class EpubEditController {
     const top = scroller?.scrollTop ?? 0
     doc.body.replaceChildren(...Array.from(fresh.body.childNodes, (n) => doc.importNode(n, true)))
     if (scroller) scroller.scrollTop = top
+    this.observer?.takeRecords()
     this.setupBlocks()
   }
 
@@ -432,6 +458,7 @@ export class EpubEditController {
     }
     const copy = live.doc.importNode(drawn, true) as HTMLElement
     state.el.replaceWith(copy)
+    this.observer?.takeRecords()
     const next = this.blockState(live.map, state.info, copy, state.xml)
     live.states.set(id, next)
     this.applyEditableTo(next)
@@ -670,11 +697,20 @@ export class EpubEditController {
 
   /** Reads the typed blocks back into edits (now, while their drawing is there). */
   private capture(): TypedBatch | null {
+    const live = this.live
+    if (live && live.map && this.editableNow()) {
+      if (this.observer) this.collectDomMutations(this.observer.takeRecords())
+      for (const state of live.states.values()) {
+        if (!state.ok || this.pending.has(state.info.id)) continue
+        if (!sameText(domPlainText(state.el, state.roles), blockPlainText(live.map, state.xml))) {
+          this.markPending(state.info.id)
+        }
+      }
+    }
     if (this.timer !== null) {
       clearTimeout(this.timer)
       this.timer = null
     }
-    const live = this.live
     if (!live || this.pending.size === 0) return null
     const selection = live.doc.getSelection()
     const caret =
@@ -695,13 +731,17 @@ export class EpubEditController {
     return { spineIndex: live.spineIndex, path: live.path, edits }
   }
 
-  private async send(batch: TypedBatch | null): Promise<boolean> {
+  private async send(batch: TypedBatch | null, requestId?: string): Promise<boolean> {
     if (!batch || batch.edits.length === 0) {
       this.typedDone()
       return true
     }
     const result = await this.host.api
-      .applyEdits({ spineIndex: batch.spineIndex, edits: batch.edits })
+      .applyEdits({
+        spineIndex: batch.spineIndex,
+        edits: batch.edits,
+        ...(requestId ? { requestId } : {}),
+      })
       .catch((err): EpubEditResult => ({ ok: false, error: 'failed', message: String(err) }))
     if (result.ok) {
       this.note(result)
@@ -712,6 +752,7 @@ export class EpubEditController {
       }
     } else {
       this.refused(result)
+      if (requestId) return false
       // the screen goes back to what the book holds
       const fresh = await this.host.api.readChapter(batch.spineIndex).catch(() => null)
       if (fresh?.ok && !fresh.broken && this.live?.path === fresh.path) {
@@ -730,9 +771,11 @@ export class EpubEditController {
   }
 
   /** Sends the typed text that is not sent yet. Saves, closes and AI reads call this first. */
-  flush(): Promise<void> {
+  flush(requestId?: string): Promise<void> {
     // read when its turn comes, so edits queued before it see the text they were made on
-    return this.run(() => this.send(this.capture())).then(() => undefined)
+    return this.run(() => this.send(this.capture(), requestId)).then((ok) => {
+      if (requestId && !ok) throw new Error('Could not flush the book for the save request')
+    })
   }
 
   private run<T>(task: () => Promise<T>): Promise<T> {

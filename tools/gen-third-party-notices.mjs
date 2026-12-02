@@ -31,7 +31,7 @@ import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { builtinModules, createRequire } from 'node:module'
-import { licenseText } from './license-text.mjs'
+import { licenseFiles, licenseText, resolveCrateLicenseText } from './license-text.mjs'
 import { officeWasmCrates } from './office-wasm-crates.mjs'
 import { OLD_RELEASE_ENV } from './old-names.mjs'
 import { loadDrawio, loadInventory, VENDOR_DIR as DRAWIO_VENDOR } from '../vendor/drawio/bundle.mjs'
@@ -48,7 +48,12 @@ const envFlag = (name) => !['', '0', 'false'].includes((process.env[name] ?? '')
  * when it has to regenerate; the old name is read too) every gap throws
  * instead of degrading.
  */
-const STRICT = envFlag('CI') || envFlag('SEUOFFICE_RELEASE') || envFlag(OLD_RELEASE_ENV)
+const STRICT =
+  process.argv.includes('--release') ||
+  envFlag('CI') ||
+  envFlag('SEUOFFICE_RELEASE') ||
+  envFlag(OLD_RELEASE_ENV) ||
+  envFlag('SEUOFFICE_SHELL_BUNDLE')
 
 function gap(message) {
   if (STRICT) throw new Error(`third-party notice incomplete: ${message}`)
@@ -447,9 +452,82 @@ const crateRow = (p) => ({
   name: p.name,
   version: p.version,
   spdx: SPDX_NOTE[p.name] ?? p.license ?? 'see repository',
+  license: p.license ?? null,
+  licenseFile: p.license_file ?? null,
+  authors: Array.isArray(p.authors) ? p.authors : [],
   url: p.repository ?? `https://crates.io/crates/${p.name}`,
   dir: p.manifest_path ? dirname(p.manifest_path) : null,
 })
+
+function shellCrates() {
+  const manifest = join(ROOT, 'crates/shell/Cargo.toml')
+  let tree
+  try {
+    tree = execFileSync(
+      'cargo',
+      [
+        'tree',
+        '--manifest-path',
+        manifest,
+        '-p',
+        'seuoffice-shell',
+        '-e',
+        'normal,no-proc-macro',
+        '--prefix',
+        'none',
+        '--format',
+        '{p}',
+      ],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] },
+    )
+  } catch {
+    return null
+  }
+  const meta = cargoMetadata(manifest)
+  if (!meta) return null
+  const linked = new Set(
+    tree.split(/\r?\n/).map((line) => {
+      const match = /^(\S+) v(\S+)/.exec(line.trim())
+      return match ? `${match[1]} ${match[2]}` : ''
+    }),
+  )
+  const packages = meta.packages.filter((p) => linked.has(`${p.name} ${p.version}`))
+  const crates = packages
+    .filter((p) => {
+      const dir = dirname(p.manifest_path)
+      const path = relative(ROOT, dir).replaceAll('\\', '/')
+      const own =
+        p.source === null &&
+        !path.startsWith('../') &&
+        !path.startsWith('crates/vendor/') &&
+        !path.startsWith('crates/.rhwp-source/') &&
+        ['Apache-2.0', 'FSL-1.1-ALv2'].includes(p.license) &&
+        licenseFiles(dir).length === 0
+      return !own
+    })
+    .map(crateRow)
+  for (const p of packages.filter((p) => p.source === null)) {
+    for (const entry of p.metadata?.notices?.ported ?? []) {
+      const roots = [
+        ROOT,
+        ...readdirSync(join(ROOT, 'packages')).map((dir) => join(ROOT, 'packages', dir)),
+      ]
+      const dir = entry.npm
+        ? (roots
+            .map((root) => join(root, 'node_modules', entry.npm))
+            .find((path) => existsSync(join(path, 'package.json'))) ?? null)
+        : join(dirname(p.manifest_path), entry.dir ?? '.')
+      crates.push({
+        name: entry.name,
+        version: entry.version,
+        spdx: entry.license,
+        url: entry.url ?? (entry.npm ? `https://www.npmjs.com/package/${entry.npm}` : ''),
+        dir,
+      })
+    }
+  }
+  return crates.sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version))
+}
 
 /** Rust crates statically linked into xlsx-sidecar */
 function rustCrates() {
@@ -600,8 +678,7 @@ function crateSection(crates, printed = new Set()) {
   for (const c of crates) text += `  ${c.name} ${c.version}  —  ${c.spdx}\n    ${c.url}\n`
   const texts = new Map()
   for (const c of crates) {
-    if (!c.dir || !existsSync(c.dir)) continue
-    const license = licenseText(c.name, c.dir)
+    const license = resolveCrateLicenseText(c)
     if (license && !texts.has(license) && !printed.has(license)) texts.set(license, c.name)
   }
   text += sub('Crate license texts (deduplicated)')
@@ -664,6 +741,21 @@ if (crates === null) {
   out += ' apps/sheets/native/xlsx-engine/Cargo.lock for the full crate list.\n'
 } else {
   out += crateSection(crates)
+}
+
+if (envFlag('SEUOFFICE_SHELL_BUNDLE')) {
+  out += hr('Rust crates (native shell, statically linked)')
+  const nativeCrates = shellCrates()
+  if (nativeCrates === null) {
+    gap('could not resolve the native shell Cargo dependency graph')
+  } else {
+    for (const crate of nativeCrates) {
+      if (!resolveCrateLicenseText(crate)) {
+        gap(`missing native shell license text for ${crate.name} ${crate.version}`)
+      }
+    }
+    out += crateSection(nativeCrates)
+  }
 }
 
 const wasmCrates = rhwpCrates()
@@ -1125,6 +1217,23 @@ if (officeCrates === null) {
       out += `${readFileSync(join(c.dir, file), 'utf8').trim()}\n`
     }
   }
+}
+
+// the CEF build's installer carries a Node runtime for the seuoffice command
+// line (crates/shell/bundle/node-runtime.mjs leaves it, with its LICENSE, in
+// crates/shell/bundle/out/node); SEUOFFICE_SHELL_BUNDLE=1 is that build
+const nodeRuntime = join(ROOT, 'crates/shell/bundle/out/node')
+if (existsSync(join(nodeRuntime, 'LICENSE'))) {
+  const version = readFileSync(join(nodeRuntime, 'VERSION'), 'utf8').trim()
+  out += hr('11. Node.js (the runtime of the seuoffice command line)')
+  out += `
+The installer carries Node.js ${version} under resources/cli/node, which runs
+the seuoffice command line. Its license, as Node.js ships it, follows.
+`
+  out += sub('Node.js — LICENSE')
+  out += `${readFileSync(join(nodeRuntime, 'LICENSE'), 'utf8').trim()}\n`
+} else if (envFlag('SEUOFFICE_SHELL_BUNDLE')) {
+  gap('the Node runtime of the command line is missing (node crates/shell/bundle/node-runtime.mjs)')
 }
 
 for (const term of ['@embedpdf/pdfium', 'Copyright 2014 PDFium Authors', 'Apache License']) {

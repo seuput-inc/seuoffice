@@ -150,6 +150,7 @@ const hwpApi: Partial<HwpApi> = {
     }
     return doc.virtualPath
   },
+  consumeRecovery: async () => null,
   untitledCopy: async () => null,
   readFile: async (path) => {
     const doc = documentByPath(path)

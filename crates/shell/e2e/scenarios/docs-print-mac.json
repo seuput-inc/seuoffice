@@ -1,0 +1,89 @@
+{
+  "os": "macOS",
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/docs.docx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "type",
+      "text": "SEU-E2E-print"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "query",
+      "as": "print-before",
+      "js": "(() => { const text = document.querySelector('.editor-scroll .ProseMirror')?.textContent ?? null; window.__printBefore = text; return text })()"
+    },
+    {
+      "op": "shortcut",
+      "name": "print"
+    },
+    {
+      "op": "wait",
+      "ms": 4000
+    },
+    {
+      "op": "query",
+      "as": "print-preview",
+      "js": "(() => ({ open: Boolean(document.querySelector('.print-dialog')), device: document.querySelector('.print-dialog select.print-select')?.selectedIndex ?? null, last: (document.querySelector('.print-dialog select.print-select')?.options.length ?? 0) - 1, ready: document.querySelector('.print-dialog button.primary')?.disabled === false }))()"
+    },
+    {
+      "op": "click",
+      "selector": ".print-dialog button.primary"
+    },
+    {
+      "op": "dialog",
+      "answer": "cancel",
+      "timeoutMs": 20000
+    },
+    {
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "op": "query",
+      "as": "print-after-cancel",
+      "js": "(() => { const text = document.querySelector('.editor-scroll .ProseMirror')?.textContent ?? null; return { same: text === window.__printBefore, previewOpen: Boolean(document.querySelector('.print-dialog')), errors: window.__e2eErrors || [], text } })()"
+    },
+    {
+      "op": "click",
+      "selector": ".modal-backdrop",
+      "fx": 0.02,
+      "fy": 0.02
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "type",
+      "text": "-after"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "query",
+      "as": "print-usable",
+      "js": "({ text: document.querySelector('.editor-scroll .ProseMirror')?.textContent ?? null, previewOpen: Boolean(document.querySelector('.print-dialog')) })"
+    },
+    {
+      "op": "saveAsOwned",
+      "path": "${WORK}/docs-print.pdf",
+      "timeoutMs": 120000
+    }
+  ]
+}

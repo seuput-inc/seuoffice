@@ -1,0 +1,40 @@
+{
+  "steps": [
+    { "op": "open", "path": "${WORK}/epub.epub" },
+    { "op": "waitReady", "timeoutMs": 60000 },
+    { "op": "wait", "ms": 1000 },
+    {
+      "op": "query",
+      "as": "prep-focus",
+      "timeoutMs": 30000,
+      "js": "(() => { const f = document.querySelector('iframe.epub-frame'); const d = f?.contentDocument; const b = d?.querySelector('p[data-epub-block]'); if (!b || !b.isContentEditable) return false; f.contentWindow.focus(); b.focus(); const r = d.createRange(); r.selectNodeContents(b); r.collapse(false); const s = f.contentWindow.getSelection(); s.removeAllRanges(); s.addRange(r); return d.activeElement === b })()"
+    },
+    { "op": "wait", "ms": 300 },
+    { "op": "type", "text": " SEU-E2E-epub" },
+    { "op": "wait", "ms": 1500 },
+    {
+      "op": "query",
+      "as": "epub-before",
+      "js": "document.querySelector('iframe.epub-frame')?.contentDocument?.body?.textContent ?? null"
+    },
+    { "op": "shortcut", "name": "save" },
+    { "op": "wait", "ms": 2500 },
+    { "op": "shortcut", "name": "closeTab" },
+    { "op": "wait", "ms": 1000 },
+    { "op": "open", "path": "${WORK}/epub.epub" },
+    { "op": "waitReady", "timeoutMs": 60000 },
+    { "op": "wait", "ms": 1000 },
+    {
+      "op": "query",
+      "as": "prep-loaded",
+      "timeoutMs": 30000,
+      "js": "(() => (document.querySelector('iframe.epub-frame')?.contentDocument?.querySelectorAll('[data-epub-block]').length ?? 0) > 0)()"
+    },
+    {
+      "op": "query",
+      "as": "epub-after",
+      "js": "document.querySelector('iframe.epub-frame')?.contentDocument?.body?.textContent ?? null"
+    },
+    { "op": "screenshot", "name": "epub-after" }
+  ]
+}

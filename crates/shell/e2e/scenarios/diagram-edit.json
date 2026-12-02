@@ -1,0 +1,128 @@
+{
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/diagram.drawio"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 120000
+    },
+    {
+      "op": "wait",
+      "ms": 2000
+    },
+    {
+      "op": "query",
+      "as": "prep-loaded",
+      "timeoutMs": 90000,
+      "js": "(() => { const s = document.querySelector('.dg-spinner'); return document.querySelector('iframe') !== null && (!s || s.offsetParent === null || getComputedStyle(s).visibility === 'hidden') })()"
+    },
+    {
+      "op": "click",
+      "selector": "iframe"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "type",
+      "text": "\t"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "type",
+      "text": "\n"
+    },
+    {
+      "op": "wait",
+      "ms": 600
+    },
+    {
+      "op": "type",
+      "text": "SEU-E2E-diagram"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "screenshot",
+      "name": "diagram-editing"
+    },
+    {
+      "op": "type",
+      "text": "\u001b"
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "screenshot",
+      "name": "diagram-typed"
+    },
+    {
+      "op": "shortcut",
+      "name": "save"
+    },
+    {
+      "op": "wait",
+      "ms": 2500
+    },
+    {
+      "op": "shortcut",
+      "name": "closeTab"
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "open",
+      "path": "${WORK}/diagram.drawio"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 120000
+    },
+    {
+      "op": "wait",
+      "ms": 2000
+    },
+    {
+      "op": "query",
+      "as": "prep-reloaded",
+      "timeoutMs": 90000,
+      "js": "(() => { const s = document.querySelector('.dg-spinner'); return document.querySelector('iframe') !== null && (!s || s.offsetParent === null || getComputedStyle(s).visibility === 'hidden') })()"
+    },
+    {
+      "op": "query",
+      "as": "diagram-after",
+      "timeoutMs": 20000,
+      "js": "(async () => { const f = document.querySelector('iframe'); const w = f?.contentWindow; if (!w) return null; const origin = new URL(f.src, location.href).origin; const reply = new Promise((resolve) => { const on = (e) => { if (e.source !== w) return; let m; try { m = typeof e.data === 'string' ? JSON.parse(e.data) : e.data } catch { return } if (m?.event === 'export' && m?.message?.ieumId === 'e2e-label') { window.removeEventListener('message', on); resolve(typeof m.data === 'string' ? m.data : typeof m.xml === 'string' ? m.xml : JSON.stringify(m).slice(0, 2000)) } }; window.addEventListener('message', on); setTimeout(() => resolve(null), 15000) }); w.postMessage(JSON.stringify({ action: 'export', format: 'xml', ieumId: 'e2e-label' }), origin); return await reply })()"
+    },
+    {
+      "op": "screenshot",
+      "name": "diagram-after"
+    },
+    {
+      "op": "exportPdf",
+      "path": "${WORK}/diagram-export.pdf",
+      "confirmSelector": ".dg-primary"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "query",
+      "as": "export-status",
+      "js": "document.body.innerText.split('\\n').filter((line) => /export.*fail|fail.*export/i.test(line)).slice(0, 3).join(' | ')"
+    }
+  ]
+}
