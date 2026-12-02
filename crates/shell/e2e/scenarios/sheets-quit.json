@@ -1,0 +1,41 @@
+{
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/sheets-quit.xlsx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-goto",
+      "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'A1'}}) ?? null"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "type",
+      "text": "SEU-E2E-quit-sheets\n"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "shortcut",
+      "name": "quit"
+    },
+    {
+      "op": "dialog",
+      "answer": "save"
+    }
+  ]
+}

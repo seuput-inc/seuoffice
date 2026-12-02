@@ -1,0 +1,128 @@
+{
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/sheets-paste.xlsx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-goto",
+      "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'A1'}}) ?? null"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "clipboard",
+      "text": "SEU-E2E-PASTE-CELL"
+    },
+    {
+      "op": "shortcut",
+      "name": "paste"
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "query",
+      "as": "prep-goto-a1",
+      "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'A1'}}) ?? null"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "query",
+      "as": "paste-cell",
+      "js": "window.__seuofficeControl?.({cmd:'selection'}) ?? null"
+    },
+    {
+      "op": "query",
+      "as": "prep-goto-c1",
+      "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'C1'}}) ?? null"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "clipboard",
+      "text": "SEU-E2E-C1\tSEU-E2E-D1\nSEU-E2E-C2\tSEU-E2E-D2"
+    },
+    {
+      "op": "shortcut",
+      "name": "paste"
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "query",
+      "as": "prep-goto-d2",
+      "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'D2'}}) ?? null"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "query",
+      "as": "paste-block",
+      "js": "window.__seuofficeControl?.({cmd:'selection'}) ?? null"
+    },
+    {
+      "op": "shortcut",
+      "name": "save"
+    },
+    {
+      "op": "wait",
+      "ms": 2500
+    },
+    {
+      "op": "shortcut",
+      "name": "closeTab"
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "open",
+      "path": "${WORK}/sheets-paste.xlsx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-goto-reopen",
+      "js": "window.__seuofficeControl?.({cmd:'goto',target:{kind:'range',range:'D2'}}) ?? null"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "query",
+      "as": "paste-after",
+      "js": "window.__seuofficeControl?.({cmd:'selection'}) ?? null"
+    }
+  ]
+}

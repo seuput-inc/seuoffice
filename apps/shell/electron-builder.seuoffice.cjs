@@ -8,10 +8,7 @@
  * app updates itself from) and x64 Windows (NSIS). Linux, Intel Mac and
  * Windows on ARM are neither built nor released.
  *
- * Mac signing: with CSC_LINK (a Developer ID Application certificate) the app
- * is signed with the hardened runtime and notarized (APPLE_ID,
- * APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID, the names build/notarize-dmg.js
- * already reads). Without CSC_LINK it stays signed ad hoc, as upstream.
+ * Both Mac channels sign the app ad hoc, without a certificate or notarization.
  *
  * Size: the editor modules' own main bundles stay out of the package (see
  * withoutModuleMains). Chromium's locales all stay (no electronLanguages):
@@ -38,19 +35,21 @@ const mac = {
     { target: 'zip', arch: [RELEASE_ARCH.darwin] },
   ],
 }
-const macSigned = Boolean(process.env.CSC_LINK)
-if (macSigned) {
-  const missing = ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID'].filter(
-    (name) => !process.env[name],
-  )
-  // Gatekeeper refuses a Developer ID app that is not notarized
-  if (missing.length > 0) {
-    throw new Error(`CSC_LINK is set but notarization needs ${missing.join(', ')}`)
-  }
-  // no identity: electron-builder signs with the CSC_LINK certificate
-  delete mac.identity
-  mac.hardenedRuntime = true
-  mac.notarize = true
+if (process.platform === 'darwin') {
+  // Builder imports CSC_LINK before it invokes mac.sign, even for ad hoc signing.
+  if (process.env.CSC_LINK != null) throw new Error('Ad hoc Mac packaging cannot import CSC_LINK')
+  // Builder 26 looks for a keychain identity containing "-" before falling
+  // back to ad hoc. Pass the literal "-" to codesign even on a nonempty keychain.
+  mac.identity = '-'
+  mac.timestamp = 'none'
+  mac.sign = (options) =>
+    require('@electron/osx-sign').signAsync({
+      ...options,
+      identity: '-',
+      identityValidation: false,
+      preAutoEntitlements: false,
+      preEmbedProvisioningProfile: false,
+    })
 }
 
 const { linux: _linux, deb: _deb, rpm: _rpm, appImage: _appImage, ...shared } = base
@@ -109,10 +108,10 @@ const config = {
   ...shared,
   extraResources: withoutModuleMains(shared.extraResources),
   mac,
-  dmg: { ...base.dmg, sign: macSigned },
   win: { ...base.win, target: [{ target: 'nsis', arch: [RELEASE_ARCH.win32] }] },
   nsis: { ...base.nsis, useZip: true, differentialPackage: false },
   artifactBuildCompleted: writeInstallerBlockmap,
+  afterAllArtifactBuild: process.platform === 'darwin' ? null : shared.afterAllArtifactBuild,
   beforePack: async (context) => {
     const arch = Arch[context.arch]
     if (RELEASE_ARCH[context.electronPlatformName] !== arch) {

@@ -1,0 +1,123 @@
+{
+  "steps": [
+    {
+      "op": "open",
+      "path": "${WORK}/slides-ime.pptx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-blur",
+      "js": "(() => { document.activeElement?.blur?.(); return document.activeElement === document.body })()"
+    },
+    {
+      "op": "type",
+      "text": "\t"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "type",
+      "text": "\n"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "query",
+      "as": "prep-comp",
+      "js": "(() => { if (window.__comp) return true; window.__comp = []; for (const type of ['keydown', 'compositionstart', 'compositionupdate', 'compositionend', 'beforeinput', 'input', 'focusin', 'focusout']) document.addEventListener(type, (e) => window.__comp.push(type + ':' + (type === 'keydown' ? e.key + '/' + e.keyCode : (e.data === undefined || e.data === null ? '' : e.data)) + ':' + (e.target.tagName || '') + (e.target.className ? '.' + String(e.target.className).split(' ')[0] : '')), true); for (const type of ['focus', 'blur']) window.addEventListener(type, () => window.__comp.push('window:' + type)); return true })()"
+    },
+    {
+      "op": "ime",
+      "source": "ko-2set",
+      "keys": "gksrmf"
+    },
+    {
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "op": "query",
+      "as": "diag-slides-composition",
+      "js": "(window.__comp || []).join(' | ')"
+    },
+    {
+      "op": "query",
+      "as": "ime-before",
+      "js": "document.querySelector('.slide-text-editor')?.textContent ?? null"
+    },
+    {
+      "op": "type",
+      "text": "\u001b"
+    },
+    {
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "op": "shortcut",
+      "name": "save"
+    },
+    {
+      "op": "wait",
+      "ms": 2500
+    },
+    {
+      "op": "shortcut",
+      "name": "closeTab"
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "open",
+      "path": "${WORK}/slides-ime.pptx"
+    },
+    {
+      "op": "waitReady",
+      "timeoutMs": 60000
+    },
+    {
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "op": "query",
+      "as": "prep-blur-reopen",
+      "js": "(() => { document.activeElement?.blur?.(); return document.activeElement === document.body })()"
+    },
+    {
+      "op": "type",
+      "text": "\t"
+    },
+    {
+      "op": "wait",
+      "ms": 300
+    },
+    {
+      "op": "type",
+      "text": "\n"
+    },
+    {
+      "op": "wait",
+      "ms": 600
+    },
+    {
+      "op": "query",
+      "as": "ime-after",
+      "js": "document.querySelector('.slide-text-editor')?.textContent ?? null"
+    }
+  ]
+}

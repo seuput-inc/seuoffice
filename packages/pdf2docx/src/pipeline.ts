@@ -14,12 +14,12 @@ import {
   readDocMetadata,
   renderPageByIndexPng,
   renderPageWithoutTextPng,
-  withPdfDocument,
+  withPdfDocumentAsync,
 } from './extract'
 import type { ExtractedPage, PdfiumModule } from './extract'
 import type { IrPage, PageBlock, PageRender, TextBlock } from './ir'
 import { coverageRatio, type Rect } from './geometry'
-import { tryOcrScannedPage, type OcrEngine } from './ocr'
+import { recognizeScannedPage, tryOcrScannedPage, type OcrRecognition, type PageOcr } from './ocr'
 
 export interface ConvertOptions {
   /** initialized @embedpdf/pdfium module (see package header comment) */
@@ -34,7 +34,7 @@ export interface ConvertOptions {
    * Only pages with NO usable text layer enter the OCR path; every gate
    * failure keeps today's full-page-image fallback.
    */
-  ocr?: OcrEngine
+  ocr?: PageOcr
   /**
    * cell-data mode (xlsx exporter): the output carries data rows, not a page
    * facsimile, so bitmap fallbacks are pure loss. Keeps text covered by
@@ -295,17 +295,20 @@ export function isScannedDocument(pageResults: PageResult[], pages: number): boo
   return pages > 0 && scannedPages > pages / 2
 }
 
-export function extractIrDocument(pdf: Uint8Array, opts: ConvertOptions): IrDocument {
+export async function extractIrDocument(
+  pdf: Uint8Array,
+  opts: ConvertOptions,
+): Promise<IrDocument> {
   const m = opts.pdfium
   const irPages: IrPage[] = []
   const warnings: string[] = []
   const pageResults: PageResult[] = []
   let furnitureHf: FurnitureHf[] = []
 
-  withPdfDocument(
+  await withPdfDocumentAsync(
     m,
     pdf,
-    (doc) => {
+    async (doc) => {
       const total = m._FPDF_GetPageCount(doc)
       // a document that opens but exposes ZERO pages is unreadable in practice
       // (e.g. PDF 2.0 BrotliDecode page trees PDFium cannot decompress) — a
@@ -318,6 +321,7 @@ export function extractIrDocument(pdf: Uint8Array, opts: ConvertOptions): IrDocu
             renderScale: opts.renderScale,
             rasterizeVectorRegions: !opts.cellData,
             cellData: opts.cellData,
+            deferScannedRender: Boolean(opts.ocr),
           }),
         )
       }
@@ -350,6 +354,7 @@ export function extractIrDocument(pdf: Uint8Array, opts: ConvertOptions): IrDocu
       // one ordered-list run state for the whole document: a list split by a
       // page break keeps its numbering when the run continues on the next page
       const listSeq: ListSeq = { next: 0 }
+      let prefetchedHi: { index: number; render: PageRender | undefined } | undefined
 
       for (let i = 0; i < total; i++) {
         const extracted = extractedPages[i]!
@@ -365,14 +370,54 @@ export function extractIrDocument(pdf: Uint8Array, opts: ConvertOptions): IrDocu
         // gate failure keeps the full-page-image fallback below unchanged.
         // Recognition reads a dedicated >=3 px/pt render (~216 dpi) — the
         // scale-2 fallback render costs measurable accuracy on small print.
+        // Only an engine that answers later is awaited: with a synchronous one
+        // (Electron, CLI) the conversion never yields mid-document.
         let ocrConfidence: number | undefined
         if (page.scanned && opts.ocr) {
+          const fallbackScale = opts.renderScale ?? 2
+          const hiScale = Math.max(fallbackScale, 3)
           const hiRender =
-            renderPageByIndexPng(m, doc, i, Math.max(opts.renderScale ?? 2, 3)) ?? undefined
-          const recovered = tryOcrScannedPage(extracted, opts.ocr, hiRender, listSeq)
+            prefetchedHi && prefetchedHi.index === i
+              ? prefetchedHi.render
+              : (renderPageByIndexPng(m, doc, i, hiScale) ?? undefined)
+          prefetchedHi = undefined
+          // If the scale-3 render failed (e.g. bitmap allocation failure), lazily
+          // build the lower-scale fallback render before OCR so both sync and async
+          // OCR paths still receive the fallback bitmap and reuse it if OCR declines.
+          let fallbackRender: PageRender | undefined = extracted.render
+          if (!hiRender && !fallbackRender) {
+            fallbackRender = renderPageByIndexPng(m, doc, i, fallbackScale) ?? undefined
+          }
+          const answer = recognizeScannedPage(extracted, opts.ocr, hiRender ?? fallbackRender)
+          let recognition: OcrRecognition | null
+          if (answer instanceof Promise) {
+            // While an async OCR engine (such as the native OCR helper over worker IPC)
+            // runs out-of-process, pre-render the next scanned page so PDFium + PNG work
+            // overlaps with OS OCR instead of leaving the worker idle between pages.
+            let nextScanned = -1
+            for (let j = i + 1; j < total; j++) {
+              if (extractedPages[j]!.scanned && !extractedPages[j]!.degraded) {
+                nextScanned = j
+                break
+              }
+            }
+            if (nextScanned >= 0) {
+              prefetchedHi = {
+                index: nextScanned,
+                render: renderPageByIndexPng(m, doc, nextScanned, hiScale) ?? undefined,
+              }
+            }
+            recognition = await answer
+          } else {
+            recognition = answer
+          }
+          const recovered = tryOcrScannedPage(extracted, recognition, listSeq)
           if (recovered) {
             page = recovered.page
             ocrConfidence = recovered.confidence
+          } else if (!page.render) {
+            page.render =
+              fallbackRender ?? renderPageByIndexPng(m, doc, i, fallbackScale) ?? undefined
           }
         }
 

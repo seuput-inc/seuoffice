@@ -129,6 +129,7 @@ function wasiImports(memory: () => WebAssembly.Memory): WebAssembly.ModuleImport
 }
 
 let engine: EngineExports | null = null
+let compiledModule: WebAssembly.Module | null = null
 
 /** A function the engine may call back during one `engineCall`: text in, text out. */
 export type EngineCallback = (input: string) => string
@@ -198,43 +199,65 @@ function imports(): WebAssembly.Imports {
   }
 }
 
-function adopt(instance: WebAssembly.Instance): void {
+function adopt(instance: WebAssembly.Instance, module: WebAssembly.Module): void {
   engine = instance.exports as unknown as EngineExports
+  compiledModule = module
 }
 
 /** Instantiate the engine from its bytes, synchronously. A second call does nothing. */
 export function initEngineSync(bytes: BufferSource): void {
   if (engine) return
-  adopt(new WebAssembly.Instance(new WebAssembly.Module(bytes), imports()))
+  const module = new WebAssembly.Module(bytes)
+  adopt(new WebAssembly.Instance(module, imports()), module)
 }
 
 /**
- * Instantiate the engine from a URL, a fetch response or its bytes. Await it
- * once before the first call. A second call does nothing.
+ * Instantiate the engine from a URL, a fetch response, its bytes, or an already-compiled
+ * `WebAssembly.Module` (e.g. shared with a Web Worker). Await it once before the first call.
+ * A second call does nothing.
  */
-export async function initEngine(source: string | URL | Response | BufferSource): Promise<void> {
+export async function initEngine(
+  source: string | URL | Response | BufferSource | WebAssembly.Module,
+): Promise<void> {
   if (engine) return
+  if (source instanceof WebAssembly.Module) {
+    const instance = await WebAssembly.instantiate(source, imports())
+    if (!engine) adopt(instance, source)
+    return
+  }
+  let resolved: Response | BufferSource = source as Response | BufferSource
   if (typeof source === 'string' || source instanceof URL) {
-    source = await fetch(source)
+    resolved = await fetch(source)
   }
-  if (source instanceof Response) {
-    const response = source
-    try {
-      const { instance } = await WebAssembly.instantiateStreaming(response.clone(), imports())
-      if (!engine) adopt(instance)
+  if (resolved instanceof Response) {
+    // WebAssembly.instantiateStreaming strictly requires the exact lowercase MIME
+    // type `application/wasm` with no parameters or uppercase characters (Node rejects
+    // `Application/Wasm` and `application/wasm; charset=utf-8` with TypeError).
+    const contentType = resolved.headers.get('content-type')?.trim()
+    if (
+      resolved.ok &&
+      contentType === 'application/wasm' &&
+      typeof WebAssembly.instantiateStreaming === 'function'
+    ) {
+      const { module, instance } = await WebAssembly.instantiateStreaming(resolved, imports())
+      if (!engine) adopt(instance, module)
       return
-    } catch {
-      // a server that does not answer application/wasm: compile the bytes instead
-      source = await response.arrayBuffer()
     }
+    // a server that does not answer an exact application/wasm MIME type: compile the bytes instead
+    resolved = await resolved.arrayBuffer()
   }
-  const { instance } = await WebAssembly.instantiate(source, imports())
-  if (!engine) adopt(instance)
+  const { module, instance } = await WebAssembly.instantiate(resolved, imports())
+  if (!engine) adopt(instance, module)
 }
 
 /** Whether `initEngine` or `initEngineSync` has run. */
 export function engineReady(): boolean {
   return engine !== null
+}
+
+/** The compiled WebAssembly module for sharing across same-origin workers without recompiling. */
+export function engineModule(): WebAssembly.Module | null {
+  return compiledModule
 }
 
 /** The UTF-8 length of `text`: what `TextEncoder.encodeInto` writes for it. */

@@ -182,6 +182,7 @@ import { EASY_WORDS_COMMAND, REDO_GATE, RUN_LOCK_GATE } from '../studio-plugin/a
 import { HANCOM_KEYS_MODULE, studioCommandIds } from '../studio-plugin/hancom-keys.mjs'
 import { PC_FONTS_MODULE } from '../studio-plugin/pc-fonts.mjs'
 import { READ_ONLY_MODULE } from '../studio-plugin/read-only.mjs'
+import { WEBKIT_MODELESS_IME_MODULE } from '../studio-plugin/webkit-modeless-ime.mjs'
 import { COLLAB_PASTE_PATCHES } from './collab-paste-patches.mjs'
 
 /** Must equal RENDERER_SCHEME in packages/electron-utils/src/renderer-scheme.ts. */
@@ -207,6 +208,9 @@ export { PC_FONTS_MODULE }
 
 /** Module specifier the studio-read-only-* patches import; build-studio.mjs aliases it. */
 export { READ_ONLY_MODULE }
+
+/** Module specifier the studio-webkit-modeless-ime patch imports; build-studio.mjs aliases it. */
+export { WEBKIT_MODELESS_IME_MODULE }
 export const COLLAB_INPUT_MODULE = '@seuoffice/studio-collab-input'
 const COLLAB_IMPORT = `import { studioCollab } from '${COLLAB_INPUT_MODULE}';`
 const COLLAB_TRANSACTION_IMPORT = `import { runStudioTransaction, studioCollab } from '${COLLAB_INPUT_MODULE}';`
@@ -233,13 +237,26 @@ const PATCHES = {
   ...COLLAB_PASTE_PATCHES,
   'sdk-scheme': {
     file: /[\\/]@rhwp[\\/]editor[\\/]transport\.js$/,
-    find: "if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {",
-    replace: `if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:' && targetUrl.protocol !== '${APP_SCHEME}:') {`,
+    // The shell serves each module from its own scheme (`genoffice-app-hwp`, on macOS), and
+    // WebKit gives a URL of such a scheme the opaque origin "null", which postMessage refuses as
+    // a target: the origin is built from the scheme and host instead.
+    find: [
+      "    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {",
+      "      throw new Error('studioUrl must use HTTP(S)');",
+      '    }',
+      '    this._targetOrigin = targetUrl.origin;',
+    ].join('\n'),
+    replace: [
+      `    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:' && targetUrl.protocol !== '${APP_SCHEME}:' && !targetUrl.protocol.startsWith('${APP_SCHEME}-')) {`,
+      "      throw new Error('studioUrl must use HTTP(S)');",
+      '    }',
+      "    this._targetOrigin = targetUrl.origin !== 'null' ? targetUrl.origin : targetUrl.protocol + '//' + targetUrl.host;",
+    ].join('\n'),
   },
   'studio-scheme': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]embed[\\/]protocol\.ts$/,
     find: "return protocol === 'http:' || protocol === 'https:';",
-    replace: `return protocol === 'http:' || protocol === 'https:' || protocol === '${APP_SCHEME}:';`,
+    replace: `return protocol === 'http:' || protocol === 'https:' || protocol === '${APP_SCHEME}:' || protocol.startsWith('${APP_SCHEME}-');`,
   },
   'studio-password-flag': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]main\.ts$/,
@@ -1574,6 +1591,61 @@ const PATCHES = {
       },
     ],
   },
+  'studio-webkit-modeless-ime': {
+    file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler-text\.ts$/,
+    edits: [
+      {
+        find: "import { showConfirm } from '@/ui/confirm-dialog';",
+        replace:
+          `import { adoptWebKitModelessComposition, finishWebKitModelessComposition, handleWebKitModelessInput, isMacWebKit } from '${WEBKIT_MODELESS_IME_MODULE}';\n` +
+          "import { showConfirm } from '@/ui/confirm-dialog';",
+      },
+      {
+        find: [
+          'export function onCompositionStart(this: any): void {',
+          '  this.compositionBodyLogical = false;',
+          "  if (this._cellBlockLetterImeGuard?.consume('compositionstart')) {",
+          '    clearCellBlockLetterImeFollowup.call(this);',
+          '    return;',
+          '  }',
+        ].join('\n'),
+        replace: [
+          'export function onCompositionStart(this: any): void {',
+          '  this.compositionBodyLogical = false;',
+          "  if (this._cellBlockLetterImeGuard?.consume('compositionstart')) {",
+          '    clearCellBlockLetterImeFollowup.call(this);',
+          '    return;',
+          '  }',
+          '  if (adoptWebKitModelessComposition(this)) return;',
+        ].join('\n'),
+      },
+      {
+        find: '  if (anchor && finalLength > 0 && !headerFooterSelectionComposition) {',
+        replace:
+          '  if (finishWebKitModelessComposition(this, anchor, finalLength, fragmentId)) {\n' +
+          '    // Selection replacement already recorded as a single snapshot undo entry.\n' +
+          '  } else if (anchor && finalLength > 0 && !headerFooterSelectionComposition) {',
+      },
+      {
+        find: '  if (!committedComposition && this._isIOS && !this.isComposing) {',
+        replace: [
+          '  if (!committedComposition && !this.isComposing && !this._isIOS && isMacWebKit() && handleWebKitModelessInput(this, e, text, charCount, (mode: string, anchor: any, inserted: string, ih: any, meta: any) => {',
+          "    if (mode === 'headerFooter' && meta?.hfTarget) {",
+          '      return new InsertTextInHeaderFooterCommand(meta.hfTarget.target, meta.hfTarget.paraIdx, anchor.charOffset, inserted);',
+          '    }',
+          "    if (mode === 'footnote' && meta?.fnTarget) {",
+          '      return new InsertTextInFootnoteCommand(meta.fnTarget.target, meta.fnTarget.innerParaIdx, anchor.charOffset, inserted);',
+          '    }',
+          '    if (meta?.bodyLogical) {',
+          "      return new InsertTextCommand(anchor, inserted, undefined, ih.getPendingCharShape?.(), '', meta.fragmentId === null || meta.fragmentId === undefined ? [] : [meta.fragmentId], true);",
+          '    }',
+          '    return new InsertTextCommand(anchor, inserted);',
+          '  })) return;',
+          '  if (!committedComposition && this._isIOS && !this.isComposing) {',
+        ].join('\n'),
+      },
+    ],
+  },
   'studio-read-only-pointer': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler-mouse\.ts$/,
     edits: [
@@ -1786,6 +1858,7 @@ export const STUDIO_PATCHES = /** @type {const} */ ([
   'studio-collab-events',
   'studio-collab-snapshot',
   'studio-collab-commit-ime',
+  'studio-webkit-modeless-ime',
   ...Object.keys(COLLAB_PASTE_PATCHES),
   'studio-dialogs-input-handler',
   'studio-dialogs-main',

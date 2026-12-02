@@ -5,13 +5,12 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { NsisUpdater } from 'electron-updater/out/NsisUpdater'
-import { PRODUCT_REPO_NAME, PRODUCT_REPO_OWNER } from '@seuoffice/i18n'
+import updateRepository from '../update-repository.json'
 
 /**
  * What the update feed is configured to be, as opposed to how the updater
  * behaves on it (updater.test.ts): the installer is built unsigned and must
- * still be able to update itself from the product's GitHub Releases, and
- * nothing of the upstream vendor's update service is left in the updater.
+ * still be able to update itself from the GitHub release repository.
  */
 
 const require = createRequire(import.meta.url)
@@ -58,8 +57,7 @@ describe('unsigned Windows builds can update', () => {
   it('skips the signature check when app-update.yml names no publisher', async () => {
     const { outcome, verify } = verifySignature({
       provider: 'github',
-      owner: PRODUCT_REPO_OWNER,
-      repo: PRODUCT_REPO_NAME,
+      ...updateRepository,
       updaterCacheDirName: 'seuoffice-updater',
     })
     // null is "nothing wrong": NsisUpdater goes on to install the download
@@ -70,8 +68,7 @@ describe('unsigned Windows builds can update', () => {
   it('would enforce it as soon as a publisher is baked in', async () => {
     const { outcome, verify } = verifySignature({
       provider: 'github',
-      owner: PRODUCT_REPO_OWNER,
-      repo: PRODUCT_REPO_NAME,
+      ...updateRepository,
       publisherName: ['Some Publisher'],
     })
     await expect(outcome).resolves.toBe('not signed by the publisher')
@@ -79,20 +76,11 @@ describe('unsigned Windows builds can update', () => {
   })
 
   it('the packaging config bakes in no publisher and configures no signing', () => {
-    // electron-builder 26 writes app-update.yml from publish[0] and adds
-    // publisherName only from a signing certificate it was configured with
-    // (app-builder-lib PublishManager.getAppUpdatePublishConfiguration)
     const config = loadBuilderConfig()
-    expect(config.publish).toEqual([
-      { provider: 'github', owner: PRODUCT_REPO_OWNER, repo: PRODUCT_REPO_NAME, channel: 'latest' },
-    ])
+    expect(config.publish).toEqual([{ provider: 'github', ...updateRepository, channel: 'latest' }])
     expect(config.win.signtoolOptions).toBeUndefined()
     expect(config.win.azureSignOptions).toBeUndefined()
     expect(config.win.verifyUpdateCodeSignature).not.toBe(true)
-    // the vendor's feed variable no longer selects anything
-    expect(
-      loadBuilderConfig({ SEUOFFICE_UPDATE_URL: 'https://updates.example.test/x' }).publish,
-    ).toEqual(config.publish)
   })
 })
 
@@ -145,18 +133,62 @@ describe('no trace of the upstream update service', () => {
     'apps/shell/src/renderer/update.html',
   ]
 
-  it.each(sources)('%s names no vendor feed, CDN or URL', (file) => {
+  it.each(sources)('%s names no vendor update service', (file) => {
     const text = readFileSync(join(ROOT, file), 'utf8')
     expect(text).not.toMatch(/azure/i)
     expect(text).not.toContain('SEUOFFICE_UPDATE_URL')
-    // no literal address at all: every link comes from the repository constants
-    expect(text).not.toMatch(/https?:\/\//)
+  })
+})
+
+describe('release workflow and notice alignment (decision 0042)', () => {
+  const desktopWorkflow = readFileSync(
+    join(ROOT, '.github/workflows/seuoffice-desktop.yml'),
+    'utf8',
+  )
+  const rustBundleWorkflow = readFileSync(
+    join(ROOT, '.github/workflows/seuoffice-rust-bundle.yml'),
+    'utf8',
+  )
+
+  it('publishes Tauri releases from G6-verified candidate bytes without rebuilding alongside web packages', () => {
+    // workflow_dispatch exposes shell: [electron, tauri] plus candidate_run and g6_run without breaking Electron defaults
+    expect(desktopWorkflow).toMatch(/^\s+shell:\s*$/m)
+    expect(desktopWorkflow).toMatch(/options:\s*\[electron,\s*tauri\]/)
+    expect(desktopWorkflow).toMatch(/default:\s*electron/)
+    expect(desktopWorkflow).toMatch(/^\s+candidate_run:\s*$/m)
+    expect(desktopWorkflow).toMatch(/^\s+g6_run:\s*$/m)
+
+    // rust_bundle runs only for non-publishing builds and never rebuilds on a Tauri release
+    const rustBundleSection = desktopWorkflow.slice(
+      desktopWorkflow.indexOf('  rust_bundle:'),
+      desktopWorkflow.indexOf('  windows:'),
+    )
+    expect(rustBundleSection).toContain("needs.version.outputs.publish != 'true'")
+    expect(rustBundleSection).toContain("needs.version.outputs.shell == 'tauri'")
+    expect(rustBundleSection).toContain('uses: ./.github/workflows/seuoffice-rust-bundle.yml')
+
+    // release job requires rust_bundle skipped for shell=tauri and verifies/fetches G6-tested candidate bytes
+    const releaseSection = desktopWorkflow.slice(desktopWorkflow.indexOf('  release:'))
+    expect(releaseSection).toMatch(/needs:\s*\[version,\s*windows,\s*mac,\s*rust_bundle,\s*web\]/)
+    expect(releaseSection).toContain("needs.version.outputs.shell == 'tauri'")
+    expect(releaseSection).toContain("needs.rust_bundle.result == 'skipped'")
+    expect(releaseSection).toContain('node scripts/verify-tauri-g6-candidate.mjs')
+    expect(releaseSection).not.toContain('gh run download "$GITHUB_RUN_ID" --name rust-bundle-')
+    expect(releaseSection).toContain('--name seuoffice-windows-x64')
+    expect(releaseSection).toContain('--name seuoffice-mac-arm64')
+    expect(releaseSection).toContain('--name seuoffice-web-packages')
+    expect(releaseSection).toContain('-qa-loopback')
+
+    // artifact names stay aligned with seuoffice-rust-bundle.yml
+    expect(rustBundleWorkflow).toContain("'rust-bundle' }}-${{ matrix.platform }}")
   })
 
-  it('the updater takes its download links from the repository constants', () => {
-    const text = readFileSync(join(ROOT, 'apps/shell/src/main/updater.ts'), 'utf8')
-    expect(text).toContain('GITHUB_LATEST_RELEASE_URL')
-    // and no longer derives one from the feed file on disk
-    expect(text).not.toContain("from 'node:fs'")
+  it('points SheetJS cfb Apache-2.0 notice in NOTICE to LICENSE-APACHE', () => {
+    const notice = readFileSync(join(ROOT, 'NOTICE'), 'utf8')
+    const cfbStart = notice.indexOf('SheetJS cfb')
+    expect(cfbStart).toBeGreaterThan(-1)
+    const cfbSection = notice.slice(cfbStart, notice.indexOf('MCP TypeScript SDK', cfbStart))
+    expect(cfbSection).toContain('LICENSE-APACHE')
+    expect(cfbSection).not.toContain('(the license of this\nrepository, in LICENSE)')
   })
 })

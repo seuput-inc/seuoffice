@@ -10,6 +10,8 @@ name: seuoffice migration
 # check of the harness itself, and the baseline the CEF build must equal.
 #   gh workflow run "seuoffice migration" --ref <branch>
 #   gh workflow run "seuoffice migration" --ref <branch> -f to_run=<id> -f to_version=<version> -f to_source_sha=<sha> -f next_run=<id> -f next_version=<version> -f next_source_sha=<sha>
+# Verify a nonpublishing bridge build for G6 preparation without running either app:
+#   gh workflow run "seuoffice migration" --ref integration/tauri-first-candidate -f bridge_provenance_only=true -f to_run=<id> -f to_version=<version> -f to_source_sha=<sha>
 # A published release, a pre-release included, is checked before it is
 # promoted: the installed release `from` updates through its own update window
 # to the release `to_tag`, served from that release's own latest*.yml and
@@ -26,6 +28,28 @@ on:
     branches: ['migration-test/**']
   workflow_dispatch:
     inputs:
+      produce_loopback_bundle:
+        description: Build two nonpromotable Tauri versions from this commit, without installing or publishing
+        type: boolean
+        default: false
+      loopback_bridge:
+        description: 'Test only the two QA updates on hosted runners. Pin the loopback Electron run:version:source-sha; the released Electron hop stays BLOCKED.'
+        type: string
+        required: false
+      loopback_fault:
+        description: 'Windows-only NSIS rollback fault for loopback_bridge (none, kill-installer, block-start, lock-file)'
+        type: choice
+        options: [none, kill-installer, block-start, lock-file]
+        default: none
+      loopback_fault_stage:
+        description: 'Hop to inject loopback_fault on Windows (first = Electron->Tauri, next = Tauri->Tauri)'
+        type: choice
+        options: [first, next]
+        default: first
+      bridge_provenance_only:
+        description: Verify Electron bridge provenance only (no installation, migration or release receipt)
+        type: boolean
+        default: false
       from:
         description: Electron releases to start from, comma separated tags; "oldest" and "previous" are resolved
         required: false
@@ -66,6 +90,10 @@ on:
         description: Windows faults to run, comma separated (none, kill-installer, block-start, lock-file); default none with to_tag, all otherwise
         required: false
         default: ''
+      unmodified_candidate:
+        description: Run unmodified real-UI G6 verification without localhost feed rewrite or macOS re-signing (required to issue rust-migration-receipt)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -76,10 +104,146 @@ env:
   GH_REPO: seuput-inc/seuoffice
 
 jobs:
+  check-loopback-bundle-inputs:
+    if: github.event_name == 'workflow_dispatch' && inputs.produce_loopback_bundle
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          OTHER_MODE: ${{ inputs.bridge_provenance_only || inputs.unmodified_candidate || inputs.loopback_bridge != '' || inputs.to_tag != '' || inputs.next_tag != '' || inputs.to_run != '' || inputs.next_run != '' || inputs.to_source_sha != '' || inputs.next_source_sha != '' || inputs.faults != '' || inputs.from != 'oldest,previous' }}
+        run: |
+          test "$GITHUB_REPOSITORY" = seuput-inc/seuoffice
+          test "$GITHUB_REF" = refs/heads/integration/tauri-first-candidate
+          test "$OTHER_MODE" = false
+
+  produce-loopback-bundle:
+    needs: check-loopback-bundle-inputs
+    uses: ./.github/workflows/seuoffice-rust-bundle.yml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      source_sha: ${{ github.sha }}
+      version: ${{ inputs.to_version }}
+      next_version: ${{ inputs.next_version }}
+      mode: loopback
+
+  bridge-provenance:
+    if: github.event_name == 'workflow_dispatch' && inputs.bridge_provenance_only && inputs.loopback_bridge == '' && !inputs.produce_loopback_bundle && !inputs.unmodified_candidate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    env:
+      BRIDGE_RUN: ${{ inputs.to_run }}
+      BRIDGE_VERSION: ${{ inputs.to_version }}
+      BRIDGE_SHA: ${{ inputs.to_source_sha }}
+    steps:
+      - name: Require the approved branch and one bridge build
+        env:
+          FROM: ${{ inputs.from }}
+          MIGRATION_TARGETS: ${{ inputs.next_run || inputs.next_version || inputs.next_source_sha || inputs.to_tag || inputs.next_tag || inputs.faults }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == seuput-inc/seuoffice && "$GITHUB_REF" == refs/heads/integration/tauri-first-candidate ]]
+          [[ -z "$MIGRATION_TARGETS" && ( -z "$FROM" || "$FROM" == oldest,previous ) ]]
+          [[ "$BRIDGE_RUN" =~ ^[1-9][0-9]*$ && "$BRIDGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BRIDGE_SHA" =~ ^[a-f0-9]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify the bridge provenance for both platforms
+        run: |
+          set -euo pipefail
+          # Reject an unrelated workflow before extracting either of its archives.
+          gh api "repos/$GH_REPO/actions/runs/$BRIDGE_RUN" | jq -e \
+            --arg repo "$GH_REPO" --arg branch "$GITHUB_REF_NAME" --arg sha "$BRIDGE_SHA" \
+            '.head_repository.full_name == $repo and .head_branch == $branch and .head_sha == $sha and
+             .path == ".github/workflows/seuoffice-desktop.yml" and .event == "workflow_dispatch" and
+             .status == "completed" and .conclusion == "success"' >/dev/null
+          out="$RUNNER_TEMP/bridge-provenance"
+          mkdir "$out"
+          for platform in win32 darwin; do
+            name=seuoffice-windows-x64
+            if [[ "$platform" == darwin ]]; then name=seuoffice-mac-arm64; fi
+            dir="$RUNNER_TEMP/$name"
+            gh run download "$BRIDGE_RUN" --repo "$GH_REPO" --name "$name" --dir "$dir"
+            node tools/migration-test/bridge-artifact.mjs "$platform" "$BRIDGE_RUN" "$BRIDGE_VERSION" "$BRIDGE_SHA" "$dir" > "$out/$platform.json"
+          done
+          jq -es '.[0].invocation == .[1].invocation' "$out/win32.json" "$out/darwin.json" >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: electron-bridge-provenance
+          path: ${{ runner.temp }}/bridge-provenance/
+          if-no-files-found: error
+
+  loopback-suffix:
+    if: github.event_name == 'workflow_dispatch' && inputs.loopback_bridge != '' && !inputs.produce_loopback_bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+        channel: [latest, stable]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    env:
+      G6_CHANNEL: ${{ matrix.channel }}
+      G6_FAULT: ${{ matrix.os == 'windows-2022' && inputs.loopback_fault || 'none' }}
+      G6_FAULT_STAGE: ${{ matrix.os == 'windows-2022' && inputs.loopback_fault_stage || 'first' }}
+    steps:
+      - name: Skip macOS when running a Windows-only rollback fault
+        if: matrix.os != 'windows-2022' && inputs.loopback_fault != 'none'
+        run: echo "Loopback fault ${{ inputs.loopback_fault }} is Windows-only"
+      - if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify separate loopback builds and pin both targets
+        if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
+        shell: bash
+        env:
+          G6_BRIDGE: ${{ inputs.loopback_bridge }}
+          TO_RUN: ${{ inputs.to_run }}
+          TO_VERSION: ${{ inputs.to_version }}
+          TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
+          NEXT_RUN: ${{ inputs.next_run }}
+          NEXT_VERSION: ${{ inputs.next_version }}
+          NEXT_SOURCE_SHA: ${{ inputs.next_source_sha }}
+          OTHER_MODE: ${{ inputs.bridge_provenance_only || inputs.unmodified_candidate || inputs.to_tag != '' || inputs.next_tag != '' || inputs.faults != '' || inputs.from != 'oldest,previous' }}
+        run: |
+          test "$OTHER_MODE" = false
+          node --test crates/shell/bundle/hooks.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs tools/migration-test/g6-windows.test.mjs
+          node tools/migration-test/g6-run.mjs prepare
+      - name: Install the QA bridge and observe two in-app updates
+        if: matrix.os == 'windows-2022' || inputs.loopback_fault == 'none'
+        env:
+          GH_TOKEN: ''
+        run: node tools/migration-test/g6-run.mjs execute
+      - if: always() && (matrix.os == 'windows-2022' || inputs.loopback_fault == 'none')
+        uses: actions/upload-artifact@v4
+        with:
+          name: g6-loopback-suffix-${{ matrix.os }}-${{ matrix.channel }}-${{ inputs.loopback_fault }}-${{ inputs.loopback_fault_stage }}
+          path: ${{ runner.temp }}/g6-result.json
+          if-no-files-found: error
+
   resolve:
+    if: ${{ !inputs.bridge_provenance_only && !inputs.loopback_bridge && !inputs.produce_loopback_bundle }}
     runs-on: ubuntu-latest
     outputs:
       faults: ${{ steps.r.outputs.faults }}
+      channels: ${{ steps.r.outputs.channels }}
       real_feed: ${{ steps.r.outputs.real_feed }}
       from: ${{ steps.r.outputs.from }}
       to: ${{ steps.r.outputs.to }}
@@ -93,8 +257,9 @@ jobs:
           node-version: 22
           cache: npm
       # no step here runs Electron: --ignore-scripts skips its download
-      - name: Quit policy tests
+      - name: Check bridge provenance rules and quit policy
         run: |
+          node --test crates/shell/bundle/hooks.test.mjs tools/migration-test/bridge-artifact.test.mjs tools/migration-test/feed.test.mjs tools/migration-test/g6-profile.test.mjs tools/migration-test/g6-run.test.mjs tools/migration-test/g6-windows.test.mjs tools/migration-test/mac-runner.test.mjs tools/migration-test/migration-workflow.test.mjs
           npm ci --ignore-scripts
           npx vitest run --root tools/migration-test
       - id: t
@@ -115,16 +280,23 @@ jobs:
           NEXT_TAG: ${{ inputs.next_tag || steps.t.outputs.next_tag }}
           FAULTS: ${{ inputs.faults || steps.t.outputs.faults }}
           FROM: ${{ inputs.from || steps.t.outputs.from || 'oldest,previous' }}
+          UNMODIFIED_CANDIDATE: ${{ inputs.unmodified_candidate }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           if [ -n "$TO_TAG$NEXT_TAG" ] && [ -n "$TO_RUN$TO_VERSION$TO_SOURCE_SHA$NEXT_RUN$NEXT_VERSION$NEXT_SOURCE_SHA" ]; then
             fail "Release tags and candidate runs are separate targets"
           fi
           [ -z "$NEXT_TAG" ] || [ -n "$TO_TAG" ] || fail "next_tag needs to_tag"
+          if [ "$UNMODIFIED_CANDIDATE" = true ] && [ -z "$TO_RUN" ]; then
+            fail "unmodified_candidate requires candidate runs to_run and next_run"
+          fi
           if [ -n "$TO_RUN$TO_VERSION$TO_SOURCE_SHA$NEXT_RUN$NEXT_VERSION$NEXT_SOURCE_SHA" ]; then
             for value in "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA"; do
               [ -n "$value" ] || fail "Both candidates require a run, exact version and source SHA"
             done
+            [[ "$TO_SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$NEXT_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || fail "Candidate source SHAs must be 40 lowercase hex characters"
+            [ "$TO_SOURCE_SHA" = "$NEXT_SOURCE_SHA" ] || fail "to_source_sha and next_source_sha must match the same trusted source commit"
+            [ "$TO_SOURCE_SHA" = "$GITHUB_SHA" ] || fail "to_source_sha ($TO_SOURCE_SHA) and next_source_sha ($NEXT_SOURCE_SHA) must match workflow commit GITHUB_SHA ($GITHUB_SHA)"
             node -e 'const parse = s => { if (!/^\d+\.\d+\.\d+$/.test(s)) throw Error("Expected x.y.z versions"); return s.split(".").map(BigInt) }; const a = parse(process.env.TO_VERSION), b = parse(process.env.NEXT_VERSION); if (!(b[0] > a[0] || b[0] === a[0] && (b[1] > a[1] || b[1] === a[1] && b[2] > a[2]))) throw Error("next_version must be greater than to_version")'
           fi
           FROM=$(echo "$FROM" | tr -d ' ')
@@ -138,7 +310,17 @@ jobs:
               echo "$names" | grep -qxF "$need" || fail "Release $tag has no $need"
             done
           }
-          has_installer() { gh release view "$1" --json assets -q '.assets[].name' | grep -q '^SeuOffice-Setup-.*\.exe$'; }
+          has_installer() {
+            local tag=$1 v=${1#v} names
+            names=$(gh release view "$tag" --json assets -q '.assets[].name')
+            if [ -n "$TO_RUN" ]; then
+              for need in "SeuOffice-Setup-$v.exe" "SeuOffice-Setup-$v-stable.exe" "SeuOffice-$v-arm64-mac.zip" "SeuOffice-$v-arm64-mac-stable.zip"; do
+                echo "$names" | grep -qxF "$need" || return 1
+              done
+              return 0
+            fi
+            echo "$names" | grep -q '^SeuOffice-Setup-.*\.exe$'
+          }
           stable=()
           oldest='' previous=''
           if [ -z "$TO_TAG" ] || [ "$uses_keywords" = true ]; then
@@ -181,9 +363,18 @@ jobs:
             case "$fault" in none|kill-installer|block-start|lock-file) ;; *) fail "Unknown fault $fault" ;; esac
           done
           echo "faults=$(echo "$faults" | tr ',' '\n' | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
-          echo "from $from, to ${to:-run $TO_RUN}, next ${next:-run $NEXT_RUN}, faults $faults"
+          if [ -n "$TO_RUN" ]; then
+            channels='["latest","stable"]'
+          else
+            channels='["latest"]'
+          fi
+          echo "channels=$channels" >> "$GITHUB_OUTPUT"
+          echo "from $from, to ${to:-run $TO_RUN}, next ${next:-run $NEXT_RUN}, faults $faults, channels $channels"
 
   windows:
+    # Modified-install baseline and published-tag smoke driver (rewrites
+    # app-update.yml to localhost; never feeds release-receipt).
+    if: ${{ !inputs.unmodified_candidate }}
     needs: resolve
     runs-on: windows-latest
     timeout-minutes: 60
@@ -191,6 +382,7 @@ jobs:
       fail-fast: false
       matrix:
         from: ${{ fromJSON(needs.resolve.outputs.from) }}
+        channel: ${{ fromJSON(needs.resolve.outputs.channels) }}
         fault: ${{ fromJSON(needs.resolve.outputs.faults) }}
     steps:
       - uses: actions/checkout@v4
@@ -201,6 +393,7 @@ jobs:
         id: builds
         shell: bash
         env:
+          CHANNEL: ${{ matrix.channel }}
           TO_RUN: ${{ inputs.to_run }}
           TO_VERSION: ${{ inputs.to_version }}
           TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
@@ -215,13 +408,14 @@ jobs:
           get() {
             local prefix=$1 run=$2 version=$3 sha=$4 release=$5 dir="$RUNNER_TEMP/$1"
             if [ -n "$run" ]; then
-              node tools/migration-test/candidate.mjs win32 "$run" "$version" "$sha" "$dir" "$prefix"
+              node tools/migration-test/candidate.mjs win32 "$run" "$version" "$sha" "$dir" "$prefix" release "${CHANNEL:-latest}"
             else
               version=${release#v}
               mkdir -p "$dir"
-              local name="SeuOffice-Setup-$version.exe" more=()
-              [ "$REAL_FEED" != true ] || more=(--pattern "$name.blockmap" --pattern latest.yml)
-              gh release download "$release" --dir "$dir" --pattern "$name" "${more[@]}"
+              local name="SeuOffice-Setup-$version.exe"
+              local patterns=(--pattern "$name")
+              [ "$REAL_FEED" != true ] || patterns+=(--pattern "$name.blockmap" --pattern latest.yml)
+              gh release download "$release" --dir "$dir" "${patterns[@]}"
               test -f "$dir/$name"
               echo "$prefix=$(cygpath -w "$dir/$name")" >> "$GITHUB_OUTPUT"
               echo "${prefix}_version=$version" >> "$GITHUB_OUTPUT"
@@ -233,23 +427,43 @@ jobs:
           }
           get to "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$TO_RELEASE"
           if [ -n "$NEXT_RUN$NEXT_RELEASE" ]; then get next "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$NEXT_RELEASE"; fi
-      - name: Update from ${{ matrix.from }} (${{ matrix.fault }})
+      - name: Update from ${{ matrix.from }} (${{ matrix.channel }}, ${{ matrix.fault }})
         shell: pwsh
         run: |
           $next = @{ Next = '${{ steps.builds.outputs.next }}'; NextVersion = '${{ steps.builds.outputs.next_version }}' }
           ./tools/migration-test/win-desktop.ps1 -From '${{ matrix.from }}' -To '${{ steps.builds.outputs.to }}' `
-            -ToVersion '${{ steps.builds.outputs.to_version }}' -Fault '${{ matrix.fault }}' `
+            -ToVersion '${{ steps.builds.outputs.to_version }}' -Channel '${{ matrix.channel }}' -Fault '${{ matrix.fault }}' `
             -ToReceipt '${{ steps.builds.outputs.to_receipt }}' -NextReceipt '${{ steps.builds.outputs.next_receipt }}' `
             -ToYml '${{ steps.builds.outputs.to_yml }}' -NextYml '${{ steps.builds.outputs.next_yml }}' `
             -Out "$env:RUNNER_TEMP\migration" @next
-      - if: always()
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'g6-secrets*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $uploadDir = Join-Path $env:RUNNER_TEMP 'migration'
+          if (Test-Path -LiteralPath $uploadDir) {
+            $leaked = @(Get-ChildItem -LiteralPath $uploadDir -Recurse -Force | Where-Object {
+              $_.Name -match '\.(key|pem|p12|pfx|pw)$' -or $_.Name -match '^(proxy-tls|g6-secrets)'
+            })
+            if ($leaked.Count -gt 0) {
+              $leaked | ForEach-Object { Write-Error "Refusing artifact upload: secret material present at $($_.FullName)" }
+              exit 1
+            }
+          }
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: migration-windows-${{ matrix.from }}-${{ matrix.fault }}
+          name: migration-baseline-windows-${{ matrix.from }}-${{ matrix.channel }}-${{ matrix.fault }}
           path: ${{ runner.temp }}/migration
           if-no-files-found: ignore
 
   mac:
+    # Modified-install baseline and published-tag smoke driver (rewrites
+    # app-update.yml to localhost and re-signs ad hoc; never feeds release-receipt).
+    if: ${{ !inputs.unmodified_candidate }}
     needs: resolve
     runs-on: macos-latest
     timeout-minutes: 60
@@ -257,6 +471,7 @@ jobs:
       fail-fast: false
       matrix:
         from: ${{ fromJSON(needs.resolve.outputs.from) }}
+        channel: ${{ fromJSON(needs.resolve.outputs.channels) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -265,6 +480,7 @@ jobs:
       - name: Candidate and next builds
         id: builds
         env:
+          CHANNEL: ${{ matrix.channel }}
           TO_RUN: ${{ inputs.to_run }}
           TO_VERSION: ${{ inputs.to_version }}
           TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
@@ -279,13 +495,14 @@ jobs:
           get() {
             local prefix=$1 run=$2 version=$3 sha=$4 release=$5 dir="$RUNNER_TEMP/$1"
             if [ -n "$run" ]; then
-              node tools/migration-test/candidate.mjs darwin "$run" "$version" "$sha" "$dir" "$prefix"
+              node tools/migration-test/candidate.mjs darwin "$run" "$version" "$sha" "$dir" "$prefix" release "${CHANNEL:-latest}"
             else
               version=${release#v}
               mkdir -p "$dir"
-              local name="SeuOffice-$version-arm64-mac.zip" more=()
-              [ "$REAL_FEED" != true ] || more=(--pattern "$name.blockmap" --pattern latest-mac.yml)
-              gh release download "$release" --dir "$dir" --pattern "$name" "${more[@]}"
+              local name="SeuOffice-$version-arm64-mac.zip"
+              local patterns=(--pattern "$name")
+              [ "$REAL_FEED" != true ] || patterns+=(--pattern "$name.blockmap" --pattern latest-mac.yml)
+              gh release download "$release" --dir "$dir" "${patterns[@]}"
               test -f "$dir/$name"
               echo "$prefix=$dir/$name" >> "$GITHUB_OUTPUT"
               echo "${prefix}_version=$version" >> "$GITHUB_OUTPUT"
@@ -297,8 +514,9 @@ jobs:
           }
           get to "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$TO_RELEASE"
           if [ -n "$NEXT_RUN$NEXT_RELEASE" ]; then get next "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$NEXT_RELEASE"; fi
-      - name: Update from ${{ matrix.from }}
+      - name: Update from ${{ matrix.from }} (${{ matrix.channel }})
         env:
+          CHANNEL: ${{ matrix.channel }}
           TO: ${{ steps.builds.outputs.to }}
           TO_VERSION: ${{ steps.builds.outputs.to_version }}
           TO_RECEIPT: ${{ steps.builds.outputs.to_receipt }}
@@ -309,102 +527,279 @@ jobs:
           NEXT_YML: ${{ steps.builds.outputs.next_yml }}
           FROM: ${{ matrix.from }}
         run: tools/migration-test/mac-runner.sh "$FROM" "$TO" "$TO_VERSION" "$RUNNER_TEMP/migration" "$NEXT" "$NEXT_VERSION" "$TO_RECEIPT" "$NEXT_RECEIPT"
-      - if: always()
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP"/g6-secrets*
+          if [ -d "$RUNNER_TEMP/migration" ]; then
+            leaked=$(find "$RUNNER_TEMP/migration" \( -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name '*.pw' -o -name 'proxy-tls' -o -name 'g6-secrets*' \))
+            if [ -n "$leaked" ]; then
+              printf 'Refusing artifact upload: secret material present:\n%s\n' "$leaked" >&2
+              exit 1
+            fi
+          fi
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: migration-mac-${{ matrix.from }}
+          name: migration-baseline-mac-${{ matrix.from }}-${{ matrix.channel }}
           path: ${{ runner.temp }}/migration
           if-no-files-found: ignore
 
-  receipt:
-    if: ${{ inputs.to_run != '' }}
+  baseline-evidence:
+    # Non-promotable diagnostic record for modified-install baseline runs.
+    # Never emits rust-migration-receipt.
+    if: >-
+      !inputs.bridge_provenance_only &&
+      !inputs.loopback_bridge &&
+      !inputs.produce_loopback_bundle &&
+      !inputs.unmodified_candidate &&
+      inputs.to_run != '' &&
+      inputs.to_tag == '' &&
+      inputs.next_tag == ''
     needs: [resolve, windows, mac]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: migration-*
-          path: ${{ runner.temp }}/migration-results
-      - name: Bind successful migration results to candidate bytes
+          pattern: migration-baseline-*
+          path: ${{ runner.temp }}/migration-baseline
+      - name: Record non-promotable modified-install baseline (never a release receipt)
         env:
-          RESULTS: ${{ runner.temp }}/migration-results
-          FROM: ${{ needs.resolve.outputs.from }}
-          OLDEST: ${{ needs.resolve.outputs.oldest }}
-          PREVIOUS: ${{ needs.resolve.outputs.previous }}
           CANDIDATE_RUN: ${{ inputs.to_run }}
           VERSION: ${{ inputs.to_version }}
           SOURCE_SHA: ${{ inputs.to_source_sha }}
           NEXT_RUN: ${{ inputs.next_run }}
           NEXT_VERSION: ${{ inputs.next_version }}
           NEXT_SOURCE_SHA: ${{ inputs.next_source_sha }}
+          FROM: ${{ needs.resolve.outputs.from }}
+          CHANNELS: ${{ needs.resolve.outputs.channels }}
         run: |
-          node <<'NODE'
+          node - <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
           const env = process.env
-          const fail = (message) => { throw new Error(message) }
-          const from = JSON.parse(env.FROM)
-          const expectedOrigins = [...new Set([env.OLDEST, env.PREVIOUS])].sort()
-          if (!Array.isArray(from) || !expectedOrigins.every(Boolean) ||
-              JSON.stringify([...from].sort()) !== JSON.stringify(expectedOrigins)) fail('migration requires exactly the oldest and previous Electron origins')
-          const read = (name) => JSON.parse(fs.readFileSync(path.join(env.RESULTS, name, 'result.json'), 'utf8'))
-          const references = new Map()
-          const results = []
-          function bind(receipt, platform, next) {
-            const expected = next
-              ? { runId: env.NEXT_RUN, version: env.NEXT_VERSION, sourceSha: env.NEXT_SOURCE_SHA }
-              : { runId: env.CANDIDATE_RUN, version: env.VERSION, sourceSha: env.SOURCE_SHA }
-            const arch = platform === 'win32' ? 'x64' : 'arm64'
-            if (!receipt || receipt.platform !== platform || receipt.arch !== arch || receipt.channel !== 'latest' ||
-                receipt.artifact !== (platform === 'win32' ? 'rust-bundle-win' : 'rust-bundle-mac') ||
-                receipt.runId !== expected.runId || receipt.version !== expected.version ||
-                receipt.sourceSha !== expected.sourceSha || !/^[a-f0-9]{40}$/.test(receipt.definitionSha || '') ||
-                !Array.isArray(receipt.channels)) fail(`invalid ${platform} ${next ? 'next' : 'candidate'} receipt`)
-            const key = `${platform}:${next}`
-            const identity = JSON.stringify({ definitionSha: receipt.definitionSha, channels: receipt.channels })
-            if (references.has(key) && references.get(key).identity !== identity) fail(`inconsistent ${key} bytes`)
-            references.set(key, { identity, receipt })
-          }
-          for (const origin of from) {
-            const mac = read(`migration-mac-${origin}`)
-            if (mac.from !== origin || mac.to !== env.VERSION || mac.next !== env.NEXT_VERSION || mac.passed !== true ||
-                !['profile-initially-absent', 'seeded', 'candidate-ui-data', 'second-update-ui-data'].every((step) => mac.checks?.includes(step))) fail(`incomplete mac migration ${origin}`)
-            bind(mac.toReceipt, 'darwin', false)
-            bind(mac.nextReceipt, 'darwin', true)
-            results.push({ platform: 'darwin', result: mac })
-            for (const fault of ['none', 'kill-installer', 'block-start', 'lock-file']) {
-              const win = read(`migration-windows-${origin}-${fault}`)
-              const steps = new Set((win.steps || []).map((step) => step.step))
-              const required = ['profile', 'installed', 'seeded', 'installer-started', 'after-install', 'checked']
-              if (fault === 'none') required.push('installer-ended', 'second-update-download', 'second-update')
-              if (fault === 'kill-installer') required.push('installer-killed', 'sign-in-recovery')
-              if (fault === 'block-start') required.push('installer-ended')
-              if (fault === 'lock-file') required.push('file-held', 'installer-ended')
-              if (win.from !== origin || win.to !== env.VERSION || win.next !== env.NEXT_VERSION ||
-                  win.fault !== fault || win.passed !== true || win.skipped || win.failure ||
-                  !required.every((step) => steps.has(step)) ||
-                  (fault === 'none' && !win.steps.some((step) => step.step === 'second-update' && step.data?.version === env.NEXT_VERSION))) fail(`incomplete Windows migration ${origin}/${fault}`)
-              bind(win.toReceipt, 'win32', false)
-              bind(win.nextReceipt, 'win32', true)
-              results.push({ platform: 'win32', result: win })
+          fs.writeFileSync(
+            path.join(env.RUNNER_TEMP, 'migration-baseline.json'),
+            JSON.stringify(
+              {
+                schema: 'seuoffice-migration-baseline/v1',
+                g6: 'NOT_TESTED',
+                promotable: false,
+                reason: 'modified-install baseline driver (localhost feed rewrite / macOS re-signing); non-promotable',
+                sourceSha: env.SOURCE_SHA,
+                definitionSha: env.GITHUB_SHA,
+                workflowRunId: env.GITHUB_RUN_ID,
+                candidateRunId: env.CANDIDATE_RUN,
+                version: env.VERSION,
+                nextRunId: env.NEXT_RUN,
+                nextVersion: env.NEXT_VERSION,
+                nextSourceSha: env.NEXT_SOURCE_SHA,
+                origins: JSON.parse(env.FROM || '[]'),
+                channels: JSON.parse(env.CHANNELS || '[]'),
+              },
+              null,
+              2,
+            ) + '\n',
+          )
+          NODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: migration-baseline
+          path: ${{ runner.temp }}/migration-baseline.json
+          if-no-files-found: error
+
+  unmodified-windows:
+    # Unmodified real-UI candidate path (original channel YML, no localhost
+    # app-update.yml rewrite). The only Windows path wired to release-receipt.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.unmodified_candidate &&
+      inputs.to_run != '' &&
+      inputs.to_tag == '' &&
+      inputs.next_tag == ''
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        from: ${{ fromJSON(needs.resolve.outputs.from) }}
+        channel: ${{ fromJSON(needs.resolve.outputs.channels) }}
+        fault: ${{ fromJSON(needs.resolve.outputs.faults) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verified candidate and next builds (unmodified)
+        id: builds
+        shell: bash
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          TO_RUN: ${{ inputs.to_run }}
+          TO_VERSION: ${{ inputs.to_version }}
+          TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
+          NEXT_RUN: ${{ inputs.next_run }}
+          NEXT_VERSION: ${{ inputs.next_version }}
+          NEXT_SOURCE_SHA: ${{ inputs.next_source_sha }}
+        run: |
+          set -euo pipefail
+          node tools/migration-test/candidate.mjs win32 "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$RUNNER_TEMP/to" to release "$CHANNEL"
+          node tools/migration-test/candidate.mjs win32 "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$RUNNER_TEMP/next" next release "$CHANNEL"
+      - name: Unmodified update from ${{ matrix.from }} (${{ matrix.channel }}, ${{ matrix.fault }})
+        shell: pwsh
+        run: |
+          $next = @{ Next = '${{ steps.builds.outputs.next }}'; NextVersion = '${{ steps.builds.outputs.next_version }}' }
+          ./tools/migration-test/win-desktop.ps1 -From '${{ matrix.from }}' -To '${{ steps.builds.outputs.to }}' `
+            -ToVersion '${{ steps.builds.outputs.to_version }}' -Channel '${{ matrix.channel }}' -Fault '${{ matrix.fault }}' `
+            -ToReceipt '${{ steps.builds.outputs.to_receipt }}' -NextReceipt '${{ steps.builds.outputs.next_receipt }}' `
+            -ToYml '${{ steps.builds.outputs.to_yml }}' -NextYml '${{ steps.builds.outputs.next_yml }}' `
+            -NoFeedRewrite -Out "$env:RUNNER_TEMP\migration" @next
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'g6-secrets*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $uploadDir = Join-Path $env:RUNNER_TEMP 'migration'
+          if (Test-Path -LiteralPath $uploadDir) {
+            $leaked = @(Get-ChildItem -LiteralPath $uploadDir -Recurse -Force | Where-Object {
+              $_.Name -match '\.(key|pem|p12|pfx|pw)$' -or $_.Name -match '^(proxy-tls|g6-secrets)'
+            })
+            if ($leaked.Count -gt 0) {
+              $leaked | ForEach-Object { Write-Error "Refusing artifact upload: secret material present at $($_.FullName)" }
+              exit 1
             }
           }
-          const win = references.get('win32:false').receipt
-          const mac = references.get('darwin:false').receipt
-          const nextWin = references.get('win32:true').receipt
-          const nextMac = references.get('darwin:true').receipt
-          if (win.definitionSha !== mac.definitionSha || nextWin.definitionSha !== nextMac.definitionSha) fail('candidate workflow definitions differ')
-          const result = {
-            schema: 'seuoffice-rust-migration/v2', sourceSha: env.SOURCE_SHA,
-            definitionSha: env.GITHUB_SHA, workflowRunId: env.GITHUB_RUN_ID,
-            candidateRunId: env.CANDIDATE_RUN, version: env.VERSION,
-            next: { runId: env.NEXT_RUN, version: env.NEXT_VERSION, sourceSha: env.NEXT_SOURCE_SHA, definitionSha: nextWin.definitionSha,
-              platforms: [nextWin, nextMac].map(({ platform, arch, channel, artifact, channels }) => ({ platform, arch, channel, artifact, channels })) },
-            origins: expectedOrigins, results,
-            platforms: [win, mac].map(({ platform, arch, channels }) => ({ platform, arch, channels })),
-          }
-          fs.writeFileSync(path.join(env.RUNNER_TEMP, 'rust-migration-receipt.json'), JSON.stringify(result, null, 2) + '\n')
-          NODE
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-unmodified-windows-${{ matrix.from }}-${{ matrix.channel }}-${{ matrix.fault }}
+          path: ${{ runner.temp }}/migration
+          if-no-files-found: ignore
+
+  unmodified-mac:
+    # Unmodified real-UI candidate path (original channel YML, no localhost
+    # app-update.yml rewrite, no bundle re-signing). The only macOS path wired
+    # to release-receipt.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.unmodified_candidate &&
+      inputs.to_run != '' &&
+      inputs.to_tag == '' &&
+      inputs.next_tag == ''
+    needs: resolve
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        from: ${{ fromJSON(needs.resolve.outputs.from) }}
+        channel: ${{ fromJSON(needs.resolve.outputs.channels) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verified candidate and next builds (unmodified)
+        id: builds
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          TO_RUN: ${{ inputs.to_run }}
+          TO_VERSION: ${{ inputs.to_version }}
+          TO_SOURCE_SHA: ${{ inputs.to_source_sha }}
+          NEXT_RUN: ${{ inputs.next_run }}
+          NEXT_VERSION: ${{ inputs.next_version }}
+          NEXT_SOURCE_SHA: ${{ inputs.next_source_sha }}
+        run: |
+          set -euo pipefail
+          node tools/migration-test/candidate.mjs darwin "$TO_RUN" "$TO_VERSION" "$TO_SOURCE_SHA" "$RUNNER_TEMP/to" to release "$CHANNEL"
+          node tools/migration-test/candidate.mjs darwin "$NEXT_RUN" "$NEXT_VERSION" "$NEXT_SOURCE_SHA" "$RUNNER_TEMP/next" next release "$CHANNEL"
+      - name: Unmodified update from ${{ matrix.from }} (${{ matrix.channel }})
+        env:
+          UNMODIFIED_CANDIDATE: 'true'
+          CHANNEL: ${{ matrix.channel }}
+          TO: ${{ steps.builds.outputs.to }}
+          TO_VERSION: ${{ steps.builds.outputs.to_version }}
+          TO_RECEIPT: ${{ steps.builds.outputs.to_receipt }}
+          NEXT: ${{ steps.builds.outputs.next }}
+          NEXT_VERSION: ${{ steps.builds.outputs.next_version }}
+          NEXT_RECEIPT: ${{ steps.builds.outputs.next_receipt }}
+          TO_YML: ${{ steps.builds.outputs.to_yml }}
+          NEXT_YML: ${{ steps.builds.outputs.next_yml }}
+          FROM: ${{ matrix.from }}
+        run: tools/migration-test/mac-runner.sh "$FROM" "$TO" "$TO_VERSION" "$RUNNER_TEMP/migration" "$NEXT" "$NEXT_VERSION" "$TO_RECEIPT" "$NEXT_RECEIPT"
+      - name: Verify no secret material in upload directory
+        id: verify-no-secrets
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP"/g6-secrets*
+          if [ -d "$RUNNER_TEMP/migration" ]; then
+            leaked=$(find "$RUNNER_TEMP/migration" \( -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name '*.pw' -o -name 'proxy-tls' -o -name 'g6-secrets*' \))
+            if [ -n "$leaked" ]; then
+              printf 'Refusing artifact upload: secret material present:\n%s\n' "$leaked" >&2
+              exit 1
+            fi
+          fi
+      - if: always() && steps.verify-no-secrets.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-unmodified-mac-${{ matrix.from }}-${{ matrix.channel }}
+          path: ${{ runner.temp }}/migration
+          if-no-files-found: ignore
+
+  release-receipt:
+    # Issue a promotable rust-migration-receipt ONLY from unmodified-windows and
+    # unmodified-mac after every dual-OS, dual-channel (latest + stable), and
+    # Windows rollback fault job succeeds against unmodified candidate bytes
+    # with original channel YML feeds. Never wired to modified-install baseline
+    # jobs (windows/mac) or loopback/bridge/tag runs.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.bridge_provenance_only &&
+      !inputs.loopback_bridge &&
+      !inputs.produce_loopback_bundle &&
+      inputs.unmodified_candidate &&
+      inputs.to_run != '' &&
+      inputs.to_tag == '' &&
+      inputs.next_tag == ''
+    needs: [resolve, unmodified-windows, unmodified-mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/build-g6-release-receipt.mjs
+            tools/verify-rust-release.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: migration-unmodified-*
+          path: ${{ runner.temp }}/migration-results
+      - name: Verify dual-OS, dual-channel, and rollback evidence and issue rust-migration-receipt
+        env:
+          RESULTS: ${{ runner.temp }}/migration-results
+          ARTIFACT_PREFIX: migration-unmodified
+          OUTPUT_PATH: ${{ runner.temp }}/rust-migration-receipt.json
+          FROM: ${{ needs.resolve.outputs.from }}
+          OLDEST: ${{ needs.resolve.outputs.oldest }}
+          PREVIOUS: ${{ needs.resolve.outputs.previous }}
+          CHANNELS: ${{ needs.resolve.outputs.channels }}
+          CANDIDATE_RUN: ${{ inputs.to_run }}
+          VERSION: ${{ inputs.to_version }}
+          SOURCE_SHA: ${{ inputs.to_source_sha }}
+          NEXT_RUN: ${{ inputs.next_run }}
+          NEXT_VERSION: ${{ inputs.next_version }}
+          NEXT_SOURCE_SHA: ${{ inputs.next_source_sha }}
+        run: node scripts/build-g6-release-receipt.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: rust-migration-receipt
