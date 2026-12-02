@@ -283,19 +283,63 @@ fn last_user_window_closed<'a>(
         .any(|label| label != destroyed_label && !is_service_window(label))
 }
 
+/// Windows whose close already started on their own path (the update card on "Restart &
+/// Install"), by label, until they are destroyed or their close is given up. The quit does
+/// not close them again: a second close of a window being torn down, together with its
+/// parent, ended the macOS app with SIGSEGV.
+static CLOSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The close of window `label` started and will end in its `Destroyed`.
+pub(crate) fn window_closing(label: &str) {
+    let mut closing = CLOSING.lock().unwrap_or_else(|error| error.into_inner());
+    if !closing.iter().any(|l| l == label) {
+        closing.push(label.to_owned());
+    }
+}
+
+/// The close of window `label` is over: the window was destroyed, or its close did not end
+/// (or did not start) and a quit closes it again.
+pub(crate) fn window_close_over(label: &str) {
+    CLOSING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|l| l != label);
+}
+
+/// The user windows the quit closes: not the service windows, and not the windows whose
+/// close is already under way.
+fn windows_to_close<'a>(
+    labels: impl IntoIterator<Item = &'a str>,
+    closing: &[String],
+) -> Vec<&'a str> {
+    labels
+        .into_iter()
+        .filter(|label| !is_service_window(label) && !closing.iter().any(|c| c == label))
+        .collect()
+}
+
 /// On the UI thread. Each user window's close goes through its guard while hidden
 /// service windows stay alive so editors can still call them when saving on quit.
 /// With no user window left, the exit is asked for directly.
 fn close_every_window(app: &AppHandle) {
-    let windows: Vec<_> = app
-        .windows()
-        .into_values()
-        .filter(|window| !is_service_window(window.label()))
+    let mut live = app.windows();
+    let closing = CLOSING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let labels: Vec<String> = windows_to_close(live.keys().map(String::as_str), &closing)
+        .into_iter()
+        .map(str::to_owned)
         .collect();
-    if windows.is_empty() {
+    let user_windows_left = live.keys().any(|label| !is_service_window(label));
+    if !user_windows_left {
         app.exit(0);
         return;
     }
+    let windows: Vec<_> = labels
+        .iter()
+        .filter_map(|label| live.remove(label))
+        .collect();
     for window in windows {
         if let Err(error) = window.close() {
             eprintln!(
@@ -310,6 +354,7 @@ fn close_every_window(app: &AppHandle) {
 /// through close guards, Tauri will not emit `ExitRequested` on its own when the last user
 /// window closes; request exit once no user window remains and the platform policy quits.
 pub(crate) fn on_window_destroyed(app: &AppHandle, destroyed_label: &str) {
+    window_close_over(destroyed_label);
     let live = app.windows();
     if !last_user_window_closed(live.keys().map(String::as_str), destroyed_label) {
         return;
@@ -741,6 +786,21 @@ mod tests {
     fn a_quick_look_tray_keeps_the_app_after_the_last_window_until_a_quit_is_asked() {
         assert!(!last_window_quits(false, false, false, false, true));
         assert!(last_window_quits(true, false, false, false, true));
+    }
+
+    #[test]
+    fn the_quit_does_not_close_a_window_whose_close_is_under_way_again() {
+        use super::windows_to_close;
+
+        let labels = ["main", "update-card", crate::engine_host::LABEL, "window-2"];
+        assert_eq!(
+            windows_to_close(labels, &[]),
+            vec!["main", "update-card", "window-2"]
+        );
+        assert_eq!(
+            windows_to_close(labels, &["update-card".to_owned()]),
+            vec!["main", "window-2"]
+        );
     }
 
     #[test]
