@@ -925,7 +925,9 @@ collect_crash_reports() {
     [ -d "$dir" ] && [ -r "$dir" ] || continue
     while IFS= read -r report; do
       [ -n "$report" ] || continue
-      mkdir -p "$out/crash" && cp -p "$report" "$out/crash/" 2>/dev/null && copied=$((copied + 1))
+      if mkdir -p "$out/crash" && cp -fp "$report" "$out/crash/" 2>/dev/null; then
+        copied=$((copied + 1))
+      fi
     done < <(find "$dir" -maxdepth 1 -type f -name 'SeuOffice*.ips' -newer "$crash_since" 2>/dev/null)
   done
   [ "$copied" -eq 0 ] || echo "== copied $copied SeuOffice crash report(s) to $out/crash"
