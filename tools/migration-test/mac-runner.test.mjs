@@ -497,7 +497,7 @@ test('EXIT trap stops feed server first, bounds hanging sudo/security cleanup, a
   if (process.platform === 'win32') return
   assert.match(
     macRunner,
-    /trap '.*stop_feed_server; force_stop; cleanup_g6_keychain; cleanup_proxy_tls; cleanup_secrets; cleanup_work;.*' EXIT/,
+    /trap '.*stop_feed_server; force_stop; (?:[^;']+; )*cleanup_g6_keychain; cleanup_proxy_tls; cleanup_secrets; cleanup_work;.*' EXIT/,
   )
 
   const fnTimeout = extractFunction(macRunner, 'run_with_timeout')
@@ -2039,4 +2039,127 @@ test('the native UI driver waits for a just-started process instead of failing i
   assert.equal(child.status, 1, child.stderr)
   assert.match(child.stderr, /exited before it registered as an application/)
   assert.doesNotMatch(child.stderr, /usage:/)
+})
+
+test('collect_crash_reports copies only the SeuOffice crash reports written since the run began', (t) => {
+  if (process.platform === 'win32') return
+  const fn = extractFunction(macRunner, 'collect_crash_reports')
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-crash-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const out = join(root, 'out')
+  const user = join(root, 'user-reports')
+  const system = join(root, 'system-reports')
+  mkdirSync(out)
+  mkdirSync(user)
+  mkdirSync(system)
+  writeFileSync(join(user, 'SeuOffice-2026-12-01-000000.ips'), 'old')
+  const since = join(out, '.crash-since')
+  // the mark is set after the old report and before the new ones
+  spawnSync('/bin/bash', [
+    '-c',
+    `touch -t 202612010000 "${join(user, 'SeuOffice-2026-12-01-000000.ips')}" && touch -t 202612020000 "${since}"`,
+  ])
+  writeFileSync(join(user, 'SeuOffice-2026-12-02-033932.ips'), 'segv')
+  writeFileSync(join(user, 'Finder-2026-12-02-033932.ips'), 'other app')
+  writeFileSync(join(system, 'SeuOffice-2026-12-02-033933.ips'), 'system copy')
+
+  const res = spawnSync(
+    '/bin/bash',
+    [
+      '-euo',
+      'pipefail',
+      '-c',
+      `${fn}\nout="$1" crash_since="$2" crash_report_dirs="$3"\ncollect_crash_reports`,
+      'collect',
+      out,
+      since,
+      `${user}:${join(root, 'absent')}:${system}`,
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(res.status, 0, res.stderr)
+  const copied = spawnSync('/bin/ls', [join(out, 'crash')], { encoding: 'utf8' })
+    .stdout.split('\n')
+    .filter(Boolean)
+    .sort()
+  assert.deepEqual(copied, ['SeuOffice-2026-12-02-033932.ips', 'SeuOffice-2026-12-02-033933.ips'])
+  assert.match(res.stdout, /copied 2 SeuOffice crash report/)
+
+  // nothing new: no crash folder needed, and the run is not failed
+  const quiet = join(root, 'quiet')
+  mkdirSync(quiet)
+  const none = spawnSync(
+    '/bin/bash',
+    [
+      '-euo',
+      'pipefail',
+      '-c',
+      `${fn}\nout="$1" crash_since="$2" crash_report_dirs="$3"\ncollect_crash_reports`,
+      'collect',
+      quiet,
+      join(out, 'crash', 'SeuOffice-2026-12-02-033933.ips'),
+      join(root, 'absent'),
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(none.status, 0, none.stderr)
+})
+
+test('record_app_exit records a SIGSEGV of the app as a failure line and every status in app-exit.tsv', (t) => {
+  if (process.platform === 'win32') return
+  const fns = ['append_line', 'result', 'record_app_exit']
+    .map((name) => extractFunction(macRunner, name))
+    .join('\n')
+  const out = mkdtempSync(join(tmpdir(), 'seuoffice-mac-exit-'))
+  t.after(() => rmSync(out, { recursive: true, force: true }))
+  const script = `${fns}
+out="$1"
+/bin/sh -c 'kill -SEGV $$' & app_pid=$!
+while kill -0 "$app_pid" 2>/dev/null; do sleep 0.05; done
+record_app_exit second-restart-install
+/bin/sh -c 'exit 0' & clean=$!
+while kill -0 "$clean" 2>/dev/null; do sleep 0.05; done
+record_app_exit stop "$clean"
+sleep 30 & running=$!
+record_app_exit running "$running"
+kill "$running"
+`
+  const res = spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', script, 'exit', out], {
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 0, res.stderr)
+  const lines = readFileSync(join(out, 'result.txt'), 'utf8').trim().split('\n')
+  assert.equal(lines.length, 1, 'only the status that is not 0 is a result line')
+  assert.match(
+    lines[0],
+    /ended with exit status 139, signal 11 \(SIGSEGV\) \(second-restart-install\)$/,
+  )
+  const statuses = readFileSync(join(out, 'app-exit.tsv'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => line.split('\t'))
+  assert.deepEqual(
+    statuses.map(([label, , rc]) => [label, rc]),
+    [
+      ['second-restart-install', '139'],
+      ['stop', '0'],
+    ],
+  )
+})
+
+test('the exit trap and diagnose collect crash reports and the quit records the exit status', () => {
+  const trap = macRunner.match(/^trap 'exit_rc=\$\?;[^\n]*' EXIT$/m)?.[0] ?? ''
+  assert.match(
+    trap,
+    /force_stop; record_app_exit exit; sleep "\$\{CRASH_REPORT_SETTLE:-5\}"; collect_crash_reports;/,
+  )
+  assert.ok(
+    trap.indexOf('collect_crash_reports') < trap.indexOf('cleanup_work'),
+    'reports are copied before the work folder goes',
+  )
+  assert.match(extractFunction(macRunner, 'diagnose'), /\n {2}collect_crash_reports\n/)
+  assert.match(
+    extractFunction(macRunner, 'settle_quit'),
+    /record_app_exit "\$label" "\$\{quit_target:-\}"/,
+  )
 })

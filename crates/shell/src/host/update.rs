@@ -16,6 +16,7 @@
 //! core thread has run `on_will_quit`, which starts the installer (Windows)
 //! or schedules the bundle swap (macOS), as Electron's `will-quit` did.
 
+mod card_close;
 mod differential;
 mod feed;
 
@@ -122,6 +123,10 @@ impl UpdateWindows for CardWindows {
         {
             tauri_window.on_window_event(move |event| {
                 if let WindowEvent::Destroyed = event {
+                    // the card is gone: a quit that waited for it goes on
+                    if let Some(quit) = card_close::with_gate(|gate| gate.destroyed(window)) {
+                        quit();
+                    }
                     post_core(move |_, _| {
                         if let Some(card) = update_window::current() {
                             card.closed(window);
@@ -139,10 +144,63 @@ impl UpdateWindows for CardWindows {
         }
     }
 
+    /// Unlinks the card from the shell window, then closes it, on the UI thread. Until the
+    /// card is destroyed (or [`card_close::CLOSE_DEADLINE`] passed) a quit waits and does not
+    /// close the card again ([`ShellUpdater::quit_soon`], `quit::close_every_window`).
     fn close(&self, window: WindowId) {
-        if let Err(error) = self.windows.close_window(window) {
+        use crate::native::WindowExt;
+
+        let Some((label, tauri_window)) = self
+            .views
+            .label_of_window(window)
+            .and_then(|label| self.app.get_window(&label).map(|w| (label, w)))
+        else {
+            eprintln!("shell: closing the update window: no window {}", window.0);
+            return;
+        };
+        let closing = card_close::with_gate(|gate| gate.begin(window));
+        super::quit::window_closing(&label);
+        let late_label = label.clone();
+        card_close::arm_deadline(
+            closing,
+            Box::new(move |held| {
+                eprintln!("shell: the update window was not destroyed in time");
+                super::quit::window_close_over(&late_label);
+                if let Some(quit) = held {
+                    quit();
+                }
+            }),
+        );
+        let app = self.app.clone();
+        let closing_window = tauri_window.clone();
+        let failed_label = label.clone();
+        let scheduled = tauri_window.run_on_main_thread(move || {
+            // destroyed between the lookup above and the gate: its Destroyed came too early
+            // to end this close, so nothing waits for the deadline
+            if app.get_window(&failed_label).is_none() {
+                abandon_card_close(closing, &failed_label);
+                return;
+            }
+            if let Err(error) = closing_window.detach_from_parent() {
+                eprintln!("shell: unlinking the update window from its parent: {error}");
+            }
+            if let Err(error) = closing_window.close() {
+                eprintln!("shell: closing the update window: {error}");
+                abandon_card_close(closing, &failed_label);
+            }
+        });
+        if let Err(error) = scheduled {
             eprintln!("shell: closing the update window: {error}");
+            abandon_card_close(closing, &label);
         }
+    }
+}
+
+/// The card's close could not start: nothing waits for its `Destroyed`.
+fn abandon_card_close(closing: card_close::Closing, label: &str) {
+    super::quit::window_close_over(label);
+    if let Some(Some(quit)) = card_close::with_gate(|gate| gate.abandon(closing)) {
+        quit();
     }
 }
 
@@ -440,9 +498,16 @@ impl UpdaterHost for ShellUpdater {
 
     fn quit_soon(&mut self) {
         // as `app.quit()`: every window closes, each through its own close
-        // guard, and the quit's cleanup runs `on_will_quit` before the exit
+        // guard, and the quit's cleanup runs `on_will_quit` before the exit.
+        // "Restart & Install" closed the update card just before: the quit
+        // starts once the card is gone (Electron's `setImmediate` let the
+        // window close first), not while it is torn down with its parent
         if let Some(QuitHost(app)) = self.services.hosts.get::<QuitHost>() {
-            super::quit::request_quit(app);
+            let app = app.clone();
+            let quit: card_close::Quit = Box::new(move || super::quit::request_quit(&app));
+            if let Some(quit) = card_close::with_gate(|gate| gate.quit(quit)) {
+                quit();
+            }
         }
     }
 
