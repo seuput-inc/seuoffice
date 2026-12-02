@@ -161,14 +161,26 @@ impl UpdateWindows for CardWindows {
         let closing = card_close::with_gate(|gate| gate.begin(window));
         super::quit::window_closing(&label);
         let late_label = label.clone();
-        card_close::arm_deadline(closing, move |quit| {
-            eprintln!("shell: the update window was not destroyed in time; quitting anyway");
-            super::quit::window_close_over(&late_label);
-            quit();
-        });
+        card_close::arm_deadline(
+            closing,
+            Box::new(move |held| {
+                eprintln!("shell: the update window was not destroyed in time");
+                super::quit::window_close_over(&late_label);
+                if let Some(quit) = held {
+                    quit();
+                }
+            }),
+        );
+        let app = self.app.clone();
         let closing_window = tauri_window.clone();
         let failed_label = label.clone();
         let scheduled = tauri_window.run_on_main_thread(move || {
+            // destroyed between the lookup above and the gate: its Destroyed came too early
+            // to end this close, so nothing waits for the deadline
+            if app.get_window(&failed_label).is_none() {
+                abandon_card_close(closing, &failed_label);
+                return;
+            }
             if let Err(error) = closing_window.detach_from_parent() {
                 eprintln!("shell: unlinking the update window from its parent: {error}");
             }
@@ -187,7 +199,7 @@ impl UpdateWindows for CardWindows {
 /// The card's close could not start: nothing waits for its `Destroyed`.
 fn abandon_card_close(closing: card_close::Closing, label: &str) {
     super::quit::window_close_over(label);
-    if let Some(quit) = card_close::with_gate(|gate| gate.abandon(closing)) {
+    if let Some(Some(quit)) = card_close::with_gate(|gate| gate.abandon(closing)) {
         quit();
     }
 }

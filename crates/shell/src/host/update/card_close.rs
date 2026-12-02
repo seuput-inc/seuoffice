@@ -5,7 +5,7 @@
 //! 46802877664). The gate below holds the quit until the card's window is destroyed, or
 //! until a short deadline passes, so the quit runs exactly once and after the card is gone.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shell_contract::ids::WindowId;
@@ -69,12 +69,14 @@ impl CardCloseGate {
         None
     }
 
-    /// The close of `closing` did not end in time or could not start: the held quit runs
-    /// now. A close that already ended, or that a later one replaced, is left alone.
-    pub fn abandon(&mut self, closing: Closing) -> Option<Quit> {
+    /// The close of `closing` did not end in time or could not start. `Some` when it was
+    /// still the close in progress, with the quit it held, if any, to run now; the caller
+    /// also forgets the window as closing, held quit or not. `None` for a close that already
+    /// ended or that a later one replaced, which is left alone.
+    pub fn abandon(&mut self, closing: Closing) -> Option<Option<Quit>> {
         if self.closing == Some(closing) {
             self.closing = None;
-            return self.held.take();
+            return Some(self.held.take());
         }
         None
     }
@@ -85,31 +87,59 @@ impl CardCloseGate {
 pub(super) static GATE: Mutex<CardCloseGate> = Mutex::new(CardCloseGate::new());
 
 pub(super) fn with_gate<R>(job: impl FnOnce(&mut CardCloseGate) -> R) -> R {
-    let mut gate = GATE.lock().unwrap_or_else(|error| error.into_inner());
+    lock_and(&GATE, job)
+}
+
+fn lock_and<R>(gate: &Mutex<CardCloseGate>, job: impl FnOnce(&mut CardCloseGate) -> R) -> R {
+    let mut gate = gate.lock().unwrap_or_else(|error| error.into_inner());
     job(&mut gate)
 }
 
+/// What ends a close that did not end by itself: it forgets the window as closing and
+/// runs the held quit, if there is one.
+pub(super) type OnAbandon = Box<dyn FnOnce(Option<Quit>) + Send>;
+
 /// Ends `closing` once the deadline passes, unless it ended before.
-pub(super) fn arm_deadline(closing: Closing, on_abandon: impl FnOnce(Quit) + Send + 'static) {
+pub(super) fn arm_deadline(closing: Closing, on_abandon: OnAbandon) {
+    arm_deadline_on(&GATE, CLOSE_DEADLINE, closing, on_abandon);
+}
+
+fn take(slot: &Mutex<Option<OnAbandon>>) -> Option<OnAbandon> {
+    slot.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+}
+
+fn arm_deadline_on(
+    gate: &'static Mutex<CardCloseGate>,
+    deadline: Duration,
+    closing: Closing,
+    on_abandon: OnAbandon,
+) {
+    // shared with the timer thread, so a timer that cannot start still ends the close
+    let slot = Arc::new(Mutex::new(Some(on_abandon)));
+    let timer_slot = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("update-card-close".into())
         .spawn(move || {
-            std::thread::sleep(CLOSE_DEADLINE);
-            if let Some(quit) = with_gate(|gate| gate.abandon(closing)) {
-                on_abandon(quit);
+            std::thread::sleep(deadline);
+            if let Some(held) = lock_and(gate, |gate| gate.abandon(closing))
+                && let Some(on_abandon) = take(&timer_slot)
+            {
+                on_abandon(held);
             }
         });
     if spawned.is_err()
-        && let Some(quit) = with_gate(|gate| gate.abandon(closing))
+        && let Some(held) = lock_and(gate, |gate| gate.abandon(closing))
+        && let Some(on_abandon) = take(&slot)
     {
-        // no timer: the quit must not wait on a Destroyed that may never come
-        quit();
+        // no timer: nothing may wait on a Destroyed that may never come
+        on_abandon(held);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -129,6 +159,11 @@ mod tests {
         if let Some(quit) = quit {
             quit();
         }
+    }
+
+    /// `abandon` as the deadline sees it: the held quit, if the close was still on.
+    fn abandoned(gate: &mut CardCloseGate, closing: Closing) -> Option<Quit> {
+        gate.abandon(closing).flatten()
     }
 
     #[test]
@@ -156,7 +191,7 @@ mod tests {
         run(gate.destroyed(card));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         // the deadline that was armed for this close finds it over
-        run(gate.abandon(closing));
+        run(abandoned(&mut gate, closing));
         run(gate.destroyed(card));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
@@ -168,7 +203,7 @@ mod tests {
         let closing = gate.begin(card);
         let (runs, quit) = counting();
         run(gate.quit(quit));
-        run(gate.abandon(closing));
+        run(abandoned(&mut gate, closing));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         // a late Destroyed does not run it again
         run(gate.destroyed(card));
@@ -187,10 +222,60 @@ mod tests {
         let _second = gate.begin(WindowId(8));
         let (runs, quit) = counting();
         run(gate.quit(quit));
-        run(gate.abandon(first));
+        run(abandoned(&mut gate, first));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         run(gate.destroyed(WindowId(8)));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_close_without_a_quit_is_still_ended_by_its_deadline() {
+        let mut gate = CardCloseGate::new();
+        let closing = gate.begin(WindowId(7));
+        // still the close in progress, with no quit held: the caller must forget the window
+        assert!(matches!(gate.abandon(closing), Some(None)));
+        // and only once
+        assert!(gate.abandon(closing).is_none());
+    }
+
+    #[test]
+    fn the_deadline_forgets_a_card_that_never_closed_when_no_quit_waits() {
+        static GATE: Mutex<CardCloseGate> = Mutex::new(CardCloseGate::new());
+        let closing = lock_and(&GATE, |gate| gate.begin(WindowId(9)));
+        let (sent, ended) = std::sync::mpsc::channel();
+        arm_deadline_on(
+            &GATE,
+            Duration::from_millis(10),
+            closing,
+            Box::new(move |held| {
+                let _ = sent.send(held.is_some());
+            }),
+        );
+        let held = ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the deadline ends a close that holds no quit");
+        assert!(!held);
+        // the gate no longer waits for that card: a quit runs at once
+        let (runs, quit) = counting();
+        run(lock_and(&GATE, |gate| gate.quit(quit)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_deadline_leaves_a_close_that_ended_alone() {
+        static GATE: Mutex<CardCloseGate> = Mutex::new(CardCloseGate::new());
+        let closing = lock_and(&GATE, |gate| gate.begin(WindowId(10)));
+        run(lock_and(&GATE, |gate| gate.destroyed(WindowId(10))));
+        let (sent, ended) = std::sync::mpsc::channel();
+        arm_deadline_on(
+            &GATE,
+            Duration::from_millis(10),
+            closing,
+            Box::new(move |_| {
+                let _ = sent.send(());
+            }),
+        );
+        assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
     }
 
     #[test]
