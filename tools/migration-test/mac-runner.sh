@@ -74,6 +74,12 @@ first_window=${QUIT_FIRST_WINDOW:-30}
 work_dir="$RUNNER_TEMP/migration-work-$$"
 mkdir -p "$out" "$work_dir/from"
 : >"$out/notes.tsv"
+# Crash evidence: macOS writes a crashed app's report (.ips) to DiagnosticReports. Reports
+# newer than this mark are copied into $out/crash, which the job uploads (run 46802877664
+# lost the report of a SIGSEGV with its runner). The mark is a hidden file: not uploaded.
+crash_since="$out/.crash-since"
+: >"$crash_since"
+crash_report_dirs=${G6_CRASH_REPORT_DIRS:-"$HOME/Library/Logs/DiagnosticReports:/Library/Logs/DiagnosticReports"}
 [ -z "$to_receipt" ] || cp "$to_receipt" "$out/to-receipt.json"
 [ -z "$next_receipt" ] || cp "$next_receipt" "$out/next-receipt.json"
 # A refused write of the summary or of evidence the receipt is built from (a
@@ -911,6 +917,39 @@ make_feed() {
   mkdir -p "$dir"
   node "$here/feed.mjs" make --file "$file" --version "$version" --out "$dir" ${yml:+--yml "$yml"} >/dev/null
 }
+# Copies the SeuOffice crash reports written since the run began into $out/crash.
+# Never fails the run: a directory that is absent or unreadable is skipped.
+collect_crash_reports() {
+  local dir report copied=0 IFS=:
+  for dir in $crash_report_dirs; do
+    [ -d "$dir" ] && [ -r "$dir" ] || continue
+    while IFS= read -r report; do
+      [ -n "$report" ] || continue
+      mkdir -p "$out/crash" && cp -p "$report" "$out/crash/" 2>/dev/null && copied=$((copied + 1))
+    done < <(find "$dir" -maxdepth 1 -type f -name 'SeuOffice*.ips' -newer "$crash_since" 2>/dev/null)
+  done
+  [ "$copied" -eq 0 ] || echo "== copied $copied SeuOffice crash report(s) to $out/crash"
+  return 0
+}
+# The exit status of the app this script started ($2, default app_pid) once it has ended:
+# every status goes to app-exit.tsv, and one that is not 0 also to result.txt (139 is
+# SIGSEGV). A process that is still running, or that is not this shell's child (the app
+# the swap relaunched), has no status here.
+record_app_exit() {
+  local label=$1 pid=${2:-${app_pid:-}} rc=0 what
+  [ -n "$pid" ] || return 0
+  ! kill -0 "$pid" 2>/dev/null || return 0
+  wait "$pid" 2>/dev/null || rc=$?
+  [ "$rc" -ne 127 ] || return 0
+  append_line "$out/app-exit.tsv" "$label"$'\t'"$pid"$'\t'"$rc" || true
+  [ "$rc" -ne 0 ] || return 0
+  what="exit status $rc"
+  if [ "$rc" -gt 128 ]; then
+    what="$what, signal $((rc - 128))"
+    [ "$rc" -ne 139 ] || what="$what (SIGSEGV)"
+  fi
+  result "the app (pid $pid) ended with $what ($label)" || true
+}
 # what ran, what listened, what the main process was doing and what was on screen
 diagnose() {
   local d="$out/diag-$1"
@@ -922,6 +961,7 @@ diagnose() {
   ui_dump >"$d/ui.txt" 2>&1 || true
   ls -la "$ud" >"$d/userdata.txt" 2>&1 || true
   cp "$ud/update-log.txt" "$d/" 2>/dev/null || true
+  collect_crash_reports
 }
 
 # ---- quitting ----
@@ -965,6 +1005,7 @@ settle_quit() {
   quit_target=${4:-}
   if [ "$how" = ask ]; then ask_quit || return $?; fi
   if wait_until "$first_window" quit_done; then first=yes; fi
+  record_app_exit "$label" "${quit_target:-}"
   verdict=$(node "$here/quit-policy.mjs" "$quitting" "$first") || rc=$?
   if [ "$rc" = 10 ]; then
     ask_quit || return $?
@@ -1157,7 +1198,7 @@ finish_exit() {
   fi
   exit "$rc"
 }
-trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; cleanup_g6_keychain; cleanup_proxy_tls; cleanup_secrets; cleanup_work; finish_exit "$exit_rc"' EXIT
+trap 'exit_rc=$?; set +e; stop_feed_server; force_stop; record_app_exit exit; sleep "${CRASH_REPORT_SETTLE:-5}"; collect_crash_reports; cleanup_g6_keychain; cleanup_proxy_tls; cleanup_secrets; cleanup_work; finish_exit "$exit_rc"' EXIT
 
 # ---- the question about unsaved changes (a native sheet), through System Events ----
 # the buttons of the sheet, "|" between: or no-sheet / no-process; fails with the system's answer
