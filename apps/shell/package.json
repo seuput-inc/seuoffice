@@ -1,7 +1,7 @@
 {
   "name": "@seuoffice/shell",
   "productName": "SeuOffice",
-  "version": "0.12.12",
+  "version": "0.13.0",
   "license": "FSL-1.1-ALv2",
   "homepage": "https://github.com/seuput-inc/seuoffice",
   "private": true,
