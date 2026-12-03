@@ -1964,7 +1964,7 @@ stop_app() { echo "STOP $1"; }
 ensure_g6_keychain_pw() { echo KEYCHAIN; }
 sleep() { :; }
 start_app() { echo CDP_START; }
-start_candidate_app() { echo "START $(basename "$1")"; }
+start_candidate_app() { echo "START\${1:+ $(basename "$1")}"; }
 mac_ui_open() {
   echo OPEN
   [ -z "$open_fails" ] || return 1
@@ -2000,10 +2000,10 @@ update_path ${mode} "$default_ud"
     /^NODE seed --profile .* --ls-file \S+g6-ls-clean\.json .*--macos-keychain-password-stdin$/,
     at(/^KEYCHAIN$/, nativeLs),
   )
-  const secondOpen = at(
-    /^OPEN$/,
-    at(/^START migration-test-clean\.docx$/, at(/^RESULT \[clean\] seeded$/, seeded)),
-  )
+  // started again as a person starts it, without the document: 0.13.0 given
+  // the path while it restores its session loses its main window, and the
+  // update card has nothing to open over (G6 run 47141940504)
+  const secondOpen = at(/^OPEN$/, at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded)))
   at(/^UI_UPDATE 0\.13\.0 0\.13\.1$/, secondOpen)
 
   const unsaved = run('unsaved', { mode: 'unsaved' })
