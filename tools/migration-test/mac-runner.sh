@@ -1517,6 +1517,33 @@ origin_update() {
 }
 # what the app does with a document that has unsaved changes when Restart & Install quits it
 # $1 the document, $2 the text typed into it, $3 the installed version
+# Tauri releases whose macOS app offers the update only once in a run that
+# opened a document. In the shipped 0.13.0, opening a document releases the
+# main window's Home view ("Renderer document is no longer available"), and
+# the update window, parented to the main window, can then no longer be made
+# ("the update window did not open: no parent window 1"); the card closes at
+# Restart & Install, so after Cancel nothing offers the update again in that
+# run (G6 runs 47156524773, 47166278433 and 47169629755). Listed by version so
+# that a release without the defect keeps the single-run check.
+origin_offers_once() { case "$1" in 0.13.0) return 0 ;; *) return 1 ;; esac; }
+# For such an origin: after the Cancel round the app is quit without saving,
+# as a person does, and started again; the offer is taken on Home, the
+# document opened and typed into again, and the Save round runs on that.
+origin_reopen_dirty() {
+  local doc=$1 marker=$2 installed=$3 before=$4
+  quit_target=
+  ask_quit || unsaved_fail reopen-quit "the app could not be asked to quit"
+  wait_until 60 prompt_up || unsaved_fail reopen-prompt "the quit did not ask about the unsaved changes"
+  ui_click "Don't Save" >"$out/ui-click.txt" 2>&1 || unsaved_fail reopen-dont-save "the question could not be answered: $(cat "$out/ui-click.txt")"
+  wait_until 60 quit_done || unsaved_fail reopen-quit "the app did not quit after Don't Save"
+  [ "$(shasum -a 256 "$doc" | cut -d' ' -f1)" = "$before" ] || unsaved_fail reopen-file "Don't Save changed the document file"
+  start_candidate_app
+  mac_ui_offer "$installed" "$to_version" || unsaved_fail reopen-offer "the $installed app did not offer $to_version over Home again"
+  open -a "$app" "$doc"
+  mac_ui_open "$doc" || unsaved_fail reopen-open "the document did not open again"
+  origin_dirty "$marker" || unsaved_fail reopen-dirty "the text could not be typed into the document again"
+  result "[unsaved] quit without saving, started again, took the offer on Home and typed $marker again"
+}
 unsaved_prompt() {
   local doc=$1 marker=$2 installed=$3 before
   before=$(shasum -a 256 "$doc" | cut -d' ' -f1)
@@ -1543,6 +1570,7 @@ unsaved_prompt() {
       origin_editor "$marker" >/dev/null || unsaved_fail cancel-text "the typed text is gone after Cancel"
       no_install_began || unsaved_fail cancel-install "the update began to install after Cancel"
       result "[unsaved] Cancel kept the app, the question closed, the text stayed in the editor"
+      if [ "$origin" = tauri ] && origin_offers_once "$installed"; then origin_reopen_dirty "$doc" "$marker" "$installed" "$before"; fi
     fi
   done
   ui_click Save >"$out/ui-click.txt" 2>&1 || unsaved_fail save-click "the sheet could not be answered: $(cat "$out/ui-click.txt")"
