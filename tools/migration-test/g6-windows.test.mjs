@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1814,6 +1815,7 @@ function UiSeen { @($script:shown) }
 # A scripted app: what is on screen, and what each press brings up. A start
 # prompt is modal, so nothing behind it can be read while it is up.
 function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$Offscreen) {
+  if ($names -contains 'Close tab') { $script:reads++ }
   foreach ($name in $names) {
     if ($script:shown -contains 'Skip' -and $name -ne 'Skip') { continue }
     if ($script:shown -contains $name) { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = $name } } }
@@ -1836,13 +1838,17 @@ $cases = [ordered]@{
   # a reopened document's tab came in front of Home after the check and hid
   # its window (run 47141940504)
   reopenedTab = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…#1' = @('Close tab'); 'Close tab' = @('Menu'); 'Check for Updates…#2' = $offer; 'Update Now' = @('Restart & Install') } }
+  # the reopened tab is in front from the start, hiding the menu, and the
+  # first press is lost while the document loads (run 47156524773)
+  initialTab = @{ shown = @('Close tab'); opens = @{ 'Close tab#1' = @('Close tab'); 'Close tab#2' = @('Menu'); Menu = @('Check for Updates…'); 'Check for Updates…' = $offer; 'Update Now' = @('Restart & Install') } }
 }
 foreach ($name in $cases.Keys) {
   $script:shown = $cases[$name].shown
   $script:opens = $cases[$name].opens
   $script:pressed = [System.Collections.Generic.List[string]]::new()
+  $script:reads = 0
   try { UiTriggerUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
-  $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed) }
+  $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed); reads = $script:reads }
 }
 $result | ConvertTo-Json -Compress -Depth 4
 `,
@@ -1850,13 +1856,28 @@ $result | ConvertTo-Json -Compress -Depth 4
     assert.deepEqual(out.appOffered, {
       outcome: 'ok',
       pressed: ['Skip', 'Update Now', 'Restart & Install'],
+      reads: out.appOffered.reads,
     })
     assert.deepEqual(out.menu, {
       outcome: 'ok',
       pressed: ['Menu', 'Check for Updates…', 'Update Now', 'Restart & Install'],
+      reads: out.menu.reads,
     })
+    // closed, and the menu used only once the tab is gone; the lost press is
+    // repeated after a wait (six reads), not on every read
+    assert.equal(out.initialTab.outcome, 'ok')
+    assert.deepEqual(out.initialTab.pressed, [
+      'Close tab',
+      'Close tab',
+      'Menu',
+      'Check for Updates…',
+      'Update Now',
+      'Restart & Install',
+    ])
+    assert.ok(out.initialTab.reads >= 7, `Close tab read ${out.initialTab.reads} times`)
     assert.deepEqual(out.reopenedTab, {
       outcome: 'ok',
+      reads: out.reopenedTab.reads,
       pressed: [
         'Menu',
         'Check for Updates…',
@@ -2031,28 +2052,30 @@ $result | ConvertTo-Json -Compress
 )
 
 test(
-  "SessionHoldsDoc says whether the shell's session record would reopen the document, an unreadable record as holding it",
+  'SessionDropsDoc counts the document dropped only by a session record that is there, readable and without it',
   needsPwsh,
   () => {
     const ud = mkdtempSync(join(tmpdir(), 'g6-session-'))
     try {
       const out = runPs(
-        ['SessionHoldsDoc'],
+        ['SessionDropsDoc'],
         String.raw`
 $ud = $env:G6_UD
+$here = $env:G6_HERE
 $record = Join-Path $ud 'session-record.json'
-$result = [ordered]@{ absent = (SessionHoldsDoc 'migration-test.docx') }
+# the shell writes the record for an empty session too: none says nothing
+$result = [ordered]@{ absent = (SessionDropsDoc 'migration-test.docx') }
 Set-Content -LiteralPath $record -Value '{"version":1,"tabs":[{"kind":"docs","title":"x","filePath":"C:\\out\\MIGRATION-TEST.docx"}]}'
-$result.held = (SessionHoldsDoc 'migration-test.docx')
+$result.held = (SessionDropsDoc 'migration-test.docx')
 Set-Content -LiteralPath $record -Value '{"version":1,"tabs":[{"kind":"docs","title":"migration-test.docx"}]}'
-$result.closed = (SessionHoldsDoc 'migration-test.docx')
+$result.closed = (SessionDropsDoc 'migration-test.docx')
 Set-Content -LiteralPath $record -Value '{"version":1,"tabs":['
-$result.damaged = (SessionHoldsDoc 'migration-test.docx')
+$result.damaged = (SessionDropsDoc 'migration-test.docx')
 $result | ConvertTo-Json -Compress
 `,
-        { G6_UD: ud },
+        { G6_UD: ud, G6_HERE: import.meta.dirname },
       )
-      assert.deepEqual(out, { absent: false, held: true, closed: false, damaged: true })
+      assert.deepEqual(out, { absent: false, held: false, closed: true, damaged: false })
     } finally {
       rmSync(ud, { recursive: true, force: true })
     }
@@ -2078,7 +2101,7 @@ function UiControl($process, [string[]]$names, $type) {
 }
 # the first press is lost, as on the runner; the record drops the tab a few polls after it closes
 function UiPress($control) { $script:presses++; if ($script:presses -ge 2) { $script:tabOpen = $false } }
-function SessionHoldsDoc([string]$leaf) { if (-not $script:tabOpen) { $script:after++ }; $script:after -lt 3 }
+function SessionDropsDoc([string]$leaf) { if (-not $script:tabOpen) { $script:after++ }; $script:after -ge 3 }
 $script:tabOpen = $true; $script:presses = 0; $script:after = 0
 try { UiCloseDocTabs ([pscustomobject]@{ Id = 1 }) 'migration-test.docx'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
 [ordered]@{ outcome = $outcome; presses = $script:presses; tabOpen = $script:tabOpen } | ConvertTo-Json -Compress
@@ -2088,7 +2111,7 @@ try { UiCloseDocTabs ([pscustomobject]@{ Id = 1 }) 'migration-test.docx'; $outco
   },
 )
 
-test('a Tauri origin is seeded without CDP and updated and checked through its UI', () => {
+test('a Tauri origin is seeded without CDP, releases its marker at the update start and is updated through its UI', () => {
   const start = winDesktop.indexOf("if ($originShell -eq 'tauri') {")
   const electron = winDesktop.indexOf('} else {', start)
   assert.ok(start > 0 && electron > start)
@@ -2097,7 +2120,16 @@ test('a Tauri origin is seeded without CDP and updated and checked through its U
     tauriSeed,
     /Probe |probe\.mjs'\) (seed|update)|seed-ls|--remote-debugging-port/,
   )
-  const order = [
+  // each step strictly after the one before it
+  const inOrder = (text, steps) => {
+    let at = 0
+    for (const step of steps) {
+      const next = text.indexOf(step, at)
+      assert.notEqual(next, -1, `${step} after ${steps[steps.indexOf(step) - 1] ?? 'the start'}`)
+      at = next + step.length
+    }
+  }
+  inOrder(tauriSeed, [
     'StartApp @($doc) -NoCdp',
     'RecentHas $docLeaf',
     // the shell reopens its tabs: the update must start at Home
@@ -2106,19 +2138,150 @@ test('a Tauri origin is seeded without CDP and updated and checked through its U
     'seed-native-ls',
     'EnsureDpapiKeyHex $ud',
     '--dpapi-key-stdin',
-  ]
-  let at = 0
-  for (const step of order) {
-    const next = tauriSeed.indexOf(step, at)
-    assert.ok(next >= at, `${step} after ${order[order.indexOf(step) - 1]}`)
-    at = next
-  }
-  assert.match(
-    winDesktop,
-    /if \(\$originShell -eq 'tauri'\) \{\s+# [^\n]*\n\s+UiTriggerUpdate \$originApp \$ToVersion/,
-  )
-  assert.match(
-    winDesktop,
-    /if \(\(\$Fault -eq 'none' -and \$NoFeedRewrite\) -or \$originShell -eq 'tauri'\) \{\s+\$candProc = StartApp @\(\) -NoCdp\s+UiCheckCandidate \$candProc \$docLeaf \$expected \$g6Fixture/,
-  )
+  ])
+  inOrder(winDesktop.slice(electron), [
+    "$originApp = if ($originShell -eq 'tauri') { StartApp @() -NoCdp",
+    'release-native-ls --profile $ud --ls-file $g6LsFile',
+    'UiTriggerUpdate $originApp $ToVersion',
+  ])
 })
+
+// How the C runtime of a Windows program splits its command line
+// (CommandLineToArgvW): what the app receives from StartApp.
+function windowsSplit(line) {
+  const out = []
+  let i = 0
+  while (i < line.length) {
+    while (line[i] === ' ' || line[i] === '\t') i++
+    if (i >= line.length) break
+    let arg = ''
+    let quoted = false
+    while (i < line.length && (quoted || (line[i] !== ' ' && line[i] !== '\t'))) {
+      let slashes = 0
+      while (line[i] === '\\') {
+        slashes++
+        i++
+      }
+      if (line[i] === '"') {
+        arg += '\\'.repeat(slashes >> 1)
+        if (slashes % 2) arg += '"'
+        else quoted = !quoted
+        i++
+      } else {
+        arg += '\\'.repeat(slashes)
+        if (i < line.length && (quoted || (line[i] !== ' ' && line[i] !== '\t'))) arg += line[i++]
+      }
+    }
+    out.push(arg)
+  }
+  return out
+}
+
+test('StartApp hands the app each argument whole, a path with spaces included', needsPwsh, () => {
+  const cases = [
+    ['C:\\Users\\runner admin\\out\\migration test.docx'],
+    ['--remote-debugging-port=9229', 'C:\\out\\plain.docx'],
+    ['a "quoted" word', 'trailing slash\\', 'C:\\dir with space\\', ''],
+    ['back\\\\"slashes', '\\\\server\\share\\x y.docx'],
+  ]
+  const out = runPs(
+    ['WindowsArgv'],
+    String.raw`
+$cases = $env:G6_CASES | ConvertFrom-Json
+@($cases | ForEach-Object { WindowsArgv ([string[]]$_) }) | ConvertTo-Json -Compress -AsArray
+`,
+    { G6_CASES: JSON.stringify(cases) },
+  )
+  assert.equal(out.length, cases.length)
+  out.forEach((line, i) => assert.deepEqual(windowsSplit(line), cases[i], line))
+})
+
+test(
+  'EnsureDpapiKeyHex sets the key inside os_crypt and keeps what else Local State holds there',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['LocalStateWithKey'],
+      String.raw`
+$result = [ordered]@{}
+$state = '{"browser":{"enabled_labs_experiments":[]},"os_crypt":{"audit_enabled":true,"app_bound_encrypted_key":"QVBQQg=="}}' | ConvertFrom-Json
+$result.kept = LocalStateWithKey $state 'RFBBUEk='
+$result.none = LocalStateWithKey ('{"browser":{}}' | ConvertFrom-Json) 'RFBBUEk='
+try { $null = LocalStateWithKey ('{"os_crypt":"x"}' | ConvertFrom-Json) 'RFBBUEk='; $result.notObject = 'ok' } catch { $result.notObject = $_.Exception.Message }
+$result | ConvertTo-Json -Compress -Depth 6
+`,
+    )
+    assert.deepEqual(out.kept, {
+      browser: { enabled_labs_experiments: [] },
+      os_crypt: {
+        audit_enabled: true,
+        app_bound_encrypted_key: 'QVBQQg==',
+        encrypted_key: 'RFBBUEk=',
+      },
+    })
+    assert.deepEqual(out.none, { browser: {}, os_crypt: { encrypted_key: 'RFBBUEk=' } })
+    assert.match(out.notObject, /^FAIL: .*os_crypt/)
+  },
+)
+
+test(
+  'the Tauri store is read where the shell keeps it, with and without a scratch userData folder',
+  needsPwsh,
+  () => {
+    const ud = 'C:\\Users\\runner\\AppData\\Roaming\\seuoffice'
+    const out = runPs(
+      ['TauriStoreArgs'],
+      String.raw`
+$result = [ordered]@{}
+$env:SEUOFFICE_USER_DATA = $null
+$result.default = @(TauriStoreArgs)
+$env:SEUOFFICE_USER_DATA = $env:G6_UD
+$result.scratch = @(TauriStoreArgs)
+$result | ConvertTo-Json -Compress
+`,
+      { G6_UD: ud },
+    )
+    assert.deepEqual(out.default, [])
+    // store_for in crates/shell/src/native/policy.rs: Storage::Default under a scratch root
+    const id = createHash('sha256').update(ud, 'utf8').digest().subarray(0, 16).toString('hex')
+    assert.equal(out.scratch[0], '--tauri-storage-dir')
+    assert.equal(out.scratch[1].replaceAll('/', '\\'), `${ud}\\webview2\\${id}`)
+  },
+)
+
+test(
+  'an installed Tauri build is checked through its UI and never through CDP, whatever the feed',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['InstalledThroughUi', 'CheckInstalled'],
+      String.raw`
+$docLeaf = 'migration-test.docx'; $g6Fixture = 'fixture.json'; $Out = 'out'
+function Start-Sleep {}
+function StartApp([string[]]$extra, [switch]$NoCdp) { $script:calls.Add("start nocdp=$NoCdp"); [pscustomobject]@{ Id = 1 } }
+function UiCheckCandidate($process, $leaf, $version, $fixture) { $script:calls.Add("ui $version") }
+function Probe([string[]]$arguments) { $script:calls.Add("cdp $($arguments[0]) $($arguments[-1])") }
+$result = [ordered]@{}
+foreach ($case in @(
+    @{ name = 'tauriModified'; shell = 'tauri'; feed = $false; candidate = $true },
+    @{ name = 'tauriKept'; shell = 'tauri'; feed = $false; candidate = $false },
+    @{ name = 'electronModified'; shell = 'electron'; feed = $false; candidate = $true },
+    @{ name = 'electronOriginalFeed'; shell = 'electron'; feed = $true; candidate = $true },
+    @{ name = 'electronKeptOriginalFeed'; shell = 'electron'; feed = $true; candidate = $false })) {
+  $script:installed = $case.shell
+  function OriginShell { $script:installed }
+  $NoFeedRewrite = [switch]$case.feed
+  $script:calls = [System.Collections.Generic.List[string]]::new()
+  CheckInstalled '0.13.1' -Candidate:$case.candidate
+  $result[$case.name] = @($script:calls)
+}
+$result | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out.tauriModified, ['start nocdp=True', 'ui 0.13.1'])
+    assert.deepEqual(out.tauriKept, ['start nocdp=True', 'ui 0.13.1'])
+    assert.deepEqual(out.electronModified, ['start nocdp=False', 'cdp check 0.13.1'])
+    assert.deepEqual(out.electronOriginalFeed, ['start nocdp=True', 'ui 0.13.1'])
+    assert.deepEqual(out.electronKeptOriginalFeed, ['start nocdp=False', 'cdp check 0.13.1'])
+  },
+)
