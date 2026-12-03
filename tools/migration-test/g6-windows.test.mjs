@@ -2020,6 +2020,9 @@ test('a Tauri origin is seeded without CDP and updated and checked through its U
   const order = [
     'StartApp @($doc) -NoCdp',
     'RecentHas $docLeaf',
+    // the shell reopens its tabs: the update must start at Home
+    'UiPress $closeTab',
+    "@('Menu', '메뉴')",
     'StopApp',
     'seed-native-ls',
     'EnsureDpapiKeyHex $ud',

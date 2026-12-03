@@ -1540,6 +1540,15 @@ try {
       if (UiDismissStartPrompt $originApp) { return $null }
       RecentHas $docLeaf
     }
+    # The shell reopens at its next start the tabs it had (G6 run 47134060270:
+    # the update start showed the document and no Home, so neither the Menu
+    # nor, on the latest channel, the update window came). The document is
+    # closed as a person closes it, so the update starts at Home, as an
+    # Electron origin's does.
+    $button = [System.Windows.Automation.ControlType]::Button
+    $closeTab = UiWaitFor "the Close tab control of $docLeaf" 30 -process $originApp -read { UiControl $originApp @('Close tab', '탭 닫기') $button }
+    UiPress $closeTab
+    $null = UiWaitFor 'Home after the document closed' 30 -process $originApp -read { UiControl $originApp @('Menu', '메뉴') $button }
     StopApp
     & node (Join-Path $here 'g6-profile.mjs') seed-native-ls --profile $ud --out $g6LsFile | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'could not seed the localStorage marker into the Tauri import cache' }
