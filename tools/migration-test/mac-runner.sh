@@ -695,6 +695,32 @@ func click(_ node: AXUIElement) -> Bool {
     }
     return true
 }
+// The shell's tab strip: a document's tab is a group with its name and a
+// "Close tab" button; Home's tab has no such button
+func closeTabButton() -> AXUIElement? { named(windows(), button, ["Close tab", "탭 닫기"]) }
+func parent(_ node: AXUIElement) -> AXUIElement? {
+    guard let value = attribute(node, "AXParent"), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+}
+func tabLabel(_ tab: AXUIElement) -> AXUIElement? { find([tab], ["AXStaticText"]) { _, _ in true } }
+func documentTab() -> AXUIElement? { closeTabButton().flatMap(parent).flatMap(tabLabel) }
+func homeTab() -> AXUIElement? {
+    guard let strip = closeTabButton().flatMap(parent).flatMap(parent) else { return nil }
+    for tab in attribute(strip, "AXChildren") as? [AXUIElement] ?? [] where closeButtonIn(tab) == nil {
+        if let label = tabLabel(tab) { return label }
+    }
+    return nil
+}
+func closeButtonIn(_ tab: AXUIElement) -> AXUIElement? { named([tab], button, ["Close tab", "탭 닫기"]) }
+// The open document's editor, its tab clicked to the front when another tab
+// hides it (every 3 s at most)
+var nextTabClick = 0.0
+func frontEditor(_ docText: String) -> AXUIElement? {
+    if let page = editor(docText) { return page }
+    let now = ProcessInfo.processInfo.systemUptime
+    if now >= nextTabClick, let tab = documentTab() { _ = click(tab); nextTabClick = now + 3 }
+    return nil
+}
 // Types the text at the end of the editor, key by key as a person does
 func typeInto(_ node: AXUIElement, _ text: String) {
     _ = app.activate()
@@ -730,8 +756,8 @@ if args[1] == "open" {
     // is answered as a person would, "Decide later" and "Skip". The shell
     // also reopens the tabs it had, and may show Home in front of the
     // document's tab (G6 run 47134060270): the tab is clicked.
-    let docText = args[3], docName = args[4]
-    var skippedWelcome = false, handledRecovery = false, nextTabClick = 0.0
+    let docText = args[3]
+    var skippedWelcome = false, handledRecovery = false
     until(120, "the document holding \(docText) open in its editor") {
         let roots = windows()
         if !handledRecovery,
@@ -743,19 +769,13 @@ if args[1] == "open" {
            let skip = named(roots, button, ["Skip", "건너뛰기"]) {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
-        if editor(docText) != nil { return true }
-        let now = ProcessInfo.processInfo.systemUptime
-        if now >= nextTabClick,
-           let tab = find(roots, ["AXStaticText"], { node, _ in attribute(node, "AXValue") as? String == docName }) {
-            _ = click(tab); nextTabClick = now + 3
-        }
-        return false
+        return frontEditor(docText) != nil
     }
 } else if args[1] == "type" {
     let docText = args[3], marker = args[4]
     var page: AXUIElement?
     until(60, "the Word editor holding \(docText)") {
-        page = editor(docText); return page != nil
+        page = frontEditor(docText); return page != nil
     }
     typeInto(page!, marker)
     until(15, "the typed text \(marker) in the editor") {
@@ -764,10 +784,14 @@ if args[1] == "open" {
 } else if args[1] == "editor" {
     let docText = args[3], marker = args[4]
     until(10, "the text \(marker) in the open document's editor") {
-        editor(docText).map { textOf($0).contains(marker) } ?? false
+        frontEditor(docText).map { textOf($0).contains(marker) } ?? false
     }
 } else if args[1] == "update" {
     let current = "v" + args[3], offered = "v" + args[4]
+    // The update card comes up over Home: with a document's tab in front the
+    // check finds the update and nothing shows (G6 run 47138622386). Home is
+    // brought to the front; the document stays open in its tab.
+    if updateCard() == nil, let home = homeTab() { _ = click(home); Thread.sleep(forTimeInterval: 1) }
     if updateCard() == nil { checkMenu() }
     var downloadPressed = false
     until(300, "offered version \(offered) and Restart & Install") {
