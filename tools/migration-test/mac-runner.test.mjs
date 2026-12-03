@@ -2041,12 +2041,21 @@ test('the unsaved-changes path of a Tauri origin types, reads and installs throu
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const doc = join(root, 'doc.docx')
   writeFileSync(doc, 'docx')
-  const fns = ['unsaved_prompt', 'origin_dirty', 'origin_editor', 'origin_update']
+  const fns = [
+    'unsaved_prompt',
+    'origin_dirty',
+    'origin_editor',
+    'origin_update',
+    'origin_offers_once',
+    'origin_reopen_dirty',
+  ]
     .map((name) => extractFunction(macRunner, name))
     .join('\n')
-  const res = runStrict(`
+  const run = (installed) =>
+    runStrict(`
 out="${root}"
 ud="${root}"
+app=/Applications/SeuOffice.app
 origin=tauri
 to_version=0.13.1
 result() { printf 'RESULT %s\\n' "$1"; }
@@ -2066,19 +2075,51 @@ no_install_began() { :; }
 screencapture() { :; }
 ui_click() { echo "CLICK $1" >&3; }
 doc_has() { :; }
+ask_quit() { echo QUIT >&3; }
+quit_done() { :; }
+start_candidate_app() { echo "START$*" >&3; }
+mac_ui_offer() { echo "OFFER $1 $2" >&3; }
+open() { echo "OPEN_FILE $(basename "$3")" >&3; }
+mac_ui_open() { echo "OPEN $(basename "$1")" >&3; }
 ${fns}
-unsaved_prompt "${doc}" MARK 0.13.0
+unsaved_prompt "${doc}" MARK ${installed}
 `)
-  assert.equal(res.status, 0, res.stderr + res.stdout)
-  assert.doesNotMatch(res.stdout, /PROBE/)
-  const steps = res.stdout.split('\n').filter((line) => /^(TYPE|EDITOR|UI_UPDATE|CLICK)/.test(line))
+  const stepsOf = (res) => {
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.doesNotMatch(res.stdout, /PROBE/)
+    return res.stdout
+      .split('\n')
+      .filter((line) => /^(TYPE|EDITOR|UI_UPDATE|CLICK|QUIT|START|OFFER|OPEN)/.test(line))
+  }
+  const steps = stepsOf(run('0.13.0'))
+  // 0.13.0 offers no update again in a run that opened a document (G6 run
+  // 47169629755): after Cancel it quits without saving and starts again,
+  // takes the offer on Home, opens and types, and the Save round follows
   assert.deepEqual(steps, [
     'TYPE MARK',
     'UI_UPDATE 0.13.0 0.13.1',
     'EDITOR MARK',
     'CLICK Cancel',
     'EDITOR MARK',
+    'QUIT',
+    "CLICK Don't Save",
+    'START',
+    'OFFER 0.13.0 0.13.1',
+    'OPEN_FILE doc.docx',
+    'OPEN doc.docx',
+    'TYPE MARK',
     'UI_UPDATE 0.13.0 0.13.1',
+    'EDITOR MARK',
+    'CLICK Save',
+  ])
+  // a release without the defect keeps both rounds in one run
+  assert.deepEqual(stepsOf(run('0.13.1')), [
+    'TYPE MARK',
+    'UI_UPDATE 0.13.1 0.13.1',
+    'EDITOR MARK',
+    'CLICK Cancel',
+    'EDITOR MARK',
+    'UI_UPDATE 0.13.1 0.13.1',
     'EDITOR MARK',
     'CLICK Save',
   ])
