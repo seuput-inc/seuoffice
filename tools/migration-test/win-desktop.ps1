@@ -1365,6 +1365,32 @@ function CheckInstalled([string]$expectedVersion, [switch]$Candidate) {
     Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $expectedVersion)
   }
 }
+# An Electron origin, seeded through CDP while it runs: probe.mjs seed, the
+# localStorage marker (g6-profile.mjs seed-ls), then once it is stopped the
+# G6 profile fixture. The fixture is made in both feed modes: the candidate
+# is a Tauri build, checked through its UI and g6-profile.mjs verify, which
+# reads it (CheckInstalled).
+function SeedElectronOrigin {
+  $null = StartApp @($doc)
+  Start-Sleep 10
+  Probe @('seed', '--out', $seedPath)
+  & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail 'could not seed the Electron localStorage marker' }
+  StopApp
+  $dpapiHex = ReadDpapiKeyHex $ud
+  if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
+  $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail 'could not seed the G6 profile fixture for the Electron origin' }
+  # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
+  # so rollback verification via probe.mjs check compares against the exact same seeded key.
+  $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
+  if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
+    Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
+  }
+  $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
+  $seedData.aiKey = [string]$fixtureData.aiKey.plain
+  $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+}
 function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, [string]$fixturePath) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
@@ -1682,29 +1708,7 @@ try {
       localStorageKey = $fixtureData.localStorage.key; recovery = $fixtureData.recovery.title
     } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 -LiteralPath $seedPath
   } else {
-    $null = StartApp @($doc)
-    Start-Sleep 10
-    Probe @('seed', '--out', $seedPath)
-    if ($NoFeedRewrite) {
-      & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
-      if ($LASTEXITCODE -ne 0) { Fail 'could not seed Electron localStorage marker for unmodified candidate check' }
-    }
-    StopApp
-    if ($NoFeedRewrite) {
-      $dpapiHex = ReadDpapiKeyHex $ud
-      if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
-      $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
-      if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for unmodified candidate check' }
-      # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
-      # so rollback verification via probe.mjs check compares against the exact same seeded key.
-      $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
-      if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
-        Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
-      }
-      $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
-      $seedData.aiKey = [string]$fixtureData.aiKey.plain
-      $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
-    }
+    SeedElectronOrigin
   }
   Hashes 'seeded'
   Step 'seeded' (Get-Content -Raw $seedPath | ConvertFrom-Json)

@@ -2285,3 +2285,72 @@ $result | ConvertTo-Json -Compress
     assert.deepEqual(out.electronKeptOriginalFeed, ['start nocdp=False', 'cdp check 0.13.1'])
   },
 )
+
+// Codex review of PR #2: with the feed rewritten, an Electron origin wrote no
+// g6-fixture.json, and the Tauri candidate's UI check then verified against
+// a file that was not there.
+test(
+  'an Electron origin is seeded with the marker and the G6 fixture in both feed modes, so a Tauri candidate can be verified',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-electron-seed-'))
+    try {
+      const out = runPs(
+        ['SeedElectronOrigin', 'InstalledThroughUi', 'CheckInstalled'],
+        String.raw`
+$Out = $env:G6_DIR; $ud = $env:G6_DIR; $here = $env:G6_DIR; $Port = 9229
+$doc = Join-Path $Out 'migration-test.docx'; $docLeaf = 'migration-test.docx'
+$seedPath = Join-Path $Out 'seed.json'
+$g6LsFile = Join-Path $Out 'g6-localstorage.json'
+$g6Fixture = Join-Path $Out 'g6-fixture.json'
+function Start-Sleep {}
+function StopApp {}
+function StartApp([string[]]$extra, [switch]$NoCdp) { [pscustomobject]@{ Id = 1 } }
+function ReadDpapiKeyHex([string]$profilePath) { 'aa' * 32 }
+function OriginShell { 'tauri' }
+function Probe([string[]]$arguments) {
+  if ($arguments[0] -eq 'seed') { '{"aiKey":"sk-cdp"}' | Set-Content -LiteralPath $arguments[2] }
+  else { $script:calls.Add("cdp $($arguments[0])") }
+}
+# g6-profile.mjs, as far as the seeding goes: it writes what it is asked to
+function node {
+  $script:calls.Add("node $($args[1])")
+  $outAt = [array]::IndexOf($args, '--out')
+  if ($args[1] -eq 'seed-ls') { '{"key":"g6.migration.marker"}' | Set-Content -LiteralPath $args[$outAt + 1] }
+  if ($args[1] -eq 'seed') { '{"aiKey":{"plain":"sk-sealed"}}' | Set-Content -LiteralPath $args[$outAt + 1] }
+  $global:LASTEXITCODE = 0
+}
+function UiCheckCandidate($process, $leaf, $version, $fixture) {
+  $script:calls.Add("ui $version fixture=$(Test-Path -LiteralPath $fixture)")
+}
+$result = [ordered]@{}
+foreach ($mode in @('modified', 'original')) {
+  Remove-Item -Force -ErrorAction SilentlyContinue $g6Fixture, $g6LsFile, $seedPath
+  $NoFeedRewrite = [switch]($mode -eq 'original')
+  $script:calls = [System.Collections.Generic.List[string]]::new()
+  SeedElectronOrigin
+  # the update to a Tauri candidate, then its check
+  CheckInstalled '0.13.1' -Candidate
+  $result[$mode] = [ordered]@{
+    calls = @($script:calls)
+    seedKey = (Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json).aiKey
+  }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`,
+        { G6_DIR: dir },
+      )
+      for (const mode of ['modified', 'original']) {
+        assert.deepEqual(
+          out[mode].calls,
+          ['node seed-ls', 'node seed', 'ui 0.13.1 fixture=True'],
+          mode,
+        )
+        // the CDP check of a rollback compares against the key g6-profile.mjs sealed
+        assert.equal(out[mode].seedKey, 'sk-sealed', mode)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
