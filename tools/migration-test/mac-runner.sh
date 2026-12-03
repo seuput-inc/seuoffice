@@ -724,6 +724,11 @@ func frontEditor(_ docText: String) -> AXUIElement? {
 // Types the text at the end of the editor, key by key as a person does
 func typeInto(_ node: AXUIElement, _ text: String) {
     _ = app.activate()
+    // the editor's window raised: the update card, a window of its own, may
+    // hold the keyboard
+    var window: AXUIElement? = node
+    while let current = window, attribute(current, "AXRole") as? String != "AXWindow" { window = parent(current) }
+    if let window { _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
     guard AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
         stop("the Word editor did not take focus", 3)
     }
@@ -772,30 +777,27 @@ if args[1] == "open" {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
         if frontEditor(docText) != nil { return true }
-        // The app's own check may offer the update over Home first (G6 run
-        // 47149794433): a person puts it off to open the document, and the
-        // update is asked for again once the document is open.
-        if let card = updateCard(), let later = named([card], button, ["Minimize", "최소화"]) {
-            press(later, "Minimize update"); return false
-        }
         let now = ProcessInfo.processInfo.systemUptime
         if documentTab() == nil, now - started >= 10, now >= nextRowClick,
            let recent = row(roots, ["Select " + docName + " ", docName + " 선택 "]) {
             // The Recent row is a button named after the document; Home lists
             // Recent below Quick start, out of a small window's view (G6 run
-            // 47152034146), so it is scrolled in and clicked as a person does
+            // 47152034146), and the update card may cover it: it is scrolled
+            // in and pressed
             _ = AXUIElementPerformAction(recent, "AXScrollToVisible" as CFString)
             Thread.sleep(forTimeInterval: 0.5)
-            _ = click(recent); nextRowClick = now + 5
+            press(recent, "Recent row"); nextRowClick = now + 5
         }
         return false
     }
 } else if args[1] == "offer" {
-    // 0.13.0 makes its update card once, over the window's front tab, and
-    // makes none while a document's tab is in front ("no parent window 1",
-    // G6 run 47156524773). With Home in front the card is waited for (the
-    // app's own check runs 15 s after start; the Help menu asks after 30 s)
-    // and put off, so that a later offer shows the card it made.
+    // 0.13.0 makes no update card once a document has been opened in the
+    // run ("no parent window 1", G6 runs 47156524773 and 47159384207), and
+    // Minimize closes the card it made. With Home in front the card is
+    // waited for (the app's own check runs 15 s after start; the Help menu
+    // asks after 30 s) and Update Now pressed, as a person does who takes
+    // the offer when it comes; the card stays up while the document is
+    // opened and edited, and the update step presses Restart & Install on it.
     let current = "v" + args[3], offered = "v" + args[4]
     let started = ProcessInfo.processInfo.systemUptime
     var asked = false, skippedWelcome = false, handledRecovery = false
@@ -811,8 +813,8 @@ if args[1] == "open" {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
         if let card = updateCard(), named([card], text, [current]) != nil, named([card], text, [offered]) != nil,
-           let later = named([card], button, ["Minimize", "최소화"]) {
-            press(later, "Minimize update"); return true
+           let download = named([card], button, ["Update Now", "지금 업데이트"]) {
+            press(download, "Update Now"); return true
         }
         if !asked, ProcessInfo.processInfo.systemUptime - started >= 30 { checkMenu(); asked = true }
         return false
@@ -958,7 +960,7 @@ mac_ui_open() {
   run_bounded "native WKWebView document open" "${MAC_UI_OPEN_TIMEOUT:-240}" \
     "$mac_ui_bin" open "$app_pid" "$doc_text" "$(basename "$1")" || return $?
 }
-# the origin's update card made over Home and put off ($1 installed, $2 offered)
+# the origin's update offer taken over Home, Update Now ($1 installed, $2 offered)
 mac_ui_offer() {
   build_mac_ui_driver || return $?
   run_bounded "native WKWebView update offer" "${MAC_UI_OPEN_TIMEOUT:-240}" \
