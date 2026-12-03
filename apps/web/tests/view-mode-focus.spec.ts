@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, test, type Frame, type FrameLocator, type Page } from '@playwright/test'
 
@@ -8,8 +9,9 @@ import { expect, test, type Frame, type FrameLocator, type Page } from '@playwri
  * moment. A document opened for viewing takes no text, so neither opening it nor a tap on it may
  * focus a text field or editable content in any frame, and no editable content is there at all.
  * A reader still moves, selects all and copies with a keyboard: after a click, with the keyboard
- * alone, and with a hardware keyboard after a tap. A document opened to edit still takes the caret
- * and the typed text.
+ * alone, and with a hardware keyboard after a tap, the first key already carrying its modifiers. A
+ * form field in a viewed document opens no field to type in. A document opened to edit still takes
+ * the caret, the typed text and a form field's value.
  */
 const repo = fileURLToPath(new URL('../../..', import.meta.url))
 const at = (path: string): string => resolve(repo, path)
@@ -29,6 +31,21 @@ const HWPX = 'apps/hwp/tests/fixtures/memo.hwpx'
 /** seven pages: a page down moves the view */
 const HWPX_PAGES = 'apps/hwp/tests/fixtures/caption-footnote-flow.hwpx'
 const HWPX_READING = '.hwp-editor-host iframe'
+
+/** A document the page is handed: a file in this repository, or the bytes of one from elsewhere */
+type Source = string | { name: string; buffer: Buffer }
+
+/**
+ * A sample of the rhwp project, read from the pinned checkout the hwp editor is built from rather
+ * than kept here: a one-page document of form objects whose edit field shows FIRST and SECOND
+ */
+function formsSample(): Source {
+  const core = JSON.parse(readFileSync(at('vendor/rhwp-core/package.json'), 'utf8'))
+  const checkout = at(`apps/hwp/node_modules/.cache/rhwp-studio/${core.rhwp.tag}`)
+  const path = 'mydocs/pr/assets/pr_7589_form_multiline/pr7589-multiline-true.hwpx'
+  const buffer = execFileSync('git', ['-C', checkout, 'show', `${core.rhwp.commit}:${path}`])
+  return { name: basename(path), buffer }
+}
 
 const FORMATS: Format[] = [
   { name: 'pdf', file: 'apps/pdf/tests/fixtures/plain-sample.pdf', reading: '.tb-page-input' },
@@ -113,7 +130,7 @@ async function editableContent(page: Page): Promise<string[]> {
 
 async function open(
   page: Page,
-  file: string,
+  source: Source,
   edit: boolean,
   reading: string,
 ): Promise<FrameLocator> {
@@ -122,11 +139,11 @@ async function open(
   await page.addInitScript(recordTextFocus)
   await page.goto('/')
   await page.locator('#edit').setChecked(edit)
-  await page.setInputFiles('#file', {
-    name: file.split('/').pop()!,
-    mimeType: 'application/octet-stream',
-    buffer: readFileSync(at(file)),
-  })
+  const { name, buffer } =
+    typeof source === 'string'
+      ? { name: basename(source), buffer: readFileSync(at(source)) }
+      : source
+  await page.setInputFiles('#file', { name, mimeType: 'application/octet-stream', buffer })
   await expect(page.locator('#status')).not.toContainText('여는 중', { timeout: 40_000 })
   await expect(page.locator('#status')).not.toContainText('오류')
   const app = page.frameLocator('#viewer iframe')
@@ -137,8 +154,12 @@ async function open(
   return app
 }
 
-/** The middle of the document's surface, where a reader taps */
-async function documentPoint(page: Page, format: string): Promise<{ x: number; y: number }> {
+/** The middle of the document's surface, where a reader taps, or as far down it as asked */
+async function documentPoint(
+  page: Page,
+  format: string,
+  down?: number,
+): Promise<{ x: number; y: number }> {
   const surface =
     format === 'hwpx'
       ? page
@@ -148,7 +169,8 @@ async function documentPoint(page: Page, format: string): Promise<{ x: number; y
           .first()
       : page.locator('#viewer iframe')
   const box = (await surface.boundingBox())!
-  return { x: box.x + box.width / 2, y: box.y + Math.min(box.height / 2, 300) }
+  const y = down === undefined ? Math.min(box.height / 2, 300) : box.height * down
+  return { x: box.x + box.width / 2, y: box.y + y }
 }
 
 async function expectNoTextFocusOnOpenAndTaps(page: Page, format: string): Promise<void> {
@@ -224,14 +246,53 @@ test.describe('on an iPhone', () => {
 
 /** The cell reference above the grid */
 const nameBox = (app: FrameLocator) => app.locator('[data-u-comp="defined-name"] input').first()
+const CELL = /^([A-Z]+)(\d+)$/
+
+/** The cell one row below a cell reference */
+function below(cell: string): string {
+  const [, column, row] = CELL.exec(cell)!
+  return `${column}${Number(row) + 1}`
+}
+
+/** The only value of the sheet the workbook opens on, in its first cell */
+const XLSX_VALUE = '5'
+/** Text of the first paragraph of the hwpx with notes, and of the many-page one */
+const HWPX_FIRST_LINE = '본문 메모 앵커'
+const HWPX_PAGES_TEXT = '가나다라 마바사 아자차카 타파하'
 
 test('xlsx opened for viewing still selects a cell on a tap', async ({ page }) => {
   const app = await open(page, XLSX, false, XLSX_READING)
-  const before = await nameBox(app).inputValue()
+  await expect(nameBox(app)).toHaveValue('A1')
   const point = await documentPoint(page, 'xlsx')
   await page.touchscreen.tap(point.x, point.y)
-  await expect(nameBox(app)).not.toHaveValue(before)
+  await expect(nameBox(app)).toHaveValue(CELL)
+  await expect(nameBox(app)).not.toHaveValue('A1')
   expect(await textFocus(page)).toEqual([])
+})
+
+/** Where the edit field of the forms sample is drawn, as a share of its page */
+async function formField(page: Page): Promise<{ x: number; y: number }> {
+  const canvas = page
+    .frameLocator('#viewer iframe')
+    .frameLocator(HWPX_READING)
+    .locator('.document-page-canvas')
+    .first()
+  const box = (await canvas.boundingBox())!
+  return { x: box.x + box.width * 0.2016, y: box.y + box.height * 0.322 }
+}
+
+test('a form field of hwpx opened for viewing opens no field to type in', async ({ page }) => {
+  await open(page, formsSample(), false, HWPX_READING)
+  const field = await formField(page)
+  await page.touchscreen.tap(field.x, field.y)
+  await page.waitForTimeout(600)
+  await page.mouse.click(field.x, field.y)
+  await page.waitForTimeout(600)
+  await expect(studioFrame(page).locator('.form-edit-input')).toHaveCount(0)
+  expect(
+    (await textFocus(page)).filter((focus) => focus.takesText),
+    'focus on a form field',
+  ).toEqual([])
 })
 
 /**
@@ -308,11 +369,12 @@ test.describe('with the keyboard of this machine', () => {
         }),
       )
       const cell = await nameBox(app).inputValue()
+      expect(cell).toMatch(entry === 'the keyboard alone' ? /^A1$/ : CELL)
       await page.keyboard.press('ArrowDown')
-      await expect(nameBox(app), 'cell after a move down').not.toHaveValue(cell)
+      await expect(nameBox(app), 'cell after a move down').toHaveValue(below(cell))
       const copied = await recordCopies(frame)
       await selectAllAndCopy(page)
-      expect(await copied()).not.toBe('')
+      expect((await copied()).trim()).toBe(XLSX_VALUE)
       expect((await textFocus(page)).filter((focus) => focus.takesText)).toEqual([])
     })
 
@@ -321,7 +383,8 @@ test.describe('with the keyboard of this machine', () => {
     }) => {
       await open(page, HWPX_PAGES, false, HWPX_READING)
       const studio = studioFrame(page)
-      const point = await documentPoint(page, 'hwpx')
+      // on the text of the first page, above its figure
+      const point = await documentPoint(page, 'hwpx', 0.25)
       // a Tab into the editor lands on its page area
       await enter(page, entry, point, () => studio.locator('#scroll-container').focus())
       const scrolled = () =>
@@ -331,10 +394,47 @@ test.describe('with the keyboard of this machine', () => {
       await expect.poll(scrolled, { message: 'page after a page down' }).toBeGreaterThan(top)
       const copied = await recordCopies(studio)
       await selectAllAndCopy(page)
-      expect((await copied()).trim()).not.toBe('')
+      expect(await copied()).toContain(HWPX_PAGES_TEXT)
       expect((await textFocus(page)).filter((focus) => focus.takesText)).toEqual([])
     })
   }
+
+  test('xlsx opened for viewing extends a selection with the first key', async ({ page }) => {
+    const app = await open(page, XLSX, false, XLSX_READING)
+    const frame = appFrames(page)[0]!
+    await frame.evaluate(() => {
+      window.focus()
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    })
+    await page.keyboard.press('Shift+ArrowRight')
+    await expect(nameBox(app)).toHaveValue('A1:B1')
+    const copied = await recordCopies(frame)
+    await page.keyboard.press(`${MODIFIER}+c`)
+    expect((await copied()).split('\t')[0]).toBe(XLSX_VALUE)
+  })
+
+  test('hwpx opened for viewing selects with the first key after a Tab into it', async ({
+    page,
+  }) => {
+    await open(page, HWPX, false, HWPX_READING)
+    const studio = studioFrame(page)
+    const onPageArea = () =>
+      studio.evaluate(
+        () => document.hasFocus() && document.activeElement?.id === 'scroll-container',
+      )
+    let tabs = 0
+    while (!(await onPageArea())) {
+      expect(++tabs, 'Tabs to reach the page area').toBeLessThan(80)
+      await page.keyboard.press('Tab')
+    }
+    const copied = await recordCopies(studio)
+    await page.keyboard.press(`${MODIFIER}+Shift+ArrowRight`)
+    await page.keyboard.press(`${MODIFIER}+c`)
+    // a Mac selects to the end of the line, other systems to the next word
+    if (MAC) expect(await copied()).toBe(HWPX_FIRST_LINE)
+    else expect((await copied()).trim()).toBe(HWPX_FIRST_LINE.split(' ')[0])
+    expect((await textFocus(page)).filter((focus) => focus.takesText)).toEqual([])
+  })
 
   async function enter(
     page: Page,
@@ -382,5 +482,18 @@ test('hwpx opened to edit takes a tapped caret and typed text', async ({ page })
     'focus to type',
   ).toBe(true)
   await page.keyboard.type('SEUTAP')
+  await unsaved(page)
+})
+
+test('hwpx opened to edit takes a value typed into a tapped form field', async ({ page }) => {
+  await open(page, formsSample(), true, HWPX_READING)
+  const field = await formField(page)
+  await page.touchscreen.tap(field.x, field.y)
+  const input = studioFrame(page).locator('.form-edit-input')
+  await expect(input).toBeFocused()
+  await expect(input).toHaveValue(/FIRST/)
+  await page.keyboard.type('SEUTAP')
+  await page.keyboard.press('Enter')
+  await expect(input).toHaveCount(0)
   await unsaved(page)
 })
