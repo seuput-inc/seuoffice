@@ -1972,6 +1972,7 @@ mac_ui_open() {
   printf '["%s"]' "$out/migration-test-${mode}.docx" >"$ud/recent.json"
 }
 mac_ui_close_tabs() { echo CLOSE_TABS; }
+mac_ui_offer() { echo "OFFER $1 $2"; }
 mac_ui_update() { echo "UI_UPDATE $1 $2"; exit 0; }
 unsaved_prompt() { echo "UNSAVED $3"; exit 0; }
 probe() { echo "PROBE $1"; }
@@ -2005,7 +2006,12 @@ update_path ${mode} "$default_ud"
   )
   // started again as a person starts it, on Home, without the document
   // (G6 run 47141940504)
-  const secondOpen = at(/^OPEN$/, at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded)))
+  // the update card made over Home before the document opens: 0.13.0 makes
+  // none while a document's tab is in front (G6 run 47156524773)
+  const secondOpen = at(
+    /^OPEN$/,
+    at(/^OFFER 0\.13\.0 0\.13\.1$/, at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded))),
+  )
   at(/^UI_UPDATE 0\.13\.0 0\.13\.1$/, secondOpen)
 
   const unsaved = run('unsaved', { mode: 'unsaved' })
