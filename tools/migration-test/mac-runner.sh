@@ -772,6 +772,12 @@ if args[1] == "open" {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
         if frontEditor(docText) != nil { return true }
+        // The app's own check may offer the update over Home first (G6 run
+        // 47149794433): a person puts it off to open the document, and the
+        // update is asked for again once the document is open.
+        if let card = updateCard(), let later = named([card], button, ["Minimize", "최소화"]) {
+            press(later, "Minimize update"); return false
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if documentTab() == nil, now - started >= 10, now >= nextRowClick,
            let row = find(roots, ["AXStaticText"], { node, _ in attribute(node, "AXValue") as? String == docName }) {
@@ -807,10 +813,15 @@ if args[1] == "open" {
     // brought to the front; the document stays open in its tab.
     if updateCard() == nil, let home = homeTab() { _ = click(home); Thread.sleep(forTimeInterval: 1) }
     if updateCard() == nil { checkMenu() }
-    var downloadPressed = false
+    var downloadPressed = false, askedAgain = false
+    let asked = ProcessInfo.processInfo.systemUptime
     until(300, "offered version \(offered) and Restart & Install") {
         guard let card = updateCard(), named([card], text, [current]) != nil,
-              named([card], text, [offered]) != nil else { return false }
+              named([card], text, [offered]) != nil else {
+            // a card put off earlier may stay folded away: asked once more
+            if !askedAgain, ProcessInfo.processInfo.systemUptime - asked >= 15 { checkMenu(); askedAgain = true }
+            return false
+        }
         if let install = named([card], button, ["Restart & Install", "다시 시작 및 설치"]) {
             let result = AXUIElementPerformAction(install, kAXPressAction as CFString)
             guard [.success, .cannotComplete, .invalidUIElement].contains(result) else {
