@@ -1032,6 +1032,22 @@ test('the import cache is read as the shell reads it: one it would ignore and re
       name,
     )
   }
+  // serde_json's as_u64 takes only an integer token: 1.0 and 1e0 are floats to it
+  for (const text of ['{"version":1.0,"origins":{}}', '{"version":1e0,"origins":{}}']) {
+    writeFileSync(cache, text)
+    assert.throws(
+      () => profileMod.seedNativeLocalStorage({ profileDir: profile }),
+      /unknown version/,
+      text,
+    )
+  }
+  // a key named version inside an origin is not the cache's version
+  writeFileSync(cache, '{"origins":{"drawio-app://editor":{"version":"1.0"}},"version":1}')
+  profileMod.seedNativeLocalStorage({ profileDir: profile })
+  assert.equal(
+    JSON.parse(readFileSync(cache, 'utf8')).origins['drawio-app://editor'].version,
+    '1.0',
+  )
   writeFileSync(cache, 'not json')
   assert.throws(() => profileMod.seedNativeLocalStorage({ profileDir: profile }), /import cache/)
 })
@@ -1087,12 +1103,21 @@ test('a document counts as dropped from the session only by a record that is the
   // without one nothing says the tab is gone
   assert.equal(drops().dropped, false)
   assert.match(drops().reason, /missing/)
+  // the fields parse_session_record (crates/main-core/src/shell/session_record.rs) requires
+  const head = { version: 1, cleanExit: false, startedAt: 1764800000000, restoreRun: false }
+  const without = (field) => JSON.stringify({ ...head, [field]: undefined, tabs: [] })
   for (const [name, text] of [
     ['damaged', '{"version":1,"tabs":['],
-    ['another version', '{"version":2,"tabs":[]}'],
-    ['no tabs', '{"version":1}'],
-    ['a tab that is not an object', '{"version":1,"tabs":[7]}'],
+    ['another version', JSON.stringify({ ...head, version: 2, tabs: [] })],
+    ['no tabs', JSON.stringify(head)],
+    ['a tab that is not an object', JSON.stringify({ ...head, tabs: [7] })],
     ['a list', '[]'],
+    ['no cleanExit', without('cleanExit')],
+    ['no startedAt', without('startedAt')],
+    ['no restoreRun', without('restoreRun')],
+    ['cleanExit as a string', JSON.stringify({ ...head, cleanExit: 'true', tabs: [] })],
+    ['startedAt as a string', JSON.stringify({ ...head, startedAt: '1764800000000', tabs: [] })],
+    ['restoreRun as a number', JSON.stringify({ ...head, restoreRun: 0, tabs: [] })],
   ]) {
     writeFileSync(record, text)
     assert.equal(drops().dropped, false, name)
@@ -1100,7 +1125,7 @@ test('a document counts as dropped from the session only by a record that is the
   writeFileSync(
     record,
     JSON.stringify({
-      version: 1,
+      ...head,
       tabs: [{ kind: 'docs', title: 'x', filePath: '/Users/runner/out/MIGRATION-TEST.docx' }],
     }),
   )
@@ -1111,7 +1136,7 @@ test('a document counts as dropped from the session only by a record that is the
   writeFileSync(
     record,
     JSON.stringify({
-      version: 1,
+      ...head,
       tabs: [
         { kind: 'docs', title: 'migration-test.docx' },
         { kind: 'docs', title: 'y', filePath: 'C:\\out\\other.docx' },
@@ -1119,7 +1144,7 @@ test('a document counts as dropped from the session only by a record that is the
     }),
   )
   assert.equal(drops().dropped, true)
-  writeFileSync(record, JSON.stringify({ version: 1, tabs: [] }))
+  writeFileSync(record, JSON.stringify({ ...head, cleanExit: true, restoreRun: true, tabs: [] }))
   assert.equal(drops().dropped, true)
 
   const cli = () =>
