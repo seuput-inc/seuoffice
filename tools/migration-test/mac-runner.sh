@@ -760,11 +760,9 @@ if args[1] == "open" {
     // first (the recovery list of a seeded unsaved copy, the first-run guide)
     // is answered as a person would, "Decide later" and "Skip". The shell
     // also reopens the tabs it had, and may show Home in front of the
-    // document's tab (G6 run 47134060270): the tab is clicked. With no
-    // document's tab, the document's row in Home's Recent list is clicked.
-    let docText = args[3], docName = args[4]
-    var skippedWelcome = false, handledRecovery = false, nextRowClick = 0.0
-    let started = ProcessInfo.processInfo.systemUptime
+    // document's tab (G6 run 47134060270): the tab is clicked.
+    let docText = args[3]
+    var skippedWelcome = false, handledRecovery = false
     until(120, "the document holding \(docText) open in its editor") {
         let roots = windows()
         if !handledRecovery,
@@ -776,19 +774,7 @@ if args[1] == "open" {
            let skip = named(roots, button, ["Skip", "건너뛰기"]) {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
-        if frontEditor(docText) != nil { return true }
-        let now = ProcessInfo.processInfo.systemUptime
-        if documentTab() == nil, now - started >= 10, now >= nextRowClick,
-           let recent = row(roots, ["Select " + docName + " ", docName + " 선택 "]) {
-            // The Recent row is a button named after the document; Home lists
-            // Recent below Quick start, out of a small window's view (G6 run
-            // 47152034146), and the update card may cover it: it is scrolled
-            // in and pressed
-            _ = AXUIElementPerformAction(recent, "AXScrollToVisible" as CFString)
-            Thread.sleep(forTimeInterval: 0.5)
-            press(recent, "Recent row"); nextRowClick = now + 5
-        }
-        return false
+        return frontEditor(docText) != nil
     }
 } else if args[1] == "offer" {
     // 0.13.0 makes no update card once a document has been opened in the
@@ -1631,11 +1617,14 @@ update_path() {
   # list is answered; a person answers "Decide later" (launch-list.mjs, or
   # the native UI driver for a Tauri origin).
   if [ "$origin" = tauri ]; then
-    # Started as a person starts it, without the document, which is then
-    # opened from Home's Recent list: given the path at start, 0.13.0 opens
-    # no update card either (G6 run 47141940504).
+    # Started as a person starts it, without the document, which is opened
+    # once the update is offered over Home: given the path at start, 0.13.0
+    # opens no update card (G6 run 47141940504).
     start_candidate_app
     mac_ui_offer "$from_version" "$to_version" || { diagnose "$mode-origin-offer"; result "FAILED: [$mode] the $from_version app did not offer $to_version over Home"; exit 1; }
+    # handed to the running app as Finder hands it a document: Home's Recent
+    # row pressed through Accessibility only selected it (G6 run 47162724170)
+    open -a "$app" "$doc"
     mac_ui_open "$doc" || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   else
     start_app "$doc"

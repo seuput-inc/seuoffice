@@ -1954,6 +1954,7 @@ channel=latest
 to_version=0.13.1
 keychain_pw_file=/dev/null
 work_dir=/nonexistent/work
+app=/Applications/SeuOffice.app
 open_fails=${openFails ? 1 : ''}
 result() { printf 'RESULT %s\\n' "$1"; }
 diagnose() { echo "DIAG $1"; }
@@ -1973,6 +1974,7 @@ mac_ui_open() {
 }
 mac_ui_close_tabs() { echo CLOSE_TABS; }
 mac_ui_offer() { echo "OFFER $1 $2"; }
+open() { echo "OPEN_FILE $2 $(basename "$3")"; }
 mac_ui_update() { echo "UI_UPDATE $1 $2"; exit 0; }
 unsaved_prompt() { echo "UNSAVED $3"; exit 0; }
 probe() { echo "PROBE $1"; }
@@ -2010,7 +2012,12 @@ update_path ${mode} "$default_ud"
   // none while a document's tab is in front (G6 run 47156524773)
   const secondOpen = at(
     /^OPEN$/,
-    at(/^OFFER 0\.13\.0 0\.13\.1$/, at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded))),
+    // handed to the running app as Finder hands it: Home's Recent row
+    // pressed through Accessibility only selected it (G6 run 47162724170)
+    at(
+      /^OPEN_FILE \S+ migration-test-clean\.docx$/,
+      at(/^OFFER 0\.13\.0 0\.13\.1$/, at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded))),
+    ),
   )
   at(/^UI_UPDATE 0\.13\.0 0\.13\.1$/, secondOpen)
 
