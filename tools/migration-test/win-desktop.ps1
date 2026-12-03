@@ -106,10 +106,20 @@ function InstallDir {
   $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
     Where-Object { (Get-ItemProperty $_.PSPath).DisplayName -like 'SeuOffice*' } | Select-Object -First 1
   if ($entry) {
+    # electron-builder keeps the folder under HKCU\Software\<its key>
     $dir = (Get-ItemProperty "HKCU:\Software\$($entry.PSChildName)" -ErrorAction SilentlyContinue).InstallLocation
     if ($dir) { return $dir }
+    # Tauri in its own Uninstall key, quoted; a fresh Tauri install is in
+    # %LOCALAPPDATA%\SeuOffice, one over an Electron install in that one's folder
+    $dir = (Get-ItemProperty $entry.PSPath -ErrorAction SilentlyContinue).InstallLocation
+    if ($dir) { return $dir.Trim('"') }
   }
   Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
+}
+# electron or tauri: the shell of the release installed from -From. A Tauri
+# release (0.13.0 on) has no DevTools port and is driven through its UI.
+function OriginShell {
+  if (Test-Path -LiteralPath (Join-Path (InstallDir) 'resources\app.asar') -PathType Leaf) { 'electron' } else { 'tauri' }
 }
 function ReleaseVersion([string]$windowsVersion) {
   # Electron stamps x.y.z.0 and Tauri x.y.z; only that fourth 0 goes, so 0.13.0 stays 0.13.0
@@ -1091,6 +1101,53 @@ function ReadDpapiKeyHex([string]$profilePath) {
   $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
   return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
 }
+# The key the shell seals the AI key with, made the way it makes it when the
+# profile has none yet (crates/shell-ipc/a/src/secrets/platform.rs): 32 random
+# bytes protected for the current user, "DPAPI" in front, base64 in Local State
+# at os_crypt.encrypted_key, other keys kept. A Tauri origin makes it only when
+# it first seals or opens a key, so a profile it ran in may have none.
+function EnsureDpapiKeyHex([string]$profilePath) {
+  $hex = ReadDpapiKeyHex $profilePath
+  if ($hex) { return $hex }
+  $localState = Join-Path $profilePath 'Local State'
+  $state = [pscustomobject]@{}
+  if (Test-Path -LiteralPath $localState -PathType Leaf) {
+    $state = [IO.File]::ReadAllText($localState) | ConvertFrom-Json
+    if ($state -isnot [pscustomobject]) { Fail "Local State is not a JSON object: $localState" }
+  }
+  Add-Type -AssemblyName System.Security
+  $raw = New-Object byte[] 32
+  [Security.Cryptography.RandomNumberGenerator]::Fill($raw)
+  try {
+    $blob = [Security.Cryptography.ProtectedData]::Protect($raw, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  } finally {
+    [Array]::Clear($raw, 0, $raw.Length)
+  }
+  $encrypted = [byte[]]([Text.Encoding]::ASCII.GetBytes('DPAPI') + $blob)
+  $state | Add-Member -NotePropertyName os_crypt -NotePropertyValue ([pscustomobject]@{ encrypted_key = [Convert]::ToBase64String($encrypted) }) -Force
+  New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
+  $temporary = "$localState.tmp"
+  [IO.File]::WriteAllText($temporary, ($state | ConvertTo-Json -Depth 20 -Compress), [Text.UTF8Encoding]::new($false))
+  Move-Item -LiteralPath $temporary -Destination $localState -Force
+  return (ReadDpapiKeyHex $profilePath)
+}
+# Whether the profile's recent list (recent.json, a JSON array of paths) has the
+# document. Read strictly, as the app reads it: a damaged list is an empty one
+# (ConvertFrom-Json takes an array that never closes).
+function RecentHas([string]$leaf) {
+  $recent = Join-Path $ud 'recent.json'
+  if (-not (Test-Path -LiteralPath $recent -PathType Leaf)) { return $false }
+  try { $json = [System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($recent)) } catch { return $false }
+  try {
+    if ($json.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { return $false }
+    foreach ($item in $json.RootElement.EnumerateArray()) {
+      if ($item.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and (Split-Path -Leaf $item.GetString()) -ieq $leaf) { return $true }
+    }
+    return $false
+  } finally {
+    $json.Dispose()
+  }
+}
 function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read, $process = $null) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   do {
@@ -1236,7 +1293,7 @@ function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, 
   $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') verify --profile $ud --fixture $fixturePath --dpapi-key-stdin --wait-storage-seconds 20 | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "candidate profile verification failed for v$expectedVersion" }
 }
-function UiTriggerSecondUpdate($process, [string]$targetVersion) {
+function UiTriggerUpdate($process, [string]$targetVersion) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
   # The app's own first check, 15 s after start, may offer the update before
@@ -1461,7 +1518,8 @@ try {
   $null = $p.Handle
   Wait-ProcessExitBounded $p 600000 'install of the origin Electron build'
   $fromVersion = ExeVersion
-  Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion }
+  $originShell = OriginShell
+  Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion; shell = $originShell }
 
   # 2. data the update must keep
   $doc = Join-Path $Out 'migration-test.docx'
@@ -1470,28 +1528,55 @@ try {
   $g6Fixture = Join-Path $Out 'g6-fixture.json'
   $g6LsFile = Join-Path $Out 'g6-localstorage.json'
   & node (Join-Path $here 'probe.mjs') make-docx $doc
-  $null = StartApp @($doc)
-  Start-Sleep 10
-  Probe @('seed', '--out', $seedPath)
-  if ($NoFeedRewrite) {
-    & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail 'could not seed Electron localStorage marker for unmodified candidate check' }
-  }
-  StopApp
-  if ($NoFeedRewrite) {
-    $dpapiHex = ReadDpapiKeyHex $ud
-    if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
-    $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for unmodified candidate check' }
-    # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
-    # so rollback verification via probe.mjs check compares against the exact same seeded key.
-    $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
-    if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
-      Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
+  if ($originShell -eq 'tauri') {
+    # A Tauri release has no DevTools port: the document is opened through
+    # its UI (start prompts answered as a person would), and the data goes
+    # into the profile while it is not running. The localStorage marker goes
+    # into the import cache its shell page applies to its own WebView2 store
+    # at the next start (g6-profile.mjs seed-native-ls).
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $originApp = StartApp @($doc) -NoCdp
+    $null = UiWaitFor "$docLeaf in the recent list of v$fromVersion" 120 -process $originApp -read {
+      if (UiDismissStartPrompt $originApp) { return $null }
+      RecentHas $docLeaf
     }
-    $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
-    $seedData.aiKey = [string]$fixtureData.aiKey.plain
-    $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+    StopApp
+    & node (Join-Path $here 'g6-profile.mjs') seed-native-ls --profile $ud --out $g6LsFile | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not seed the localStorage marker into the Tauri import cache' }
+    $dpapiHex = EnsureDpapiKeyHex $ud
+    if (-not $dpapiHex) { Fail 'could not make the Local State DPAPI key for the Tauri origin' }
+    $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for the Tauri origin' }
+    # what was seeded, without the key: the checks read it through the UI and g6-profile.mjs verify
+    $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
+    [ordered]@{
+      version = $fromVersion; shell = $originShell; recent = (RecentHas $docLeaf)
+      localStorageKey = $fixtureData.localStorage.key; recovery = $fixtureData.recovery.title
+    } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+  } else {
+    $null = StartApp @($doc)
+    Start-Sleep 10
+    Probe @('seed', '--out', $seedPath)
+    if ($NoFeedRewrite) {
+      & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
+      if ($LASTEXITCODE -ne 0) { Fail 'could not seed Electron localStorage marker for unmodified candidate check' }
+    }
+    StopApp
+    if ($NoFeedRewrite) {
+      $dpapiHex = ReadDpapiKeyHex $ud
+      if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
+      $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
+      if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for unmodified candidate check' }
+      # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
+      # so rollback verification via probe.mjs check compares against the exact same seeded key.
+      $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
+      if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
+        Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
+      }
+      $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
+      $seedData.aiKey = [string]$fixtureData.aiKey.plain
+      $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+    }
   }
   Hashes 'seeded'
   Step 'seeded' (Get-Content -Raw $seedPath | ConvertFrom-Json)
@@ -1506,7 +1591,7 @@ try {
     $result.blocked = "Cannot trace processes: $($_.Exception.Message)"
     Fail $result.blocked
   }
-  $null = StartApp @() -UseProxy:$NoFeedRewrite
+  $originApp = if ($originShell -eq 'tauri') { StartApp @() -NoCdp -UseProxy:$NoFeedRewrite } else { StartApp @() -UseProxy:$NoFeedRewrite }
   # The installer starts from here on. It may reuse the PID of a process
   # seen before, so its start time decides, not its PID.
   $installerSearchFrom = [datetime]::UtcNow
@@ -1519,8 +1604,13 @@ try {
     $held = [IO.File]::Open($target.FullName, 'Open', 'Read', 'Read')
     Step 'file-held' @{ path = $target.FullName }
   }
-  & node (Join-Path $here 'probe.mjs') update --port $Port --version $ToVersion
-  if ($LASTEXITCODE -ne 0) { Fail 'the update did not reach "downloaded"' }
+  if ($originShell -eq 'tauri') {
+    # the origin's own update dialog, walked as the candidate's is
+    UiTriggerUpdate $originApp $ToVersion
+  } else {
+    & node (Join-Path $here 'probe.mjs') update --port $Port --version $ToVersion
+    if ($LASTEXITCODE -ne 0) { Fail 'the update did not reach "downloaded"' }
+  }
   VerifyChannelYmlServed $ToVersion $ToYml 'to'
   $t = [Diagnostics.Stopwatch]::StartNew()
   $installer = $null
@@ -1715,7 +1805,8 @@ try {
   # 4. the data, read by the app now installed
   $expected = if ($Fault -eq 'none') { $ToVersion } else { $fromVersion }
   if ($version -ne $expected) { Fail "installed version $version, expected $expected" }
-  if ($Fault -eq 'none' -and $NoFeedRewrite) {
+  # A Tauri origin a fault kept is read through its UI too
+  if (($Fault -eq 'none' -and $NoFeedRewrite) -or $originShell -eq 'tauri') {
     $candProc = StartApp @() -NoCdp
     UiCheckCandidate $candProc $docLeaf $expected $g6Fixture
   } else {
@@ -1736,7 +1827,7 @@ try {
     $secondLineage = New-ProcessLineage $processTrace $updaterApp
     $trackedLineages.Add(@{ Lineage = $secondLineage; Label = 'the second update' })
     if ($NoFeedRewrite) {
-      UiTriggerSecondUpdate $updaterApp $NextVersion
+      UiTriggerUpdate $updaterApp $NextVersion
     } else {
       & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
       if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }

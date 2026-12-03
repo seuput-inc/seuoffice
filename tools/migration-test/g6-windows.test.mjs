@@ -1799,7 +1799,7 @@ test(
   needsPwsh,
   () => {
     const out = runPs(
-      ['UiWaitFor', 'UiDismissStartPrompt', 'UiDialogAction', 'UiTriggerSecondUpdate'],
+      ['UiWaitFor', 'UiDismissStartPrompt', 'UiDialogAction', 'UiTriggerUpdate'],
       String.raw`
 Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @'
 namespace System.Windows.Automation {
@@ -1835,7 +1835,7 @@ foreach ($name in $cases.Keys) {
   $script:shown = $cases[$name].shown
   $script:opens = $cases[$name].opens
   $script:pressed = [System.Collections.Generic.List[string]]::new()
-  try { UiTriggerSecondUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  try { UiTriggerUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
   $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed) }
 }
 $result | ConvertTo-Json -Compress -Depth 4
@@ -1921,3 +1921,122 @@ function Get-Process {
     assert.equal(out.exitingReads, 1)
   },
 )
+
+// G6 run 47124128247: the v0.13.0 (Tauri) origin installed in its own folder,
+// and every Windows job failed at the first start of %LOCALAPPDATA%\Programs\SeuOffice\SeuOffice.exe
+test(
+  'InstallDir finds an Electron, a Tauri and no install, and OriginShell tells the two shells apart',
+  needsPwsh,
+  () => {
+    const root = mkdtempSync(join(tmpdir(), 'g6-install-dir-'))
+    try {
+      const out = runPs(
+        ['InstallDir', 'OriginShell'],
+        String.raw`
+$root = $env:G6_ROOT
+$electronDir = Join-Path $root 'Programs/SeuOffice'
+$tauriDir = Join-Path $root 'SeuOffice'
+New-Item -ItemType Directory -Force -Path (Join-Path $electronDir 'resources'), $tauriDir | Out-Null
+Set-Content -LiteralPath (Join-Path $electronDir 'resources/app.asar') -Value 'asar'
+$env:LOCALAPPDATA = Join-Path $root 'local'
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+function Get-ChildItem { [CmdletBinding()] param($Path) if ($Path -eq $uninstall) { $script:entries } }
+function Get-ItemProperty { [CmdletBinding()] param($Path) $script:props[$Path] }
+$cases = [ordered]@{
+  # electron-builder: the folder under HKCU\Software\<its key>
+  electron = @{
+    entries = @([pscustomobject]@{ PSChildName = 'a1b2'; PSPath = "$uninstall\a1b2" })
+    props = @{
+      "$uninstall\a1b2" = [pscustomobject]@{ DisplayName = 'SeuOffice 0.12.15' }
+      'HKCU:\Software\a1b2' = [pscustomobject]@{ InstallLocation = $electronDir }
+    }
+  }
+  # Tauri: its own Uninstall key, the folder quoted
+  tauri = @{
+    entries = @([pscustomobject]@{ PSChildName = 'SeuOffice'; PSPath = "$uninstall\SeuOffice" })
+    props = @{ "$uninstall\SeuOffice" = [pscustomobject]@{ DisplayName = 'SeuOffice'; InstallLocation = ('"' + $tauriDir + '"') } }
+  }
+  none = @{ entries = @(); props = @{} }
+}
+$result = [ordered]@{}
+foreach ($name in $cases.Keys) {
+  $script:entries = $cases[$name].entries
+  $script:props = $cases[$name].props
+  $result[$name] = [ordered]@{ dir = (InstallDir); shell = (OriginShell) }
+}
+$result.electronDir = $electronDir
+$result.tauriDir = $tauriDir
+$result.defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
+$result | ConvertTo-Json -Compress
+`,
+        { G6_ROOT: root },
+      )
+      assert.deepEqual(out.electron, { dir: out.electronDir, shell: 'electron' })
+      assert.deepEqual(out.tauri, { dir: out.tauriDir, shell: 'tauri' })
+      assert.equal(out.none.dir, out.defaultDir)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'RecentHas reads the recent list by file name and an unreadable list as not having it',
+  needsPwsh,
+  () => {
+    const ud = mkdtempSync(join(tmpdir(), 'g6-recent-'))
+    try {
+      const out = runPs(
+        ['RecentHas'],
+        String.raw`
+$ud = $env:G6_UD
+$recent = Join-Path $ud 'recent.json'
+$result = [ordered]@{ absent = (RecentHas 'migration-test.docx') }
+Set-Content -LiteralPath $recent -Value '["/runner/out/other.docx", 7, "/runner/out/MIGRATION-TEST.docx"]'
+$result.listed = (RecentHas 'migration-test.docx')
+$result.other = (RecentHas 'missing.docx')
+Set-Content -LiteralPath $recent -Value '["/runner/out/migration-test.docx"'
+$result.damaged = (RecentHas 'migration-test.docx')
+$result | ConvertTo-Json -Compress
+`,
+        { G6_UD: ud },
+      )
+      assert.deepEqual(out, { absent: false, listed: true, other: false, damaged: false })
+    } finally {
+      rmSync(ud, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a Tauri origin is seeded without CDP and updated and checked through its UI', () => {
+  const start = winDesktop.indexOf("if ($originShell -eq 'tauri') {")
+  const electron = winDesktop.indexOf('} else {', start)
+  assert.ok(start > 0 && electron > start)
+  const tauriSeed = winDesktop.slice(start, electron)
+  assert.doesNotMatch(
+    tauriSeed,
+    /Probe |probe\.mjs'\) (seed|update)|seed-ls|--remote-debugging-port/,
+  )
+  const order = [
+    'StartApp @($doc) -NoCdp',
+    'RecentHas $docLeaf',
+    'StopApp',
+    'seed-native-ls',
+    'EnsureDpapiKeyHex $ud',
+    '--dpapi-key-stdin',
+  ]
+  let at = 0
+  for (const step of order) {
+    const next = tauriSeed.indexOf(step, at)
+    assert.ok(next >= at, `${step} after ${order[order.indexOf(step) - 1]}`)
+    at = next
+  }
+  assert.match(
+    winDesktop,
+    /if \(\$originShell -eq 'tauri'\) \{\s+# [^\n]*\n\s+UiTriggerUpdate \$originApp \$ToVersion/,
+  )
+  assert.match(
+    winDesktop,
+    /if \(\(\$Fault -eq 'none' -and \$NoFeedRewrite\) -or \$originShell -eq 'tauri'\) \{\s+\$candProc = StartApp @\(\) -NoCdp\s+UiCheckCandidate \$candProc \$docLeaf \$expected \$g6Fixture/,
+  )
+})
