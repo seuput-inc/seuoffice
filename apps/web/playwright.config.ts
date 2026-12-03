@@ -13,7 +13,7 @@ export default defineConfig({
   workers: 1,
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-    // the view-mode page, an embed's narrow ribbon and in-page dialogs, the first-page image, the
+    // the view-mode page and its focus on a phone, an embed's narrow ribbon and in-page dialogs, the first-page image, the
     // tools a web page leaves out, a narrow PDF, a workbook's pictures, a Word page fitted to
     // a phone and large workbooks scrolling in view mode must also work in Safari's engine
     {
@@ -21,6 +21,7 @@ export default defineConfig({
       use: { ...devices['Desktop Safari'] },
       testMatch: [
         'view-mode-ui.spec.ts',
+        'view-mode-focus.spec.ts',
         'embed-narrow-ribbon.spec.ts',
         'embed-dialogs.spec.ts',
         'embed-thumbnail.spec.ts',

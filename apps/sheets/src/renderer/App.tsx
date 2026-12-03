@@ -6177,6 +6177,9 @@ export function App({
   function focusSheetGrid(framesLeft = 10): void {
     const runtime = univerRef.current
     if (!runtime) return
+    // a page that only shows the workbook takes no typing: focus on the editor would only bring up
+    // a phone's keyboard
+    if (lazyWorkbookRef.current?.file.readOnly) return
     if (!document.hasFocus()) {
       window.addEventListener('focus', () => focusSheetGrid(), { once: true })
       return

@@ -157,6 +157,21 @@
  *   handler refuses every edit operation, and the engine document throws on every call that
  *   would change it. A studio nobody asked stays as it was.
  *
+ * studio-read-only-input
+ *   The studio reads keys from a hidden text field (an editable block on iOS) and focuses it on
+ *   opening a document and on nearly every press in the page. On a phone that brings up the
+ *   keyboard in a document nobody can type into. A read-only studio makes the plain field, which
+ *   takes no text and asks for no keyboard. The studio's own calls focus it only during a mouse
+ *   press, and a reading key or a copy aimed at the page hands focus to it, so moving, select all
+ *   and copy work by mouse, by keyboard alone and by a hardware keyboard after a tap
+ *   (studio-plugin/read-only.mjs readOnlyInput).
+ *
+ * studio-read-only-forms
+ *   A press on a form object (edit box, combo box, check box, radio button, push button) puts a
+ *   text field over it or changes its value, outside the command and operation gates. The text
+ *   field took focus and brought up a phone's keyboard. A read-only studio does nothing on such a
+ *   press: the form objects show their values and stay as they are.
+ *
  * studio-read-only-pointer
  *   Two things the pointer starts are neither a command nor an edit operation, so the gates above
  *   let them through: a double click on a header or footer puts the editor in the mode that edits
@@ -1646,6 +1661,50 @@ const PATCHES = {
       },
     ],
   },
+  'studio-read-only-input': {
+    file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler\.ts$/,
+    edits: [
+      {
+        // studio-read-only-operations already imports STUDIO_READ_ONLY under this line
+        find: "import { WasmBridge } from '@/core/wasm-bridge';",
+        replace:
+          "import { WasmBridge } from '@/core/wasm-bridge';\n" +
+          `import { readOnlyInput } from '${READ_ONLY_MODULE}';`,
+      },
+      {
+        // the editable block is there for iOS IME composition, which a read-only studio never takes
+        find: ['    if (isIOS) {', "      const div = document.createElement('div');"].join('\n'),
+        replace: [
+          '    if (isIOS && !STUDIO_READ_ONLY) {',
+          "      const div = document.createElement('div');",
+        ].join('\n'),
+      },
+      {
+        find: [
+          "      this.textarea.setAttribute('aria-label', '문서 편집 입력');",
+          '      inputHost.appendChild(this.textarea);',
+          '    }',
+        ].join('\n'),
+        replace: [
+          "      this.textarea.setAttribute('aria-label', '문서 편집 입력');",
+          '      inputHost.appendChild(this.textarea);',
+          '    }',
+          '    if (STUDIO_READ_ONLY) readOnlyInput(this.textarea, window, container);',
+        ].join('\n'),
+      },
+    ],
+  },
+  'studio-read-only-forms': {
+    file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler\.ts$/,
+    find: [
+      '  handleFormObjectClick(formHit: FormObjectHitResult, pageIdx: number, _zoom: number): void {',
+      '    if (!formHit.found',
+    ].join('\n'),
+    replace: [
+      '  handleFormObjectClick(formHit: FormObjectHitResult, pageIdx: number, _zoom: number): void {',
+      '    if (STUDIO_READ_ONLY || !formHit.found',
+    ].join('\n'),
+  },
   'studio-read-only-pointer': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler-mouse\.ts$/,
     edits: [
@@ -1848,6 +1907,8 @@ export const STUDIO_PATCHES = /** @type {const} */ ([
   'studio-read-only-operations',
   'studio-ai-run-lock',
   'studio-read-only-document',
+  'studio-read-only-input',
+  'studio-read-only-forms',
   'studio-read-only-pointer',
   'studio-collab-connect',
   'studio-collab-document',
