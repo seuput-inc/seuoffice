@@ -144,8 +144,12 @@ function ExeVersion {
 function ProcessImagePath($proc) {
   try { $proc.Path } catch { $null }
 }
+# The processes running from inside the install folder. The folder is matched
+# with its separator: a Tauri install in %LOCALAPPDATA%\SeuOffice is also the
+# start of %LOCALAPPDATA%\seuoffice-updater, where the update installer runs,
+# and of SeuOffice.previous (G6 run 47138622386).
 function AppProcesses {
-  $dir = InstallDir
+  $dir = (InstallDir).TrimEnd('\') + '\'
   foreach ($proc in Get-Process) {
     $path = ProcessImagePath $proc
     if ($path -and $path.StartsWith($dir, 'OrdinalIgnoreCase')) { $proc }

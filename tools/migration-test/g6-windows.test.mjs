@@ -1911,6 +1911,10 @@ function Get-Process {
   Proc 4 { $null }
   Proc 5 { 'C:\Windows\explorer.exe' }
   Proc 6 { 'c:\users\runner\appdata\local\programs\seuoffice\resources\helper.exe' }
+  # beside the folder, with a name it begins with (G6 run 47138622386: a Tauri
+  # install in %LOCALAPPDATA%\SeuOffice and its updater's installer)
+  Proc 7 { 'C:\Users\runner\AppData\Local\Programs\seuoffice-updater\pending\SeuOffice-Setup-0.13.1.exe' }
+  Proc 8 { 'C:\Users\runner\AppData\Local\Programs\SeuOffice.previous\SeuOffice.exe' }
 }
 @{ ids = @(AppProcesses | ForEach-Object { $_.Id }); exitingReads = $global:exitingReads } | ConvertTo-Json -Compress
 `,
