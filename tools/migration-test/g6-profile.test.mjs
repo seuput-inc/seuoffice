@@ -905,3 +905,232 @@ test('g6-profile.mjs seed-native-ls writes the cache and the marker spec seed --
   const cache = JSON.parse(readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8'))
   for (const origin of spec.nativeOrigins) assert.equal(cache.origins[origin][spec.key], spec.value)
 })
+
+// What the origin's shell page does at its start (the init script of
+// crates/shell/src/local_storage_import.rs): without the flag, every cached
+// entry the store lacks is set, then the flag.
+function applyImportCache(profile, origin, store) {
+  const cache = JSON.parse(readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8'))
+  const entries = cache.origins[origin] ?? {}
+  if (Object.keys(entries).length === 0 || store.__seuoffice_localstorage_import_v1 !== undefined)
+    return store
+  const next = { ...store }
+  for (const [key, value] of Object.entries(entries)) if (next[key] === undefined) next[key] = value
+  next.__seuoffice_localstorage_import_v1 = '1'
+  return next
+}
+
+for (const { platform, origin, write } of [
+  {
+    platform: 'win32',
+    origin: 'http://genoffice-app-shell.localhost',
+    write: (dir, origin, entries) => writeWebView2LevelDb(dir, origin, entries),
+  },
+  {
+    platform: 'darwin',
+    origin: 'genoffice-app-shell://localhost',
+    write: (dir, origin, entries) => writeWebKitStore(dir, origin, entries),
+  },
+]) {
+  test(`a Tauri origin's marker is released from the import cache, so a store reset during the upgrade fails verify (${platform})`, (t) => {
+    const root = scratch(t)
+    const profile = join(root, 'profile')
+    const storeDir = join(root, 'store')
+    const doc = join(root, 'sample.docx')
+    writeFileSync(doc, 'synthetic-docx-bytes')
+    const spec = profileMod.seedNativeLocalStorage({ profileDir: profile })
+    const release = () =>
+      profileMod.releaseNativeLocalStorage({
+        profileDir: profile,
+        localStorage: spec,
+        platform,
+        storageDir: storeDir,
+      })
+
+    // the origin has not applied the cache yet: nothing is released
+    const cacheBefore = readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8')
+    assert.throws(release, (err) => err.code === 'NATIVE_STORAGE_NOT_READY')
+    assert.equal(readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8'), cacheBefore)
+
+    // the origin's update start applies it to its own store
+    const applied = applyImportCache(profile, origin, {})
+    assert.equal(applied[spec.key], spec.value)
+    write(storeDir, origin, applied)
+    release()
+    const cache = JSON.parse(readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8'))
+    for (const native of spec.nativeOrigins) {
+      assert.equal(typeof cache.origins[native][spec.key], 'string')
+      assert.notEqual(cache.origins[native][spec.key], spec.value)
+    }
+
+    const dpapiKeyHex = randomBytes(32).toString('hex')
+    const keychainPassword = 'g6-test-mac-keychain-pw'
+    const fixture = profileMod.seedProfile({
+      profileDir: profile,
+      projectDir: join(root, 'project'),
+      docPath: doc,
+      seal: (plain) =>
+        platform === 'win32'
+          ? profileMod.sealWindowsV10(plain, dpapiKeyHex)
+          : profileMod.sealMacosV10(plain, keychainPassword),
+      localStorage: spec,
+    })
+    const verify = () =>
+      profileMod.verifyProfile({
+        profileDir: profile,
+        fixture,
+        unseal: (v) =>
+          platform === 'win32'
+            ? profileMod.unsealWindowsV10(v, dpapiKeyHex)
+            : profileMod.unsealMacosV10(v, keychainPassword),
+        tauriStorageDir: storeDir,
+        platform,
+      })
+    // the candidate kept the origin's store: the marker is there, and only there
+    assert.equal(verify().localStorageImport, true)
+
+    // the upgrade reset the store and the candidate rebuilt it from the cache
+    write(storeDir, origin, applyImportCache(profile, origin, {}))
+    assert.throws(verify, /reset|rebuilt/)
+    // or left it empty
+    rmSync(storeDir, { recursive: true, force: true })
+    assert.throws(verify, (err) => err.code === 'NATIVE_STORAGE_NOT_READY')
+
+    // a cache that still holds the marker could rebuild it: never a pass
+    write(storeDir, origin, applied)
+    writeFileSync(join(profile, 'localstorage-import-v1.json'), cacheBefore)
+    assert.throws(verify, /import cache still holds/)
+  })
+}
+
+test('the import cache is read as the shell reads it: one it would ignore and rebuild is refused', (t) => {
+  const profile = scratch(t)
+  const cache = join(profile, 'localstorage-import-v1.json')
+  const spec = { key: 'g6.migration.marker', value: 'G6-LS-x', electronOrigin: null }
+  for (const [name, body] of [
+    ['a string version', { version: '1', origins: {} }],
+    ['a fractional version', { version: 1.5, origins: {} }],
+    ['origins as a list', { version: 1, origins: [] }],
+    // the shell rejects the whole cache for any origin's value, not only ours
+    [
+      'a number value in another origin',
+      { version: 1, origins: { 'drawio-app://editor': { a: 1 } } },
+    ],
+    ['a null value', { version: 1, origins: { 'genoffice-app-shell://localhost': { a: null } } }],
+  ]) {
+    writeFileSync(cache, JSON.stringify(body))
+    assert.throws(() => profileMod.seedNativeLocalStorage({ profileDir: profile }), Error, name)
+    assert.throws(
+      () =>
+        profileMod.releaseNativeLocalStorage({
+          profileDir: profile,
+          localStorage: spec,
+          platform: 'win32',
+          storageDir: join(profile, 'none'),
+        }),
+      /import cache/,
+      name,
+    )
+  }
+  writeFileSync(cache, 'not json')
+  assert.throws(() => profileMod.seedNativeLocalStorage({ profileDir: profile }), /import cache/)
+})
+
+test('g6-profile.mjs release-native-ls waits for the origin to apply the marker, then releases it', (t) => {
+  const dir = scratch(t)
+  const profile = join(dir, 'profile')
+  const storeDir = join(dir, 'store')
+  const lsFile = join(dir, 'ls.json')
+  const origin = 'http://genoffice-app-shell.localhost'
+  const seed = spawnSync(
+    process.execPath,
+    [scriptPath, 'seed-native-ls', '--profile', profile, '--out', lsFile],
+    { encoding: 'utf8' },
+  )
+  assert.equal(seed.status, 0, seed.stderr)
+  const spec = JSON.parse(readFileSync(lsFile, 'utf8'))
+  const release = (wait) =>
+    spawnSync(
+      process.execPath,
+      [
+        scriptPath,
+        'release-native-ls',
+        '--profile',
+        profile,
+        '--ls-file',
+        lsFile,
+        '--platform',
+        'win32',
+        '--tauri-storage-dir',
+        storeDir,
+        '--wait-storage-seconds',
+        String(wait),
+      ],
+      { encoding: 'utf8' },
+    )
+  const missing = release(1)
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.stderr, /origin storage/)
+  writeWebView2LevelDb(storeDir, origin, applyImportCache(profile, origin, {}))
+  const done = release(0)
+  assert.equal(done.status, 0, done.stderr)
+  const cache = JSON.parse(readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8'))
+  assert.notEqual(cache.origins[origin][spec.key], spec.value)
+})
+
+test('a document counts as dropped from the session only by a record that is there, readable and without it', (t) => {
+  const ud = scratch(t)
+  const record = join(ud, 'session-record.json')
+  const drops = () =>
+    profileMod.sessionDropsDoc({ profileDir: ud, doc: 'C:\\out\\migration-test.docx' })
+  // the shell writes the record on every tab change, an empty session too:
+  // without one nothing says the tab is gone
+  assert.equal(drops().dropped, false)
+  assert.match(drops().reason, /missing/)
+  for (const [name, text] of [
+    ['damaged', '{"version":1,"tabs":['],
+    ['another version', '{"version":2,"tabs":[]}'],
+    ['no tabs', '{"version":1}'],
+    ['a tab that is not an object', '{"version":1,"tabs":[7]}'],
+    ['a list', '[]'],
+  ]) {
+    writeFileSync(record, text)
+    assert.equal(drops().dropped, false, name)
+  }
+  writeFileSync(
+    record,
+    JSON.stringify({
+      version: 1,
+      tabs: [{ kind: 'docs', title: 'x', filePath: '/Users/runner/out/MIGRATION-TEST.docx' }],
+    }),
+  )
+  assert.deepEqual(drops(), {
+    dropped: false,
+    reason: 'the session record lists migration-test.docx',
+  })
+  writeFileSync(
+    record,
+    JSON.stringify({
+      version: 1,
+      tabs: [
+        { kind: 'docs', title: 'migration-test.docx' },
+        { kind: 'docs', title: 'y', filePath: 'C:\\out\\other.docx' },
+      ],
+    }),
+  )
+  assert.equal(drops().dropped, true)
+  writeFileSync(record, JSON.stringify({ version: 1, tabs: [] }))
+  assert.equal(drops().dropped, true)
+
+  const cli = () =>
+    spawnSync(
+      process.execPath,
+      [scriptPath, 'session-drops', '--profile', ud, '--doc', '/out/migration-test.docx'],
+      { encoding: 'utf8' },
+    )
+  assert.equal(cli().status, 0)
+  rmSync(record)
+  const missing = cli()
+  assert.equal(missing.status, 1)
+  assert.match(missing.stderr, /missing/)
+})
