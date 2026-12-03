@@ -1152,6 +1152,31 @@ function RecentHas([string]$leaf) {
     $json.Dispose()
   }
 }
+# Whether the shell's session record (session-record.json, written a moment
+# after a tab changes) still lists a tab of the document: a stop before it
+# drops the tab reopens the document at the next start. An unreadable record
+# counts as holding it.
+function SessionHoldsDoc([string]$leaf) {
+  $record = Join-Path $ud 'session-record.json'
+  if (-not (Test-Path -LiteralPath $record -PathType Leaf)) { return $false }
+  try { $json = [System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($record)) } catch { return $true }
+  try {
+    $kinds = [System.Text.Json.JsonValueKind]
+    if ($json.RootElement.ValueKind -ne $kinds::Object) { return $true }
+    $tabs = @($json.RootElement.EnumerateObject() | Where-Object Name -EQ 'tabs')
+    if ($tabs.Count -ne 1 -or $tabs[0].Value.ValueKind -ne $kinds::Array) { return $true }
+    foreach ($tab in $tabs[0].Value.EnumerateArray()) {
+      if ($tab.ValueKind -ne $kinds::Object) { continue }
+      foreach ($field in $tab.EnumerateObject()) {
+        if ($field.Name -eq 'filePath' -and $field.Value.ValueKind -eq $kinds::String -and
+          (Split-Path -Leaf $field.Value.GetString()) -ieq $leaf) { return $true }
+      }
+    }
+    return $false
+  } finally {
+    $json.Dispose()
+  }
+}
 function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read, $process = $null) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   do {
@@ -1567,6 +1592,10 @@ try {
     $closeTab = UiWaitFor "the Close tab control of $docLeaf" 30 -process $originApp -read { UiControl $originApp @('Close tab', '탭 닫기') $button }
     UiPress $closeTab
     $null = UiWaitFor 'Home after the document closed' 30 -process $originApp -read { UiControl $originApp @('Menu', '메뉴') $button }
+    # Stopped before the session record dropped the tab, the origin reopened
+    # the document at its next start, and 0.13.0 restoring a document opens
+    # no update window (G6 run 47152034146; "no parent window 1" on macOS).
+    $null = UiWaitFor "the session record without $docLeaf" 30 -process $originApp -read { -not (SessionHoldsDoc $docLeaf) }
     StopApp
     & node (Join-Path $here 'g6-profile.mjs') seed-native-ls --profile $ud --out $g6LsFile | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'could not seed the localStorage marker into the Tauri import cache' }

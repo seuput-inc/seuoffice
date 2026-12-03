@@ -2030,6 +2030,35 @@ $result | ConvertTo-Json -Compress
   },
 )
 
+test(
+  "SessionHoldsDoc says whether the shell's session record would reopen the document, an unreadable record as holding it",
+  needsPwsh,
+  () => {
+    const ud = mkdtempSync(join(tmpdir(), 'g6-session-'))
+    try {
+      const out = runPs(
+        ['SessionHoldsDoc'],
+        String.raw`
+$ud = $env:G6_UD
+$record = Join-Path $ud 'session-record.json'
+$result = [ordered]@{ absent = (SessionHoldsDoc 'migration-test.docx') }
+Set-Content -LiteralPath $record -Value '{"version":1,"tabs":[{"kind":"docs","title":"x","filePath":"C:\\out\\MIGRATION-TEST.docx"}]}'
+$result.held = (SessionHoldsDoc 'migration-test.docx')
+Set-Content -LiteralPath $record -Value '{"version":1,"tabs":[{"kind":"docs","title":"migration-test.docx"}]}'
+$result.closed = (SessionHoldsDoc 'migration-test.docx')
+Set-Content -LiteralPath $record -Value '{"version":1,"tabs":['
+$result.damaged = (SessionHoldsDoc 'migration-test.docx')
+$result | ConvertTo-Json -Compress
+`,
+        { G6_UD: ud },
+      )
+      assert.deepEqual(out, { absent: false, held: true, closed: false, damaged: true })
+    } finally {
+      rmSync(ud, { recursive: true, force: true })
+    }
+  },
+)
+
 test('a Tauri origin is seeded without CDP and updated and checked through its UI', () => {
   const start = winDesktop.indexOf("if ($originShell -eq 'tauri') {")
   const electron = winDesktop.indexOf('} else {', start)
@@ -2045,6 +2074,8 @@ test('a Tauri origin is seeded without CDP and updated and checked through its U
     // the shell reopens its tabs: the update must start at Home
     'UiPress $closeTab',
     "@('Menu', '메뉴')",
+    // a forced stop before the record drops the tab reopens it (run 47152034146)
+    'SessionHoldsDoc $docLeaf',
     'StopApp',
     'seed-native-ls',
     'EnsureDpapiKeyHex $ud',
