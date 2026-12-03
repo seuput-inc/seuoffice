@@ -833,21 +833,38 @@ if args[1] == "open" {
     // brought to the front; the document stays open in its tab.
     if updateCard() == nil, let home = homeTab() { _ = click(home); Thread.sleep(forTimeInterval: 1) }
     if updateCard() == nil { checkMenu() }
-    var downloadPressed = false, askedAgain = false
+    var downloadPressed = false, askedAgain = false, openedAbout = false
     let asked = ProcessInfo.processInfo.systemUptime
+    func pressInstall(_ install: AXUIElement) {
+        let result = AXUIElementPerformAction(install, kAXPressAction as CFString)
+        guard [.success, .cannotComplete, .invalidUIElement].contains(result) else {
+            stop("Restart & Install did not accept AXPress", 3)
+        }
+    }
     until(300, "offered version \(offered) and Restart & Install") {
         guard let card = updateCard(), named([card], text, [current]) != nil,
               named([card], text, [offered]) != nil else {
+            // A downloaded update also waits in Settings > About. 0.13.0
+            // closes its card at Restart & Install and, once a document has
+            // been opened, makes no new one (G6 run 47166278433: after Cancel
+            // on the unsaved-changes question): a person goes there.
+            if let dialog = named(windows(), ["AXGroup", "AXSheet", "AXDialog"], ["Settings", "설정"]),
+               let install = named([dialog], button, ["Restart & Install", "다시 시작 및 설치"]) {
+                pressInstall(install); return true
+            }
+            let waited = ProcessInfo.processInfo.systemUptime - asked
             // a card put off earlier may stay folded away: asked once more
-            if !askedAgain, ProcessInfo.processInfo.systemUptime - asked >= 15 { checkMenu(); askedAgain = true }
+            if !askedAgain, waited >= 15 { checkMenu(); askedAgain = true }
+            if !openedAbout, waited >= 30 {
+                openedAbout = true
+                if let home = homeTab() { _ = click(home); Thread.sleep(forTimeInterval: 1) }
+                click(["Settings", "설정"])
+                click(["About", "정보"])
+            }
             return false
         }
         if let install = named([card], button, ["Restart & Install", "다시 시작 및 설치"]) {
-            let result = AXUIElementPerformAction(install, kAXPressAction as CFString)
-            guard [.success, .cannotComplete, .invalidUIElement].contains(result) else {
-                stop("Restart & Install did not accept AXPress", 3)
-            }
-            return true
+            pressInstall(install); return true
         }
         if named([card], button, ["Retry", "다시 시도", "Open Download Page", "다운로드 페이지 열기"]) != nil {
             stop("updater reported a failed download or manual installation")
