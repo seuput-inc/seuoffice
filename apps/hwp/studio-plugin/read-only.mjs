@@ -100,6 +100,16 @@ export function readingKey(event) {
   return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(event.key.toLowerCase())
 }
 
+/** Ctrl or Cmd with C */
+function copyKey(event) {
+  return (
+    !event.isComposing &&
+    !event.altKey &&
+    (event.ctrlKey || event.metaKey) &&
+    event.key.toLowerCase() === 'c'
+  )
+}
+
 /** A control that takes its own keys: a field, a list, or editable content. */
 function ownsKeys(target, win) {
   return (
@@ -188,6 +198,15 @@ export function readOnlyInput(input, win, surface) {
     },
     true,
   )
+  // WebKit on Linux starts no copy from the keyboard while focus is on a field that takes no text.
+  // A copy key the studio left alone copies here, through the copy event the studio fills (in the
+  // key's own turn, where the page may still write the clipboard), and the browser's own copy is
+  // held back so that event comes once.
+  win.addEventListener('keydown', (event) => {
+    if (event.target !== input || event.defaultPrevented || !copyKey(event)) return
+    event.preventDefault()
+    doc.execCommand('copy')
+  })
   win.addEventListener(
     'copy',
     (event) => {
