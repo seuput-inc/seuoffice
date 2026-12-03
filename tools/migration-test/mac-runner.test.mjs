@@ -1971,6 +1971,7 @@ mac_ui_open() {
   mkdir -p "$ud"
   printf '["%s"]' "$out/migration-test-${mode}.docx" >"$ud/recent.json"
 }
+mac_ui_close_tabs() { echo CLOSE_TABS; }
 mac_ui_update() { echo "UI_UPDATE $1 $2"; exit 0; }
 unsaved_prompt() { echo "UNSAVED $3"; exit 0; }
 probe() { echo "PROBE $1"; }
@@ -1994,15 +1995,16 @@ update_path ${mode} "$default_ud"
     return index
   }
   const firstOpen = at(/^OPEN$/, at(/^START migration-test-clean\.docx$/, at(/^KEYCHAIN$/)))
-  const stopped = at(/^STOP clean-opened$/, firstOpen)
+  // the document's tab closed before it stops: 0.13.0 restoring a session
+  // with the document opens no update card (G6 run 47146292569)
+  const stopped = at(/^STOP clean-opened$/, at(/^CLOSE_TABS$/, firstOpen))
   const nativeLs = at(/^NODE seed-native-ls --profile \S+\/ud --out \S+g6-ls-clean\.json$/, stopped)
   const seeded = at(
     /^NODE seed --profile .* --ls-file \S+g6-ls-clean\.json .*--macos-keychain-password-stdin$/,
     at(/^KEYCHAIN$/, nativeLs),
   )
-  // started again as a person starts it, without the document: 0.13.0 given
-  // the path while it restores its session loses its main window, and the
-  // update card has nothing to open over (G6 run 47141940504)
+  // started again as a person starts it, on Home, without the document
+  // (G6 run 47141940504)
   const secondOpen = at(/^OPEN$/, at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded)))
   at(/^UI_UPDATE 0\.13\.0 0\.13\.1$/, secondOpen)
 
