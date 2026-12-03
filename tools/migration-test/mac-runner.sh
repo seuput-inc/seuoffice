@@ -755,9 +755,11 @@ if args[1] == "open" {
     // first (the recovery list of a seeded unsaved copy, the first-run guide)
     // is answered as a person would, "Decide later" and "Skip". The shell
     // also reopens the tabs it had, and may show Home in front of the
-    // document's tab (G6 run 47134060270): the tab is clicked.
-    let docText = args[3]
-    var skippedWelcome = false, handledRecovery = false
+    // document's tab (G6 run 47134060270): the tab is clicked. A session
+    // that does not bring the document back leaves Home's Recent row to click.
+    let docText = args[3], docName = args[4]
+    var skippedWelcome = false, handledRecovery = false, nextRowClick = 0.0
+    let started = ProcessInfo.processInfo.systemUptime
     until(120, "the document holding \(docText) open in its editor") {
         let roots = windows()
         if !handledRecovery,
@@ -769,7 +771,13 @@ if args[1] == "open" {
            let skip = named(roots, button, ["Skip", "건너뛰기"]) {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
-        return frontEditor(docText) != nil
+        if frontEditor(docText) != nil { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        if documentTab() == nil, now - started >= 20, now >= nextRowClick,
+           let row = find(roots, ["AXStaticText"], { node, _ in attribute(node, "AXValue") as? String == docName }) {
+            _ = click(row); nextRowClick = now + 5
+        }
+        return false
     }
 } else if args[1] == "type" {
     let docText = args[3], marker = args[4]
@@ -1557,7 +1565,11 @@ update_path() {
   # list is answered; a person answers "Decide later" (launch-list.mjs, or
   # the native UI driver for a Tauri origin).
   if [ "$origin" = tauri ]; then
-    start_candidate_app "$doc"
+    # Started as a person starts it, without the document: it comes back in
+    # the restored session. Given the path while it restores the session,
+    # 0.13.0 loses its main window and opens no update card ("no parent
+    # window 1", G6 run 47141940504).
+    start_candidate_app
     mac_ui_open "$doc" || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   else
     start_app "$doc"
