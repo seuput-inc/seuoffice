@@ -75,30 +75,121 @@ export function isStudioReadCall(key) {
   return READING_CALL.test(key)
 }
 
+/** Keys a reader moves and selects with, which the studio reads off its hidden field. */
+const READING_KEYS = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+])
+/** With Ctrl or Cmd: select all, copy, find. */
+const READING_CHORDS = new Set(['a', 'c', 'f'])
+
+/** Whether a key press only reads the document: nothing a read-only studio refuses. */
+export function readingKey(event) {
+  if (event.altKey || event.isComposing) return false
+  if (event.ctrlKey || event.metaKey) return READING_CHORDS.has(event.key.toLowerCase())
+  return READING_KEYS.has(event.key)
+}
+
 /**
  * The hidden field a read-only studio reads its keys from (studio-read-only-input). The studio
  * makes a text field (on iOS an editable block) and focuses it on opening and on nearly every press
  * in the page, which brings up a phone's keyboard though nothing can be typed. Here the field takes
- * no text and asks for no keyboard, and it takes focus only after a mouse press: the keys a mouse
- * user reads with (copy, select all, find) still reach the studio, while opening the document and a
- * touch or pen tap leave focus where it was.
+ * no text and asks for no keyboard, and the studio's own calls focus it only while a mouse press
+ * lasts: opening the document and a touch or pen tap leave focus where it was.
+ *
+ * A reader with a keyboard (no mouse at all, or a hardware keyboard after a tap) presses keys while
+ * focus is on the page around the field: a tap gives focus to the page area (`surface`), which
+ * takes no text. A reading key or a copy aimed at the page area or the body is handed to the
+ * field, which takes focus for it, so moving, select all and copy work as they do after a click.
+ * The field stays read-only, so a phone shows no keyboard for it.
  */
-export function readOnlyInput(input, win) {
+export function readOnlyInput(input, win, surface) {
   input.readOnly = true
   input.tabIndex = -1
   input.setAttribute('inputmode', 'none')
-  let mouse = false
+  const doc = input.ownerDocument
+  const focus = input.focus.bind(input)
+  // from a mouse press until the end of its turn: the studio focuses on mousedown, mouseup or click
+  let mousePress = false
+  let pressEnd = 0
+  input.focus = (options) => {
+    if (mousePress) focus(options)
+  }
   win.addEventListener(
     'pointerdown',
     (event) => {
-      mouse = event.pointerType === 'mouse'
+      win.clearTimeout(pressEnd)
+      mousePress = event.pointerType === 'mouse'
+      // a tap gives the page area focus, which takes no text: the frame then has the keys of a
+      // hardware keyboard, which the handler below hands on
+      if (!mousePress && event.target instanceof win.Node && surface.contains(event.target)) {
+        surface.focus({ preventScroll: true })
+      }
     },
     true,
   )
-  const focus = input.focus.bind(input)
-  input.focus = (options) => {
-    if (mouse) focus(options)
+  const endPress = () => {
+    win.clearTimeout(pressEnd)
+    pressEnd = win.setTimeout(() => {
+      mousePress = false
+    }, 0)
   }
+  win.addEventListener('pointerup', endPress, true)
+  win.addEventListener('pointercancel', endPress, true)
+
+  const onPage = (target) =>
+    target === doc.body ||
+    target === doc.documentElement ||
+    (target instanceof win.Node && surface.contains(target))
+  win.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.target === input || !onPage(event.target) || !readingKey(event)) return
+      focus()
+      const handed = new win.KeyboardEvent('keydown', {
+        key: event.key,
+        code: event.code,
+        location: event.location,
+        repeat: event.repeat,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        metaKey: event.metaKey,
+        bubbles: true,
+        cancelable: true,
+      })
+      Object.defineProperty(handed, 'keyCode', { value: event.keyCode })
+      // the studio's page-level key handlers would move a second time
+      event.stopPropagation()
+      input.dispatchEvent(handed)
+      if (handed.defaultPrevented) event.preventDefault()
+    },
+    true,
+  )
+  win.addEventListener(
+    'copy',
+    (event) => {
+      if (event.target === input || !onPage(event.target) || !event.clipboardData) return
+      const data = new win.DataTransfer()
+      const handed = new win.ClipboardEvent('copy', {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      })
+      event.stopPropagation()
+      input.dispatchEvent(handed)
+      if (!handed.defaultPrevented) return
+      event.preventDefault()
+      for (const type of data.types) event.clipboardData.setData(type, data.getData(type))
+    },
+    true,
+  )
   return input
 }
 
