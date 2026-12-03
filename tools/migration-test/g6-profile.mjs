@@ -26,7 +26,7 @@ import {
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { evaluate } from './cdp.mjs'
@@ -48,6 +48,9 @@ const LOCALSTORAGE_NATIVE_ORIGINS = [
 const LOCALSTORAGE_MARKER_KEY = 'g6.migration.marker'
 const LOCALSTORAGE_IMPORT_FLAG_KEY = '__seuoffice_localstorage_import_v1'
 const LOCALSTORAGE_IMPORT_CACHE = 'localstorage-import-v1.json'
+// What the import cache holds for the marker once a Tauri origin's own store
+// has it: a store rebuilt from the cache gets this, never the marker.
+const LOCALSTORAGE_RELEASED_VALUE = 'G6-LS-released'
 const APP_IDENTIFIER = 'com.seuput.seuoffice'
 
 const SEALED_PREFIX = 'sealed:v1:'
@@ -206,14 +209,66 @@ export async function verifyElectronLocalStorage({ port, localStorage, evaluateF
 }
 
 /**
+ * The import cache as the shell reads it (`parse_cache` in
+ * crates/shell/src/local_storage_import.rs): version 1, and every origin an
+ * object of string values. The shell ignores any other cache and rebuilds it
+ * from the Electron store, so the harness refuses it too.
+ */
+function readImportCache(cachePath) {
+  const refuse = (why) => {
+    throw Error(`${cachePath} is not a version 1 import cache: ${why}`)
+  }
+  let cache
+  try {
+    cache = JSON.parse(readFileSync(cachePath, 'utf8'))
+  } catch (err) {
+    refuse(err.message)
+  }
+  if (!cache || typeof cache !== 'object' || Array.isArray(cache)) refuse('not an object')
+  if (cache.version !== 1) refuse('an unknown version')
+  const { origins } = cache
+  if (!origins || typeof origins !== 'object' || Array.isArray(origins)) refuse('no origins')
+  for (const [origin, entries] of Object.entries(origins)) {
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+      refuse(`an origin that is not an object: ${origin}`)
+    }
+    for (const [key, value] of Object.entries(entries)) {
+      if (typeof value !== 'string') refuse(`a value that is not a string: ${origin} ${key}`)
+    }
+  }
+  return origins
+}
+
+/** Written beside the cache and renamed over it, as the shell writes it */
+function writeImportCache(cachePath, origins) {
+  mkdirSync(dirname(cachePath), { recursive: true })
+  const temporary = `${cachePath}.tmp`
+  writeFileSync(temporary, JSON.stringify({ version: 1, origins }))
+  renameSync(temporary, cachePath)
+}
+
+/** The shell's native origin on `platform` among the fixture's */
+function platformNativeOrigin(nativeOrigins, platform) {
+  const origin =
+    platform === 'win32'
+      ? nativeOrigins.find((o) => o.startsWith('http://'))
+      : nativeOrigins.find((o) => !o.startsWith('http://'))
+  if (!origin || !NATIVE_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin))) {
+    throw Error(`invalid target native origin for ${platform}: ${origin}`)
+  }
+  return origin
+}
+
+/**
  * Seeds the localStorage marker for a Tauri origin release, which has no
  * DevTools port: the marker goes into the profile's import cache
  * (`localstorage-import-v1.json`), which the origin's shell page applies to
  * its own WKWebView/WebView2 store at its next start, together with the
  * import flag (crates/shell/src/local_storage_import.rs). The origin must not
  * be running. An existing cache (the origin's own empty import) is kept and
- * the marker added to it; one that cannot be read is an error, since the
- * origin would ignore it and rebuild it.
+ * the marker added to it; one the shell would not read is an error, since the
+ * origin would ignore it and rebuild it. `releaseNativeLocalStorage` then
+ * takes the marker out of the cache once the origin's store holds it.
  */
 export function seedNativeLocalStorage({
   profileDir,
@@ -222,39 +277,91 @@ export function seedNativeLocalStorage({
 }) {
   const profile = resolve(profileDir)
   const cachePath = join(profile, LOCALSTORAGE_IMPORT_CACHE)
-  let origins = {}
-  if (existsSync(cachePath)) {
-    const cache = readJsonObject(cachePath)
-    if (
-      cache.version !== 1 ||
-      !cache.origins ||
-      typeof cache.origins !== 'object' ||
-      Array.isArray(cache.origins)
-    ) {
-      throw Error(`${cachePath} is not a version 1 import cache`)
-    }
-    origins = cache.origins
-  }
+  const origins = existsSync(cachePath) ? readImportCache(cachePath) : {}
   for (const origin of LOCALSTORAGE_NATIVE_ORIGINS) {
-    const entries = origins[origin]
-    if (
-      entries !== undefined &&
-      (!entries || typeof entries !== 'object' || Array.isArray(entries))
-    ) {
-      throw Error(`${cachePath} has an origin that is not an object: ${origin}`)
-    }
-    origins[origin] = { ...entries, [key]: value }
+    origins[origin] = { ...origins[origin], [key]: value }
   }
-  mkdirSync(profile, { recursive: true })
-  const temporary = `${cachePath}.tmp`
-  writeFileSync(temporary, JSON.stringify({ version: 1, origins }))
-  renameSync(temporary, cachePath)
+  writeImportCache(cachePath, origins)
   return {
     electronOrigin: null,
     nativeOrigins: [...LOCALSTORAGE_NATIVE_ORIGINS],
     key,
     value,
   }
+}
+
+/**
+ * Once the running Tauri origin has applied the seeded marker to its own
+ * store, replaces the marker in the import cache with a stand-in. From then on
+ * the marker exists only in the origin's store: a candidate that reset that
+ * store during the update would rebuild it from the cache with the stand-in,
+ * and `verifyProfile` fails. Throws with code NATIVE_STORAGE_NOT_READY, the
+ * cache untouched, while the store does not hold the marker and the flag yet.
+ */
+export function releaseNativeLocalStorage({
+  profileDir,
+  localStorage,
+  platform = process.platform,
+  storageDir = null,
+}) {
+  const cachePath = join(resolve(profileDir), LOCALSTORAGE_IMPORT_CACHE)
+  const origins = readImportCache(cachePath)
+  const { key, value } = localStorage
+  const nativeOrigins = localStorage.nativeOrigins ?? LOCALSTORAGE_NATIVE_ORIGINS
+  const origin = platformNativeOrigin(nativeOrigins, platform)
+  const live = readTauriNativeOriginStorage({ platform, storageDir, origin })
+  if (!live || live[LOCALSTORAGE_IMPORT_FLAG_KEY] !== '1' || live[key] !== value) {
+    const engineName = platform === 'win32' ? 'WebView2' : 'WKWebView'
+    const err = Error(
+      `Tauri native ${engineName} origin storage for ${origin} does not hold the seeded marker ${key} and ${LOCALSTORAGE_IMPORT_FLAG_KEY} yet`,
+    )
+    err.code = 'NATIVE_STORAGE_NOT_READY'
+    throw err
+  }
+  for (const native of nativeOrigins) {
+    if (origins[native]?.[key] !== value) {
+      throw Error(`${cachePath} does not hold the seeded marker ${key} for ${native}`)
+    }
+    origins[native] = { ...origins[native], [key]: LOCALSTORAGE_RELEASED_VALUE }
+  }
+  writeImportCache(cachePath, origins)
+  return { released: true, origin, key }
+}
+
+/**
+ * Whether the shell's session record (`session-record.json` in userData,
+ * crates/main-core/src/shell/session_record.rs) no longer lists `doc`, so the
+ * next start does not reopen it. The shell writes the record on every tab
+ * change, an empty session included: a record that is missing or that the
+ * shell would not read says nothing, and never counts as dropped.
+ */
+export function sessionDropsDoc({ profileDir, doc }) {
+  const recordPath = join(resolve(profileDir), 'session-record.json')
+  const leaf = doc.split(/[\\/]/).pop().toLowerCase()
+  if (!existsSync(recordPath)) return { dropped: false, reason: `${recordPath} is missing` }
+  let record
+  try {
+    record = JSON.parse(readFileSync(recordPath, 'utf8'))
+  } catch (err) {
+    return { dropped: false, reason: `${recordPath} cannot be read: ${err.message}` }
+  }
+  if (
+    !record ||
+    typeof record !== 'object' ||
+    Array.isArray(record) ||
+    record.version !== 1 ||
+    !Array.isArray(record.tabs) ||
+    record.tabs.some((tab) => !tab || typeof tab !== 'object' || Array.isArray(tab))
+  ) {
+    return { dropped: false, reason: `${recordPath} is not a version 1 session record` }
+  }
+  const listed = record.tabs.some(
+    (tab) =>
+      typeof tab.filePath === 'string' && tab.filePath.split(/[\\/]/).pop().toLowerCase() === leaf,
+  )
+  return listed
+    ? { dropped: false, reason: `the session record lists ${leaf}` }
+    : { dropped: true, reason: `the session record does not list ${leaf}` }
 }
 
 // ---- macOS WKWebView persistent LocalStorage reader ----
@@ -1145,15 +1252,7 @@ export function verifyProfile({
     if (!existsSync(lsImportPath) || !lstatSync(lsImportPath).isFile()) {
       throw Error('localstorage-import-v1.json is missing after Tauri startup')
     }
-    const ls = readJsonObject(lsImportPath)
-    if (
-      ls.version !== 1 ||
-      !ls.origins ||
-      typeof ls.origins !== 'object' ||
-      Array.isArray(ls.origins)
-    ) {
-      throw Error('localstorage-import-v1.json has an invalid schema')
-    }
+    const origins = readImportCache(lsImportPath)
     const expected = fixture.localStorage
     if (
       !expected ||
@@ -1166,23 +1265,22 @@ export function verifyProfile({
     ) {
       throw Error('fixture is missing expected Electron localStorage origin/marker metadata')
     }
-    const platformOrigin =
-      platform === 'win32'
-        ? expected.nativeOrigins.find((o) => o.startsWith('http://'))
-        : expected.nativeOrigins.find((o) => !o.startsWith('http://'))
-    if (
-      !platformOrigin ||
-      !NATIVE_ORIGIN_PATTERNS.some((pattern) => pattern.test(platformOrigin))
-    ) {
-      throw Error(`invalid target native origin for ${platform}: ${platformOrigin}`)
-    }
-    const cachedOrigin = ls.origins[platformOrigin]
-    if (
-      !cachedOrigin ||
-      typeof cachedOrigin !== 'object' ||
-      Array.isArray(cachedOrigin) ||
-      cachedOrigin[expected.key] !== expected.value
-    ) {
+    const platformOrigin = platformNativeOrigin(expected.nativeOrigins, platform)
+    const cached = origins[platformOrigin]?.[expected.key]
+    if (expected.electronOrigin === null) {
+      // A Tauri origin: its own store holds the marker, which
+      // releaseNativeLocalStorage took out of the cache before the update.
+      if (cached === expected.value) {
+        throw Error(
+          `the import cache still holds the marker for ${platformOrigin}: a reset store would be rebuilt from it, so the origin's own store is not what is checked`,
+        )
+      }
+      if (cached !== LOCALSTORAGE_RELEASED_VALUE) {
+        throw Error(
+          `localstorage-import-v1.json lost the released marker ${expected.key} for ${platformOrigin}`,
+        )
+      }
+    } else if (cached !== expected.value) {
       throw Error(
         `localstorage-import-v1.json did not preserve the seeded Electron origin/marker (${platformOrigin} -> ${expected.key})`,
       )
@@ -1207,6 +1305,11 @@ export function verifyProfile({
       )
       err.code = 'NATIVE_STORAGE_NOT_READY'
       throw err
+    }
+    if (nativeEntries[expected.key] === LOCALSTORAGE_RELEASED_VALUE) {
+      throw Error(
+        `Tauri native ${engineName} origin storage for ${platformOrigin} was reset during the update and rebuilt from the import cache: it holds the released stand-in, not the marker`,
+      )
     }
     if (nativeEntries[expected.key] !== expected.value) {
       throw Error(
@@ -1281,6 +1384,22 @@ function resolveSecretCallbacks(values) {
   }
 }
 
+/** Runs `attempt` again every 500 ms while it throws NATIVE_STORAGE_NOT_READY, until `waitSeconds` pass */
+async function whileStorageNotReady(waitSeconds, attempt) {
+  const deadline = Date.now() + Math.max(0, waitSeconds) * 1000
+  while (true) {
+    try {
+      return attempt()
+    } catch (err) {
+      if (err?.code === 'NATIVE_STORAGE_NOT_READY' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 500))
+        continue
+      }
+      throw err
+    }
+  }
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2)
   for (const arg of rest) {
@@ -1326,6 +1445,31 @@ async function main() {
     const lsSpec = seedNativeLocalStorage({ profileDir: values.profile })
     writeFileSync(values.out, `${JSON.stringify(lsSpec, null, 2)}\n`)
     console.log(JSON.stringify({ seededLocalStorage: true, key: lsSpec.key }))
+  } else if (command === 'release-native-ls') {
+    if (!values.profile || !values['ls-file']) {
+      throw Error(
+        'usage: g6-profile.mjs release-native-ls --profile <dir> --ls-file <json> [--platform <p>] [--tauri-storage-dir <dir>] [--wait-storage-seconds <n>]',
+      )
+    }
+    const lsSpec = readJsonObject(values['ls-file'])
+    const res = await whileStorageNotReady(Number(values['wait-storage-seconds'] ?? 0), () =>
+      releaseNativeLocalStorage({
+        profileDir: values.profile,
+        localStorage: lsSpec,
+        platform: values.platform ?? process.platform,
+        storageDir: values['tauri-storage-dir'] ?? null,
+      }),
+    )
+    console.log(JSON.stringify(res))
+  } else if (command === 'session-drops') {
+    if (!values.profile || !values.doc) {
+      throw Error('usage: g6-profile.mjs session-drops --profile <dir> --doc <file>')
+    }
+    const res = sessionDropsDoc({ profileDir: values.profile, doc: values.doc })
+    if (!res.dropped) {
+      console.error(res.reason)
+      process.exitCode = 1
+    }
   } else if (command === 'verify-ls') {
     if (!values.port || !values['ls-file']) {
       throw Error('usage: g6-profile.mjs verify-ls --port <port> --ls-file <json>')
@@ -1361,31 +1505,21 @@ async function main() {
     }
     const fixture = JSON.parse(readFileSync(values.fixture, 'utf8'))
     const { unseal } = resolveSecretCallbacks(values)
-    const waitSeconds = Math.max(0, Number(values['wait-storage-seconds'] ?? 0))
-    const deadline = Date.now() + waitSeconds * 1000
-    let result
-    while (true) {
-      try {
-        result = verifyProfile({
-          profileDir: values.profile,
-          fixture,
-          skipLocalStorageImport: values['skip-localstorage-import'],
-          unseal,
-          tauriStorageDir: values['tauri-storage-dir'] ?? null,
-          platform: values.platform ?? process.platform,
-        })
-        break
-      } catch (err) {
-        if (err?.code === 'NATIVE_STORAGE_NOT_READY' && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 500))
-          continue
-        }
-        throw err
-      }
-    }
+    const result = await whileStorageNotReady(Number(values['wait-storage-seconds'] ?? 0), () =>
+      verifyProfile({
+        profileDir: values.profile,
+        fixture,
+        skipLocalStorageImport: values['skip-localstorage-import'],
+        unseal,
+        tauriStorageDir: values['tauri-storage-dir'] ?? null,
+        platform: values.platform ?? process.platform,
+      }),
+    )
     console.log(JSON.stringify(result))
   } else {
-    throw Error('usage: g6-profile.mjs seed-ls|seed-native-ls|verify-ls|seed|verify ...')
+    throw Error(
+      'usage: g6-profile.mjs seed-ls|seed-native-ls|release-native-ls|session-drops|verify-ls|seed|verify ...',
+    )
   }
 }
 
