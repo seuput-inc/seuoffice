@@ -835,3 +835,73 @@ test('g6-mac.sh seeds Electron localStorage via temporary loopback CDP, reopens 
   assert.match(macScript, /security\s+find-generic-password\s+-s\s+"seuoffice Safe Storage"/)
   assert.match(macScript, /--remote-debugging-port=9229/)
 })
+
+test('seedNativeLocalStorage puts the marker in the import cache a Tauri origin applies, keeping what is there', (t) => {
+  const profile = join(scratch(t), 'profile')
+  mkdirSync(profile)
+  const cache = join(profile, 'localstorage-import-v1.json')
+  // what a Tauri origin's first start leaves without an Electron store: an empty import
+  writeFileSync(
+    cache,
+    JSON.stringify({
+      version: 1,
+      origins: { 'genoffice-app-shell://localhost': { kept: 'yes' } },
+    }),
+  )
+  const spec = profileMod.seedNativeLocalStorage({ profileDir: profile })
+  assert.equal(spec.electronOrigin, null)
+  assert.equal(spec.key, 'g6.migration.marker')
+  assert.match(spec.value, /^G6-LS-/)
+  const written = JSON.parse(readFileSync(cache, 'utf8'))
+  assert.equal(written.version, 1)
+  assert.deepEqual(written.origins['genoffice-app-shell://localhost'], {
+    kept: 'yes',
+    [spec.key]: spec.value,
+  })
+  assert.deepEqual(written.origins['http://genoffice-app-shell.localhost'], {
+    [spec.key]: spec.value,
+  })
+  assert.equal(existsSync(`${cache}.tmp`), false)
+
+  // the fixture says the marker came from no Electron origin
+  const doc = join(scratch(t), 'doc.docx')
+  writeFileSync(doc, 'docx')
+  const fixture = profileMod.seedProfile({
+    profileDir: profile,
+    projectDir: join(scratch(t), 'project'),
+    docPath: doc,
+    seal: (plain) => profileMod.sealWindowsV10(plain, randomBytes(32).toString('hex')),
+    localStorage: spec,
+  })
+  assert.equal(fixture.localStorage.electronOrigin, null)
+  assert.equal(fixture.localStorage.value, spec.value)
+})
+
+test('seedNativeLocalStorage refuses a cache the origin would ignore and rebuild', (t) => {
+  const profile = scratch(t)
+  const cache = join(profile, 'localstorage-import-v1.json')
+  writeFileSync(cache, JSON.stringify({ version: 2, origins: {} }))
+  assert.throws(() => profileMod.seedNativeLocalStorage({ profileDir: profile }), /version 1/)
+  writeFileSync(
+    cache,
+    JSON.stringify({ version: 1, origins: { 'http://genoffice-app-shell.localhost': 'x' } }),
+  )
+  assert.throws(() => profileMod.seedNativeLocalStorage({ profileDir: profile }), /not an object/)
+})
+
+test('g6-profile.mjs seed-native-ls writes the cache and the marker spec seed --ls-file reads', (t) => {
+  const dir = scratch(t)
+  const profile = join(dir, 'profile')
+  const out = join(dir, 'ls.json')
+  const res = spawnSync(
+    process.execPath,
+    [scriptPath, 'seed-native-ls', '--profile', profile, '--out', out],
+    {
+      encoding: 'utf8',
+    },
+  )
+  assert.equal(res.status, 0, res.stderr)
+  const spec = JSON.parse(readFileSync(out, 'utf8'))
+  const cache = JSON.parse(readFileSync(join(profile, 'localstorage-import-v1.json'), 'utf8'))
+  for (const origin of spec.nativeOrigins) assert.equal(cache.origins[origin][spec.key], spec.value)
+})

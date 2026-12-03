@@ -1,5 +1,6 @@
 // Seeds and verifies stage 3 migration §1 data (settings, platform-sealed AI key,
-// project chat, crash-recovery copy, Electron real localStorage.setItem + reopen,
+// project chat, crash-recovery copy, Electron real localStorage.setItem + reopen or,
+// for a Tauri origin, the import cache its shell applies,
 // and Tauri native webview origin storage cross-checked with localstorage-import-v1.json).
 import { execFileSync } from 'node:child_process'
 import {
@@ -18,6 +19,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -45,6 +47,7 @@ const LOCALSTORAGE_NATIVE_ORIGINS = [
 ]
 const LOCALSTORAGE_MARKER_KEY = 'g6.migration.marker'
 const LOCALSTORAGE_IMPORT_FLAG_KEY = '__seuoffice_localstorage_import_v1'
+const LOCALSTORAGE_IMPORT_CACHE = 'localstorage-import-v1.json'
 const APP_IDENTIFIER = 'com.seuput.seuoffice'
 
 const SEALED_PREFIX = 'sealed:v1:'
@@ -200,6 +203,58 @@ export async function verifyElectronLocalStorage({ port, localStorage, evaluateF
     )
   }
   return { verified: true, origin: LOCALSTORAGE_ELECTRON_ORIGIN, key: localStorage.key }
+}
+
+/**
+ * Seeds the localStorage marker for a Tauri origin release, which has no
+ * DevTools port: the marker goes into the profile's import cache
+ * (`localstorage-import-v1.json`), which the origin's shell page applies to
+ * its own WKWebView/WebView2 store at its next start, together with the
+ * import flag (crates/shell/src/local_storage_import.rs). The origin must not
+ * be running. An existing cache (the origin's own empty import) is kept and
+ * the marker added to it; one that cannot be read is an error, since the
+ * origin would ignore it and rebuild it.
+ */
+export function seedNativeLocalStorage({
+  profileDir,
+  key = LOCALSTORAGE_MARKER_KEY,
+  value = `G6-LS-${randomUUID()}`,
+}) {
+  const profile = resolve(profileDir)
+  const cachePath = join(profile, LOCALSTORAGE_IMPORT_CACHE)
+  let origins = {}
+  if (existsSync(cachePath)) {
+    const cache = readJsonObject(cachePath)
+    if (
+      cache.version !== 1 ||
+      !cache.origins ||
+      typeof cache.origins !== 'object' ||
+      Array.isArray(cache.origins)
+    ) {
+      throw Error(`${cachePath} is not a version 1 import cache`)
+    }
+    origins = cache.origins
+  }
+  for (const origin of LOCALSTORAGE_NATIVE_ORIGINS) {
+    const entries = origins[origin]
+    if (
+      entries !== undefined &&
+      (!entries || typeof entries !== 'object' || Array.isArray(entries))
+    ) {
+      throw Error(`${cachePath} has an origin that is not an object: ${origin}`)
+    }
+    origins[origin] = { ...entries, [key]: value }
+  }
+  mkdirSync(profile, { recursive: true })
+  const temporary = `${cachePath}.tmp`
+  writeFileSync(temporary, JSON.stringify({ version: 1, origins }))
+  renameSync(temporary, cachePath)
+  return {
+    electronOrigin: null,
+    nativeOrigins: [...LOCALSTORAGE_NATIVE_ORIGINS],
+    key,
+    value,
+  }
 }
 
 // ---- macOS WKWebView persistent LocalStorage reader ----
@@ -951,7 +1006,10 @@ export function seedProfile({ profileDir, projectDir, docPath, seal, localStorag
   const lsSpec =
     localStorage && typeof localStorage === 'object'
       ? {
-          electronOrigin: localStorage.electronOrigin ?? LOCALSTORAGE_ELECTRON_ORIGIN,
+          electronOrigin:
+            localStorage.electronOrigin === undefined
+              ? LOCALSTORAGE_ELECTRON_ORIGIN
+              : localStorage.electronOrigin,
           nativeOrigins: Array.isArray(localStorage.nativeOrigins)
             ? localStorage.nativeOrigins
             : [...LOCALSTORAGE_NATIVE_ORIGINS],
@@ -1083,7 +1141,7 @@ export function verifyProfile({
   // 5. Tauri localStorage: cross-check import cache AND real native webview origin storage
   let localStorageImport = false
   if (!skipLocalStorageImport) {
-    const lsImportPath = join(profile, 'localstorage-import-v1.json')
+    const lsImportPath = join(profile, LOCALSTORAGE_IMPORT_CACHE)
     if (!existsSync(lsImportPath) || !lstatSync(lsImportPath).isFile()) {
       throw Error('localstorage-import-v1.json is missing after Tauri startup')
     }
@@ -1261,6 +1319,13 @@ async function main() {
     const lsSpec = await seedElectronLocalStorage({ port: Number(values.port) })
     writeFileSync(values.out, `${JSON.stringify(lsSpec, null, 2)}\n`)
     console.log(JSON.stringify({ seededLocalStorage: true, key: lsSpec.key }))
+  } else if (command === 'seed-native-ls') {
+    if (!values.profile || !values.out) {
+      throw Error('usage: g6-profile.mjs seed-native-ls --profile <dir> --out <json>')
+    }
+    const lsSpec = seedNativeLocalStorage({ profileDir: values.profile })
+    writeFileSync(values.out, `${JSON.stringify(lsSpec, null, 2)}\n`)
+    console.log(JSON.stringify({ seededLocalStorage: true, key: lsSpec.key }))
   } else if (command === 'verify-ls') {
     if (!values.port || !values['ls-file']) {
       throw Error('usage: g6-profile.mjs verify-ls --port <port> --ls-file <json>')
@@ -1320,7 +1385,7 @@ async function main() {
     }
     console.log(JSON.stringify(result))
   } else {
-    throw Error('usage: g6-profile.mjs seed-ls|verify-ls|seed|verify ...')
+    throw Error('usage: g6-profile.mjs seed-ls|seed-native-ls|verify-ls|seed|verify ...')
   }
 }
 
