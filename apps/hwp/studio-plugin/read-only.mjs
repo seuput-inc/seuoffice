@@ -10,6 +10,9 @@
  * - the engine document: every call that changes it throws, whatever path reaches it (an object
  *   drag, a form object click, IME composition), so a path the first two miss changes nothing.
  *
+ * Its hidden field for keys takes no text either (readOnlyInput), so opening the document or a tap
+ * on it brings up no phone keyboard.
+ *
  * The page holding the studio asks for it with an attribute on its root element, set before the
  * studio frame exists. The desktop app never sets it, and there all three gates stay open.
  */
@@ -70,6 +73,33 @@ const READING_CALL =
 
 export function isStudioReadCall(key) {
   return READING_CALL.test(key)
+}
+
+/**
+ * The hidden field a read-only studio reads its keys from (studio-read-only-input). The studio
+ * makes a text field (on iOS an editable block) and focuses it on opening and on nearly every press
+ * in the page, which brings up a phone's keyboard though nothing can be typed. Here the field takes
+ * no text and asks for no keyboard, and it takes focus only after a mouse press: the keys a mouse
+ * user reads with (copy, select all, find) still reach the studio, while opening the document and a
+ * touch or pen tap leave focus where it was.
+ */
+export function readOnlyInput(input, win) {
+  input.readOnly = true
+  input.tabIndex = -1
+  input.setAttribute('inputmode', 'none')
+  let mouse = false
+  win.addEventListener(
+    'pointerdown',
+    (event) => {
+      mouse = event.pointerType === 'mouse'
+    },
+    true,
+  )
+  const focus = input.focus.bind(input)
+  input.focus = (options) => {
+    if (mouse) focus(options)
+  }
+  return input
 }
 
 /** The engine document behind a guard that throws on every call that would change it. */
