@@ -1508,17 +1508,25 @@ origin_update() {
 # Restart & Install, so after Cancel nothing offers the update again in that
 # run (G6 runs 47156524773, 47166278433 and 47169629755). Listed by version so
 # that a release without the defect keeps the single-run check.
+# the shell's session record no longer lists the document, so its next start
+# does not reopen it (g6-profile.mjs session-drops)
+session_drops() { node "$here/g6-profile.mjs" session-drops --profile "$ud" --doc "$1" 2>"$out/session-drops.txt"; }
 origin_offers_once() { case "$1" in 0.13.0) return 0 ;; *) return 1 ;; esac; }
 # For such an origin: after the Cancel round the app is quit without saving,
 # as a person does, and started again; the offer is taken on Home, the
 # document opened and typed into again, and the Save round runs on that.
 origin_reopen_dirty() {
-  local doc=$1 marker=$2 installed=$3 before=$4
-  quit_target=
+  local doc=$1 marker=$2 installed=$3 before=$4 quitting=$app_pid rc=0
+  quit_target=$quitting
   ask_quit || unsaved_fail reopen-quit "the app could not be asked to quit"
   wait_until 60 prompt_up || unsaved_fail reopen-prompt "the quit did not ask about the unsaved changes"
   ui_click "Don't Save" >"$out/ui-click.txt" 2>&1 || unsaved_fail reopen-dont-save "the question could not be answered: $(cat "$out/ui-click.txt")"
   wait_until 60 quit_done || unsaved_fail reopen-quit "the app did not quit after Don't Save"
+  quit_target=
+  # a quit a person asked for ends with status 0: a crash or a kill is not one
+  wait "$quitting" 2>/dev/null || rc=$?
+  append_line "$out/app-exit.tsv" "reopen-quit"$'\t'"$quitting"$'\t'"$rc" || true
+  [ "$rc" -eq 0 ] || unsaved_fail reopen-exit "the app ended with exit status $rc after Don't Save"
   [ "$(shasum -a 256 "$doc" | cut -d' ' -f1)" = "$before" ] || unsaved_fail reopen-file "Don't Save changed the document file"
   start_candidate_app
   mac_ui_offer "$installed" "$to_version" || unsaved_fail reopen-offer "the $installed app did not offer $to_version over Home again"
@@ -1616,6 +1624,11 @@ update_path() {
     # document in it opens no update card ("no parent window 1", G6 runs
     # 47141940504 and 47146292569). The document is opened again from Home.
     mac_ui_close_tabs || { diagnose "$mode-origin-close"; result "FAILED: [$mode] the document's tab could not be closed"; exit 1; }
+    if ! wait_until 30 session_drops "$doc"; then
+      diagnose "$mode-origin-session"
+      result "FAILED: [$mode] the $from_version app would reopen the document at its next start: $(cat "$out/session-drops.txt" 2>/dev/null)"
+      exit 1
+    fi
     stop_app "$mode-opened"
     run_bounded "G6 localStorage seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed-native-ls --profile "$ud" --out "$ls_file" >/dev/null
     ensure_g6_keychain_pw
@@ -1649,6 +1662,15 @@ update_path() {
     # once the update is offered over Home: given the path at start, 0.13.0
     # opens no update card (G6 run 47141940504).
     start_candidate_app
+    # This start applies the seeded marker to the origin's own store; the
+    # import cache then gets a stand-in, so the marker lives only in that
+    # store and a candidate that resets it fails the check
+    if ! run_bounded "G6 localStorage release" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" release-native-ls --profile "$ud" \
+      --ls-file "$ls_file" --wait-storage-seconds 60 >/dev/null; then
+      diagnose "$mode-origin-release"
+      result "FAILED: [$mode] the $from_version app did not put the seeded localStorage marker into its own store"
+      exit 1
+    fi
     mac_ui_offer "$from_version" "$to_version" || { diagnose "$mode-origin-offer"; result "FAILED: [$mode] the $from_version app did not offer $to_version over Home"; exit 1; }
     # handed to the running app as Finder hands it a document: Home's Recent
     # row pressed through Accessibility only selected it (G6 run 47162724170)
