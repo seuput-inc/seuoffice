@@ -543,7 +543,7 @@ func stop(_ reason: String, _ code: Int32 = 1) -> Never {
     exit(code)
 }
 let args = CommandLine.arguments
-guard args.count == 5, ["check", "update", "open", "type", "editor"].contains(args[1]), let pid = Int32(args[2]) else {
+guard args.count == 5, ["check", "update", "open", "type", "editor", "close-tabs"].contains(args[1]), let pid = Int32(args[2]) else {
     stop("usage: mac-ui check|update|open|type|editor <pid> <arg3> <arg4>", 2)
 }
 // A process started from its executable is known to Launch Services only a
@@ -755,8 +755,8 @@ if args[1] == "open" {
     // first (the recovery list of a seeded unsaved copy, the first-run guide)
     // is answered as a person would, "Decide later" and "Skip". The shell
     // also reopens the tabs it had, and may show Home in front of the
-    // document's tab (G6 run 47134060270): the tab is clicked. A session
-    // that does not bring the document back leaves Home's Recent row to click.
+    // document's tab (G6 run 47134060270): the tab is clicked. With no
+    // document's tab, the document's row in Home's Recent list is clicked.
     let docText = args[3], docName = args[4]
     var skippedWelcome = false, handledRecovery = false, nextRowClick = 0.0
     let started = ProcessInfo.processInfo.systemUptime
@@ -773,11 +773,17 @@ if args[1] == "open" {
         }
         if frontEditor(docText) != nil { return true }
         let now = ProcessInfo.processInfo.systemUptime
-        if documentTab() == nil, now - started >= 20, now >= nextRowClick,
+        if documentTab() == nil, now - started >= 10, now >= nextRowClick,
            let row = find(roots, ["AXStaticText"], { node, _ in attribute(node, "AXValue") as? String == docName }) {
             _ = click(row); nextRowClick = now + 5
         }
         return false
+    }
+} else if args[1] == "close-tabs" {
+    // Every document's tab closed, so that the next start comes up on Home
+    until(30, "no document's tab left open") {
+        guard let close = closeTabButton() else { return true }
+        press(close, "Close tab"); Thread.sleep(forTimeInterval: 1); return false
     }
 } else if args[1] == "type" {
     let docText = args[3], marker = args[4]
@@ -908,6 +914,11 @@ mac_ui_open() {
   build_mac_ui_driver || return $?
   run_bounded "native WKWebView document open" "${MAC_UI_OPEN_TIMEOUT:-240}" \
     "$mac_ui_bin" open "$app_pid" "$doc_text" "$(basename "$1")" || return $?
+}
+mac_ui_close_tabs() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView tab close" "${MAC_UI_OPEN_TIMEOUT:-240}" \
+    "$mac_ui_bin" close-tabs "$app_pid" - - || return $?
 }
 # $1 typed into the open document's editor, key by key
 mac_ui_type() {
@@ -1536,6 +1547,10 @@ update_path() {
       result "FAILED: [$mode] the $from_version app did not open the document into its recent list"
       exit 1
     fi
+    # Its tab is closed before it stops: 0.13.0 restoring a session with the
+    # document in it opens no update card ("no parent window 1", G6 runs
+    # 47141940504 and 47146292569). The document is opened again from Home.
+    mac_ui_close_tabs || { diagnose "$mode-origin-close"; result "FAILED: [$mode] the document's tab could not be closed"; exit 1; }
     stop_app "$mode-opened"
     run_bounded "G6 localStorage seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed-native-ls --profile "$ud" --out "$ls_file" >/dev/null
     ensure_g6_keychain_pw
@@ -1565,10 +1580,9 @@ update_path() {
   # list is answered; a person answers "Decide later" (launch-list.mjs, or
   # the native UI driver for a Tauri origin).
   if [ "$origin" = tauri ]; then
-    # Started as a person starts it, without the document: it comes back in
-    # the restored session. Given the path while it restores the session,
-    # 0.13.0 loses its main window and opens no update card ("no parent
-    # window 1", G6 run 47141940504).
+    # Started as a person starts it, without the document, which is then
+    # opened from Home's Recent list: given the path at start, 0.13.0 opens
+    # no update card either (G6 run 47141940504).
     start_candidate_app
     mac_ui_open "$doc" || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   else
