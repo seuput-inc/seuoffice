@@ -14,7 +14,14 @@ function press(type: 'pointerdown' | 'pointerup', pointerType: string, at: Eleme
 }
 
 /** What a browser reports as the legacy key code of the keys these tests press */
-const KEY_CODES: Record<string, number> = { ArrowDown: 40, PageDown: 34, a: 65, c: 67 }
+const KEY_CODES: Record<string, number> = {
+  ArrowLeft: 37,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  PageDown: 34,
+  a: 65,
+  c: 67,
+}
 
 const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -28,7 +35,13 @@ function studio() {
   field.addEventListener('keydown', (event) => {
     // the studio reads the legacy key code of the key it is handed too
     expect(event.keyCode).toBe(KEY_CODES[event.key] ?? 0)
-    keys.push(`${event.ctrlKey ? 'Ctrl+' : ''}${event.metaKey ? 'Meta+' : ''}${event.key}`)
+    const mods = [
+      event.ctrlKey && 'Ctrl',
+      event.metaKey && 'Meta',
+      event.altKey && 'Alt',
+      event.shiftKey && 'Shift',
+    ]
+    keys.push([...mods.filter(Boolean), event.key].join('+'))
     // the studio's own select all and copy keys take the browser's default
     if (event.ctrlKey || event.metaKey) event.preventDefault()
   })
@@ -117,11 +130,21 @@ describe('the key field of a read-only studio', () => {
       [surface, { key: 'PageDown' }],
       [document.body, { key: 'a', ctrlKey: true }],
       [document.body, { key: 'c', metaKey: true }],
+      // the first key may already carry its modifiers: a selection by word, or to the line end
+      [surface, { key: 'ArrowRight', metaKey: true, shiftKey: true }],
+      [surface, { key: 'ArrowLeft', ctrlKey: true, altKey: true, shiftKey: true }],
     ] as const) {
       const event = key(at, init)
       if (init.key.length === 1) expect(event.defaultPrevented, init.key).toBe(true)
     }
-    expect(keys).toEqual(['ArrowDown', 'PageDown', 'Ctrl+a', 'Meta+c'])
+    expect(keys).toEqual([
+      'ArrowDown',
+      'PageDown',
+      'Ctrl+a',
+      'Meta+c',
+      'Meta+Shift+ArrowRight',
+      'Ctrl+Alt+Shift+ArrowLeft',
+    ])
     expect(pageKeys).toEqual([])
     expect(document.activeElement).toBe(field)
   })
@@ -136,6 +159,26 @@ describe('the key field of a read-only studio', () => {
     key(button, { key: 'ArrowDown' })
     expect(keys).toEqual([])
     expect(pageKeys).toEqual(['x', 'v', 'Backspace', 'ArrowDown'])
+    expect(document.activeElement).not.toBe(field)
+  })
+
+  it('leaves the keys and copies of a field, list or editable block on the page area to it', () => {
+    const { surface, field, keys, pageKeys } = studio()
+    const own = [
+      Object.assign(document.createElement('input'), { className: 'form-edit-input' }),
+      document.createElement('textarea'),
+      document.createElement('select'),
+      document.createElement('div'),
+    ]
+    own[3]!.setAttribute('contenteditable', 'true')
+    surface.append(...own)
+    for (const control of own) {
+      key(control, { key: 'ArrowLeft' })
+      key(control, { key: 'c', ctrlKey: true })
+      control.dispatchEvent(new Event('copy', { bubbles: true }))
+    }
+    expect(keys).toEqual([])
+    expect(pageKeys).toEqual(Array.from({ length: own.length }, () => ['ArrowLeft', 'c']).flat())
     expect(document.activeElement).not.toBe(field)
   })
 
@@ -184,6 +227,10 @@ describe('a reading key', () => {
       { key: 'A', ctrlKey: true, shiftKey: false },
       { key: 'c', metaKey: true },
       { key: 'f', ctrlKey: true },
+      { key: 'ArrowRight', metaKey: true, shiftKey: true },
+      { key: 'End', ctrlKey: true, shiftKey: true },
+      { key: 'ArrowDown', altKey: true },
+      { key: 'PageUp', shiftKey: true },
     ]) {
       expect(read(init), JSON.stringify(init)).toBe(true)
     }
@@ -193,7 +240,7 @@ describe('a reading key', () => {
       { key: 'Delete' },
       { key: 'v', ctrlKey: true },
       { key: 'x', metaKey: true },
-      { key: 'ArrowDown', altKey: true },
+      { key: 'c', altKey: true, ctrlKey: true },
     ]) {
       expect(read(init), JSON.stringify(init)).toBe(false)
     }

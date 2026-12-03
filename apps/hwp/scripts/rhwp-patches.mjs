@@ -166,6 +166,12 @@
  *   and copy work by mouse, by keyboard alone and by a hardware keyboard after a tap
  *   (studio-plugin/read-only.mjs readOnlyInput).
  *
+ * studio-read-only-forms
+ *   A press on a form object (edit box, combo box, check box, radio button, push button) puts a
+ *   text field over it or changes its value, outside the command and operation gates. The text
+ *   field took focus and brought up a phone's keyboard. A read-only studio does nothing on such a
+ *   press: the form objects show their values and stay as they are.
+ *
  * studio-read-only-pointer
  *   Two things the pointer starts are neither a command nor an edit operation, so the gates above
  *   let them through: a double click on a header or footer puts the editor in the mode that edits
@@ -1688,6 +1694,17 @@ const PATCHES = {
       },
     ],
   },
+  'studio-read-only-forms': {
+    file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler\.ts$/,
+    find: [
+      '  handleFormObjectClick(formHit: FormObjectHitResult, pageIdx: number, _zoom: number): void {',
+      '    if (!formHit.found',
+    ].join('\n'),
+    replace: [
+      '  handleFormObjectClick(formHit: FormObjectHitResult, pageIdx: number, _zoom: number): void {',
+      '    if (STUDIO_READ_ONLY || !formHit.found',
+    ].join('\n'),
+  },
   'studio-read-only-pointer': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]engine[\\/]input-handler-mouse\.ts$/,
     edits: [
@@ -1891,6 +1908,7 @@ export const STUDIO_PATCHES = /** @type {const} */ ([
   'studio-ai-run-lock',
   'studio-read-only-document',
   'studio-read-only-input',
+  'studio-read-only-forms',
   'studio-read-only-pointer',
   'studio-collab-connect',
   'studio-collab-document',

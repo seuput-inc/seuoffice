@@ -75,7 +75,10 @@ export function isStudioReadCall(key) {
   return READING_CALL.test(key)
 }
 
-/** Keys a reader moves and selects with, which the studio reads off its hidden field. */
+/**
+ * Keys a reader moves and selects with, which the studio reads off its hidden field, with any
+ * modifier: Shift extends the selection, Ctrl, Cmd or Alt move by word, line or document.
+ */
 const READING_KEYS = new Set([
   'ArrowUp',
   'ArrowDown',
@@ -86,14 +89,24 @@ const READING_KEYS = new Set([
   'PageUp',
   'PageDown',
 ])
-/** With Ctrl or Cmd: select all, copy, find. */
+/** With Ctrl or Cmd alone: select all, copy, find. */
 const READING_CHORDS = new Set(['a', 'c', 'f'])
 
 /** Whether a key press only reads the document: nothing a read-only studio refuses. */
 export function readingKey(event) {
-  if (event.altKey || event.isComposing) return false
-  if (event.ctrlKey || event.metaKey) return READING_CHORDS.has(event.key.toLowerCase())
-  return READING_KEYS.has(event.key)
+  if (event.isComposing) return false
+  if (READING_KEYS.has(event.key)) return true
+  if (event.altKey) return false
+  return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(event.key.toLowerCase())
+}
+
+/** A control that takes its own keys: a field, a list, or editable content. */
+function ownsKeys(target, win) {
+  return (
+    target instanceof win.HTMLElement &&
+    (target.isContentEditable ||
+      target.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))
+  )
 }
 
 /**
@@ -143,14 +156,17 @@ export function readOnlyInput(input, win, surface) {
   win.addEventListener('pointerup', endPress, true)
   win.addEventListener('pointercancel', endPress, true)
 
+  // a field, list or editable block the studio puts on the page keeps its keys and copies
   const onPage = (target) =>
-    target === doc.body ||
-    target === doc.documentElement ||
-    (target instanceof win.Node && surface.contains(target))
+    target !== input &&
+    !ownsKeys(target, win) &&
+    (target === doc.body ||
+      target === doc.documentElement ||
+      (target instanceof win.Node && surface.contains(target)))
   win.addEventListener(
     'keydown',
     (event) => {
-      if (event.target === input || !onPage(event.target) || !readingKey(event)) return
+      if (!onPage(event.target) || !readingKey(event)) return
       focus()
       const handed = new win.KeyboardEvent('keydown', {
         key: event.key,
@@ -175,7 +191,7 @@ export function readOnlyInput(input, win, surface) {
   win.addEventListener(
     'copy',
     (event) => {
-      if (event.target === input || !onPage(event.target) || !event.clipboardData) return
+      if (!onPage(event.target) || !event.clipboardData) return
       const data = new win.DataTransfer()
       const handed = new win.ClipboardEvent('copy', {
         clipboardData: data,
