@@ -49,10 +49,12 @@ const READING_KEYS = new Set([
 ])
 const READING_CHORDS = new Set(['a', 'c', 'f'])
 
+/** A move with any modifier (Shift extends the selection, Ctrl or Cmd jumps), or select all, copy, find */
 function readingKey(event: KeyboardEvent): boolean {
-  if (event.altKey || event.isComposing) return false
-  if (event.ctrlKey || event.metaKey) return READING_CHORDS.has(event.key.toLowerCase())
-  return READING_KEYS.has(event.key)
+  if (event.isComposing) return false
+  if (READING_KEYS.has(event.key)) return true
+  if (event.altKey) return false
+  return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(event.key.toLowerCase())
 }
 
 /**

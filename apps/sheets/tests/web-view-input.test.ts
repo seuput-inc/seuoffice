@@ -25,7 +25,13 @@ function univerEditor(id?: string): HTMLDivElement {
 }
 
 /** What a browser reports as the legacy key code of the keys these tests press */
-const KEY_CODES: Record<string, number> = { ArrowDown: 40, PageDown: 34, a: 65, c: 67 }
+const KEY_CODES: Record<string, number> = {
+  ArrowRight: 39,
+  ArrowDown: 40,
+  PageDown: 34,
+  a: 65,
+  c: 67,
+}
 
 const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -68,7 +74,8 @@ describe('view mode', () => {
     // Univer reads a key aimed at its own element, by the legacy key code
     const handed: string[] = []
     cell.addEventListener('keydown', (event) => {
-      handed.push(`${event.key}:${event.keyCode}`)
+      const mods = [event.ctrlKey && 'Ctrl', event.metaKey && 'Meta', event.shiftKey && 'Shift']
+      handed.push(`${[...mods.filter(Boolean), event.key].join('+')}:${event.keyCode}`)
       event.preventDefault()
     })
     const press = (init: KeyboardEventInit): KeyboardEvent => {
@@ -83,16 +90,20 @@ describe('view mode', () => {
       { key: 'PageDown' },
       { key: 'a', ctrlKey: true },
       { key: 'c', metaKey: true },
+      // the first key may already carry its modifiers: a selection to the edge of the data
+      { key: 'ArrowRight', ctrlKey: true, shiftKey: true },
     ]) {
       expect(press(init).defaultPrevented, init.key).toBe(true)
       expect(document.activeElement, init.key).toBe(cell)
     }
-    expect(handed).toEqual(['ArrowDown:40', 'PageDown:34', 'a:65', 'c:67'])
-    for (const init of [
-      { key: 'x' },
-      { key: 'v', ctrlKey: true },
-      { key: 'ArrowDown', altKey: true },
-    ]) {
+    expect(handed).toEqual([
+      'ArrowDown:40',
+      'PageDown:34',
+      'Ctrl+a:65',
+      'Meta+c:67',
+      'Ctrl+Shift+ArrowRight:39',
+    ])
+    for (const init of [{ key: 'x' }, { key: 'v', ctrlKey: true }, { key: 'c', altKey: true }]) {
       press(init)
       expect(document.activeElement, init.key).toBe(document.body)
     }
