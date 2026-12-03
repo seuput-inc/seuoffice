@@ -1124,11 +1124,6 @@ function ReadDpapiKeyHex([string]$profilePath) {
   $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
   return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
 }
-# The key the shell seals the AI key with, made the way it makes it when the
-# profile has none yet (crates/shell-ipc/a/src/secrets/platform.rs): 32 random
-# bytes protected for the current user, "DPAPI" in front, base64 in Local State
-# at os_crypt.encrypted_key, other keys kept. A Tauri origin makes it only when
-# it first seals or opens a key, so a profile it ran in may have none.
 # Local State with os_crypt.encrypted_key set to `encryptedKey`, every other
 # field kept, those inside os_crypt too
 function LocalStateWithKey($state, [string]$encryptedKey) {
@@ -1141,6 +1136,11 @@ function LocalStateWithKey($state, [string]$encryptedKey) {
   $state.os_crypt | Add-Member -NotePropertyName encrypted_key -NotePropertyValue $encryptedKey -Force
   return $state
 }
+# The key the shell seals the AI key with, made the way it makes it when the
+# profile has none yet (crates/shell-ipc/a/src/secrets/platform.rs): 32 random
+# bytes protected for the current user, "DPAPI" in front, base64 in Local State
+# at os_crypt.encrypted_key, other keys kept. A Tauri origin makes it only when
+# it first seals or opens a key, so a profile it ran in may have none.
 function EnsureDpapiKeyHex([string]$profilePath) {
   $hex = ReadDpapiKeyHex $profilePath
   if ($hex) { return $hex }
