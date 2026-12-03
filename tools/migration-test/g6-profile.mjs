@@ -218,14 +218,20 @@ function readImportCache(cachePath) {
   const refuse = (why) => {
     throw Error(`${cachePath} is not a version 1 import cache: ${why}`)
   }
+  // serde_json's as_u64 takes the integer token 1 only, not 1.0 or 1e0:
+  // the raw token of each `version` field, by the object that holds it
+  const versionTokens = new Map()
   let cache
   try {
-    cache = JSON.parse(readFileSync(cachePath, 'utf8'))
+    cache = JSON.parse(readFileSync(cachePath, 'utf8'), function (key, value, context) {
+      if (key === 'version') versionTokens.set(this, context?.source)
+      return value
+    })
   } catch (err) {
     refuse(err.message)
   }
   if (!cache || typeof cache !== 'object' || Array.isArray(cache)) refuse('not an object')
-  if (cache.version !== 1) refuse('an unknown version')
+  if (versionTokens.get(cache) !== '1') refuse('an unknown version')
   const { origins } = cache
   if (!origins || typeof origins !== 'object' || Array.isArray(origins)) refuse('no origins')
   for (const [origin, entries] of Object.entries(origins)) {
@@ -350,6 +356,11 @@ export function sessionDropsDoc({ profileDir, doc }) {
     typeof record !== 'object' ||
     Array.isArray(record) ||
     record.version !== 1 ||
+    // what parse_session_record requires besides the tabs
+    typeof record.cleanExit !== 'boolean' ||
+    typeof record.startedAt !== 'number' ||
+    !Number.isFinite(record.startedAt) ||
+    typeof record.restoreRun !== 'boolean' ||
     !Array.isArray(record.tabs) ||
     record.tabs.some((tab) => !tab || typeof tab !== 'object' || Array.isArray(tab))
   ) {

@@ -2065,9 +2065,9 @@ $here = $env:G6_HERE
 $record = Join-Path $ud 'session-record.json'
 # the shell writes the record for an empty session too: none says nothing
 $result = [ordered]@{ absent = (SessionDropsDoc 'migration-test.docx') }
-Set-Content -LiteralPath $record -Value '{"version":1,"tabs":[{"kind":"docs","title":"x","filePath":"C:\\out\\MIGRATION-TEST.docx"}]}'
+Set-Content -LiteralPath $record -Value '{"version":1,"cleanExit":false,"startedAt":1764800000000,"restoreRun":false,"tabs":[{"kind":"docs","title":"x","filePath":"C:\\out\\MIGRATION-TEST.docx"}]}'
 $result.held = (SessionDropsDoc 'migration-test.docx')
-Set-Content -LiteralPath $record -Value '{"version":1,"tabs":[{"kind":"docs","title":"migration-test.docx"}]}'
+Set-Content -LiteralPath $record -Value '{"version":1,"cleanExit":false,"startedAt":1764800000000,"restoreRun":false,"tabs":[{"kind":"docs","title":"migration-test.docx"}]}'
 $result.closed = (SessionDropsDoc 'migration-test.docx')
 Set-Content -LiteralPath $record -Value '{"version":1,"tabs":['
 $result.damaged = (SessionDropsDoc 'migration-test.docx')
