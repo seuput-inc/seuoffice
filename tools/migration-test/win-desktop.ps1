@@ -1308,15 +1308,29 @@ function UiTriggerUpdate($process, [string]$targetVersion) {
     $menu = UiControl $process @('Menu', '메뉴') $button
     if ($menu) { return @{ menu = $menu } }
   }
-  if ($first.menu) {
-    UiPress $first.menu
+  $checkFromMenu = {
+    param($menu)
+    UiPress $menu
     $check = UiWaitFor 'Check for Updates menu item' 30 -process $process -read {
       UiControl $process @('Check for Updates…', '업데이트 확인…') ([System.Windows.Automation.ControlType]::MenuItem)
     }
     UiPress $check
   }
+  if ($first.menu) { & $checkFromMenu $first.menu }
+  # The update window comes up over Home only. A Tauri release reopens the
+  # tabs it had a moment after it starts, and a document's tab in front of
+  # Home hid the update the check had found (G6 run 47141940504). That tab is
+  # closed and the check asked for again from Home's menu.
+  $state = @{ recheck = $false }
   $download = UiWaitFor "update dialog offering v$targetVersion" 120 -process $process -read {
-    UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
+    $offer = UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
+    if ($offer) { return $offer }
+    $close = UiControl $process @('Close tab', '탭 닫기') $button
+    if ($close) { UiPress $close; $state.recheck = $true; return $null }
+    if ($state.recheck) {
+      $menu = UiControl $process @('Menu', '메뉴') $button
+      if ($menu) { & $checkFromMenu $menu; $state.recheck = $false }
+    }
   }
   UiPress $download
   $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 -process $process -read {

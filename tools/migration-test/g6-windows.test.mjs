@@ -1795,7 +1795,7 @@ $result | ConvertTo-Json -Compress -Depth 4
 )
 
 test(
-  'the second update dismisses a start prompt and takes the update window the app opened itself, or else asks through the menu (run 46563961309)',
+  'an update through the app dismisses a start prompt, takes the update window the app opened itself or else asks through the menu, and closes a reopened tab that hides it (runs 46563961309, 47141940504)',
   needsPwsh,
   () => {
     const out = runPs(
@@ -1819,10 +1819,13 @@ function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$
     if ($script:shown -contains $name) { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = $name } } }
   }
 }
+# "<name>#<n>" says what the n-th press of a control brings up, when that differs
 function UiPress($control) {
   $name = $control.Current.Name
   $script:pressed.Add($name)
-  $script:shown = @($script:shown | Where-Object { $_ -ne $name }) + @($script:opens[$name])
+  $key = "$name#$(@($script:pressed | Where-Object { $_ -eq $name }).Count)"
+  if (-not $script:opens.ContainsKey($key)) { $key = $name }
+  $script:shown = @($script:shown | Where-Object { $_ -ne $name }) + @($script:opens[$key])
 }
 $offer = @('Software Update', 'v0.13.1', 'Update Now')
 $result = [ordered]@{}
@@ -1830,6 +1833,9 @@ $cases = [ordered]@{
   # the app's own check opened the window while the first-run guide was up
   appOffered = @{ shown = @('Skip', 'Menu'); opens = @{ Skip = $offer; 'Update Now' = @('Restart & Install') } }
   menu = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…' = $offer; 'Update Now' = @('Restart & Install') } }
+  # a reopened document's tab came in front of Home after the check and hid
+  # its window (run 47141940504)
+  reopenedTab = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…#1' = @('Close tab'); 'Close tab' = @('Menu'); 'Check for Updates…#2' = $offer; 'Update Now' = @('Restart & Install') } }
 }
 foreach ($name in $cases.Keys) {
   $script:shown = $cases[$name].shown
@@ -1848,6 +1854,18 @@ $result | ConvertTo-Json -Compress -Depth 4
     assert.deepEqual(out.menu, {
       outcome: 'ok',
       pressed: ['Menu', 'Check for Updates…', 'Update Now', 'Restart & Install'],
+    })
+    assert.deepEqual(out.reopenedTab, {
+      outcome: 'ok',
+      pressed: [
+        'Menu',
+        'Check for Updates…',
+        'Close tab',
+        'Menu',
+        'Check for Updates…',
+        'Update Now',
+        'Restart & Install',
+      ],
     })
   },
 )
