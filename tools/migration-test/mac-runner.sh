@@ -1498,6 +1498,9 @@ origin_editor() {
 origin_update() {
   if [ "$origin" = tauri ]; then mac_ui_update "$1" "$to_version"; else probe update --version "$to_version"; fi
 }
+# the shell's session record no longer lists the document, so its next start
+# does not reopen it (g6-profile.mjs session-drops)
+session_drops() { node "$here/g6-profile.mjs" session-drops --profile "$ud" --doc "$1" 2>"$out/session-drops.txt"; }
 # what the app does with a document that has unsaved changes when Restart & Install quits it
 # $1 the document, $2 the text typed into it, $3 the installed version
 # Tauri releases whose macOS app offers the update only once in a run that
@@ -1508,9 +1511,6 @@ origin_update() {
 # Restart & Install, so after Cancel nothing offers the update again in that
 # run (G6 runs 47156524773, 47166278433 and 47169629755). Listed by version so
 # that a release without the defect keeps the single-run check.
-# the shell's session record no longer lists the document, so its next start
-# does not reopen it (g6-profile.mjs session-drops)
-session_drops() { node "$here/g6-profile.mjs" session-drops --profile "$ud" --doc "$1" 2>"$out/session-drops.txt"; }
 origin_offers_once() { case "$1" in 0.13.0) return 0 ;; *) return 1 ;; esac; }
 # For such an origin: after the Cancel round the app is quit without saving,
 # as a person does, and started again; the offer is taken on Home, the
