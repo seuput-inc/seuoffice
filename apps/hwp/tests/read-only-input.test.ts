@@ -42,8 +42,8 @@ function studio() {
       event.shiftKey && 'Shift',
     ]
     keys.push([...mods.filter(Boolean), event.key].join('+'))
-    // the studio's own select all and copy keys take the browser's default
-    if (event.ctrlKey || event.metaKey) event.preventDefault()
+    // the studio selects all itself, and leaves a copy key to the browser's copy
+    if ((event.ctrlKey || event.metaKey) && event.key === 'a') event.preventDefault()
   })
   field.addEventListener('copy', (event) => {
     event.clipboardData?.setData('text/plain', 'the selected text')
@@ -53,8 +53,15 @@ function studio() {
   document.addEventListener('keydown', (event) => {
     if (event.target !== field) pageKeys.push(event.key)
   })
+  // the copy command the browser runs for a page: a copy event aimed at the focused element
+  const commands: string[] = []
+  document.execCommand = (command: string) => {
+    commands.push(command)
+    document.activeElement?.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }))
+    return true
+  }
   readOnlyInput(field, window, surface)
-  return { surface, field, keys, pageKeys }
+  return { surface, field, keys, pageKeys, commands }
 }
 
 function key(at: Element, init: KeyboardEventInit): KeyboardEvent {
@@ -124,7 +131,7 @@ describe('the key field of a read-only studio', () => {
   })
 
   it('hands the reading keys pressed at the page to itself, once, and takes focus for them', () => {
-    const { surface, field, keys, pageKeys } = studio()
+    const { surface, field, keys, pageKeys, commands } = studio()
     for (const [at, init] of [
       [document.body, { key: 'ArrowDown' }],
       [surface, { key: 'PageDown' }],
@@ -147,6 +154,26 @@ describe('the key field of a read-only studio', () => {
     ])
     expect(pageKeys).toEqual([])
     expect(document.activeElement).toBe(field)
+    expect(commands).toEqual(['copy'])
+  })
+
+  it('copies once on a copy key the studio leaves alone, and not when it copies itself', () => {
+    const { surface, field, commands } = studio()
+    const copies: Event[] = []
+    field.addEventListener('copy', (event) => copies.push(event))
+    // focused by a click, the field takes the keys itself
+    press('pointerdown', 'mouse', surface)
+    field.focus()
+    // on some engines the browser starts no copy for a field that takes no text
+    const leftAlone = key(field, { key: 'c', ctrlKey: true })
+    expect(leftAlone.defaultPrevented).toBe(true)
+    expect(commands).toEqual(['copy'])
+    expect(copies).toHaveLength(1)
+    // a copy the studio makes itself (a selected picture or table) is not made a second time
+    field.addEventListener('keydown', (event) => event.preventDefault(), { once: true })
+    key(field, { key: 'c', metaKey: true })
+    key(field, { key: 'c', ctrlKey: true, altKey: true })
+    expect(commands).toEqual(['copy'])
   })
 
   it('leaves alone the keys that edit, and the keys of the controls around the page', () => {
@@ -163,7 +190,7 @@ describe('the key field of a read-only studio', () => {
   })
 
   it('leaves the keys and copies of a field, list or editable block on the page area to it', () => {
-    const { surface, field, keys, pageKeys } = studio()
+    const { surface, field, keys, pageKeys, commands } = studio()
     const own = [
       Object.assign(document.createElement('input'), { className: 'form-edit-input' }),
       document.createElement('textarea'),
@@ -180,6 +207,7 @@ describe('the key field of a read-only studio', () => {
     expect(keys).toEqual([])
     expect(pageKeys).toEqual(Array.from({ length: own.length }, () => ['ArrowLeft', 'c']).flat())
     expect(document.activeElement).not.toBe(field)
+    expect(commands).toEqual([])
   })
 
   it('puts on the clipboard what it copies when a copy is aimed at the page', () => {
