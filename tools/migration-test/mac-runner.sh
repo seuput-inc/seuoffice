@@ -543,7 +543,7 @@ func stop(_ reason: String, _ code: Int32 = 1) -> Never {
     exit(code)
 }
 let args = CommandLine.arguments
-guard args.count == 5, ["check", "update", "open", "type", "editor", "close-tabs"].contains(args[1]), let pid = Int32(args[2]) else {
+guard args.count == 5, ["check", "update", "open", "type", "editor", "close-tabs", "offer"].contains(args[1]), let pid = Int32(args[2]) else {
     stop("usage: mac-ui check|update|open|type|editor <pid> <arg3> <arg4>", 2)
 }
 // A process started from its executable is known to Launch Services only a
@@ -790,6 +790,33 @@ if args[1] == "open" {
         }
         return false
     }
+} else if args[1] == "offer" {
+    // 0.13.0 makes its update card once, over the window's front tab, and
+    // makes none while a document's tab is in front ("no parent window 1",
+    // G6 run 47156524773). With Home in front the card is waited for (the
+    // app's own check runs 15 s after start; the Help menu asks after 30 s)
+    // and put off, so that a later offer shows the card it made.
+    let current = "v" + args[3], offered = "v" + args[4]
+    let started = ProcessInfo.processInfo.systemUptime
+    var asked = false, skippedWelcome = false, handledRecovery = false
+    until(120, "the update card offering \(offered) over Home") {
+        let roots = windows()
+        if !handledRecovery,
+           let recovery = named(roots, ["AXGroup", "AXSheet", "AXDialog"], ["Documents with unsaved content", "저장하지 않은 내용이 남아 있는 문서"]),
+           let later = named([recovery], button, ["Decide later", "나중에 정하기"]) {
+            press(later, "Decide later on recovery"); handledRecovery = true; return false
+        }
+        if !skippedWelcome, named(roots, text, ["Welcome to SeuOffice", "SeuOffice에 오신 것을 환영합니다"]) != nil,
+           let skip = named(roots, button, ["Skip", "건너뛰기"]) {
+            press(skip, "Skip onboarding"); skippedWelcome = true; return false
+        }
+        if let card = updateCard(), named([card], text, [current]) != nil, named([card], text, [offered]) != nil,
+           let later = named([card], button, ["Minimize", "최소화"]) {
+            press(later, "Minimize update"); return true
+        }
+        if !asked, ProcessInfo.processInfo.systemUptime - started >= 30 { checkMenu(); asked = true }
+        return false
+    }
 } else if args[1] == "close-tabs" {
     // Every document's tab closed, so that the next start comes up on Home
     until(30, "no document's tab left open") {
@@ -930,6 +957,12 @@ mac_ui_open() {
   build_mac_ui_driver || return $?
   run_bounded "native WKWebView document open" "${MAC_UI_OPEN_TIMEOUT:-240}" \
     "$mac_ui_bin" open "$app_pid" "$doc_text" "$(basename "$1")" || return $?
+}
+# the origin's update card made over Home and put off ($1 installed, $2 offered)
+mac_ui_offer() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView update offer" "${MAC_UI_OPEN_TIMEOUT:-240}" \
+    "$mac_ui_bin" offer "$app_pid" "$1" "$2" || return $?
 }
 mac_ui_close_tabs() {
   build_mac_ui_driver || return $?
@@ -1600,6 +1633,7 @@ update_path() {
     # opened from Home's Recent list: given the path at start, 0.13.0 opens
     # no update card either (G6 run 47141940504).
     start_candidate_app
+    mac_ui_offer "$from_version" "$to_version" || { diagnose "$mode-origin-offer"; result "FAILED: [$mode] the $from_version app did not offer $to_version over Home"; exit 1; }
     mac_ui_open "$doc" || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   else
     start_app "$doc"
