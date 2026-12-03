@@ -679,6 +679,22 @@ func textOf(_ node: AXUIElement) -> String {
 func editor(_ docText: String) -> AXUIElement? {
     find(windows(), ["AXTextArea"]) { node, _ in textOf(node).contains(docText) }
 }
+// A click at the middle of the node, as a person makes it: WebKit exposes the
+// shell's tab as a group with the document's name, which takes no AXPress
+func click(_ node: AXUIElement) -> Bool {
+    guard let position = attribute(node, "AXPosition"), let extent = attribute(node, "AXSize"),
+          CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(extent) == AXValueGetTypeID() else { return false }
+    var origin = CGPoint.zero, size = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(extent as! AXValue, .cgSize, &size), size.width > 0, size.height > 0 else { return false }
+    let at = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+    _ = app.activate()
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: at, mouseButton: .left) else { return false }
+        event.post(tap: .cghidEventTap)
+    }
+    return true
+}
 // Types the text at the end of the editor, key by key as a person does
 func typeInto(_ node: AXUIElement, _ text: String) {
     _ = app.activate()
@@ -711,9 +727,11 @@ until(60, "installed WKWebView accessible renderer", code: 3) {
 if args[1] == "open" {
     // The document given at launch, open in its editor: what the app shows
     // first (the recovery list of a seeded unsaved copy, the first-run guide)
-    // is answered as a person would, "Decide later" and "Skip"
-    let docText = args[3]
-    var skippedWelcome = false, handledRecovery = false
+    // is answered as a person would, "Decide later" and "Skip". The shell
+    // also reopens the tabs it had, and may show Home in front of the
+    // document's tab (G6 run 47134060270): the tab is clicked.
+    let docText = args[3], docName = args[4]
+    var skippedWelcome = false, handledRecovery = false, nextTabClick = 0.0
     until(120, "the document holding \(docText) open in its editor") {
         let roots = windows()
         if !handledRecovery,
@@ -725,7 +743,13 @@ if args[1] == "open" {
            let skip = named(roots, button, ["Skip", "건너뛰기"]) {
             press(skip, "Skip onboarding"); skippedWelcome = true; return false
         }
-        return editor(docText) != nil
+        if editor(docText) != nil { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextTabClick,
+           let tab = find(roots, ["AXStaticText"], { node, _ in attribute(node, "AXValue") as? String == docName }) {
+            _ = click(tab); nextTabClick = now + 3
+        }
+        return false
     }
 } else if args[1] == "type" {
     let docText = args[3], marker = args[4]
@@ -847,11 +871,11 @@ doc_text=넘어가기
 origin_shell() {
   if [ -d "$app/Contents/Frameworks/Electron Framework.framework" ]; then echo electron; else echo tauri; fi
 }
-# the document given at launch, open in its editor (start prompts answered)
+# $1 the document given at launch, open in its editor (start prompts answered)
 mac_ui_open() {
   build_mac_ui_driver || return $?
   run_bounded "native WKWebView document open" "${MAC_UI_OPEN_TIMEOUT:-240}" \
-    "$mac_ui_bin" open "$app_pid" "$doc_text" - || return $?
+    "$mac_ui_bin" open "$app_pid" "$doc_text" "$(basename "$1")" || return $?
 }
 # $1 typed into the open document's editor, key by key
 mac_ui_type() {
@@ -1475,7 +1499,7 @@ update_path() {
     # the app reads as the candidate does.
     ensure_g6_keychain_pw
     start_candidate_app "$doc"
-    if ! mac_ui_open || ! wait_until 30 recent_has "$doc"; then
+    if ! mac_ui_open "$doc" || ! wait_until 30 recent_has "$doc"; then
       diagnose "$mode-origin-open"
       result "FAILED: [$mode] the $from_version app did not open the document into its recent list"
       exit 1
@@ -1510,7 +1534,7 @@ update_path() {
   # the native UI driver for a Tauri origin).
   if [ "$origin" = tauri ]; then
     start_candidate_app "$doc"
-    mac_ui_open || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
+    mac_ui_open "$doc" || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   else
     start_app "$doc"
     if ! run_bounded "old app launch list" "${LAUNCH_LIST_TIMEOUT:-120}" \
