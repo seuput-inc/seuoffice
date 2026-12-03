@@ -780,12 +780,13 @@ if args[1] == "open" {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if documentTab() == nil, now - started >= 10, now >= nextRowClick,
-           let row = find(roots, ["AXStaticText"], { node, _ in attribute(node, "AXValue") as? String == docName }) {
-            // Home lists Recent below Quick start, out of a small window's
-            // view (G6 run 47152034146): the row is scrolled in first
-            _ = AXUIElementPerformAction(row, "AXScrollToVisible" as CFString)
+           let recent = row(roots, ["Select " + docName + " ", docName + " 선택 "]) {
+            // The Recent row is a button named after the document; Home lists
+            // Recent below Quick start, out of a small window's view (G6 run
+            // 47152034146), so it is scrolled in and clicked as a person does
+            _ = AXUIElementPerformAction(recent, "AXScrollToVisible" as CFString)
             Thread.sleep(forTimeInterval: 0.5)
-            _ = click(row); nextRowClick = now + 5
+            _ = click(recent); nextRowClick = now + 5
         }
         return false
     }
