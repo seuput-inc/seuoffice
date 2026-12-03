@@ -161,8 +161,10 @@
  *   The studio reads keys from a hidden text field (an editable block on iOS) and focuses it on
  *   opening a document and on nearly every press in the page. On a phone that brings up the
  *   keyboard in a document nobody can type into. A read-only studio makes the plain field, which
- *   takes no text and asks for no keyboard, and focuses it after a mouse press only
- *   (studio-plugin/read-only.mjs readOnlyInput): the reading keys of a mouse user stay.
+ *   takes no text and asks for no keyboard. The studio's own calls focus it only during a mouse
+ *   press, and a reading key or a copy aimed at the page hands focus to it, so moving, select all
+ *   and copy work by mouse, by keyboard alone and by a hardware keyboard after a tap
+ *   (studio-plugin/read-only.mjs readOnlyInput).
  *
  * studio-read-only-pointer
  *   Two things the pointer starts are neither a command nor an edit operation, so the gates above
@@ -1681,7 +1683,7 @@ const PATCHES = {
           "      this.textarea.setAttribute('aria-label', '문서 편집 입력');",
           '      inputHost.appendChild(this.textarea);',
           '    }',
-          '    if (STUDIO_READ_ONLY) readOnlyInput(this.textarea, window);',
+          '    if (STUDIO_READ_ONLY) readOnlyInput(this.textarea, window, container);',
         ].join('\n'),
       },
     ],
