@@ -1177,6 +1177,26 @@ function SessionHoldsDoc([string]$leaf) {
     $json.Dispose()
   }
 }
+# Closes the document's tab as a person does and waits until the session
+# record no longer lists it. A press may be lost while the document is still
+# loading (G6 run 47156524773: the tab stayed), so it is pressed again every
+# 3 s while the tab is there. Stopped before the record drops the tab, the
+# origin reopens the document at its next start, and 0.13.0 restoring a
+# document opens no update window (G6 run 47152034146; "no parent window 1"
+# on macOS).
+function UiCloseDocTabs($process, [string]$leaf) {
+  $button = [System.Windows.Automation.ControlType]::Button
+  $state = @{ polls = 0 }
+  $null = UiWaitFor "the tab of $leaf closed and out of the session record" 60 -process $process -read {
+    $close = UiControl $process @('Close tab', '탭 닫기') $button
+    if ($close) {
+      if ($state.polls % 6 -eq 0) { UiPress $close }
+      $state.polls++
+      return $null
+    }
+    -not (SessionHoldsDoc $leaf)
+  }
+}
 function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read, $process = $null) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   do {
@@ -1588,14 +1608,7 @@ try {
     # nor, on the latest channel, the update window came). The document is
     # closed as a person closes it, so the update starts at Home, as an
     # Electron origin's does.
-    $button = [System.Windows.Automation.ControlType]::Button
-    $closeTab = UiWaitFor "the Close tab control of $docLeaf" 30 -process $originApp -read { UiControl $originApp @('Close tab', '탭 닫기') $button }
-    UiPress $closeTab
-    $null = UiWaitFor 'Home after the document closed' 30 -process $originApp -read { UiControl $originApp @('Menu', '메뉴') $button }
-    # Stopped before the session record dropped the tab, the origin reopened
-    # the document at its next start, and 0.13.0 restoring a document opens
-    # no update window (G6 run 47152034146; "no parent window 1" on macOS).
-    $null = UiWaitFor "the session record without $docLeaf" 30 -process $originApp -read { -not (SessionHoldsDoc $docLeaf) }
+    UiCloseDocTabs $originApp $docLeaf
     StopApp
     & node (Join-Path $here 'g6-profile.mjs') seed-native-ls --profile $ud --out $g6LsFile | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'could not seed the localStorage marker into the Tauri import cache' }

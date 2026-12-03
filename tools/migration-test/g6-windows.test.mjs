@@ -2059,6 +2059,35 @@ $result | ConvertTo-Json -Compress
   },
 )
 
+test(
+  'UiCloseDocTabs presses Close tab until the tab is gone and the session record drops the document (run 47156524773)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['UiWaitFor', 'UiCloseDocTabs'],
+      String.raw`
+Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @'
+namespace System.Windows.Automation {
+  public class ControlType { public static readonly ControlType Button = new ControlType(); }
+}
+'@
+function Start-Sleep {}
+function UiSeen { 'seen' }
+function UiControl($process, [string[]]$names, $type) {
+  if ($script:tabOpen -and $names -contains 'Close tab') { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = 'Close tab' } } }
+}
+# the first press is lost, as on the runner; the record drops the tab a few polls after it closes
+function UiPress($control) { $script:presses++; if ($script:presses -ge 2) { $script:tabOpen = $false } }
+function SessionHoldsDoc([string]$leaf) { if (-not $script:tabOpen) { $script:after++ }; $script:after -lt 3 }
+$script:tabOpen = $true; $script:presses = 0; $script:after = 0
+try { UiCloseDocTabs ([pscustomobject]@{ Id = 1 }) 'migration-test.docx'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+[ordered]@{ outcome = $outcome; presses = $script:presses; tabOpen = $script:tabOpen } | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out, { outcome: 'ok', presses: 2, tabOpen: false })
+  },
+)
+
 test('a Tauri origin is seeded without CDP and updated and checked through its UI', () => {
   const start = winDesktop.indexOf("if ($originShell -eq 'tauri') {")
   const electron = winDesktop.indexOf('} else {', start)
@@ -2072,10 +2101,7 @@ test('a Tauri origin is seeded without CDP and updated and checked through its U
     'StartApp @($doc) -NoCdp',
     'RecentHas $docLeaf',
     // the shell reopens its tabs: the update must start at Home
-    'UiPress $closeTab',
-    "@('Menu', '메뉴')",
-    // a forced stop before the record drops the tab reopens it (run 47152034146)
-    'SessionHoldsDoc $docLeaf',
+    'UiCloseDocTabs $originApp $docLeaf',
     'StopApp',
     'seed-native-ls',
     'EnsureDpapiKeyHex $ud',
