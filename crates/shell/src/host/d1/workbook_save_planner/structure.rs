@@ -2960,6 +2960,11 @@ mod tests {
             // a relationship without its target, or without its id
             r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"/></Relationships>"#,
             r#"<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
+            // the same breakage on elements the read does not collect
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships dup="1" dup="2">"#),
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships><Other a="&bogus;"/>"#),
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships><Other a="<"/>"#),
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships><Other a=1/>"#),
         ] {
             let mut source = package("r", Some(rels));
             let error = replay(

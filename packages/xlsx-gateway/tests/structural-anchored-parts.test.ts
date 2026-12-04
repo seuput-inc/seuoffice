@@ -52,7 +52,11 @@ function rels(quote: '"' | "'", ids: readonly ('rId1' | 'rId2')[] = ['rId1', 'rI
   )
 }
 
-async function workbook(sheet: string, sheetRels: string | null): Promise<Buffer> {
+async function workbook(
+  sheet: string,
+  sheetRels: string | null,
+  drawingPath = DRAWING_PATH,
+): Promise<Buffer> {
   const zip = new JSZip()
   zip.file(
     '[Content_Types].xml',
@@ -82,7 +86,7 @@ async function workbook(sheet: string, sheetRels: string | null): Promise<Buffer
   )
   zip.file(SHEET_PATH, sheet)
   if (sheetRels !== null) zip.file(SHEET_RELS_PATH, sheetRels)
-  zip.file(DRAWING_PATH, DRAWING)
+  zip.file(drawingPath, DRAWING)
   zip.file(TABLE_PATH, TABLE)
   return zip.generateAsync({ type: 'nodebuffer' })
 }
@@ -192,6 +196,11 @@ describe('rows shift the drawings and tables a worksheet anchors', () => {
       // a relationship without its target, or without its id
       whole.replace('Target="../drawings/drawing1.xml" ', ''),
       whole.replace(' Id="rId2"', ''),
+      // the same breakage on elements the read does not collect
+      whole.replace('<Relationships ', '<Relationships dup="1" dup="2" '),
+      whole.replace('</Relationships>', '<Other a="&bogus;"/></Relationships>'),
+      whole.replace('</Relationships>', '<Other a="<"/></Relationships>'),
+      whole.replace('</Relationships>', '<Other a=1/></Relationships>'),
     ]) {
       await expect(save(await workbook(sheetXml('"'), broken), INSERT)).rejects.toThrow(
         SHEET_RELS_PATH,
