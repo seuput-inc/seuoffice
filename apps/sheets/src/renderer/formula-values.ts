@@ -259,7 +259,7 @@ export function sourceCellReader(
     } catch {
       return undefined
     }
-    return cell && { formula: cell.formula, value: modelCellValue(cell) }
+    return cell && { formula: cell.formula, value: modelCellValue(cell), isError: cell.isError }
   }
 }
 
@@ -282,9 +282,14 @@ const OTHER_SHEET_REFERENCE =
 const PASSED_ON_DEPTH = 8
 
 /// A cell of the formula's own sheet, as the grid holds it: no formula is a constant
-export type SourceCellReader = (
-  address: string,
-) => { readonly formula?: string | undefined; readonly value: unknown } | undefined
+export type SourceCellReader = (address: string) =>
+  | {
+      readonly formula?: string | undefined
+      readonly value: unknown
+      /// an error constant (`t="e"`), not text spelled like one
+      readonly isError?: boolean | undefined
+    }
+  | undefined
 
 /**
  * The cache a save writes for a formula's live value. The grid's engine types any value spelled
@@ -293,8 +298,8 @@ export type SourceCellReader = (
  * an error only when the formula cannot have produced it as text:
  * - a formula that is nothing but that text is cached as text;
  * - one that passes another cell of its sheet on (`=A1`, `=T(A1)`) takes the kind of that
- *   cell: a constant is text (the grid holds an error constant as its text too), a formula is
- *   followed back the same way;
+ *   cell: an error constant (`t="e"`, flagged on the grid cell) is an error, any other constant
+ *   is text, and a formula is followed back the same way;
  * - one with a string literal, or a source that cannot be read, gets no cache (null) at all,
  *   which the save's forced recalculation on open fills in.
  */
@@ -312,7 +317,7 @@ export function formulaCacheValue(
     const address = (passes[1] ?? passes[2]!).replaceAll('$', '').toUpperCase()
     const cell = depth < PASSED_ON_DEPTH ? source?.(address) : undefined
     if (!cell || cell.value !== live) return null
-    if (cell.formula === undefined) return live
+    if (cell.formula === undefined) return cell.isError === true ? { error: live } : live
     return formulaCacheValue(cell.formula, live, source, depth + 1)
   }
   if (text.includes('"') || OTHER_SHEET_REFERENCE.test(text)) return null

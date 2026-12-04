@@ -5378,3 +5378,46 @@ fn index_step_takes_the_other_sheets_in_turn() {
     assert!(after[0] > before[0], "{before:?} -> {after:?}");
     assert!(after[1] > before[1], "{before:?} -> {after:?}");
 }
+
+/// An error constant (`t="e"`) and text spelled like one (`t="str"`, a shared
+/// string) read as the same text; only the flag tells the renderer which is
+/// the error, so a formula passing either on caches what Excel would.
+#[test]
+fn flags_an_error_constant_apart_from_text_spelled_like_one() {
+    let (_dir, path) = open_fixture(&[
+        (
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="e"><v>#N/A</v></c><c r="B1" t="str"><v>#N/A</v></c><c r="C1" t="inlineStr"><is><t>#N/A</t></is></c></row></sheetData></worksheet>"#,
+        ),
+    ]);
+    let mut sessions = WorkbookSessions::new();
+    let metadata = sessions.open(&path).unwrap();
+    let range = CellRange {
+        start_row: 0,
+        end_row: 0,
+        start_column: 0,
+        end_column: 2,
+    };
+    let result = sessions
+        .read_range(&metadata.session_id, "sheet-1", &range)
+        .unwrap();
+    let flags: Vec<_> = result
+        .cells
+        .iter()
+        .map(|cell| (cell.column, cell.is_error))
+        .collect();
+    assert_eq!(flags, [(0, true), (1, false), (2, false)]);
+
+    // the flag goes on the wire only where it is set
+    let json = serde_json::to_value(&result.cells).unwrap();
+    assert_eq!(json[0]["isError"], serde_json::Value::Bool(true));
+    assert!(json[1].get("isError").is_none());
+}

@@ -932,6 +932,8 @@ const workbookCellRecordSchema = z
     arrayRef: z.string().max(64).optional(),
     styleIndex: z.number().int().nonnegative().optional(),
     rich: z.array(richRunSchema).optional(),
+    /// `t="e"`: the value is an error, not text spelled like one
+    isError: z.literal(true).optional(),
   })
   .strict()
 
