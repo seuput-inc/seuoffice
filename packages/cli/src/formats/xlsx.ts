@@ -13,6 +13,7 @@ import {
 } from '@seuoffice/xlsx-gateway/gateway/csv-import'
 import { blankXlsxBuffer } from '@seuoffice/xlsx-gateway/gateway/csv-import-xlsx'
 import { columnLabel, parseAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
+import { isOoxmlCellError } from '@seuoffice/xlsx-gateway/domain/cell-errors'
 import {
   XLSX_ZIP_LIMITS,
   assembleWithJsZip,
@@ -1367,7 +1368,7 @@ export async function writeWorkbook(
     }
   }
   try {
-    const { values, uncached, unparsed, dependents, batchValues, auditSkipped } =
+    const { values, uncached, unparsed, engineOnly, dependents, batchValues, auditSkipped } =
       await evaluateFormulas(outputPath, formulaCells, renames)
     if (values.length) {
       const second = await save(values)
@@ -1400,19 +1401,32 @@ export async function writeWorkbook(
       !auditSkipped &&
       uncached.length === 0 &&
       unparsed.length === 0 &&
+      engineOnly.length === 0 &&
       dependents.length === 0
     ) {
       return { ...base, cachedValues: true }
     }
-    const skipped = uncached.length + unparsed.length
+    const skipped = uncached.length + unparsed.length + engineOnly.length
     return {
       ...base,
       cachedValues: !auditSkipped && skipped < formulaCells.length && dependents.length === 0,
       ...(uncached.length ? { uncached } : {}),
       ...(unparsed.length ? { unparsed } : {}),
-      ...(uncached.length
+      ...(uncached.length || engineOnly.length
         ? {
-            warning: `${uncached.length} formula(s) use functions the local engine does not evaluate (${list(uncached)}); they have no cached value and recalculate on open`,
+            warning:
+              [
+                ...(uncached.length
+                  ? [
+                      `${uncached.length} formula(s) use functions the local engine does not evaluate (${list(uncached)})`,
+                    ]
+                  : []),
+                ...(engineOnly.length
+                  ? [
+                      `${engineOnly.length} formula(s) the local engine answers only with an error Excel has no code for, such as a circular reference (${list(engineOnly)})`,
+                    ]
+                  : []),
+              ].join('; ') + '; they have no cached value and recalculate on open',
           }
         : {}),
       ...(unparsed.length
@@ -1735,6 +1749,9 @@ interface FormulaEvaluation {
   values: SheetFormulaValues[]
   uncached: string[]
   unparsed: string[]
+  /** `Sheet!A1` of written formulas the engine answered with an error the file format has no
+   * code for (a circular reference's #CIRC!): the save writes no cache for them */
+  engineOnly: string[]
   /** `Sheet!A1` of formula cells whose stale cache the engine could not refresh */
   dependents: string[]
   /** how many of the formulas written in this batch produced a value */
@@ -1750,6 +1767,11 @@ interface FormulaEvaluation {
  * as text would cache `TRUE`/`FALSE` as `t="str"`, which Excel shows
  * left-aligned until it recalculates.
  */
+/** An error only the engine has (#CIRC!): the save keeps no cache of it, so none is claimed */
+function engineOnlyError(cell: RecalcCell): boolean {
+  return cell.isError === true && !isOoxmlCellError(cell.formatted)
+}
+
 function cachedValueFor(cell: RecalcCell): FormulaCachedValue {
   if (cell.isError) return { error: cell.formatted }
   if (cell.boolean !== undefined) return cell.boolean
@@ -1779,6 +1801,7 @@ async function evaluateFormulas(
     const out: SheetFormulaValues[] = []
     const uncached: string[] = []
     const unparsed: string[] = []
+    const engineOnly: string[] = []
     const dependents: string[] = []
     let stale: RecalcCell[] | undefined
     let staleSpillCells: RecalcCell[] | undefined
@@ -1829,6 +1852,10 @@ async function evaluateFormulas(
               unparsed.push(`${sheet}!${toA1Address(cell.row, cell.column)}`)
               return { row: cell.row, column: cell.column, value: null }
             }
+            if (engineOnlyError(cell)) {
+              engineOnly.push(`${sheet}!${toA1Address(cell.row, cell.column)}`)
+              return { row: cell.row, column: cell.column, value: null }
+            }
             return { row: cell.row, column: cell.column, value: cachedValueFor(cell) }
           })
         // the refresh is keyed like the edits, by the file's original sheet name
@@ -1842,7 +1869,7 @@ async function evaluateFormulas(
     // workbook (a date system it does not implement) — while a missing answer
     // after asking for one is a contract violation.
     if (auditSkipped) {
-      return { values: out, uncached, unparsed, dependents, batchValues, auditSkipped }
+      return { values: out, uncached, unparsed, engineOnly, dependents, batchValues, auditSkipped }
     }
     if (stale === undefined) throw new Error('the xlsx engine did not report stale formulas')
     // Every other formula cell the import found stale is a dependent of the
@@ -1851,7 +1878,11 @@ async function evaluateFormulas(
     for (const cell of stale) {
       const sheet = originalName(cell.sheet)
       if (wanted.has(`${sheet} ${cell.row} ${cell.column}`)) continue
-      if (cell.formatted === UNKNOWN_FUNCTION_RESULT || cell.formatted === UNPARSED_RESULT) {
+      if (
+        cell.formatted === UNKNOWN_FUNCTION_RESULT ||
+        cell.formatted === UNPARSED_RESULT ||
+        engineOnlyError(cell)
+      ) {
         dependents.push(`${sheet}!${toA1Address(cell.row, cell.column)}`)
         continue
       }
@@ -1878,7 +1909,7 @@ async function evaluateFormulas(
       if (wanted.has(`${sheet} ${cell.row} ${cell.column}`)) continue
       dependents.push(`${sheet}!${toA1Address(cell.row, cell.column)}`)
     }
-    return { values: out, uncached, unparsed, dependents, batchValues }
+    return { values: out, uncached, unparsed, engineOnly, dependents, batchValues }
   })
 }
 
