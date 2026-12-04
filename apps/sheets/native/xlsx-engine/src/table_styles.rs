@@ -686,6 +686,13 @@ pub(crate) fn read_sheet_tables(
 ) -> Result<Vec<TableInfo>, SidecarError> {
     let mut tables = Vec::new();
     for table_path in visuals::table_part_paths(archive, worksheet_path)? {
+        // A part above the read limit is left out rather than failing the
+        // open; whether its rows may shift is the save's limit to decide.
+        if crate::zip_entry(archive, &table_path)
+            .is_ok_and(|entry| entry.size() > crate::xml_util::MAX_METADATA_PART_BYTES)
+        {
+            continue;
+        }
         let xml = read_zip_string(archive, &table_path)?;
         let mut reader = Reader::from_str(&xml);
         let mut range = None;
