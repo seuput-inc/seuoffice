@@ -1025,6 +1025,50 @@ export function resolveRelTarget(fromPart: string, target: string): string {
   return resolved
 }
 
+/// The entries a relationship target may name, read the way a part name must
+/// be written (OPC part names): a target with a backslash, an empty segment, a
+/// segment ending in a dot, a last segment that is `.` or `..` (a folder, not
+/// a part), a percent-encoded slash, a fragment or query, or whitespace is
+/// refused, as is everything resolveRelTarget refuses. A percent-encoded name
+/// is looked up first as written, then decoded as resolveRelTarget reads it.
+/// Callers that must not take a malformed target for a missing part use this.
+export function resolvePartNameTargets(fromPart: string, target: string): string[] {
+  if (
+    target === '' ||
+    /[\\#?\s]/.test(target) ||
+    [...target].some((char) => char.charCodeAt(0) < 0x20) ||
+    /%2f|%5c/i.test(target)
+  ) {
+    throw new Error('Invalid OPC relationship target.')
+  }
+  const decoded = resolveRelTarget(fromPart, target)
+  // an absolute target starts with one empty segment before its first slash
+  const segments = (target.startsWith('/') ? target.slice(1) : target).split('/')
+  const last = segments.at(-1)
+  if (
+    last === '.' ||
+    last === '..' ||
+    segments.some(
+      (segment) => segment === '' || (segment.endsWith('.') && segment !== '.' && segment !== '..'),
+    )
+  ) {
+    throw new Error('Invalid OPC relationship target.')
+  }
+  const encoded = target.startsWith('/')
+    ? []
+    : fromPart
+        .split('/')
+        .slice(0, -1)
+        .filter((segment) => segment !== '' && segment !== '.')
+  for (const segment of segments) {
+    if (segment === '.') continue
+    if (segment === '..') encoded.pop()
+    else encoded.push(segment)
+  }
+  const written = encoded.join('/')
+  return written === decoded ? [decoded] : [written, decoded]
+}
+
 /// Adds a relationship (creating the rels part when missing); returns its id.
 export async function appendRelationship(
   pkg: MutablePackage,

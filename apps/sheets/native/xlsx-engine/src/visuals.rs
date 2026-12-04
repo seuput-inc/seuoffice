@@ -1897,6 +1897,100 @@ pub fn table_part_paths(
     Ok(paths)
 }
 
+/// The largest part the save reads into memory to rewrite; it mirrors the
+/// save's own limit (`MAX_PATCH_ENTRY_BYTES` of the save planner).
+const MAX_PATCH_ENTRY_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Whether a part the save shifts with this worksheet's rows and columns is
+/// too large to rewrite: the drawing and tables the worksheet references, and
+/// its legacy VML when it holds OLE objects. A relationship the worksheet does
+/// not reference, or whose target is missing, has nothing to shift and does
+/// not count.
+pub(crate) fn anchored_part_too_large(
+    archive: &mut ZipArchive<File>,
+    worksheet_path: &str,
+    worksheet_xml: &str,
+) -> Result<bool, SidecarError> {
+    anchored_part_larger_than(
+        archive,
+        worksheet_path,
+        worksheet_xml,
+        MAX_PATCH_ENTRY_BYTES,
+    )
+}
+
+/// The relationships namespace of the transitional format and of the strict one.
+const RELATIONSHIP_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+];
+
+/// SpreadsheetML in the transitional format and in the strict one.
+const SPREADSHEET_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+];
+
+fn anchored_part_larger_than(
+    archive: &mut ZipArchive<File>,
+    worksheet_path: &str,
+    worksheet_xml: &str,
+    limit: u64,
+) -> Result<bool, SidecarError> {
+    let mut large = Vec::new();
+    for (id, relationship) in read_relationships(archive, worksheet_path)? {
+        let kind = relationship.relationship_type.rsplit('/').next();
+        if !matches!(kind, Some("drawing" | "table" | "vmlDrawing")) {
+            continue;
+        }
+        let Ok(path) = resolve_part_target(worksheet_path, &relationship.target) else {
+            continue;
+        };
+        if crate::zip_entry(archive, &path).is_ok_and(|entry| entry.size() > limit) {
+            large.push(id);
+        }
+    }
+    if large.is_empty() {
+        return Ok(false);
+    }
+    // Only now is the worksheet read whole: the save shifts the parts its
+    // elements reference, each through the prefix its scope binds to the
+    // relationships namespace. One it cannot read is taken as locked.
+    let Ok(document) = parse_document(worksheet_xml, worksheet_path) else {
+        return Ok(true);
+    };
+    // Only SpreadsheetML's own elements count: an extension may reuse the
+    // local names under its own namespace.
+    let spreadsheet = |node: &Node<'_, '_>, local: &str| {
+        node.tag_name().name() == local
+            && node
+                .tag_name()
+                .namespace()
+                .is_some_and(|namespace| SPREADSHEET_NAMESPACES.contains(&namespace))
+    };
+    let ole_objects = document
+        .descendants()
+        .any(|node| spreadsheet(&node, "oleObjects"));
+    Ok(document
+        .descendants()
+        .filter(|node| {
+            spreadsheet(node, "drawing")
+                || spreadsheet(node, "tablePart")
+                || (ole_objects && spreadsheet(node, "legacyDrawing"))
+        })
+        .filter_map(|node| {
+            node.attributes()
+                .find(|attribute| {
+                    attribute.name() == "id"
+                        && attribute
+                            .namespace()
+                            .is_some_and(|namespace| RELATIONSHIP_NAMESPACES.contains(&namespace))
+                })
+                .map(|attribute| attribute.value().to_owned())
+        })
+        .any(|id| large.contains(&id)))
+}
+
 /// Relationship id → hyperlink target for a worksheet part. Internal
 /// (location-only) links carry no relationship and are not included here.
 pub fn hyperlink_targets(
@@ -2241,5 +2335,101 @@ mod worksheet_without_cells_tests {
         let out = trimmed(&xml);
         assert!(out.contains(r#"<legacyDrawing r:id="rId2"/>"#), "{out}");
         assert!(!out.contains("sheetData") && !out.contains("<row"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod anchored_part_size_tests {
+    use super::anchored_part_larger_than;
+    use crate::tests::open_fixture;
+    use std::fs::File;
+    use zip::ZipArchive;
+
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+
+    fn larger_than(rels: &str, sheet: &str, limit: u64) -> bool {
+        let (_dir, path) = open_fixture(&[
+            (SHEET, sheet),
+            ("xl/worksheets/_rels/sheet1.xml.rels", rels),
+            ("xl/drawings/drawing1.xml", "<wsDr>0123456789</wsDr>"),
+            ("xl/drawings/vmlDrawing1.vml", "<xml>0123456789</xml>"),
+        ]);
+        let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        anchored_part_larger_than(&mut archive, SHEET, sheet, limit).unwrap()
+    }
+
+    fn rels(kind: &str, target: &str) -> String {
+        format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/></Relationships>"#
+        )
+    }
+
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn sheet(body: &str) -> String {
+        format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}">{body}</worksheet>"#
+        )
+    }
+
+    #[test]
+    fn a_drawing_over_the_limit_locks_the_structure() {
+        let rels = rels("drawing", "../drawings/drawing1.xml");
+        let sheet = sheet(r#"<drawing r:id="rId1"/>"#);
+        assert!(larger_than(&rels, &sheet, 8));
+        assert!(!larger_than(&rels, &sheet, 1024));
+    }
+
+    #[test]
+    fn a_large_part_the_sheet_does_not_reference_does_not_lock_the_structure() {
+        let rels = rels("drawing", "../drawings/drawing1.xml");
+        assert!(!larger_than(&rels, &sheet(""), 8));
+        // a reference under another id reaches a different relationship
+        assert!(!larger_than(&rels, &sheet(r#"<drawing r:id="rId7"/>"#), 8));
+    }
+
+    #[test]
+    fn a_reference_under_an_inner_binding_counts() {
+        let rels = rels("table", "../drawings/drawing1.xml");
+        let sheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><tableParts count="1" xmlns:q="{REL}"><tablePart q:id="rId1"/></tableParts></worksheet>"#
+        );
+        assert!(larger_than(&rels, &sheet, 8));
+    }
+
+    #[test]
+    fn same_named_elements_of_another_namespace_do_not_lock_the_structure() {
+        let rels = rels("drawing", "../drawings/drawing1.xml");
+        let foreign = sheet(
+            r#"<extLst><ext uri="{00000000-0000-0000-0000-000000000000}" xmlns:x="urn:example:other"><x:drawing r:id="rId1"/><x:tableParts><x:tablePart r:id="rId1"/></x:tableParts></ext></extLst>"#,
+        );
+        assert!(!larger_than(&rels, &foreign, 8));
+        // the strict-format SpreadsheetML namespace is SpreadsheetML too
+        let strict = format!(
+            r#"<worksheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:r="{REL}"><drawing r:id="rId1"/></worksheet>"#
+        );
+        assert!(larger_than(&rels, &strict, 8));
+    }
+
+    #[test]
+    fn legacy_vml_counts_only_with_ole_objects() {
+        let rels = rels("vmlDrawing", "../drawings/vmlDrawing1.vml");
+        assert!(!larger_than(
+            &rels,
+            &sheet(r#"<legacyDrawing r:id="rId1"/>"#),
+            8
+        ));
+        assert!(larger_than(
+            &rels,
+            &sheet(r#"<legacyDrawing r:id="rId1"/><oleObjects/>"#),
+            8
+        ));
+    }
+
+    #[test]
+    fn a_missing_target_does_not_lock_the_structure() {
+        let rels = rels("table", "../tables/table9.xml");
+        let sheet = sheet(r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#);
+        assert!(!larger_than(&rels, &sheet, 0));
     }
 }

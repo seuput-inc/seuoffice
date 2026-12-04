@@ -40,6 +40,7 @@ import {
   type ImageAdd,
   relsPathFor,
   resolveChartPivotSource,
+  resolvePartNameTargets,
   resolveRelTarget,
   type ShapeAdd,
 } from './xlsx-drawing-add'
@@ -75,6 +76,7 @@ import { normalizeOoxmlPartPrefix } from './xlsx-namespace'
 import { resolvedStyleEntries } from './xlsx-style-entries'
 import { escapeRegExp } from './xlsx-sheets'
 import type { SheetAllocation, SheetEditPlan, SheetElement } from './xlsx-sheets'
+import { MalformedXmlError, scopedElements, type ScopedElement } from './xlsx-xml-scan'
 import {
   addWorksheetOverride,
   addWorksheetRelationship,
@@ -2471,9 +2473,21 @@ async function readTextEntry(zip: JSZip, path: string): Promise<string> {
   return entry.async('text')
 }
 
+/// SpreadsheetML in the transitional format and in the strict one.
+const SPREADSHEET_MAIN_NAMESPACES: ReadonlySet<string> = new Set([
+  'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
+  'http://purl.oclc.org/ooxml/spreadsheetml/main',
+])
+
 /// Drawing anchors, table ranges and OLE objects' legacy VML anchors live in
 /// sibling parts wired through the worksheet rels; they must shift with the
 /// same structural op batch or the sheet's visuals and tables would drift.
+///
+/// A reference that reaches no part (no rels part, no relationship for the
+/// id, or a package path the package lacks) has nothing to shift: it is left
+/// as it is and the rest of the sheet still shifts. A rels part that is not
+/// well-formed, a target that is not a package path, and a part too large to
+/// rewrite stop the save.
 async function shiftAnchoredSheetParts(
   pkg: PackageEditor,
   worksheetPath: string,
@@ -2483,42 +2497,77 @@ async function shiftAnchoredSheetParts(
   tableInsertions?: Array<{ partPath: string; insertions: TableColumnInsertion[] }>,
 ): Promise<void> {
   if (!ops.some(isShiftingOp)) return
+  // Relationship ids are read under whatever prefix the scope of each
+  // reference binds to the relationships namespace.
+  const anchored = new Set(['drawing', 'tablePart', 'legacyDrawing', 'oleObjects'])
+  const elements = scopedElements(worksheetXml, false, (local) => anchored.has(local)).filter(
+    (element) =>
+      element.namespace === undefined || SPREADSHEET_MAIN_NAMESPACES.has(element.namespace),
+  )
+  const relIds = (local: string): string[] =>
+    elements
+      .filter((element) => element.local === local)
+      .map((element) => element.relationshipId)
+      .filter((id): id is string => id !== undefined && id !== '')
   const parts: Array<{ relId: string; kind: 'drawing' | 'table' | 'vml' }> = []
-  const drawingRelId = /<drawing\b[^>]*\br:id="([^"]+)"/.exec(worksheetXml)?.[1]
+  const drawingRelId = relIds('drawing')[0]
   if (drawingRelId !== undefined) parts.push({ relId: drawingRelId, kind: 'drawing' })
-  for (const match of worksheetXml.matchAll(/<tablePart\b[^>]*\br:id="([^"]+)"/g)) {
-    if (match[1] !== undefined) parts.push({ relId: match[1], kind: 'table' })
-  }
+  for (const relId of relIds('tablePart')) parts.push({ relId, kind: 'table' })
   // The legacy VML part holds the OLE objects' fallback anchors; only needed
   // when the sheet actually has <oleObjects> (notes-only VML stays untouched).
-  const legacyRelId = /<legacyDrawing\b[^>]*\br:id="([^"]+)"/.exec(worksheetXml)?.[1]
-  if (legacyRelId !== undefined && worksheetXml.includes('<oleObjects')) {
+  const legacyRelId = relIds('legacyDrawing')[0]
+  if (legacyRelId !== undefined && elements.some((element) => element.local === 'oleObjects')) {
     parts.push({ relId: legacyRelId, kind: 'vml' })
   }
   if (parts.length === 0) return
   const relsPath = relsPathFor(worksheetPath)
-  if (!(await pkg.has(relsPath))) {
-    throw new StructuralShiftError(
-      `${worksheetPath} has anchored parts but ${relsPath} is missing — ` +
-        'rows/columns cannot shift here.',
+  if (!(await pkg.has(relsPath))) return
+  let relationships: ScopedElement[]
+  try {
+    relationships = scopedElements(await pkg.readText(relsPath), true, (local) =>
+      ['Relationships', 'Relationship'].includes(local),
     )
-  }
-  const relsXml = await pkg.readText(relsPath)
-  for (const { relId, kind } of parts) {
-    // Two-step lookup: attribute order varies by producer (openpyxl puts
-    // Target before Id), so never assume Id precedes Target.
-    const relationshipXml = new RegExp(
-      `<Relationship\\b[^>]*\\bId="${escapeRegExp(relId)}"[^>]*/?>`,
-    ).exec(relsXml)?.[0]
-    const target =
-      relationshipXml === undefined ? undefined : /\bTarget="([^"]+)"/.exec(relationshipXml)?.[1]
-    if (target === undefined) {
-      throw new StructuralShiftError(
-        `${worksheetPath} references ${kind} ${relId} but its relationship is missing — ` +
-          'rows/columns cannot shift here.',
+  } catch (error) {
+    if (error instanceof MalformedXmlError) {
+      throw new Error(
+        `${relsPath} is not well-formed XML, so its sheet's rows and columns cannot move.`,
+        { cause: error },
       )
     }
-    const partPath = resolveRelTarget(worksheetPath, target)
+    throw error
+  }
+  if (relationships[0]?.local !== 'Relationships') {
+    throw new Error(
+      `${relsPath} is not a relationships part, so its sheet's rows and columns cannot move.`,
+    )
+  }
+  const records = relationships.filter((element) => element.local === 'Relationship')
+  if (records.some((record) => !record.attributes.has('Id') || !record.attributes.has('Target'))) {
+    throw new Error(
+      `${relsPath} has a relationship without its Id or Target, so its sheet's rows and columns cannot move.`,
+    )
+  }
+  for (const { relId, kind } of parts) {
+    const target = records
+      .find((record) => record.attributes.get('Id') === relId)
+      ?.attributes.get('Target')
+    if (target === undefined) continue
+    let candidates: string[]
+    try {
+      candidates = resolvePartNameTargets(worksheetPath, target)
+    } catch (error) {
+      throw new Error(`${relsPath}: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error,
+      })
+    }
+    let partPath: string | undefined
+    for (const candidate of candidates) {
+      if (await pkg.has(candidate)) {
+        partPath = candidate
+        break
+      }
+    }
+    if (partPath === undefined) continue
     if (!(await pkg.canPatch(partPath))) {
       throw new StructuralShiftError(
         `${partPath} is too large to rewrite — rows/columns cannot shift here.`,

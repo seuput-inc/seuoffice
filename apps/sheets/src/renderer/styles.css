@@ -28,6 +28,9 @@
   --sheets-ai-error-border: rgb(198 40 40 / 45%);
   --sheets-ai-error-bg: rgb(198 40 40 / 8%);
   --sheets-notice-border: rgb(33 115 70 / 25%);
+  --sheets-notice-error-bg: #fdecea;
+  --sheets-notice-error-border: rgb(179 38 30 / 35%);
+  --sheets-notice-error-text: #8c1d18;
   --sheets-statusbar-bg: #f3f4f6;
   --sheets-statusbar-border: #e1e4e8;
   --sheets-statusbar-hover: rgb(0 0 0 / 8%);
@@ -76,6 +79,7 @@
   --sheets-toast-error-bg: rgb(196 49 75 / 95%);
   --sheets-toast-ink: #fff;
   --sheets-toast-ok: #34c759;
+  --sheets-toast-close-hover: rgb(255 255 255 / 16%);
   --sheets-on-accent-hover: rgb(255 255 255 / 22%);
   --sheets-mask-bg: rgb(0 0 0 / 50%);
   --sheets-mask-bg-strong: rgb(0 0 0 / 50%);
@@ -117,6 +121,9 @@
   --sheets-ai-error-border: rgb(242 139 130 / 45%);
   --sheets-ai-error-bg: rgb(242 139 130 / 12%);
   --sheets-notice-border: rgb(52 168 83 / 35%);
+  --sheets-notice-error-bg: #3b1f1e;
+  --sheets-notice-error-border: rgb(242 139 130 / 40%);
+  --sheets-notice-error-text: #f6b8b2;
   --sheets-statusbar-bg: #252525;
   --sheets-statusbar-border: #3a3a3a;
   --sheets-statusbar-hover: rgb(255 255 255 / 10%);
@@ -149,6 +156,9 @@
     --sheets-ai-error-border: rgb(242 139 130 / 45%);
     --sheets-ai-error-bg: rgb(242 139 130 / 12%);
     --sheets-notice-border: rgb(52 168 83 / 35%);
+    --sheets-notice-error-bg: #3b1f1e;
+    --sheets-notice-error-border: rgb(242 139 130 / 40%);
+    --sheets-notice-error-text: #f6b8b2;
     --sheets-statusbar-bg: #252525;
     --sheets-statusbar-border: #3a3a3a;
     --sheets-statusbar-hover: rgb(255 255 255 / 10%);
@@ -1881,6 +1891,8 @@ button.check-item:hover {
 
 .csv-empty-notice span {
   flex: 1;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
   /* the last way to keep a notice's text when copying is refused */
   user-select: text;
 }
@@ -1898,6 +1910,22 @@ button.check-item:hover {
   border: 0;
   background: transparent;
   font-size: 16px;
+}
+
+/* a failed save or a refused change: told apart from the green notices */
+.csv-empty-notice.error {
+  border-color: var(--sheets-notice-error-border);
+  background: var(--sheets-notice-error-bg);
+  color: var(--sheets-notice-error-text);
+}
+
+.csv-empty-notice.error button {
+  border-color: var(--sheets-notice-error-border);
+  color: var(--sheets-notice-error-text);
+}
+
+.csv-empty-notice.error button.csv-empty-notice-close {
+  background: transparent;
 }
 
 /* ================= status bar (unified with docs/slides) ================= */
@@ -5866,28 +5894,36 @@ textarea:focus {
 
 .app-toast {
   position: fixed;
-  top: 64px;
+  /* the toast host sets top to just below the ribbon (the sheet area's top);
+     this covers screens without a sheet area */
+  top: 132px;
   left: 50%;
   transform: translate(-50%, -8px);
   z-index: 2000;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  box-sizing: border-box;
   padding: 8px 16px;
   border-radius: 8px;
   background: var(--sheets-toast-bg);
   color: var(--sheets-toast-ink);
   font-size: 13px;
+  line-height: 18px;
   box-shadow: var(--sheets-shadow-toast);
   opacity: 0;
   pointer-events: none;
   transition:
     opacity 0.18s ease,
     transform 0.18s ease;
-  max-width: 60vw;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* long messages wrap in full instead of being cut */
+  width: max-content;
+  max-width: min(640px, calc(100vw - 32px));
+  white-space: normal;
+  /* Korean lines break between words, not inside one; a run with no break
+     opportunity (a long path) still wraps rather than overflowing */
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
 .app-toast.show {
@@ -5899,10 +5935,39 @@ textarea:focus {
   background: var(--sheets-toast-error-bg);
 }
 
+/* an error can be pointed at (holds it) and closed */
+.app-toast.error.show {
+  pointer-events: auto;
+}
+
+.app-toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  user-select: text;
+}
+
 .app-toast-icon {
   width: 16px;
   height: 16px;
+  margin-top: 1px;
   flex: none;
+}
+
+.app-toast-close {
+  flex: none;
+  margin: -2px -8px -2px 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 22px;
+  cursor: pointer;
+}
+
+.app-toast-close:hover {
+  background: var(--sheets-toast-close-hover);
 }
 
 .app-toast.success .app-toast-icon {

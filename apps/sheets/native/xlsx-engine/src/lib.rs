@@ -445,6 +445,11 @@ impl WorkbookSessions {
                     }
                 })
                 .collect();
+            let structure_locked = visuals::anchored_part_too_large(
+                &mut archive,
+                &worksheet_path,
+                &dimensions.without_cells,
+            )?;
             let id = format!("sheet-{}", declaration.sheet_id);
             // A table may extend past the last written cell (a header-only
             // sheet whose table spans empty data rows); its banding and
@@ -473,6 +478,7 @@ impl WorkbookSessions {
                 freeze: dimensions.freeze,
                 hidden: declaration.hidden,
                 very_hidden: declaration.very_hidden,
+                structure_locked,
                 tab_color: dimensions.tab_color,
                 show_grid_lines: dimensions.show_grid_lines,
                 show_formulas: dimensions.show_formulas,

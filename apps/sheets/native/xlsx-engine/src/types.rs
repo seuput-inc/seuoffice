@@ -96,6 +96,10 @@ pub struct SheetMetadata {
     /// state="veryHidden": hidden too, but Excel only unhides it via VBA.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub very_hidden: bool,
+    /// A drawing, table or OLE fallback part this sheet anchors is too large
+    /// for the save to rewrite, so its rows and columns cannot shift.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structure_locked: bool,
     pub tab_color: Option<String>,
     pub show_grid_lines: bool,
     /// sheetView/@showFormulas: the sheet opens in formula view (#188).

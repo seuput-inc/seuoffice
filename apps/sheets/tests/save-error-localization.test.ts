@@ -5,7 +5,8 @@ import { localizeSaveError, stripIpcErrorWrapper } from '../src/renderer/save-ac
 describe('localizeSaveError', () => {
   it('maps user-reachable gateway errors to localized messages', () => {
     const localized = [
-      'Charts or tables on "Sheet1" cannot shift here.',
+      // the one structural-shift refusal the engines still return (Rust planner and web gateway)
+      'xl/drawings/drawing1.xml is too large to rewrite — rows/columns cannot shift here.',
       'Multi-select list rules are Univer-only and cannot be saved to xlsx — delete the rule before saving.',
       'This range has extended conditional formatting (x14) that cannot be modified yet',
       'This range has a data-bar extension format (x14) that cannot be modified yet',

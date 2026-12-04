@@ -1423,6 +1423,7 @@ function parseWorkbookFile(input: unknown): WorkbookFile {
       freeze: parseFreeze(sheet.freeze),
       hidden: sheet.hidden,
       ...(sheet.veryHidden === true ? { veryHidden: true } : {}),
+      ...(sheet.structureLocked === true ? { structureLocked: true } : {}),
       tabColor: sheet.tabColor,
       showGridLines: sheet.showGridLines,
       showFormulas: sheet.showFormulas === true,
