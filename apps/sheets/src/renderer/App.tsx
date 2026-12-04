@@ -21,7 +21,7 @@ import {
   queueFormulaRecalc,
   queueSparklineInstall,
   resolveRenderedSheetId,
-  recalcOverBudgetAtOpen,
+  recalcRefusalAtOpen,
   RECALC_MAX_FAILURES,
   queueVisualInstall,
   sheetOutline,
@@ -5788,7 +5788,11 @@ export function App({
       ),
     }
     const cellCounts = workbookCellCounts(selected.sheets)
-    const overBudget = recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells)
+    const openRefusal = recalcRefusalAtOpen(
+      selected.fileBytes,
+      cellCounts.gridCells,
+      selected.date1904 === true,
+    )
     setWorkbookFile(selected)
     // Calculation mode is workbook state: the next file starts automatic,
     // in the engine and in the menu alike.
@@ -5855,8 +5859,8 @@ export function App({
         timer: null,
         generation: 0,
         failures: 0,
-        engineOverBudget: overBudget,
-        refusal: overBudget ? 'appRecalcTooLarge' : null,
+        engineOverBudget: openRefusal !== null,
+        refusal: openRefusal,
         refusalNoticed: false,
         formulaCells: new Map(),
         overlay: new Map(),
