@@ -216,15 +216,18 @@ pub(in crate::host::d1) fn resolve_rel_target(
         Ok(parts.join("/"))
     }
 }
-/// The part a relationship target names, read the way a part name must be
-/// written (OPC part names): a target with a backslash, an empty segment, a
-/// segment ending in a dot, a percent-encoded slash, a fragment or query, or
-/// whitespace is refused, as is everything `resolve_rel_target` refuses.
-/// Callers that must not take a malformed target for a missing part use this.
-pub(in crate::host::d1) fn resolve_part_name_target(
+/// The entries a relationship target may name, read the way a part name
+/// must be written (OPC part names): a target with a backslash, an empty
+/// segment, a segment ending in a dot, a last segment that is `.` or `..` (a
+/// folder, not a part), a percent-encoded slash, a fragment or query, or
+/// whitespace is refused, as is everything `resolve_rel_target` refuses. A
+/// percent-encoded name is looked up first as written, then decoded as
+/// `resolve_rel_target` reads it. Callers that must not take a malformed
+/// target for a missing part use this.
+pub(in crate::host::d1) fn resolve_part_name_targets(
     from_part: &str,
     target: &str,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     let invalid = || Err("Invalid OPC relationship target.".to_string());
     let lower = target.to_ascii_lowercase();
     if target.is_empty()
@@ -236,18 +239,42 @@ pub(in crate::host::d1) fn resolve_part_name_target(
     {
         return invalid();
     }
-    let resolved = resolve_rel_target(from_part, target)?;
-    let decoded = percent_encoding::percent_decode_str(target)
-        .decode_utf8()
-        .map_err(|_| "Invalid OPC relationship target.")?;
+    let decoded = resolve_rel_target(from_part, target)?;
     // an absolute target starts with one empty segment before its first slash
-    let path = decoded.strip_prefix('/').unwrap_or(&decoded);
-    if path.split('/').any(|segment| {
-        segment.is_empty() || (segment.ends_with('.') && segment != "." && segment != "..")
-    }) {
+    let path = target.strip_prefix('/').unwrap_or(target);
+    let segments: Vec<&str> = path.split('/').collect();
+    if matches!(segments.last(), Some(&"." | &".."))
+        || segments.iter().any(|segment| {
+            segment.is_empty() || (segment.ends_with('.') && *segment != "." && *segment != "..")
+        })
+    {
         return invalid();
     }
-    Ok(resolved)
+    let mut written: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        let mut base: Vec<&str> = from_part
+            .split('/')
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect();
+        base.pop();
+        base
+    };
+    for segment in segments {
+        match segment {
+            "." => {}
+            ".." => {
+                written.pop();
+            }
+            segment => written.push(segment),
+        }
+    }
+    let written = written.join("/");
+    Ok(if written == decoded {
+        vec![decoded]
+    } else {
+        vec![written, decoded]
+    })
 }
 /// Resolve the original name through workbook.xml and its relationship part.
 pub(super) fn resolve_worksheet_path(

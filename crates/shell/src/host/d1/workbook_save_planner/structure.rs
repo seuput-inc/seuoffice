@@ -2197,11 +2197,18 @@ fn shift_anchored_parts(
         else {
             continue;
         };
-        let path = super::state::resolve_part_name_target(sheet_path, target)
+        let candidates = super::state::resolve_part_name_targets(sheet_path, target)
             .map_err(|error| format!("{rels_path}: {error}"))?;
-        if !pkg.has(&path)? {
-            continue;
+        let mut found = None;
+        for candidate in candidates {
+            if pkg.has(&candidate)? {
+                found = Some(candidate);
+                break;
+            }
         }
+        let Some(path) = found else {
+            continue;
+        };
         if !pkg.can_patch(&path)? {
             return Err(format!(
                 "{path} is too large to rewrite — rows/columns cannot shift here."
@@ -2980,6 +2987,48 @@ mod tests {
     }
 
     #[test]
+    fn a_percent_encoded_part_name_is_found_under_its_encoded_entry() {
+        let rels = BOTH_RELS.replace("../drawings/drawing1.xml", "../drawings/a%20b.xml");
+        let mut source = package("r", Some(&rels));
+        for (path, _) in source.entries.iter_mut() {
+            if path == "xl/drawings/drawing1.xml" {
+                *path = "xl/drawings/a%20b.xml".into();
+            }
+        }
+        let mut pkg = super::super::package::PackageEditor::new(&mut source);
+        let mut state = super::super::state::PlannerState::new(&mut pkg).unwrap();
+        let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":[{"kind":"insert-rows","index":1,"count":2}]}]});
+        state.load_referenced_sheets(&mut pkg, &request).unwrap();
+        let mut touched = std::collections::HashSet::new();
+        apply(&mut pkg, &mut state, &request, None, &mut touched).unwrap();
+        let drawing = pkg.read_text("xl/drawings/a%20b.xml").unwrap();
+        assert!(drawing.contains("<xdr:row>4</xdr:row>"), "{drawing}");
+        assert!(touched.contains("xl/drawings/a%20b.xml"));
+    }
+
+    #[test]
+    fn a_percent_encoded_part_name_still_finds_a_decoded_entry() {
+        let rels = BOTH_RELS.replace("../drawings/drawing1.xml", "../drawings/a%20b.xml");
+        let mut source = package("r", Some(&rels));
+        for (path, _) in source.entries.iter_mut() {
+            if path == "xl/drawings/drawing1.xml" {
+                *path = "xl/drawings/a b.xml".into();
+            }
+        }
+        let mut pkg = super::super::package::PackageEditor::new(&mut source);
+        let mut state = super::super::state::PlannerState::new(&mut pkg).unwrap();
+        let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":[{"kind":"insert-rows","index":1,"count":2}]}]});
+        state.load_referenced_sheets(&mut pkg, &request).unwrap();
+        let mut touched = std::collections::HashSet::new();
+        apply(&mut pkg, &mut state, &request, None, &mut touched).unwrap();
+        assert!(
+            pkg.read_text("xl/drawings/a b.xml")
+                .unwrap()
+                .contains("<xdr:row>4</xdr:row>")
+        );
+    }
+
+    #[test]
     fn relationship_targets_that_are_not_package_paths_stop_the_save() {
         for target in [
             "../../../outside.xml",
@@ -2992,6 +3041,9 @@ mod tests {
             "../drawings/drawing1.xml.",
             "..%2Fdrawings%2Fdrawing1.xml",
             "../drawings/drawing1.xml#part",
+            // a directory, not a part
+            "../drawings/drawing1.xml/.",
+            "../drawings/drawing1.xml/..",
         ] {
             let rels = BOTH_RELS.replace("../drawings/drawing1.xml", target);
             let mut source = package("r", Some(&rels));

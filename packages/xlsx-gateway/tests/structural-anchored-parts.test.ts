@@ -220,11 +220,30 @@ describe('rows shift the drawings and tables a worksheet anchors', () => {
       '../drawings/drawing1.xml.',
       '..%2Fdrawings%2Fdrawing1.xml',
       '../drawings/drawing1.xml#part',
+      // a directory, not a part
+      '../drawings/drawing1.xml/.',
+      '../drawings/drawing1.xml/..',
     ]) {
       const broken = rels('"').replace('../drawings/drawing1.xml', target)
       await expect(save(await workbook(sheetXml('"'), broken), INSERT)).rejects.toThrow(
         'Invalid OPC relationship target',
       )
     }
+  })
+
+  it('finds a percent-encoded part name under its encoded entry', async () => {
+    const encoded = rels('"').replace('../drawings/drawing1.xml', '../drawings/a%20b.xml')
+    const source = await workbook(sheetXml('"'), encoded, 'xl/drawings/a%20b.xml')
+    const mutation = await applyCellEditsToXlsx(source, [], [{ sheetName: 'Data', ops: INSERT }])
+    const zip = await JSZip.loadAsync(mutation.buffer)
+    expect(await zip.file('xl/drawings/a%20b.xml')!.async('text')).toContain('<xdr:row>4</xdr:row>')
+  })
+
+  it('still finds a percent-encoded part name stored decoded', async () => {
+    const encoded = rels('"').replace('../drawings/drawing1.xml', '../drawings/a%20b.xml')
+    const source = await workbook(sheetXml('"'), encoded, 'xl/drawings/a b.xml')
+    const mutation = await applyCellEditsToXlsx(source, [], [{ sheetName: 'Data', ops: INSERT }])
+    const zip = await JSZip.loadAsync(mutation.buffer)
+    expect(await zip.file('xl/drawings/a b.xml')!.async('text')).toContain('<xdr:row>4</xdr:row>')
   })
 })
