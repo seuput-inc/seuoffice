@@ -27,7 +27,7 @@ async function open(page: Page, name: string, buffer: Buffer): Promise<Frame> {
   await expect(page.locator('#status')).not.toContainText('여는 중', { timeout: 30_000 })
   await expect(page.locator('#status')).not.toContainText('오류')
   const app = name.slice(name.lastIndexOf('.') + 1)
-  const dir = { docx: 'docs', xlsx: 'sheets', pptx: 'slides', hwp: 'hwp' }[app]!
+  const dir = { docx: 'docs', xlsx: 'sheets', pptx: 'slides', hwp: 'hwp', hwpx: 'hwp' }[app]!
   await expect.poll(() => page.frame({ url: new RegExp(`/${dir}/index\\.html`) })).toBeTruthy()
   return page.frame({ url: new RegExp(`/${dir}/index\\.html`) })!
 }
@@ -161,4 +161,46 @@ test('the hwp studio loads its old-Hangul face', async ({ page }) => {
     .poll(() => faceStatuses(studio, 'RHWP Old Hangul'), { timeout: 20_000 })
     .toContain('loaded')
   expect(failures).toEqual([])
+})
+
+test('the hwp studio gets the stand-ins for Malgun Gothic and Batang from the bundle', async ({
+  page,
+}) => {
+  // every studio font request and how it ended: a missing file is a 404, or the
+  // host's index page where the server falls back to it (an OTS error then)
+  const fonts = new Map<string, string>()
+  page.on('response', (response) => {
+    const match = /\/hwp\/studio\/fonts\/([^/?#]+)$/.exec(new URL(response.url()).pathname)
+    if (!match) return
+    const type = response.headers()['content-type'] ?? ''
+    fonts.set(decodeURIComponent(match[1]!), `${response.status()} ${type}`)
+  })
+  page.on('requestfailed', (request) => {
+    const match = /\/hwp\/studio\/fonts\/([^/?#]+)$/.exec(new URL(request.url()).pathname)
+    if (match) fonts.set(decodeURIComponent(match[1]!), 'failed')
+  })
+  const errors: string[] = []
+  page.on('console', (message) => {
+    // the browser's OTS or failed-resource error, or the studio's own failure lines: "load
+    // failed" for one face, and a summary that counts more than zero failures
+    const text = message.text()
+    const failed =
+      /OTS parsing error/.test(text) ||
+      message.type() === 'error' ||
+      /\ub85c\ub4dc \uc2e4\ud328|[1-9]\d*\uac1c \uc2e4\ud328/.test(text)
+    if (failed && /OTS|woff2|font/i.test(`${text} ${message.location().url}`)) errors.push(text)
+  })
+  // the form names Malgun Gothic and Batang, which the studio supplies from
+  // Pretendard and Noto Serif KR
+  await open(
+    page,
+    'form.hwpx',
+    readFileSync(at('apps/hwp/tests/fixtures/generated-form-tables.hwpx')),
+  )
+  await expect.poll(() => page.frame({ url: /\/hwp\/studio\// })).toBeTruthy()
+  await expect
+    .poll(() => [...fonts.keys()].sort(), { timeout: 20_000 })
+    .toEqual(expect.arrayContaining(['NotoSerifKR-Regular.woff2', 'Pretendard-Regular.woff2']))
+  for (const [file, outcome] of fonts) expect(outcome, file).toMatch(/^200 (?!text\/html)/)
+  expect(errors).toEqual([])
 })
