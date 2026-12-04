@@ -1859,6 +1859,8 @@ button.check-item:hover {
 
 .csv-empty-notice span {
   flex: 1;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
   /* the last way to keep a notice's text when copying is refused */
   user-select: text;
 }
@@ -5886,6 +5888,9 @@ textarea:focus {
   width: max-content;
   max-width: min(640px, calc(100vw - 32px));
   white-space: normal;
+  /* Korean lines break between words, not inside one; a run with no break
+     opportunity (a long path) still wraps rather than overflowing */
+  word-break: keep-all;
   overflow-wrap: anywhere;
 }
 
