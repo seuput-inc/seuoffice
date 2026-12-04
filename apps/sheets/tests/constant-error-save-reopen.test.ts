@@ -54,6 +54,7 @@ async function workbook(path: string): Promise<void> {
       `<c r="A1" t="e"><v>#REF!</v></c>` +
       `<c r="B1" t="e"><f>A1</f><v>#REF!</v></c>` +
       `<c r="C1" t="e"><v>#FIELD!</v></c>` +
+      `<c r="G1" t="e"><f t="array" ref="G1">C1</f><v>#FIELD!</v></c>` +
       `</row></sheetData></worksheet>`,
   )
   await writeFile(path, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }))
@@ -134,8 +135,9 @@ async function readRow(path: string): Promise<WorkbookRangeResult['cells']> {
   return result.cells
 }
 
-/// Opens the workbook into a grid that holds formulas as their cached values (a streamed sheet)
-async function openInGrid(source: string): Promise<Grid> {
+/// Opens the workbook into a grid that holds formulas as their cached values (a streamed sheet),
+/// or in formula mode, where the engine computes them but for the caches it keeps
+async function openInGrid(source: string, formulaMode = false): Promise<Grid> {
   const grid = new Grid()
   patchWorksheetRangeInner(
     grid.worksheet(),
@@ -146,7 +148,7 @@ async function openInGrid(source: string): Promise<Grid> {
     [],
     [],
     null,
-    false,
+    formulaMode,
   )
   return grid
 }
@@ -251,5 +253,21 @@ describe('an error constant across a save and a reopen', () => {
     )
     expect(at(row, 3)).toMatchObject({ value: '#FIELD!', formula: '=C1', isError: true })
     expect(at(row, 4)).toMatchObject({ value: '#FIELD!', isError: true })
+  })
+
+  // An array master whose cache is an error the engine has no type for keeps that cache in
+  // formula mode, installed as a value: a formula passing it on saved its cache as text
+  it('keeps the error an array formula cached in formula mode', async () => {
+    const source = join(directory, 'array.xlsx')
+    await workbook(source)
+    const grid = await openInGrid(source, true)
+
+    const row = await saveAndReopen(
+      source,
+      grid,
+      [],
+      [{ column: 3, formula: '=G1', live: '#FIELD!' }],
+    )
+    expect(at(row, 3)).toMatchObject({ value: '#FIELD!', formula: '=G1', isError: true })
   })
 })
