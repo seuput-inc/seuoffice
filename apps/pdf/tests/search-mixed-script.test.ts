@@ -1,6 +1,16 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PDFDocument, StandardFonts } from 'pdf-lib'
+import {
+  PDFDocument,
+  PDFHexString,
+  PDFString,
+  StandardFonts,
+  beginText,
+  endText,
+  moveText,
+  setFontAndSize,
+  showText,
+} from 'pdf-lib'
 import { describe, expect, it } from 'vitest'
 import { subsetTtf } from '../src/main/font-subset'
 import { loadPdfium, saveDoc } from '../src/main/text-edit'
@@ -93,10 +103,10 @@ describe('search hits in a line mixing Hangul, Latin and digits', () => {
           const [x1, , x2] = hits[0]!.rects[0]!
           const start = LINE.indexOf(query)
           const end = start + query.length
-          // each edge lands within a fifth of an em of the real glyph edge,
-          // so the box never takes in a neighbouring glyph's ink
-          expect(Math.abs(x1 - edges[start]!), `${query} left`).toBeLessThan(SIZE * 0.2)
-          expect(Math.abs(x2 - edges[end]!), `${query} right`).toBeLessThan(SIZE * 0.2)
+          // each edge lands on the real glyph edge: the placement reads the
+          // advances the page draws with, not an estimate
+          expect(Math.abs(x1 - edges[start]!), `${query} left`).toBeLessThan(SIZE * 0.001)
+          expect(Math.abs(x2 - edges[end]!), `${query} right`).toBeLessThan(SIZE * 0.001)
         }
       } finally {
         await doc.loadingTask.destroy()
@@ -120,6 +130,109 @@ describe('search hits in a fixed-pitch run', () => {
       // Courier's glyphs are all 0.6 em: 'WW' starts after eight 12pt cells
       const [x1, , x2] = hits[0]!.rects[0]!
       expect(x1).toBeCloseTo(116, 3)
+      expect(x2).toBeCloseTo(140, 3)
+    } finally {
+      await doc.loadingTask.destroy()
+    }
+  })
+})
+
+/**
+ * A CID font whose /W gives the Hangul syllable a full em and Latin letters half
+ * of one (the common 1000/500 layout of CJK fonts), set without an embedded
+ * program: pdf.js styles it 'sans-serif', so only the widths the page draws
+ * with tell where a glyph is.
+ */
+async function doubleWidthCidFixture(): Promise<Uint8Array> {
+  const pdf = await PDFDocument.create()
+  const page = pdf.addPage([300, 200])
+  const ctx = pdf.context
+  // CID 1 is U+AC00, 2 is 'i', 3 is 'W'
+  const toUnicode = ctx.register(
+    ctx.stream(
+      [
+        '/CIDInit /ProcSet findresource begin',
+        '12 dict begin',
+        'begincmap',
+        '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+        '/CMapName /Adobe-Identity-UCS def',
+        '/CMapType 2 def',
+        '1 begincodespacerange',
+        '<0000> <FFFF>',
+        'endcodespacerange',
+        '3 beginbfchar',
+        '<0001> <AC00>',
+        '<0002> <0069>',
+        '<0003> <0057>',
+        'endbfchar',
+        'endcmap',
+        'CMapName currentdict /CMap defineresource pop',
+        'end',
+        'end',
+      ].join('\n'),
+    ),
+  )
+  const descriptor = ctx.register(
+    ctx.obj({
+      Type: 'FontDescriptor',
+      FontName: 'DoubleWidthCid',
+      Flags: 32,
+      FontBBox: [0, -200, 1000, 800],
+      ItalicAngle: 0,
+      Ascent: 800,
+      Descent: -200,
+      CapHeight: 700,
+      StemV: 80,
+    }),
+  )
+  const cidFont = ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'CIDFontType2',
+      BaseFont: 'DoubleWidthCid',
+      CIDSystemInfo: {
+        Registry: PDFString.of('Adobe'),
+        Ordering: PDFString.of('Identity'),
+        Supplement: 0,
+      },
+      FontDescriptor: descriptor,
+      DW: 1000,
+      W: [2, [500, 500]],
+    }),
+  )
+  const type0 = ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'Type0',
+      BaseFont: 'DoubleWidthCid',
+      Encoding: 'Identity-H',
+      DescendantFonts: [cidFont],
+      ToUnicode: toUnicode,
+    }),
+  )
+  const name = page.node.newFontDictionary('DoubleWidthCid', type0)
+  page.pushOperators(
+    beginText(),
+    setFontAndSize(name, 20),
+    moveText(20, 100),
+    showText(PDFHexString.of(`0001${'0002'.repeat(8)}00030003`)),
+    endText(),
+  )
+  return pdf.save()
+}
+
+describe('search hits in a run of a CID font with full- and half-width glyphs', () => {
+  it('land where the font widths put the glyphs (1000/500, 20pt)', async () => {
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+    const doc = await getDocument({ data: await doubleWidthCidFixture() }).promise
+    try {
+      const index = await buildSearchIndex(doc)
+      expect(index[0]!.text).toBe('\uac00iiiiiiiiWW')
+      const hits = searchInIndex(index, 'WW')
+      expect(hits).toHaveLength(1)
+      // one 20pt em for the syllable and eight 10pt half-ems put 'WW' at 20 + 20 + 80
+      const [x1, , x2] = hits[0]!.rects[0]!
+      expect(x1).toBeCloseTo(120, 3)
       expect(x2).toBeCloseTo(140, 3)
     } finally {
       await doc.loadingTask.destroy()
