@@ -3018,7 +3018,11 @@ async function runFormulaRecalc(
     // that one stopped and adds to what it found. The key is JSON: a value holding a tab or a
     // newline cannot make two edit lists read the same.
     const editsKey = JSON.stringify(edits)
-    const from = recalcResumeFrom(state.recalc.follow.get(sheetId), loadedWindow, editsKey)
+    const previous = state.recalc.follow.get(sheetId)
+    const from = recalcResumeFrom(previous, loadedWindow, editsKey)
+    // the cells the runs over this window so far kept the cache for: one reading on stays as
+    // incomplete as they were
+    const carried = from > 0 ? (previous?.resume?.unsupported ?? 0) : 0
     const {
       batches,
       complete: windowComplete,
@@ -3029,22 +3033,22 @@ async function runFormulaRecalc(
     // A window read in part stays stale and the next run reads on; one where no request fits
     // more of it is given up, its rest keeping the file's cached values
     const stalled = loadedWindow !== undefined && !windowRead && readThrough === from
-    const follow: RecalcFollow = {
+    const followAfter = (unsupported: number): RecalcFollow => ({
       anchorRow: viewportStartRow,
       complete: windowComplete,
       ...(loadedWindow && (windowRead || stalled) ? { window: { ...loadedWindow } } : {}),
       ...(loadedWindow && !windowRead && !stalled
         ? {
             windowUnread: true as const,
-            resume: { window: { ...loadedWindow }, readThrough, edits: editsKey },
+            resume: { window: { ...loadedWindow }, readThrough, edits: editsKey, unsupported },
           }
         : {}),
-    }
+    })
     if (stalled && isActiveSheet(runtime, sheetId)) {
       setMessage(t('appRecalcWindowTooLarge', { count: unread }))
     }
     if (batches.length === 0) {
-      state.recalc.follow.set(sheetId, follow)
+      state.recalc.follow.set(sheetId, followAfter(carried))
       return
     }
     // One request at a time: the engine keeps the workbook it imported for the first, so the
@@ -3073,7 +3077,7 @@ async function runFormulaRecalc(
     const overlay = new Map<string, PinnedClosureCell>(
       from > 0 ? state.recalc.overlay.get(sheetId) : undefined,
     )
-    let unsupported = 0
+    let unsupported = carried
     const journalCells = state.editJournal.cells.get(sheetId)
     const formulaTextBySheet = state.formulaText.get(sheetId)
     const sharedBySheet = state.sharedFormulaGroups.get(sheetId)
@@ -3098,7 +3102,9 @@ async function runFormulaRecalc(
     // that wraps it (IFERROR(x,0)) comes back as a clean wrong value no
     // per-cell check can flag. Before any session edit the file's cached
     // results are Excel's own, so a differing value over a usable cache is
-    // noise from the gap, not news — the cache stays.
+    // noise from the gap, not news — the cache stays. A run reading on
+    // where one past the request cap stopped counts the cells that run
+    // kept: the engine's model has the same gap.
     const incompleteRun = unsupported > 0
     for (const candidate of candidates) {
       if (
@@ -3114,6 +3120,7 @@ async function runFormulaRecalc(
     if (incompleteRun) state.recalc.incompleteRuns.add(sheetId)
     else if (from === 0) state.recalc.incompleteRuns.delete(sheetId)
     state.recalc.overlay.set(sheetId, overlay)
+    const follow = followAfter(unsupported)
     state.recalc.follow.set(sheetId, follow)
     const loaded = state.loadedRanges.get(sheetId)
     if (loaded && overlay.size > 0) {

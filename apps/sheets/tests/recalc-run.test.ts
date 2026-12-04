@@ -207,4 +207,25 @@ describe('a recalc over a window past the request cap', () => {
     expect(run.screen.get('1:0')).toBe(2001)
     expect(run.state.recalc.overlay.get(SHEET)?.has('0:0')).toBe(false)
   })
+
+  // A function the engine lacks in the rows read first makes every value derived from it
+  // suspect: the run reading on forgot it, put a clean wrong 0 over the cached 42 and said the
+  // recalculation was done
+  it('keeps a run incomplete across the rows it reads on', async () => {
+    const run = harness()
+    run.state.cachedFormulaValues.set(SHEET, new Map([['201:0', 42]]))
+    run.harness.engine = (row) =>
+      row === 0
+        ? { formatted: '#NAME?', isError: true, isFormula: true }
+        : row === 201
+          ? { formatted: '0', number: 0, isFormula: true }
+          : { formatted: String(1000 + row), number: 1000 + row, isFormula: true }
+    await twoRuns(run)
+    expect(run.firstRows()[201]).toBe(201)
+    expect(run.screen.has('201:0')).toBe(false)
+    expect(run.state.recalc.overlay.get(SHEET)?.has('201:0')).toBe(false)
+    expect(run.state.recalc.incompleteRuns.has(SHEET)).toBe(true)
+    // the two formulas of row 0 and the cell of row 201
+    expect(run.messages.at(-1)).toBe(t('appRecalcPartial', { count: 3 }))
+  })
 })

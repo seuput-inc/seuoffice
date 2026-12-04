@@ -417,12 +417,13 @@ export interface RecalcFollow {
   readonly resume?: RecalcResume
 }
 
-/// The window a run read in part, how many of its bands (nearest first) it read, and the edits
-/// it computed with
+/// The window a run read in part, how many of its bands (nearest first) it read, the edits it
+/// computed with, and how many cells the runs over it so far kept the file's cache for
 export interface RecalcResume {
   readonly window: ClosureRange
   readonly readThrough: number
   readonly edits: string
+  readonly unsupported: number
 }
 
 function rangeCells(range: ClosureRange): number {
