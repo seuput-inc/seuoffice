@@ -1520,6 +1520,8 @@ export const ko = {
   appClipboardDeniedTitle: '클립보드 권한 없음',
   appClipboardDeniedBody:
     '브라우저가 클립보드 접근을 허용하지 않았습니다. Ctrl+C, Ctrl+X, Ctrl+V(Mac은 ⌘) 단축키를 쓰거나 사이트 설정에서 클립보드 권한을 허용하세요.',
+  appRibbonScrollLeft: '왼쪽 도구 보기',
+  appRibbonScrollRight: '오른쪽 도구 더 보기',
   appCtxNumberFormat: '표시 형식',
   appCtxMoreNumberFormats: '기타 표시 형식…',
   appCtxFormatCells: '셀 서식…',

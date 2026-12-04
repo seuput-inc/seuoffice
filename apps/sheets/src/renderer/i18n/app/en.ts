@@ -1479,6 +1479,8 @@ export const en = {
   appClipboardDeniedTitle: 'Clipboard access denied',
   appClipboardDeniedBody:
     'The browser did not allow access to the clipboard. Use Ctrl+C, Ctrl+X and Ctrl+V (⌘ on a Mac) instead, or allow clipboard access in the site settings.',
+  appRibbonScrollLeft: 'Show the tools on the left',
+  appRibbonScrollRight: 'Show more tools on the right',
   appCtxNumberFormat: 'Number Format',
   appCtxMoreNumberFormats: 'More Number Formats…',
   appCtxFormatCells: 'Format Cells…',
