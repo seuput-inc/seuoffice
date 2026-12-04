@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { cellKey } from '../src/renderer/formula-closure'
+import { t } from '../src/renderer/i18n/locale'
 import {
   activateFormulaClosure,
   recalcFormulaCellKeys,
@@ -37,6 +38,8 @@ function cacheModeState(): LazyWorkbookState {
       generation: 0,
       failures: 0,
       engineOverBudget: false,
+      refusal: null,
+      refusalNoticed: false,
       formulaCells: new Map(),
       overlay: new Map(),
       follow: new Map(),
@@ -116,11 +119,15 @@ describe('activateFormulaClosure over a truncated formula index', () => {
       [{ row: 0, column: 1, formula: 'A1*2', value: null }],
     )
 
-    await activateFormulaClosure(runtime, { current: state }, () => undefined)
+    const messages: string[] = []
+    await activateFormulaClosure(runtime, { current: state }, (message) => messages.push(message))
 
     expect(state.closure.status).toBe('unavailable')
     expect(state.recalc.engineOverBudget).toBe(true)
     expect(state.recalc.timer).toBeNull()
+    // the session keeps why, and the person is told once
+    expect(state.recalc.refusal).toBe('appRecalcTooLarge')
+    expect(messages).toEqual([t('appRecalcTooLarge')])
   })
 
   it('counts caches on the truncated sheet itself', async () => {
@@ -181,5 +188,6 @@ describe('recalcFormulaCellKeys over a truncated formula index', () => {
 
     expect(await recalcFormulaCellKeys(state, 'sheet-2')).toBeNull()
     expect(state.recalc.engineOverBudget).toBe(true)
+    expect(state.recalc.refusal).toBe('appRecalcTooLarge')
   })
 })
