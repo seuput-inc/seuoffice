@@ -7,6 +7,8 @@
 import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('electron', () => ({
@@ -69,6 +71,10 @@ import { EMU_PER_PX_96 } from '@seuoffice/pptx-render'
 import type { Session } from '../src/main/session-state'
 import type { SlidesApi } from '../src/shared/ipc'
 import { deckEdits } from '../src/web/deck-edits'
+
+// a full collection on demand, to tell whether anything still holds a history step
+setFlagsFromString('--expose-gc')
+const collectGarbage = runInNewContext('gc') as () => void
 
 const FIXTURE = resolve(
   __dirname,
@@ -341,6 +347,41 @@ describe('web slide edits: move and resize a shape', () => {
     expect(session().redoStack).toHaveLength(1)
     await api.undo()
     expect(deckTexts(session().opened)).toEqual(deckTexts(await openFixture()))
+  })
+
+  it('Escape on a drag over a full undo history keeps the oldest step', async () => {
+    const { id, box } = target()
+    for (let i = 0; i < 50; i++) await api.moveSlide({ fromIndex: 0, toIndex: 1 })
+    const history = [...session().undoStack]
+    expect(history).toHaveLength(50)
+
+    await api.editTransform({
+      slideIndex: 0,
+      sourceId: id,
+      xPx: px(box.x) + 10,
+      yPx: px(box.y),
+      wPx: px(box.cx),
+      hPx: px(box.cy),
+      rotationDeg: 0,
+      fitWidthPx,
+      preview: true,
+    })
+    expect(session().undoStack).toHaveLength(50)
+    await api.cancelTransformPreview({ slideIndex: 0 })
+    expect(session().undoStack).toEqual(history)
+    expect(session().undoStack[0]).toBe(history[0])
+  })
+
+  it('lets go of the redo steps an edit cleared once the edit is made', async () => {
+    await api.moveSlides({ slideIndexes: [4], insertAt: 0 })
+    await api.undo()
+    const cleared = new WeakRef(session().redoStack[0]!)
+    await api.moveSlides({ slideIndexes: [3], insertAt: 0 })
+    expect(session().redoStack).toHaveLength(0)
+    // nothing holds the cleared step: a collection takes it
+    await new Promise((done) => setTimeout(done, 0))
+    collectGarbage()
+    expect(cleared.deref()).toBeUndefined()
   })
 
   it('another edit during a drag ends it: Escape leaves both', async () => {

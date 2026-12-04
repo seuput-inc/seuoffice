@@ -132,33 +132,35 @@ const gestureSteps = new WeakMap<Session, HistorySnapshot>()
 function endGesture(session: Session): void {
   session.transformPreview = false
   session.previewRedo = undefined
+  session.previewEvicted = undefined
   gestureSteps.delete(session)
 }
-
-/** The redo steps pushHistory cleared, until the edit it was pushed for is made or dropped */
-const clearedRedo = new WeakMap<Session, HistorySnapshot[]>()
 
 /** session-state.ts pushHistory, without the main-process notify it schedules */
 function pushHistory(session: Session): void {
   // another edit while a drag is previewed: the drag so far is its own undo step
   if (session.transformPreview) endGesture(session)
   session.undoStack.push(snapshot(session))
-  while (session.undoStack.length > MAX_HISTORY) session.undoStack.shift()
-  clearedRedo.set(session, session.redoStack)
+  const evicted = session.undoStack.length > MAX_HISTORY ? session.undoStack.shift() : undefined
+  session.pendingPush = { redo: session.redoStack, ...(evicted ? { evicted } : {}) }
   session.redoStack = []
   revisionsOf(session).shown = ++lastRevision
 }
 
 /**
  * Take back the undo step pushHistory just pushed for an edit that was not made: the deck shows
- * that step's revision again, and the redo steps the push cleared are back.
+ * that step's revision again, and the redo steps the push cleared and the oldest undo step it
+ * shifted out are back.
  */
 function dropHistory(session: Session): HistorySnapshot | undefined {
   const snap = session.undoStack.pop()
   if (snap) revisionsOf(session).shown = snapshotRevisions.get(snap)!
-  const redo = clearedRedo.get(session)
-  if (redo) session.redoStack = redo
-  clearedRedo.delete(session)
+  const pending = session.pendingPush
+  if (pending) {
+    session.redoStack = pending.redo
+    if (pending.evicted) session.undoStack.unshift(pending.evicted)
+  }
+  session.pendingPush = undefined
   return snap
 }
 
@@ -214,6 +216,8 @@ async function edit<T>(run: (session: Session) => T): Promise<T | null> {
   try {
     return run(session)
   } finally {
+    // the edit is made or dropped by now: what its push cleared is not kept for it
+    session.pendingPush = undefined
     settle(session)
   }
 }
@@ -467,7 +471,8 @@ export const deckEdits: Partial<SlidesApi> = {
         if (!session.transformPreview) {
           pushHistory(session)
           pushed = true
-          session.previewRedo = clearedRedo.get(session)
+          session.previewRedo = session.pendingPush?.redo
+          session.previewEvicted = session.pendingPush?.evicted
           session.transformPreview = true
           gestureSteps.set(session, session.undoStack.at(-1)!)
         }
@@ -494,12 +499,13 @@ export const deckEdits: Partial<SlidesApi> = {
     edit((session) => {
       if (!session.transformPreview) return null
       const step = gestureSteps.get(session)
-      const redo = session.previewRedo
+      const { previewRedo: redo, previewEvicted: evicted } = session
       endGesture(session)
       if (step && session.undoStack.at(-1) === step) {
         session.undoStack.pop()
         restore(session, step)
         if (redo) session.redoStack = redo
+        if (evicted) session.undoStack.unshift(evicted)
       }
       return forPage(rebuildSlide(session, op.slideIndex))
     }),
