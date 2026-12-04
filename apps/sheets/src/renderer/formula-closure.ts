@@ -412,6 +412,17 @@ export interface RecalcFollow {
   readonly window?: ClosureRange
   /// the run read the grid's window only in part: no window the grid loads counts as read
   readonly windowUnread?: true
+  /// where a run that read its window in part stopped: the next run for the same window and the
+  /// same edits reads on from there instead of asking for the same requests again
+  readonly resume?: RecalcResume
+}
+
+/// The window a run read in part, how many of its bands (nearest first) it read, and the edits
+/// it computed with
+export interface RecalcResume {
+  readonly window: ClosureRange
+  readonly readThrough: number
+  readonly edits: string
 }
 
 function rangeCells(range: ClosureRange): number {
@@ -440,16 +451,34 @@ export const RECALC_MAX_WINDOW_BATCHES = 201
 /// in what the last request has left. A band spans the sheet's full width, so on a wide sheet the
 /// bands alone spend the budget on columns nobody sees and leave the rows below the first few
 /// empty. `windowRead` says the window was read whole; `complete`, the whole sheet.
+///
+/// The window's bands are read in order, so a window past `maxBatches` is read through some
+/// band: `readThrough` counts the bands read, and a later call passing it as `from` reads on
+/// from there, `windowRead` then saying the rest was read.
 export function recalcWindowBatches(
   keys: ReadonlySet<number>,
   window: ClosureRange | undefined,
   budget: number,
   maxBatches = RECALC_MAX_WINDOW_BATCHES,
-): { batches: ClosureRange[][]; complete: boolean; windowRead: boolean } {
+  from = 0,
+): {
+  batches: ClosureRange[][]
+  complete: boolean
+  windowRead: boolean
+  readThrough: number
+  /// formula cells of the window past `readThrough`
+  unread: number
+} {
   if (window === undefined) {
     const reads = recalcReadRanges(keys, 0, budget)
     const complete = reads.length === closureFetchRanges(keys).length
-    return { batches: reads.length ? [reads] : [], complete, windowRead: complete }
+    return {
+      batches: reads.length ? [reads] : [],
+      complete,
+      windowRead: complete,
+      readThrough: 0,
+      unread: 0,
+    }
   }
   const inside = new Set<number>()
   const outside = new Set<number>()
@@ -463,8 +492,9 @@ export function recalcWindowBatches(
   )
   const batches: ClosureRange[][] = []
   let used = 0
-  let windowRead = true
-  for (const band of bands) {
+  let readThrough = Math.min(Math.max(0, from), bands.length)
+  for (; readThrough < bands.length; readThrough += 1) {
+    const band = bands[readThrough]!
     const area = rangeCells(band)
     const last = batches.at(-1)
     if (last && used + area <= budget && last.length < RECALC_MAX_READS) {
@@ -474,7 +504,26 @@ export function recalcWindowBatches(
       batches.push([band])
       used = area
     } else {
-      windowRead = false
+      break
+    }
+  }
+  const windowRead = readThrough === bands.length
+  // the bands left are disjoint row spans: find a cell's by its row
+  const left = bands.slice(readThrough).sort((a, b) => a.startRow - b.startRow)
+  let unread = 0
+  for (const key of windowRead ? [] : inside) {
+    const row = keyRow(key)
+    let low = 0
+    let high = left.length - 1
+    while (low <= high) {
+      const middle = (low + high) >> 1
+      const band = left[middle]!
+      if (row < band.startRow) high = middle - 1
+      else if (row > band.endRow) low = middle + 1
+      else {
+        unread += 1
+        break
+      }
     }
   }
   const last = batches.at(-1)
@@ -490,7 +539,26 @@ export function recalcWindowBatches(
     batches,
     complete: windowRead && outsideReads.length === closureFetchRanges(outside).length,
     windowRead,
+    readThrough,
+    unread,
   }
+}
+
+/// Where the next run for `window` reads on from: the band the last run stopped at, when that
+/// run read the same window with the same edits, else the first
+export function recalcResumeFrom(
+  follow: RecalcFollow | undefined,
+  window: ClosureRange | undefined,
+  edits: string,
+): number {
+  const resume = follow?.resume
+  if (!resume || !window || resume.edits !== edits) return 0
+  const same =
+    resume.window.startRow === window.startRow &&
+    resume.window.endRow === window.endRow &&
+    resume.window.startColumn === window.startColumn &&
+    resume.window.endColumn === window.endColumn
+  return same ? resume.readThrough : 0
 }
 
 /// True when the grid has loaded cells the last recalc did not read for
