@@ -171,4 +171,40 @@ describe('a recalc over a window past the request cap', () => {
     expect(run.requests[201]!.edits).toHaveLength(2)
     expect(run.firstRows()[201]).toBe(0)
   })
+
+  // The person edits a formula cell of the rows read first while the run reading on is in
+  // flight: that run put the overlay it carried on, over the new input, and the runs after it
+  // leave the person's cells alone, so the old value stayed
+  it('drops what a run carried once an edit comes in while it runs', async () => {
+    const run = harness()
+    run.queue()
+    await vi.advanceTimersByTimeAsync(600)
+    await run.settle()
+    expect(run.screen.get('0:0')).toBe(1000)
+
+    let release = () => {}
+    run.harness.hold = new Promise((resolve) => (release = resolve))
+    await vi.advanceTimersByTimeAsync(3600)
+    expect(run.state.recalc.running).toBe(true)
+    // what typing 5 into A1 does: the grid shows it, the journal holds it, a run is asked for
+    run.screen.set('0:0', 5)
+    journal(run.state, [{ row: 0, column: 0, hasValue: true, value: 5 }])
+    run.queue()
+    run.harness.hold = null
+    release()
+    await run.settle()
+    expect(run.screen.get('0:0')).toBe(5)
+    expect(run.state.recalc.follow.get(SHEET)?.resume).toBeUndefined()
+
+    run.harness.engine = (row) => ({
+      formatted: String(2000 + row),
+      number: 2000 + row,
+      isFormula: true,
+    })
+    await vi.advanceTimersByTimeAsync(600)
+    await run.settle()
+    expect(run.screen.get('0:0')).toBe(5)
+    expect(run.screen.get('1:0')).toBe(2001)
+    expect(run.state.recalc.overlay.get(SHEET)?.has('0:0')).toBe(false)
+  })
 })
