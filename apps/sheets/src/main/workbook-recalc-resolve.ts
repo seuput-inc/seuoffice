@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { refusedRecalcMessage } from '../shared/recalc-limits'
 import {
   workbookRecalcResultSchema,
   type WorkbookRecalcRequest,
@@ -83,4 +84,16 @@ export function recalcResultForRenderer(
       ]
     }),
   })
+}
+
+/**
+ * A failed recalculation as the renderer should see it: a refusal (the engine's `recalc_refused`)
+ * carries refusedRecalcMessage, so the renderer stops asking and says why; any other failure
+ * passes as it is and may be retried.
+ */
+export function recalcErrorForRenderer(error: unknown): unknown {
+  if (typeof error !== 'object' || error === null) return error
+  const { code, message } = error as { code?: unknown; message?: unknown }
+  if (code !== 'recalc_refused') return error
+  return new Error(refusedRecalcMessage(typeof message === 'string' ? message : ''))
 }

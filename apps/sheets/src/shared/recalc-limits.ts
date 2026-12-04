@@ -18,3 +18,14 @@ export const RECALC_UNREADABLE = 'The formula engine could not read this workboo
  */
 export const RECALC_DATE_1904 =
   'The formula engine does not calculate workbooks on the 1904 date system.'
+
+/**
+ * The message a refusal reaches the renderer with. An engine that declines a workbook for good
+ * answers with the code `recalc_refused`: one that names its reason (the 1904 date system, the
+ * size bound) passes as it is, any other (the importer rejected the model) becomes
+ * RECALC_UNREADABLE, which the renderer stops asking on and explains.
+ */
+export function refusedRecalcMessage(message: string): string {
+  if (message.includes(RECALC_DATE_1904) || message.includes(RECALC_TOO_LARGE)) return message
+  return RECALC_UNREADABLE
+}
