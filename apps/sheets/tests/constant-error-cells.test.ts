@@ -70,6 +70,49 @@ describe('an error constant in the grid', () => {
     expect(read('A1')).toMatchObject({ value: '#N/A', isError: true })
     expect(read('B1').isError).toBeUndefined()
   })
+
+  // Formula mode keeps an array master's cache as a plain value (its formula stays out of the
+  // engine); #FIELD! is no error of the engine's, so the cache counts as usable and was installed
+  // as text without the flag
+  it('flags an error cache a formula keeps as its value in formula mode', () => {
+    let captured: ICellData[][] = []
+    const worksheet = {
+      getRange: () => ({
+        setValues: (matrix: ICellData[][]) => {
+          captured = matrix
+        },
+      }),
+      getSheet: () => ({ getMergedCell: () => null, getColumnWidth: () => 64 }),
+    }
+    patchWorksheetRangeInner(
+      worksheet as never,
+      undefined,
+      { startRow: 0, endRow: 0, startColumn: 0, endColumn: 1 },
+      [
+        {
+          row: 0,
+          column: 0,
+          value: '#FIELD!',
+          formula: '=A2:A3.Price',
+          arrayRef: 'A1',
+          isError: true,
+        },
+        { row: 0, column: 1, value: '#N/A', formula: '=NA()', isError: true },
+      ],
+      [],
+      [],
+      [],
+      null,
+      true,
+    )
+    const row = captured[0]!
+    expect(row[0]?.f).toBeUndefined()
+    expect(row[0]?.custom?.[CELL_ERROR_KEY]).toBe(true)
+    // a formula the engine computes is no constant
+    expect(row[1]?.f).toBe('=NA()')
+    expect(row[1]?.custom?.[CELL_ERROR_KEY]).toBeUndefined()
+    expect(reader(row)('A1')).toMatchObject({ value: '#FIELD!', isError: true })
+  })
 })
 
 describe('a value written over an error constant', () => {
