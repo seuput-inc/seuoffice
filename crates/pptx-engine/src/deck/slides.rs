@@ -34,6 +34,7 @@ use crate::slide_transfer::{
     materialize_slide_bundle,
 };
 use crate::types::{Paragraph, Slide, SlideElement, SlideSize, TextRun};
+use crate::xml_utils::{RelationshipEdit, edit_relationships};
 use crate::xml_utils::{
     attribute_of, escape_xml_attr, has_default_for, max_relationship_id_number,
     with_relationship_ids,
@@ -224,8 +225,17 @@ pub fn duplicate_slide(
 
         let src_path = path_of(src);
         if let Some(src_rels) = read_nonempty(archive, &rels_path_for(&src_path)) {
-            let cleaned = js_regex!(r#"<Relationship\s[^>]*\/notesSlide"[^>]*\/>"#, "g")
-                .replace_all(&src_rels, |_| String::new());
+            // the copy's notes are its own (copy_notes_slide), or none for a cleared copy
+            let cleaned = edit_relationships(&src_rels, |rel| {
+                if rel
+                    .attribute("Type")
+                    .is_some_and(|kind| kind.ends_with("/relationships/notesSlide"))
+                {
+                    RelationshipEdit::Remove
+                } else {
+                    RelationshipEdit::Keep
+                }
+            });
             set_entry(archive, &rels_path_for(&new_path), &cleaned);
         }
         if opts.and_then(|o| o.clear_text) != Some(true) {
