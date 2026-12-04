@@ -25,6 +25,7 @@ use crate::layout::{
     parse_layout_placeholders, placeholder_sp_xml, prepare_insert_slide_with_layout,
 };
 use crate::master_edit::{list_master_parts, parse_master_part};
+use crate::notes::copy_notes_slide;
 use crate::resource_cleanup::remove_part_with_owned_resources;
 use crate::sections::move_slide;
 use crate::slide_ids::{can_list_slide, with_slide_listed, with_slide_unlisted};
@@ -198,7 +199,8 @@ pub struct DuplicateSlideOptions {
 
 /// `duplicateSlide`: duplicate the `source_index` slide as a new slide
 /// inserted after it. The new slideK.xml includes the source slide's unsaved
-/// patches; rels are copied verbatim but with notesSlide removed.
+/// patches; rels are copied verbatim but with notesSlide removed, and the copy gets a notes
+/// slide part of its own with the source's notes (none for a `clear_text` copy).
 pub fn duplicate_slide(
     opened: &mut OpenedPptx,
     source_index: f64,
@@ -225,6 +227,9 @@ pub fn duplicate_slide(
             let cleaned = js_regex!(r#"<Relationship\s[^>]*\/notesSlide"[^>]*\/>"#, "g")
                 .replace_all(&src_rels, |_| String::new());
             set_entry(archive, &rels_path_for(&new_path), &cleaned);
+        }
+        if opts.and_then(|o| o.clear_text) != Some(true) {
+            copy_notes_slide(archive, &src_path, &new_path)?;
         }
     }
 

@@ -472,6 +472,74 @@ fn ensure_notes_master(archive: &mut PackageArchive) -> Result<Option<String>, S
     Ok(Some(path.to_owned()))
 }
 
+/// A new notes slide part path: number = existing max + 1.
+fn next_notes_path(archive: &PackageArchive) -> String {
+    let number_pattern = js_regex!(r"^ppt\/notesSlides\/notesSlide(\d+)\.xml$");
+    let mut max_num = 0.0_f64;
+    for path in archive.entries().keys() {
+        if let Some(m) = number_pattern.exec(path) {
+            max_num = max_num.max(to_number(m.get(1).unwrap_or_default()));
+        }
+    }
+    format!(
+        "ppt/notesSlides/notesSlide{}.xml",
+        number_to_string(max_num + 1.0)
+    )
+}
+
+/// `copyNotesSlide`: give `new_slide`, a copy of `source_slide`, notes of its own: a new
+/// notesSlide part with the source's notes XML, its Content_Types override, the source notes'
+/// relationships with the one to the owning slide pointed at the copy, and the copy's
+/// relationship to it. Returns the new part path; `None` when the source has no notes slide.
+/// Editing either slide's notes afterwards leaves the other's alone.
+pub(crate) fn copy_notes_slide(
+    archive: &mut PackageArchive,
+    source_slide: &str,
+    new_slide: &str,
+) -> Result<Option<String>, String> {
+    let Some(source_notes) = notes_path_for_slide(archive, source_slide)? else {
+        return Ok(None);
+    };
+    let Some(xml) = archive
+        .read_text(&source_notes)
+        .filter(|xml| !xml.is_empty())
+        .map(|xml| xml.into_owned())
+    else {
+        return Ok(None);
+    };
+    let notes_path = next_notes_path(archive);
+    set_entry(archive, &notes_path, xml);
+    add_content_type_override(archive, &notes_path, NOTES_SLIDE_CT);
+
+    let slide_target = format!("../{}", slice_utf16(new_slide, 4.0, None));
+    let mut owner_pointed = false;
+    if let Some(rels) = archive
+        .read_text(&rels_path_for(&source_notes))
+        .map(|rels| rels.into_owned())
+    {
+        let rels = js_regex!(r"<Relationship\s[^>]*>", "g").replace_all(&rels, |m| {
+            let rel = m.get(0).unwrap_or_default();
+            if attribute_of(rel, "Type").as_deref() != Some(SLIDE_REL) {
+                return rel.to_owned();
+            }
+            owner_pointed = true;
+            let target = format!(" Target=\"{}\"", escape_xml_attr(&slide_target));
+            js_regex!(r#"\sTarget\s*=\s*(?:"[^"]*"|'[^']*')"#).replace_all(rel, |_| target.clone())
+        });
+        set_entry(archive, &rels_path_for(&notes_path), rels);
+    }
+    if !owner_pointed {
+        append_relationship(archive, &notes_path, SLIDE_REL, &slide_target);
+    }
+    append_relationship(
+        archive,
+        new_slide,
+        NOTES_SLIDE_REL,
+        &format!("../{}", slice_utf16(&notes_path, 4.0, None)),
+    );
+    Ok(Some(notes_path))
+}
+
 /// `createNotesSlide`: create an empty notesSlide for a slide (part + rels +
 /// CT + slide rels); returns the part path (`None` when the presentation cannot list a notes
 /// master).
@@ -483,17 +551,7 @@ fn create_notes_slide(
         return Ok(None);
     };
 
-    let number_pattern = js_regex!(r"^ppt\/notesSlides\/notesSlide(\d+)\.xml$");
-    let mut max_num = 0.0_f64;
-    for path in archive.entries().keys() {
-        if let Some(m) = number_pattern.exec(path) {
-            max_num = max_num.max(to_number(m.get(1).unwrap_or_default()));
-        }
-    }
-    let notes_path = format!(
-        "ppt/notesSlides/notesSlide{}.xml",
-        number_to_string(max_num + 1.0)
-    );
+    let notes_path = next_notes_path(archive);
 
     let body_sp = notes_body_sp(
         "p:",
