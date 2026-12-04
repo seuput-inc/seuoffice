@@ -1406,10 +1406,11 @@ export async function writeWorkbook(
     ) {
       return { ...base, cachedValues: true }
     }
-    const skipped = uncached.length + unparsed.length + engineOnly.length
+    // One formula without a current cache is enough to withhold the claim: a reader without an
+    // engine cannot tell which of the file's values are current. The warnings name the formulas.
     return {
       ...base,
-      cachedValues: !auditSkipped && skipped < formulaCells.length && dependents.length === 0,
+      cachedValues: false,
       ...(uncached.length ? { uncached } : {}),
       ...(unparsed.length ? { unparsed } : {}),
       ...(uncached.length || engineOnly.length
