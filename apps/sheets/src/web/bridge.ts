@@ -101,7 +101,8 @@ function adopt(
   }
   return workbookFileSchema.parse({
     ...opened,
-    // the renderer-facing path is the virtual one: the engine's /work path is an implementation detail
+    // the renderer-facing name and path are the host's: the engine's /work file is an implementation detail
+    name: names.fileName,
     path: names.virtualPath,
     ...identity,
     readOnly: !editMode(),
