@@ -7,6 +7,8 @@ import {
   containsUnresolvedNames,
   parseFormulaReferences,
   recalcReadRanges,
+  recalcWindowReads,
+  recalcWindowStale,
   recalculableDefinedNames,
   shiftPinnedCells,
   usedDefinedNames,
@@ -363,5 +365,49 @@ describe('recalcReadRanges', () => {
     expect(recalcReadRanges(keys, 0, 20_000)).toEqual([
       { startRow: 2, endRow: 3, startColumn: 1, endColumn: 2 },
     ])
+  })
+})
+
+describe('recalcWindowReads', () => {
+  // A 101-row sheet with a formula in each of 1000 columns, its index cut at 100k formulas: a
+  // full-width band of 18 rows used up the whole budget, so rows 19-101 never got a value
+  const keys = new Set<number>()
+  for (let row = 0; row <= 100; row += 1) {
+    for (let column = 0; column < 1000; column += 1) keys.add(cellKey(row, column))
+  }
+  const window = { startRow: 0, endRow: 100, startColumn: 0, endColumn: 40 }
+
+  it('reads every formula cell of the window the grid has loaded', () => {
+    const { reads, complete } = recalcWindowReads(keys, window, 20_000)
+    const read = new Set<number>()
+    for (const range of reads) {
+      for (let row = range.startRow; row <= range.endRow; row += 1) {
+        for (let column = range.startColumn; column <= range.endColumn; column += 1) {
+          read.add(cellKey(row, column))
+        }
+      }
+    }
+    for (let row = 0; row <= 100; row += 1) {
+      for (let column = 0; column <= 40; column += 1) {
+        expect(read.has(cellKey(row, column)), `row ${row} column ${column}`).toBe(true)
+      }
+    }
+    // the columns off screen are still to read
+    expect(complete).toBe(false)
+  })
+
+  it('runs again only once the grid loads past the window it read', () => {
+    const follow = { anchorRow: 0, complete: false, window }
+    expect(recalcWindowStale(follow, { ...window, endRow: 60 })).toBe(false)
+    expect(recalcWindowStale(follow, { ...window, startColumn: 30, endColumn: 70 })).toBe(true)
+    expect(recalcWindowStale(follow, { ...window, startRow: 50, endRow: 150 })).toBe(true)
+    expect(recalcWindowStale({ ...follow, complete: true }, { ...window, endColumn: 900 })).toBe(
+      false,
+    )
+  })
+
+  it('reads the whole sheet when it fits', () => {
+    const small = new Set([cellKey(2, 1), cellKey(80, 2)])
+    expect(recalcWindowReads(small, window, 20_000).complete).toBe(true)
   })
 })
