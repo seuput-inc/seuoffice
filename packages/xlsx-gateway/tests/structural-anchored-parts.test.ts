@@ -151,4 +151,50 @@ describe('rows shift the drawings and tables a worksheet anchors', () => {
     expect(saved.drawing).toBe(DRAWING)
     expect(saved.table).toContain('ref="A5:B7"')
   })
+
+  it('reads relationship prefixes bound on the elements that use them', async () => {
+    const sheet =
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetData><row r="4"><c r="A4"><v>7</v></c></row></sheetData>' +
+      `<drawing xmlns:d="${REL}" d:id="rId1"/>` +
+      `<tableParts count="1" xmlns:q="${REL}"><tablePart q:id="rId2"/></tableParts></worksheet>`
+    const saved = await save(await workbook(sheet, rels('"')), INSERT)
+    expect(saved.sheet).toContain('<row r="6"><c r="A6"><v>7</v></c></row>')
+    expect(saved.drawing).toContain('<xdr:row>4</xdr:row>')
+    expect(saved.table).toContain('ref="A5:B7"')
+  })
+
+  it('follows a prefix rebound on an inner element', async () => {
+    // r is the relationships prefix at the root but not under tableParts
+    const sheet =
+      `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${REL}">` +
+      '<sheetData><row r="4"><c r="A4"><v>7</v></c></row></sheetData><drawing r:id="rId1"/>' +
+      `<tableParts count="1" xmlns:r="urn:example:other" xmlns:q="${REL}">` +
+      '<tablePart r:id="rId1" q:id="rId2"/></tableParts></worksheet>'
+    const saved = await save(await workbook(sheet, rels('"')), INSERT)
+    expect(saved.drawing).toContain('<xdr:row>4</xdr:row>')
+    expect(saved.table).toContain('ref="A5:B7"')
+  })
+
+  it('refuses to save when the sheet relationships part is not well-formed', async () => {
+    const whole = rels('"')
+    for (const broken of [
+      whole.slice(0, whole.indexOf('../tables/') + 5),
+      whole.replace('</Relationships>', ''),
+      whole.replace('/>', '>'),
+    ]) {
+      await expect(save(await workbook(sheetXml('"'), broken), INSERT)).rejects.toThrow(
+        SHEET_RELS_PATH,
+      )
+    }
+  })
+
+  it('refuses to save when a relationship target is not a package path', async () => {
+    for (const target of ['../../../outside.xml', '%zz', 'https://example.com/drawing.xml']) {
+      const broken = rels('"').replace('../drawings/drawing1.xml', target)
+      await expect(save(await workbook(sheetXml('"'), broken), INSERT)).rejects.toThrow(
+        'Invalid OPC relationship target',
+      )
+    }
+  })
 })
