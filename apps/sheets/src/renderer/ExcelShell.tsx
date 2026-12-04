@@ -65,6 +65,7 @@ import {
 } from './paste-special'
 import { COLOR_SCHEMES, FONT_SCHEMES, THEME_PRESETS } from './themes'
 import { getLang, useI18n, type StringKey } from './i18n/locale'
+import { RibbonScrollCues } from './ribbon-scroll-cues'
 import { NameManagerDialog, type DefinedNameAction, type DefinedNameRow } from './NameManagerDialog'
 import {
   NUMBER_FORMAT_LABEL,
@@ -1170,6 +1171,7 @@ export function ExcelShell({
             aiOpen={aiDock.open}
             onAiToggle={() => setIsCopilotOpen((open) => !open)}
           />
+          <RibbonScrollCues host={collapse.rootRef} />
         </header>
       )}
 
