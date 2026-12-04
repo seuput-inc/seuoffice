@@ -129,6 +129,21 @@ describe('a value written over an error constant', () => {
     expect(payload[0]![1]!.custom).toBeNull()
   })
 
+  // A range command may hand every cell of the range one value object: dropping the flag on it
+  // in place gave the next cell the custom of the first, and with it the first cell's lock
+  it('keeps each cell of a range its own custom when the cells share one value', () => {
+    const shared: ICellData = { v: 'typed' }
+    const payload: Record<number, Record<number, ICellData>> = { 0: { 0: shared, 1: shared } }
+    const current = [
+      { ...flagged(), custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: false } },
+      { ...flagged(), custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: true } },
+    ]
+    clearReplacedErrorConstants((_row, column) => current[column], payload)
+    expect(payload[0]![0]!.custom).toEqual({ [CELL_LOCKED_KEY]: false })
+    expect(payload[0]![1]!.custom).toEqual({ [CELL_LOCKED_KEY]: true })
+    expect(shared).toEqual({ v: 'typed' })
+  })
+
   // A reload installs the file's cell (the error constant) and replays the session's edit on it
   it('loses the flag when the journal replays an edit over a reloaded cell', () => {
     const cells: ICellData[] = [flagged(), flagged()]
