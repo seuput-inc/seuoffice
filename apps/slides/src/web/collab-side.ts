@@ -8,6 +8,7 @@ import { slideDurableId } from '@seuoffice/pptx-engine'
 import { historyMode, webLanguage } from '@seuoffice/web-platform'
 import type { CollabAdapter } from '@seuoffice/collab/client'
 import { showToast } from '../renderer/components/toast-bus'
+import { RefusedEdit } from './refusals'
 import { buildSlideUpdate, rebuildSlide } from '../main/session-state'
 import type { SlideUpdate, SlidesApi } from '../shared/ipc'
 import {
@@ -257,7 +258,8 @@ export function openSlidesCollab(
       () => page.redraw({ update: { order: before(), slides: [] }, rebuild: true }),
       REBUILD_AFTER_MS,
     )
-    throw new Error(NOTICES.en[kind])
+    // explained already: a refusal nobody awaits goes no further (refusals.ts)
+    throw new RefusedEdit(NOTICES.en[kind])
   }
   const members: Partial<SlidesApi> = { ...held }
   for (const name of page.editMembers) {
