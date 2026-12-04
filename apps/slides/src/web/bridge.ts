@@ -27,6 +27,7 @@ import type { Redraw, SlidesCollabHandles } from './collab-side'
 import type { SlidePresence } from '../renderer/slide-presence'
 import { coEditDeck, deckEdits, installHostSave, requestRendererSave } from './deck-edits'
 import { deckReads } from './deck-reads'
+import { guardUnansweredRefusals } from './refusals'
 import { currentSession, openPptxForWeb, renderDeck } from './session'
 
 // `ready` must say so before anything asks for the document
@@ -218,18 +219,6 @@ function unsupportedMembers(
   names: ReadonlyArray<keyof SlidesApi>,
 ): Partial<SlidesApi> {
   return Object.fromEntries(names.map((name) => [name, desktopOnly(feature)]))
-}
-
-/**
- * A refusal nobody waited for (a menu or a drag that starts an edit and moves on) would surface
- * as an uncaught rejection: it goes no further, and in edit mode it is explained to the person.
- */
-function guardUnansweredRefusals(): void {
-  window.addEventListener('unhandledrejection', (event) => {
-    if (!(event.reason instanceof WebUnsupportedError)) return
-    event.preventDefault()
-    if (EXPLAINS) explainDesktopOnly()
-  })
 }
 
 let reported = false
@@ -439,7 +428,10 @@ const desktopFiles: Partial<DesktopFilesApi> = {
 
 export function installBridges(): void {
   setUiLang(webLanguage() as SlidesLang)
-  guardUnansweredRefusals()
+  // an unawaited refusal goes no further, and in edit mode it is explained to the person
+  guardUnansweredRefusals(window, () => {
+    if (EXPLAINS) explainDesktopOnly()
+  })
   if (editMode()) installHostSave()
   installWebBridge('slidesApi', createWebBridge<SlidesApi>('slidesApi', slidesApi))
   installWebBridge('desktop', createWebBridge<DesktopFilesApi>('desktop', desktopFiles))
