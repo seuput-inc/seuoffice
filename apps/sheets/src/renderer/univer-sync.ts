@@ -24,6 +24,8 @@ import {
   LifecycleStages,
   type Nullable,
   RANGE_TYPE,
+  RedoCommand,
+  UndoCommand,
   VerticalAlign,
   WrapStrategy,
   type CustomData,
@@ -8215,6 +8217,28 @@ export function clearReplacedErrorConstants(
     }
     if (row) rows[rowKey] = row
   }
+}
+
+/// The command service's hook before a set-range-values mutation runs: drops the error flag of
+/// the cells the write replaces (clearReplacedErrorConstants). An undo or a redo puts cells back
+/// as they were, the flag of a constant it restores included, so it is left alone: Univer names
+/// the command that ran a mutation in its `trigger`.
+export function clearErrorConstantsBeforeWrite(
+  sheetOf: (
+    subUnitId: string,
+  ) => { getCellRaw(row: number, column: number): Nullable<ICellData> } | null | undefined,
+  params: unknown,
+): void {
+  const payload = params as
+    { subUnitId?: string; cellValue?: unknown; trigger?: string } | undefined
+  if (payload?.subUnitId === undefined) return
+  if (payload.trigger === UndoCommand.id || payload.trigger === RedoCommand.id) return
+  const sheet = sheetOf(payload.subUnitId)
+  if (!sheet) return
+  clearReplacedErrorConstants(
+    (row, column) => sheet.getCellRaw(row, column) ?? undefined,
+    payload.cellValue,
+  )
 }
 
 function installCustom(

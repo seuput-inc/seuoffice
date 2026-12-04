@@ -31,7 +31,7 @@ import {
   installInjectorResolutionGuard,
   installWrapMeasureLifecycle,
   noteSidecarCrash,
-  clearReplacedErrorConstants,
+  clearErrorConstantsBeforeWrite,
 } from './univer-sync'
 import { installGridGrowth } from './grid-growth'
 import { installAltEnterWrap } from './alt-enter-wrap'
@@ -4036,18 +4036,11 @@ export function App({
         if (event.id === SET_RANGE_VALUES_COMMAND || event.id === SET_RANGE_VALUES_MUTATION) {
           if (event.id === SET_RANGE_VALUES_MUTATION) {
             // A value written over an error constant is no longer that error
-            const payload = event.params as { subUnitId?: string; cellValue?: unknown } | undefined
-            const target =
-              payload?.subUnitId === undefined
-                ? undefined
-                : runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(payload.subUnitId)
-            if (target) {
-              const sheet = target.getSheet()
-              clearReplacedErrorConstants(
-                (row, column) => sheet.getCellRaw(row, column) ?? undefined,
-                payload?.cellValue,
-              )
-            }
+            clearErrorConstantsBeforeWrite(
+              (subUnitId) =>
+                runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(subUnitId)?.getSheet(),
+              event.params,
+            )
           }
           // Quadratic array-criteria formulas (distinct-count COUNTIF idioms
           // over 80k+ rows) freeze the main-thread formula engine for
