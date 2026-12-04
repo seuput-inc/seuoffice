@@ -8167,14 +8167,17 @@ export function customWithoutErrorFlag(
 /// of their own, which the save writes as they are, never as the file's error constant. The
 /// flag goes both from the cell's current custom and from a custom the write carries (Univer's
 /// editor copies the cell's custom into the value it writes); the rest of either custom stays.
-/// Mutates `cellValue` in place: called on the payload before the mutation applies it.
+/// Each such cell gets a new data object, and its row a new map: one value object may stand for
+/// many cells of a range, each with custom of its own, and is never changed in place.
 export function clearReplacedErrorConstants(
   current: (row: number, column: number) => ICellData | null | undefined,
   cellValue: unknown,
 ): void {
   if (typeof cellValue !== 'object' || cellValue === null) return
-  for (const [rowKey, rowValue] of Object.entries(cellValue)) {
+  const rows = cellValue as Record<string, unknown>
+  for (const [rowKey, rowValue] of Object.entries(rows)) {
     if (typeof rowValue !== 'object' || rowValue === null) continue
+    let row: Record<string, unknown> | undefined
     for (const [columnKey, cell] of Object.entries(rowValue as Record<string, unknown>)) {
       if (typeof cell !== 'object' || cell === null) continue
       const data = cell as ICellData
@@ -8182,8 +8185,11 @@ export function clearReplacedErrorConstants(
       const base =
         data.custom !== undefined ? data.custom : current(Number(rowKey), Number(columnKey))?.custom
       const custom = customWithoutErrorFlag(base)
-      if (custom !== undefined) data.custom = custom as ICellData['custom']
+      if (custom === undefined) continue
+      row ??= { ...(rowValue as Record<string, unknown>) }
+      row[columnKey] = { ...data, custom: custom as ICellData['custom'] }
     }
+    if (row) rows[rowKey] = row
   }
 }
 
