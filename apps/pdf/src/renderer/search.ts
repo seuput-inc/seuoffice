@@ -391,6 +391,21 @@ function startsRun(step: GlyphStep, run: TextRun): boolean {
   return Math.hypot(step.x - e, step.y - f) <= size * 0.02 + 0.01
 }
 
+/** How far a run's first letters may lie past where the stream stands when its origin cannot place it */
+const LOOK_AHEAD = 256
+
+/** Index of the first entry of the ascending `list` that is at least `p` */
+function firstAtOrAfter(list: number[], p: number): number {
+  let lo = 0
+  let hi = list.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (list[mid]! < p) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
 /**
  * Give each run the advances of the glyphs that drew it (`IndexedItem.adv`).
  * pdf.js builds the text content from the same glyphs in the same order, so
@@ -404,8 +419,10 @@ function startsRun(step: GlyphStep, run: TextRun): boolean {
  * glyphs leave the stream, but keep the estimate. A run that does not match
  * (reordered right-to-left text, a glyph mapped to other characters) keeps the
  * estimate, and the next run picks the stream up where its own text starts.
- * The search for that start is capped per page, so a page whose runs never
- * match still takes time linear in its glyphs.
+ * That start is looked up by font and origin rather than scanned for, so runs
+ * that never match cost each other nothing and a page takes time linear in
+ * its glyphs and runs; a run whose origin says nothing (it opens with a space,
+ * or names no font) looks a fixed number of glyphs ahead.
  */
 async function attachGlyphAdvances(page: PDFPageProxy, runs: TextRun[]): Promise<void> {
   let steps: Step[] | null = null
@@ -421,31 +438,62 @@ async function attachGlyphAdvances(page: PDFPageProxy, runs: TextRun[]): Promise
     const step = steps[q]
     return step && 'unicode' in step && !isBlank(step.unicode) ? step : null
   }
-  // candidate starts the whole page may try: a few per glyph
-  let budget = 4 * steps.length + 64
+  // every glyph by font and origin, rounded to whole PDF units, in stream order
+  const byOrigin = new Map<string, number[]>()
+  const cell = (font: string, x: number, y: number): string =>
+    `${font}|${Math.round(x)}|${Math.round(y)}`
+  for (let q = 0; q < steps.length; q++) {
+    const glyph = glyphAt(q)
+    if (!glyph || !Number.isFinite(glyph.x) || !Number.isFinite(glyph.y)) continue
+    const key = cell(glyph.font, glyph.x, glyph.y)
+    const list = byOrigin.get(key)
+    if (list) list.push(q)
+    else byOrigin.set(key, [q])
+  }
   let p = 0
   for (const run of runs) {
     const { item, str } = run
-    if (budget <= 0) break
     // pick the stream up where the run's first letters are drawn: right here
     // unless a run before did not match
     const head = str.replace(/\s+/gu, '').slice(0, 4).normalize('NFKC')
     if (!head) continue
     const drawsHead = (q: number): boolean => {
       let drawn = ''
-      for (let r = q; r < steps.length && drawn.length < head.length; r++) {
+      for (let r = q; r < steps.length && r < q + LOOK_AHEAD && drawn.length < head.length; r++) {
         drawn += (glyphAt(r)?.unicode ?? '').normalize('NFKC')
       }
       return drawn.startsWith(head)
     }
-    let start = -1
-    for (let q = p; q < steps.length && budget > 0; q++) {
+    const fits = (q: number): boolean => {
       const glyph = glyphAt(q)
-      if (!glyph) continue
-      budget--
-      if (startsRun(glyph, run) && drawsHead(q)) {
-        start = q
-        break
+      return !!glyph && startsRun(glyph, run) && drawsHead(q)
+    }
+    let start = -1
+    const [a = 0, b = 0, , , e = 0, f = 0] = run.transform
+    if (item.font !== undefined && !/^\s/u.test(str) && Number.isFinite(e) && Number.isFinite(f)) {
+      // the glyphs drawn at the run's origin (and the cells its tolerance reaches), not yet taken
+      const reach = Math.ceil(Math.hypot(a, b) * 0.02 + 0.01)
+      for (let cx = Math.round(e) - reach; cx <= Math.round(e) + reach; cx++) {
+        for (let cy = Math.round(f) - reach; cy <= Math.round(f) + reach; cy++) {
+          const list = byOrigin.get(cell(item.font, cx, cy))
+          if (!list) continue
+          for (
+            let n = firstAtOrAfter(list, p), tries = 0;
+            n < list.length && tries < 8;
+            n++, tries++
+          ) {
+            const q = list[n]!
+            if (start >= 0 && q >= start) break
+            if (fits(q)) start = q
+          }
+        }
+      }
+    } else {
+      for (let q = p; q < steps.length && q < p + LOOK_AHEAD; q++) {
+        if (fits(q)) {
+          start = q
+          break
+        }
       }
     }
     if (start < 0) continue

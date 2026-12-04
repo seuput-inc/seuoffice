@@ -1,11 +1,18 @@
 import {
   PDFDocument,
+  PDFHexString,
+  PDFString,
   StandardFonts,
+  beginText,
   degrees,
   drawObject,
+  endText,
+  moveText,
   popGraphicsState,
   pushGraphicsState,
   setCharacterSpacing,
+  setFontAndSize,
+  showText,
 } from 'pdf-lib'
 import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
@@ -167,5 +174,107 @@ describe('matching runs to a page whose glyphs do not match them', () => {
     expect(x2).toBeLessThanOrEqual(30)
     // and a run with no width places no box at all
     expect(searchInIndex(idx, 'kl')).toEqual([])
+  })
+})
+
+/**
+ * Six right-to-left lines (Hebrew, which pdf.js hands out reversed, so they never
+ * match the glyphs drawn) and then '\uac00iiiiiiiiWW', all in one CID font without
+ * an embedded program whose /W gives the syllable a full em and every other
+ * glyph half of one.
+ */
+async function rtlThenCidFixture(): Promise<Uint8Array> {
+  const pdf = await PDFDocument.create()
+  const page = pdf.addPage([300, 300])
+  const ctx = pdf.context
+  // CID 1 is U+AC00, 2 'i', 3 'W', 4 to 7 the Hebrew letters alef to dalet
+  const chars = ['AC00', '0069', '0057', '05D0', '05D1', '05D2', '05D3']
+  const toUnicode = ctx.register(
+    ctx.stream(
+      [
+        '/CIDInit /ProcSet findresource begin',
+        '12 dict begin',
+        'begincmap',
+        '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+        '/CMapName /Adobe-Identity-UCS def',
+        '/CMapType 2 def',
+        '1 begincodespacerange',
+        '<0000> <FFFF>',
+        'endcodespacerange',
+        `${chars.length} beginbfchar`,
+        ...chars.map((u, n) => `<${(n + 1).toString(16).padStart(4, '0')}> <${u}>`),
+        'endbfchar',
+        'endcmap',
+        'CMapName currentdict /CMap defineresource pop',
+        'end',
+        'end',
+      ].join('\n'),
+    ),
+  )
+  const descriptor = ctx.register(
+    ctx.obj({
+      Type: 'FontDescriptor',
+      FontName: 'DoubleWidthCid',
+      Flags: 32,
+      FontBBox: [0, -200, 1000, 800],
+      ItalicAngle: 0,
+      Ascent: 800,
+      Descent: -200,
+      CapHeight: 700,
+      StemV: 80,
+    }),
+  )
+  const cidFont = ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'CIDFontType2',
+      BaseFont: 'DoubleWidthCid',
+      CIDSystemInfo: {
+        Registry: PDFString.of('Adobe'),
+        Ordering: PDFString.of('Identity'),
+        Supplement: 0,
+      },
+      FontDescriptor: descriptor,
+      DW: 1000,
+      W: [2, [500, 500, 500, 500, 500, 500]],
+    }),
+  )
+  const type0 = ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'Type0',
+      BaseFont: 'DoubleWidthCid',
+      Encoding: 'Identity-H',
+      DescendantFonts: [cidFont],
+      ToUnicode: toUnicode,
+    }),
+  )
+  const name = page.node.newFontDictionary('DoubleWidthCid', type0)
+  const rtl = Array.from({ length: 6 }, (_, n) => [
+    beginText(),
+    setFontAndSize(name, 20),
+    moveText(20, 260 - n * 24),
+    showText(PDFHexString.of('0004000500060007')),
+    endText(),
+  ]).flat()
+  page.pushOperators(
+    ...rtl,
+    beginText(),
+    setFontAndSize(name, 20),
+    moveText(20, 100),
+    showText(PDFHexString.of(`0001${'0002'.repeat(8)}00030003`)),
+    endText(),
+  )
+  return pdf.save()
+}
+
+describe('runs after right-to-left runs that do not match', () => {
+  it('still get the glyph advances (six RTL lines, then a 1000/500 CID line)', async () => {
+    const idx = await index(await rtlThenCidFixture())
+    expect(idx[0]!.text).toContain('\uac00iiiiiiiiWW')
+    // the syllable is a 20pt em and each 'i' half of one: 'WW' runs 120..140
+    const [x1, x2] = wwOnLine(idx)
+    expect(x1).toBeCloseTo(120, 3)
+    expect(x2).toBeCloseTo(140, 3)
   })
 })
