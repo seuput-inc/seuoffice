@@ -22,6 +22,8 @@ export function showToast(text: string, kind: 'success' | 'error' = 'success'): 
 export interface NoticeData {
   text: string
   copy?: string
+  /** `error` for a failure or a refusal, shown apart from the other notices */
+  tone?: 'error'
 }
 
 let emitNotice: ((notice: NoticeData) => void) | null = null

@@ -2876,7 +2876,7 @@ export function App({
     installStructureLockedSheetGuard(runtime, lazyWorkbookRef, (sheet) => {
       const refused = t('appStructureLocked', { sheet })
       setMessage(refused)
-      showNotice({ text: refused })
+      showNotice({ text: refused, tone: 'error' })
     })
     // Sheet2, Sheet3 after Sheet1 whatever the UI language (issue #389)
     installNewSheetNaming(runtime)
