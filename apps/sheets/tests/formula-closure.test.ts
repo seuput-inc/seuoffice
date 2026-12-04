@@ -544,7 +544,7 @@ describe('recalcWindowBatches', () => {
       anchorRow: 0,
       complete: false,
       windowUnread: true as const,
-      resume: { window, readThrough: 16, edits: 'A1' },
+      resume: { window, readThrough: 16, edits: 'A1', unsupported: 0 },
     }
     expect(recalcResumeFrom(follow, window, 'A1')).toBe(16)
     expect(recalcResumeFrom(follow, { ...window }, 'A1')).toBe(16)
