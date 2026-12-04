@@ -2745,6 +2745,62 @@ export function queueFormulaRecalc(
   }, RECALC_DEBOUNCE_MS)
 }
 
+/// At most one window-following run this often: each run reads thousands of sidecar cells
+const RECALC_FOLLOW_COOLDOWN_MS = 3000
+
+/// Partial recalc windows follow the user: once the grid loads cells the last run did not read,
+/// they would show raw (possibly poisoned or missing) file cache, so the sidecar recalc runs
+/// again for the new window. A run in flight, a pending debounce (re-queuing would RESET it and
+/// starve the open-time recalc while streaming keeps patching every ~250ms) and the cooldown
+/// after a run hold that back; the window is then kept pending and followed once they end.
+export function followRecalcWindow(
+  runtime: UniverRuntime,
+  lazyWorkbookRef: { current: LazyWorkbookState | null },
+  setMessage: (message: string) => void,
+  sheetId: string,
+  loaded: IRange,
+): void {
+  const state = lazyWorkbookRef.current
+  if (!state || state.formulaMode || state.closure.status !== 'unavailable') return
+  const recalc = state.recalc
+  const follow = recalc.follow.get(sheetId)
+  if (follow && !recalcWindowStale(follow, loaded)) return
+  if (recalc.running || recalc.timer !== null) {
+    recalc.windowPending = sheetId
+    return
+  }
+  const wait = recalc.lastRunAt + RECALC_FOLLOW_COOLDOWN_MS - Date.now()
+  if (wait > 0) {
+    recalc.windowPending = sheetId
+    if (recalc.windowTimer === null) {
+      recalc.windowTimer = setTimeout(() => {
+        recalc.windowTimer = null
+        if (lazyWorkbookRef.current === state) {
+          followPendingRecalcWindow(runtime, lazyWorkbookRef, setMessage)
+        }
+      }, wait)
+    }
+    return
+  }
+  recalc.windowPending = null
+  queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
+}
+
+/// Follows the window a run, a debounce or the cooldown held back, once: the pending mark is
+/// cleared first, so only a window the grid loads again marks it anew
+export function followPendingRecalcWindow(
+  runtime: UniverRuntime,
+  lazyWorkbookRef: { current: LazyWorkbookState | null },
+  setMessage: (message: string) => void,
+): void {
+  const state = lazyWorkbookRef.current
+  const sheetId = state?.recalc.windowPending
+  if (!state || !sheetId) return
+  state.recalc.windowPending = null
+  const loaded = state.loadedRanges.get(sheetId)
+  if (loaded) followRecalcWindow(runtime, lazyWorkbookRef, setMessage, sheetId, loaded)
+}
+
 /// A truncated formula index (>100k formulas on one sheet) normally retires
 /// the engine for the session: the cold import of that file class grinds for
 /// minutes, and the cached values already on screen are Excel's own results.
@@ -3043,6 +3099,10 @@ async function runFormulaRecalc(
   } finally {
     if (state.recalc.generation === generation) {
       state.recalc.running = false
+      // a window the grid loaded while this run was in flight
+      if (lazyWorkbookRef.current === state) {
+        followPendingRecalcWindow(runtime, lazyWorkbookRef, setMessage)
+      }
       // A sheet switched to while this run was in flight got its first-follow
       // queue attempt swallowed by the running/cooldown guards, and nothing
       // rechecks a fully loaded viewport — chain one run for it. STRICTLY a
@@ -3569,25 +3629,7 @@ async function loadRange(
         )
         if (!state.flags.preloadRunning) state.loadedRanges.set(sheetId, availableRange)
         patchedRange = availableRange
-        // Partial recalc windows follow the user: once the grid loads cells
-        // the last run did not read, they would show raw (possibly poisoned or
-        // missing) file cache — re-run the sidecar recalc for the new window
-        // (r141 reopen).
-        const recalc = state.recalc
-        const follow = recalc.follow.get(sheetId)
-        if (
-          !state.formulaMode &&
-          state.closure.status === 'unavailable' &&
-          !recalc.running &&
-          // a pending debounce counts as in flight: re-queuing would RESET
-          // the timer and starve the open-time recalc while streaming keeps
-          // patching every ~250ms
-          recalc.timer === null &&
-          Date.now() - recalc.lastRunAt > 3000 &&
-          (!follow || recalcWindowStale(follow, availableRange))
-        ) {
-          queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
-        }
+        followRecalcWindow(runtime, lazyWorkbookRef, setMessage, sheetId, availableRange)
       }
     }
     const result = mapped.raw

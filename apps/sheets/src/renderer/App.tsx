@@ -5869,6 +5869,8 @@ export function App({
         follow: new Map(),
         running: false,
         lastRunAt: 0,
+        windowPending: null,
+        windowTimer: null,
       },
     }
     // Column outline levels arrive with the sheet metadata; seed them now.
