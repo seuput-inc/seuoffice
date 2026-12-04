@@ -1628,7 +1628,7 @@ export async function activateFormulaClosure(
       }
       if (result.truncated) {
         recordCachedFormulaValues(state, sheet.id, result.cells)
-        if (truncatedIndexRetiresEngine(state)) state.recalc.engineOverBudget = true
+        if (truncatedIndexRetiresEngine(state)) retireRecalcEngine(state, 'appRecalcTooLarge')
         return giveUp()
       }
       if (result.indexingComplete) {
@@ -2690,6 +2690,13 @@ export function recalcRefusalAtOpen(
   return recalcOverBudgetAtOpen(fileBytes, gridCellCount) ? 'appRecalcTooLarge' : null
 }
 
+/// Turns the recalc engine off for the session and keeps the first reason why, which the notice
+/// then states
+function retireRecalcEngine(state: LazyWorkbookState, refusal: RecalcRefusal): void {
+  state.recalc.engineOverBudget = true
+  state.recalc.refusal ??= refusal
+}
+
 /// Tells the person once a session why formulas are not recalculated, whether the open's size
 /// gate or a host refused
 function noticeRecalcRefusal(
@@ -2792,7 +2799,7 @@ export async function recalcFormulaCellKeys(
   if (result.truncated) {
     recordCachedFormulaValues(state, sheetId, result.cells)
     if (truncatedIndexRetiresEngine(state)) {
-      state.recalc.engineOverBudget = true
+      retireRecalcEngine(state, 'appRecalcTooLarge')
       return null
     }
     const keys = new Set<number>()
@@ -2910,6 +2917,11 @@ async function runFormulaRecalc(
   try {
     const keys = await recalcFormulaCellKeys(state, sheetId)
     if (lazyWorkbookRef.current !== state) return
+    // the index this run read may have turned the engine off for the session
+    if (state.recalc.engineOverBudget) {
+      if (isActiveSheet(runtime, sheetId)) noticeRecalcRefusal(state, setMessage)
+      return
+    }
     if (!keys || keys.size === 0) {
       // nothing to recalculate on this sheet: mark it followed so the
       // finished-run chain below doesn't loop on it forever
@@ -3013,8 +3025,7 @@ async function runFormulaRecalc(
     // session, as after a truncated formula index, and the person is told why.
     const refusal = error instanceof Error ? recalcRefusal(error.message) : null
     if (refusal) {
-      state.recalc.engineOverBudget = true
-      state.recalc.refusal = refusal
+      retireRecalcEngine(state, refusal)
       if (isActiveSheet(runtime, sheetId)) noticeRecalcRefusal(state, setMessage)
       return
     }
