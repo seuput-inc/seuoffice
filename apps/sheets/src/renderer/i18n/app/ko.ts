@@ -691,6 +691,8 @@ export const ko = {
   appRecalcDone: '편집에 따라 수식을 다시 계산했습니다({count}개 셀, 엔진 대체).',
   appRecalcUnreadable:
     '이 통합 문서의 수식은 여기서 계산할 수 없습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
+  appRecalcDate1904:
+    '이 통합 문서는 1904 날짜 체계를 써서 여기서는 수식을 계산하지 않습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
   appRecalcTooLarge:
     '통합 문서가 너무 커서 여기서는 수식을 계산할 수 없습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
   appIndexing: '{name}의 인덱스를 만드는 중: {rows}행 준비됨.',

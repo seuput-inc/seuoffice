@@ -8,3 +8,10 @@ export const RECALC_TOO_LARGE = 'The workbook is too large for the formula engin
 
 /** The formula engine stopped on this workbook (its importer refused the file) */
 export const RECALC_UNREADABLE = 'The formula engine could not read this workbook.'
+
+/**
+ * The workbook counts dates from 1904, which the formula engine does not: every date it computed
+ * would be 1462 days off. The engine sends this text (DATE_1904_REFUSAL in recalc.rs).
+ */
+export const RECALC_DATE_1904 =
+  'The formula engine does not calculate workbooks on the 1904 date system.'

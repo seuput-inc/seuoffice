@@ -665,6 +665,8 @@ export const en = {
   appRecalcDone: 'Formulas recalculated from your edits ({count} cells, engine fallback).',
   appRecalcUnreadable:
     'The formulas of this workbook cannot be calculated here: formula cells show the values saved in the file.',
+  appRecalcDate1904:
+    'This workbook counts dates from 1904, which the formula engine here does not: formula cells show the values saved in the file.',
   appRecalcTooLarge:
     'This workbook is too large to calculate formulas here: formula cells show the values saved in the file.',
   appIndexing: 'Indexing {name}: {rows} rows ready.',
