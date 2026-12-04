@@ -16,6 +16,7 @@
 // and connectionPoint through updateConnectorsForMoved; scaleOffset through
 // setSlideSize; embeddedFontBlocks through staleEmbeddedTypefaces,
 // stripEmbeddedFonts and runStyle/collectRuns through editedGlyphDemand.
+import { createHash } from 'node:crypto'
 import JSZip from 'jszip'
 import {
   connectionSiteForSide,
@@ -46,9 +47,10 @@ import {
   stripEmbeddedFonts,
   stripStaleEmbeddedFonts,
 } from './reference/embedded-fonts'
+import { notesPathForSlide } from './reference/notes'
 import type { SlideElement } from './reference/types'
 import type { CallSpec, Input } from '../docx-diff/calls-spec'
-import { deckInput, deckNamed, deckOp } from './deck-ops'
+import { deckBytes, deckInput, deckNamed, deckOp } from './deck-ops'
 
 type Args = Record<string, unknown>
 
@@ -254,6 +256,41 @@ const DUPLICATE: Input[] = [
     },
   ),
 ]
+
+/**
+ * The class of divergences.json a duplicateSlide input falls in when its slide has speaker notes
+ * and keeps its text: the Rust copy gets a notes slide part of its own (copy_notes_slide of
+ * crates/pptx-engine/src/notes.rs), while the frozen TypeScript drops the notes relationship and
+ * the copy has none. Read off the deck before any call; an input it does not name (a mutation,
+ * a cleared copy, a slide without notes, a deck that does not open) is compared as any other.
+ */
+const DUPLICATE_KEEPS_NOTES = 'duplicate-keeps-speaker-notes'
+
+const inputKey = (text: string, args: Args): string =>
+  createHash('sha256')
+    .update(JSON.stringify([text, args]))
+    .digest('hex')
+
+async function copiesNotes({ text = '', args = {} }: Input): Promise<boolean> {
+  if (args.clearText === true) return false
+  try {
+    const opened = await openPptx(await deckBytes(text, args))
+    const slide = opened.deck.slides[args.slide as number]
+    return !!slide?.path && notesPathForSlide(opened.archive, slide.path) !== null
+  } catch {
+    return false
+  }
+}
+
+const NOTED_DUPLICATES = new Set(
+  (
+    await Promise.all(
+      DUPLICATE.map(async (input) =>
+        (await copiesNotes(input)) ? inputKey(input.text ?? '', input.args ?? {}) : null,
+      ),
+    )
+  ).filter((key): key is string => key !== null),
+)
 
 const PASTE: Input[] = [
   ...LIST_FORMS.flatMap((deck) => [
@@ -1379,6 +1416,8 @@ export const DECKSLIDES: CallSpec[] = [
         ),
       ),
     built: DUPLICATE,
+    listed: (text, args) =>
+      NOTED_DUPLICATES.has(inputKey(text, args)) ? DUPLICATE_KEEPS_NOTES : undefined,
   },
   {
     fn: 'pptxDeckslides.index.copySlide',
