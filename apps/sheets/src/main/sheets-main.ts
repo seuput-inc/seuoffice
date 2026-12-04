@@ -173,7 +173,11 @@ import {
   diagramPictureExtOfName,
 } from '@seuoffice/file-parse'
 import { familyInfoFor } from '@seuoffice/font-metrics'
-import { recalcResultForRenderer, resolveRecalcRequest } from './workbook-recalc-resolve'
+import {
+  recalcErrorForRenderer,
+  recalcResultForRenderer,
+  resolveRecalcRequest,
+} from './workbook-recalc-resolve'
 import { resolveWorkbookSave } from './workbook-save-resolve'
 import {
   promoteFileAtomically,
@@ -2960,13 +2964,17 @@ export function registerSheetsIpc(): void {
     const request = workbookRecalcRequestSchema.parse(input)
     const session = entry.sessions.get(request.sessionId)
     if (!session) throw new Error('Unknown workbook session.')
-    const answer = await entry.client.recalcCells({
-      // The snapshot, not the live path: recalculated values are painted on
-      // the session's grid (and saved into its formula cells), so they must
-      // come from the session's own bytes even if the file changed on disk.
-      path: session.snapshotPath,
-      ...resolveRecalcRequest(session.sheetNames, request),
-    })
+    const answer = await entry.client
+      .recalcCells({
+        // The snapshot, not the live path: recalculated values are painted on
+        // the session's grid (and saved into its formula cells), so they must
+        // come from the session's own bytes even if the file changed on disk.
+        path: session.snapshotPath,
+        ...resolveRecalcRequest(session.sheetNames, request),
+      })
+      .catch((error: unknown) => {
+        throw recalcErrorForRenderer(error)
+      })
     return recalcResultForRenderer(session.sheetNames, answer)
   })
 

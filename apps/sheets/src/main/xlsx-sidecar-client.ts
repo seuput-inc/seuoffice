@@ -71,6 +71,17 @@ export interface OdsConversionResult {
   readonly dropped: OdsDroppedCounts
 }
 
+/** A request the sidecar answered with an error, and the protocol code it gave */
+export class SidecarRequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | undefined,
+  ) {
+    super(message)
+    this.name = 'SidecarRequestError'
+  }
+}
+
 export class XlsxSidecarClient {
   private process: ChildProcessWithoutNullStreams | null = null
   private lines: Interface | null = null
@@ -513,7 +524,12 @@ export class XlsxSidecarClient {
       pending.resolve(response.result)
       return
     }
-    pending.reject(new Error(response.error?.message ?? 'XLSX sidecar request failed.'))
+    pending.reject(
+      new SidecarRequestError(
+        response.error?.message ?? 'XLSX sidecar request failed.',
+        response.error?.code,
+      ),
+    )
   }
 
   private rejectPending(error: Error): void {
