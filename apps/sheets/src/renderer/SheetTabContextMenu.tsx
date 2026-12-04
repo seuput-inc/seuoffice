@@ -28,7 +28,7 @@ const tabIdAt = (target: EventTarget | null): string | null => {
 
 /// Excel's sheet-tab right-click menu, replacing Univer's (the stock menu
 /// cannot be reordered or given Excel's Insert / Move or Copy / Unhide
-/// dialogs). Rename-on-double-click and tab dragging stay Univer's.
+/// dialogs). Tab dragging stays Univer's; a double-click renames (see onDoubleClick).
 /// Ctrl/Cmd+click and Shift+click group tabs like Excel; Delete / Hide /
 /// Tab Color then apply to the whole group.
 export function SheetTabContextMenu({
@@ -129,11 +129,24 @@ export function SheetTabContextMenu({
       const base = groupRef.current.length > 0 ? groupRef.current : active ? [active] : []
       setGroup(base.includes(id) ? base.filter((tab) => tab !== id) : [...base, id])
     }
+    // Univer starts a rename only from two presses on a tab that was active before the first:
+    // a double-click that activates the tab first, or lands after the strip re-rendered, left the
+    // name as it was. Excel renames on any double-click, as the menu's Rename does here.
+    const onDoubleClick = (event: MouseEvent): void => {
+      const id = tabIdAt(event.target)
+      const current = actionsRef.current
+      if (!id || !current || event.button !== 0) return
+      const tab = (event.target as Element).closest<HTMLElement>(TAB_SELECTOR)
+      if (tab?.querySelector('[contenteditable="true"]')) return
+      void current.activate(id).then(() => current.rename(id))
+    }
     document.addEventListener('contextmenu', onContextMenu, true)
     document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('dblclick', onDoubleClick, true)
     return () => {
       document.removeEventListener('contextmenu', onContextMenu, true)
       document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('dblclick', onDoubleClick, true)
     }
   }, [refresh])
 
