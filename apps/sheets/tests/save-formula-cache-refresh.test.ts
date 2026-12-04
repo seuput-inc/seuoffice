@@ -205,6 +205,30 @@ describe('liveFormulaCacheValues', () => {
     ])
   })
 
+  it('caches the text a formula passes on from a cell that holds it as text', () => {
+    const journal = new Map([
+      [
+        'sheet-1',
+        new Map([
+          ['0:1', { formula: '=T(A1)', value: null }],
+          ['0:2', { formula: '=A1', value: null }],
+        ]),
+      ],
+    ])
+    const read = reader(
+      new Map([
+        [
+          'sheet-1',
+          { A1: cellOf('#N/A'), B1: cellOf('#N/A', '=T(A1)'), C1: cellOf('#N/A', '=A1') },
+        ],
+      ]),
+    )
+    expect(liveFormulaCacheValues(state({ journal }), read)).toEqual([
+      { sheetId: 'sheet-1', row: 0, column: 1, value: '#N/A' },
+      { sheetId: 'sheet-1', row: 0, column: 2, value: '#N/A' },
+    ])
+  })
+
   it('skips comparison cells whose saved form the session never saw', () => {
     const read = reader(new Map([['sheet-1', { D4: cellOf(10, '=A2*2') }]]))
     expect(

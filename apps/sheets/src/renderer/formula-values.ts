@@ -223,7 +223,7 @@ export function verifiedFormulaValues(
       const live = modelCellValue(cell)
       // #ERROR! is IronCalc's own failure, never a value Excel would cache
       if (live === null || live === undefined || live === '#ERROR!') continue
-      const value = formulaCacheValue(cell.formula, live)
+      const value = formulaCacheValue(cell.formula, live, sourceCellReader(read, sheetId))
       if (value === null) continue
       out.push({ sheetId, row: parsed.row, column: parsed.column, value })
     }
@@ -247,30 +247,74 @@ export function parseAddressParts(address: string): { row: number; column: numbe
   return { row: Number(digits) - 1, column: column - 1 }
 }
 
+/** The cells of one sheet as [`formulaCacheValue`] follows a value passed on through them */
+export function sourceCellReader(
+  read: (addresses: string[], sheetId: string) => Record<string, CellState>,
+  sheetId: string,
+): SourceCellReader {
+  return (address) => {
+    let cell: CellState | undefined
+    try {
+      cell = read([address], sheetId)[address]
+    } catch {
+      return undefined
+    }
+    return cell && { formula: cell.formula, value: modelCellValue(cell) }
+  }
+}
+
 /** true when the value a formula produced is an Excel error, not a literal */
 export function isErrorResult(value: unknown): value is string {
   return typeof value === 'string' && EXCEL_ERROR_LITERALS.has(value)
 }
 
-/// A bare reference, the way a formula passes on another cell's text: `=A1`, `=$B$4`,
-/// `=Sheet2!B4`, `='My sheet'!B4`
-const BARE_REFERENCE = /^=\s*(?:(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!)?\$?[A-Za-z]{1,3}\$?\d+\s*$/u
+/// A reference on the formula's own sheet, as a formula passes on another cell's value
+const SAME_SHEET_REFERENCE = String.raw`\$?[A-Za-z]{1,3}\$?\d+`
+/// `=A1`, `=$B$4`, and the same inside `T()`, which passes text and errors on unchanged
+const PASSES_ON = new RegExp(
+  String.raw`^=\s*(?:(${SAME_SHEET_REFERENCE})|T\s*\(\s*(${SAME_SHEET_REFERENCE})\s*\))\s*$`,
+  'i',
+)
+/// `=Sheet2!B4`, `='My sheet'!B4`: a value passed on from a cell of another sheet
+const OTHER_SHEET_REFERENCE =
+  /^=\s*(?:T\s*\(\s*)?(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!\$?[A-Za-z]{1,3}\$?\d+\s*\)?\s*$/iu
+/// how many formulas passing a value on are followed back to the cell that holds it
+const PASSED_ON_DEPTH = 8
+
+/// A cell of the formula's own sheet, as the grid holds it: no formula is a constant
+export type SourceCellReader = (
+  address: string,
+) => { readonly formula?: string | undefined; readonly value: unknown } | undefined
 
 /**
  * The cache a save writes for a formula's live value. The grid's engine types any value spelled
  * like an error as one, even text a formula only passes on (`="#N/A"`, `=A1` over a cell that
  * holds the text), where Excel caches `t="str"`. So a value spelled like an error is cached as
- * an error only when the formula cannot have produced it as text: a formula that is nothing but
- * that text is cached as text, and one with a string literal or a bare reference gets no cache
- * (null) at all, which the save's forced recalculation on open fills in.
+ * an error only when the formula cannot have produced it as text:
+ * - a formula that is nothing but that text is cached as text;
+ * - one that passes another cell of its sheet on (`=A1`, `=T(A1)`) takes the kind of that
+ *   cell: a constant is text (the grid holds an error constant as its text too), a formula is
+ *   followed back the same way;
+ * - one with a string literal, or a source that cannot be read, gets no cache (null) at all,
+ *   which the save's forced recalculation on open fills in.
  */
 export function formulaCacheValue(
   formula: string | undefined,
   live: string | number | boolean,
+  source?: SourceCellReader,
+  depth = 0,
 ): string | number | boolean | { error: string } | null {
   if (!isErrorResult(live)) return live
   const text = formula?.trim() ?? ''
   if (text.replace(/^=\s*/, '') === `"${live}"`) return live
-  if (text.includes('"') || BARE_REFERENCE.test(text)) return null
+  const passes = PASSES_ON.exec(text)
+  if (passes) {
+    const address = (passes[1] ?? passes[2]!).replaceAll('$', '').toUpperCase()
+    const cell = depth < PASSED_ON_DEPTH ? source?.(address) : undefined
+    if (!cell || cell.value !== live) return null
+    if (cell.formula === undefined) return live
+    return formulaCacheValue(cell.formula, live, source, depth + 1)
+  }
+  if (text.includes('"') || OTHER_SHEET_REFERENCE.test(text)) return null
   return { error: live }
 }
