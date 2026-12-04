@@ -984,6 +984,8 @@ test('a refused drag of a table border, an adjust handle or a shape point puts t
     return { x: box.x, y: box.y }
   })
   await refusedTwice(bob, corner, { x: 30, y: 30 }, 'setShapeGeometry')
+  // each refusal is explained, never thrown at the page
+  expect(unexpectedErrors()).toEqual([])
 })
 
 test('notes written while a save holds input are kept and written once it is over', async ({
