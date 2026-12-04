@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Op } from '../src/renderer/edit-ops'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { AGENT_TOOLS, executePdfTool, type PdfAiDeps } from '../src/renderer/ai/tools'
-import type { SearchIndex } from '../src/renderer/search'
+import { searchInIndex, type SearchIndex } from '../src/renderer/search'
 import type { FormValueInput, PageImageRef } from '../src/shared/ipc'
 import {
   blockMoveInput,
@@ -362,6 +362,12 @@ describe('markup_text', () => {
   })
 })
 
+/** Each edge within one unit of `want` (a glyph advance estimate, not a measurement) */
+function expectRectNear(rect: readonly number[], want: readonly number[]): void {
+  expect(rect).toHaveLength(4)
+  rect.forEach((v, i) => expect(Math.abs(v - want[i]!)).toBeLessThan(1))
+}
+
 describe('edit_text', () => {
   it('queues an edit for the first occurrence with its located rect and font size', async () => {
     const deps = makeDeps()
@@ -373,14 +379,16 @@ describe('edit_text', () => {
     expect(result.mutated).toBe(true)
     expect(deps.editText).toHaveBeenCalledWith({
       pageIndex: 1,
-      // 'bar' is chars 4-7 of the 11-char item spanning x 0-110
-      rect: [40, 700, 70, 712],
+      rect: expect.any(Array),
       oldText: 'bar',
       newText: 'baz',
       fontSize: 12,
       newFontSize: undefined,
       newColor: undefined,
     })
+    // 'bar' in the item 'foo bar foo' spanning x 0-110: set in Helvetica it
+    // runs from 38.4 to 71.6 (by glyph advance, not by character count)
+    expectRectNear(vi.mocked(deps.editText).mock.calls[0]![0].rect, [38.4, 700, 71.6, 712])
     expect(deps.gotoPage).toHaveBeenCalledWith(2)
   })
 
@@ -422,12 +430,13 @@ describe('edit_text', () => {
     )
     expect(deps.editText).toHaveBeenCalledWith(
       expect.objectContaining({
-        rect: [80, 700, 110, 712],
         oldText: 'foo', // verbatim page text, not the model's casing
         newFontSize: 9,
         newColor: [255, 128, 0],
       }),
     )
+    // the second 'foo' of 'foo bar foo' (x 0-110) starts at 78.0 in Helvetica
+    expectRectNear(vi.mocked(deps.editText).mock.calls[0]![0].rect, [78, 700, 110, 712])
   })
 
   it('passes a valid font through and rejects unavailable ones', async () => {
@@ -2071,6 +2080,65 @@ describe('annotations tools', () => {
     expect(result.output).toContain('Fix this total')
     expect(result.output).toContain('Markup S7: highlight')
     expect(result.output).toContain('Hello')
+  })
+
+  it('read_annotations quotes the glyphs a markup covers in a fixed-pitch run', async () => {
+    // Courier 20pt 'iiiiiiiiWW' from x 20: every glyph is 12pt wide, so a markup
+    // over x 116..140 covers 'WW' and nothing of the narrow-looking 'i's before it
+    const mono: SearchIndex = [
+      {
+        text: 'iiiiiiiiWW',
+        lower: 'iiiiiiiiww',
+        items: [{ start: 0, end: 10, x: 20, y: 700, w: 120, h: 20, mono: true }],
+      },
+    ]
+    const deps = makeDeps({
+      searchIndex: () => Promise.resolve(mono),
+      pageCount: () => 1,
+      annotationsOn: vi.fn(async () => ({
+        threads: [],
+        markups: [
+          {
+            key: 'S9',
+            type: 'highlight' as const,
+            quads: [[116, 720, 140, 720, 116, 700, 140, 700]],
+            saved: true,
+          },
+        ],
+      })),
+    })
+    const result = await executePdfTool(deps, call('read_annotations', {}))
+    expect(result.output).toContain('Markup S9: highlight on "WW"')
+  })
+
+  it('read_annotations quotes exactly the text a search-placed markup covers', async () => {
+    // a proportional run: the markup box comes from the search placement, and
+    // reading it back must give the same characters, not 'iiWW' by count
+    const run: SearchIndex = [
+      {
+        text: 'iiiiiiiiWW',
+        lower: 'iiiiiiiiww',
+        items: [{ start: 0, end: 10, x: 20, y: 700, w: 60, h: 12 }],
+      },
+    ]
+    const [x1, y1, x2, y2] = searchInIndex(run, 'WW')[0]!.rects[0]!
+    const deps = makeDeps({
+      searchIndex: () => Promise.resolve(run),
+      pageCount: () => 1,
+      annotationsOn: vi.fn(async () => ({
+        threads: [],
+        markups: [
+          {
+            key: 'S10',
+            type: 'highlight' as const,
+            quads: [[x1, y2, x2, y2, x1, y1, x2, y1]],
+            saved: true,
+          },
+        ],
+      })),
+    })
+    const result = await executePdfTool(deps, call('read_annotations', {}))
+    expect(result.output).toContain('Markup S10: highlight on "WW"')
   })
 
   it('read_annotations gives replies their own ids', async () => {

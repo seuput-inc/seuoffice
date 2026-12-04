@@ -21,13 +21,13 @@ function watchTemplateFonts(page: Page): string[] {
   return fetched
 }
 
-async function open(page: Page, name: string, buffer: Buffer): Promise<Frame> {
-  await page.goto('/')
+async function open(page: Page, name: string, buffer: Buffer, base = '/'): Promise<Frame> {
+  await page.goto(base)
   await page.setInputFiles('#file', { name, buffer, mimeType: 'application/octet-stream' })
   await expect(page.locator('#status')).not.toContainText('여는 중', { timeout: 30_000 })
   await expect(page.locator('#status')).not.toContainText('오류')
   const app = name.slice(name.lastIndexOf('.') + 1)
-  const dir = { docx: 'docs', xlsx: 'sheets', pptx: 'slides', hwp: 'hwp' }[app]!
+  const dir = { docx: 'docs', xlsx: 'sheets', pptx: 'slides', hwp: 'hwp', hwpx: 'hwp' }[app]!
   await expect.poll(() => page.frame({ url: new RegExp(`/${dir}/index\\.html`) })).toBeTruthy()
   return page.frame({ url: new RegExp(`/${dir}/index\\.html`) })!
 }
@@ -162,3 +162,88 @@ test('the hwp studio loads its old-Hangul face', async ({ page }) => {
     .toContain('loaded')
   expect(failures).toEqual([])
 })
+
+/**
+ * Serves the suite under `prefix` (a host that puts it in a folder) and fails
+ * every request outside it, so a root-absolute URL in a page shows up as a failure
+ */
+async function hostUnder(page: Page, prefix: string): Promise<string[]> {
+  const outside: string[] = []
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.hostname !== 'localhost') return route.continue()
+    if (!url.pathname.startsWith(prefix)) {
+      outside.push(url.pathname)
+      return route.abort()
+    }
+    url.pathname = `/${url.pathname.slice(prefix.length)}`
+    try {
+      return await route.fulfill({ response: await route.fetch({ url: url.href }) })
+    } catch {
+      // the page closed while the response was on its way (the test is over); a
+      // request the page still waits for fails instead, which the checks report
+    }
+  })
+  return outside
+}
+
+/** The faces the studio sets in place of Malgun Gothic and Batang, which the form names */
+const STAND_INS = {
+  '\ub9d1\uc740 \uace0\ub515': 'Pretendard-Regular.woff2',
+  '\ubc14\ud0d5': 'NotoSerifKR-Regular.woff2',
+}
+
+for (const base of ['/', '/suite/']) {
+  test(`the hwp studio loads its stand-ins for Malgun Gothic and Batang from the bundle (served at ${base})`, async ({
+    page,
+  }) => {
+    const outside = base === '/' ? [] : await hostUnder(page, base)
+    // every studio font request and how it ended: a missing file is a 404, or the
+    // host's index page where the server falls back to it (an OTS error then)
+    const fonts = new Map<string, string>()
+    page.on('response', (response) => {
+      const match = /\/hwp\/studio\/fonts\/([^/?#]+)$/.exec(new URL(response.url()).pathname)
+      if (!match) return
+      const type = response.headers()['content-type'] ?? ''
+      fonts.set(decodeURIComponent(match[1]!), `${response.status()} ${type}`)
+    })
+    const failed: string[] = []
+    page.on('requestfailed', (request) => {
+      failed.push(`${new URL(request.url()).pathname} ${request.failure()?.errorText ?? ''}`)
+    })
+    const errors: string[] = []
+    page.on('console', (message) => {
+      // the browser's OTS or failed-resource error, or the studio's own failure lines: "load
+      // failed" for one face, and a summary that counts more than zero failures
+      const text = message.text()
+      const bad =
+        /OTS parsing error/.test(text) ||
+        message.type() === 'error' ||
+        /\ub85c\ub4dc \uc2e4\ud328|[1-9]\d*\uac1c \uc2e4\ud328/.test(text)
+      if (bad && /OTS|woff2|font/i.test(`${text} ${message.location().url}`)) errors.push(text)
+    })
+    await open(
+      page,
+      'form.hwpx',
+      readFileSync(at('apps/hwp/tests/fixtures/generated-form-tables.hwpx')),
+      base,
+    )
+    await expect.poll(() => page.frame({ url: /\/hwp\/studio\// })).toBeTruthy()
+    const studio = page.frame({ url: /\/hwp\/studio\// })!
+    expect(new URL(studio.url()).pathname.startsWith(`${base}hwp/studio/`)).toBe(true)
+    // the faces themselves, not just their files: each one parsed and is ready to draw with
+    for (const family of Object.keys(STAND_INS)) {
+      await expect
+        .poll(() => faceStatuses(studio, family), { timeout: 20_000, message: family })
+        .toContain('loaded')
+      expect(await faceStatuses(studio, family), family).not.toContain('error')
+    }
+    expect([...fonts.keys()]).toEqual(expect.arrayContaining(Object.values(STAND_INS)))
+    // every file the studio asked for is in the bundle (all failures listed at once)
+    const missing = [...fonts].filter(([, outcome]) => !/^200 (?!text\/html)/.test(outcome))
+    expect(missing).toEqual([])
+    expect(failed).toEqual([])
+    expect(outside).toEqual([])
+    expect(errors).toEqual([])
+  })
+}

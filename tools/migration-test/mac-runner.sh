@@ -543,8 +543,8 @@ func stop(_ reason: String, _ code: Int32 = 1) -> Never {
     exit(code)
 }
 let args = CommandLine.arguments
-guard args.count == 5, ["check", "update"].contains(args[1]), let pid = Int32(args[2]) else {
-    stop("usage: mac-ui check|update <pid> <arg3> <arg4>", 2)
+guard args.count == 5, ["check", "update", "open", "type", "editor", "close-tabs", "offer"].contains(args[1]), let pid = Int32(args[2]) else {
+    stop("usage: mac-ui check|update|open|type|editor <pid> <arg3> <arg4>", 2)
 }
 // A process started from its executable is known to Launch Services only a
 // moment after it starts, so a driver run right after the launch must wait
@@ -662,16 +662,186 @@ func updateCard() -> AXUIElement? {
     }
 }
 
+// The text of a node and of what is under it: WebKit exposes a contenteditable
+// page (the Word editor's .doc-page) as an AXTextArea whose value is its text
+func textOf(_ node: AXUIElement) -> String {
+    var parts: [String] = []
+    var nodes = [node]
+    var index = 0
+    while index < nodes.count && index < 2000 {
+        let next = nodes[index]; index += 1
+        if let value = attribute(next, "AXValue") as? String { parts.append(value) }
+        if let children = attribute(next, "AXChildren") as? [AXUIElement] { nodes.append(contentsOf: children) }
+    }
+    return parts.joined(separator: "\n")
+}
+// The open Word document's editor: the editable page that holds the document's text
+func editor(_ docText: String) -> AXUIElement? {
+    find(windows(), ["AXTextArea"]) { node, _ in textOf(node).contains(docText) }
+}
+// A click at the middle of the node, as a person makes it: WebKit exposes the
+// shell's tab as a group with the document's name, which takes no AXPress
+func click(_ node: AXUIElement) -> Bool {
+    guard let position = attribute(node, "AXPosition"), let extent = attribute(node, "AXSize"),
+          CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(extent) == AXValueGetTypeID() else { return false }
+    var origin = CGPoint.zero, size = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(extent as! AXValue, .cgSize, &size), size.width > 0, size.height > 0 else { return false }
+    let at = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+    _ = app.activate()
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: at, mouseButton: .left) else { return false }
+        event.post(tap: .cghidEventTap)
+    }
+    return true
+}
+// The shell's tab strip: a document's tab is a group with its name and a
+// "Close tab" button; Home's tab has no such button
+func closeTabButton() -> AXUIElement? { named(windows(), button, ["Close tab", "탭 닫기"]) }
+func parent(_ node: AXUIElement) -> AXUIElement? {
+    guard let value = attribute(node, "AXParent"), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+}
+func tabLabel(_ tab: AXUIElement) -> AXUIElement? { find([tab], ["AXStaticText"]) { _, _ in true } }
+func documentTab() -> AXUIElement? { closeTabButton().flatMap(parent).flatMap(tabLabel) }
+func homeTab() -> AXUIElement? {
+    guard let strip = closeTabButton().flatMap(parent).flatMap(parent) else { return nil }
+    for tab in attribute(strip, "AXChildren") as? [AXUIElement] ?? [] where closeButtonIn(tab) == nil {
+        if let label = tabLabel(tab) { return label }
+    }
+    return nil
+}
+func closeButtonIn(_ tab: AXUIElement) -> AXUIElement? { named([tab], button, ["Close tab", "탭 닫기"]) }
+// The open document's editor, its tab clicked to the front when another tab
+// hides it (every 3 s at most)
+var nextTabClick = 0.0
+func frontEditor(_ docText: String) -> AXUIElement? {
+    if let page = editor(docText) { return page }
+    let now = ProcessInfo.processInfo.systemUptime
+    if now >= nextTabClick, let tab = documentTab() { _ = click(tab); nextTabClick = now + 3 }
+    return nil
+}
+// Types the text at the end of the editor, key by key as a person does
+func typeInto(_ node: AXUIElement, _ text: String) {
+    _ = app.activate()
+    // the editor's window raised: the update card, a window of its own, may
+    // hold the keyboard
+    var window: AXUIElement? = node
+    while let current = window, attribute(current, "AXRole") as? String != "AXWindow" { window = parent(current) }
+    if let window { _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
+    guard AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
+        stop("the Word editor did not take focus", 3)
+    }
+    let length = (attribute(node, "AXNumberOfCharacters") as? Int) ?? (textOf(node) as NSString).length
+    var end = CFRange(location: length, length: 0)
+    if let range = AXValueCreate(.cfRange, &end) {
+        _ = AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, range)
+    }
+    Thread.sleep(forTimeInterval: 0.5)
+    let source = CGEventSource(stateID: .hidSystemState)
+    for unit in Array(text.utf16) {
+        var character = unit
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
+                stop("could not make a key event", 3)
+            }
+            event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &character)
+            event.postToPid(pid)
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+}
+
 until(60, "installed WKWebView accessible renderer", code: 3) {
     find(windows(), ["AXWebArea"]) { _, _ in true } != nil
 }
-if args[1] == "update" {
+if args[1] == "open" {
+    // The document given at launch, open in its editor: what the app shows
+    // first (the recovery list of a seeded unsaved copy, the first-run guide)
+    // is answered as a person would, "Decide later" and "Skip". The shell
+    // also reopens the tabs it had, and may show Home in front of the
+    // document's tab (G6 run 47134060270): the tab is clicked.
+    let docText = args[3]
+    var skippedWelcome = false, handledRecovery = false
+    until(120, "the document holding \(docText) open in its editor") {
+        let roots = windows()
+        if !handledRecovery,
+           let recovery = named(roots, ["AXGroup", "AXSheet", "AXDialog"], ["Documents with unsaved content", "저장하지 않은 내용이 남아 있는 문서"]),
+           let later = named([recovery], button, ["Decide later", "나중에 정하기"]) {
+            press(later, "Decide later on recovery"); handledRecovery = true; return false
+        }
+        if !skippedWelcome, named(roots, text, ["Welcome to SeuOffice", "SeuOffice에 오신 것을 환영합니다"]) != nil,
+           let skip = named(roots, button, ["Skip", "건너뛰기"]) {
+            press(skip, "Skip onboarding"); skippedWelcome = true; return false
+        }
+        return frontEditor(docText) != nil
+    }
+} else if args[1] == "offer" {
+    // 0.13.0 makes no update card once a document has been opened in the
+    // run ("no parent window 1", G6 runs 47156524773 and 47159384207), and
+    // Minimize closes the card it made. With Home in front the card is
+    // waited for (the app's own check runs 15 s after start; the Help menu
+    // asks after 30 s) and Update Now pressed, as a person does who takes
+    // the offer when it comes; the card stays up while the document is
+    // opened and edited, and the update step presses Restart & Install on it.
     let current = "v" + args[3], offered = "v" + args[4]
+    let started = ProcessInfo.processInfo.systemUptime
+    var asked = false, skippedWelcome = false, handledRecovery = false
+    until(120, "the update card offering \(offered) over Home") {
+        let roots = windows()
+        if !handledRecovery,
+           let recovery = named(roots, ["AXGroup", "AXSheet", "AXDialog"], ["Documents with unsaved content", "저장하지 않은 내용이 남아 있는 문서"]),
+           let later = named([recovery], button, ["Decide later", "나중에 정하기"]) {
+            press(later, "Decide later on recovery"); handledRecovery = true; return false
+        }
+        if !skippedWelcome, named(roots, text, ["Welcome to SeuOffice", "SeuOffice에 오신 것을 환영합니다"]) != nil,
+           let skip = named(roots, button, ["Skip", "건너뛰기"]) {
+            press(skip, "Skip onboarding"); skippedWelcome = true; return false
+        }
+        if let card = updateCard(), named([card], text, [current]) != nil, named([card], text, [offered]) != nil,
+           let download = named([card], button, ["Update Now", "지금 업데이트"]) {
+            press(download, "Update Now"); return true
+        }
+        if !asked, ProcessInfo.processInfo.systemUptime - started >= 30 { checkMenu(); asked = true }
+        return false
+    }
+} else if args[1] == "close-tabs" {
+    // Every document's tab closed, so that the next start comes up on Home
+    until(30, "no document's tab left open") {
+        guard let close = closeTabButton() else { return true }
+        press(close, "Close tab"); Thread.sleep(forTimeInterval: 1); return false
+    }
+} else if args[1] == "type" {
+    let docText = args[3], marker = args[4]
+    var page: AXUIElement?
+    until(60, "the Word editor holding \(docText)") {
+        page = frontEditor(docText); return page != nil
+    }
+    typeInto(page!, marker)
+    until(15, "the typed text \(marker) in the editor") {
+        editor(docText).map { textOf($0).contains(marker) } ?? false
+    }
+} else if args[1] == "editor" {
+    let docText = args[3], marker = args[4]
+    until(10, "the text \(marker) in the open document's editor") {
+        frontEditor(docText).map { textOf($0).contains(marker) } ?? false
+    }
+} else if args[1] == "update" {
+    let current = "v" + args[3], offered = "v" + args[4]
+    // The update card comes up over Home: with a document's tab in front the
+    // check finds the update and nothing shows (G6 run 47138622386). Home is
+    // brought to the front; the document stays open in its tab.
+    if updateCard() == nil, let home = homeTab() { _ = click(home); Thread.sleep(forTimeInterval: 1) }
     if updateCard() == nil { checkMenu() }
-    var downloadPressed = false
+    var downloadPressed = false, askedAgain = false
+    let asked = ProcessInfo.processInfo.systemUptime
     until(300, "offered version \(offered) and Restart & Install") {
         guard let card = updateCard(), named([card], text, [current]) != nil,
-              named([card], text, [offered]) != nil else { return false }
+              named([card], text, [offered]) != nil else {
+            // a card put off earlier may stay folded away: asked once more
+            if !askedAgain, ProcessInfo.processInfo.systemUptime - asked >= 15 { checkMenu(); askedAgain = true }
+            return false
+        }
         if let install = named([card], button, ["Restart & Install", "다시 시작 및 설치"]) {
             let result = AXUIElementPerformAction(install, kAXPressAction as CFString)
             guard [.success, .cannotComplete, .invalidUIElement].contains(result) else {
@@ -761,6 +931,47 @@ mac_ui_update() {
   # The driver's own waits add up to about 400 s (30 + 60 + 10 + 300).
   run_bounded "native WKWebView UI update" "${MAC_UI_UPDATE_TIMEOUT:-480}" \
     "$mac_ui_bin" update "$app_pid" "$current_version" "$offered_version" || return $?
+}
+
+# ---- a Tauri origin release (0.13.0 on), driven like the candidate ----
+# The text of the mock document (probe.mjs make-docx): how the driver knows its editor
+doc_text=넘어가기
+# electron or tauri: the shell of the release installed in /Applications
+origin_shell() {
+  if [ -d "$app/Contents/Frameworks/Electron Framework.framework" ]; then echo electron; else echo tauri; fi
+}
+# $1 the document given at launch, open in its editor (start prompts answered)
+mac_ui_open() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView document open" "${MAC_UI_OPEN_TIMEOUT:-240}" \
+    "$mac_ui_bin" open "$app_pid" "$doc_text" "$(basename "$1")" || return $?
+}
+# the origin's update offer taken over Home, Update Now ($1 installed, $2 offered)
+mac_ui_offer() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView update offer" "${MAC_UI_OPEN_TIMEOUT:-240}" \
+    "$mac_ui_bin" offer "$app_pid" "$1" "$2" || return $?
+}
+mac_ui_close_tabs() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView tab close" "${MAC_UI_OPEN_TIMEOUT:-240}" \
+    "$mac_ui_bin" close-tabs "$app_pid" - - || return $?
+}
+# $1 typed into the open document's editor, key by key
+mac_ui_type() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView typing" "${MAC_UI_TYPE_TIMEOUT:-180}" \
+    "$mac_ui_bin" type "$app_pid" "$doc_text" "$1" || return $?
+}
+# whether the open document's editor holds $1
+mac_ui_editor() {
+  build_mac_ui_driver || return $?
+  run_bounded "native WKWebView editor read" "${MAC_UI_EDITOR_TIMEOUT:-120}" \
+    "$mac_ui_bin" editor "$app_pid" "$doc_text" "$1" || return $?
+}
+# whether the profile's recent list (recent.json, a JSON array of paths) has the document
+recent_has() {
+  grep -qF -- "$(basename "$1")" "$ud/recent.json" 2>/dev/null
 }
 
 # The synthetic "seuoffice Safe Storage" item lives in a keychain of the run's
@@ -1276,16 +1487,62 @@ unsaved_fail() {
   result "FAILED: unsaved document: $2"
   exit 1
 }
+# The origin's own controls: CDP into an Electron origin, native UI for a Tauri one
+origin_dirty() {
+  if [ "$origin" = tauri ]; then mac_ui_type "$1"; else probe dirty --marker "$1"; fi
+}
+origin_editor() {
+  if [ "$origin" = tauri ]; then mac_ui_editor "$1"; else probe editor --marker "$1"; fi
+}
+# $1 the installed version, which the update card shows beside the offered one
+origin_update() {
+  if [ "$origin" = tauri ]; then mac_ui_update "$1" "$to_version"; else probe update --version "$to_version"; fi
+}
+# the shell's session record no longer lists the document, so its next start
+# does not reopen it (g6-profile.mjs session-drops)
+session_drops() { node "$here/g6-profile.mjs" session-drops --profile "$ud" --doc "$1" 2>"$out/session-drops.txt"; }
 # what the app does with a document that has unsaved changes when Restart & Install quits it
-# $1 the document, $2 the text typed into it
+# $1 the document, $2 the text typed into it, $3 the installed version
+# Tauri releases whose macOS app offers the update only once in a run that
+# opened a document. In the shipped 0.13.0, opening a document releases the
+# main window's Home view ("Renderer document is no longer available"), and
+# the update window, parented to the main window, can then no longer be made
+# ("the update window did not open: no parent window 1"); the card closes at
+# Restart & Install, so after Cancel nothing offers the update again in that
+# run (G6 runs 47156524773, 47166278433 and 47169629755). Listed by version so
+# that a release without the defect keeps the single-run check.
+origin_offers_once() { case "$1" in 0.13.0) return 0 ;; *) return 1 ;; esac; }
+# For such an origin: after the Cancel round the app is quit without saving,
+# as a person does, and started again; the offer is taken on Home, the
+# document opened and typed into again, and the Save round runs on that.
+origin_reopen_dirty() {
+  local doc=$1 marker=$2 installed=$3 before=$4 quitting=$app_pid rc=0
+  quit_target=$quitting
+  ask_quit || unsaved_fail reopen-quit "the app could not be asked to quit"
+  wait_until 60 prompt_up || unsaved_fail reopen-prompt "the quit did not ask about the unsaved changes"
+  ui_click "Don't Save" >"$out/ui-click.txt" 2>&1 || unsaved_fail reopen-dont-save "the question could not be answered: $(cat "$out/ui-click.txt")"
+  wait_until 60 quit_done || unsaved_fail reopen-quit "the app did not quit after Don't Save"
+  quit_target=
+  # a quit a person asked for ends with status 0: a crash or a kill is not one
+  wait "$quitting" 2>/dev/null || rc=$?
+  append_line "$out/app-exit.tsv" "reopen-quit"$'\t'"$quitting"$'\t'"$rc" || true
+  [ "$rc" -eq 0 ] || unsaved_fail reopen-exit "the app ended with exit status $rc after Don't Save"
+  [ "$(shasum -a 256 "$doc" | cut -d' ' -f1)" = "$before" ] || unsaved_fail reopen-file "Don't Save changed the document file"
+  start_candidate_app
+  mac_ui_offer "$installed" "$to_version" || unsaved_fail reopen-offer "the $installed app did not offer $to_version over Home again"
+  open -a "$app" "$doc"
+  mac_ui_open "$doc" || unsaved_fail reopen-open "the document did not open again"
+  origin_dirty "$marker" || unsaved_fail reopen-dirty "the text could not be typed into the document again"
+  result "[unsaved] quit without saving, started again, took the offer on Home and typed $marker again"
+}
 unsaved_prompt() {
-  local doc=$1 marker=$2 before
+  local doc=$1 marker=$2 installed=$3 before
   before=$(shasum -a 256 "$doc" | cut -d' ' -f1)
   update_log_mark=$(wc -l <"$ud/update-log.txt" 2>/dev/null || echo 0)
-  probe dirty --marker "$marker" || unsaved_fail dirty "the text could not be typed into the open document"
+  origin_dirty "$marker" || unsaved_fail dirty "the text could not be typed into the open document"
   result "[unsaved] typed $marker into the open document"
   for round in cancel save; do
-    probe update --version "$to_version"
+    origin_update "$installed" || unsaved_fail "$round-update" "Restart & Install could not be pressed"
     if ! wait_until 60 prompt_up; then
       unsaved_fail "$round-prompt" "no question about unsaved changes within 60 s of Restart & Install (sheet: $(cat "$out/ui-buttons.txt" 2>/dev/null))"
     fi
@@ -1294,16 +1551,17 @@ unsaved_prompt() {
     app_alive || unsaved_fail "$round-quit" "the app quit with unsaved changes while the question was open"
     no_install_began || unsaved_fail "$round-install" "the update began to install while the question was open"
     [ "$(shasum -a 256 "$doc" | cut -d' ' -f1)" = "$before" ] || unsaved_fail "$round-file" "the document file changed before the question was answered"
-    probe editor --marker "$marker" >/dev/null || unsaved_fail "$round-text" "the typed text is gone from the editor while the question is open"
+    origin_editor "$marker" >/dev/null || unsaved_fail "$round-text" "the typed text is gone from the editor while the question is open"
     screencapture -x "$out/unsaved-$round-prompt.png" 2>/dev/null || true
     if [ "$round" = cancel ]; then
       ui_click Cancel >"$out/ui-click.txt" 2>&1 || unsaved_fail cancel-click "the sheet could not be answered: $(cat "$out/ui-click.txt")"
       wait_until 20 prompt_gone || unsaved_fail cancel-gone "the question stayed after Cancel"
       sleep 5
       app_alive || unsaved_fail cancel-quit "the app quit after Cancel"
-      probe editor --marker "$marker" >/dev/null || unsaved_fail cancel-text "the typed text is gone after Cancel"
+      origin_editor "$marker" >/dev/null || unsaved_fail cancel-text "the typed text is gone after Cancel"
       no_install_began || unsaved_fail cancel-install "the update began to install after Cancel"
       result "[unsaved] Cancel kept the app, the question closed, the text stayed in the editor"
+      if [ "$origin" = tauri ] && origin_offers_once "$installed"; then origin_reopen_dirty "$doc" "$marker" "$installed" "$before"; fi
     fi
   done
   ui_click Save >"$out/ui-click.txt" 2>&1 || unsaved_fail save-click "the sheet could not be answered: $(cat "$out/ui-click.txt")"
@@ -1338,7 +1596,7 @@ install_from() {
 wait_docs_page() { wait_until 60 bash -c "curl -fsS --max-time 5 http://127.0.0.1:$port/json/list 2>/dev/null | grep -q 'docs/index.html'"; }
 # $1 clean or unsaved, $2 the profile folder of the run
 update_path() {
-  local mode=$1 doc="$out/migration-test-$1.docx" seed="$out/seed-$1.json" ls_file="$out/g6-ls-$1.json" fixture="$out/g6-fixture-$1.json" marker from_version
+  local mode=$1 doc="$out/migration-test-$1.docx" seed="$out/seed-$1.json" ls_file="$out/g6-ls-$1.json" fixture="$out/g6-fixture-$1.json" marker from_version origin
   ud=$2
   if [ "$ud" = "$default_ud" ]; then
     unset SEUOFFICE_USER_DATA
@@ -1347,42 +1605,94 @@ update_path() {
   fi
   install_from
   from_version=$(version)
-  result "[$mode] installed $from_version ($channel)"
+  origin=$(origin_shell)
+  result "[$mode] installed $from_version ($channel, $origin)"
   node "$here/probe.mjs" make-docx "$doc"
-  start_app "$doc"
-  sleep 10
-  probe seed --out "$seed"
-  if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
-    run_bounded "G6 localStorage seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed-ls --port "$port" --out "$ls_file" >/dev/null
-  fi
-  stop_app "$mode-seeded"
-  if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+  if [ "$origin" = tauri ]; then
+    # A Tauri release has no DevTools port: the document is opened through its
+    # own UI, and the data goes into the profile while it is not running. Its
+    # AI key is sealed with the runner keychain's Safe Storage password, which
+    # the app reads as the candidate does.
+    ensure_g6_keychain_pw
+    start_candidate_app "$doc"
+    if ! mac_ui_open "$doc" || ! wait_until 30 recent_has "$doc"; then
+      diagnose "$mode-origin-open"
+      result "FAILED: [$mode] the $from_version app did not open the document into its recent list"
+      exit 1
+    fi
+    # Its tab is closed before it stops: 0.13.0 restoring a session with the
+    # document in it opens no update card ("no parent window 1", G6 runs
+    # 47141940504 and 47146292569). The document is opened again from Home.
+    mac_ui_close_tabs || { diagnose "$mode-origin-close"; result "FAILED: [$mode] the document's tab could not be closed"; exit 1; }
+    if ! wait_until 30 session_drops "$doc"; then
+      diagnose "$mode-origin-session"
+      result "FAILED: [$mode] the $from_version app would reopen the document at its next start: $(cat "$out/session-drops.txt" 2>/dev/null)"
+      exit 1
+    fi
+    stop_app "$mode-opened"
+    run_bounded "G6 localStorage seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed-native-ls --profile "$ud" --out "$ls_file" >/dev/null
     ensure_g6_keychain_pw
     run_bounded "G6 profile seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed --profile "$ud" --project "$work_dir/g6-project-$mode" \
       --doc "$doc" --ls-file "$ls_file" --out "$fixture" \
       --macos-keychain-password-stdin <"$keychain_pw_file" >/dev/null
+  else
+    start_app "$doc"
+    sleep 10
+    probe seed --out "$seed"
+    if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+      run_bounded "G6 localStorage seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed-ls --port "$port" --out "$ls_file" >/dev/null
+    fi
+    stop_app "$mode-seeded"
+    if [ -n "$to_receipt" ] || [ "$unmodified_mode" = true ]; then
+      ensure_g6_keychain_pw
+      run_bounded "G6 profile seed" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" seed --profile "$ud" --project "$work_dir/g6-project-$mode" \
+        --doc "$doc" --ls-file "$ls_file" --out "$fixture" \
+        --macos-keychain-password-stdin <"$keychain_pw_file" >/dev/null
+    fi
   fi
   result "[$mode] seeded"
 
   # the document open again, the way a person has it when the update comes.
   # The undecided recovery copy seeded above makes the old app ask about it
   # first ("Documents with unsaved content") and hold the document until the
-  # list is answered; a person answers "Decide later" (launch-list.mjs).
-  start_app "$doc"
-  if ! run_bounded "old app launch list" "${LAUNCH_LIST_TIMEOUT:-120}" \
-    node "$here/probe.mjs" launch-list --port "$port" --timeout 90 >"$out/launch-list-$mode.json"; then
-    diagnose "$mode-launch-list"
-    result "FAILED: [$mode] the old app's crash-recovery launch list was not answered: $(cat "$out/launch-list-$mode.json" 2>/dev/null)"
-    exit 1
+  # list is answered; a person answers "Decide later" (launch-list.mjs, or
+  # the native UI driver for a Tauri origin).
+  if [ "$origin" = tauri ]; then
+    # Started as a person starts it, without the document, which is opened
+    # once the update is offered over Home: given the path at start, 0.13.0
+    # opens no update card (G6 run 47141940504).
+    start_candidate_app
+    # This start applies the seeded marker to the origin's own store; the
+    # import cache then gets a stand-in, so the marker lives only in that
+    # store and a candidate that resets it fails the check
+    if ! run_bounded "G6 localStorage release" "${G6_PROFILE_TIMEOUT:-120}" node "$here/g6-profile.mjs" release-native-ls --profile "$ud" \
+      --ls-file "$ls_file" --wait-storage-seconds 60 >/dev/null; then
+      diagnose "$mode-origin-release"
+      result "FAILED: [$mode] the $from_version app did not put the seeded localStorage marker into its own store"
+      exit 1
+    fi
+    mac_ui_offer "$from_version" "$to_version" || { diagnose "$mode-origin-offer"; result "FAILED: [$mode] the $from_version app did not offer $to_version over Home"; exit 1; }
+    # handed to the running app as Finder hands it a document: Home's Recent
+    # row pressed through Accessibility only selected it (G6 run 47162724170)
+    open -a "$app" "$doc"
+    mac_ui_open "$doc" || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
+  else
+    start_app "$doc"
+    if ! run_bounded "old app launch list" "${LAUNCH_LIST_TIMEOUT:-120}" \
+      node "$here/probe.mjs" launch-list --port "$port" --timeout 90 >"$out/launch-list-$mode.json"; then
+      diagnose "$mode-launch-list"
+      result "FAILED: [$mode] the old app's crash-recovery launch list was not answered: $(cat "$out/launch-list-$mode.json" 2>/dev/null)"
+      exit 1
+    fi
+    result "[$mode] old app launch list: $(cat "$out/launch-list-$mode.json")"
+    wait_docs_page || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   fi
-  result "[$mode] old app launch list: $(cat "$out/launch-list-$mode.json")"
-  wait_docs_page || { diagnose "$mode-no-docs-page"; result "FAILED: [$mode] the document did not open"; exit 1; }
   sleep 5
   if [ "$mode" = unsaved ]; then
     marker="MIGRATIONDIRTY$(date +%s)"
-    unsaved_prompt "$doc" "$marker"
+    unsaved_prompt "$doc" "$marker" "$from_version"
   else
-    probe update --version "$to_version"
+    origin_update "$from_version" || { diagnose "$mode-update"; result "FAILED: [$mode] the $from_version app did not offer and install $to_version"; exit 1; }
   fi
   verify_channel_yml "$out/feed.log" "${TO_YML:-}" "$to_version" "$out/to-yml-evidence.json"
   settle_quit "$mode-restart-install" "$from_version" asked "$app_pid"
