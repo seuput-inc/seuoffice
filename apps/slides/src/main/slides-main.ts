@@ -83,14 +83,7 @@ import {
 } from '@seuoffice/electron-utils'
 import { createMainProcessProxyDispatcher } from '@seuoffice/electron-utils/main-proxy'
 import { installPermissionGuard } from '../../../../packages/electron-utils/src/permission-guard'
-import {
-  resolveGroupChildId,
-  runTxn,
-  type Op,
-  type TxnRequest,
-  type TxnResult,
-  mapScriptOps,
-} from '@seuoffice/pptx-ops'
+import { runTxn, type Op, type TxnRequest, type TxnResult, mapScriptOps } from '@seuoffice/pptx-ops'
 import { matchesElementRef } from '@seuoffice/pptx-engine/identity'
 import { buildPagePptx, parsePageSpec } from '@seuoffice/pipelines/slides'
 import { fillMissingRunFonts, parseFontRoles } from './ai-default-fonts'
@@ -117,7 +110,6 @@ import { getUiLang, normalizeLang, PRODUCT_NAME, setUiLang } from '@seuoffice/i1
 import { ProjectStore } from '@seuoffice/project-store'
 import {
   copyElementData,
-  findGroupChild,
   getElementLink,
   getSlideLinks,
   getRunLinks,
@@ -172,6 +164,7 @@ import {
 } from '@seuoffice/pptx-render'
 import { applyAutofitResize, syncAutofitScale } from './autofit-writeback'
 import { applyTxnToSession } from './session-txn'
+import { pxToEmu, transformPayload, type TransformPayload } from './transform-payload'
 import { DEFAULT_PICTURE_DPI, pictureFrame } from './picture-frame'
 import { refineComplexWidths, shapedMetricsReady } from './shaped-metrics'
 import { cfbKind, isCfbHeader } from './cfb-sniff'
@@ -1980,52 +1973,6 @@ export function registerSlidesIpc(): void {
     return rendered
   })
 
-  // px→EMU (inverting the viewport scale) for one setTransform. In-group editing: the
-  // pixel box is in group-local coords (with ext/chExt scaling baked in); divide out
-  // the group scale first, then convert back to the child EMU coordinate system.
-  const transformPayload = (
-    session: Session,
-    slideIndex: number,
-    fitWidthPx: number,
-    item: Omit<EditTransformOp, 'slideIndex' | 'fitWidthPx' | 'preview'>,
-  ) => {
-    const slide = session.opened.deck.slides[slideIndex]
-    if (!slide) return null
-    const childId = item.groupId
-      ? resolveGroupChildId(slide, item.groupId, item.sourceId)
-      : item.sourceId
-    const grpChild = item.groupId ? findGroupChild(slide, item.groupId, childId) : null
-    if (item.groupId && !grpChild) return null
-    const baseWidthPx = session.opened.deck.size.cx / EMU_PER_PX_96
-    const scale = fitWidthPx / baseWidthPx
-    const toEmu = (px: number) => Math.round((px / scale) * EMU_PER_PX_96)
-    let box: { x: number; y: number; cx: number; cy: number }
-    if (grpChild) {
-      const ch = grpChild.grp.childOffset
-      const chX = ch?.x ?? grpChild.grp.transform.offset.x
-      const chY = ch?.y ?? grpChild.grp.transform.offset.y
-      const gExt = grpChild.grp.transform.offset
-      const gsx = ch?.cx ? gExt.cx / ch.cx : 1
-      const gsy = ch?.cy ? gExt.cy / ch.cy : 1
-      box = {
-        x: toEmu(item.xPx / gsx) + chX,
-        y: toEmu(item.yPx / gsy) + chY,
-        cx: toEmu(item.wPx / gsx),
-        cy: toEmu(item.hPx / gsy),
-      }
-    } else {
-      box = { x: toEmu(item.xPx), y: toEmu(item.yPx), cx: toEmu(item.wPx), cy: toEmu(item.hPx) }
-    }
-    return {
-      op: 'setTransform' as const,
-      target: { slide: slideIndex, el: item.sourceId },
-      box,
-      rotDeg: item.rotationDeg,
-      // Tables redistribute gridCol widths / tr heights so the file matches the frame
-      ...(item.groupId ? { group: item.groupId } : { resizeTableGrid: true }),
-    }
-  }
-
   // Shim over the canonical setTransform op. Preview-gesture undo bookkeeping is a
   // surface concern and stays here.
   ipcMain.handle('slides:edit-transform', (e, op: EditTransformOp) => {
@@ -2096,7 +2043,7 @@ export function registerSlidesIpc(): void {
   ipcMain.handle('slides:edit-transform-multi', (e, op: EditTransformMultiOp) => {
     const session = sessions.get(e.sender.id)
     if (!session) return null
-    const ops: NonNullable<ReturnType<typeof transformPayload>>[] = []
+    const ops: TransformPayload[] = []
     for (const item of op.items) {
       const payload = transformPayload(session, op.slideIndex, op.fitWidthPx, item)
       if (!payload) return null
@@ -2142,9 +2089,7 @@ export function registerSlidesIpc(): void {
   ipcMain.handle('slides:batch-edit-transform', (e, op: BatchEditTransformOp) => {
     const session = sessions.get(e.sender.id)
     if (!session) return null
-    const baseWidthPx = session.opened.deck.size.cx / EMU_PER_PX_96
-    const scale = op.fitWidthPx / baseWidthPx
-    const toEmu = (px: number) => Math.round((px / scale) * EMU_PER_PX_96)
+    const toEmu = pxToEmu(session, op.fitWidthPx)
     const r = sessionTxn(session, {
       ops: op.items.map((item) => ({
         op: 'setTransform',
