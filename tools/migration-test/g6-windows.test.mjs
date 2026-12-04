@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1795,11 +1796,11 @@ $result | ConvertTo-Json -Compress -Depth 4
 )
 
 test(
-  'the second update dismisses a start prompt and takes the update window the app opened itself, or else asks through the menu (run 46563961309)',
+  'an update through the app dismisses a start prompt, takes the update window the app opened itself or else asks through the menu, and closes a reopened tab that hides it (runs 46563961309, 47141940504)',
   needsPwsh,
   () => {
     const out = runPs(
-      ['UiWaitFor', 'UiDismissStartPrompt', 'UiDialogAction', 'UiTriggerSecondUpdate'],
+      ['UiWaitFor', 'UiDismissStartPrompt', 'UiDialogAction', 'UiTriggerUpdate'],
       String.raw`
 Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @'
 namespace System.Windows.Automation {
@@ -1814,15 +1815,19 @@ function UiSeen { @($script:shown) }
 # A scripted app: what is on screen, and what each press brings up. A start
 # prompt is modal, so nothing behind it can be read while it is up.
 function UiControl($process, [string[]]$names, $type, $parent = $null, [switch]$Offscreen) {
+  if ($names -contains 'Close tab') { $script:reads++ }
   foreach ($name in $names) {
     if ($script:shown -contains 'Skip' -and $name -ne 'Skip') { continue }
     if ($script:shown -contains $name) { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = $name } } }
   }
 }
+# "<name>#<n>" says what the n-th press of a control brings up, when that differs
 function UiPress($control) {
   $name = $control.Current.Name
   $script:pressed.Add($name)
-  $script:shown = @($script:shown | Where-Object { $_ -ne $name }) + @($script:opens[$name])
+  $key = "$name#$(@($script:pressed | Where-Object { $_ -eq $name }).Count)"
+  if (-not $script:opens.ContainsKey($key)) { $key = $name }
+  $script:shown = @($script:shown | Where-Object { $_ -ne $name }) + @($script:opens[$key])
 }
 $offer = @('Software Update', 'v0.13.1', 'Update Now')
 $result = [ordered]@{}
@@ -1830,13 +1835,20 @@ $cases = [ordered]@{
   # the app's own check opened the window while the first-run guide was up
   appOffered = @{ shown = @('Skip', 'Menu'); opens = @{ Skip = $offer; 'Update Now' = @('Restart & Install') } }
   menu = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…' = $offer; 'Update Now' = @('Restart & Install') } }
+  # a reopened document's tab came in front of Home after the check and hid
+  # its window (run 47141940504)
+  reopenedTab = @{ shown = @('Menu'); opens = @{ Menu = @('Check for Updates…'); 'Check for Updates…#1' = @('Close tab'); 'Close tab' = @('Menu'); 'Check for Updates…#2' = $offer; 'Update Now' = @('Restart & Install') } }
+  # the reopened tab is in front from the start, hiding the menu, and the
+  # first press is lost while the document loads (run 47156524773)
+  initialTab = @{ shown = @('Close tab'); opens = @{ 'Close tab#1' = @('Close tab'); 'Close tab#2' = @('Menu'); Menu = @('Check for Updates…'); 'Check for Updates…' = $offer; 'Update Now' = @('Restart & Install') } }
 }
 foreach ($name in $cases.Keys) {
   $script:shown = $cases[$name].shown
   $script:opens = $cases[$name].opens
   $script:pressed = [System.Collections.Generic.List[string]]::new()
-  try { UiTriggerSecondUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
-  $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed) }
+  $script:reads = 0
+  try { UiTriggerUpdate ([pscustomobject]@{ Id = 1; HasExited = $false }) '0.13.1'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+  $result[$name] = [ordered]@{ outcome = $outcome; pressed = @($script:pressed); reads = $script:reads }
 }
 $result | ConvertTo-Json -Compress -Depth 4
 `,
@@ -1844,10 +1856,37 @@ $result | ConvertTo-Json -Compress -Depth 4
     assert.deepEqual(out.appOffered, {
       outcome: 'ok',
       pressed: ['Skip', 'Update Now', 'Restart & Install'],
+      reads: out.appOffered.reads,
     })
     assert.deepEqual(out.menu, {
       outcome: 'ok',
       pressed: ['Menu', 'Check for Updates…', 'Update Now', 'Restart & Install'],
+      reads: out.menu.reads,
+    })
+    // closed, and the menu used only once the tab is gone; the lost press is
+    // repeated after a wait (six reads), not on every read
+    assert.equal(out.initialTab.outcome, 'ok')
+    assert.deepEqual(out.initialTab.pressed, [
+      'Close tab',
+      'Close tab',
+      'Menu',
+      'Check for Updates…',
+      'Update Now',
+      'Restart & Install',
+    ])
+    assert.ok(out.initialTab.reads >= 7, `Close tab read ${out.initialTab.reads} times`)
+    assert.deepEqual(out.reopenedTab, {
+      outcome: 'ok',
+      reads: out.reopenedTab.reads,
+      pressed: [
+        'Menu',
+        'Check for Updates…',
+        'Close tab',
+        'Menu',
+        'Check for Updates…',
+        'Update Now',
+        'Restart & Install',
+      ],
     })
   },
 )
@@ -1911,6 +1950,10 @@ function Get-Process {
   Proc 4 { $null }
   Proc 5 { 'C:\Windows\explorer.exe' }
   Proc 6 { 'c:\users\runner\appdata\local\programs\seuoffice\resources\helper.exe' }
+  # beside the folder, with a name it begins with (G6 run 47138622386: a Tauri
+  # install in %LOCALAPPDATA%\SeuOffice and its updater's installer)
+  Proc 7 { 'C:\Users\runner\AppData\Local\Programs\seuoffice-updater\pending\SeuOffice-Setup-0.13.1.exe' }
+  Proc 8 { 'C:\Users\runner\AppData\Local\Programs\SeuOffice.previous\SeuOffice.exe' }
 }
 @{ ids = @(AppProcesses | ForEach-Object { $_.Id }); exitingReads = $global:exitingReads } | ConvertTo-Json -Compress
 `,
@@ -1919,5 +1962,395 @@ function Get-Process {
     // image cannot be read is not the app's
     assert.deepEqual(out.ids, [1, 2, 6])
     assert.equal(out.exitingReads, 1)
+  },
+)
+
+// G6 run 47124128247: the v0.13.0 (Tauri) origin installed in its own folder,
+// and every Windows job failed at the first start of %LOCALAPPDATA%\Programs\SeuOffice\SeuOffice.exe
+test(
+  'InstallDir finds an Electron, a Tauri and no install, and OriginShell tells the two shells apart',
+  needsPwsh,
+  () => {
+    const root = mkdtempSync(join(tmpdir(), 'g6-install-dir-'))
+    try {
+      const out = runPs(
+        ['InstallDir', 'OriginShell'],
+        String.raw`
+$root = $env:G6_ROOT
+$electronDir = Join-Path $root 'Programs/SeuOffice'
+$tauriDir = Join-Path $root 'SeuOffice'
+New-Item -ItemType Directory -Force -Path (Join-Path $electronDir 'resources'), $tauriDir | Out-Null
+Set-Content -LiteralPath (Join-Path $electronDir 'resources/app.asar') -Value 'asar'
+$env:LOCALAPPDATA = Join-Path $root 'local'
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+function Get-ChildItem { [CmdletBinding()] param($Path) if ($Path -eq $uninstall) { $script:entries } }
+function Get-ItemProperty { [CmdletBinding()] param($Path) $script:props[$Path] }
+$cases = [ordered]@{
+  # electron-builder: the folder under HKCU\Software\<its key>
+  electron = @{
+    entries = @([pscustomobject]@{ PSChildName = 'a1b2'; PSPath = "$uninstall\a1b2" })
+    props = @{
+      "$uninstall\a1b2" = [pscustomobject]@{ DisplayName = 'SeuOffice 0.12.15' }
+      'HKCU:\Software\a1b2' = [pscustomobject]@{ InstallLocation = $electronDir }
+    }
+  }
+  # Tauri: its own Uninstall key, the folder quoted
+  tauri = @{
+    entries = @([pscustomobject]@{ PSChildName = 'SeuOffice'; PSPath = "$uninstall\SeuOffice" })
+    props = @{ "$uninstall\SeuOffice" = [pscustomobject]@{ DisplayName = 'SeuOffice'; InstallLocation = ('"' + $tauriDir + '"') } }
+  }
+  none = @{ entries = @(); props = @{} }
+}
+$result = [ordered]@{}
+foreach ($name in $cases.Keys) {
+  $script:entries = $cases[$name].entries
+  $script:props = $cases[$name].props
+  $result[$name] = [ordered]@{ dir = (InstallDir); shell = (OriginShell) }
+}
+$result.electronDir = $electronDir
+$result.tauriDir = $tauriDir
+$result.defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
+$result | ConvertTo-Json -Compress
+`,
+        { G6_ROOT: root },
+      )
+      assert.deepEqual(out.electron, { dir: out.electronDir, shell: 'electron' })
+      assert.deepEqual(out.tauri, { dir: out.tauriDir, shell: 'tauri' })
+      assert.equal(out.none.dir, out.defaultDir)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'RecentHas reads the recent list by file name and an unreadable list as not having it',
+  needsPwsh,
+  () => {
+    const ud = mkdtempSync(join(tmpdir(), 'g6-recent-'))
+    try {
+      const out = runPs(
+        ['RecentHas'],
+        String.raw`
+$ud = $env:G6_UD
+$recent = Join-Path $ud 'recent.json'
+$result = [ordered]@{ absent = (RecentHas 'migration-test.docx') }
+Set-Content -LiteralPath $recent -Value '["/runner/out/other.docx", 7, "/runner/out/MIGRATION-TEST.docx"]'
+$result.listed = (RecentHas 'migration-test.docx')
+$result.other = (RecentHas 'missing.docx')
+Set-Content -LiteralPath $recent -Value '["/runner/out/migration-test.docx"'
+$result.damaged = (RecentHas 'migration-test.docx')
+$result | ConvertTo-Json -Compress
+`,
+        { G6_UD: ud },
+      )
+      assert.deepEqual(out, { absent: false, listed: true, other: false, damaged: false })
+    } finally {
+      rmSync(ud, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'SessionDropsDoc counts the document dropped only by a session record that is there, readable and without it',
+  needsPwsh,
+  () => {
+    const ud = mkdtempSync(join(tmpdir(), 'g6-session-'))
+    try {
+      const out = runPs(
+        ['SessionDropsDoc'],
+        String.raw`
+$ud = $env:G6_UD
+$here = $env:G6_HERE
+$record = Join-Path $ud 'session-record.json'
+# the shell writes the record for an empty session too: none says nothing
+$result = [ordered]@{ absent = (SessionDropsDoc 'migration-test.docx') }
+Set-Content -LiteralPath $record -Value '{"version":1,"cleanExit":false,"startedAt":1764800000000,"restoreRun":false,"tabs":[{"kind":"docs","title":"x","filePath":"C:\\out\\MIGRATION-TEST.docx"}]}'
+$result.held = (SessionDropsDoc 'migration-test.docx')
+Set-Content -LiteralPath $record -Value '{"version":1,"cleanExit":false,"startedAt":1764800000000,"restoreRun":false,"tabs":[{"kind":"docs","title":"migration-test.docx"}]}'
+$result.closed = (SessionDropsDoc 'migration-test.docx')
+Set-Content -LiteralPath $record -Value '{"version":1,"tabs":['
+$result.damaged = (SessionDropsDoc 'migration-test.docx')
+$result | ConvertTo-Json -Compress
+`,
+        { G6_UD: ud, G6_HERE: import.meta.dirname },
+      )
+      assert.deepEqual(out, { absent: false, held: false, closed: true, damaged: false })
+    } finally {
+      rmSync(ud, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'UiCloseDocTabs presses Close tab until the tab is gone and the session record drops the document (run 47156524773)',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['UiWaitFor', 'UiCloseDocTabs'],
+      String.raw`
+Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @'
+namespace System.Windows.Automation {
+  public class ControlType { public static readonly ControlType Button = new ControlType(); }
+}
+'@
+function Start-Sleep {}
+function UiSeen { 'seen' }
+function UiControl($process, [string[]]$names, $type) {
+  if ($script:tabOpen -and $names -contains 'Close tab') { return [pscustomobject]@{ Current = [pscustomobject]@{ Name = 'Close tab' } } }
+}
+# the first press is lost, as on the runner; the record drops the tab a few polls after it closes
+function UiPress($control) { $script:presses++; if ($script:presses -ge 2) { $script:tabOpen = $false } }
+function SessionDropsDoc([string]$leaf) { if (-not $script:tabOpen) { $script:after++ }; $script:after -ge 3 }
+$script:tabOpen = $true; $script:presses = 0; $script:after = 0
+try { UiCloseDocTabs ([pscustomobject]@{ Id = 1 }) 'migration-test.docx'; $outcome = 'ok' } catch { $outcome = $_.Exception.Message }
+[ordered]@{ outcome = $outcome; presses = $script:presses; tabOpen = $script:tabOpen } | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out, { outcome: 'ok', presses: 2, tabOpen: false })
+  },
+)
+
+test('a Tauri origin is seeded without CDP, releases its marker at the update start and is updated through its UI', () => {
+  const start = winDesktop.indexOf("if ($originShell -eq 'tauri') {")
+  const electron = winDesktop.indexOf('} else {', start)
+  assert.ok(start > 0 && electron > start)
+  const tauriSeed = winDesktop.slice(start, electron)
+  assert.doesNotMatch(
+    tauriSeed,
+    /Probe |probe\.mjs'\) (seed|update)|seed-ls|--remote-debugging-port/,
+  )
+  // each step strictly after the one before it
+  const inOrder = (text, steps) => {
+    let at = 0
+    for (const step of steps) {
+      const next = text.indexOf(step, at)
+      assert.notEqual(next, -1, `${step} after ${steps[steps.indexOf(step) - 1] ?? 'the start'}`)
+      at = next + step.length
+    }
+  }
+  inOrder(tauriSeed, [
+    'StartApp @($doc) -NoCdp',
+    'RecentHas $docLeaf',
+    // the shell reopens its tabs: the update must start at Home
+    'UiCloseDocTabs $originApp $docLeaf',
+    'StopApp',
+    'seed-native-ls',
+    'EnsureDpapiKeyHex $ud',
+    '--dpapi-key-stdin',
+  ])
+  inOrder(winDesktop.slice(electron), [
+    "$originApp = if ($originShell -eq 'tauri') { StartApp @() -NoCdp",
+    'release-native-ls --profile $ud --ls-file $g6LsFile',
+    'UiTriggerUpdate $originApp $ToVersion',
+  ])
+})
+
+// How the C runtime of a Windows program splits its command line
+// (CommandLineToArgvW): what the app receives from StartApp.
+function windowsSplit(line) {
+  const out = []
+  let i = 0
+  while (i < line.length) {
+    while (line[i] === ' ' || line[i] === '\t') i++
+    if (i >= line.length) break
+    let arg = ''
+    let quoted = false
+    while (i < line.length && (quoted || (line[i] !== ' ' && line[i] !== '\t'))) {
+      let slashes = 0
+      while (line[i] === '\\') {
+        slashes++
+        i++
+      }
+      if (line[i] === '"') {
+        arg += '\\'.repeat(slashes >> 1)
+        if (slashes % 2) arg += '"'
+        else quoted = !quoted
+        i++
+      } else {
+        arg += '\\'.repeat(slashes)
+        if (i < line.length && (quoted || (line[i] !== ' ' && line[i] !== '\t'))) arg += line[i++]
+      }
+    }
+    out.push(arg)
+  }
+  return out
+}
+
+test('StartApp hands the app each argument whole, a path with spaces included', needsPwsh, () => {
+  const cases = [
+    ['C:\\Users\\runner admin\\out\\migration test.docx'],
+    ['--remote-debugging-port=9229', 'C:\\out\\plain.docx'],
+    ['a "quoted" word', 'trailing slash\\', 'C:\\dir with space\\', ''],
+    ['back\\\\"slashes', '\\\\server\\share\\x y.docx'],
+  ]
+  const out = runPs(
+    ['WindowsArgv'],
+    String.raw`
+$cases = $env:G6_CASES | ConvertFrom-Json
+@($cases | ForEach-Object { WindowsArgv ([string[]]$_) }) | ConvertTo-Json -Compress -AsArray
+`,
+    { G6_CASES: JSON.stringify(cases) },
+  )
+  assert.equal(out.length, cases.length)
+  out.forEach((line, i) => assert.deepEqual(windowsSplit(line), cases[i], line))
+})
+
+test(
+  'EnsureDpapiKeyHex sets the key inside os_crypt and keeps what else Local State holds there',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['LocalStateWithKey'],
+      String.raw`
+$result = [ordered]@{}
+$state = '{"browser":{"enabled_labs_experiments":[]},"os_crypt":{"audit_enabled":true,"app_bound_encrypted_key":"QVBQQg=="}}' | ConvertFrom-Json
+$result.kept = LocalStateWithKey $state 'RFBBUEk='
+$result.none = LocalStateWithKey ('{"browser":{}}' | ConvertFrom-Json) 'RFBBUEk='
+try { $null = LocalStateWithKey ('{"os_crypt":"x"}' | ConvertFrom-Json) 'RFBBUEk='; $result.notObject = 'ok' } catch { $result.notObject = $_.Exception.Message }
+$result | ConvertTo-Json -Compress -Depth 6
+`,
+    )
+    assert.deepEqual(out.kept, {
+      browser: { enabled_labs_experiments: [] },
+      os_crypt: {
+        audit_enabled: true,
+        app_bound_encrypted_key: 'QVBQQg==',
+        encrypted_key: 'RFBBUEk=',
+      },
+    })
+    assert.deepEqual(out.none, { browser: {}, os_crypt: { encrypted_key: 'RFBBUEk=' } })
+    assert.match(out.notObject, /^FAIL: .*os_crypt/)
+  },
+)
+
+test(
+  'the Tauri store is read where the shell keeps it, with and without a scratch userData folder',
+  needsPwsh,
+  () => {
+    const ud = 'C:\\Users\\runner\\AppData\\Roaming\\seuoffice'
+    const out = runPs(
+      ['TauriStoreArgs'],
+      String.raw`
+$result = [ordered]@{}
+$env:SEUOFFICE_USER_DATA = $null
+$result.default = @(TauriStoreArgs)
+$env:SEUOFFICE_USER_DATA = $env:G6_UD
+$result.scratch = @(TauriStoreArgs)
+$result | ConvertTo-Json -Compress
+`,
+      { G6_UD: ud },
+    )
+    assert.deepEqual(out.default, [])
+    // store_for in crates/shell/src/native/policy.rs: Storage::Default under a scratch root
+    const id = createHash('sha256').update(ud, 'utf8').digest().subarray(0, 16).toString('hex')
+    assert.equal(out.scratch[0], '--tauri-storage-dir')
+    assert.equal(out.scratch[1].replaceAll('/', '\\'), `${ud}\\webview2\\${id}`)
+  },
+)
+
+test(
+  'an installed Tauri build is checked through its UI and never through CDP, whatever the feed',
+  needsPwsh,
+  () => {
+    const out = runPs(
+      ['InstalledThroughUi', 'CheckInstalled'],
+      String.raw`
+$docLeaf = 'migration-test.docx'; $g6Fixture = 'fixture.json'; $Out = 'out'
+function Start-Sleep {}
+function StartApp([string[]]$extra, [switch]$NoCdp) { $script:calls.Add("start nocdp=$NoCdp"); [pscustomobject]@{ Id = 1 } }
+function UiCheckCandidate($process, $leaf, $version, $fixture) { $script:calls.Add("ui $version") }
+function Probe([string[]]$arguments) { $script:calls.Add("cdp $($arguments[0]) $($arguments[-1])") }
+$result = [ordered]@{}
+foreach ($case in @(
+    @{ name = 'tauriModified'; shell = 'tauri'; feed = $false; candidate = $true },
+    @{ name = 'tauriKept'; shell = 'tauri'; feed = $false; candidate = $false },
+    @{ name = 'electronModified'; shell = 'electron'; feed = $false; candidate = $true },
+    @{ name = 'electronOriginalFeed'; shell = 'electron'; feed = $true; candidate = $true },
+    @{ name = 'electronKeptOriginalFeed'; shell = 'electron'; feed = $true; candidate = $false })) {
+  $script:installed = $case.shell
+  function OriginShell { $script:installed }
+  $NoFeedRewrite = [switch]$case.feed
+  $script:calls = [System.Collections.Generic.List[string]]::new()
+  CheckInstalled '0.13.1' -Candidate:$case.candidate
+  $result[$case.name] = @($script:calls)
+}
+$result | ConvertTo-Json -Compress
+`,
+    )
+    assert.deepEqual(out.tauriModified, ['start nocdp=True', 'ui 0.13.1'])
+    assert.deepEqual(out.tauriKept, ['start nocdp=True', 'ui 0.13.1'])
+    assert.deepEqual(out.electronModified, ['start nocdp=False', 'cdp check 0.13.1'])
+    assert.deepEqual(out.electronOriginalFeed, ['start nocdp=True', 'ui 0.13.1'])
+    assert.deepEqual(out.electronKeptOriginalFeed, ['start nocdp=False', 'cdp check 0.13.1'])
+  },
+)
+
+// Codex review of PR #2: with the feed rewritten, an Electron origin wrote no
+// g6-fixture.json, and the Tauri candidate's UI check then verified against
+// a file that was not there.
+test(
+  'an Electron origin is seeded with the marker and the G6 fixture in both feed modes, so a Tauri candidate can be verified',
+  needsPwsh,
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g6-electron-seed-'))
+    try {
+      const out = runPs(
+        ['SeedElectronOrigin', 'InstalledThroughUi', 'CheckInstalled'],
+        String.raw`
+$Out = $env:G6_DIR; $ud = $env:G6_DIR; $here = $env:G6_DIR; $Port = 9229
+$doc = Join-Path $Out 'migration-test.docx'; $docLeaf = 'migration-test.docx'
+$seedPath = Join-Path $Out 'seed.json'
+$g6LsFile = Join-Path $Out 'g6-localstorage.json'
+$g6Fixture = Join-Path $Out 'g6-fixture.json'
+function Start-Sleep {}
+function StopApp {}
+function StartApp([string[]]$extra, [switch]$NoCdp) { [pscustomobject]@{ Id = 1 } }
+function ReadDpapiKeyHex([string]$profilePath) { 'aa' * 32 }
+function OriginShell { 'tauri' }
+function Probe([string[]]$arguments) {
+  if ($arguments[0] -eq 'seed') { '{"aiKey":"sk-cdp"}' | Set-Content -LiteralPath $arguments[2] }
+  else { $script:calls.Add("cdp $($arguments[0])") }
+}
+# g6-profile.mjs, as far as the seeding goes: it writes what it is asked to
+function node {
+  $script:calls.Add("node $($args[1])")
+  $outAt = [array]::IndexOf($args, '--out')
+  if ($args[1] -eq 'seed-ls') { '{"key":"g6.migration.marker"}' | Set-Content -LiteralPath $args[$outAt + 1] }
+  if ($args[1] -eq 'seed') { '{"aiKey":{"plain":"sk-sealed"}}' | Set-Content -LiteralPath $args[$outAt + 1] }
+  $global:LASTEXITCODE = 0
+}
+function UiCheckCandidate($process, $leaf, $version, $fixture) {
+  $script:calls.Add("ui $version fixture=$(Test-Path -LiteralPath $fixture)")
+}
+$result = [ordered]@{}
+foreach ($mode in @('modified', 'original')) {
+  Remove-Item -Force -ErrorAction SilentlyContinue $g6Fixture, $g6LsFile, $seedPath
+  $NoFeedRewrite = [switch]($mode -eq 'original')
+  $script:calls = [System.Collections.Generic.List[string]]::new()
+  SeedElectronOrigin
+  # the update to a Tauri candidate, then its check
+  CheckInstalled '0.13.1' -Candidate
+  $result[$mode] = [ordered]@{
+    calls = @($script:calls)
+    seedKey = (Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json).aiKey
+  }
+}
+$result | ConvertTo-Json -Compress -Depth 4
+`,
+        { G6_DIR: dir },
+      )
+      for (const mode of ['modified', 'original']) {
+        assert.deepEqual(
+          out[mode].calls,
+          ['node seed-ls', 'node seed', 'ui 0.13.1 fixture=True'],
+          mode,
+        )
+        // the CDP check of a rollback compares against the key g6-profile.mjs sealed
+        assert.equal(out[mode].seedKey, 'sk-sealed', mode)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   },
 )

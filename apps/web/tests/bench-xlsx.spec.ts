@@ -42,7 +42,7 @@ const SIZES = (
 ).split(',') as FixtureName[]
 const SLOW_ITALIC_MS = Number(process.env.SEUOFFICE_BENCH_XLSX_SLOW_ITALIC_MS ?? 0)
 const SCROLL_MS = 3_000
-// the host's own measure (YUYU, 2026-11-26): one 120 px wheel step, 16 ms pause, for 3 s, at
+// the host's own measure (2026-11-26): one 120 px wheel step, 16 ms pause, for 3 s, at
 // 1440x900 and scale 1; the Playwright round trip makes it about one step per 50 ms
 const WHEEL_PX = 120
 const WHEEL_PAUSE_MS = 16
@@ -254,7 +254,7 @@ function parseFootprints(text: string): Map<number, number> {
 }
 
 /**
- * The host's measure (YUYU, 2026-11-27): each document process's peak RSS, sampled every 150 ms,
+ * The host's measure (2026-11-27): each document process's peak RSS, sampled every 150 ms,
  * less its RSS before the click when it ran then; a process born after the click (the
  * cross-origin SeuOffice renderer) counts whole. The largest of them. The same rule over macOS
  * phys_footprint, sampled every 0.5 s: RSS leaves out memory the system compressed.

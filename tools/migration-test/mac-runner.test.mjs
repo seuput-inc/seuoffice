@@ -1856,6 +1856,7 @@ test('the old app relaunch answers the launch list the seeded recovery copy rais
   const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-launch-list-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const fnUpdatePath = extractFunction(macRunner, 'update_path')
+  const fnOriginUpdate = extractFunction(macRunner, 'origin_update')
   const run = (launchList) => {
     const out = join(root, launchList.name)
     mkdirSync(out, { recursive: true })
@@ -1887,6 +1888,8 @@ node() {
     *) : ;;
   esac
 }
+origin_shell() { echo electron; }
+${fnOriginUpdate}
 ${fnUpdatePath}
 update_path clean "$default_ud"
 `)
@@ -1911,6 +1914,270 @@ update_path clean "$default_ud"
     )
     assert.doesNotMatch(failed.stdout, /WAIT_DOCS|PROBE_UPDATE/)
   }
+})
+
+// A Tauri origin release (0.13.0 on) has no DevTools port: G6 run 47124128247
+// failed every v0.13.0 job at the first CDP probe. It is driven through its own
+// UI and seeded while it is not running.
+test('origin_shell tells an Electron release from a Tauri one by the bundle', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-origin-shell-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const app = join(root, 'SeuOffice.app')
+  mkdirSync(join(app, 'Contents', 'MacOS'), { recursive: true })
+  const fn = extractFunction(macRunner, 'origin_shell')
+  const shell = () => runStrict(`app="${app}"\n${fn}\norigin_shell`).stdout.trim()
+  assert.equal(shell(), 'tauri')
+  mkdirSync(join(app, 'Contents', 'Frameworks', 'Electron Framework.framework'), {
+    recursive: true,
+  })
+  assert.equal(shell(), 'electron')
+})
+
+test('a Tauri origin opens the document through its UI, is seeded while stopped and updates through its update card, never through CDP', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-tauri-origin-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fns = ['update_path', 'origin_update', 'recent_has', 'wait_until', 'session_drops']
+    .map((name) => extractFunction(macRunner, name))
+    .join('\n')
+  const run = (
+    name,
+    { openFails = false, mode = 'clean', sessionKept = false, releaseFails = false } = {},
+  ) => {
+    const out = join(root, name)
+    mkdirSync(out, { recursive: true })
+    return runStrict(`
+out="${out}"
+here=/nonexistent
+default_ud="${join(root, name, 'ud')}"
+to_receipt=/nonexistent/to-receipt.json
+unmodified_mode=true
+channel=latest
+to_version=0.13.1
+keychain_pw_file=/dev/null
+work_dir=/nonexistent/work
+app=/Applications/SeuOffice.app
+open_fails=${openFails ? 1 : ''}
+session_kept=${sessionKept ? 1 : ''}
+release_fails=${releaseFails ? 1 : ''}
+result() { printf 'RESULT %s\\n' "$1"; }
+diagnose() { echo "DIAG $1"; }
+install_from() { :; }
+version() { echo 0.13.0; }
+origin_shell() { echo tauri; }
+stop_app() { echo "STOP $1"; }
+ensure_g6_keychain_pw() { echo KEYCHAIN; }
+sleep() { :; }
+start_app() { echo CDP_START; }
+start_candidate_app() { echo "START\${1:+ $(basename "$1")}"; }
+mac_ui_open() {
+  echo OPEN
+  [ -z "$open_fails" ] || return 1
+  mkdir -p "$ud"
+  printf '["%s"]' "$out/migration-test-${mode}.docx" >"$ud/recent.json"
+}
+mac_ui_close_tabs() { echo CLOSE_TABS; }
+mac_ui_offer() { echo "OFFER $1 $2"; }
+open() { echo "OPEN_FILE $2 $(basename "$3")"; }
+mac_ui_update() { echo "UI_UPDATE $1 $2"; exit 0; }
+unsaved_prompt() { echo "UNSAVED $3"; exit 0; }
+probe() { echo "PROBE $1"; }
+run_bounded() { shift 2; "$@"; }
+# the seeding runs with stdout to /dev/null: its calls are recorded on fd 3
+exec 3>&1
+node() {
+  echo "NODE $2 \${*:3}" >&3
+  case "$2" in
+    # the record still lists the document, or the origin never applied the marker
+    session-drops) [ -z "$session_kept" ] || { echo 'the session record lists it' >&2; return 1; } ;;
+    release-native-ls) [ -z "$release_fails" ] ;;
+  esac
+}
+${fns}
+update_path ${mode} "$default_ud"
+`)
+  }
+
+  const ok = run('clean')
+  assert.equal(ok.status, 0, ok.stderr + ok.stdout)
+  assert.match(ok.stdout, /RESULT \[clean\] installed 0\.13\.0 \(latest, tauri\)/)
+  assert.doesNotMatch(ok.stdout, /CDP_START|PROBE|seed-ls|launch-list/)
+  const lines = ok.stdout.split('\n')
+  const at = (pattern, from = 0) => {
+    const index = lines.findIndex((line, i) => i >= from && pattern.test(line))
+    assert.notEqual(index, -1, `${pattern} after line ${from}: ${ok.stdout}`)
+    return index
+  }
+  const firstOpen = at(/^OPEN$/, at(/^START migration-test-clean\.docx$/, at(/^KEYCHAIN$/)))
+  // the document's tab closed before it stops: 0.13.0 restoring a session
+  // with the document opens no update card (G6 run 47146292569)
+  // stopped only once the session record no longer lists the document
+  const stopped = at(
+    /^STOP clean-opened$/,
+    at(
+      /^NODE session-drops --profile \S+\/ud --doc \S+migration-test-clean\.docx$/,
+      at(/^CLOSE_TABS$/, firstOpen),
+    ),
+  )
+  const nativeLs = at(/^NODE seed-native-ls --profile \S+\/ud --out \S+g6-ls-clean\.json$/, stopped)
+  const seeded = at(
+    /^NODE seed --profile .* --ls-file \S+g6-ls-clean\.json .*--macos-keychain-password-stdin$/,
+    at(/^KEYCHAIN$/, nativeLs),
+  )
+  // started again as a person starts it, on Home, without the document
+  // (G6 run 47141940504)
+  // the update card made over Home before the document opens: 0.13.0 makes
+  // none while a document's tab is in front (G6 run 47156524773)
+  const secondOpen = at(
+    /^OPEN$/,
+    // handed to the running app as Finder hands it: Home's Recent row
+    // pressed through Accessibility only selected it (G6 run 47162724170)
+    at(
+      /^OPEN_FILE \S+ migration-test-clean\.docx$/,
+      at(
+        /^OFFER 0\.13\.0 0\.13\.1$/,
+        // the origin's store holds the marker before the update: it leaves the cache
+        at(
+          /^NODE release-native-ls --profile \S+\/ud --ls-file \S+g6-ls-clean\.json --wait-storage-seconds \d+$/,
+          at(/^START$/, at(/^RESULT \[clean\] seeded$/, seeded)),
+        ),
+      ),
+    ),
+  )
+  at(/^UI_UPDATE 0\.13\.0 0\.13\.1$/, secondOpen)
+
+  const unsaved = run('unsaved', { mode: 'unsaved' })
+  assert.equal(unsaved.status, 0, unsaved.stderr + unsaved.stdout)
+  assert.match(unsaved.stdout, /^UNSAVED 0\.13\.0$/m)
+
+  const failed = run('open-fails', { openFails: true })
+  assert.notEqual(failed.status, 0, failed.stdout)
+  assert.match(failed.stdout, /DIAG clean-origin-open/)
+  assert.match(
+    failed.stdout,
+    /RESULT FAILED: \[clean\] the 0\.13\.0 app did not open the document into its recent list/,
+  )
+  assert.doesNotMatch(failed.stdout, /seed-native-ls|UI_UPDATE/)
+
+  // a session that would reopen the document is not stopped and seeded
+  const kept = run('session-kept', { sessionKept: true })
+  assert.notEqual(kept.status, 0, kept.stdout)
+  assert.match(
+    kept.stdout,
+    /RESULT FAILED: \[clean\] the 0\.13\.0 app would reopen the document at its next start: the session record lists it/,
+  )
+  assert.doesNotMatch(kept.stdout, /STOP clean-opened|seed-native-ls/)
+
+  // an origin that did not take the marker into its store is not updated
+  const unreleased = run('release-fails', { releaseFails: true })
+  assert.notEqual(unreleased.status, 0, unreleased.stdout)
+  assert.match(unreleased.stdout, /DIAG clean-origin-release/)
+  assert.doesNotMatch(unreleased.stdout, /OFFER|UI_UPDATE/)
+})
+
+test('the unsaved-changes path of a Tauri origin types, reads and installs through the native UI driver', (t) => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'seuoffice-mac-tauri-unsaved-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const doc = join(root, 'doc.docx')
+  writeFileSync(doc, 'docx')
+  const fns = [
+    'unsaved_prompt',
+    'origin_dirty',
+    'origin_editor',
+    'origin_update',
+    'origin_offers_once',
+    'origin_reopen_dirty',
+    'quit_done',
+    'append_line',
+  ]
+    .map((name) => extractFunction(macRunner, name))
+    .join('\n')
+  const run = (installed, exitStatus = 0) =>
+    runStrict(`
+out="${root}"
+ud="${root}"
+app=/Applications/SeuOffice.app
+origin=tauri
+to_version=0.13.1
+result() { printf 'RESULT %s\\n' "$1"; }
+unsaved_fail() { echo "FAIL $1: $2"; exit 1; }
+probe() { echo "PROBE $1"; }
+# the editor reads and answers go to /dev/null or a file: they are recorded on fd 3
+exec 3>&1
+mac_ui_type() { echo "TYPE $1" >&3; }
+mac_ui_editor() { echo "EDITOR $1" >&3; }
+mac_ui_update() { echo "UI_UPDATE $1 $2" >&3; }
+prompt_up() { echo "Save|Don't Save|Cancel" >"$out/ui-buttons.txt"; }
+prompt_gone() { :; }
+wait_until() { local n=$(($1 * 10)); shift; while [ "$n" -gt 0 ]; do "$@" && return 0; command sleep 0.1; n=$((n - 1)); done; return 1; }
+sleep() { :; }
+app_alive() { :; }
+no_install_began() { :; }
+screencapture() { :; }
+# the app: a process of this shell that ends with $exit_status when Don't Save lets it quit
+exit_status=${exitStatus}
+bash -c 'trap "exit $0" TERM; while :; do sleep 0.1; done' "$exit_status" &
+app_pid=$!
+trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+ui_click() { echo "CLICK $1" >&3; [ "$1" != "Don't Save" ] || kill -TERM "$app_pid"; }
+doc_has() { :; }
+ask_quit() { echo QUIT >&3; }
+start_candidate_app() { echo "START$*" >&3; }
+mac_ui_offer() { echo "OFFER $1 $2" >&3; }
+open() { echo "OPEN_FILE $(basename "$3")" >&3; }
+mac_ui_open() { echo "OPEN $(basename "$1")" >&3; }
+${fns}
+unsaved_prompt "${doc}" MARK ${installed}
+`)
+  const stepsOf = (res) => {
+    assert.equal(res.status, 0, res.stderr + res.stdout)
+    assert.doesNotMatch(res.stdout, /PROBE/)
+    return res.stdout
+      .split('\n')
+      .filter((line) => /^(TYPE|EDITOR|UI_UPDATE|CLICK|QUIT|START|OFFER|OPEN)/.test(line))
+  }
+  const steps = stepsOf(run('0.13.0'))
+  // 0.13.0 offers no update again in a run that opened a document (G6 run
+  // 47169629755): after Cancel it quits without saving and starts again,
+  // takes the offer on Home, opens and types, and the Save round follows
+  assert.deepEqual(steps, [
+    'TYPE MARK',
+    'UI_UPDATE 0.13.0 0.13.1',
+    'EDITOR MARK',
+    'CLICK Cancel',
+    'EDITOR MARK',
+    'QUIT',
+    "CLICK Don't Save",
+    'START',
+    'OFFER 0.13.0 0.13.1',
+    'OPEN_FILE doc.docx',
+    'OPEN doc.docx',
+    'TYPE MARK',
+    'UI_UPDATE 0.13.0 0.13.1',
+    'EDITOR MARK',
+    'CLICK Save',
+  ])
+  // the quit after Don't Save must be a clean one
+  const crashed = run('0.13.0', 3)
+  assert.notEqual(crashed.status, 0, crashed.stdout)
+  assert.match(
+    crashed.stdout,
+    /^FAIL reopen-exit: the app ended with exit status 3 after Don't Save$/m,
+  )
+  assert.doesNotMatch(crashed.stdout, /^START/m)
+  // a release without the defect keeps both rounds in one run
+  assert.deepEqual(stepsOf(run('0.13.1')), [
+    'TYPE MARK',
+    'UI_UPDATE 0.13.1 0.13.1',
+    'EDITOR MARK',
+    'CLICK Cancel',
+    'EDITOR MARK',
+    'UI_UPDATE 0.13.1 0.13.1',
+    'EDITOR MARK',
+    'CLICK Save',
+  ])
 })
 
 // Run 46421341090 and a probe on a hosted macOS runner: as root,

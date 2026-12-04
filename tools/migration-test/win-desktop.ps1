@@ -106,10 +106,20 @@ function InstallDir {
   $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
     Where-Object { (Get-ItemProperty $_.PSPath).DisplayName -like 'SeuOffice*' } | Select-Object -First 1
   if ($entry) {
+    # electron-builder keeps the folder under HKCU\Software\<its key>
     $dir = (Get-ItemProperty "HKCU:\Software\$($entry.PSChildName)" -ErrorAction SilentlyContinue).InstallLocation
     if ($dir) { return $dir }
+    # Tauri in its own Uninstall key, quoted; a fresh Tauri install is in
+    # %LOCALAPPDATA%\SeuOffice, one over an Electron install in that one's folder
+    $dir = (Get-ItemProperty $entry.PSPath -ErrorAction SilentlyContinue).InstallLocation
+    if ($dir) { return $dir.Trim('"') }
   }
   Join-Path $env:LOCALAPPDATA 'Programs\SeuOffice'
+}
+# electron or tauri: the shell of the release installed from -From. A Tauri
+# release (0.13.0 on) has no DevTools port and is driven through its UI.
+function OriginShell {
+  if (Test-Path -LiteralPath (Join-Path (InstallDir) 'resources\app.asar') -PathType Leaf) { 'electron' } else { 'tauri' }
 }
 function ReleaseVersion([string]$windowsVersion) {
   # Electron stamps x.y.z.0 and Tauri x.y.z; only that fourth 0 goes, so 0.13.0 stays 0.13.0
@@ -134,8 +144,12 @@ function ExeVersion {
 function ProcessImagePath($proc) {
   try { $proc.Path } catch { $null }
 }
+# The processes running from inside the install folder. The folder is matched
+# with its separator: a Tauri install in %LOCALAPPDATA%\SeuOffice is also the
+# start of %LOCALAPPDATA%\seuoffice-updater, where the update installer runs,
+# and of SeuOffice.previous (G6 run 47138622386).
 function AppProcesses {
-  $dir = InstallDir
+  $dir = (InstallDir).TrimEnd('\') + '\'
   foreach ($proc in Get-Process) {
     $path = ProcessImagePath $proc
     if ($path -and $path.StartsWith($dir, 'OrdinalIgnoreCase')) { $proc }
@@ -991,6 +1005,25 @@ function WaitForProxyReady([string]$errLogPath = $null) {
   Fail "isolated GitHub HTTPS proxy did not become ready on 127.0.0.1:$FeedPort"
 }
 
+# One command line that the app's C runtime splits back into exactly
+# `arguments` (CommandLineToArgvW rules): Start-Process joins a list with
+# spaces and quotes nothing, so a path with a space became two arguments.
+function WindowsArgv([string[]]$arguments) {
+  @($arguments | ForEach-Object {
+      if ($_ -ne '' -and $_ -notmatch '[\s"]') { return $_ }
+      $quoted = [Text.StringBuilder]::new('"')
+      $slashes = 0
+      foreach ($ch in $_.ToCharArray()) {
+        if ($ch -eq '\') { $slashes++; continue }
+        # backslashes before a quote are doubled, and the quote escaped
+        $run = if ($ch -eq '"') { 2 * $slashes + 1 } else { $slashes }
+        $null = $quoted.Append([char]'\', $run).Append($ch)
+        $slashes = 0
+      }
+      # backslashes before the closing quote are doubled
+      $quoted.Append([char]'\', 2 * $slashes).Append('"').ToString()
+    }) -join ' '
+}
 function StartApp([string[]]$extra, [switch]$NoCdp, [switch]$UseProxy) {
   $args = @()
   if (-not $NoCdp) { $args += "--remote-debugging-port=$Port" }
@@ -1011,7 +1044,7 @@ function StartApp([string[]]$extra, [switch]$NoCdp, [switch]$UseProxy) {
   }
   try {
     if ($args.Count -gt 0) {
-      return (Start-Process -FilePath (Exe) -ArgumentList $args -PassThru)
+      return (Start-Process -FilePath (Exe) -ArgumentList (WindowsArgv $args) -PassThru)
     }
     return (Start-Process -FilePath (Exe) -PassThru)
   } finally {
@@ -1090,6 +1123,94 @@ function ReadDpapiKeyHex([string]$profilePath) {
   [Array]::Copy($enc, 5, $blob, 0, $blob.Length)
   $rawKey = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
   return ([BitConverter]::ToString($rawKey) -replace '-', '').ToLowerInvariant()
+}
+# Local State with os_crypt.encrypted_key set to `encryptedKey`, every other
+# field kept, those inside os_crypt too
+function LocalStateWithKey($state, [string]$encryptedKey) {
+  $osCrypt = $state.PSObject.Properties['os_crypt']
+  if (-not $osCrypt) {
+    $state | Add-Member -NotePropertyName os_crypt -NotePropertyValue ([pscustomobject]@{})
+  } elseif ($osCrypt.Value -isnot [pscustomobject]) {
+    Fail 'Local State has an os_crypt that is not a JSON object'
+  }
+  $state.os_crypt | Add-Member -NotePropertyName encrypted_key -NotePropertyValue $encryptedKey -Force
+  return $state
+}
+# The key the shell seals the AI key with, made the way it makes it when the
+# profile has none yet (crates/shell-ipc/a/src/secrets/platform.rs): 32 random
+# bytes protected for the current user, "DPAPI" in front, base64 in Local State
+# at os_crypt.encrypted_key, other keys kept. A Tauri origin makes it only when
+# it first seals or opens a key, so a profile it ran in may have none.
+function EnsureDpapiKeyHex([string]$profilePath) {
+  $hex = ReadDpapiKeyHex $profilePath
+  if ($hex) { return $hex }
+  $localState = Join-Path $profilePath 'Local State'
+  $state = [pscustomobject]@{}
+  if (Test-Path -LiteralPath $localState -PathType Leaf) {
+    $state = [IO.File]::ReadAllText($localState) | ConvertFrom-Json
+    if ($state -isnot [pscustomobject]) { Fail "Local State is not a JSON object: $localState" }
+  }
+  Add-Type -AssemblyName System.Security
+  $raw = New-Object byte[] 32
+  [Security.Cryptography.RandomNumberGenerator]::Fill($raw)
+  try {
+    $blob = [Security.Cryptography.ProtectedData]::Protect($raw, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  } finally {
+    [Array]::Clear($raw, 0, $raw.Length)
+  }
+  $encrypted = [byte[]]([Text.Encoding]::ASCII.GetBytes('DPAPI') + $blob)
+  $state = LocalStateWithKey $state ([Convert]::ToBase64String($encrypted))
+  New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
+  $temporary = "$localState.tmp"
+  [IO.File]::WriteAllText($temporary, ($state | ConvertTo-Json -Depth 20 -Compress), [Text.UTF8Encoding]::new($false))
+  Move-Item -LiteralPath $temporary -Destination $localState -Force
+  return (ReadDpapiKeyHex $profilePath)
+}
+# Whether the profile's recent list (recent.json, a JSON array of paths) has the
+# document. Read strictly, as the app reads it: a damaged list is an empty one
+# (ConvertFrom-Json takes an array that never closes).
+function RecentHas([string]$leaf) {
+  $recent = Join-Path $ud 'recent.json'
+  if (-not (Test-Path -LiteralPath $recent -PathType Leaf)) { return $false }
+  try { $json = [System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($recent)) } catch { return $false }
+  try {
+    if ($json.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { return $false }
+    foreach ($item in $json.RootElement.EnumerateArray()) {
+      if ($item.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and (Split-Path -Leaf $item.GetString()) -ieq $leaf) { return $true }
+    }
+    return $false
+  } finally {
+    $json.Dispose()
+  }
+}
+# Whether the shell's session record (session-record.json, written a moment
+# after a tab changes) no longer lists a tab of the document: a stop before it
+# drops the tab reopens the document at the next start. The record is written
+# for an empty session too, so a missing or unreadable one does not count
+# (g6-profile.mjs session-drops).
+function SessionDropsDoc([string]$leaf) {
+  & node (Join-Path $here 'g6-profile.mjs') session-drops --profile $ud --doc $leaf 2>$null | Out-Null
+  return ($LASTEXITCODE -eq 0)
+}
+# Closes the document's tab as a person does and waits until the session
+# record no longer lists it. A press may be lost while the document is still
+# loading (G6 run 47156524773: the tab stayed), so it is pressed again every
+# 3 s while the tab is there. Stopped before the record drops the tab, the
+# origin reopens the document at its next start, and 0.13.0 restoring a
+# document opens no update window (G6 run 47152034146; "no parent window 1"
+# on macOS).
+function UiCloseDocTabs($process, [string]$leaf) {
+  $button = [System.Windows.Automation.ControlType]::Button
+  $state = @{ polls = 0 }
+  $null = UiWaitFor "the tab of $leaf closed and out of the session record" 60 -process $process -read {
+    $close = UiControl $process @('Close tab', '탭 닫기') $button
+    if ($close) {
+      if ($state.polls % 6 -eq 0) { UiPress $close }
+      $state.polls++
+      return $null
+    }
+    SessionDropsDoc $leaf
+  }
 }
 function UiWaitFor([string]$what, [int]$seconds, [scriptblock]$read, $process = $null) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -1213,6 +1334,63 @@ function UiDismissStartPrompt($process) {
   }
   return $false
 }
+# Where the Tauri shell keeps its pages' WebView2 store (store_for in
+# crates/shell/src/native/policy.rs): Tauri's default when
+# SEUOFFICE_USER_DATA is unset (NoFeedRewrite), else
+# <userData>\webview2\<the first 16 bytes of the SHA-256 of that path, hex>.
+# As g6-profile.mjs arguments.
+function TauriStoreArgs {
+  $root = $env:SEUOFFICE_USER_DATA
+  if (-not $root) { return @() }
+  $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($root))
+  $id = -join ($digest[0..15] | ForEach-Object { $_.ToString('x2') })
+  return @('--tauri-storage-dir', [IO.Path]::Combine($root, 'webview2', $id))
+}
+# Whether the installed app is checked and updated through its UI: a Tauri
+# build has no DevTools port, and the original feed is used with no port
+# either. `Candidate` says the installed app is the candidate, not an origin
+# a fault kept.
+function InstalledThroughUi([switch]$Candidate) {
+  ((OriginShell) -eq 'tauri') -or ($NoFeedRewrite -and $Candidate)
+}
+# Starts the installed app and checks what it kept, through its UI or through
+# CDP (InstalledThroughUi). The app is left running.
+function CheckInstalled([string]$expectedVersion, [switch]$Candidate) {
+  if (InstalledThroughUi -Candidate:$Candidate) {
+    $proc = StartApp @() -NoCdp
+    UiCheckCandidate $proc $docLeaf $expectedVersion $g6Fixture
+  } else {
+    $null = StartApp @()
+    Start-Sleep 10
+    Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $expectedVersion)
+  }
+}
+# An Electron origin, seeded through CDP while it runs: probe.mjs seed, the
+# localStorage marker (g6-profile.mjs seed-ls), then once it is stopped the
+# G6 profile fixture. The fixture is made in both feed modes: the candidate
+# is a Tauri build, checked through its UI and g6-profile.mjs verify, which
+# reads it (CheckInstalled).
+function SeedElectronOrigin {
+  $null = StartApp @($doc)
+  Start-Sleep 10
+  Probe @('seed', '--out', $seedPath)
+  & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail 'could not seed the Electron localStorage marker' }
+  StopApp
+  $dpapiHex = ReadDpapiKeyHex $ud
+  if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
+  $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail 'could not seed the G6 profile fixture for the Electron origin' }
+  # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
+  # so rollback verification via probe.mjs check compares against the exact same seeded key.
+  $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
+  if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
+    Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
+  }
+  $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
+  $seedData.aiKey = [string]$fixtureData.aiKey.plain
+  $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+}
 function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, [string]$fixturePath) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
@@ -1233,29 +1411,56 @@ function UiCheckCandidate($process, [string]$docLeaf, [string]$expectedVersion, 
   if ($cancelBtn) { UiPress $cancelBtn }
   $dpapiHex = ReadDpapiKeyHex $ud
   if (-not $dpapiHex) { Fail "Local State DPAPI key missing during candidate verification for v$expectedVersion" }
-  $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') verify --profile $ud --fixture $fixturePath --dpapi-key-stdin --wait-storage-seconds 20 | Out-Null
+  $storeArgs = @(TauriStoreArgs)
+  $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') verify --profile $ud --fixture $fixturePath --dpapi-key-stdin --wait-storage-seconds 20 @storeArgs | Out-Null
   if ($LASTEXITCODE -ne 0) { Fail "candidate profile verification failed for v$expectedVersion" }
 }
-function UiTriggerSecondUpdate($process, [string]$targetVersion) {
+function UiTriggerUpdate($process, [string]$targetVersion) {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
   $button = [System.Windows.Automation.ControlType]::Button
+  # The update window comes up over Home only. A Tauri release reopens the
+  # tabs it had a moment after it starts, and a document's tab in front of
+  # Home hid the update the check had found (G6 run 47141940504). That tab is
+  # closed as UiCloseDocTabs closes it: pressed, and pressed again every 3 s
+  # while it stays (a press may be lost while the document loads, G6 run
+  # 47156524773). True while a tab is still there.
+  $tabs = @{ polls = 0 }
+  $closingTab = {
+    $close = UiControl $process @('Close tab', '탭 닫기') $button
+    if (-not $close) { $tabs.polls = 0; return $false }
+    if ($tabs.polls % 6 -eq 0) { UiPress $close }
+    $tabs.polls++
+    return $true
+  }
   # The app's own first check, 15 s after start, may offer the update before
   # the menu is used; a start prompt hides the menu until it is dismissed.
   $first = UiWaitFor "update dialog offering v$targetVersion or app menu button" 60 -process $process -read {
     if (UiDismissStartPrompt $process) { return $null }
     if (UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')) { return @{ offered = $true } }
+    if (& $closingTab) { return $null }
     $menu = UiControl $process @('Menu', '메뉴') $button
     if ($menu) { return @{ menu = $menu } }
   }
-  if ($first.menu) {
-    UiPress $first.menu
+  $checkFromMenu = {
+    param($menu)
+    UiPress $menu
     $check = UiWaitFor 'Check for Updates menu item' 30 -process $process -read {
       UiControl $process @('Check for Updates…', '업데이트 확인…') ([System.Windows.Automation.ControlType]::MenuItem)
     }
     UiPress $check
   }
+  if ($first.menu) { & $checkFromMenu $first.menu }
+  # a tab that came in front after the check: closed, and the check asked for
+  # again from Home's menu
+  $state = @{ recheck = $false }
   $download = UiWaitFor "update dialog offering v$targetVersion" 120 -process $process -read {
-    UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
+    $offer = UiDialogAction $process $targetVersion @('Update Now', '지금 업데이트')
+    if ($offer) { return $offer }
+    if (& $closingTab) { $state.recheck = $true; return $null }
+    if ($state.recheck) {
+      $menu = UiControl $process @('Menu', '메뉴') $button
+      if ($menu) { & $checkFromMenu $menu; $state.recheck = $false }
+    }
   }
   UiPress $download
   $restart = UiWaitFor "Restart & Install control for v$targetVersion" 600 -process $process -read {
@@ -1461,7 +1666,8 @@ try {
   $null = $p.Handle
   Wait-ProcessExitBounded $p 600000 'install of the origin Electron build'
   $fromVersion = ExeVersion
-  Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion }
+  $originShell = OriginShell
+  Step 'installed' @{ installer = $fromExe.Name; channel = $Channel; exit = $p.ExitCode; dir = (InstallDir); version = $fromVersion; shell = $originShell }
 
   # 2. data the update must keep
   $doc = Join-Path $Out 'migration-test.docx'
@@ -1470,28 +1676,39 @@ try {
   $g6Fixture = Join-Path $Out 'g6-fixture.json'
   $g6LsFile = Join-Path $Out 'g6-localstorage.json'
   & node (Join-Path $here 'probe.mjs') make-docx $doc
-  $null = StartApp @($doc)
-  Start-Sleep 10
-  Probe @('seed', '--out', $seedPath)
-  if ($NoFeedRewrite) {
-    & node (Join-Path $here 'g6-profile.mjs') seed-ls --port $Port --out $g6LsFile | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail 'could not seed Electron localStorage marker for unmodified candidate check' }
-  }
-  StopApp
-  if ($NoFeedRewrite) {
-    $dpapiHex = ReadDpapiKeyHex $ud
-    if (-not $dpapiHex) { Fail 'Chromium Local State DPAPI key missing after Electron seed' }
-    $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for unmodified candidate check' }
-    # Keep seed.json synchronized with the DPAPI-sealed OpenAI key written by g6-profile.mjs
-    # so rollback verification via probe.mjs check compares against the exact same seeded key.
-    $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
-    if (-not $fixtureData.aiKey -or -not $fixtureData.aiKey.plain) {
-      Fail 'G6 profile fixture is missing sealed OpenAI key metadata'
+  if ($originShell -eq 'tauri') {
+    # A Tauri release has no DevTools port: the document is opened through
+    # its UI (start prompts answered as a person would), and the data goes
+    # into the profile while it is not running. The localStorage marker goes
+    # into the import cache its shell page applies to its own WebView2 store
+    # at the next start (g6-profile.mjs seed-native-ls).
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $originApp = StartApp @($doc) -NoCdp
+    $null = UiWaitFor "$docLeaf in the recent list of v$fromVersion" 120 -process $originApp -read {
+      if (UiDismissStartPrompt $originApp) { return $null }
+      RecentHas $docLeaf
     }
-    $seedData = Get-Content -Raw -LiteralPath $seedPath | ConvertFrom-Json
-    $seedData.aiKey = [string]$fixtureData.aiKey.plain
-    $seedData | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+    # The shell reopens at its next start the tabs it had (G6 run 47134060270:
+    # the update start showed the document and no Home, so neither the Menu
+    # nor, on the latest channel, the update window came). The document is
+    # closed as a person closes it, so the update starts at Home, as an
+    # Electron origin's does.
+    UiCloseDocTabs $originApp $docLeaf
+    StopApp
+    & node (Join-Path $here 'g6-profile.mjs') seed-native-ls --profile $ud --out $g6LsFile | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not seed the localStorage marker into the Tauri import cache' }
+    $dpapiHex = EnsureDpapiKeyHex $ud
+    if (-not $dpapiHex) { Fail 'could not make the Local State DPAPI key for the Tauri origin' }
+    $dpapiHex | & node (Join-Path $here 'g6-profile.mjs') seed --profile $ud --project (Join-Path $Out 'g6-project') --doc $doc --ls-file $g6LsFile --out $g6Fixture --dpapi-key-stdin | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not seed G6 profile fixture for the Tauri origin' }
+    # what was seeded, without the key: the checks read it through the UI and g6-profile.mjs verify
+    $fixtureData = Get-Content -Raw -LiteralPath $g6Fixture | ConvertFrom-Json
+    [ordered]@{
+      version = $fromVersion; shell = $originShell; recent = (RecentHas $docLeaf)
+      localStorageKey = $fixtureData.localStorage.key; recovery = $fixtureData.recovery.title
+    } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 -LiteralPath $seedPath
+  } else {
+    SeedElectronOrigin
   }
   Hashes 'seeded'
   Step 'seeded' (Get-Content -Raw $seedPath | ConvertFrom-Json)
@@ -1506,7 +1723,15 @@ try {
     $result.blocked = "Cannot trace processes: $($_.Exception.Message)"
     Fail $result.blocked
   }
-  $null = StartApp @() -UseProxy:$NoFeedRewrite
+  $originApp = if ($originShell -eq 'tauri') { StartApp @() -NoCdp -UseProxy:$NoFeedRewrite } else { StartApp @() -UseProxy:$NoFeedRewrite }
+  if ($originShell -eq 'tauri') {
+    # This start applies the seeded marker to the origin's own store; the
+    # import cache then gets a stand-in, so the marker lives only in that
+    # store and a candidate that resets it fails the check
+    $storeArgs = @(TauriStoreArgs)
+    & node (Join-Path $here 'g6-profile.mjs') release-native-ls --profile $ud --ls-file $g6LsFile --platform win32 --wait-storage-seconds 60 @storeArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "the $fromVersion app did not put the seeded localStorage marker into its own store" }
+  }
   # The installer starts from here on. It may reuse the PID of a process
   # seen before, so its start time decides, not its PID.
   $installerSearchFrom = [datetime]::UtcNow
@@ -1519,8 +1744,13 @@ try {
     $held = [IO.File]::Open($target.FullName, 'Open', 'Read', 'Read')
     Step 'file-held' @{ path = $target.FullName }
   }
-  & node (Join-Path $here 'probe.mjs') update --port $Port --version $ToVersion
-  if ($LASTEXITCODE -ne 0) { Fail 'the update did not reach "downloaded"' }
+  if ($originShell -eq 'tauri') {
+    # the origin's own update dialog, walked as the candidate's is
+    UiTriggerUpdate $originApp $ToVersion
+  } else {
+    & node (Join-Path $here 'probe.mjs') update --port $Port --version $ToVersion
+    if ($LASTEXITCODE -ne 0) { Fail 'the update did not reach "downloaded"' }
+  }
   VerifyChannelYmlServed $ToVersion $ToYml 'to'
   $t = [Diagnostics.Stopwatch]::StartNew()
   $installer = $null
@@ -1715,14 +1945,7 @@ try {
   # 4. the data, read by the app now installed
   $expected = if ($Fault -eq 'none') { $ToVersion } else { $fromVersion }
   if ($version -ne $expected) { Fail "installed version $version, expected $expected" }
-  if ($Fault -eq 'none' -and $NoFeedRewrite) {
-    $candProc = StartApp @() -NoCdp
-    UiCheckCandidate $candProc $docLeaf $expected $g6Fixture
-  } else {
-    $null = StartApp @()
-    Start-Sleep 10
-    Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $expected)
-  }
+  CheckInstalled $expected -Candidate:($Fault -eq 'none')
   StopApp
   Hashes 'checked'
   Step 'checked' @{ version = $expected }
@@ -1731,12 +1954,13 @@ try {
   if ($Fault -eq 'none' -and $Next) {
     Feed $Next $NextVersion $NextYml $To $ToVersion
     $t = [Diagnostics.Stopwatch]::StartNew()
-    $updaterApp = if ($NoFeedRewrite) { StartApp @() -NoCdp -UseProxy } else { StartApp @() }
+    $updaterUi = InstalledThroughUi -Candidate
+    $updaterApp = if ($updaterUi) { StartApp @() -NoCdp -UseProxy:$NoFeedRewrite } else { StartApp @() }
     # The app starts the second installer: everything under the app is tracked.
     $secondLineage = New-ProcessLineage $processTrace $updaterApp
     $trackedLineages.Add(@{ Lineage = $secondLineage; Label = 'the second update' })
-    if ($NoFeedRewrite) {
-      UiTriggerSecondUpdate $updaterApp $NextVersion
+    if ($updaterUi) {
+      UiTriggerUpdate $updaterApp $NextVersion
     } else {
       & node (Join-Path $here 'probe.mjs') update --port $Port --version $NextVersion
       if ($LASTEXITCODE -ne 0) { ProbeFailure 'the second update did not reach "downloaded"' ([bool]$ToReceipt) }
@@ -1772,14 +1996,7 @@ try {
       Fail "second update installed $(ExeVersion), expected $NextVersion (still running under the app: $(Format-LineageProcesses $left); showing: $($windows -join ' | '))"
     }
     StopApp
-    if ($NoFeedRewrite) {
-      $nextProc = StartApp @() -NoCdp
-      UiCheckCandidate $nextProc $docLeaf $NextVersion $g6Fixture
-    } else {
-      $null = StartApp @()
-      Start-Sleep 10
-      Probe @('check', '--seed', (Join-Path $Out 'seed.json'), '--version', $NextVersion)
-    }
+    CheckInstalled $NextVersion -Candidate
     StopApp
     Assert-LineageEnded $secondLineage 30000 'processes started by the second update outlived the app'
     Step 'second-update' @{ version = (ExeVersion) }
