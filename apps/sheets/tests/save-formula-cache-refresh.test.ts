@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { liveFormulaCacheValues } from '../src/renderer/save-actions'
+import { liveFormulaCacheValues, recalculatedFormulaValues } from '../src/renderer/save-actions'
 import type { LazyWorkbookState } from '../src/renderer/univer-state'
 import type { CellState } from '@seuoffice/xlsx-gateway/domain/workbook.types'
 
@@ -17,8 +17,10 @@ function state(parts: {
   overlay?: Map<string, Map<string, unknown>>
   external?: Map<string, Map<string, unknown>>
   structural?: Map<string, { kind: string; [key: string]: unknown }[]>
+  date1904?: boolean
 }): LazyWorkbookState {
   return {
+    file: { date1904: parts.date1904 === true },
     editJournal: {
       cells: parts.journal ?? new Map(),
       sheets: { removed: parts.removed ?? new Set() },
@@ -361,5 +363,30 @@ describe('liveFormulaCacheValues', () => {
         read,
       ),
     ).toEqual([{ sheetId: 'sheet-1', row: 1, column: 1, value: 10 }])
+  })
+})
+
+describe('a workbook on the 1904 date system', () => {
+  // The grid's engine counts dates from 1900, so DATE(2024,1,1) is 45292 there and 43830 in the
+  // file: writing the engine's value would move every date 1462 days
+  it('keeps the cache the file has for every formula the grid computed', () => {
+    const formulas = new Map([['sheet-1', new Map([['0:1', '=DATE(2024,1,1)']])]])
+    const cached = new Map([['sheet-1', new Map([['0:1', 43830]])]])
+    const journal = new Map([['sheet-1', new Map([['0:2', { formula: '=B1+1', value: null }]])]])
+    const read = reader(
+      new Map([['sheet-1', { B1: cellOf(45292, '=DATE(2024,1,1)'), C1: cellOf(45293, '=B1+1') }]]),
+    )
+    expect(
+      liveFormulaCacheValues(state({ formulas, cached, journal, date1904: false }), read),
+    ).toHaveLength(2)
+    expect(
+      liveFormulaCacheValues(state({ formulas, cached, journal, date1904: true }), read),
+    ).toEqual([])
+  })
+
+  it('keeps it for the overlay values too', () => {
+    const overlay = new Map([['sheet-1', new Map([['0:1', { v: 45292 }]])]])
+    expect(recalculatedFormulaValues(state({ overlay, date1904: false }))).toHaveLength(1)
+    expect(recalculatedFormulaValues(state({ overlay, date1904: true }))).toEqual([])
   })
 })

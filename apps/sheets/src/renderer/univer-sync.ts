@@ -2678,6 +2678,17 @@ export function recalcOverBudgetAtOpen(
   return (fileBytes ?? 0) > RECALC_MAX_FILE_BYTES || gridCellCount > RECALC_MAX_GRID_CELLS
 }
 
+/// Why the open already rules out the engine for the session, or null when it may run: a 1904
+/// workbook at any size (the engine counts dates from 1900), then the size gate
+export function recalcRefusalAtOpen(
+  fileBytes: number | undefined,
+  gridCellCount: number,
+  date1904: boolean,
+): RecalcRefusal | null {
+  if (date1904) return 'appRecalcDate1904'
+  return recalcOverBudgetAtOpen(fileBytes, gridCellCount) ? 'appRecalcTooLarge' : null
+}
+
 /// Tells the person once a session why formulas are not recalculated, whether the open's size
 /// gate or a host refused
 function noticeRecalcRefusal(

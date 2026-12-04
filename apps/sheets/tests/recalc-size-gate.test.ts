@@ -6,6 +6,7 @@ import {
   RECALC_MAX_GRID_CELLS,
   queueFormulaRecalc,
   recalcOverBudgetAtOpen,
+  recalcRefusalAtOpen,
 } from '../src/renderer/univer-sync'
 import type { LazyWorkbookState, RecalcRefusal } from '../src/renderer/univer-state'
 
@@ -25,6 +26,16 @@ describe('recalcOverBudgetAtOpen', () => {
   it('keeps the fallback for normal streamed files and sessions without a size', () => {
     expect(recalcOverBudgetAtOpen(RECALC_MAX_FILE_BYTES, RECALC_MAX_GRID_CELLS)).toBe(false)
     expect(recalcOverBudgetAtOpen(undefined, 200_000)).toBe(false)
+  })
+})
+
+describe('recalcRefusalAtOpen', () => {
+  // The engine counts dates from 1900: in a 1904 workbook every date it computes is 1462 days
+  // off, however few cells the workbook has
+  it('refuses a 1904 workbook of any size', () => {
+    expect(recalcRefusalAtOpen(10_000, 100, true)).toBe('appRecalcDate1904')
+    expect(recalcRefusalAtOpen(10_000, 100, false)).toBeNull()
+    expect(recalcRefusalAtOpen(RECALC_MAX_FILE_BYTES + 1, 100, false)).toBe('appRecalcTooLarge')
   })
 })
 
