@@ -13,7 +13,7 @@ import {
 } from './cross-origin-embed'
 
 /**
- * The page thumbnails beside a PDF. At a phone width (390 px, as YUYU shows it on a phone) they
+ * The page thumbnails beside a PDF. At a phone width (390 px, as a host shows it on a phone) they
  * would take four tenths of the page, so the document opens without them and has the width to
  * itself; the button on the edge brings them back. At a desktop width (1440 px) they are there
  * when the document opens, also right after a narrow page was open in the same browser, and
