@@ -40,9 +40,77 @@ const CANCELLABLE_READS: [&str; 5] = [
     "find_cells",
 ];
 
-/// How a promise settles: a value (`None` is `undefined`), or the message of
-/// the `Error` it rejects with.
-pub type Settled = Result<Option<Value>, String>;
+/// How a promise settles: a value (`None` is `undefined`), or the `Error` it
+/// rejects with.
+pub type Settled = Result<Option<Value>, SidecarFailure>;
+
+/// The `Error` a request rejects with: `SidecarRequestError` keeps the code
+/// of a reply the sidecar answered with an error, so a caller can tell a
+/// refusal (`recalc_refused`) from a failure worth retrying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarFailure {
+    pub message: String,
+    /// `response.error?.code`: `None` for a failure of the transport
+    pub code: Option<String>,
+}
+
+impl SidecarFailure {
+    /// the protocol code an engine that declines a workbook for good answers with
+    pub const RECALC_REFUSED: &'static str = "recalc_refused";
+
+    /// whether the sidecar declined the request for good
+    pub fn is_recalc_refusal(&self) -> bool {
+        self.code.as_deref() == Some(Self::RECALC_REFUSED)
+    }
+
+    /// `recalcErrorForRenderer`: the message a failed recalculation reaches the
+    /// renderer with. A refusal that names its reason (the 1904 date system, the
+    /// size bound) passes as it is, any other becomes [`RECALC_UNREADABLE`]; the
+    /// renderer stops asking on these three and explains why.
+    pub fn recalc_message(self) -> String {
+        if !self.is_recalc_refusal()
+            || self.message.contains(RECALC_DATE_1904)
+            || self.message.contains(RECALC_TOO_LARGE)
+        {
+            return self.message;
+        }
+        RECALC_UNREADABLE.to_owned()
+    }
+}
+
+/// The messages a recalculation is refused with for the session, as
+/// `apps/sheets/src/shared/recalc-limits.ts` has them.
+pub const RECALC_TOO_LARGE: &str = "The workbook is too large for the formula engine here.";
+pub const RECALC_UNREADABLE: &str = "The formula engine could not read this workbook.";
+pub const RECALC_DATE_1904: &str =
+    "The formula engine does not calculate workbooks on the 1904 date system.";
+
+impl From<String> for SidecarFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+        }
+    }
+}
+
+impl From<&str> for SidecarFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<SidecarFailure> for String {
+    fn from(failure: SidecarFailure) -> Self {
+        failure.message
+    }
+}
+
+impl std::fmt::Display for SidecarFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 /// A subscription made by [`XlsxSidecarClient::on_process_exit`].
 pub type ListenerId = u64;
@@ -512,7 +580,7 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
         };
         let pending = self.pending.remove(at);
         self.host.clear_timeout(pending.timer);
-        self.host.settle(&pending.request_id, Err(error.to_owned()));
+        self.host.settle(&pending.request_id, Err(error.into()));
     }
 
     /// the timer of a request fires
@@ -529,7 +597,7 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
         }
         self.host.settle(
             &pending.request_id,
-            Err("XLSX sidecar request timed out.".to_owned()),
+            Err("XLSX sidecar request timed out.".into()),
         );
     }
 
@@ -582,15 +650,26 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
             self.host.settle(&pending.request_id, Ok(outcome));
             return Ok(());
         }
-        // `response.error?.message ?? 'XLSX sidecar request failed.'`
-        let message = read("error")
+        // `new SidecarRequestError(response.error?.message ?? 'XLSX sidecar
+        // request failed.', response.error?.code)`
+        let error = read("error");
+        let message = error
+            .as_ref()
             .and_then(|error| error.get("message").map(std::borrow::Cow::into_owned))
             .filter(|message| *message != JsonValue::Null)
             .map_or_else(
                 || "XLSX sidecar request failed.".to_owned(),
                 |message| value_to_string(Some(&json_value_to_serde(&message))),
             );
-        self.host.settle(&pending.request_id, Err(message));
+        let code = error
+            .as_ref()
+            .and_then(|error| error.get("code").map(std::borrow::Cow::into_owned))
+            .and_then(|code| match code {
+                JsonValue::String(code) => Some(code),
+                _ => None,
+            });
+        self.host
+            .settle(&pending.request_id, Err(SidecarFailure { message, code }));
         Ok(())
     }
 
@@ -598,7 +677,7 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
         let pending = std::mem::take(&mut self.pending);
         for entry in pending {
             self.host.clear_timeout(entry.timer);
-            self.host.settle(&entry.request_id, Err(message.to_owned()));
+            self.host.settle(&entry.request_id, Err(message.into()));
         }
     }
 }
@@ -606,4 +685,95 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
 /// `JSON.stringify(command)`
 fn stringify(command: &Map<String, Value>) -> String {
     json_stringify(&json_value_from_serde(&Value::Object(command.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Host {
+        settled: Vec<(String, Settled)>,
+        next_id: u64,
+    }
+
+    impl SidecarHost for Host {
+        fn spawn(&mut self, _: &str, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn pid(&mut self, _: u64) -> Option<f64> {
+            None
+        }
+        fn write_stdin(&mut self, _: u64, _: &str, _: Option<&str>) {}
+        fn kill(&mut self, _: u64) -> bool {
+            true
+        }
+        fn close_lines(&mut self, _: u64) {}
+        fn random_uuid(&mut self) -> String {
+            self.next_id += 1;
+            format!("request-{}", self.next_id)
+        }
+        fn set_timeout(&mut self, _: f64) -> u64 {
+            0
+        }
+        fn clear_timeout(&mut self, _: u64) {}
+        fn settle(&mut self, request_id: &str, outcome: Settled) {
+            self.settled.push((request_id.to_owned(), outcome));
+        }
+        fn warn_prewarm_failed(&mut self, _: &str) {}
+        fn exit_notified(&mut self, _: ListenerId) {}
+    }
+
+    /// what a request settles with when the sidecar answers it with this error
+    fn failure_of(error: &str) -> SidecarFailure {
+        let mut client = XlsxSidecarClient::new(Host::default(), "xlsx-sidecar");
+        let Submitted::Pending(id) = client.archive_command("recalc_cells", &Map::new()) else {
+            panic!("the request was not sent");
+        };
+        let line = format!(r#"{{"version":1,"requestId":"{id}","ok":false,"error":{error}}}"#);
+        client.on_line(&line).unwrap();
+        let (settled_id, outcome) = client.host_mut().settled.pop().unwrap();
+        assert_eq!(settled_id, id);
+        outcome.unwrap_err()
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_sidecar_code() {
+        let refused = failure_of(
+            r#"{"code":"recalc_refused","message":"The workbook is too large for the formula engine here."}"#,
+        );
+        assert!(refused.is_recalc_refusal());
+        assert_eq!(
+            refused.message,
+            "The workbook is too large for the formula engine here."
+        );
+
+        let failed = failure_of(r#"{"code":"io","message":"disk full"}"#);
+        assert_eq!(failed.code.as_deref(), Some("io"));
+        assert!(!failed.is_recalc_refusal());
+
+        let bare = failure_of("{}");
+        assert_eq!(bare.message, "XLSX sidecar request failed.");
+        assert_eq!(bare.code, None);
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_renderer_as_a_message_it_stops_on() {
+        let refused = |message: &str| SidecarFailure {
+            message: message.to_owned(),
+            code: Some(SidecarFailure::RECALC_REFUSED.to_owned()),
+        };
+        let date1904 = format!("{RECALC_DATE_1904} (book.xlsx)");
+        assert_eq!(refused(&date1904).recalc_message(), date1904);
+        assert_eq!(refused(RECALC_TOO_LARGE).recalc_message(), RECALC_TOO_LARGE);
+        assert_eq!(
+            refused("the importer rejected the model").recalc_message(),
+            RECALC_UNREADABLE
+        );
+        // a failure that is not a refusal stays retryable, with its own message
+        assert_eq!(
+            SidecarFailure::from("disk full").recalc_message(),
+            "disk full"
+        );
+    }
 }

@@ -324,10 +324,17 @@ impl Rpc {
             .iter()
             .map(|read| Ok(json!({ "sheet": read.sheet, "range": json_value(&read.range)? })))
             .collect::<EngineResult<_>>()?;
-        let result = self.archive(
-            "recalc_cells",
-            json!({ "path": path, "edits": edits, "reads": reads }),
-        )?;
+        let input = json!({ "path": path, "edits": edits, "reads": reads });
+        let result = self
+            .0
+            .request(Request::Archive {
+                command: "recalc_cells".into(),
+                input: input.as_object().cloned().unwrap_or_default(),
+            })
+            .map_err(|failure| engine_error(failure.recalc_message()))?
+            .as_ref()
+            .map(ipc)
+            .unwrap_or(IpcValue::Undefined);
         recalc_cells_from(&workbook_schema::parse("sidecarRecalc", &result)?)
     }
 }
