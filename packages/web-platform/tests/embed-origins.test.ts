@@ -13,7 +13,7 @@ import type * as ChannelModule from '../src/embed-channel'
 type Channel = typeof ChannelModule
 
 const OWN = location.origin
-const LISTED = 'https://yuyu.example'
+const LISTED = 'https://host.example'
 const OTHER = 'https://other.example'
 
 describe('normalizeOrigin', () => {
@@ -23,10 +23,10 @@ describe('normalizeOrigin', () => {
   })
 
   it.each([
-    ['https://yuyu.example', 'https://yuyu.example'],
-    ['https://yuyu.example/', 'https://yuyu.example'],
-    ['HTTPS://YuYu.Example', 'https://yuyu.example'],
-    ['https://yuyu.example:443', 'https://yuyu.example'],
+    ['https://host.example', 'https://host.example'],
+    ['https://host.example/', 'https://host.example'],
+    ['HTTPS://Host.Example', 'https://host.example'],
+    ['https://host.example:443', 'https://host.example'],
     ['http://localhost:5173', 'http://localhost:5173'],
     ['http://127.0.0.1:8080', 'http://127.0.0.1:8080'],
   ])('normalizes %s', (input, origin) => {
@@ -39,16 +39,16 @@ describe('normalizeOrigin', () => {
     'https://%2A.example.com',
     'null',
     '',
-    'yuyu.example',
-    '//yuyu.example',
-    'https://yuyu.example/app',
-    'https://yuyu.example/?x=1',
-    'https://yuyu.example?',
-    'https://yuyu.example/#top',
-    'https://user:pw@yuyu.example',
-    ' https://yuyu.example',
-    'https://yuyu.example ',
-    'ftp://yuyu.example',
+    'host.example',
+    '//host.example',
+    'https://host.example/app',
+    'https://host.example/?x=1',
+    'https://host.example?',
+    'https://host.example/#top',
+    'https://user:pw@host.example',
+    ' https://host.example',
+    'https://host.example ',
+    'ftp://host.example',
     'file:///tmp/host.html',
     'data:text/html,hi',
     'javascript:alert(1)',
@@ -78,7 +78,7 @@ describe('parseOriginsConfig', () => {
 
   it.each([
     null,
-    'https://yuyu.example',
+    'https://host.example',
     [LISTED],
     {},
     { origins: LISTED },
@@ -87,7 +87,7 @@ describe('parseOriginsConfig', () => {
     { origins: [LISTED, '*'] },
     { origins: [LISTED, 'null'] },
     { origins: [LISTED, 7] },
-    { origins: [LISTED, 'https://yuyu.example/path'] },
+    { origins: [LISTED, 'https://host.example/path'] },
   ])('refuses the whole file for %j', (json) => {
     expect(channel.parseOriginsConfig(json)).toBeNull()
   })
@@ -223,9 +223,9 @@ describe('the origins a page accepts', () => {
   it('needs the exact origin: another port, scheme or subdomain is not listed', async () => {
     const { opening } = await load(async () => config(JSON.stringify({ origins: [LISTED] })))
     for (const origin of [
-      'https://yuyu.example:8443',
-      'http://yuyu.example',
-      'https://www.yuyu.example',
+      'https://host.example:8443',
+      'http://host.example',
+      'https://www.host.example',
       'null',
     ]) {
       fromHost(origin)
@@ -270,7 +270,7 @@ describe('the origins a page accepts', () => {
   it.each([
     ['a missing file', () => Promise.resolve(config('not found', 404))],
     ['a redirect-less 204', () => Promise.resolve(config(null, 204))],
-    ['a server error', () => Promise.resolve(config('{"origins":["https://yuyu.example"]}', 500))],
+    ['a server error', () => Promise.resolve(config('{"origins":["https://host.example"]}', 500))],
     ['a failed fetch', () => Promise.reject(new TypeError('Failed to fetch'))],
     ['a page instead of JSON', () => Promise.resolve(config('<!doctype html><title>app</title>'))],
     ['broken JSON', () => Promise.resolve(config('{"origins": ['))],
