@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { activateFormulaClosure, truncatedIndexRetiresEngine } from '../src/renderer/univer-sync'
+import { cellKey } from '../src/renderer/formula-closure'
+import {
+  activateFormulaClosure,
+  recalcFormulaCellKeys,
+  truncatedIndexRetiresEngine,
+} from '../src/renderer/univer-sync'
 import type { LazyWorkbookState } from '../src/renderer/univer-state'
 
 const sheetMeta = (id: string, name: string) => ({
@@ -139,5 +144,42 @@ describe('activateFormulaClosure over a truncated formula index', () => {
 
     expect(state.recalc.engineOverBudget).toBe(true)
     expect(state.recalc.timer).toBeNull()
+  })
+})
+
+describe('recalcFormulaCellKeys over a truncated formula index', () => {
+  afterEach(() => {
+    delete (globalThis as { window?: unknown }).window
+  })
+
+  // Sheet 2's index stops at 100k formulas. Without a single cached value on screen the
+  // recalculation is the only source of values, so the formula cells the grid has loaded
+  // are recalculated, and the next run looks again as more of the sheet loads.
+  it('recalculates the loaded formula cells of an uncached sheet, again on each run', async () => {
+    const state = cacheModeState()
+    stubDesktopApi([], [{ row: 0, column: 1, formula: 'A1*2', value: null }])
+    state.formulaText.set(
+      'sheet-2',
+      new Map([
+        ['40:1', 'A41*2'],
+        ['41:1', 'A42*2'],
+      ]),
+    )
+
+    const first = await recalcFormulaCellKeys(state, 'sheet-2')
+    expect(first).toEqual(new Set([cellKey(0, 1), cellKey(40, 1), cellKey(41, 1)]))
+    expect(state.recalc.engineOverBudget).toBe(false)
+
+    state.formulaText.get('sheet-2')?.set('90:1', 'A91*2')
+    const second = await recalcFormulaCellKeys(state, 'sheet-2')
+    expect(second?.has(cellKey(90, 1))).toBe(true)
+  })
+
+  it('keeps the cached values of a truncated sheet that has them', async () => {
+    const state = cacheModeState()
+    stubDesktopApi([], [{ row: 0, column: 1, formula: 'A1*2', value: 4 }])
+
+    expect(await recalcFormulaCellKeys(state, 'sheet-2')).toBeNull()
+    expect(state.recalc.engineOverBudget).toBe(true)
   })
 })

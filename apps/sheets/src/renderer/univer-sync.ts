@@ -2721,24 +2721,59 @@ export function truncatedIndexRetiresEngine(state: {
   return false
 }
 
-/// Formula-cell keys for one sheet, fetched once. A truncated list (>100k
-/// formulas) caches as empty — unknown coverage would recalc the wrong set;
-/// an incomplete index returns null so the next edit retries.
-async function recalcFormulaCellKeys(
+/// The listed part of each truncated formula index, per session
+const truncatedIndexKeys = new WeakMap<
+  LazyWorkbookState['recalc'],
+  Map<string, ReadonlySet<number>>
+>()
+
+/// `listed` and the formula cells the grid has loaded on the sheet
+function withLoadedFormulaCells(
+  state: LazyWorkbookState,
+  sheetId: string,
+  listed: ReadonlySet<number>,
+): ReadonlySet<number> {
+  const keys = new Set(listed)
+  for (const key of state.formulaText.get(sheetId)?.keys() ?? []) {
+    const [row, column] = key.split(':').map(Number)
+    if (row !== undefined && column !== undefined) keys.add(cellKey(row, column))
+  }
+  return keys
+}
+
+/// Formula-cell keys for one sheet, fetched once; an incomplete index returns
+/// null so the next edit retries. A truncated list (>100k formulas) is not
+/// cached: on a sheet whose formulas carry no cached value the recalculation
+/// is the only source of values, so each run takes the listed cells and the
+/// formula cells the grid has loaded so far (the viewport and what was
+/// scrolled through), which grow as the person scrolls.
+export async function recalcFormulaCellKeys(
   state: LazyWorkbookState,
   sheetId: string,
 ): Promise<ReadonlySet<number> | null> {
   const cached = state.recalc.formulaCells.get(sheetId)
   if (cached) return cached
+  const listed = truncatedIndexKeys.get(state.recalc)?.get(sheetId)
+  if (listed) return withLoadedFormulaCells(state, sheetId, listed)
   const result = await window.desktopApi.readWorkbookFormulas({
     sessionId: state.file.sessionId,
     sheetId,
   })
   if (result.truncated) {
-    state.recalc.formulaCells.set(sheetId, new Set())
     recordCachedFormulaValues(state, sheetId, result.cells)
-    if (truncatedIndexRetiresEngine(state)) state.recalc.engineOverBudget = true
-    return null
+    if (truncatedIndexRetiresEngine(state)) {
+      state.recalc.engineOverBudget = true
+      return null
+    }
+    const keys = new Set<number>()
+    for (const cell of result.cells) keys.add(cellKey(cell.row, cell.column))
+    let bySheet = truncatedIndexKeys.get(state.recalc)
+    if (!bySheet) {
+      bySheet = new Map()
+      truncatedIndexKeys.set(state.recalc, bySheet)
+    }
+    bySheet.set(sheetId, keys)
+    return withLoadedFormulaCells(state, sheetId, keys)
   }
   if (!result.indexingComplete) return null
   storeFormulaText(state, sheetId, result.cells)
