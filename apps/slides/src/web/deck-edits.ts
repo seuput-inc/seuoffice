@@ -41,7 +41,11 @@ import {
   type Session,
 } from '../main/session-state'
 import { applyTxnToSession } from '../main/session-txn'
-import { pxToEmu, transformPayload, type TransformPayload } from '../main/transform-payload'
+import {
+  batchTransformOps,
+  transformPayload,
+  type TransformPayload,
+} from '../main/transform-payload'
 import type { HistoryChange, SlidesApi } from '../shared/ipc'
 import { planSlideDuplicates, planSlideMoves } from '../shared/slide-selection'
 import { currentSession, forPage, renderDeck } from './session'
@@ -118,20 +122,53 @@ function settle(session: Session): void {
   if (!coEditSave) reportDirty(isDirty(session))
 }
 
+/**
+ * The undo step a previewed drag pushed with its first frame, while the drag lasts. Escape takes
+ * back this step and no other: an undo, a redo or another edit made meanwhile ends the drag.
+ */
+const gestureSteps = new WeakMap<Session, HistorySnapshot>()
+
+/** The drag's frames stay as one undo step; later frames start a new drag */
+function endGesture(session: Session): void {
+  session.transformPreview = false
+  session.previewRedo = undefined
+  gestureSteps.delete(session)
+}
+
+/** The redo steps pushHistory cleared, until the edit it was pushed for is made or dropped */
+const clearedRedo = new WeakMap<Session, HistorySnapshot[]>()
+
 /** session-state.ts pushHistory, without the main-process notify it schedules */
 function pushHistory(session: Session): void {
+  // another edit while a drag is previewed: the drag so far is its own undo step
+  if (session.transformPreview) endGesture(session)
   session.undoStack.push(snapshot(session))
   while (session.undoStack.length > MAX_HISTORY) session.undoStack.shift()
+  clearedRedo.set(session, session.redoStack)
   session.redoStack = []
   revisionsOf(session).shown = ++lastRevision
 }
 
-/** Take back the undo step pushHistory just pushed: the deck shows that step's revision again */
+/**
+ * Take back the undo step pushHistory just pushed for an edit that was not made: the deck shows
+ * that step's revision again, and the redo steps the push cleared are back.
+ */
 function dropHistory(session: Session): HistorySnapshot | undefined {
   const snap = session.undoStack.pop()
   if (snap) revisionsOf(session).shown = snapshotRevisions.get(snap)!
+  const redo = clearedRedo.get(session)
+  if (redo) session.redoStack = redo
+  clearedRedo.delete(session)
   return snap
 }
+
+/** A slide position in a deck of `count` slides */
+const isSlideIndex = (index: unknown, count: number): index is number =>
+  Number.isInteger(index) && (index as number) >= 0 && (index as number) < count
+
+/** A gap between slides (0 before the first, `count` after the last) */
+const isSlideGap = (gap: unknown, count: number): gap is number =>
+  Number.isInteger(gap) && (gap as number) >= 0 && (gap as number) <= count
 
 /**
  * slides-main.ts sessionTxn: one undo step around a transaction, planned first so an invalid
@@ -375,6 +412,13 @@ export const deckEdits: Partial<SlidesApi> = {
   moveSlide: (op) =>
     edit((session) => {
       const before = slidePaths(session)
+      // a move to where the slide already is changes nothing and keeps the redo steps
+      if (
+        !isSlideIndex(op.fromIndex, before.length) ||
+        !isSlideIndex(op.toIndex, before.length) ||
+        op.fromIndex === op.toIndex
+      )
+        return null
       const r = sessionTxn(session, {
         ops: [{ op: 'moveSlide', target: { slide: op.fromIndex }, to: op.toIndex }],
       })
@@ -388,7 +432,13 @@ export const deckEdits: Partial<SlidesApi> = {
   moveSlides: (op) =>
     edit((session) => {
       const before = slidePaths(session)
-      const steps = planSlideMoves(session.opened.deck.slides.length, op.slideIndexes, op.insertAt)
+      if (
+        !op.slideIndexes.length ||
+        !op.slideIndexes.every((i) => isSlideIndex(i, before.length)) ||
+        !isSlideGap(op.insertAt, before.length)
+      )
+        return null
+      const steps = planSlideMoves(before.length, op.slideIndexes, op.insertAt)
       if (!steps.length) return null
       const r = sessionTxn(session, {
         ops: steps.map((st) => ({
@@ -415,42 +465,42 @@ export const deckEdits: Partial<SlidesApi> = {
       let pushed = false
       if (op.preview) {
         if (!session.transformPreview) {
-          session.previewRedo = session.redoStack
           pushHistory(session)
           pushed = true
+          session.previewRedo = clearedRedo.get(session)
           session.transformPreview = true
+          gestureSteps.set(session, session.undoStack.at(-1)!)
         }
       } else if (session.transformPreview) {
-        session.transformPreview = false
-        session.previewRedo = undefined
+        endGesture(session)
       } else {
         pushHistory(session)
         pushed = true
       }
       const r = runTxn(session.opened, { ops: [payload] })
       if (!r.applied) {
-        // unwind what this call did, the preview flag included, so the next gesture gets its step
+        // unwind what this call did, the drag included, so the next gesture gets its step
         if (pushed) {
+          if (op.preview) endGesture(session)
           dropHistory(session)
-          if (op.preview) {
-            session.transformPreview = false
-            if (session.previewRedo) session.redoStack = session.previewRedo
-            session.previewRedo = undefined
-          }
         }
         return null
       }
       return forPage(rebuildSlide(session, op.slideIndex))
     }),
-  // slides-main.ts slides:cancel-transform-preview: Escape mid-resize leaves no trace of the gesture
+  // slides-main.ts slides:cancel-transform-preview: Escape mid-resize leaves no trace of the
+  // gesture. Only the drag's own step is taken back, never one an earlier edit pushed.
   cancelTransformPreview: (op) =>
     edit((session) => {
       if (!session.transformPreview) return null
-      session.transformPreview = false
-      const snap = session.undoStack.pop()
-      if (snap) restore(session, snap)
-      if (session.previewRedo) session.redoStack = session.previewRedo
-      session.previewRedo = undefined
+      const step = gestureSteps.get(session)
+      const redo = session.previewRedo
+      endGesture(session)
+      if (step && session.undoStack.at(-1) === step) {
+        session.undoStack.pop()
+        restore(session, step)
+        if (redo) session.redoStack = redo
+      }
       return forPage(rebuildSlide(session, op.slideIndex))
     }),
   // slides-main.ts slides:edit-transform-multi: a multi-selection nudge or turn is one undo step
@@ -468,21 +518,9 @@ export const deckEdits: Partial<SlidesApi> = {
   // slides-main.ts slides:batch-edit-transform (align, distribute): positions only, one undo step
   batchEditTransform: (op) =>
     edit((session) => {
-      const toEmu = pxToEmu(session, op.fitWidthPx)
-      const r = sessionTxn(session, {
-        ops: op.items.map((item) => ({
-          op: 'setTransform' as const,
-          target: { slide: op.slideIndex, el: item.sourceId },
-          box: {
-            x: toEmu(item.xPx),
-            y: toEmu(item.yPx),
-            cx: toEmu(item.wPx),
-            cy: toEmu(item.hPx),
-          },
-          rotDeg: item.rotationDeg,
-        })),
-      })
-      return r ? forPage(rebuildSlide(session, op.slideIndex)) : null
+      const ops = batchTransformOps(session, op)
+      if (!ops) return null
+      return sessionTxn(session, { ops }) ? forPage(rebuildSlide(session, op.slideIndex)) : null
     }),
   setNotes: async (op) =>
     (await edit((session) => {
@@ -498,6 +536,8 @@ export const deckEdits: Partial<SlidesApi> = {
       // batch a request left open closes first so it never collapses the person's later steps
       if (session.aiRun) return null
       settleStaleHistoryBatch(session)
+      // an undo during a drag ends it: its frames so far are the step this undo takes back
+      if (session.transformPreview) endGesture(session)
       const snap = session.undoStack.pop()
       if (!snap) return null
       session.redoStack.push(snapshot(session))
@@ -508,6 +548,7 @@ export const deckEdits: Partial<SlidesApi> = {
     edit((session) => {
       if (session.aiRun) return null
       settleStaleHistoryBatch(session)
+      if (session.transformPreview) endGesture(session)
       const snap = session.redoStack.pop()
       if (!snap) return null
       session.undoStack.push(snapshot(session))

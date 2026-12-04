@@ -58,7 +58,13 @@ vi.mock('../src/web/session', async () => {
   }
 })
 
-import { openPptx, savePptx, type OpenedPptx, type SlideElement } from '@seuoffice/pptx-engine'
+import {
+  getSlideNotes,
+  openPptx,
+  savePptx,
+  type OpenedPptx,
+  type SlideElement,
+} from '@seuoffice/pptx-engine'
 import { EMU_PER_PX_96 } from '@seuoffice/pptx-render'
 import type { Session } from '../src/main/session-state'
 import type { SlidesApi } from '../src/shared/ipc'
@@ -72,6 +78,8 @@ const FIXTURE = resolve(
 const api = deckEdits as SlidesApi
 
 let fitWidthPx = 0
+
+const openFixture = (): Promise<OpenedPptx> => openPptx(new Uint8Array(readFileSync(FIXTURE)))
 
 beforeEach(async () => {
   const opened = await openPptx(new Uint8Array(readFileSync(FIXTURE)))
@@ -133,6 +141,24 @@ describe('web slide edits: duplicate slides', () => {
     expect(slideBody(saved, 4)).toBe(slideBody(saved, 2))
   })
 
+  it('gives each copy speaker notes of its own that survive a save', async () => {
+    expect(await api.setNotes({ slideIndex: 1, text: 'agenda notes' })).toBe(true)
+    expect(await api.duplicateSlides({ slideIndexes: [1], fitWidthPx })).not.toBeNull()
+    const notesOf = (opened: OpenedPptx) =>
+      opened.deck.slides.map((slide) => getSlideNotes(opened.archive, slide.path))
+
+    // the copy carries the notes through a save and a reopen
+    expect(notesOf(await reopened()).slice(1, 3)).toEqual(['agenda notes', 'agenda notes'])
+    // and they are its own: writing one slide's notes leaves the other's
+    expect(await api.setNotes({ slideIndex: 2, text: 'copy notes' })).toBe(true)
+    expect(notesOf(await reopened()).slice(1, 3)).toEqual(['agenda notes', 'copy notes'])
+    // undoing the copy takes its notes with it
+    await api.undo()
+    await api.undo()
+    expect(notesOf(await reopened())).toHaveLength(5)
+    expect(notesOf(await reopened())[1]).toBe('agenda notes')
+  })
+
   it('leaves the deck and its history alone for an empty selection', async () => {
     expect(await api.duplicateSlides({ slideIndexes: [], fitWidthPx })).toBeNull()
     expect(session().undoStack).toHaveLength(0)
@@ -170,6 +196,44 @@ describe('web slide edits: reorder slides', () => {
     expect(await api.moveSlides({ slideIndexes: [2], insertAt: 2 })).toBeNull()
     expect(session().undoStack).toHaveLength(0)
   })
+
+  it('refuses positions and gaps that name no slide, keeping the deck and its history', async () => {
+    const original = deckTexts(session().opened)
+    for (const [fromIndex, toIndex] of [
+      [NaN, 1],
+      [1, NaN],
+      [1.5, 0],
+      [0, 5],
+      [-1, 0],
+      [Infinity, 0],
+    ] as const)
+      expect(await api.moveSlide({ fromIndex, toIndex })).toBeNull()
+    for (const [slideIndexes, insertAt] of [
+      [[1], NaN],
+      [[1], 0.5],
+      [[1], 6],
+      [[1], -1],
+      [[NaN], 0],
+      [[5], 0],
+      [[], 0],
+    ] as const)
+      expect(await api.moveSlides({ slideIndexes: [...slideIndexes], insertAt })).toBeNull()
+    expect(deckTexts(session().opened)).toEqual(original)
+    expect(session().undoStack).toHaveLength(0)
+  })
+
+  it('keeps the redo steps when a move changes nothing or is refused', async () => {
+    await api.moveSlides({ slideIndexes: [4], insertAt: 0 })
+    await api.undo()
+    expect(session().redoStack).toHaveLength(1)
+
+    expect(await api.moveSlide({ fromIndex: 2, toIndex: 2 })).toBeNull()
+    expect(await api.moveSlides({ slideIndexes: [2], insertAt: 3 })).toBeNull()
+    expect(await api.moveSlides({ slideIndexes: [2], insertAt: 9 })).toBeNull()
+    expect(session().redoStack).toHaveLength(1)
+    expect(await api.redo()).toHaveLength(5)
+    expect(deckTexts(session().opened)[0]).toEqual(deckTexts(await openFixture())[4])
+  })
 })
 
 describe('web slide edits: move and resize a shape', () => {
@@ -180,8 +244,8 @@ describe('web slide edits: move and resize a shape', () => {
     )!
     return { id: el.id, box: { ...el.transform.offset } }
   }
-  const boxOf = (opened: OpenedPptx, id: string) =>
-    opened.deck.slides[0]!.elements.find((el) => el.id === id)?.transform.offset
+  const boxOf = (opened: OpenedPptx, id: string, slide = 0) =>
+    opened.deck.slides[slide]!.elements.find((el) => el.id === id)?.transform.offset
 
   const px = (emu: number) => emu / EMU_PER_PX_96
 
@@ -244,6 +308,98 @@ describe('web slide edits: move and resize a shape', () => {
     expect(session().undoStack).toHaveLength(0)
     // the redo step of the first drag is back, as before the cancelled gesture
     expect(session().redoStack).toHaveLength(1)
+  })
+
+  it('an undo during a drag ends it: Escape then takes back nothing an earlier edit made', async () => {
+    const { id, box } = target()
+    // an edit of its own first: the last slide moved to the front
+    await api.moveSlides({ slideIndexes: [4], insertAt: 0 })
+    const moved = deckTexts(session().opened)
+    const frame = (dx: number) =>
+      api.editTransform({
+        slideIndex: 1,
+        sourceId: id,
+        xPx: px(box.x) + dx,
+        yPx: px(box.y),
+        wPx: px(box.cx),
+        hPx: px(box.cy),
+        rotationDeg: 0,
+        fitWidthPx,
+        preview: true,
+      })
+    expect(await frame(10)).not.toBeNull()
+    expect(await frame(20)).not.toBeNull()
+    expect(session().undoStack).toHaveLength(2)
+
+    // the undo takes back the drag so far, then Escape arrives for the same drag
+    await api.undo()
+    expect(boxOf(session().opened, id, 1)).toMatchObject(box)
+    await api.cancelTransformPreview({ slideIndex: 1 })
+    expect(deckTexts(session().opened)).toEqual(moved)
+    expect(session().undoStack).toHaveLength(1)
+    // the drag is still one redo step, and the move before it one undo step
+    expect(session().redoStack).toHaveLength(1)
+    await api.undo()
+    expect(deckTexts(session().opened)).toEqual(deckTexts(await openFixture()))
+  })
+
+  it('another edit during a drag ends it: Escape leaves both', async () => {
+    const { id, box } = target()
+    await api.editTransform({
+      slideIndex: 0,
+      sourceId: id,
+      xPx: px(box.x) + 10,
+      yPx: px(box.y),
+      wPx: px(box.cx),
+      hPx: px(box.cy),
+      rotationDeg: 0,
+      fitWidthPx,
+      preview: true,
+    })
+    await api.moveSlides({ slideIndexes: [4], insertAt: 1 })
+    await api.cancelTransformPreview({ slideIndex: 0 })
+    expect(boxOf(session().opened, id)!.x).toBe(box.x + 10 * EMU_PER_PX_96)
+    expect(deckTexts(session().opened)[1]).toEqual(deckTexts(await openFixture())[4])
+    expect(session().undoStack).toHaveLength(2)
+  })
+
+  it('refuses boxes, turns and widths that are not finite numbers', async () => {
+    const { id, box } = target()
+    const good = {
+      slideIndex: 0,
+      sourceId: id,
+      xPx: px(box.x),
+      yPx: px(box.y),
+      wPx: px(box.cx),
+      hPx: px(box.cy),
+      rotationDeg: 0,
+      fitWidthPx,
+    }
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      for (const key of ['xPx', 'yPx', 'wPx', 'hPx', 'rotationDeg', 'fitWidthPx'] as const) {
+        expect(await api.editTransform({ ...good, [key]: bad })).toBeNull()
+        expect(await api.editTransform({ ...good, [key]: bad, preview: true })).toBeNull()
+        const { slideIndex, fitWidthPx: width, sourceId, ...item } = { ...good, [key]: bad }
+        expect(
+          await api.editTransformMulti({
+            slideIndex,
+            fitWidthPx: width,
+            items: [{ sourceId, ...item }],
+          }),
+        ).toBeNull()
+        expect(
+          await api.batchEditTransform({
+            slideIndex,
+            fitWidthPx: width,
+            items: [{ sourceId, ...item }],
+          }),
+        ).toBeNull()
+      }
+    }
+    expect(await api.editTransform({ ...good, fitWidthPx: 0 })).toBeNull()
+    expect(boxOf(session().opened, id)).toMatchObject(box)
+    expect(session().undoStack).toHaveLength(0)
+    expect(session().transformPreview).toBeFalsy()
   })
 
   it('moves a multi-selection as one undo step', async () => {

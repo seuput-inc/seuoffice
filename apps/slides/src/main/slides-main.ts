@@ -164,7 +164,7 @@ import {
 } from '@seuoffice/pptx-render'
 import { applyAutofitResize, syncAutofitScale } from './autofit-writeback'
 import { applyTxnToSession } from './session-txn'
-import { pxToEmu, transformPayload, type TransformPayload } from './transform-payload'
+import { batchTransformOps, transformPayload, type TransformPayload } from './transform-payload'
 import { DEFAULT_PICTURE_DPI, pictureFrame } from './picture-frame'
 import { refineComplexWidths, shapedMetricsReady } from './shaped-metrics'
 import { cfbKind, isCfbHeader } from './cfb-sniff'
@@ -2089,16 +2089,9 @@ export function registerSlidesIpc(): void {
   ipcMain.handle('slides:batch-edit-transform', (e, op: BatchEditTransformOp) => {
     const session = sessions.get(e.sender.id)
     if (!session) return null
-    const toEmu = pxToEmu(session, op.fitWidthPx)
-    const r = sessionTxn(session, {
-      ops: op.items.map((item) => ({
-        op: 'setTransform',
-        target: { slide: op.slideIndex, el: item.sourceId },
-        box: { x: toEmu(item.xPx), y: toEmu(item.yPx), cx: toEmu(item.wPx), cy: toEmu(item.hPx) },
-        rotDeg: item.rotationDeg,
-        // Legacy parity: the batch path never redistributed table grids
-      })),
-    })
+    const ops = batchTransformOps(session, op)
+    if (!ops) return null
+    const r = sessionTxn(session, { ops })
     return r ? rebuildSlide(session, op.slideIndex) : null
   })
 
