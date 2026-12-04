@@ -19,6 +19,7 @@ import {
   workbookSaveRequestSchema,
   workbookSlicerStateResultSchema,
 } from '../../../apps/sheets/src/shared/desktop-api'
+import { sidecarRecalcResultSchema } from '../../../apps/sheets/src/main/workbook-recalc-resolve'
 import { decode, encode } from '../bridge/wire'
 
 const archiveEntry = z.object({
@@ -53,24 +54,7 @@ const schemas = {
   slicers: workbookSlicerStateResultSchema,
   externalLinks: externalLinksResultSchema,
   externalLinksUpdate: externalLinksUpdateResultSchema,
-  sidecarRecalc: z
-    .object({
-      cells: z.array(
-        z
-          .object({
-            sheet: z.string(),
-            row: z.number().int().nonnegative(),
-            column: z.number().int().nonnegative(),
-            formatted: z.string(),
-            number: z.number().optional(),
-            isError: z.boolean().optional(),
-            isFormula: z.boolean(),
-          })
-          .strict(),
-      ),
-      cached: z.boolean().optional(),
-    })
-    .strict(),
+  sidecarRecalc: sidecarRecalcResultSchema,
   recalc: workbookRecalcResultSchema,
   save: workbookSaveRequestSchema,
   exportPdf: workbookExportPdfRequestSchema,

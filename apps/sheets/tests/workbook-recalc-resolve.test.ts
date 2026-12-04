@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
+import { decode, encode } from '../../../crates/shell/bridge/wire'
+import { parseWorkbookSchema } from '../../../crates/shell/engine-host/sheets'
 import { recalcResultForRenderer } from '../src/main/workbook-recalc-resolve'
 import { overlayCellFromRecalc } from '../src/renderer/univer-sync'
 
@@ -55,5 +57,31 @@ describe('overlayCellFromRecalc', () => {
     expect(overlayCellFromRecalc(boolean!)).toEqual({ v: true })
     expect(overlayCellFromRecalc(number!)).toEqual({ v: 12 })
     expect(overlayCellFromRecalc(error!)).toEqual({ v: '#DIV/0!', isError: true })
+  })
+})
+
+describe('the Rust shell engine page', () => {
+  it('passes a FALSE result through its strict recalc check', () => {
+    const answer = {
+      cells: [
+        {
+          sheet: 'Data',
+          row: 0,
+          column: 2,
+          formatted: 'FALSE',
+          boolean: false,
+          isError: false,
+          isFormula: true,
+        },
+      ],
+      cached: true,
+    }
+    const wire = encode(answer)
+    const parsed = parseWorkbookSchema({
+      schema: 'sidecarRecalc',
+      header: wire.header,
+      buffers: [],
+    })
+    expect(decode(parsed.header, [])).toEqual(answer)
   })
 })
