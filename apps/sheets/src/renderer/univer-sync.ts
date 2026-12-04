@@ -121,7 +121,8 @@ import {
   computeFormulaClosure,
   keyColumn,
   keyRow,
-  recalcReadRanges,
+  recalcWindowReads,
+  recalcWindowStale,
   recalculableDefinedNames,
   usedDefinedNames,
   type ClosureSheetInput,
@@ -2915,13 +2916,22 @@ async function runFormulaRecalc(
       if (keys) state.recalc.follow.set(sheetId, { anchorRow: 0, complete: true })
       return
     }
-    const viewportStartRow = state.loadedRanges.get(sheetId)?.startRow ?? 0
-    const reads = recalcReadRanges(keys, viewportStartRow, RECALC_READ_BUDGET)
+    const loadedWindow = state.loadedRanges.get(sheetId)
+    const viewportStartRow = loadedWindow?.startRow ?? 0
+    const { reads, complete: windowComplete } = recalcWindowReads(
+      keys,
+      loadedWindow,
+      RECALC_READ_BUDGET,
+    )
+    const follow = {
+      anchorRow: viewportStartRow,
+      complete: windowComplete,
+      ...(loadedWindow ? { window: { ...loadedWindow } } : {}),
+    }
     if (reads.length === 0) {
-      state.recalc.follow.set(sheetId, { anchorRow: viewportStartRow, complete: true })
+      state.recalc.follow.set(sheetId, follow)
       return
     }
-    const windowComplete = reads.length === closureFetchRanges(keys).length
     const result = await window.desktopApi.recalcWorkbook({
       sessionId: state.file.sessionId,
       edits,
@@ -2971,7 +2981,7 @@ async function runFormulaRecalc(
     if (incompleteRun) state.recalc.incompleteRuns.add(sheetId)
     else state.recalc.incompleteRuns.delete(sheetId)
     state.recalc.overlay.set(sheetId, overlay)
-    state.recalc.follow.set(sheetId, { anchorRow: viewportStartRow, complete: windowComplete })
+    state.recalc.follow.set(sheetId, follow)
     const loaded = state.loadedRanges.get(sheetId)
     if (loaded && overlay.size > 0) {
       journalSuppression.active = true
@@ -3548,9 +3558,10 @@ async function loadRange(
         )
         if (!state.flags.preloadRunning) state.loadedRanges.set(sheetId, availableRange)
         patchedRange = availableRange
-        // Partial recalc windows follow the user: far outside the anchored
-        // window the grid would show raw (possibly poisoned) file cache —
-        // re-run the sidecar recalc around the new viewport (r141 reopen).
+        // Partial recalc windows follow the user: once the grid loads cells
+        // the last run did not read, they would show raw (possibly poisoned or
+        // missing) file cache — re-run the sidecar recalc for the new window
+        // (r141 reopen).
         const recalc = state.recalc
         const follow = recalc.follow.get(sheetId)
         if (
@@ -3562,8 +3573,7 @@ async function loadRange(
           // patching every ~250ms
           recalc.timer === null &&
           Date.now() - recalc.lastRunAt > 3000 &&
-          (!follow ||
-            (!follow.complete && Math.abs(availableRange.startRow - follow.anchorRow) > 200))
+          (!follow || recalcWindowStale(follow, availableRange))
         ) {
           queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
         }

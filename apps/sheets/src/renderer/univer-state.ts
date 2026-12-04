@@ -16,6 +16,7 @@ import type {
 } from '../shared/desktop-api'
 import type { createUniver } from './create-univer'
 import type { EditJournal } from './edit-journal'
+import type { RecalcFollow } from './formula-closure'
 import type { SharedFormulaLookup } from './shared-formula-index'
 import type { SheetOutlineState } from './outline-model'
 import { netAxisDelta } from './view-transform'
@@ -211,7 +212,7 @@ export interface LazyWorkbookState {
     /// window re-anchors when the user scrolls far from it. Written only
     /// after the sidecar run succeeds — early writes latched stale flags on
     /// failure.
-    readonly follow: Map<string, { anchorRow: number; complete: boolean }>
+    readonly follow: Map<string, RecalcFollow>
     /// re-anchor throttle: no new run while one is in flight, and at most
     /// one every few seconds — each run reads thousands of sidecar cells
     running: boolean

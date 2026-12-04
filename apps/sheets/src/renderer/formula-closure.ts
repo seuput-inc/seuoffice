@@ -400,6 +400,67 @@ export function recalcReadRanges(
   return ranges
 }
 
+/// Where a recalc left a sheet: the window of the grid it read for, and whether it read every
+/// formula cell the sheet has
+export interface RecalcFollow {
+  readonly anchorRow: number
+  readonly complete: boolean
+  readonly window?: ClosureRange
+}
+
+function rangeCells(range: ClosureRange): number {
+  return (range.endRow - range.startRow + 1) * (range.endColumn - range.startColumn + 1)
+}
+
+function withinRange(range: ClosureRange, row: number, column: number): boolean {
+  return (
+    row >= range.startRow &&
+    row <= range.endRow &&
+    column >= range.startColumn &&
+    column <= range.endColumn
+  )
+}
+
+/// The ranges a recalc reads for the grid's loaded window: every formula cell inside the window
+/// first, rows and columns both, then the nearest bands outside it while budget remains. A band
+/// spans the sheet's full width, so on a wide sheet the bands alone spend the budget on columns
+/// nobody sees and leave the rows below the first few empty.
+export function recalcWindowReads(
+  keys: ReadonlySet<number>,
+  window: ClosureRange | undefined,
+  budget: number,
+): { reads: ClosureRange[]; complete: boolean } {
+  if (window === undefined) {
+    const reads = recalcReadRanges(keys, 0, budget)
+    return { reads, complete: reads.length === closureFetchRanges(keys).length }
+  }
+  const inside = new Set<number>()
+  const outside = new Set<number>()
+  for (const key of keys) {
+    if (withinRange(window, keyRow(key), keyColumn(key))) inside.add(key)
+    else outside.add(key)
+  }
+  const insideReads = recalcReadRanges(inside, window.startRow, budget)
+  const used = insideReads.reduce((total, range) => total + rangeCells(range), 0)
+  const outsideReads = recalcReadRanges(outside, window.startRow, budget - used)
+  return {
+    reads: [...insideReads, ...outsideReads],
+    complete:
+      insideReads.length === closureFetchRanges(inside).length &&
+      outsideReads.length === closureFetchRanges(outside).length,
+  }
+}
+
+/// True when the grid has loaded cells the last recalc did not read for
+export function recalcWindowStale(follow: RecalcFollow, loaded: ClosureRange): boolean {
+  if (follow.complete) return false
+  if (follow.window === undefined) return Math.abs(loaded.startRow - follow.anchorRow) > 200
+  return !(
+    withinRange(follow.window, loaded.startRow, loaded.startColumn) &&
+    withinRange(follow.window, loaded.endRow, loaded.endColumn)
+  )
+}
+
 /// Shifts a screen-space pinned-cell map through one journaled row/column
 /// operation (mirrors the edit journal's own entry shifting).
 export function shiftPinnedCells<T>(
