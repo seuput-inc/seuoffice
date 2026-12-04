@@ -1925,6 +1925,12 @@ const RELATIONSHIP_NAMESPACES: [&str; 2] = [
     "http://purl.oclc.org/ooxml/officeDocument/relationships",
 ];
 
+/// SpreadsheetML in the transitional format and in the strict one.
+const SPREADSHEET_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+];
+
 fn anchored_part_larger_than(
     archive: &mut ZipArchive<File>,
     worksheet_path: &str,
@@ -1953,15 +1959,24 @@ fn anchored_part_larger_than(
     let Ok(document) = parse_document(worksheet_xml, worksheet_path) else {
         return Ok(true);
     };
+    // Only SpreadsheetML's own elements count: an extension may reuse the
+    // local names under its own namespace.
+    let spreadsheet = |node: &Node<'_, '_>, local: &str| {
+        node.tag_name().name() == local
+            && node
+                .tag_name()
+                .namespace()
+                .is_some_and(|namespace| SPREADSHEET_NAMESPACES.contains(&namespace))
+    };
     let ole_objects = document
         .descendants()
-        .any(|node| node.has_tag_name("oleObjects"));
+        .any(|node| spreadsheet(&node, "oleObjects"));
     Ok(document
         .descendants()
         .filter(|node| {
-            node.has_tag_name("drawing")
-                || node.has_tag_name("tablePart")
-                || (ole_objects && node.has_tag_name("legacyDrawing"))
+            spreadsheet(node, "drawing")
+                || spreadsheet(node, "tablePart")
+                || (ole_objects && spreadsheet(node, "legacyDrawing"))
         })
         .filter_map(|node| {
             node.attributes()
@@ -2380,6 +2395,20 @@ mod anchored_part_size_tests {
             r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><tableParts count="1" xmlns:q="{REL}"><tablePart q:id="rId1"/></tableParts></worksheet>"#
         );
         assert!(larger_than(&rels, &sheet, 8));
+    }
+
+    #[test]
+    fn same_named_elements_of_another_namespace_do_not_lock_the_structure() {
+        let rels = rels("drawing", "../drawings/drawing1.xml");
+        let foreign = sheet(
+            r#"<extLst><ext uri="{00000000-0000-0000-0000-000000000000}" xmlns:x="urn:example:other"><x:drawing r:id="rId1"/><x:tableParts><x:tablePart r:id="rId1"/></x:tableParts></ext></extLst>"#,
+        );
+        assert!(!larger_than(&rels, &foreign, 8));
+        // the strict-format SpreadsheetML namespace is SpreadsheetML too
+        let strict = format!(
+            r#"<worksheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:r="{REL}"><drawing r:id="rId1"/></worksheet>"#
+        );
+        assert!(larger_than(&rels, &strict, 8));
     }
 
     #[test]
