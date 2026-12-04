@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { openPptx, type OpenedPptx, type SlideElement } from '@seuoffice/pptx-engine'
+import { getSlideNotes, openPptx, type OpenedPptx, type SlideElement } from '@seuoffice/pptx-engine'
 import {
   expect,
   test,
@@ -113,6 +113,38 @@ test('duplicates slides from the thumbnail menu and with Ctrl+D, and saves the c
   expect(await shownFirstTexts(page)).toEqual(twice)
   expect(firstTexts(await saveByHost(page))).toEqual(twice)
   await expect(page.locator('#status')).toHaveText(FILE_NAME)
+})
+
+const notesOf = (opened: OpenedPptx): string[] =>
+  opened.deck.slides.map((slide) => getSlideNotes(opened.archive, slide.path))
+
+/** Write the speaker notes of the slide at `index`, committed by going to the first slide */
+async function writeNotes(frame: FrameLocator, page: Page, index: number, text: string) {
+  await frame.locator('.thumb').nth(index).click()
+  await frame.locator('.notes-pane textarea').click()
+  await page.keyboard.press('ControlOrMeta+A')
+  await page.keyboard.type(text)
+  await frame.locator('.thumb').first().click()
+}
+
+test('a duplicated slide keeps its speaker notes, and they are its own', async ({ page }) => {
+  const frame = await open(page)
+  await writeNotes(frame, page, 1, 'Walk through the agenda')
+
+  await frame.locator('.thumb').nth(1).click({ button: 'right' })
+  await frame.locator('.ctx-menu').getByText('슬라이드 복제', { exact: true }).click()
+  await expect(frame.locator('.thumb')).toHaveCount(6)
+  expect(notesOf(await saveByHost(page)).slice(1, 3)).toEqual([
+    'Walk through the agenda',
+    'Walk through the agenda',
+  ])
+
+  // the copy's notes change on their own
+  await writeNotes(frame, page, 2, 'Second pass')
+  expect(notesOf(await saveByHost(page)).slice(1, 3)).toEqual([
+    'Walk through the agenda',
+    'Second pass',
+  ])
 })
 
 test('drags a thumbnail into a new place and saves the order', async ({ page }) => {
