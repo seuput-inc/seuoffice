@@ -1034,10 +1034,11 @@ fn relationships_part(part: &str) -> String {
 }
 
 /// Every part the package's relationships reach, followed from the package
-/// through the workbook to its worksheets and on to their tables, drawings
-/// and whatever those name, with the worksheets among them, as lowercase
-/// package names: a producer may store a part under any name, and the import
-/// follows these relationships, not the names. Media is left out: the import
+/// (its workbook and properties parts) through the workbook to its worksheets
+/// and on to their tables, drawings and whatever those name, with the
+/// worksheets among them, as lowercase package names: a producer may store a
+/// part under any name, and the import follows these relationships, not the
+/// names. Media is left out: the import
 /// never inflates it. None when the package has no readable workbook
 /// relationships, which the import refuses on its own.
 fn workbook_parts(
@@ -1065,13 +1066,14 @@ fn workbook_parts(
                 .collect(),
         )
     };
-    let workbook = relationships(archive, "_rels/.rels", "")
-        .and_then(|root| {
-            root.into_iter()
-                .find(|(kind, _)| kind.ends_with("/officeDocument"))
-                .map(|(_, target)| target)
-        })
-        .unwrap_or_else(|| "xl/workbook.xml".to_owned());
+    let root = relationships(archive, "_rels/.rels", "").unwrap_or_default();
+    let workbook = root
+        .iter()
+        .find(|(kind, _)| kind.ends_with("/officeDocument"))
+        .map_or_else(
+            || "xl/workbook.xml".to_owned(),
+            |(_, target)| target.clone(),
+        );
     let workbook_rels = relationships_part(&workbook);
     let targets = relationships(archive, &workbook_rels, &workbook)?;
     let mut parts = HashSet::from([
@@ -1080,9 +1082,11 @@ fn workbook_parts(
         workbook_rels.to_ascii_lowercase(),
     ]);
     let mut worksheets = HashSet::new();
-    // breadth first from the workbook's own relationships; `parts` is the
-    // visited set, so a cycle of relationships ends
-    let mut queue: std::collections::VecDeque<(String, String)> = targets.into();
+    // breadth first from every part the package and the workbook name (the
+    // package's properties parts too); `parts` is the visited set, so a cycle
+    // of relationships ends
+    let mut queue: std::collections::VecDeque<(String, String)> = root.into();
+    queue.extend(targets);
     while let Some((kind, target)) = queue.pop_front() {
         if MEDIA_RELATIONSHIPS
             .iter()
@@ -2476,6 +2480,85 @@ mod tests {
         let total = package_inflated_bytes(&path);
         check_recalc_bounds(&path, bounds(total)).unwrap();
         let refusal = check_recalc_bounds(&path, bounds(total - 1)).unwrap_err();
+        assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
+    }
+
+    /// Appends `entries` to the package at `path`
+    fn append_entries(path: &Path, entries: &[(&str, String)]) {
+        use std::io::Write;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut writer = zip::ZipWriter::new_append(file).unwrap();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, content) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    /// The package's own relationships name more than the workbook: its
+    /// properties parts, under any name, and what those name in turn. They
+    /// count toward the bound like the workbook's parts.
+    #[test]
+    fn bounds_a_recalculation_by_every_part_the_package_relationships_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("properties.xlsx");
+        let rows = r#"<row r="1"><c r="A1"><v>1</v></c></row>"#;
+        write_sheet_package_at(
+            &path,
+            false,
+            "xl/worksheets/sheet1.xml",
+            &worksheet("A1", rows),
+        );
+        // the root relationships, rewritten with a properties part next to the workbook
+        let root = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.bin"/></Relationships>"#;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let rebuilt = dir.path().join("rebuilt.xlsx");
+        {
+            use std::io::{Read, Write};
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&rebuilt).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).unwrap();
+                writer.start_file(name.as_str(), options).unwrap();
+                if name == "_rels/.rels" {
+                    writer.write_all(root.as_bytes()).unwrap();
+                } else {
+                    writer.write_all(&content).unwrap();
+                }
+            }
+            writer.finish().unwrap();
+        }
+        let child = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="extra.dat"/></Relationships>"#;
+        append_entries(
+            &rebuilt,
+            &[
+                ("docProps/app.bin", "<Properties/>".to_owned()),
+                ("docProps/_rels/app.bin.rels", child.to_owned()),
+                (
+                    "docProps/extra.dat",
+                    format!("<x>{}</x>", " ".repeat(32 * 1024)),
+                ),
+            ],
+        );
+
+        let bounds = |max_xml_bytes| RecalcBounds {
+            max_cells: 1 << 20,
+            max_xml_bytes,
+        };
+        let total = package_inflated_bytes(&rebuilt);
+        check_recalc_bounds(&rebuilt, bounds(total)).unwrap();
+        let refusal = check_recalc_bounds(&rebuilt, bounds(total - 1)).unwrap_err();
         assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
     }
 
