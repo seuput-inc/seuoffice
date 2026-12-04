@@ -15,6 +15,7 @@
  * the response for a timeout that will never be met.
  */
 import type { ICellData, Nullable } from '@univerjs/core'
+import { isOoxmlCellError } from '@seuoffice/xlsx-gateway/domain/cell-errors'
 import type { CellState } from '@seuoffice/xlsx-gateway/domain/workbook.types'
 import { EXCEL_ERROR_LITERALS, modelCellValue } from './univer-sync'
 
@@ -301,7 +302,9 @@ export type SourceCellReader = (address: string) =>
  *   cell: an error constant (`t="e"`, flagged on the grid cell) is an error, any other constant
  *   is text, and a formula is followed back the same way;
  * - one with a string literal, or a source that cannot be read, gets no cache (null) at all,
- *   which the save's forced recalculation on open fills in.
+ *   which the save's forced recalculation on open fills in;
+ * - a code the grid's engine never produces (`#FIELD!`, `#GETTING_DATA`) is a value passed on,
+ *   so only a reference that passes it on decides its kind; any other formula gets no cache.
  */
 export function formulaCacheValue(
   formula: string | undefined,
@@ -309,7 +312,10 @@ export function formulaCacheValue(
   source?: SourceCellReader,
   depth = 0,
 ): string | number | boolean | { error: string } | null {
-  if (!isErrorResult(live)) return live
+  // An error code the grid's engine has no type for (#FIELD!, #GETTING_DATA, ...) still reaches
+  // a formula as the string of an error constant it passes on
+  const engineError = isErrorResult(live)
+  if (!engineError && !(typeof live === 'string' && isOoxmlCellError(live))) return live
   const text = formula?.trim() ?? ''
   if (text.replace(/^=\s*/, '') === `"${live}"`) return live
   const passes = PASSES_ON.exec(text)
@@ -321,5 +327,7 @@ export function formulaCacheValue(
     return formulaCacheValue(cell.formula, live, source, depth + 1)
   }
   if (text.includes('"') || OTHER_SHEET_REFERENCE.test(text)) return null
+  // the engine never produces this code: the formula passed on a value it cannot tell apart
+  if (!engineError) return null
   return { error: live }
 }

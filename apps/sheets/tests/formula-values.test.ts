@@ -103,6 +103,31 @@ describe('verifiedFormulaValues', () => {
     ])
   })
 
+  // Excel's data-type and dynamic-array codes the grid's engine has no type for reach a formula
+  // only as the string of the cell it passes on
+  it('caches an error code the engine has no type for by the kind of the cell passing it on', () => {
+    rememberFormulaValue('s1', 'B1', { formula: '=A1' })
+    rememberFormulaValue('s1', 'B2', { formula: '=T(A2)' })
+    rememberFormulaValue('s1', 'B3', { formula: '=A3' })
+    rememberFormulaValue('s1', 'B4', { formula: '=IF(TRUE,A1)' })
+    const read = reader({
+      s1: {
+        A1: { value: '#FIELD!', isError: true },
+        A2: { value: '#GETTING_DATA', isError: true },
+        A3: { value: '#BLOCKED!' },
+        B1: { value: '#FIELD!', formula: '=A1' },
+        B2: { value: '#GETTING_DATA', formula: '=T(A2)' },
+        B3: { value: '#BLOCKED!', formula: '=A3' },
+        B4: { value: '#FIELD!', formula: '=IF(TRUE,A1)' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 1, value: { error: '#FIELD!' } },
+      { sheetId: 's1', row: 1, column: 1, value: { error: '#GETTING_DATA' } },
+      { sheetId: 's1', row: 2, column: 1, value: '#BLOCKED!' },
+    ])
+  })
+
   it('writes the live value, not the one observed when the batch settled', () => {
     rememberFormulaValue('s1', 'B1', { formula: '=A1*2' })
     const read = reader({ s1: { B1: { value: 14, formula: '=A1*2' } } })
