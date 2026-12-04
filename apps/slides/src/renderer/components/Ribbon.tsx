@@ -145,6 +145,7 @@ import {
 } from '../slide-size'
 import { MODEL3D_VIEWS } from '../model3d/views'
 import { NO_ROTATION } from '@seuoffice/pptx-engine/model3d'
+import { desktopOnlyButton } from '../web-support'
 
 const IS_MAC = navigator.platform.toLowerCase().includes('mac')
 /** shell tab mode: the tab strip above owns traffic lights / caption buttons */
@@ -1523,6 +1524,7 @@ export function Ribbon({
     title: string,
     content: ReactNode,
     disabled = !hasDoc,
+    webOff = false,
   ) => (
     <div className="rb-drop-wrap">
       <button
@@ -1534,6 +1536,7 @@ export function Ribbon({
           closeSiblingPanels(e, closePanels, 'insert')
         }}
         onClick={() => setInsertDrop((v) => (v === key ? null : key))}
+        {...desktopOnlyButton(webOff)}
       >
         <span className="rb-big-icon">
           {icon}

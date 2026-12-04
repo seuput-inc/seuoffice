@@ -719,6 +719,8 @@ export interface RibbonTabCtx extends Pick<
     title: string,
     content: ReactNode,
     disabled?: boolean,
+    /** the web page leaves this command to the desktop app (web-support.ts) */
+    webOff?: boolean,
   ) => ReactNode
   fmtBtn: (cmd: FormatCmd, label: ReactNode, title: string, className?: string) => ReactNode
   fontOpen: boolean

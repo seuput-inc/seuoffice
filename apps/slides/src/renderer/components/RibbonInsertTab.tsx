@@ -36,6 +36,7 @@ import {
   IconZoomJump,
 } from './icons'
 import { saveEditSelection } from '../TextEditOverlay'
+import { desktopOnly, desktopOnlyButton } from '../web-support'
 import {
   BIG,
   Group,
@@ -47,6 +48,23 @@ import {
 
 /** The New Slide screentip shows the platform's real chord: ⇧⌘N on mac, Ctrl+M elsewhere. */
 const IS_MAC = navigator.platform.toLowerCase().includes('mac')
+
+/** The bridge members each command needs; the web page dims those it leaves to the desktop app */
+const NEEDS = {
+  table: desktopOnly('addTable'),
+  picture: desktopOnly('insertImage'),
+  icons: desktopOnly('addImageBytes'),
+  model3d: desktopOnly('pickModel3d', 'addModel3d'),
+  shapes: desktopOnly('addElement'),
+  smartArt: desktopOnly('addSmartArt'),
+  chart: desktopOnly('addChart'),
+  link: desktopOnly('setLink'),
+  zoom: desktopOnly('addImageBytes', 'setLink'),
+  comment: desktopOnly('addComment'),
+  headerFooter: desktopOnly('applyHeaderFooter'),
+  media: desktopOnly('insertMedia'),
+  screenRecord: desktopOnly('addMediaBytes'),
+} as const
 
 const ZOOM_LABEL = {
   summary: 'ribbonZoomSummary',
@@ -155,6 +173,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               closeSiblingPanels(e, closePanels, 'table')
             }}
             onClick={() => setTableOpen((v) => !v)}
+            {...desktopOnlyButton(NEEDS.table)}
           >
             <span className="rb-big-icon">
               <IconTable size={BIG} />
@@ -213,6 +232,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={onInsertImage}
           data-tip={t('ribbonPictureTip')}
+          {...desktopOnlyButton(NEEDS.picture)}
         >
           <span className="rb-big-icon">
             <IconPicture size={BIG} />
@@ -264,12 +284,15 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               ))}
             </div>
           </div>,
+          !hasDoc,
+          NEEDS.icons,
         )}
         <button
           className="rb-big"
           disabled={!hasDoc}
           onClick={onInsertModel3d}
           data-tip={t('ribbon3dModelTip')}
+          {...desktopOnlyButton(NEEDS.model3d)}
         >
           <span className="rb-big-icon">
             <Icon3d size={BIG} />
@@ -307,6 +330,8 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               </div>
             ))}
           </div>,
+          !hasDoc,
+          NEEDS.shapes,
         )}
         {dropBig(
           'smartart',
@@ -329,6 +354,8 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               </button>
             ))}
           </div>,
+          !hasDoc,
+          NEEDS.smartArt,
         )}
         {dropBig(
           'chart',
@@ -351,6 +378,8 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               </button>
             ))}
           </div>,
+          !hasDoc,
+          NEEDS.chart,
         )}
       </Group>
       <div className="ribbon-sep" />
@@ -367,7 +396,14 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
             }
           }}
           onClick={onOpenLink}
-          title={hasSelection || editing ? t('ribbonLinkTip') : t('ribbonLinkTipDisabled')}
+          title={
+            NEEDS.link
+              ? undefined
+              : hasSelection || editing
+                ? t('ribbonLinkTip')
+                : t('ribbonLinkTipDisabled')
+          }
+          {...desktopOnlyButton(NEEDS.link)}
         >
           <span className="rb-big-icon">
             <IconLink size={BIG} />
@@ -393,6 +429,8 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               </button>
             ))}
           </div>,
+          !hasDoc,
+          NEEDS.zoom,
         )}
       </Group>
       <div className="ribbon-sep" />
@@ -402,6 +440,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={onNewComment}
           data-tip={t('ribbonNewCommentTip')}
+          {...desktopOnlyButton(NEEDS.comment)}
         >
           <span className="rb-big-icon">
             <IconComment size={BIG} />
@@ -416,6 +455,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={() => onPickShape('textbox')}
           data-tip={t('ribbonInsertTextBoxTip')}
+          {...desktopOnlyButton(NEEDS.shapes)}
         >
           <span className="rb-big-icon">
             <IconTextBox size={BIG} />
@@ -450,12 +490,15 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
               </button>
             ))}
           </div>,
+          !hasDoc,
+          NEEDS.shapes,
         )}
         <button
           className="rb-big"
           disabled={!hasDoc}
           onClick={onOpenHeaderFooter}
           data-tip={t('ribbonHeaderFooterTip')}
+          {...desktopOnlyButton(NEEDS.headerFooter)}
         >
           <span className="rb-big-icon">
             <IconFooter size={BIG} />
@@ -467,6 +510,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={() => onInsertField('datetime')}
           data-tip={t('ribbonDateTimeTip')}
+          {...desktopOnlyButton(NEEDS.shapes)}
         >
           <span className="rb-big-icon">
             <IconDateTime size={BIG} />
@@ -478,6 +522,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={() => onInsertField('slidenum')}
           data-tip={t('ribbonSlideNumberTip')}
+          {...desktopOnlyButton(NEEDS.shapes)}
         >
           <span className="rb-big-icon">
             <IconPageNumber size={BIG} />
@@ -492,6 +537,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={onOpenEquation}
           data-tip={t('ribbonEquationTip')}
+          {...desktopOnlyButton(NEEDS.shapes)}
         >
           <span className="rb-big-icon">
             <IconEquation size={BIG} />
@@ -506,6 +552,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={() => onInsertMedia('video')}
           data-tip={t('ribbonVideoTip')}
+          {...desktopOnlyButton(NEEDS.media)}
         >
           <span className="rb-big-icon">
             <IconVideo size={BIG} />
@@ -517,6 +564,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={() => onInsertMedia('audio')}
           data-tip={t('ribbonAudioTip')}
+          {...desktopOnlyButton(NEEDS.media)}
         >
           <span className="rb-big-icon">
             <IconAudio size={BIG} />
@@ -528,6 +576,7 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           disabled={!hasDoc}
           onClick={onToggleScreenRecord}
           data-tip={recording ? t('ribbonStopRecTip') : t('ribbonScreenRecTip')}
+          {...desktopOnlyButton(NEEDS.screenRecord)}
         >
           <span className="rb-big-icon">
             <IconScreenRec size={BIG} />
