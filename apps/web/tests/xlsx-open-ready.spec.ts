@@ -259,3 +259,35 @@ test('a streamed workbook on the 1904 date system is not recalculated, and says 
   expect(await valueAt(page, 'G2')).toBeNull()
   expect(await valueAt(page, 'E2')).toBe((2 % 9) + 1)
 })
+
+// A small 1904 workbook loads whole, where the grid's own engine would recompute its formulas:
+// that engine counts dates from 1900 too, so the file's value (43830, 2024-01-01 in 1904) stays
+// rather than the 45292 it would compute
+test('a small workbook on the 1904 date system keeps the dates the file computed', async ({
+  page,
+}) => {
+  const cached = (ref: string, source: string, value: number) =>
+    `<c r="${ref}"><f>${escape(source)}</f><v>${value}</v></c>`
+  const frame = await upload(
+    page,
+    'dates-1904.xlsx',
+    workbook(
+      [
+        {
+          name: 'Dates',
+          xml: worksheet([
+            `<row r="1">${cached('A1', 'DATE(2024,1,1)', 43830)}${number('B1', 43830)}${cached('C1', 'B1+1', 43831)}</row>`,
+          ]),
+        },
+      ],
+      false,
+      true,
+    ),
+  )
+  await expect(nameBox(frame)).toBeVisible({ timeout: 60_000 })
+  await expect(frame.locator('footer.status-bar')).toContainText('1904 날짜 체계', {
+    timeout: 60_000,
+  })
+  expect(await valueAt(page, 'A1')).toBe(43830)
+  expect(await valueAt(page, 'C1')).toBe(43831)
+})

@@ -85,6 +85,38 @@ describe('truncatedIndexRetiresEngine', () => {
   })
 })
 
+describe('activateFormulaClosure on a 1904 workbook', () => {
+  afterEach(() => {
+    delete (globalThis as { window?: unknown }).window
+  })
+
+  // The closure recomputes formulas in the grid's engine, which counts dates from 1900: the
+  // file's own values stay on screen instead, and the person is told why
+  it('keeps the file values and says why', async () => {
+    const state = cacheModeState()
+    ;(state.file as { date1904?: boolean }).date1904 = true
+    state.recalc.engineOverBudget = true
+    state.recalc.refusal = 'appRecalcDate1904'
+    let indexed = 0
+    ;(globalThis as { window?: unknown }).window = {
+      desktopApi: {
+        readWorkbookFormulas: async () => {
+          indexed += 1
+          return { truncated: false, indexingComplete: true, cells: [], sharedGroups: [] }
+        },
+      },
+    }
+    const messages: string[] = []
+
+    await activateFormulaClosure(runtime, { current: state }, (message) => messages.push(message))
+
+    expect(indexed).toBe(0)
+    expect(state.closure.status).toBe('unavailable')
+    expect(state.recalc.timer).toBeNull()
+    expect(messages).toEqual([t('appRecalcDate1904')])
+  })
+})
+
 describe('activateFormulaClosure over a truncated formula index', () => {
   let state: LazyWorkbookState | null = null
 

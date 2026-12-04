@@ -1610,6 +1610,9 @@ export async function activateFormulaClosure(
     // session) and would otherwise display until the user edits something.
     queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
   }
+  // The closure recomputes in the grid's engine, which counts dates from 1900: a 1904 workbook
+  // keeps the file's values, as the sidecar engine refuses it for the same reason
+  if (state.file.date1904 === true) return giveUp()
 
   const inputs: ClosureSheetInput[] = []
   let indexedCount = 0
