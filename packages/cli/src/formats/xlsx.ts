@@ -1368,8 +1368,16 @@ export async function writeWorkbook(
     }
   }
   try {
-    const { values, uncached, unparsed, engineOnly, dependents, batchValues, auditSkipped } =
-      await evaluateFormulas(outputPath, formulaCells, renames)
+    const {
+      values,
+      uncached,
+      unparsed,
+      engineOnly,
+      unanswered,
+      dependents,
+      batchValues,
+      auditSkipped,
+    } = await evaluateFormulas(outputPath, formulaCells, renames)
     if (values.length) {
       const second = await save(values)
       await atomicWriteFile(outputPath, second.buffer)
@@ -1402,6 +1410,7 @@ export async function writeWorkbook(
       uncached.length === 0 &&
       unparsed.length === 0 &&
       engineOnly.length === 0 &&
+      unanswered.length === 0 &&
       dependents.length === 0
     ) {
       return { ...base, cachedValues: true }
@@ -1413,7 +1422,7 @@ export async function writeWorkbook(
       cachedValues: false,
       ...(uncached.length ? { uncached } : {}),
       ...(unparsed.length ? { unparsed } : {}),
-      ...(uncached.length || engineOnly.length
+      ...(uncached.length || engineOnly.length || unanswered.length
         ? {
             warning:
               [
@@ -1425,6 +1434,11 @@ export async function writeWorkbook(
                 ...(engineOnly.length
                   ? [
                       `${engineOnly.length} formula(s) the local engine answers only with an error Excel has no code for, such as a circular reference (${list(engineOnly)})`,
+                    ]
+                  : []),
+                ...(unanswered.length
+                  ? [
+                      `${unanswered.length} formula(s) the local engine gave no result for, such as a RATE its solver could not converge (${list(unanswered)})`,
                     ]
                   : []),
               ].join('; ') + '; they have no cached value and recalculate on open',
@@ -1753,6 +1767,9 @@ interface FormulaEvaluation {
   /** `Sheet!A1` of written formulas the engine answered with an error the file format has no
    * code for (a circular reference's #CIRC!): the save writes no cache for them */
   engineOnly: string[]
+  /** `Sheet!A1` of written formulas the engine left out of its answer (a RATE its solver gave up
+   * on, where the file's own cache beats the error): the save writes no cache for them */
+  unanswered: string[]
   /** `Sheet!A1` of formula cells whose stale cache the engine could not refresh */
   dependents: string[]
   /** how many of the formulas written in this batch produced a value */
@@ -1803,6 +1820,7 @@ async function evaluateFormulas(
     const uncached: string[] = []
     const unparsed: string[] = []
     const engineOnly: string[] = []
+    const answered = new Set<string>()
     const dependents: string[] = []
     let stale: RecalcCell[] | undefined
     let staleSpillCells: RecalcCell[] | undefined
@@ -1842,6 +1860,7 @@ async function evaluateFormulas(
         const values = evaluated.cells
           .filter((cell) => wanted.has(`${originalName(cell.sheet)} ${cell.row} ${cell.column}`))
           .map((cell) => {
+            answered.add(`${originalName(cell.sheet)} ${cell.row} ${cell.column}`)
             // Both leave the cell without a cached value — the file is correct
             // and Excel recomputes on open — but they have different causes and
             // the caller reports them apart.
@@ -1866,11 +1885,23 @@ async function evaluateFormulas(
         }
       }
     }
+    const unanswered = formulaCells
+      .filter((cell) => !answered.has(`${cell.sheetName} ${cell.row} ${cell.column}`))
+      .map((cell) => `${cell.sheetName}!${toA1Address(cell.row, cell.column)}`)
     // A skipped audit is a normal answer — the engine cannot judge this
     // workbook (a date system it does not implement) — while a missing answer
     // after asking for one is a contract violation.
     if (auditSkipped) {
-      return { values: out, uncached, unparsed, engineOnly, dependents, batchValues, auditSkipped }
+      return {
+        values: out,
+        uncached,
+        unparsed,
+        engineOnly,
+        unanswered,
+        dependents,
+        batchValues,
+        auditSkipped,
+      }
     }
     if (stale === undefined) throw new Error('the xlsx engine did not report stale formulas')
     // Every other formula cell the import found stale is a dependent of the
@@ -1910,7 +1941,7 @@ async function evaluateFormulas(
       if (wanted.has(`${sheet} ${cell.row} ${cell.column}`)) continue
       dependents.push(`${sheet}!${toA1Address(cell.row, cell.column)}`)
     }
-    return { values: out, uncached, unparsed, engineOnly, dependents, batchValues }
+    return { values: out, uncached, unparsed, engineOnly, unanswered, dependents, batchValues }
   })
 }
 
