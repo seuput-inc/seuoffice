@@ -287,4 +287,6 @@ export const en = {
   appStatusMergeUnsupported:
     "These shapes can't be merged (lines, pictures, tables, charts and some shapes are left out)",
   appStatusMergeEmpty: "Nothing is left after merging (the shapes don't overlap)",
+  appWebDesktopOnly: 'This is not available on the web yet. You can use it in the desktop app.',
+  appWebDesktopOnlyTip: 'Available in the desktop app',
 }
