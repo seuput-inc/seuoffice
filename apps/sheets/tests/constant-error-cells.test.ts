@@ -97,19 +97,36 @@ describe('a value written over an error constant', () => {
     expect(payload[0]![3]!.custom).toEqual({ [CELL_LOCKED_KEY]: false })
   })
 
-  it('leaves a style write, a cell without the flag and a pasted error constant alone', () => {
+  it('leaves a style write and a cell without the flag alone', () => {
     const payload: Record<number, Record<number, ICellData>> = {
       0: {
         0: { s: { bl: 1 } },
         1: { v: 'x' },
-        2: { v: '#N/A', t: 1, custom: { [CELL_ERROR_KEY]: true } },
       },
     }
-    const current = [flagged(), { v: 'y' }, flagged()]
+    const current = [flagged(), { v: 'y' }]
     clearReplacedErrorConstants((_row, column) => current[column], payload)
     expect('custom' in payload[0]![0]!).toBe(false)
     expect('custom' in payload[0]![1]!).toBe(false)
-    expect(payload[0]![2]!.custom).toEqual({ [CELL_ERROR_KEY]: true })
+  })
+
+  // Univer's editor writes the value with the custom it copied from the cell: text forced over
+  // an error constant ('#REF!) arrived still flagged, and `=A1` saved its cache as the error
+  it('drops the flag from a custom the write copied from the cell', () => {
+    const payload: Record<number, Record<number, ICellData>> = {
+      0: {
+        0: { v: '#REF!', t: 1, custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: false } },
+        1: { v: '#N/A', t: 1, custom: { [CELL_ERROR_KEY]: true } },
+      },
+    }
+    const current = [
+      { ...flagged(), custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: false } },
+      flagged(),
+    ]
+    clearReplacedErrorConstants((_row, column) => current[column], payload)
+    expect(payload[0]![0]).toEqual({ v: '#REF!', t: 1, custom: { [CELL_LOCKED_KEY]: false } })
+    // a pasted error constant too: the save writes the person's write as the text it is
+    expect(payload[0]![1]!.custom).toBeNull()
   })
 
   // A reload installs the file's cell (the error constant) and replays the session's edit on it

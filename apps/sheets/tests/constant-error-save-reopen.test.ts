@@ -202,7 +202,8 @@ describe('an error constant across a save and a reopen', () => {
     const source = join(directory, 'typed-over.xlsx')
     await workbook(source)
     const grid = await openInGrid(source)
-    grid.type(0, { v: '#REF!', t: 1 })
+    // forced text ('#REF!), written as Univer's editor writes it: with the custom it copied
+    grid.type(0, { v: '#REF!', t: 1, custom: { ...grid.cells[0]?.custom } })
 
     const row = await saveAndReopen(
       source,

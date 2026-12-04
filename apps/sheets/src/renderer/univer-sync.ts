@@ -8162,8 +8162,11 @@ export function customWithoutErrorFlag(
   return Object.keys(rest).length > 0 ? rest : null
 }
 
-/// Drops the error flag of every cell a set-range-values payload writes content over (a typed
-/// value, a paste, a clear, an AI write), unless the write itself installs an error constant.
+/// Drops the error flag of every cell a set-range-values payload writes content over: a typed
+/// value (forced text included), a paste, a clear, an AI write. The person's writes are values
+/// of their own, which the save writes as they are, never as the file's error constant. The
+/// flag goes both from the cell's current custom and from a custom the write carries (Univer's
+/// editor copies the cell's custom into the value it writes); the rest of either custom stays.
 /// Mutates `cellValue` in place: called on the payload before the mutation applies it.
 export function clearReplacedErrorConstants(
   current: (row: number, column: number) => ICellData | null | undefined,
@@ -8176,8 +8179,9 @@ export function clearReplacedErrorConstants(
       if (typeof cell !== 'object' || cell === null) continue
       const data = cell as ICellData
       if (!('v' in data || 'p' in data || 'f' in data || 'si' in data)) continue
-      if (data.custom !== undefined) continue
-      const custom = customWithoutErrorFlag(current(Number(rowKey), Number(columnKey))?.custom)
+      const base =
+        data.custom !== undefined ? data.custom : current(Number(rowKey), Number(columnKey))?.custom
+      const custom = customWithoutErrorFlag(base)
       if (custom !== undefined) data.custom = custom as ICellData['custom']
     }
   }
