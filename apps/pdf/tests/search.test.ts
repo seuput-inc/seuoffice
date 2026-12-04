@@ -109,15 +109,16 @@ describe('searchInIndex', () => {
     expect(searchInIndex(index, '')).toEqual([])
   })
 
-  it('finds case-insensitive matches with interpolated rects', () => {
+  it('finds case-insensitive matches with rects placed by glyph advance', () => {
     const index = [entry('Hello World', [{ start: 0, end: 11, x: 0, y: 700, w: 110, h: 12 }])]
     const matches = searchInIndex(index, 'WORLD')
     expect(matches).toHaveLength(1)
     expect(matches[0]!.pageIndex).toBe(0)
-    // 'World' spans chars 6..11 of 11 -> x from 60 to 110
+    // Set in Helvetica, 'Hello ' takes 2556 of the run's 5167 units: 'World'
+    // starts at 54.4 of 110, not at 6/11 of the width
     expect(matches[0]!.rects).toHaveLength(1)
     const [x1, y1, x2, y2] = matches[0]!.rects[0]!
-    expect(x1).toBeCloseTo(60)
+    expect(Math.abs(x1 - 54.4)).toBeLessThan(1)
     expect(y1).toBe(700)
     expect(x2).toBeCloseTo(110)
     expect(y2).toBe(712)
@@ -125,7 +126,7 @@ describe('searchInIndex', () => {
 
   it('spans multiple items with one rect per item', () => {
     const index = [
-      entry('abcdef', [
+      entry('abcdeg', [
         { start: 0, end: 3, x: 0, y: 0, w: 30, h: 10 },
         { start: 3, end: 6, x: 30, y: 0, w: 30, h: 10 },
       ]),

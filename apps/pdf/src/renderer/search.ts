@@ -130,7 +130,72 @@ export function createSearchIndexCache(): SearchIndexCache {
   }
 }
 
-/** Full-text search with optional case/word modifiers; rects linearly interpolated within items by char ratio (approximate; bounding box for rotated glyphs) */
+/**
+ * Estimated advance of the UTF-16 unit at `i` of `s`, in em. A text item only
+ * carries its total width, so a hit inside it is placed by these estimates.
+ * Counting characters instead put a hit in a run that mixes Hangul or other
+ * wide CJK glyphs with Latin, digits and spaces about one glyph to the left,
+ * since a wide glyph is about one and a half digits across. The values are the
+ * median advances of common Korean text faces (Gothic and Myeongjo): what
+ * matters is the ratio between the classes, as the item's real width is shared
+ * out in proportion. Faces differ on that ratio, so an edge can still be off
+ * by up to about a fifth of an em (more in display faces); the glyph advances
+ * themselves are not in the text content pdf.js hands out.
+ */
+function charAdvance(s: string, i: number): number {
+  const code = s.charCodeAt(i)
+  // the low half of a surrogate pair: the high half carries the glyph
+  if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
+    const prev = s.charCodeAt(i - 1)
+    if (prev >= 0xd800 && prev <= 0xdbff) return 0
+  }
+  const ch = String.fromCodePoint(s.codePointAt(i) ?? code)
+  if (CJK_RE.test(ch)) return 0.93
+  if (/\s/u.test(ch)) return 0.28
+  if (/\p{M}/u.test(ch)) return 0
+  if (/[.,:;'`!|iljI]/.test(ch)) return 0.27
+  if (/[ftr()[\]{}\-/"]/.test(ch)) return 0.36
+  if (/[mwMW]/.test(ch)) return 0.85
+  if (/[0-9]/.test(ch)) return 0.59
+  if (/\p{Lu}/u.test(ch)) return 0.65
+  if (/\p{Ll}/u.test(ch)) return 0.55
+  return 0.6
+}
+
+/**
+ * PDF-space x range of the text [from, to) within one item, clipped to the
+ * item. `text` is the page text the item's start/end index into. The item's
+ * width is shared out by estimated glyph advances (`charAdvance`).
+ */
+export function runSpanX(
+  text: string,
+  it: { start: number; end: number; x: number; w: number },
+  from: number,
+  to: number,
+): [number, number] {
+  const lo = Math.max(from, it.start)
+  const hi = Math.min(to, it.end)
+  let before = 0
+  let inside = 0
+  let total = 0
+  for (let i = it.start; i < it.end; i++) {
+    const a = charAdvance(text, i)
+    if (i < lo) before += a
+    else if (i < hi) inside += a
+    total += a
+  }
+  if (total <= 0) {
+    // nothing measurable (only marks): fall back to the character count
+    const len = it.end - it.start
+    if (len <= 0) return [it.x, it.x]
+    return [it.x + (it.w * (lo - it.start)) / len, it.x + (it.w * (hi - it.start)) / len]
+  }
+  const x1 = lo <= it.start ? it.x : it.x + (it.w * before) / total
+  const x2 = hi >= it.end ? it.x + it.w : it.x + (it.w * (before + inside)) / total
+  return [x1, x2]
+}
+
+/** Full-text search with optional case/word modifiers; rects placed within items by estimated glyph advances (see `runSpanX`; bounding box for rotated glyphs) */
 export function searchInIndex(
   index: SearchIndex,
   query: string,
@@ -160,11 +225,7 @@ export function searchInIndex(
       const rects: [number, number, number, number][] = []
       for (const it of items) {
         if (it.end <= s || it.start >= e) continue
-        const len = it.end - it.start
-        const lo = (Math.max(s, it.start) - it.start) / len
-        const hi = (Math.min(e, it.end) - it.start) / len
-        const x1 = it.x + it.w * lo
-        const x2 = it.x + it.w * hi
+        const [x1, x2] = runSpanX(text, it, s, e)
         if (x2 - x1 < 0.01) continue
         rects.push([x1, it.y, x2, it.y + it.h])
       }

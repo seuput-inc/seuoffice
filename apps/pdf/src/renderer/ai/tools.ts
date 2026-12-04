@@ -2,7 +2,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { AgentToolCall, AgentToolDef, ToolExecution } from '@seuoffice/agent-core'
 import type { OutlineNode } from '../OutlinePanel'
 import type { PageEntry, SearchIndex } from '../search'
-import { searchInIndex } from '../search'
+import { runSpanX, searchInIndex } from '../search'
 import { foldCase } from '@seuoffice/ui'
 import { geomDispSize, pdfRectToCss, pdfToView, quadToRect, viewToPdf } from '../annotations'
 import type { PageGeom } from '../annotations'
@@ -1840,11 +1840,9 @@ function locateOccurrence(
   let fontSize = 0
   for (const it of entry.items) {
     if (it.end <= pos || it.start >= end) continue
-    const len = it.end - it.start
-    const lo = (Math.max(pos, it.start) - it.start) / len
-    const hi = (Math.min(end, it.end) - it.start) / len
-    x1 = Math.min(x1, it.x + it.w * lo)
-    x2 = Math.max(x2, it.x + it.w * hi)
+    const [lo, hi] = runSpanX(entry.text, it, pos, end)
+    x1 = Math.min(x1, lo)
+    x2 = Math.max(x2, hi)
     y1 = Math.min(y1, it.y)
     y2 = Math.max(y2, it.y + it.h)
     fontSize = Math.max(fontSize, it.h)

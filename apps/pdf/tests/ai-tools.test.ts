@@ -362,6 +362,12 @@ describe('markup_text', () => {
   })
 })
 
+/** Each edge within one unit of `want` (a glyph advance estimate, not a measurement) */
+function expectRectNear(rect: readonly number[], want: readonly number[]): void {
+  expect(rect).toHaveLength(4)
+  rect.forEach((v, i) => expect(Math.abs(v - want[i]!)).toBeLessThan(1))
+}
+
 describe('edit_text', () => {
   it('queues an edit for the first occurrence with its located rect and font size', async () => {
     const deps = makeDeps()
@@ -373,14 +379,16 @@ describe('edit_text', () => {
     expect(result.mutated).toBe(true)
     expect(deps.editText).toHaveBeenCalledWith({
       pageIndex: 1,
-      // 'bar' is chars 4-7 of the 11-char item spanning x 0-110
-      rect: [40, 700, 70, 712],
+      rect: expect.any(Array),
       oldText: 'bar',
       newText: 'baz',
       fontSize: 12,
       newFontSize: undefined,
       newColor: undefined,
     })
+    // 'bar' in the item 'foo bar foo' spanning x 0-110: set in Helvetica it
+    // runs from 38.4 to 71.6 (by glyph advance, not by character count)
+    expectRectNear(vi.mocked(deps.editText).mock.calls[0]![0].rect, [38.4, 700, 71.6, 712])
     expect(deps.gotoPage).toHaveBeenCalledWith(2)
   })
 
@@ -422,12 +430,13 @@ describe('edit_text', () => {
     )
     expect(deps.editText).toHaveBeenCalledWith(
       expect.objectContaining({
-        rect: [80, 700, 110, 712],
         oldText: 'foo', // verbatim page text, not the model's casing
         newFontSize: 9,
         newColor: [255, 128, 0],
       }),
     )
+    // the second 'foo' of 'foo bar foo' (x 0-110) starts at 78.0 in Helvetica
+    expectRectNear(vi.mocked(deps.editText).mock.calls[0]![0].rect, [78, 700, 110, 712])
   })
 
   it('passes a valid font through and rejects unavailable ones', async () => {
