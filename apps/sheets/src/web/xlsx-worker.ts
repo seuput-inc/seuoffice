@@ -3,6 +3,7 @@
 import wasmUrl from './generated/xlsx-wasm.wasm?url'
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from '@seuoffice/web-platform/wasi'
 import type { ResolvedWorkbookSave } from '../main/workbook-save-resolve'
+import { RECALC_UNREADABLE } from '../shared/recalc-limits'
 import { readRedactions } from './xlsx-entries'
 
 const PROTOCOL_VERSION = 1
@@ -56,6 +57,8 @@ async function compileEngine(): Promise<WebAssembly.Module> {
   }
 }
 
+const compiled = compileEngine()
+
 async function startEngine(): Promise<EngineExports> {
   const wasi = new WASI(
     [],
@@ -70,7 +73,7 @@ async function startEngine(): Promise<EngineExports> {
     ],
     { debug: false },
   )
-  const instance = await WebAssembly.instantiate(await compileEngine(), {
+  const instance = await WebAssembly.instantiate(await compiled, {
     wasi_snapshot_preview1: wasi.wasiImport,
   })
   wasi.initialize(instance as Parameters<WASI['initialize']>[0])
@@ -79,8 +82,18 @@ async function startEngine(): Promise<EngineExports> {
 
 const engine = startEngine()
 
-async function call(request: unknown): Promise<unknown> {
-  const exports = await engine
+/**
+ * The formula engine evaluates in an instance of its own, reading the same /work files. Its
+ * importer can panic on a file another producer wrote (the desktop catches that; this build
+ * cannot unwind, so a panic traps the whole instance), and a model it keeps is the largest
+ * memory the page holds. A trapped instance is dropped with all it held; the viewer's sessions
+ * live in the other one and go on.
+ */
+let recalcEngine: Promise<EngineExports> | null = null
+const RECALC_COMMANDS = new Set(['recalc_cells', 'forget_recalc'])
+
+async function callOn(instance: Promise<EngineExports>, request: unknown): Promise<unknown> {
+  const exports = await instance
   const body = encoder.encode(JSON.stringify(request))
   const input = exports.seu_alloc(body.length)
   new Uint8Array(exports.memory.buffer, input, body.length).set(body)
@@ -92,6 +105,21 @@ async function call(request: unknown): Promise<unknown> {
   const text = decoder.decode(new Uint8Array(exports.memory.buffer, pointer, length))
   exports.seu_free(pointer, length)
   return JSON.parse(text)
+}
+
+async function call(request: unknown): Promise<unknown> {
+  const name = (request as { command?: unknown } | null)?.command
+  if (typeof name !== 'string' || !RECALC_COMMANDS.has(name)) return callOn(engine, request)
+  // nothing to forget in an instance that never started
+  if (name === 'forget_recalc' && recalcEngine === null) return { ok: true, result: {} }
+  const instance = (recalcEngine ??= startEngine())
+  try {
+    return await callOn(instance, request)
+  } catch (error) {
+    if (recalcEngine === instance) recalcEngine = null
+    console.warn('xlsx engine: the formula engine stopped', error)
+    throw new Error(RECALC_UNREADABLE, { cause: error })
+  }
 }
 
 let nextRequestId = 0
@@ -157,7 +185,11 @@ scope.addEventListener('message', (event) => {
   }
   if (message.kind === 'drop') {
     work.delete(message.name)
-    scope.postMessage({ id, ok: true })
+    // the formula model a recalc kept for the file goes with it
+    command('forget_recalc', { path: `/work/${message.name}` }).then(
+      () => scope.postMessage({ id, ok: true }),
+      (error: unknown) => fail(id, error),
+    )
     return
   }
   if (message.kind === 'save') {

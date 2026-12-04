@@ -27,6 +27,7 @@ import {
 import {
   saveEditsChunkArraySchema,
   workbookFileSchema,
+  workbookRecalcRequestSchema,
   workbookSaveRequestSchema,
   type DesktopApi,
   type MenuAction,
@@ -35,7 +36,9 @@ import {
   type WorkbookSaveResult,
 } from '../shared/desktop-api'
 import { SaveEditsTransferStore } from '../main/save-edits-transfer'
+import { recalcResultForRenderer, resolveRecalcRequest } from '../main/workbook-recalc-resolve'
 import { resolveWorkbookSave } from '../main/workbook-save-resolve'
+import { RECALC_TOO_LARGE } from '../shared/recalc-limits'
 import type { SheetsRendererHandles } from './collab-join'
 import { WasmSidecarClient, type SidecarOpenResult } from './wasm-sidecar-client'
 
@@ -77,6 +80,22 @@ interface WebSession {
   readonly bytes: Uint8Array | null
   /** Univer sheet id → file sheet name, as the desktop session keeps it */
   readonly sheetNames: ReadonlyMap<string, string>
+  /** whether the formula engine may evaluate this workbook in the page (see WEB_RECALC_MAX_*) */
+  readonly recalcFits: boolean
+}
+
+/**
+ * The formula engine evaluates the whole workbook inside the page's worker, at about 460 bytes
+ * of memory per grid cell while it imports (the desktop allows 2M cells in a process of its
+ * own). Past either bound a page keeps the file's cached values and says why.
+ */
+const WEB_RECALC_MAX_GRID_CELLS = 1_000_000
+const WEB_RECALC_MAX_FILE_BYTES = 32 * 1024 * 1024
+
+function recalcFits(opened: SidecarOpenResult, fileBytes: number): boolean {
+  let gridCells = 0
+  for (const sheet of opened.sheets) gridCells += sheet.rowCount * sheet.columnCount
+  return gridCells <= WEB_RECALC_MAX_GRID_CELLS && fileBytes <= WEB_RECALC_MAX_FILE_BYTES
 }
 
 function heldBytes(session: WebSession): Uint8Array {
@@ -98,6 +117,7 @@ function adopt(
     sessionId: opened.sessionId,
     bytes,
     sheetNames: new Map(opened.sheets.map((sheet) => [sheet.id, sheet.name])),
+    recalcFits: recalcFits(opened, identity.fileBytes),
   }
   return workbookFileSchema.parse({
     ...opened,
@@ -375,6 +395,20 @@ const desktopApi: WebDesktopApi = {
     return result
   },
   readWorkbookMedia: (request) => engine().readMedia(request),
+  readWorkbookFormulas: (request) => engine().readFormulaCells(request),
+  recalcWorkbook: async (input) => {
+    const request = workbookRecalcRequestSchema.parse(input)
+    const session = current
+    if (!session || session.sessionId !== request.sessionId) {
+      throw new Error('Unknown workbook session.')
+    }
+    if (!session.recalcFits) throw new Error(RECALC_TOO_LARGE)
+    const answer = await engine().recalc(
+      session.engineName,
+      resolveRecalcRequest(session.sheetNames, request),
+    )
+    return recalcResultForRenderer(session.sheetNames, answer)
+  },
   readWorkbookRedactions: async (request) => {
     const session = current
     if (!session || session.sessionId !== request.sessionId) {

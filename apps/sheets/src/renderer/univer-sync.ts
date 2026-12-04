@@ -194,6 +194,7 @@ import {
 import type { SheetOutlineState } from './outline-model'
 import { externalLinkOverlayCell } from './external-link-values'
 import type { ExternalLinkCell } from '../shared/desktop-api'
+import { RECALC_TOO_LARGE, RECALC_UNREADABLE } from '../shared/recalc-limits'
 import { isManualCalculation } from './calc-options'
 import { whenGridTakesInput } from './grid-ready'
 import { runFacesFor } from './cell-font-fallback'
@@ -2674,6 +2675,14 @@ export function recalcOverBudgetAtOpen(
   return (fileBytes ?? 0) > RECALC_MAX_FILE_BYTES || gridCellCount > RECALC_MAX_GRID_CELLS
 }
 
+/// The message for a recalculation the host refused for the session, or null for a failure
+/// worth another try
+export function recalcRefusal(message: string): 'appRecalcTooLarge' | 'appRecalcUnreadable' | null {
+  if (message.includes(RECALC_TOO_LARGE)) return 'appRecalcTooLarge'
+  if (message.includes(RECALC_UNREADABLE)) return 'appRecalcUnreadable'
+  return null
+}
+
 /// IronCalc fallback: when closure mode gave up on a streamed workbook, the
 /// pending edits still recalculate — in the sidecar, against the on-disk
 /// file — and the formula cells' engine values overlay the viewport.
@@ -2920,6 +2929,14 @@ async function runFormulaRecalc(
     // failures toward the kill switch. "Busy" is not a failure — another
     // recalculation holds the worker and this one simply retries later.
     if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
+    // A host that cannot evaluate this workbook refuses every run: cached values stand for the
+    // session, as after a truncated formula index, and the person is told why.
+    const refusal = error instanceof Error ? recalcRefusal(error.message) : null
+    if (refusal) {
+      state.recalc.engineOverBudget = true
+      if (isActiveSheet(runtime, sheetId)) setMessage(t(refusal))
+      return
+    }
     const busy = error instanceof Error && error.message.includes('busy with another recalculation')
     if (!busy) state.recalc.failures += 1
     // The in-flight import that rejected this run may itself be superseded
