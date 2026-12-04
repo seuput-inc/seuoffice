@@ -42,7 +42,7 @@ type WorkbookSlicerSaveState = NonNullable<WorkbookSaveRequest['slicerState']>
 import type { ExternalLinkOps } from '../shared/desktop-api'
 import { formatAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
 import { isOoxmlCellError } from '@seuoffice/xlsx-gateway/domain/cell-errors'
-import { formulaCacheValue, verifiedFormulaValues } from './formula-values'
+import { formulaCacheValue, sourceCellReader, verifiedFormulaValues } from './formula-values'
 import { COORDINATE_SHIFTING_OPS } from './formula-cached-fallback'
 import { t } from './i18n/locale'
 import { abortStagedEditsTransfer, stageEditsForSave, type StagedEdits } from './save-edits-staging'
@@ -424,7 +424,7 @@ export function liveFormulaCacheValues(
         const formulaText = formulaTextOf(state, sheetId, entry)
         if (recalcResultKeepsCache(formatted, formulaText, entry.cache, hasEdits)) continue
       }
-      const value = formulaCacheValue(cell.formula, live)
+      const value = formulaCacheValue(cell.formula, live, sourceCellReader(read, sheetId))
       if (value === null) continue
       values.push({ sheetId, row: entry.row, column: entry.column, value })
     }
