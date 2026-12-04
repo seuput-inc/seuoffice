@@ -220,7 +220,7 @@ export interface LazyWorkbookState {
 }
 
 /// The notice for a recalculation refused for the session
-export type RecalcRefusal = 'appRecalcTooLarge' | 'appRecalcUnreadable'
+export type RecalcRefusal = 'appRecalcTooLarge' | 'appRecalcUnreadable' | 'appRecalcDate1904'
 
 export interface PinnedClosureCell {
   readonly f?: string

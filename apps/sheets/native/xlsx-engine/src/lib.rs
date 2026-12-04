@@ -100,6 +100,10 @@ pub enum SidecarError {
     InvalidRequest(String),
     Io(String),
     Workbook(String),
+    /// The formula engine declines this workbook for good (a 1904 date
+    /// system, a model it cannot import, one too large to evaluate): unlike a
+    /// failed run, another try gives the same answer, so a host stops asking.
+    Refused(String),
     /// A cancel that landed after the request was already executing. Kept
     /// apart from a failure so the host can tell an abandoned open from a
     /// workbook it could not read.
@@ -109,9 +113,10 @@ pub enum SidecarError {
 impl std::fmt::Display for SidecarError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidRequest(message) | Self::Io(message) | Self::Workbook(message) => {
-                formatter.write_str(message)
-            }
+            Self::InvalidRequest(message)
+            | Self::Io(message)
+            | Self::Workbook(message)
+            | Self::Refused(message) => formatter.write_str(message),
             Self::Cancelled => formatter.write_str("Request was cancelled by the client."),
         }
     }

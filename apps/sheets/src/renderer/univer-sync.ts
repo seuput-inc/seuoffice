@@ -196,7 +196,7 @@ import {
 import type { SheetOutlineState } from './outline-model'
 import { externalLinkOverlayCell } from './external-link-values'
 import type { ExternalLinkCell } from '../shared/desktop-api'
-import { RECALC_TOO_LARGE, RECALC_UNREADABLE } from '../shared/recalc-limits'
+import { RECALC_DATE_1904, RECALC_TOO_LARGE, RECALC_UNREADABLE } from '../shared/recalc-limits'
 import { isManualCalculation } from './calc-options'
 import { whenGridTakesInput } from './grid-ready'
 import { runFacesFor } from './cell-font-fallback'
@@ -2692,6 +2692,7 @@ function noticeRecalcRefusal(
 /// The message for a recalculation the host refused for the session, or null for a failure
 /// worth another try
 export function recalcRefusal(message: string): RecalcRefusal | null {
+  if (message.includes(RECALC_DATE_1904)) return 'appRecalcDate1904'
   if (message.includes(RECALC_TOO_LARGE)) return 'appRecalcTooLarge'
   if (message.includes(RECALC_UNREADABLE)) return 'appRecalcUnreadable'
   return null

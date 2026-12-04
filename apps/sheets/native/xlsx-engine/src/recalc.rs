@@ -32,6 +32,11 @@ const MAX_RESIDENT_MODELS: usize = 2;
 /// residency rule in `evict_beyond_cap`.
 const HEAVY_SOURCE_BYTES: u64 = 8_000_000;
 
+/// The refusal for a 1904 date system workbook. The renderer recognizes the
+/// text (`RECALC_DATE_1904` in recalc-limits.ts), so the two must match.
+pub const DATE_1904_REFUSAL: &str =
+    "The formula engine does not calculate workbooks on the 1904 date system.";
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecalcEdit {
@@ -199,7 +204,8 @@ pub fn recalc_cells(
 /// cannot refresh. The audit compares against values only an import stages, so
 /// it always works on a fresh model (`cached: false`) — unless it is skipped,
 /// which for now means a `date1904` workbook (`audit_skipped`), where the
-/// engine's date results cannot be trusted against the file's caches.
+/// engine's date results cannot be trusted against the file's caches. A
+/// `date1904` workbook refuses every read (`DATE_1904_REFUSAL`).
 pub fn recalc_cells_reporting(
     cache: &mut RecalcCache,
     path: &Path,
@@ -243,16 +249,23 @@ pub fn recalc_cells_reporting(
         });
     }
     // IronCalc 0.9.1 ignores workbookPr@date1904, so on a 1904-system workbook
-    // every date it computes is 1462 days from the file's cache. The audit
-    // would compare those caches against a wrong answer and overwrite values
-    // Excel wrote correctly; skip it and tell the caller the caches were not
-    // checked. Reads still run: the caller asked for values, not for the audit.
-    let audit_skipped = if report_stale && workbook_uses_1904_dates(path)? {
-        Some(AuditSkipReason::Date1904)
-    } else {
-        None
-    };
-    let report_stale = report_stale && audit_skipped.is_none();
+    // every date it computes is 1462 days from the file's cache. An audit
+    // alone is skipped (the caches were not checked, and they stay); any read
+    // is refused: its values would reach the screen and the save's caches as
+    // if they were the file's own.
+    if workbook_uses_1904_dates(path)? {
+        if report_stale && reads.is_empty() {
+            return Ok(RecalcResult {
+                cells: Vec::new(),
+                cached: false,
+                stale: None,
+                stale_spill_cells: None,
+                stale_unrefreshed: None,
+                audit_skipped: Some(AuditSkipReason::Date1904),
+            });
+        }
+        return Err(SidecarError::Refused(DATE_1904_REFUSAL.into()));
+    }
 
     let metadata = std::fs::metadata(path).map_err(|error| SidecarError::Io(error.to_string()))?;
     let mtime = metadata
@@ -307,7 +320,7 @@ pub fn recalc_cells_reporting(
         stale,
         stale_spill_cells,
         stale_unrefreshed,
-        audit_skipped,
+        audit_skipped: None,
     })
 }
 
@@ -2076,6 +2089,43 @@ mod tests {
         // both caches were written for the 1900 system, so both look stale
         let stale = result.stale.unwrap();
         assert_eq!(stale.len(), 2);
+    }
+
+    /// Values computed on the 1900 system for a 1904 workbook are 1462 days
+    /// off, and the screen and the save's caches would take them for the
+    /// file's own. Until the engine reads the flag it refuses to evaluate such
+    /// a workbook at all, with the message the hosts recognize; the same sheet
+    /// without the flag still evaluates.
+    #[test]
+    fn refuses_to_evaluate_a_date_1904_workbook() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = r#"<row r="1"><c r="A1"><f>DATE(2024,1,1)</f><v>43830</v></c></row>"#;
+        let sheet = worksheet("A1", rows);
+        let reads = [RecalcRead {
+            sheet: "Sheet1".into(),
+            range: CellRange {
+                start_row: 0,
+                end_row: 0,
+                start_column: 0,
+                end_column: 0,
+            },
+        }];
+
+        let dated = dir.path().join("dated.xlsx");
+        write_sheet_package(&dated, true, &sheet);
+        let mut cache = RecalcCache::new();
+        for report_stale in [false, true] {
+            let error = recalc_cells_reporting(&mut cache, &dated, &[], &reads, report_stale)
+                .err()
+                .expect("a 1904 workbook must not evaluate");
+            assert!(matches!(error, SidecarError::Refused(_)));
+            assert_eq!(error.to_string(), DATE_1904_REFUSAL);
+        }
+
+        let plain = dir.path().join("plain.xlsx");
+        write_sheet_package(&plain, false, &sheet);
+        let result = recalc_cells(&mut cache, &plain, &[], &reads).unwrap();
+        assert_eq!(result.cells.len(), 1);
     }
 
     /// A formula-free 1904 workbook cannot carry a stale cache: the audit
