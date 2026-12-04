@@ -599,6 +599,7 @@ import {
 } from './status-bar-stats'
 import {
   applyUniverLocale,
+  appWordingLocale,
   hideFromAiLocale,
   insertRowsBelowLocale,
   numberAsTextAlertLocale,
@@ -2820,9 +2821,15 @@ export function App({
           UniverPresetSheetsTableEnUS,
           numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS),
           // last wins per namespace: feed the alert-patched pack through so
-          // both sheets-ui patches survive the shallow merge
-          hideFromAiLocale(
-            insertRowsBelowLocale(numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS)),
+          // every sheets-ui patch survives the shallow merge
+          appWordingLocale(
+            {
+              ...UniverPresetSheetsCoreEnUS,
+              ...hideFromAiLocale(
+                insertRowsBelowLocale(numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS)),
+                'en',
+              ),
+            },
             'en',
           ),
         ),
