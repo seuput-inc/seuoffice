@@ -201,6 +201,33 @@ describe('sheet apply refreshes dependent formula caches (#2304)', () => {
     },
   )
 
+  // The engine answers a circular reference with #CIRC!, an error the file format has no code
+  // for: the save leaves such a formula without a cache, so it is not counted as cached
+  it.skipIf(!sidecar)(
+    'does not claim a cache for a formula only the engine can answer',
+    async () => {
+      const dir = tempDir()
+      const out = await formulaFixture(
+        dir,
+        'circular',
+        'A1',
+        '<row r="1"><c r="A1"><v>5</v></c></row>',
+      )
+      const cells = applyInput(dir, 'cells', [{ cell: 'B1', formula: '=B1+A1' }])
+
+      const applied = await run(['sheet', 'apply', out, '--cells', cells, '--json'])
+      expect(applied.code).toBe(0)
+      expect(applied.json().detail).toMatchObject({ formulas: 1, cached_values: false })
+      const warnings = (applied.json().warnings ?? []) as { code: string; message: string }[]
+      const uncached = warnings.find((w) => w.code === 'formulas_not_cached')
+      expect(uncached, JSON.stringify(warnings)).toBeTruthy()
+      expect(uncached!.message).toMatch(/B1/)
+
+      const xml = await sheetPart(out)
+      expect(xml).toMatch(/<c r="B1"[^>]*><f>B1\+A1<\/f><\/c>/)
+    },
+  )
+
   it.skipIf(!sidecar)('keeps cached_values true for a workbook without formulas', async () => {
     const dir = tempDir()
     const out = await createWorkbook(dir, 'plain', [[1, 2]])
