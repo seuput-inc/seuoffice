@@ -1019,11 +1019,27 @@ pub struct RecalcBounds {
     pub max_xml_bytes: u64,
 }
 
-/// The parts the workbook's relationships name, and the worksheets among
-/// them, as lowercase package names: a producer may store a worksheet under
-/// any name, and the import follows these relationships, not the names.
-/// None when the package has no readable workbook relationships, which the
-/// import refuses on its own.
+/// Relationship kinds whose target is media the import never inflates
+const MEDIA_RELATIONSHIPS: [&str; 4] = ["/image", "/media", "/video", "/audio"];
+
+/// The relationships part of `part`: `xl/_rels/workbook.xml.rels` for
+/// `xl/workbook.xml`, `_rels/.rels` for the package (`""`)
+fn relationships_part(part: &str) -> String {
+    let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
+    if folder.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{folder}/_rels/{file}.rels")
+    }
+}
+
+/// Every part the package's relationships reach, followed from the package
+/// through the workbook to its worksheets and on to their tables, drawings
+/// and whatever those name, with the worksheets among them, as lowercase
+/// package names: a producer may store a part under any name, and the import
+/// follows these relationships, not the names. Media is left out: the import
+/// never inflates it. None when the package has no readable workbook
+/// relationships, which the import refuses on its own.
 fn workbook_parts(
     archive: &mut zip::ZipArchive<std::fs::File>,
 ) -> Option<(HashSet<String>, HashSet<String>)> {
@@ -1056,21 +1072,36 @@ fn workbook_parts(
                 .map(|(_, target)| target)
         })
         .unwrap_or_else(|| "xl/workbook.xml".to_owned());
-    let (folder, file) = workbook.rsplit_once('/').unwrap_or(("", &workbook));
-    let rels = if folder.is_empty() {
-        format!("_rels/{file}.rels")
-    } else {
-        format!("{folder}/_rels/{file}.rels")
-    };
-    let targets = relationships(archive, &rels, &workbook)?;
-    let mut parts = HashSet::from([workbook.to_ascii_lowercase(), rels.to_ascii_lowercase()]);
+    let workbook_rels = relationships_part(&workbook);
+    let targets = relationships(archive, &workbook_rels, &workbook)?;
+    let mut parts = HashSet::from([
+        "_rels/.rels".to_owned(),
+        workbook.to_ascii_lowercase(),
+        workbook_rels.to_ascii_lowercase(),
+    ]);
     let mut worksheets = HashSet::new();
-    for (kind, target) in targets {
+    // breadth first from the workbook's own relationships; `parts` is the
+    // visited set, so a cycle of relationships ends
+    let mut queue: std::collections::VecDeque<(String, String)> = targets.into();
+    while let Some((kind, target)) = queue.pop_front() {
+        if MEDIA_RELATIONSHIPS
+            .iter()
+            .any(|media| kind.ends_with(media))
+        {
+            continue;
+        }
         let name = target.to_ascii_lowercase();
         if kind.ends_with("/worksheet") {
             worksheets.insert(name.clone());
         }
-        parts.insert(name);
+        if !parts.insert(name) {
+            continue;
+        }
+        let rels = relationships_part(&target);
+        if let Some(children) = relationships(archive, &rels, &target) {
+            parts.insert(rels.to_ascii_lowercase());
+            queue.extend(children);
+        }
     }
     Some((parts, worksheets))
 }
@@ -1078,10 +1109,10 @@ fn workbook_parts(
 /// Refuses with [`RECALC_TOO_LARGE`] a workbook whose worksheets hold more
 /// cells, or whose XML parts inflate to more bytes, than `bounds` allow. The
 /// worksheets are the ones the workbook's relationships name, wherever they
-/// are stored; the bytes are every XML part's plus every part those
-/// relationships name. Each part is inflated and scanned as a stream,
-/// stopping at the first bound it passes, so the check costs one read of what
-/// the import would read.
+/// are stored; the bytes are every XML and relationships part's plus every
+/// part the relationships reach, followed from the workbook down. Each part
+/// is inflated and scanned as a stream, stopping at the first bound it passes,
+/// so the check costs one read of what the import would read.
 pub fn check_recalc_bounds(path: &Path, bounds: RecalcBounds) -> Result<(), SidecarError> {
     let file = std::fs::File::open(path).map_err(|error| SidecarError::Io(error.to_string()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
@@ -2388,6 +2419,64 @@ mod tests {
             let refusal = check_recalc_bounds(&path, bounds(5, total - 1)).unwrap_err();
             assert_eq!(refusal.to_string(), RECALC_TOO_LARGE, "{part}");
         }
+    }
+
+    /// The import follows relationships past the workbook's: a worksheet's own
+    /// relationships name its tables, a table's name its query table. Each such
+    /// part counts toward the bound wherever it is stored and whatever it is
+    /// named, however deep the relationships reach.
+    #[test]
+    fn bounds_a_recalculation_by_every_part_the_relationships_reach() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep.xlsx");
+        let rows = r#"<row r="1"><c r="A1"><v>1</v></c></row>"#;
+        write_sheet_package_at(
+            &path,
+            false,
+            "xl/worksheets/sheet1.xml",
+            &worksheet("A1", rows),
+        );
+        let relationships = |kind: &str, target: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/></Relationships>"#
+            )
+        };
+        let filler = format!("<queryTable>{}</queryTable>", " ".repeat(64 * 1024));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut writer = zip::ZipWriter::new_append(file).unwrap();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, content) in [
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                relationships("table", "../data/t.bin"),
+            ),
+            ("xl/data/t.bin", "<table/>".to_owned()),
+            (
+                "xl/data/_rels/t.bin.rels",
+                relationships("queryTable", "../deep/q.dat"),
+            ),
+            ("xl/deep/q.dat", filler),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let bounds = |max_xml_bytes| RecalcBounds {
+            max_cells: 1 << 20,
+            max_xml_bytes,
+        };
+        let total = package_inflated_bytes(&path);
+        check_recalc_bounds(&path, bounds(total)).unwrap();
+        let refusal = check_recalc_bounds(&path, bounds(total - 1)).unwrap_err();
+        assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
     }
 
     fn package_inflated_bytes(path: &Path) -> u64 {
