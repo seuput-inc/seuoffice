@@ -286,4 +286,6 @@ export const ko = {
   appStatusMergeUnsupported:
     '이 도형은 병합할 수 없습니다(선, 그림, 표, 차트와 일부 도형은 제외됩니다)',
   appStatusMergeEmpty: '병합한 결과가 비어 있습니다(겹치는 부분이 없습니다)',
+  appWebDesktopOnly: '이 기능은 웹에서 아직 지원하지 않습니다. 데스크톱 앱에서 사용할 수 있습니다.',
+  appWebDesktopOnlyTip: '데스크톱 앱에서 사용할 수 있습니다',
 } satisfies Record<keyof typeof en, string>

@@ -118,6 +118,14 @@ export interface Session {
   transformPreview?: boolean
   /** Redo stack as it was before the preview gesture's pushHistory cleared it; a cancel puts it back */
   previewRedo?: HistorySnapshot[]
+  /** The oldest undo step the preview gesture's pushHistory shifted out of a full stack; a cancel puts it back */
+  previewEvicted?: HistorySnapshot
+  /**
+   * The web page's pushHistory, while the edit it was pushed for runs: the redo stack it cleared
+   * and the oldest undo step it shifted out. Put back when the edit is dropped, let go once the
+   * edit call returns.
+   */
+  pendingPush?: { redo: HistorySnapshot[]; evicted?: HistorySnapshot }
   /** The part currently edited in master view (exception to the fidelity rule: only that part is written back) */
   masterEdit?: { partPath: string; slide: Slide } | null
   /** A history-state notification is already queued for this session (coalesces per task) */
@@ -595,6 +603,7 @@ export function pruneMediaSources(session: Session): void {
     ...session.undoStack,
     ...session.redoStack,
     ...(session.previewRedo ?? []),
+    ...(session.previewEvicted ? [session.previewEvicted] : []),
     ...(session.historyBatch ? [session.historyBatch.before] : []),
     ...(session.aiSnapshots?.values() ?? []),
   ]
