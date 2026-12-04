@@ -201,6 +201,8 @@ test('the hwp studio gets the stand-ins for Malgun Gothic and Batang from the bu
   await expect
     .poll(() => [...fonts.keys()].sort(), { timeout: 20_000 })
     .toEqual(expect.arrayContaining(['NotoSerifKR-Regular.woff2', 'Pretendard-Regular.woff2']))
-  for (const [file, outcome] of fonts) expect(outcome, file).toMatch(/^200 (?!text\/html)/)
+  // every file the studio asked for is in the bundle (all failures listed at once)
+  const missing = [...fonts].filter(([, outcome]) => !/^200 (?!text\/html)/.test(outcome))
+  expect(missing).toEqual([])
   expect(errors).toEqual([])
 })
