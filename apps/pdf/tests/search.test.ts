@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { foldCase } from '@seuoffice/ui'
-import { buildSearchIndex, searchInIndex, type SearchIndex } from '../src/renderer/search'
+import {
+  buildSearchIndex,
+  runCharsInX,
+  runSpanX,
+  searchInIndex,
+  type SearchIndex,
+} from '../src/renderer/search'
 
 interface FakeItem {
   str?: string
@@ -269,5 +275,65 @@ describe('searchInIndex \u2014 wholeWord', () => {
     ]
     expect(searchInIndex(index, 'def', { wholeWord: true })).toHaveLength(1)
     expect(searchInIndex(index, 'c d', { wholeWord: true })).toHaveLength(0)
+  })
+})
+
+describe('placing a hit inside a run', () => {
+  const entry = (text: string, items: SearchIndex[number]['items']): SearchIndex[number] => ({
+    text,
+    lower: foldCase(text),
+    items,
+  })
+
+  it('gives every glyph of a fixed-pitch run the same cell', () => {
+    // Courier 20pt from x 20: 12pt a glyph, so 'WW' after eight 'i's runs 116..140
+    const index = [
+      entry('iiiiiiiiWW', [{ start: 0, end: 10, x: 20, y: 0, w: 120, h: 20, mono: true }]),
+    ]
+    const [x1, , x2] = searchInIndex(index, 'WW')[0]!.rects[0]!
+    expect(x1).toBeCloseTo(116, 6)
+    expect(x2).toBeCloseTo(140, 6)
+  })
+
+  it('gives a wide CJK glyph two cells of a fixed-pitch run', () => {
+    const index = [
+      entry('\uac00a\uac00', [{ start: 0, end: 3, x: 0, y: 0, w: 50, h: 10, mono: true }]),
+    ]
+    expect(searchInIndex(index, 'a')[0]!.rects[0]).toEqual([20, 0, 30, 10])
+  })
+
+  it('covers the glyph a lone combining mark sits on', () => {
+    // 'e' + COMBINING ACUTE ACCENT, then 'x': the mark has no advance of its own
+    const text = 'e\u0301x'
+    const index = [entry(text, [{ start: 0, end: 3, x: 0, y: 0, w: 20, h: 10 }])]
+    const hits = searchInIndex(index, '\u0301')
+    expect(hits).toHaveLength(1)
+    const [x1, , x2] = hits[0]!.rects[0]!
+    expect(x1).toBe(0)
+    // the box takes in the 'e' the accent is drawn on, not the 'x'
+    expect(x2).toBeGreaterThan(5)
+    expect(x2).toBeLessThan(15)
+    expect(runSpanX(text, index[0]!.items[0]!, 0, 1)).toEqual([x1, x2])
+  })
+
+  it('maps an x range back to the characters under it, marks with their glyph', () => {
+    const mono = { start: 0, end: 10, x: 20, w: 120, mono: true }
+    expect(runCharsInX('iiiiiiiiWW', mono, 116, 140)).toEqual([8, 10])
+    expect(runCharsInX('iiiiiiiiWW', mono, 20, 44)).toEqual([0, 2])
+    expect(runCharsInX('iiiiiiiiWW', mono, 141, 150)).toBeNull()
+    const accented = { start: 0, end: 3, x: 0, w: 20 }
+    const [, x2] = runSpanX('e\u0301x', accented, 0, 2)
+    expect(runCharsInX('e\u0301x', accented, 0, x2)).toEqual([0, 2])
+  })
+
+  it('places a thousand hits in one ten-thousand-character run in linear time', () => {
+    // each hit used to sum the whole run again: about 1.3 s of a blocked renderer here
+    const text = 'abcdefghi '.repeat(1000)
+    const index = [entry(text, [{ start: 0, end: text.length, x: 0, y: 0, w: 50_000, h: 10 }])]
+    const t0 = performance.now()
+    const hits = searchInIndex(index, 'abc')
+    const elapsed = performance.now() - t0
+    expect(hits).toHaveLength(1000)
+    expect(elapsed).toBeLessThan(250)
   })
 })

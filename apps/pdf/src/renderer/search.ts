@@ -18,6 +18,9 @@ interface IndexedItem {
   rot?: boolean
   /** pdf.js font id (e.g. 'g_d0_f7'); resolves to the run's font for edit previews */
   font?: string
+  /** Set in a fixed-pitch font (pdf.js gives its style the 'monospace' family, from the
+      font's FixedPitch flag or equal widths): every glyph has the same advance */
+  mono?: boolean
 }
 
 export interface PageEntry {
@@ -73,6 +76,7 @@ export async function buildSearchIndex(doc: PDFDocumentProxy): Promise<SearchInd
   for (let n = 1; n <= doc.numPages; n++) {
     const page = await doc.getPage(n)
     const content = await page.getTextContent()
+    const styles = (content as { styles?: Record<string, { fontFamily?: string }> }).styles ?? {}
     let text = ''
     const items: IndexedItem[] = []
     for (const it of content.items as RawTextItem[]) {
@@ -95,6 +99,9 @@ export async function buildSearchIndex(doc: PDFDocumentProxy): Promise<SearchInd
             h,
             ...(rot ? { rot: true } : {}),
             ...(typeof it.fontName === 'string' ? { font: it.fontName } : {}),
+            ...(typeof it.fontName === 'string' && styles[it.fontName]?.fontFamily === 'monospace'
+              ? { mono: true }
+              : {}),
           })
         }
         text += it.str
@@ -130,6 +137,20 @@ export function createSearchIndexCache(): SearchIndexCache {
   }
 }
 
+/** A combining mark: it draws on the glyph before it and adds no advance */
+const isMark = (s: string, i: number): boolean => {
+  const code = s.charCodeAt(i)
+  return code >= 0x300 && /\p{M}/u.test(s[i]!)
+}
+
+/** The low half of a surrogate pair: the high half carries the glyph */
+const isLowSurrogate = (s: string, i: number): boolean => {
+  const code = s.charCodeAt(i)
+  if (code < 0xdc00 || code > 0xdfff || i === 0) return false
+  const prev = s.charCodeAt(i - 1)
+  return prev >= 0xd800 && prev <= 0xdbff
+}
+
 /**
  * Estimated advance of the UTF-16 unit at `i` of `s`, in em. A text item only
  * carries its total width, so a hit inside it is placed by these estimates.
@@ -141,18 +162,18 @@ export function createSearchIndexCache(): SearchIndexCache {
  * out in proportion. Faces differ on that ratio, so an edge can still be off
  * by up to about a fifth of an em (more in display faces); the glyph advances
  * themselves are not in the text content pdf.js hands out.
+ *
+ * In a fixed-pitch run every glyph has the same advance, so the estimate is
+ * exact there: one cell, two for a wide CJK glyph (Hangul in D2Coding or a
+ * Korean console face takes two Latin cells).
  */
-function charAdvance(s: string, i: number): number {
+function charAdvance(s: string, i: number, mono: boolean): number {
+  if (isLowSurrogate(s, i) || isMark(s, i)) return 0
   const code = s.charCodeAt(i)
-  // the low half of a surrogate pair: the high half carries the glyph
-  if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
-    const prev = s.charCodeAt(i - 1)
-    if (prev >= 0xd800 && prev <= 0xdbff) return 0
-  }
   const ch = String.fromCodePoint(s.codePointAt(i) ?? code)
-  if (CJK_RE.test(ch)) return 0.93
+  if (CJK_RE.test(ch)) return mono ? 2 : 0.93
+  if (mono) return 1
   if (/\s/u.test(ch)) return 0.28
-  if (/\p{M}/u.test(ch)) return 0
   if (/[.,:;'`!|iljI]/.test(ch)) return 0.27
   if (/[ftr()[\]{}\-/"]/.test(ch)) return 0.36
   if (/[mwMW]/.test(ch)) return 0.85
@@ -162,37 +183,110 @@ function charAdvance(s: string, i: number): number {
   return 0.6
 }
 
+/** The part of an index item the placement reads */
+export interface RunGeometry {
+  start: number
+  end: number
+  x: number
+  w: number
+  mono?: boolean
+}
+
+/**
+ * Cumulative advances of a run: entry k is the advance of its first k
+ * characters, the last entry the whole run's. Built once per item and page
+ * text, so a search with a thousand hits in one long run reads it a thousand
+ * times instead of summing the run a thousand times.
+ */
+const runPrefixes = new WeakMap<RunGeometry, { text: string; prefix: Float64Array }>()
+
+function runPrefix(text: string, it: RunGeometry): Float64Array {
+  const cached = runPrefixes.get(it)
+  if (cached && cached.text === text) return cached.prefix
+  const len = Math.max(0, it.end - it.start)
+  const prefix = new Float64Array(len + 1)
+  const mono = it.mono === true
+  for (let k = 0; k < len; k++) prefix[k + 1] = prefix[k]! + charAdvance(text, it.start + k, mono)
+  runPrefixes.set(it, { text, prefix })
+  return prefix
+}
+
 /**
  * PDF-space x range of the text [from, to) within one item, clipped to the
  * item. `text` is the page text the item's start/end index into. The item's
- * width is shared out by estimated glyph advances (`charAdvance`).
+ * width is shared out by estimated glyph advances (`charAdvance`). A combining
+ * mark belongs to the glyph before it, so an edge never splits that glyph from
+ * its marks: a hit on a lone mark covers the glyph it sits on.
  */
 export function runSpanX(
   text: string,
-  it: { start: number; end: number; x: number; w: number },
+  it: RunGeometry,
   from: number,
   to: number,
 ): [number, number] {
-  const lo = Math.max(from, it.start)
-  const hi = Math.min(to, it.end)
-  let before = 0
-  let inside = 0
-  let total = 0
-  for (let i = it.start; i < it.end; i++) {
-    const a = charAdvance(text, i)
-    if (i < lo) before += a
-    else if (i < hi) inside += a
-    total += a
-  }
-  if (total <= 0) {
+  let lo = Math.max(from, it.start)
+  let hi = Math.min(to, it.end)
+  // nothing of the range in this item: an empty box, which every caller drops
+  if (hi <= lo) return [it.x, it.x]
+  while (lo > it.start && isMark(text, lo)) lo--
+  while (hi < it.end && isMark(text, hi)) hi++
+  const len = it.end - it.start
+  const prefix = runPrefix(text, it)
+  const total = prefix[len]!
+  if (!(total > 0) || prefix[hi - it.start]! - prefix[lo - it.start]! <= 0) {
     // nothing measurable (only marks): fall back to the character count
-    const len = it.end - it.start
-    if (len <= 0) return [it.x, it.x]
     return [it.x + (it.w * (lo - it.start)) / len, it.x + (it.w * (hi - it.start)) / len]
   }
-  const x1 = lo <= it.start ? it.x : it.x + (it.w * before) / total
-  const x2 = hi >= it.end ? it.x + it.w : it.x + (it.w * (before + inside)) / total
+  const x1 = lo <= it.start ? it.x : it.x + (it.w * prefix[lo - it.start]!) / total
+  const x2 = hi >= it.end ? it.x + it.w : it.x + (it.w * prefix[hi - it.start]!) / total
   return [x1, x2]
+}
+
+/**
+ * The page-text range [start, end) of one item under the PDF x range [x1, x2],
+ * the inverse of `runSpanX`: a character is in when the middle of its advance
+ * is. A character with no advance of its own (a mark) goes with the glyph
+ * before it. Null when no character is in.
+ */
+export function runCharsInX(
+  text: string,
+  it: RunGeometry,
+  x1: number,
+  x2: number,
+): [number, number] | null {
+  const len = it.end - it.start
+  if (len <= 0 || !(it.w > 0)) return null
+  const prefix = runPrefix(text, it)
+  const total = prefix[len]!
+  if (!(total > 0)) return null
+  // the run's advances in PDF units of x, from the item's left edge
+  const at = (k: number): number => (it.w * prefix[k]!) / total
+  const mid = (k: number): number => (at(k) + at(k + 1)) / 2
+  const left = x1 - it.x
+  const right = x2 - it.x
+  // first character whose middle is at or right of `left` (binary search: prefix is monotone)
+  let a = 0
+  let b = len
+  while (a < b) {
+    const m = (a + b) >> 1
+    if (mid(m) < left) a = m + 1
+    else b = m
+  }
+  // first character whose middle is right of `right`
+  let c = a
+  let d = len
+  while (c < d) {
+    const m = (c + d) >> 1
+    if (mid(m) <= right) c = m + 1
+    else d = m
+  }
+  let start = a
+  let end = c
+  // zero-advance units travel with the glyph before them
+  while (start > 0 && start < len && prefix[start + 1] === prefix[start]) start--
+  while (end < len && prefix[end + 1] === prefix[end]) end++
+  if (end <= start) return null
+  return [it.start + start, it.start + end]
 }
 
 /** Full-text search with optional case/word modifiers; rects placed within items by estimated glyph advances (see `runSpanX`; bounding box for rotated glyphs) */
