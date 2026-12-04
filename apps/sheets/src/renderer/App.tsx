@@ -498,6 +498,7 @@ import { installFilteredCopyHook } from './filtered-copy'
 import { installSortFormulaRefs } from './sort-formula-refs'
 import { installFilterRangeOutlineSuppression } from './filter-range-outline'
 import { createSheetTabActions } from './sheet-tab-actions'
+import { whenGridTakesInput } from './grid-ready'
 import { installVeryHiddenSheetGuard } from './very-hidden-sheets'
 import { installNewSheetNaming } from './new-sheet-name'
 import { installFormulaBarAutosize } from './formula-bar-autosize'
@@ -6213,10 +6214,15 @@ export function App({
     setOpeningWorkbook(true)
     // each open starts fresh: a cancel belongs to the open it happened in
     importCancelledRef.current = false
+    // The opening screen stays until the grid takes input: a workbook opened at boot can be in
+    // before Univer attaches the grid's pointer handling and cell editor.
     const finishOpening = (): void => {
-      workbookOpeningRef.current = false
-      setOpeningWorkbook(false)
-      focusSheetGrid()
+      const runtime = univerRef.current
+      void (runtime ? whenGridTakesInput(runtime) : Promise.resolve()).then(() => {
+        workbookOpeningRef.current = false
+        setOpeningWorkbook(false)
+        focusSheetGrid()
+      })
     }
     let savedLoadId: string | undefined
     let savedResultSent = false
