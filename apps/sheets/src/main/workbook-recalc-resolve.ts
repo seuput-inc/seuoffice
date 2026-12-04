@@ -16,6 +16,8 @@ export const sidecarRecalcResultSchema = z
           column: z.number().int().nonnegative(),
           formatted: z.string(),
           number: z.number().optional(),
+          // a formula that evaluates to TRUE/FALSE; formatted spells it
+          boolean: z.boolean().optional(),
           isError: z.boolean().optional(),
           isFormula: z.boolean(),
         })
@@ -74,6 +76,7 @@ export function recalcResultForRenderer(
           column: cell.column,
           formatted: cell.formatted,
           ...(cell.number === undefined ? {} : { number: cell.number }),
+          ...(cell.boolean === undefined ? {} : { boolean: cell.boolean }),
           ...(cell.isError ? { isError: true } : {}),
           isFormula: cell.isFormula,
         },

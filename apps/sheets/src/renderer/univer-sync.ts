@@ -83,6 +83,7 @@ import type {
   WorkbookFormulaCellsResult,
   WorkbookNoteState,
   WorkbookRangeResult,
+  WorkbookRecalcResult,
   WorkbookRichRun,
   WorkbookVisualObject,
 } from '../shared/desktop-api'
@@ -2798,6 +2799,18 @@ function storeFormulaText(
   }
 }
 
+/// The overlay value of one recalculated cell: the raw number or boolean when the engine typed
+/// the result as one (a save writes t="b" for a boolean, and the grid shows TRUE/FALSE), its
+/// formatted text otherwise
+export function overlayCellFromRecalc(
+  cell: WorkbookRecalcResult['cells'][number],
+): PinnedClosureCell {
+  return {
+    v: cell.boolean ?? cell.number ?? cell.formatted,
+    ...(cell.isError ? { isError: true } : {}),
+  }
+}
+
 async function runFormulaRecalc(
   runtime: UniverRuntime,
   lazyWorkbookRef: { current: LazyWorkbookState | null },
@@ -2871,14 +2884,7 @@ async function runFormulaRecalc(
         unsupported += 1
         continue
       }
-      candidates.push({
-        key,
-        cell: {
-          v: cell.number ?? cell.formatted,
-          ...(cell.isError ? { isError: true } : {}),
-        },
-        cached,
-      })
+      candidates.push({ key, cell: overlayCellFromRecalc(cell), cached })
     }
     // A run that had to keep any cache evaluated an incomplete model: an
     // unsupported precedent is #NAME? inside the engine, and a dependent
@@ -4465,7 +4471,9 @@ function applyPinnedOverlay(
             ? cachedFormulaCellData(cell.f, cell.v)
             : typeof cell.v === 'string' && cell.v !== ''
               ? { v: cell.v, t: CellValueType.STRING }
-              : { v: cell.v ?? null },
+              : typeof cell.v === 'boolean'
+                ? { v: cell.v, t: CellValueType.BOOLEAN }
+                : { v: cell.v ?? null },
         ],
       ])
   }
