@@ -31,6 +31,27 @@ describe('formulaTargetsFromOps', () => {
 describe('verifiedFormulaValues', () => {
   beforeEach(() => clearVerifiedFormulaValues())
 
+  // The grid's engine types any value spelled like an error as one, so text a formula passes
+  // on would be cached t="e" where Excel caches t="str"
+  it("keeps a formula's text result that spells an error as text", () => {
+    rememberFormulaValue('s1', 'A1', { formula: '="#N/A"' })
+    rememberFormulaValue('s1', 'A2', { formula: '=Sheet2!B4' })
+    rememberFormulaValue('s1', 'A3', { formula: '=IF(B1>0,"#VALUE!",1)' })
+    rememberFormulaValue('s1', 'A4', { formula: '=NA()' })
+    const read = reader({
+      s1: {
+        A1: { value: '#N/A', formula: '="#N/A"' },
+        A2: { value: '#N/A', formula: '=Sheet2!B4' },
+        A3: { value: '#VALUE!', formula: '=IF(B1>0,"#VALUE!",1)' },
+        A4: { value: '#N/A', formula: '=NA()' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 0, value: '#N/A' },
+      { sheetId: 's1', row: 3, column: 0, value: { error: '#N/A' } },
+    ])
+  })
+
   it('writes the live value, not the one observed when the batch settled', () => {
     rememberFormulaValue('s1', 'B1', { formula: '=A1*2' })
     const read = reader({ s1: { B1: { value: 14, formula: '=A1*2' } } })

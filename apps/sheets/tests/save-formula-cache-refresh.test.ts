@@ -187,6 +187,24 @@ describe('liveFormulaCacheValues', () => {
     ])
   })
 
+  it('never caches a text result that spells an error as an error', () => {
+    const journal = new Map([
+      [
+        'sheet-1',
+        new Map([
+          ['0:0', { formula: '="#N/A"', value: null }],
+          ['0:1', { formula: '=C9', value: null }],
+        ]),
+      ],
+    ])
+    const read = reader(
+      new Map([['sheet-1', { A1: cellOf('#N/A', '="#N/A"'), B1: cellOf('#VALUE!', '=C9') }]]),
+    )
+    expect(liveFormulaCacheValues(state({ journal }), read)).toEqual([
+      { sheetId: 'sheet-1', row: 0, column: 0, value: '#N/A' },
+    ])
+  })
+
   it('skips comparison cells whose saved form the session never saw', () => {
     const read = reader(new Map([['sheet-1', { D4: cellOf(10, '=A2*2') }]]))
     expect(
