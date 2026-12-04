@@ -222,13 +222,10 @@ export function verifiedFormulaValues(
       // as a string where Excel stores a full-precision number.
       const live = modelCellValue(cell)
       // #ERROR! is IronCalc's own failure, never a value Excel would cache
-      if (live === null || live === '#ERROR!') continue
-      out.push({
-        sheetId,
-        row: parsed.row,
-        column: parsed.column,
-        value: isErrorResult(live) ? { error: live } : live,
-      })
+      if (live === null || live === undefined || live === '#ERROR!') continue
+      const value = formulaCacheValue(cell.formula, live)
+      if (value === null) continue
+      out.push({ sheetId, row: parsed.row, column: parsed.column, value })
     }
   }
   return out
@@ -253,4 +250,27 @@ export function parseAddressParts(address: string): { row: number; column: numbe
 /** true when the value a formula produced is an Excel error, not a literal */
 export function isErrorResult(value: unknown): value is string {
   return typeof value === 'string' && EXCEL_ERROR_LITERALS.has(value)
+}
+
+/// A bare reference, the way a formula passes on another cell's text: `=A1`, `=$B$4`,
+/// `=Sheet2!B4`, `='My sheet'!B4`
+const BARE_REFERENCE = /^=\s*(?:(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!)?\$?[A-Za-z]{1,3}\$?\d+\s*$/u
+
+/**
+ * The cache a save writes for a formula's live value. The grid's engine types any value spelled
+ * like an error as one, even text a formula only passes on (`="#N/A"`, `=A1` over a cell that
+ * holds the text), where Excel caches `t="str"`. So a value spelled like an error is cached as
+ * an error only when the formula cannot have produced it as text: a formula that is nothing but
+ * that text is cached as text, and one with a string literal or a bare reference gets no cache
+ * (null) at all, which the save's forced recalculation on open fills in.
+ */
+export function formulaCacheValue(
+  formula: string | undefined,
+  live: string | number | boolean,
+): string | number | boolean | { error: string } | null {
+  if (!isErrorResult(live)) return live
+  const text = formula?.trim() ?? ''
+  if (text.replace(/^=\s*/, '') === `"${live}"`) return live
+  if (text.includes('"') || BARE_REFERENCE.test(text)) return null
+  return { error: live }
 }
