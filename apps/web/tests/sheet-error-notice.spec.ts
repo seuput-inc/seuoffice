@@ -96,6 +96,30 @@ async function expectWhole(text: Locator) {
   expect(fits).toBe(true)
 }
 
+/** Every line of the element's text ends at a space or at the end: no word is split across lines. */
+async function expectBreaksBetweenWords(text: Locator) {
+  const splits = await text.evaluate((node) => {
+    const content = node.firstChild as Text
+    const value = content.data
+    const range = document.createRange()
+    const tops: number[] = []
+    for (let index = 0; index < value.length; index += 1) {
+      range.setStart(content, index)
+      range.setEnd(content, index + 1)
+      tops.push(range.getClientRects()[0]?.top ?? Number.NaN)
+    }
+    const found: string[] = []
+    for (let index = 1; index < value.length; index += 1) {
+      const wrapped = tops[index]! - tops[index - 1]! > 1
+      if (wrapped && !/\s/.test(value[index - 1]!) && !/\s/.test(value[index]!)) {
+        found.push(`${value.slice(Math.max(0, index - 6), index)}|${value.slice(index, index + 6)}`)
+      }
+    }
+    return found
+  })
+  expect(splits).toEqual([])
+}
+
 /** The element is drawn in the error tone: red text on a fill whose red leads. */
 async function expectErrorTone(element: Locator) {
   const [fill, ink] = await element.evaluate((node) => {
@@ -154,6 +178,7 @@ test('a failed save stays below the ribbon in the error tone with its whole text
   await expect(notice).toHaveClass(/\berror\b/)
   await expectErrorTone(notice)
   await expectWhole(notice.locator('span').first())
+  await expectBreaksBetweenWords(notice.locator('span').first())
   await expectApart(notice, frame.locator('.ribbon').first())
   await capture(page, 'after-sheet-error-notice-1440.png')
 
@@ -181,6 +206,10 @@ test('an error toast wraps below the ribbon and closes', async ({ page }) => {
       (node) => node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight),
     )
   expect(lines).toBeGreaterThan(1.5)
+  await expectBreaksBetweenWords(toast.locator('.app-toast-text'))
+  // held past the 4 s an error toast otherwise stays, and fully drawn
+  await page.waitForTimeout(4500)
+  await expect(toast).toHaveCSS('opacity', '1')
   await capture(page, 'after-sheet-toast-wrap-1440.png')
 
   await toast.getByRole('button', { name: '닫기' }).click()
