@@ -219,4 +219,18 @@ describe('an error constant across a save and a reopen', () => {
     expect(at(row, 3)?.isError).toBeUndefined()
     expect(at(row, 4)?.isError).toBeUndefined()
   })
+
+  it('keeps the error a formula cached when the grid holds it as a value', async () => {
+    const source = join(directory, 'streamed.xlsx')
+    await workbook(source)
+    const grid = await openInGrid(source)
+
+    const row = await saveAndReopen(
+      source,
+      grid,
+      [],
+      [{ column: 3, formula: '=B1', live: '#REF!' }],
+    )
+    expect(at(row, 3)).toMatchObject({ value: '#REF!', formula: '=B1', isError: true })
+  })
 })
