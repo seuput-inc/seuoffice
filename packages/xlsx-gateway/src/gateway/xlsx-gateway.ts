@@ -12,6 +12,7 @@ import type {
   WorkbookSnapshot,
   WorksheetState,
 } from '../domain/workbook.types'
+import { isOoxmlCellError } from '../domain/cell-errors'
 import type {
   WorkbookChartEdit,
   WorkbookRichRun,
@@ -2874,6 +2875,10 @@ function patchFormulaCachedValue(
   if (!existing || existing[3] === undefined) return worksheetXml
   const body = existing[3] ?? ''
   if (!/<f[\s/>]/.test(body)) return worksheetXml
+  // An error the file format has no code for keeps the formula's own cache
+  if (typeof value === 'object' && value !== null && !isOoxmlCellError(value.error)) {
+    return worksheetXml
+  }
   const attrs = `${existing[1] ?? ''}${existing[2] ?? ''}`
   // Formula results carry t="str" for text, t="e" for an engine-typed error,
   // no t (numeric default) otherwise; booleans use t="b" with 1/0. A null

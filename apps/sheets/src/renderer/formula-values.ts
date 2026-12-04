@@ -15,6 +15,7 @@
  * the response for a timeout that will never be met.
  */
 import type { ICellData, Nullable } from '@univerjs/core'
+import { isOoxmlCellError } from '@seuoffice/xlsx-gateway/domain/cell-errors'
 import type { CellState } from '@seuoffice/xlsx-gateway/domain/workbook.types'
 import { EXCEL_ERROR_LITERALS, modelCellValue } from './univer-sync'
 
@@ -222,13 +223,10 @@ export function verifiedFormulaValues(
       // as a string where Excel stores a full-precision number.
       const live = modelCellValue(cell)
       // #ERROR! is IronCalc's own failure, never a value Excel would cache
-      if (live === null || live === '#ERROR!') continue
-      out.push({
-        sheetId,
-        row: parsed.row,
-        column: parsed.column,
-        value: isErrorResult(live) ? { error: live } : live,
-      })
+      if (live === null || live === undefined || live === '#ERROR!') continue
+      const value = formulaCacheValue(cell.formula, live, sourceCellReader(read, sheetId))
+      if (value === null) continue
+      out.push({ sheetId, row: parsed.row, column: parsed.column, value })
     }
   }
   return out
@@ -250,7 +248,86 @@ export function parseAddressParts(address: string): { row: number; column: numbe
   return { row: Number(digits) - 1, column: column - 1 }
 }
 
+/** The cells of one sheet as [`formulaCacheValue`] follows a value passed on through them */
+export function sourceCellReader(
+  read: (addresses: string[], sheetId: string) => Record<string, CellState>,
+  sheetId: string,
+): SourceCellReader {
+  return (address) => {
+    let cell: CellState | undefined
+    try {
+      cell = read([address], sheetId)[address]
+    } catch {
+      return undefined
+    }
+    return cell && { formula: cell.formula, value: modelCellValue(cell), isError: cell.isError }
+  }
+}
+
 /** true when the value a formula produced is an Excel error, not a literal */
 export function isErrorResult(value: unknown): value is string {
   return typeof value === 'string' && EXCEL_ERROR_LITERALS.has(value)
+}
+
+/// A reference on the formula's own sheet, as a formula passes on another cell's value
+const SAME_SHEET_REFERENCE = String.raw`\$?[A-Za-z]{1,3}\$?\d+`
+/// `=A1`, `=$B$4`, and the same inside `T()`, which passes text and errors on unchanged
+const PASSES_ON = new RegExp(
+  String.raw`^=\s*(?:(${SAME_SHEET_REFERENCE})|T\s*\(\s*(${SAME_SHEET_REFERENCE})\s*\))\s*$`,
+  'i',
+)
+/// `=Sheet2!B4`, `='My sheet'!B4`: a value passed on from a cell of another sheet
+const OTHER_SHEET_REFERENCE =
+  /^=\s*(?:T\s*\(\s*)?(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!\$?[A-Za-z]{1,3}\$?\d+\s*\)?\s*$/iu
+/// how many formulas passing a value on are followed back to the cell that holds it
+const PASSED_ON_DEPTH = 8
+
+/// A cell of the formula's own sheet, as the grid holds it: no formula is a constant
+export type SourceCellReader = (address: string) =>
+  | {
+      readonly formula?: string | undefined
+      readonly value: unknown
+      /// an error constant (`t="e"`), not text spelled like one
+      readonly isError?: boolean | undefined
+    }
+  | undefined
+
+/**
+ * The cache a save writes for a formula's live value. The grid's engine types any value spelled
+ * like an error as one, even text a formula only passes on (`="#N/A"`, `=A1` over a cell that
+ * holds the text), where Excel caches `t="str"`. So a value spelled like an error is cached as
+ * an error only when the formula cannot have produced it as text:
+ * - a formula that is nothing but that text is cached as text;
+ * - one that passes another cell of its sheet on (`=A1`, `=T(A1)`) takes the kind of that
+ *   cell: an error constant (`t="e"`, flagged on the grid cell) is an error, any other constant
+ *   is text, and a formula is followed back the same way;
+ * - one with a string literal, or a source that cannot be read, gets no cache (null) at all,
+ *   which the save's forced recalculation on open fills in;
+ * - a code the grid's engine never produces (`#FIELD!`, `#GETTING_DATA`) is a value passed on,
+ *   so only a reference that passes it on decides its kind; any other formula gets no cache.
+ */
+export function formulaCacheValue(
+  formula: string | undefined,
+  live: string | number | boolean,
+  source?: SourceCellReader,
+  depth = 0,
+): string | number | boolean | { error: string } | null {
+  // An error code the grid's engine has no type for (#FIELD!, #GETTING_DATA, ...) still reaches
+  // a formula as the string of an error constant it passes on
+  const engineError = isErrorResult(live)
+  if (!engineError && !(typeof live === 'string' && isOoxmlCellError(live))) return live
+  const text = formula?.trim() ?? ''
+  if (text.replace(/^=\s*/, '') === `"${live}"`) return live
+  const passes = PASSES_ON.exec(text)
+  if (passes) {
+    const address = (passes[1] ?? passes[2]!).replaceAll('$', '').toUpperCase()
+    const cell = depth < PASSED_ON_DEPTH ? source?.(address) : undefined
+    if (!cell || cell.value !== live) return null
+    if (cell.formula === undefined) return cell.isError === true ? { error: live } : live
+    return formulaCacheValue(cell.formula, live, source, depth + 1)
+  }
+  if (text.includes('"') || OTHER_SHEET_REFERENCE.test(text)) return null
+  // the engine never produces this code: the formula passed on a value it cannot tell apart
+  if (!engineError) return null
+  return { error: live }
 }

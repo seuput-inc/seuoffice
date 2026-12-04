@@ -24,6 +24,8 @@ import {
   LifecycleStages,
   type Nullable,
   RANGE_TYPE,
+  RedoCommand,
+  UndoCommand,
   VerticalAlign,
   WrapStrategy,
   type CustomData,
@@ -83,6 +85,7 @@ import type {
   WorkbookFormulaCellsResult,
   WorkbookNoteState,
   WorkbookRangeResult,
+  WorkbookRecalcResult,
   WorkbookRichRun,
   WorkbookVisualObject,
 } from '../shared/desktop-api'
@@ -120,10 +123,13 @@ import {
   computeFormulaClosure,
   keyColumn,
   keyRow,
-  recalcReadRanges,
+  recalcResumeFrom,
+  recalcWindowBatches,
+  recalcWindowStale,
   recalculableDefinedNames,
   usedDefinedNames,
   type ClosureSheetInput,
+  type RecalcFollow,
 } from './formula-closure'
 import { isPlainArithmeticFormula } from './formula-cached-fallback'
 import { degradeQuadraticFormulaCells } from './formula-cost'
@@ -187,6 +193,7 @@ import {
   type ActiveWorkbook,
   type LazyWorkbookState,
   type PinnedClosureCell,
+  type RecalcRefusal,
   type UniverRuntime,
   type UniverWorksheet,
   type WrapMeasureCoverage,
@@ -194,7 +201,10 @@ import {
 import type { SheetOutlineState } from './outline-model'
 import { externalLinkOverlayCell } from './external-link-values'
 import type { ExternalLinkCell } from '../shared/desktop-api'
+import { RECALC_DATE_1904, RECALC_TOO_LARGE, RECALC_UNREADABLE } from '../shared/recalc-limits'
 import { isManualCalculation } from './calc-options'
+import { whenGridTakesInput } from './grid-ready'
+import { fullRecalcApplied } from './full-recalc-applied'
 import { runFacesFor } from './cell-font-fallback'
 import { noteFormulaStreamChunk, requestFullRecalcAfterStream } from './formula-stream-hold'
 import { endLoadingNotice, showLoadingNotice } from './loading-notice'
@@ -1604,6 +1614,9 @@ export async function activateFormulaClosure(
     // session) and would otherwise display until the user edits something.
     queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
   }
+  // The closure recomputes in the grid's engine, which counts dates from 1900: a 1904 workbook
+  // keeps the file's values, as the sidecar engine refuses it for the same reason
+  if (state.file.date1904 === true) return giveUp()
 
   const inputs: ClosureSheetInput[] = []
   let indexedCount = 0
@@ -1622,7 +1635,7 @@ export async function activateFormulaClosure(
       }
       if (result.truncated) {
         recordCachedFormulaValues(state, sheet.id, result.cells)
-        if (truncatedIndexRetiresEngine(state)) state.recalc.engineOverBudget = true
+        if (truncatedIndexRetiresEngine(state)) retireRecalcEngine(state, 'appRecalcTooLarge')
         return giveUp()
       }
       if (result.indexingComplete) {
@@ -2673,6 +2686,45 @@ export function recalcOverBudgetAtOpen(
   return (fileBytes ?? 0) > RECALC_MAX_FILE_BYTES || gridCellCount > RECALC_MAX_GRID_CELLS
 }
 
+/// Why the open already rules out the engine for the session, or null when it may run: a 1904
+/// workbook at any size (the engine counts dates from 1900), then the size gate
+export function recalcRefusalAtOpen(
+  fileBytes: number | undefined,
+  gridCellCount: number,
+  date1904: boolean,
+): RecalcRefusal | null {
+  if (date1904) return 'appRecalcDate1904'
+  return recalcOverBudgetAtOpen(fileBytes, gridCellCount) ? 'appRecalcTooLarge' : null
+}
+
+/// Turns the recalc engine off for the session and keeps the first reason why, which the notice
+/// then states
+function retireRecalcEngine(state: LazyWorkbookState, refusal: RecalcRefusal): void {
+  state.recalc.engineOverBudget = true
+  state.recalc.refusal ??= refusal
+}
+
+/// Tells the person once a session why formulas are not recalculated, whether the open's size
+/// gate or a host refused
+function noticeRecalcRefusal(
+  state: LazyWorkbookState,
+  setMessage: (message: string) => void,
+): void {
+  const refusal = state.recalc.refusal
+  if (!refusal || state.recalc.refusalNoticed) return
+  state.recalc.refusalNoticed = true
+  setMessage(t(refusal))
+}
+
+/// The message for a recalculation the host refused for the session, or null for a failure
+/// worth another try
+export function recalcRefusal(message: string): RecalcRefusal | null {
+  if (message.includes(RECALC_DATE_1904)) return 'appRecalcDate1904'
+  if (message.includes(RECALC_TOO_LARGE)) return 'appRecalcTooLarge'
+  if (message.includes(RECALC_UNREADABLE)) return 'appRecalcUnreadable'
+  return null
+}
+
 /// IronCalc fallback: when closure mode gave up on a streamed workbook, the
 /// pending edits still recalculate — in the sidecar, against the on-disk
 /// file — and the formula cells' engine values overlay the viewport.
@@ -2685,7 +2737,10 @@ export function queueFormulaRecalc(
   if (!state || state.formulaMode || state.closure.status !== 'unavailable') return
   // minimal states (tests, partial teardown) may carry no recalc slot
   if (!state.recalc || state.recalc.failures >= RECALC_MAX_FAILURES) return
-  if (state.recalc.engineOverBudget) return
+  if (state.recalc.engineOverBudget) {
+    noticeRecalcRefusal(state, setMessage)
+    return
+  }
   // The engine loads the file from disk; session structural edits would
   // desync every coordinate — fail soft to cached values.
   if ([...state.editJournal.structuralOps.values()].some((ops) => ops.length > 0)) return
@@ -2695,6 +2750,65 @@ export function queueFormulaRecalc(
     if (lazyWorkbookRef.current !== state) return
     void runFormulaRecalc(runtime, lazyWorkbookRef, state, setMessage)
   }, RECALC_DEBOUNCE_MS)
+}
+
+/// At most one window-following run this often: each run reads thousands of sidecar cells
+const RECALC_FOLLOW_COOLDOWN_MS = 3000
+
+/// Partial recalc windows follow the user: once the grid loads cells the last run did not read,
+/// they would show raw (possibly poisoned or missing) file cache, so the sidecar recalc runs
+/// again for the new window. A run in flight, a pending debounce (re-queuing would RESET it and
+/// starve the open-time recalc while streaming keeps patching every ~250ms) and the cooldown
+/// after a run hold that back; the window is then kept pending and followed once they end.
+export function followRecalcWindow(
+  runtime: UniverRuntime,
+  lazyWorkbookRef: { current: LazyWorkbookState | null },
+  setMessage: (message: string) => void,
+  sheetId: string,
+  loaded: IRange,
+): void {
+  const state = lazyWorkbookRef.current
+  if (!state || state.formulaMode || state.closure.status !== 'unavailable') return
+  const recalc = state.recalc
+  // A run in flight (or about to start) follows its own window when it ends, whatever the last
+  // one read: a window the grid came back to may match that one and still be left unread, so it
+  // is checked against the run's window once the run ends
+  if (recalc.running || recalc.timer !== null) {
+    recalc.windowPending = sheetId
+    return
+  }
+  const follow = recalc.follow.get(sheetId)
+  if (follow && !recalcWindowStale(follow, loaded)) return
+  const wait = recalc.lastRunAt + RECALC_FOLLOW_COOLDOWN_MS - Date.now()
+  if (wait > 0) {
+    recalc.windowPending = sheetId
+    if (recalc.windowTimer === null) {
+      recalc.windowTimer = setTimeout(() => {
+        recalc.windowTimer = null
+        if (lazyWorkbookRef.current === state) {
+          followPendingRecalcWindow(runtime, lazyWorkbookRef, setMessage)
+        }
+      }, wait)
+    }
+    return
+  }
+  recalc.windowPending = null
+  queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
+}
+
+/// Follows the window a run, a debounce or the cooldown held back, once: the pending mark is
+/// cleared first, so only a window the grid loads again marks it anew
+export function followPendingRecalcWindow(
+  runtime: UniverRuntime,
+  lazyWorkbookRef: { current: LazyWorkbookState | null },
+  setMessage: (message: string) => void,
+): void {
+  const state = lazyWorkbookRef.current
+  const sheetId = state?.recalc.windowPending
+  if (!state || !sheetId) return
+  state.recalc.windowPending = null
+  const loaded = state.loadedRanges.get(sheetId)
+  if (loaded) followRecalcWindow(runtime, lazyWorkbookRef, setMessage, sheetId, loaded)
 }
 
 /// A truncated formula index (>100k formulas on one sheet) normally retires
@@ -2710,24 +2824,59 @@ export function truncatedIndexRetiresEngine(state: {
   return false
 }
 
-/// Formula-cell keys for one sheet, fetched once. A truncated list (>100k
-/// formulas) caches as empty — unknown coverage would recalc the wrong set;
-/// an incomplete index returns null so the next edit retries.
-async function recalcFormulaCellKeys(
+/// The listed part of each truncated formula index, per session
+const truncatedIndexKeys = new WeakMap<
+  LazyWorkbookState['recalc'],
+  Map<string, ReadonlySet<number>>
+>()
+
+/// `listed` and the formula cells the grid has loaded on the sheet
+function withLoadedFormulaCells(
+  state: LazyWorkbookState,
+  sheetId: string,
+  listed: ReadonlySet<number>,
+): ReadonlySet<number> {
+  const keys = new Set(listed)
+  for (const key of state.formulaText.get(sheetId)?.keys() ?? []) {
+    const [row, column] = key.split(':').map(Number)
+    if (row !== undefined && column !== undefined) keys.add(cellKey(row, column))
+  }
+  return keys
+}
+
+/// Formula-cell keys for one sheet, fetched once; an incomplete index returns
+/// null so the next edit retries. A truncated list (>100k formulas) is not
+/// cached: on a sheet whose formulas carry no cached value the recalculation
+/// is the only source of values, so each run takes the listed cells and the
+/// formula cells the grid has loaded so far (the viewport and what was
+/// scrolled through), which grow as the person scrolls.
+export async function recalcFormulaCellKeys(
   state: LazyWorkbookState,
   sheetId: string,
 ): Promise<ReadonlySet<number> | null> {
   const cached = state.recalc.formulaCells.get(sheetId)
   if (cached) return cached
+  const listed = truncatedIndexKeys.get(state.recalc)?.get(sheetId)
+  if (listed) return withLoadedFormulaCells(state, sheetId, listed)
   const result = await window.desktopApi.readWorkbookFormulas({
     sessionId: state.file.sessionId,
     sheetId,
   })
   if (result.truncated) {
-    state.recalc.formulaCells.set(sheetId, new Set())
     recordCachedFormulaValues(state, sheetId, result.cells)
-    if (truncatedIndexRetiresEngine(state)) state.recalc.engineOverBudget = true
-    return null
+    if (truncatedIndexRetiresEngine(state)) {
+      retireRecalcEngine(state, 'appRecalcTooLarge')
+      return null
+    }
+    const keys = new Set<number>()
+    for (const cell of result.cells) keys.add(cellKey(cell.row, cell.column))
+    let bySheet = truncatedIndexKeys.get(state.recalc)
+    if (!bySheet) {
+      bySheet = new Map()
+      truncatedIndexKeys.set(state.recalc, bySheet)
+    }
+    bySheet.set(sheetId, keys)
+    return withLoadedFormulaCells(state, sheetId, keys)
   }
   if (!result.indexingComplete) return null
   storeFormulaText(state, sheetId, result.cells)
@@ -2750,6 +2899,14 @@ function storeSharedFormulaGroups(
   const lookup = new SharedFormulaLookup(groups)
   state.sharedFormulaGroups.set(sheetId, lookup)
   return lookup
+}
+
+/// Forgets where a run past the request cap stopped: no run reads on from it
+function dropRecalcResume(state: LazyWorkbookState, sheetId: string): void {
+  const follow = state.recalc.follow.get(sheetId)
+  if (!follow?.resume) return
+  const { resume: _dropped, ...rest } = follow
+  state.recalc.follow.set(sheetId, rest)
 }
 
 /// Keep the formula text around for the formula bar — the closure may
@@ -2788,6 +2945,43 @@ function storeFormulaText(
   }
 }
 
+/// The overlay value of one recalculated cell: the raw number or boolean when the engine typed
+/// the result as one (a save writes t="b" for a boolean, and the grid shows TRUE/FALSE), its
+/// formatted text otherwise
+export function overlayCellFromRecalc(
+  cell: WorkbookRecalcResult['cells'][number],
+): PinnedClosureCell {
+  return {
+    v: cell.boolean ?? cell.number ?? cell.formatted,
+    ...(cell.isError ? { isError: true } : {}),
+  }
+}
+
+type RecalcEdit = { sheetId: string; row: number; column: number; input: string }
+
+/// The session's cell edits as the engine takes them, or null when it cannot take them: more
+/// than a run sends, or a sheet added this session
+function recalcEdits(state: LazyWorkbookState): RecalcEdit[] | null {
+  const edits: RecalcEdit[] = []
+  for (const [editSheetId, entries] of state.editJournal.cells) {
+    if (isSheetRemoved(state.editJournal, editSheetId)) continue
+    // A sheet added this session has no file part; formulas may reference
+    // it, so the file-backed engine cannot represent this workbook.
+    if (state.editJournal.sheets.added.has(editSheetId)) return null
+    for (const entry of entries.values()) {
+      if (!entry.hasValue && !entry.formula) continue
+      if (edits.length >= RECALC_MAX_EDITS) return null
+      edits.push({
+        sheetId: editSheetId,
+        row: entry.row,
+        column: entry.column,
+        input: toRecalcUserInput(entry),
+      })
+    }
+  }
+  return edits
+}
+
 async function runFormulaRecalc(
   runtime: UniverRuntime,
   lazyWorkbookRef: { current: LazyWorkbookState | null },
@@ -2799,51 +2993,91 @@ async function runFormulaRecalc(
   if (!workbook || !worksheet) return
   const sheetId = worksheet.getSheetId()
   if (state.editJournal.sheets.added.has(sheetId)) return
-  const edits: { sheetId: string; row: number; column: number; input: string }[] = []
-  for (const [editSheetId, entries] of state.editJournal.cells) {
-    if (isSheetRemoved(state.editJournal, editSheetId)) continue
-    // A sheet added this session has no file part; formulas may reference
-    // it, so the file-backed engine cannot represent this workbook.
-    if (state.editJournal.sheets.added.has(editSheetId)) return
-    for (const entry of entries.values()) {
-      if (!entry.hasValue && !entry.formula) continue
-      if (edits.length >= RECALC_MAX_EDITS) return
-      edits.push({
-        sheetId: editSheetId,
-        row: entry.row,
-        column: entry.column,
-        input: toRecalcUserInput(entry),
-      })
-    }
-  }
+  const edits = recalcEdits(state)
+  if (!edits) return
   const generation = ++state.recalc.generation
   state.recalc.running = true
   state.recalc.lastRunAt = Date.now()
   try {
     const keys = await recalcFormulaCellKeys(state, sheetId)
     if (lazyWorkbookRef.current !== state) return
+    // the index this run read may have turned the engine off for the session
+    if (state.recalc.engineOverBudget) {
+      if (isActiveSheet(runtime, sheetId)) noticeRecalcRefusal(state, setMessage)
+      return
+    }
     if (!keys || keys.size === 0) {
       // nothing to recalculate on this sheet: mark it followed so the
       // finished-run chain below doesn't loop on it forever
       if (keys) state.recalc.follow.set(sheetId, { anchorRow: 0, complete: true })
       return
     }
-    const viewportStartRow = state.loadedRanges.get(sheetId)?.startRow ?? 0
-    const reads = recalcReadRanges(keys, viewportStartRow, RECALC_READ_BUDGET)
-    if (reads.length === 0) {
-      state.recalc.follow.set(sheetId, { anchorRow: viewportStartRow, complete: true })
+    const loadedWindow = state.loadedRanges.get(sheetId)
+    const viewportStartRow = loadedWindow?.startRow ?? 0
+    // A run over the window the last one read in part, with the same edits, reads on from where
+    // that one stopped and adds to what it found. The key is JSON: a value holding a tab or a
+    // newline cannot make two edit lists read the same.
+    const editsKey = JSON.stringify(edits)
+    const previous = state.recalc.follow.get(sheetId)
+    const from = recalcResumeFrom(previous, loadedWindow, editsKey)
+    // the cells the runs over this window so far kept the cache for: one reading on stays as
+    // incomplete as they were
+    const carried = from > 0 ? (previous?.resume?.unsupported ?? 0) : 0
+    const {
+      batches,
+      complete: windowComplete,
+      windowRead,
+      readThrough,
+      unread,
+    } = recalcWindowBatches(keys, loadedWindow, RECALC_READ_BUDGET, undefined, from)
+    // A window read in part stays stale and the next run reads on; one where no request fits
+    // more of it is given up, its rest keeping the file's cached values
+    const stalled = loadedWindow !== undefined && !windowRead && readThrough === from
+    const followAfter = (unsupported: number): RecalcFollow => ({
+      anchorRow: viewportStartRow,
+      complete: windowComplete,
+      ...(loadedWindow && (windowRead || stalled) ? { window: { ...loadedWindow } } : {}),
+      ...(loadedWindow && !windowRead && !stalled
+        ? {
+            windowUnread: true as const,
+            resume: { window: { ...loadedWindow }, readThrough, edits: editsKey, unsupported },
+          }
+        : {}),
+    })
+    if (stalled && isActiveSheet(runtime, sheetId)) {
+      setMessage(t('appRecalcWindowTooLarge', { count: unread }))
+    }
+    if (batches.length === 0) {
+      state.recalc.follow.set(sheetId, followAfter(carried))
       return
     }
-    const windowComplete = reads.length === closureFetchRanges(keys).length
-    const result = await window.desktopApi.recalcWorkbook({
-      sessionId: state.file.sessionId,
-      edits,
-      reads: reads.map((range) => ({ sheetId, range })),
-    })
-    // A newer run superseded this one while the sidecar was evaluating.
-    if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
-    const overlay = new Map<string, PinnedClosureCell>()
-    let unsupported = 0
+    // One request at a time: the engine keeps the workbook it imported for the first, so the
+    // rest only read
+    const result: { cells: WorkbookRecalcResult['cells'] } = { cells: [] }
+    for (const batch of batches) {
+      const answer = await window.desktopApi.recalcWorkbook({
+        sessionId: state.file.sessionId,
+        edits,
+        reads: batch.map((range) => ({ sheetId, range })),
+      })
+      // A newer run superseded this one while the sidecar was evaluating.
+      if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
+      // An edit came in while the sidecar was evaluating: what this run found and the overlay it
+      // carries from the run before are of edits the grid no longer has, and put on the grid
+      // they would cover the new input. Nothing of it stands; the run the edit asked for reads
+      // the window from the start.
+      const current = recalcEdits(state)
+      if (current === null || JSON.stringify(current) !== editsKey) {
+        dropRecalcResume(state, sheetId)
+        if (state.recalc.timer === null) queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
+        return
+      }
+      result.cells.push(...answer.cells)
+    }
+    const overlay = new Map<string, PinnedClosureCell>(
+      from > 0 ? state.recalc.overlay.get(sheetId) : undefined,
+    )
+    let unsupported = carried
     const journalCells = state.editJournal.cells.get(sheetId)
     const formulaTextBySheet = state.formulaText.get(sheetId)
     const sharedBySheet = state.sharedFormulaGroups.get(sheetId)
@@ -2861,21 +3095,16 @@ async function runFormulaRecalc(
         unsupported += 1
         continue
       }
-      candidates.push({
-        key,
-        cell: {
-          v: cell.number ?? cell.formatted,
-          ...(cell.isError ? { isError: true } : {}),
-        },
-        cached,
-      })
+      candidates.push({ key, cell: overlayCellFromRecalc(cell), cached })
     }
     // A run that had to keep any cache evaluated an incomplete model: an
     // unsupported precedent is #NAME? inside the engine, and a dependent
     // that wraps it (IFERROR(x,0)) comes back as a clean wrong value no
     // per-cell check can flag. Before any session edit the file's cached
     // results are Excel's own, so a differing value over a usable cache is
-    // noise from the gap, not news — the cache stays.
+    // noise from the gap, not news — the cache stays. A run reading on
+    // where one past the request cap stopped counts the cells that run
+    // kept: the engine's model has the same gap.
     const incompleteRun = unsupported > 0
     for (const candidate of candidates) {
       if (
@@ -2889,9 +3118,10 @@ async function runFormulaRecalc(
       overlay.set(candidate.key, candidate.cell)
     }
     if (incompleteRun) state.recalc.incompleteRuns.add(sheetId)
-    else state.recalc.incompleteRuns.delete(sheetId)
+    else if (from === 0) state.recalc.incompleteRuns.delete(sheetId)
     state.recalc.overlay.set(sheetId, overlay)
-    state.recalc.follow.set(sheetId, { anchorRow: viewportStartRow, complete: windowComplete })
+    const follow = followAfter(unsupported)
+    state.recalc.follow.set(sheetId, follow)
     const loaded = state.loadedRanges.get(sheetId)
     if (loaded && overlay.size > 0) {
       journalSuppression.active = true
@@ -2904,7 +3134,9 @@ async function runFormulaRecalc(
       }
     }
     state.recalc.failures = 0
-    if (isActiveSheet(runtime, sheetId)) {
+    // the rest of a window read in part, once this run ends
+    if (follow.resume) state.recalc.windowPending = sheetId
+    if (isActiveSheet(runtime, sheetId) && !stalled) {
       setMessage(
         unsupported > 0
           ? t('appRecalcPartial', { count: unsupported })
@@ -2919,6 +3151,14 @@ async function runFormulaRecalc(
     // failures toward the kill switch. "Busy" is not a failure — another
     // recalculation holds the worker and this one simply retries later.
     if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
+    // A host that cannot evaluate this workbook refuses every run: cached values stand for the
+    // session, as after a truncated formula index, and the person is told why.
+    const refusal = error instanceof Error ? recalcRefusal(error.message) : null
+    if (refusal) {
+      retireRecalcEngine(state, refusal)
+      if (isActiveSheet(runtime, sheetId)) noticeRecalcRefusal(state, setMessage)
+      return
+    }
     const busy = error instanceof Error && error.message.includes('busy with another recalculation')
     if (!busy) state.recalc.failures += 1
     // The in-flight import that rejected this run may itself be superseded
@@ -2933,6 +3173,10 @@ async function runFormulaRecalc(
   } finally {
     if (state.recalc.generation === generation) {
       state.recalc.running = false
+      // a window the grid loaded while this run was in flight
+      if (lazyWorkbookRef.current === state) {
+        followPendingRecalcWindow(runtime, lazyWorkbookRef, setMessage)
+      }
       // A sheet switched to while this run was in flight got its first-follow
       // queue attempt swallowed by the running/cooldown guards, and nothing
       // rechecks a fully loaded viewport — chain one run for it. STRICTLY a
@@ -3459,25 +3703,7 @@ async function loadRange(
         )
         if (!state.flags.preloadRunning) state.loadedRanges.set(sheetId, availableRange)
         patchedRange = availableRange
-        // Partial recalc windows follow the user: far outside the anchored
-        // window the grid would show raw (possibly poisoned) file cache —
-        // re-run the sidecar recalc around the new viewport (r141 reopen).
-        const recalc = state.recalc
-        const follow = recalc.follow.get(sheetId)
-        if (
-          !state.formulaMode &&
-          state.closure.status === 'unavailable' &&
-          !recalc.running &&
-          // a pending debounce counts as in flight: re-queuing would RESET
-          // the timer and starve the open-time recalc while streaming keeps
-          // patching every ~250ms
-          recalc.timer === null &&
-          Date.now() - recalc.lastRunAt > 3000 &&
-          (!follow ||
-            (!follow.complete && Math.abs(availableRange.startRow - follow.anchorRow) > 200))
-        ) {
-          queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
-        }
+        followRecalcWindow(runtime, lazyWorkbookRef, setMessage, sheetId, availableRange)
       }
     }
     const result = mapped.raw
@@ -4447,7 +4673,9 @@ function applyPinnedOverlay(
             ? cachedFormulaCellData(cell.f, cell.v)
             : typeof cell.v === 'string' && cell.v !== ''
               ? { v: cell.v, t: CellValueType.STRING }
-              : { v: cell.v ?? null },
+              : typeof cell.v === 'boolean'
+                ? { v: cell.v, t: CellValueType.BOOLEAN }
+                : { v: cell.v ?? null },
         ],
       ])
   }
@@ -4476,7 +4704,11 @@ export function applyJournalOverlay(
           startRow + rowOffset,
           startColumn + columnOffset,
         )
-        return result.found ? { v: result.value } : {}
+        if (!result.found) return {}
+        const custom = customWithoutErrorFlag(
+          worksheet.getSheet().getCellRaw(startRow + rowOffset, startColumn + columnOffset)?.custom,
+        )
+        return custom === undefined ? { v: result.value } : { v: result.value, custom }
       }),
     )
     worksheet.getRange(startRow, startColumn, rows, columns).setValues(matrix)
@@ -4495,6 +4727,11 @@ export function applyJournalOverlay(
       } else if (typeof entry.value === 'string' && entry.value.includes('\n')) {
         cellRange.setValues([[{ p: toRichTextDocument(entry.value, [], baseFont()) }]])
       } else cellRange.setValues([[{ v: entry.value }]])
+      // the file's error constant under the edit is gone: the edit is a value of its own
+      const custom = customWithoutErrorFlag(
+        worksheet.getSheet().getCellRaw(entry.row, entry.column)?.custom,
+      )
+      if (custom !== undefined) cellRange.setValues([[{ custom } as ICellData]])
     }
     // The set-range-values mutation merges style patches, so re-applying the
     // delta over the just-installed original reproduces the edited look.
@@ -5434,7 +5671,14 @@ export function patchWorksheetRangeInner(
               },
             }
           : {}),
-        ...installCustom(shrinks && typeof displayValue === 'number', effectiveStyle),
+        // A formula installed without its formula (cache mode, or a cache kept in formula
+        // mode such as an array master's) holds its cached error as a constant: a formula
+        // passing it on caches that error too.
+        ...installCustom(
+          shrinks && typeof displayValue === 'number',
+          effectiveStyle,
+          cell.isError === true && !(useFormulas && cell.formula && !keepsCache),
+        ),
       }
       // Only cells with their own xf override row/col defaults.
       if (effectiveStyle && rowColStyleKeys?.size) {
@@ -6332,9 +6576,24 @@ async function preloadEntireWorkbookInner(
   }
   if (lazyWorkbookRef.current === state) {
     state.flags.preloadComplete = true
-    if (state.formulaMode && !isManualCalculation(runtime)) requestFullRecalcAfterStream()
-    // a read-only open (the web viewer) is told the workbook is in, not that it can be edited
-    setMessage(t(state.file.readOnly ? 'appFullyLoadedReadOnly' : 'appFullyLoaded'))
+    // the forced cycle starts a hold period after the request, so the wait subscribes in time
+    const requested =
+      state.formulaMode && !isManualCalculation(runtime) && requestFullRecalcAfterStream()
+    const recalculated = requested
+      ? fullRecalcApplied(
+          runtime.univerAPI.getFormula(),
+          () => lazyWorkbookRef.current === state,
+          () => void requestFullRecalcAfterStream(),
+        )
+      : Promise.resolve(true)
+    // The person is told the workbook is in once a click selects the cell under it and the
+    // open's full recalculation has filled the formula cells: told earlier, the first click was
+    // lost, the typing after it overwrote A1, and the formula columns still showed blank.
+    void Promise.all([whenGridTakesInput(runtime), recalculated]).then(([readiness, applied]) => {
+      if (lazyWorkbookRef.current !== state || readiness !== 'rendered' || !applied) return
+      // a read-only open (the web viewer) is told the workbook is in, not that it can be edited
+      setMessage(t(state.file.readOnly ? 'appFullyLoadedReadOnly' : 'appFullyLoaded'))
+    })
   }
 }
 
@@ -7948,13 +8207,100 @@ function applyDxfFormat(
   return styled
 }
 
+/// ICellData.custom flag of an error constant (`t="e"`): Univer holds it as the same string as
+/// text spelled like the error, and a formula passing it on caches an error, not that text
+export const CELL_ERROR_KEY = 'xlsxError'
+
+/// The custom a cell keeps once something other than its error constant is written over it, or
+/// undefined when it has no error flag to drop. Univer replaces `custom` only when a write names
+/// it, so a value written without one would keep the flag of the error it replaced.
+export function customWithoutErrorFlag(
+  custom: ICellData['custom'] | null | undefined,
+): Record<string, unknown> | null | undefined {
+  if (custom?.[CELL_ERROR_KEY] !== true) return undefined
+  const { [CELL_ERROR_KEY]: _dropped, ...rest } = custom
+  return Object.keys(rest).length > 0 ? rest : null
+}
+
+/// Drops the error flag of every cell a set-range-values payload writes content over: a typed
+/// value (forced text included), a paste, a clear, an AI write. The person's writes are values
+/// of their own, which the save writes as they are, never as the file's error constant. The
+/// flag goes both from the cell's current custom and from a custom the write carries (Univer's
+/// editor copies the cell's custom into the value it writes); the rest of either custom stays.
+/// Each such cell gets a new data object, and its row a new map: one value object may stand for
+/// many cells of a range, each with custom of its own, and is never changed in place.
+/// A value object that stands for many cells (Ctrl+Enter fills the selection with the value of
+/// the cell it edits) carries one cell's custom: each cell keeps its own instead, its lock and
+/// the rest, without the error flag.
+export function clearReplacedErrorConstants(
+  current: (row: number, column: number) => ICellData | null | undefined,
+  cellValue: unknown,
+): void {
+  if (typeof cellValue !== 'object' || cellValue === null) return
+  const rows = cellValue as Record<string, unknown>
+  const seen = new Set<object>()
+  const shared = new Set<object>()
+  for (const rowValue of Object.values(rows)) {
+    if (typeof rowValue !== 'object' || rowValue === null) continue
+    for (const cell of Object.values(rowValue as Record<string, unknown>)) {
+      if (typeof cell !== 'object' || cell === null) continue
+      if (seen.has(cell)) shared.add(cell)
+      else seen.add(cell)
+    }
+  }
+  for (const [rowKey, rowValue] of Object.entries(rows)) {
+    if (typeof rowValue !== 'object' || rowValue === null) continue
+    let row: Record<string, unknown> | undefined
+    for (const [columnKey, cell] of Object.entries(rowValue as Record<string, unknown>)) {
+      if (typeof cell !== 'object' || cell === null) continue
+      const data = cell as ICellData
+      if (!('v' in data || 'p' in data || 'f' in data || 'si' in data)) continue
+      const own = current(Number(rowKey), Number(columnKey))?.custom
+      let custom: Record<string, unknown> | null | undefined
+      if (shared.has(cell) && typeof data.custom === 'object' && data.custom !== null) {
+        custom = customWithoutErrorFlag(own) ?? own ?? null
+      } else {
+        custom = customWithoutErrorFlag(data.custom !== undefined ? data.custom : own)
+        if (custom === undefined) continue
+      }
+      row ??= { ...(rowValue as Record<string, unknown>) }
+      row[columnKey] = { ...data, custom: custom as ICellData['custom'] }
+    }
+    if (row) rows[rowKey] = row
+  }
+}
+
+/// The command service's hook before a set-range-values mutation runs: drops the error flag of
+/// the cells the write replaces (clearReplacedErrorConstants). An undo or a redo puts cells back
+/// as they were, the flag of a constant it restores included, so it is left alone: Univer names
+/// the command that ran a mutation in its `trigger`.
+export function clearErrorConstantsBeforeWrite(
+  sheetOf: (
+    subUnitId: string,
+  ) => { getCellRaw(row: number, column: number): Nullable<ICellData> } | null | undefined,
+  params: unknown,
+): void {
+  const payload = params as
+    { subUnitId?: string; cellValue?: unknown; trigger?: string } | undefined
+  if (payload?.subUnitId === undefined) return
+  if (payload.trigger === UndoCommand.id || payload.trigger === RedoCommand.id) return
+  const sheet = sheetOf(payload.subUnitId)
+  if (!sheet) return
+  clearReplacedErrorConstants(
+    (row, column) => sheet.getCellRaw(row, column) ?? undefined,
+    payload.cellValue,
+  )
+}
+
 function installCustom(
   shrink: boolean,
   style: WorkbookCellStyle | undefined,
+  errorConstant = false,
 ): { custom?: Record<string, boolean> } {
   const custom = {
     ...(shrink ? { [SHRINK_TO_FIT_KEY]: true } : {}),
     ...protectionCustom(style).custom,
+    ...(errorConstant ? { [CELL_ERROR_KEY]: true } : {}),
   }
   return Object.keys(custom).length > 0 ? { custom } : {}
 }
@@ -8398,6 +8744,7 @@ export function lazyCellReader(worksheet: UniverWorksheet): (address: string) =>
     // and error values like #REF!/#DIV/0!; drift checks compare only formula
     // text for formula cells, see planStillMatches)
     if (formula) return { value, formula, rawValue }
+    if (rawCell?.custom?.[CELL_ERROR_KEY] === true) return { value, rawValue, isError: true }
     return { value, rawValue }
   }
 }

@@ -31,6 +31,103 @@ describe('formulaTargetsFromOps', () => {
 describe('verifiedFormulaValues', () => {
   beforeEach(() => clearVerifiedFormulaValues())
 
+  // The grid's engine types any value spelled like an error as one, so text a formula passes
+  // on would be cached t="e" where Excel caches t="str"
+  it("keeps a formula's text result that spells an error as text", () => {
+    rememberFormulaValue('s1', 'A1', { formula: '="#N/A"' })
+    rememberFormulaValue('s1', 'A2', { formula: '=Sheet2!B4' })
+    rememberFormulaValue('s1', 'A3', { formula: '=IF(B1>0,"#VALUE!",1)' })
+    rememberFormulaValue('s1', 'A4', { formula: '=NA()' })
+    const read = reader({
+      s1: {
+        A1: { value: '#N/A', formula: '="#N/A"' },
+        A2: { value: '#N/A', formula: '=Sheet2!B4' },
+        A3: { value: '#VALUE!', formula: '=IF(B1>0,"#VALUE!",1)' },
+        A4: { value: '#N/A', formula: '=NA()' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 0, value: '#N/A' },
+      { sheetId: 's1', row: 3, column: 0, value: { error: '#N/A' } },
+    ])
+  })
+
+  // `=A1` and `=T(A1)` over a cell that holds the text "#N/A" pass that text on: Excel caches
+  // it t="str", and an error cache would turn a label into an error for every reader
+  it('keeps text a formula passes on from another cell as text', () => {
+    rememberFormulaValue('s1', 'B1', { formula: '=T(A1)' })
+    rememberFormulaValue('s1', 'B2', { formula: '=A1' })
+    rememberFormulaValue('s1', 'B3', { formula: '=$B$2' })
+    rememberFormulaValue('s1', 'B4', { formula: '=A4' })
+    rememberFormulaValue('s1', 'B5', { formula: '=t( A9 )' })
+    const read = reader({
+      s1: {
+        A1: { value: '#N/A' },
+        A4: { value: '#N/A', formula: '=NA()' },
+        B1: { value: '#N/A', formula: '=T(A1)' },
+        B2: { value: '#N/A', formula: '=A1' },
+        B3: { value: '#N/A', formula: '=$B$2' },
+        B4: { value: '#N/A', formula: '=A4' },
+        B5: { value: '#N/A', formula: '=t( A9 )' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 1, value: '#N/A' },
+      { sheetId: 's1', row: 1, column: 1, value: '#N/A' },
+      // through a formula that itself passes the text on
+      { sheetId: 's1', row: 2, column: 1, value: '#N/A' },
+      // the source is the error itself, so the error passes on
+      { sheetId: 's1', row: 3, column: 1, value: { error: '#N/A' } },
+      // B5's source (A9) is not in the grid: no cache, the forced recalculation fills it
+    ])
+  })
+
+  // An error constant (t="e") reads as the same "#N/A" as text; passed on, it stays an error,
+  // as Excel caches it, never text
+  it('keeps an error a formula passes on from an error constant as an error', () => {
+    rememberFormulaValue('s1', 'B1', { formula: '=T(A1)' })
+    rememberFormulaValue('s1', 'B2', { formula: '=A1' })
+    rememberFormulaValue('s1', 'B3', { formula: '=B2' })
+    const read = reader({
+      s1: {
+        A1: { value: '#N/A', isError: true },
+        B1: { value: '#N/A', formula: '=T(A1)' },
+        B2: { value: '#N/A', formula: '=A1' },
+        B3: { value: '#N/A', formula: '=B2' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 1, value: { error: '#N/A' } },
+      { sheetId: 's1', row: 1, column: 1, value: { error: '#N/A' } },
+      { sheetId: 's1', row: 2, column: 1, value: { error: '#N/A' } },
+    ])
+  })
+
+  // Excel's data-type and dynamic-array codes the grid's engine has no type for reach a formula
+  // only as the string of the cell it passes on
+  it('caches an error code the engine has no type for by the kind of the cell passing it on', () => {
+    rememberFormulaValue('s1', 'B1', { formula: '=A1' })
+    rememberFormulaValue('s1', 'B2', { formula: '=T(A2)' })
+    rememberFormulaValue('s1', 'B3', { formula: '=A3' })
+    rememberFormulaValue('s1', 'B4', { formula: '=IF(TRUE,A1)' })
+    const read = reader({
+      s1: {
+        A1: { value: '#FIELD!', isError: true },
+        A2: { value: '#GETTING_DATA', isError: true },
+        A3: { value: '#BLOCKED!' },
+        B1: { value: '#FIELD!', formula: '=A1' },
+        B2: { value: '#GETTING_DATA', formula: '=T(A2)' },
+        B3: { value: '#BLOCKED!', formula: '=A3' },
+        B4: { value: '#FIELD!', formula: '=IF(TRUE,A1)' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 1, value: { error: '#FIELD!' } },
+      { sheetId: 's1', row: 1, column: 1, value: { error: '#GETTING_DATA' } },
+      { sheetId: 's1', row: 2, column: 1, value: '#BLOCKED!' },
+    ])
+  })
+
   it('writes the live value, not the one observed when the batch settled', () => {
     rememberFormulaValue('s1', 'B1', { formula: '=A1*2' })
     const read = reader({ s1: { B1: { value: 14, formula: '=A1*2' } } })

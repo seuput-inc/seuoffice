@@ -1039,12 +1039,20 @@ fn reads_check_the_request_and_the_session() {
         ("sessionId", string(session.clone())),
         (
             "edits",
-            IpcValue::Array(vec![obj([
-                ("sheetId", string("s1")),
-                ("row", num(0.0)),
-                ("column", num(0.0)),
-                ("input", string("=1+1")),
-            ])]),
+            IpcValue::Array(vec![
+                obj([
+                    ("sheetId", string("s1")),
+                    ("row", num(0.0)),
+                    ("column", num(0.0)),
+                    ("input", string("=1+1")),
+                ]),
+                obj([
+                    ("sheetId", string("s1")),
+                    ("row", num(1.0)),
+                    ("column", num(0.0)),
+                    ("input", string("=FALSE")),
+                ]),
+            ]),
         ),
         ("reads", IpcValue::Array(vec![])),
     ]);
@@ -1054,6 +1062,9 @@ fn reads_check_the_request_and_the_session() {
     };
     assert_eq!(text(&cells[0], "sheetId"), "s1");
     assert_eq!(field(&cells[0], "isFormula"), &IpcValue::Bool(true));
+    // a FALSE result stays a boolean on its way to the grid and the save
+    assert_eq!(field(&cells[1], "boolean"), &IpcValue::Bool(false));
+    assert_eq!(field(&cells[0], "boolean"), &IpcValue::Undefined);
 }
 
 #[test]

@@ -16,6 +16,7 @@ import type {
 } from '../shared/desktop-api'
 import type { createUniver } from './create-univer'
 import type { EditJournal } from './edit-journal'
+import type { RecalcFollow } from './formula-closure'
 import type { SharedFormulaLookup } from './shared-formula-index'
 import type { SheetOutlineState } from './outline-model'
 import { netAxisDelta } from './view-transform'
@@ -189,6 +190,12 @@ export interface LazyWorkbookState {
     /// so the engine fallback is off for the session — cached values stand
     /// (unless the file has none: see truncatedIndexRetiresEngine)
     engineOverBudget: boolean
+    /// why the engine is off for the session, when the person should be told:
+    /// set by the open's size gate or by a host that refused a run (null after
+    /// a truncated index, whose cached values stand without a word)
+    refusal: RecalcRefusal | null
+    /// whether the refusal was shown; it is shown once a session
+    refusalNoticed: boolean
     readonly formulaCells: Map<string, ReadonlySet<number>>
     readonly overlay: Map<string, Map<string, PinnedClosureCell>>
     /// Sheets whose latest engine run had to keep at least one cached value
@@ -205,13 +212,21 @@ export interface LazyWorkbookState {
     /// window re-anchors when the user scrolls far from it. Written only
     /// after the sidecar run succeeds — early writes latched stale flags on
     /// failure.
-    readonly follow: Map<string, { anchorRow: number; complete: boolean }>
+    readonly follow: Map<string, RecalcFollow>
     /// re-anchor throttle: no new run while one is in flight, and at most
     /// one every few seconds — each run reads thousands of sidecar cells
     running: boolean
     lastRunAt: number
+    /// the sheet whose loaded window a run in flight, a pending debounce or the cooldown held
+    /// back: followed once they end, so the window is not left on raw file cache
+    windowPending: string | null
+    /// the timer that follows `windowPending` when the cooldown ends
+    windowTimer: ReturnType<typeof setTimeout> | null
   }
 }
+
+/// The notice for a recalculation refused for the session
+export type RecalcRefusal = 'appRecalcTooLarge' | 'appRecalcUnreadable' | 'appRecalcDate1904'
 
 export interface PinnedClosureCell {
   readonly f?: string

@@ -1708,6 +1708,7 @@ fn write_table(
                         array_ref: None,
                         style_index: None,
                         rich: None,
+                        is_error: false,
                     });
                 }
             }

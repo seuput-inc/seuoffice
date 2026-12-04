@@ -173,6 +173,11 @@ import {
   diagramPictureExtOfName,
 } from '@seuoffice/file-parse'
 import { familyInfoFor } from '@seuoffice/font-metrics'
+import {
+  recalcErrorForRenderer,
+  recalcResultForRenderer,
+  resolveRecalcRequest,
+} from './workbook-recalc-resolve'
 import { resolveWorkbookSave } from './workbook-save-resolve'
 import {
   promoteFileAtomically,
@@ -208,7 +213,6 @@ import {
   workbookFindCellsRequestSchema,
   workbookFindCellsResultSchema,
   workbookRecalcRequestSchema,
-  workbookRecalcResultSchema,
   workbookPickSelectionSchema,
   externalLinksRequestSchema,
   externalLinksResultSchema,
@@ -2819,27 +2823,6 @@ export function registerSheetsIpc(): void {
     return workbookRowOutlineResultSchema.parse(result)
   })
 
-  // IronCalc recalculation: sheet ids resolve through the session's file
-  // sheet names, so the renderer never sees paths and sheets added this
-  // session (no file part) fail closed before reaching the engine.
-  const sidecarRecalcResultSchema = z
-    .object({
-      cells: z.array(
-        z
-          .object({
-            sheet: z.string(),
-            row: z.number().int().nonnegative(),
-            column: z.number().int().nonnegative(),
-            formatted: z.string(),
-            number: z.number().optional(),
-            isError: z.boolean().optional(),
-            isFormula: z.boolean(),
-          })
-          .strict(),
-      ),
-      cached: z.boolean().optional(),
-    })
-    .strict()
   // The external-links handlers are session-bound like the other workbook
   // handlers: the renderer names a session, never a filesystem path, and main
   // resolves the path the session was opened from.
@@ -2973,52 +2956,26 @@ export function registerSheetsIpc(): void {
       }
     })()
   })
+  // IronCalc recalculation: sheet ids resolve through the session's file
+  // sheet names, so the renderer never sees paths and sheets added this
+  // session (no file part) fail closed before reaching the engine.
   ipcMain.handle(IPC_CHANNELS.recalcWorkbook, async (event, input: unknown) => {
     const entry = sessionFor(event)
     const request = workbookRecalcRequestSchema.parse(input)
     const session = entry.sessions.get(request.sessionId)
     if (!session) throw new Error('Unknown workbook session.')
-    const fileSheetName = (sheetId: string): string => {
-      const name = session.sheetNames.get(sheetId)
-      if (name === undefined) throw new Error(`Unknown sheet for recalculation: ${sheetId}`)
-      return name
-    }
-    const result = sidecarRecalcResultSchema.parse(
-      await entry.client.recalcCells({
+    const answer = await entry.client
+      .recalcCells({
         // The snapshot, not the live path: recalculated values are painted on
         // the session's grid (and saved into its formula cells), so they must
         // come from the session's own bytes even if the file changed on disk.
         path: session.snapshotPath,
-        edits: request.edits.map((edit) => ({
-          sheet: fileSheetName(edit.sheetId),
-          row: edit.row,
-          column: edit.column,
-          input: edit.input,
-        })),
-        reads: request.reads.map((read) => ({
-          sheet: fileSheetName(read.sheetId),
-          range: read.range,
-        })),
-      }),
-    )
-    const idsByName = new Map([...session.sheetNames].map(([id, name]) => [name, id]))
-    return workbookRecalcResultSchema.parse({
-      cells: result.cells.flatMap((cell) => {
-        const sheetId = idsByName.get(cell.sheet)
-        if (sheetId === undefined) return []
-        return [
-          {
-            sheetId,
-            row: cell.row,
-            column: cell.column,
-            formatted: cell.formatted,
-            ...(cell.number === undefined ? {} : { number: cell.number }),
-            ...(cell.isError ? { isError: true } : {}),
-            isFormula: cell.isFormula,
-          },
-        ]
-      }),
-    })
+        ...resolveRecalcRequest(session.sheetNames, request),
+      })
+      .catch((error: unknown) => {
+        throw recalcErrorForRenderer(error)
+      })
+    return recalcResultForRenderer(session.sheetNames, answer)
   })
 
   ipcMain.handle(IPC_CHANNELS.readWorkbookMedia, async (event, input: unknown) => {

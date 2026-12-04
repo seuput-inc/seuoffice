@@ -41,7 +41,8 @@ import type { SheetRedactionState } from '@seuoffice/xlsx-gateway/gateway/xlsx-r
 type WorkbookSlicerSaveState = NonNullable<WorkbookSaveRequest['slicerState']>
 import type { ExternalLinkOps } from '../shared/desktop-api'
 import { formatAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
-import { isErrorResult, verifiedFormulaValues } from './formula-values'
+import { isOoxmlCellError } from '@seuoffice/xlsx-gateway/domain/cell-errors'
+import { formulaCacheValue, sourceCellReader, verifiedFormulaValues } from './formula-values'
 import { COORDINATE_SHIFTING_OPS } from './formula-cached-fallback'
 import { t } from './i18n/locale'
 import { abortStagedEditsTransfer, stageEditsForSave, type StagedEdits } from './save-edits-staging'
@@ -156,13 +157,21 @@ function formulaValueEntry(
   key: string,
   cell: PinnedClosureCell,
 ): RecalculatedFormulaValue | null {
-  // #ERROR! is IronCalc's own failure, never a value Excel would cache.
+  // #ERROR! is IronCalc's own failure, never a value Excel would cache, nor is any error the
+  // file format has no code for (#CIRC!): the file keeps its own cached result.
   if (cell.v === undefined || cell.v === '#ERROR!') return null
+  if (cell.isError && typeof cell.v === 'string' && !isOoxmlCellError(cell.v)) return null
   if (state.editJournal.cells.get(sheetId)?.get(key)?.formula !== undefined) return null
   const [row, column] = key.split(':').map(Number)
   if (row === undefined || column === undefined) return null
   const value = cell.isError && typeof cell.v === 'string' ? { error: cell.v } : cell.v
   return { sheetId, row, column, value }
+}
+
+/// The engines in the grid and the sidecar count dates from 1900: in a 1904 workbook every date
+/// they compute is 1462 days off, so a save keeps the file's own caches
+function engineValuesFitFile(state: LazyWorkbookState): boolean {
+  return state.file?.date1904 !== true
 }
 
 /**
@@ -173,6 +182,7 @@ function formulaValueEntry(
  */
 function externalLinkFormulaValues(state: LazyWorkbookState): RecalculatedFormulaValue[] {
   const values: RecalculatedFormulaValue[] = []
+  if (!engineValuesFitFile(state)) return values
   for (const [sheetId, cells] of state.recalc?.externalOverlay ?? []) {
     if (isSheetRemoved(state.editJournal, sheetId)) continue
     for (const [key, cell] of cells) {
@@ -189,6 +199,7 @@ export function externalLinkFormulaValueCount(state: LazyWorkbookState): number 
 }
 
 export function recalculatedFormulaValues(state: LazyWorkbookState): RecalculatedFormulaValue[] {
+  if (!engineValuesFitFile(state)) return []
   // keyed sheet|row:column so an external-link value overrides an engine value
   // for the same cell: the panel's sidecar computation is the fresh one
   const values = new Map<string, RecalculatedFormulaValue>()
@@ -321,6 +332,7 @@ export function liveFormulaCacheValues(
   state: LazyWorkbookState,
   read: (addresses: string[], sheetId: string) => Record<string, CellState>,
 ): RecalculatedFormulaValue[] {
+  if (!engineValuesFitFile(state)) return []
   const journalCells = new Map<string, Set<string>>()
   const journalFormulaCells = new Map<string, string[]>()
   // Once content changed anywhere, a computed blank or error over the file's
@@ -412,12 +424,9 @@ export function liveFormulaCacheValues(
         const formulaText = formulaTextOf(state, sheetId, entry)
         if (recalcResultKeepsCache(formatted, formulaText, entry.cache, hasEdits)) continue
       }
-      values.push({
-        sheetId,
-        row: entry.row,
-        column: entry.column,
-        value: isErrorResult(live) ? { error: live } : live,
-      })
+      const value = formulaCacheValue(cell.formula, live, sourceCellReader(read, sheetId))
+      if (value === null) continue
+      values.push({ sheetId, row: entry.row, column: entry.column, value })
     }
   }
   return values
@@ -584,7 +593,8 @@ export async function handleSave(
   // Journaled formulas an MCP batch saw settle (see formula-values.ts) were left
   // out of the overlay above because it could be stale; their values are read
   // live here.
-  const journaledValues = ctx.readCells ? verifiedFormulaValues(ctx.readCells) : []
+  const journaledValues =
+    ctx.readCells && engineValuesFitFile(state) ? verifiedFormulaValues(ctx.readCells) : []
   // The session's remaining formula cells, also read live at save time: a
   // formula typed into the grid reaches the journal without a value (the
   // engine's fromFormula results are dropped on purpose), and a dependent

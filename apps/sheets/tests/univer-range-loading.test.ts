@@ -440,7 +440,10 @@ describe('ensureLazyRangeLoaded', () => {
     const written: Array<{ row: number; column: number; data: unknown }> = []
     const capturingWorksheet = {
       getSheetId: () => 'sheet-1',
-      getSheet: () => ({ getRowManager: () => ({ getRow: () => undefined }) }),
+      getSheet: () => ({
+        getRowManager: () => ({ getRow: () => undefined }),
+        getCellRaw: () => undefined,
+      }),
       getRange: (row: number, column: number) => ({
         setValues: (values: unknown[][]) => written.push({ row, column, data: values[0]?.[0] }),
         clearContent: () => written.push({ row, column, data: null }),

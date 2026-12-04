@@ -69,6 +69,14 @@ describe('load decisions', () => {
     ).toBe(false)
   })
 
+  // The grid's engine counts dates from 1900: in formula mode it would recompute every date of
+  // a 1904 workbook 1462 days off (=DATE(2024,1,1) shows 45292 where the file has 43830)
+  it('a 1904 workbook of any size opens on its cached values', () => {
+    const small = workbookCellCounts([{ rowCount: 10, columnCount: 5, storedCellCount: 20 }])
+    expect(opensInFormulaMode(small)).toBe(true)
+    expect(opensInFormulaMode(small, true)).toBe(false)
+  })
+
   it('a few stored cells in a wide box open in formula mode', () => {
     const counts = workbookCellCounts([
       { rowCount: 1_000, columnCount: 1_000, storedCellCount: FORMULA_MODE_MAX_CELLS },

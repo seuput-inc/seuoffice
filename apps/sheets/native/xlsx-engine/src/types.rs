@@ -486,6 +486,10 @@ pub struct CellRecord {
     pub style_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rich: Option<Vec<RichRun>>,
+    /// `t="e"`: the value is an error, not text spelled like one; both read as
+    /// the same string
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

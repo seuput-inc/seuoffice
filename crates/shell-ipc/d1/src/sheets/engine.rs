@@ -69,6 +69,8 @@ pub struct RecalcCell {
     pub column: f64,
     pub formatted: String,
     pub number: Option<f64>,
+    /// a TRUE/FALSE result; the cache for one is `t="b"`, not its text
+    pub boolean: Option<bool>,
     pub is_error: bool,
     pub is_formula: bool,
 }

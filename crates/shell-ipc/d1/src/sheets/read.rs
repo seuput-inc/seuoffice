@@ -272,6 +272,9 @@ pub fn recalc(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcE
         if let Some(number) = cell.number {
             entries.push(("number".to_owned(), num(number)));
         }
+        if let Some(boolean) = cell.boolean {
+            entries.push(("boolean".to_owned(), IpcValue::Bool(boolean)));
+        }
         if cell.is_error {
             entries.push(("isError".to_owned(), IpcValue::Bool(true)));
         }

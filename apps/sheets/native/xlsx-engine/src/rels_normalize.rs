@@ -38,7 +38,14 @@ const RELATIONSHIPS_NAMESPACE: &str =
 /// Imports the workbook at `path` into an IronCalc model, repairing absolute
 /// relationship targets first when the package uses them.
 pub(crate) fn load_model(path: &Path) -> Result<Model<'static>, SidecarError> {
-    let Some(normalized) = normalized_package(path)? else {
+    // A package the repair cannot read fails the same way on every try: as
+    // much a refusal as the importer's own rejection. Only a failed read of
+    // the file itself may pass on a later try.
+    let normalized = normalized_package(path).map_err(|error| match error {
+        SidecarError::Workbook(message) => import_error(message),
+        other => other,
+    })?;
+    let Some(normalized) = normalized else {
         let path_text = path.to_str().ok_or_else(|| {
             SidecarError::InvalidRequest("Workbook path is not valid UTF-8.".into())
         })?;
@@ -52,8 +59,10 @@ pub(crate) fn load_model(path: &Path) -> Result<Model<'static>, SidecarError> {
     Model::from_workbook(workbook, "en").map_err(import_error)
 }
 
+/// The importer reads the same bytes the same way every time: a model it
+/// rejects is a refusal, not a run that may succeed on the next try.
 fn import_error(error: impl std::fmt::Display) -> SidecarError {
-    SidecarError::Workbook(format!("Formula engine import failed: {error}"))
+    SidecarError::Refused(format!("Formula engine import failed: {error}"))
 }
 
 /// One relationship part of the package.

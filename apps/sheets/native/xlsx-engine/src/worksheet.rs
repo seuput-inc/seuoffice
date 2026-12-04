@@ -1471,6 +1471,7 @@ impl CellBuilder {
             Some(format!("={}", strip_future_function_markers(&self.formula)))
         };
         let mut rich = None;
+        let is_error = !picture && self.cell_type.as_deref() == Some("e");
         let value = match self.cell_type.as_deref() {
             // Resolved pictures replace cached text/errors and the renderer's
             // unsupported DISPIMG formula; the source XML remains untouched.
@@ -1529,6 +1530,7 @@ impl CellBuilder {
         // A <c> without s= uses cellXfs[0] (the Normal xf), which may differ
         // from the renderer's built-in default font.
         let style_index = Some(self.style_index.unwrap_or(0));
+        let is_error = is_error && value.is_some();
         Ok(Some(CellRecord {
             row: self.row,
             column: self.column,
@@ -1541,6 +1543,7 @@ impl CellBuilder {
             formula,
             style_index,
             rich,
+            is_error,
         }))
     }
 }

@@ -1563,7 +1563,8 @@ function parseCellRecord(cell: unknown): WorkbookRangeResult['cells'][number] {
     (cell.formula !== undefined && typeof cell.formula !== 'string') ||
     (cell.arrayRef !== undefined &&
       (typeof cell.arrayRef !== 'string' || cell.arrayRef.length > 64)) ||
-    (cell.styleIndex !== undefined && !isNonnegativeInteger(cell.styleIndex))
+    (cell.styleIndex !== undefined && !isNonnegativeInteger(cell.styleIndex)) ||
+    (cell.isError !== undefined && cell.isError !== true)
   ) {
     throw new Error('Invalid workbook cell response.')
   }
@@ -1576,6 +1577,7 @@ function parseCellRecord(cell: unknown): WorkbookRangeResult['cells'][number] {
     ...(cell.arrayRef === undefined ? {} : { arrayRef: cell.arrayRef }),
     ...(cell.styleIndex === undefined ? {} : { styleIndex: cell.styleIndex }),
     ...(rich === undefined ? {} : { rich }),
+    ...(cell.isError === true ? { isError: true as const } : {}),
   }
 }
 

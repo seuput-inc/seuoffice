@@ -1,14 +1,18 @@
 import {
   workbookFileSchema,
+  workbookFormulaCellsResultSchema,
   workbookMediaResultSchema,
   workbookRangeResultSchema,
   workbookRedactionsResultSchema,
+  type WorkbookFormulaCellsRequest,
+  type WorkbookFormulaCellsResult,
   type WorkbookMediaRequest,
   type WorkbookMediaResult,
   type WorkbookRangeRequest,
   type WorkbookRangeResult,
   type WorkbookRedactionsResult,
 } from '../shared/desktop-api'
+import type { ResolvedRecalcRequest } from '../main/workbook-recalc-resolve'
 import type { ResolvedWorkbookSave } from '../main/workbook-save-resolve'
 import type { WorkerReply, WorkerRequest, WorkerSaveResult } from './xlsx-worker'
 
@@ -94,6 +98,25 @@ export class WasmSidecarClient {
       range: request.range,
     })
     return workbookRangeResultSchema.parse(result)
+  }
+
+  /** One sheet's formula cells; `indexingComplete` stays false until the sheet is indexed */
+  async readFormulaCells(
+    request: WorkbookFormulaCellsRequest,
+  ): Promise<WorkbookFormulaCellsResult> {
+    const result = await this.send('read_formula_cells', {
+      sessionId: request.sessionId,
+      sheetId: request.sheetId,
+    })
+    return workbookFormulaCellsResultSchema.parse(result)
+  }
+
+  /**
+   * Evaluates /work/<name> with the edits and answers the read ranges, as the desktop sidecar's
+   * recalc_cells does; the answer still names sheets by their file names
+   */
+  async recalc(name: string, request: ResolvedRecalcRequest): Promise<unknown> {
+    return this.send('recalc_cells', { path: `/work/${name}`, ...request })
   }
 
   /** The bytes of one picture of the open workbook, by the id its visual, cell or note carries */

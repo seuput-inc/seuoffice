@@ -109,6 +109,20 @@ describe('applying the report into a save request', () => {
     expect(externalLinkFormulaValueCount(state)).toBe(1)
   })
 
+  it('an engine-only error never goes to the save', () => {
+    const state = emptyState()
+    state.recalc.overlay.set(
+      'sheet-1',
+      new Map([
+        ['0:0', { v: '#CIRC!', isError: true }],
+        ['0:1', { v: '#N/A', isError: true }],
+      ]),
+    )
+    expect(recalculatedFormulaValues(state)).toEqual([
+      { sheetId: 'sheet-1', row: 0, column: 1, value: { error: '#N/A' } },
+    ])
+  })
+
   it('an incomplete engine run does not release the external-link values', () => {
     const state = emptyState()
     // the engine's sheet is suspect: its own overlay must not be saved…

@@ -1,15 +1,22 @@
 import { describe, expect, it } from 'vitest'
 
+import { workbookRecalcRequestSchema } from '../src/shared/desktop-api'
+
 import {
   cellKey,
   closureFetchRanges,
   computeFormulaClosure,
   containsUnresolvedNames,
   parseFormulaReferences,
+  RECALC_MAX_READS,
   recalcReadRanges,
+  recalcResumeFrom,
+  recalcWindowBatches,
+  recalcWindowStale,
   recalculableDefinedNames,
   shiftPinnedCells,
   usedDefinedNames,
+  type ClosureRange,
   type ClosureSheetInput,
 } from '../src/renderer/formula-closure'
 import {
@@ -363,5 +370,205 @@ describe('recalcReadRanges', () => {
     expect(recalcReadRanges(keys, 0, 20_000)).toEqual([
       { startRow: 2, endRow: 3, startColumn: 1, endColumn: 2 },
     ])
+  })
+})
+
+describe('recalcWindowBatches', () => {
+  // A 101-row sheet with a formula in each of 1000 columns, its index cut at 100k formulas: a
+  // full-width band of 18 rows used up the whole budget, so rows 19-101 never got a value
+  const keys = new Set<number>()
+  for (let row = 0; row <= 100; row += 1) {
+    for (let column = 0; column < 1000; column += 1) keys.add(cellKey(row, column))
+  }
+  const window = { startRow: 0, endRow: 100, startColumn: 0, endColumn: 40 }
+
+  const cellsRead = (batches: ClosureRange[][]): Set<number> => {
+    const read = new Set<number>()
+    for (const range of batches.flat()) {
+      for (let row = range.startRow; row <= range.endRow; row += 1) {
+        for (let column = range.startColumn; column <= range.endColumn; column += 1) {
+          read.add(cellKey(row, column))
+        }
+      }
+    }
+    return read
+  }
+  const area = (ranges: ClosureRange[]) =>
+    ranges.reduce(
+      (total, range) =>
+        total + (range.endRow - range.startRow + 1) * (range.endColumn - range.startColumn + 1),
+      0,
+    )
+  /// each batch is one recalc request the bridge takes
+  const expectRequests = (batches: ClosureRange[][]) => {
+    for (const batch of batches) {
+      expect(area(batch)).toBeLessThanOrEqual(20_000)
+      const request = workbookRecalcRequestSchema.safeParse({
+        sessionId: '00000000-0000-4000-8000-000000000000',
+        edits: [],
+        reads: batch.map((range) => ({ sheetId: 'sheet-1', range })),
+      })
+      expect(request.success, JSON.stringify(request.error?.issues[0])).toBe(true)
+    }
+  }
+
+  it('reads every formula cell of the window the grid has loaded', () => {
+    const { batches, complete, windowRead } = recalcWindowBatches(keys, window, 20_000)
+    const read = cellsRead(batches)
+    for (let row = 0; row <= 100; row += 1) {
+      for (let column = 0; column <= 40; column += 1) {
+        expect(read.has(cellKey(row, column)), `row ${row} column ${column}`).toBe(true)
+      }
+    }
+    expect(windowRead).toBe(true)
+    // the columns off screen are still to read
+    expect(complete).toBe(false)
+  })
+
+  it('runs again only once the grid loads past the window it read', () => {
+    const follow = { anchorRow: 0, complete: false, window }
+    expect(recalcWindowStale(follow, { ...window, endRow: 60 })).toBe(false)
+    expect(recalcWindowStale(follow, { ...window, startColumn: 30, endColumn: 70 })).toBe(true)
+    expect(recalcWindowStale(follow, { ...window, startRow: 50, endRow: 150 })).toBe(true)
+    expect(recalcWindowStale({ ...follow, complete: true }, { ...window, endColumn: 900 })).toBe(
+      false,
+    )
+  })
+
+  // A 300x100 window holds 30,000 formula cells, past one request's 20,000: its second band did
+  // not fit, yet the window counted as read, so its last 120 rows never got a value
+  it('reads a window past one request in as many requests as it takes', () => {
+    const dense = new Set<number>()
+    for (let row = 0; row < 1000; row += 1) {
+      for (let column = 0; column < 100; column += 1) dense.add(cellKey(row, column))
+    }
+    const big = { startRow: 0, endRow: 299, startColumn: 0, endColumn: 99 }
+    const { batches, windowRead } = recalcWindowBatches(dense, big, 20_000)
+    expect(batches.length).toBeGreaterThan(1)
+    expectRequests(batches)
+    const read = cellsRead(batches)
+    for (let row = 0; row <= 299; row += 1) {
+      for (let column = 0; column <= 99; column += 1) {
+        expect(read.has(cellKey(row, column)), `row ${row} column ${column}`).toBe(true)
+      }
+    }
+    expect(windowRead).toBe(true)
+  })
+
+  // The bridge takes 200 ranges a request: a window of scattered formulas reads in requests of
+  // at most that many, its own bands first
+  it('asks for no more ranges than one recalc request carries', () => {
+    const scattered = new Set<number>()
+    for (let row = 0; row < 700 * 40; row += 40) scattered.add(cellKey(row, 0))
+    const tall = { startRow: 0, endRow: 450 * 40, startColumn: 0, endColumn: 40 }
+    const { batches, complete, windowRead } = recalcWindowBatches(scattered, tall, 20_000)
+    expectRequests(batches)
+    expect(batches.map((batch) => batch.length)).toEqual([RECALC_MAX_READS, RECALC_MAX_READS, 200])
+    // the window's own 451 bands come first, the nearest ones outside fill the last request
+    const ranges = batches.flat()
+    expect(ranges.slice(0, 451).every((range) => range.startRow <= tall.endRow)).toBe(true)
+    expect(ranges.slice(451).every((range) => range.startRow > tall.endRow)).toBe(true)
+    expect(windowRead).toBe(true)
+    expect(complete).toBe(false)
+  })
+
+  // A fully loaded 4,000-row sheet with 17 formulas a row spread over 161 columns: 68,000
+  // formulas in 37 bands, one request each. Sixteen requests left 21 bands unread, and the window
+  // still counted as read, so the grid never asked for them again
+  it('reads a window past sixteen requests whole', () => {
+    const spread = new Set<number>()
+    for (let row = 0; row < 4000; row += 1) {
+      for (let column = 0; column <= 160; column += 10) spread.add(cellKey(row, column))
+    }
+    expect(spread.size).toBe(68_000)
+    const loaded = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const { batches, complete, windowRead } = recalcWindowBatches(spread, loaded, 20_000)
+    expect(batches.length).toBeGreaterThan(16)
+    expectRequests(batches)
+    const read = cellsRead(batches)
+    expect([...spread].filter((key) => !read.has(key))).toEqual([])
+    expect(windowRead).toBe(true)
+    expect(complete).toBe(true)
+  })
+
+  it('never counts a window read in part as read', () => {
+    const spread = new Set<number>()
+    for (let row = 0; row < 4000; row += 1) {
+      for (let column = 0; column <= 160; column += 10) spread.add(cellKey(row, column))
+    }
+    const loaded = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const { batches, windowRead } = recalcWindowBatches(spread, loaded, 20_000, 16)
+    expect(batches).toHaveLength(16)
+    expect(windowRead).toBe(false)
+    const follow = { anchorRow: 0, complete: false, windowUnread: true as const }
+    expect(recalcWindowStale(follow, loaded)).toBe(true)
+  })
+
+  // Past the cap, every run asked for the same first sixteen requests again and the 37,740
+  // formulas past them never got a value: a run now reads on from where the last one stopped
+  it('reads on from where a run past the cap stopped, asking for nothing twice', () => {
+    const spread = new Set<number>()
+    for (let row = 0; row < 4000; row += 1) {
+      for (let column = 0; column <= 160; column += 10) spread.add(cellKey(row, column))
+    }
+    const loaded = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const asked = new Set<string>()
+    const read = new Set<number>()
+    let from = 0
+    let runs = 0
+    for (;;) {
+      const run = recalcWindowBatches(spread, loaded, 20_000, 16, from)
+      runs += 1
+      expectRequests(run.batches)
+      for (const range of run.batches.flat()) {
+        const key = JSON.stringify(range)
+        expect(asked.has(key), key).toBe(false)
+        asked.add(key)
+      }
+      for (const key of cellsRead(run.batches)) read.add(key)
+      if (run.windowRead) {
+        expect(run.unread).toBe(0)
+        break
+      }
+      expect(run.readThrough).toBeGreaterThan(from)
+      expect(run.unread).toBeGreaterThan(0)
+      from = run.readThrough
+    }
+    expect(runs).toBe(3)
+    expect([...spread].filter((key) => !read.has(key))).toEqual([])
+  })
+
+  it('reads on only over the same window with the same edits', () => {
+    const window = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const follow = {
+      anchorRow: 0,
+      complete: false,
+      windowUnread: true as const,
+      resume: { window, readThrough: 16, edits: 'A1', unsupported: 0 },
+    }
+    expect(recalcResumeFrom(follow, window, 'A1')).toBe(16)
+    expect(recalcResumeFrom(follow, { ...window }, 'A1')).toBe(16)
+    expect(recalcResumeFrom(follow, window, 'A1 B2')).toBe(0)
+    expect(recalcResumeFrom(follow, { ...window, endRow: 4000 }, 'A1')).toBe(0)
+    expect(recalcResumeFrom({ anchorRow: 0, complete: false }, window, 'A1')).toBe(0)
+  })
+
+  // No request fits a band of the window: the run reads none of it and says how much it left
+  it('reads nothing more of a window no request can take, and counts what it left', () => {
+    const wide = new Set<number>()
+    for (let column = 0; column < 300; column += 1) wide.add(cellKey(0, column))
+    const loaded = { startRow: 0, endRow: 0, startColumn: 0, endColumn: 299 }
+    const { batches, windowRead, readThrough, unread } = recalcWindowBatches(wide, loaded, 100)
+    expect(batches).toEqual([])
+    expect(windowRead).toBe(false)
+    expect(readThrough).toBe(0)
+    expect(unread).toBe(300)
+  })
+
+  it('reads the whole sheet when it fits', () => {
+    const small = new Set([cellKey(2, 1), cellKey(80, 2)])
+    const { batches, complete } = recalcWindowBatches(small, window, 20_000)
+    expect(batches).toHaveLength(1)
+    expect(complete).toBe(true)
   })
 })

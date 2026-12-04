@@ -889,6 +889,31 @@ pub(super) fn mark_spill_anchors<'a>(
     Ok(output)
 }
 
+/// The error codes a cell may cache as `t="e"`: the ECMA-376 set and the ones
+/// Excel writes since dynamic arrays and data types. Excel reports a file
+/// whose cached error is any other text (IronCalc's #CIRC!, #ERROR!,
+/// #N/IMPL!) as corrupt. The same list as packages/xlsx-gateway
+/// cell-errors.ts.
+const OOXML_CELL_ERRORS: [&str; 17] = [
+    "#NULL!",
+    "#DIV/0!",
+    "#VALUE!",
+    "#REF!",
+    "#NAME?",
+    "#NUM!",
+    "#N/A",
+    "#GETTING_DATA",
+    "#SPILL!",
+    "#CALC!",
+    "#FIELD!",
+    "#BLOCKED!",
+    "#CONNECT!",
+    "#BUSY!",
+    "#UNKNOWN!",
+    "#PYTHON!",
+    "#EXTERNAL!",
+];
+
 pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<String, String> {
     let mut values = std::collections::HashMap::new();
     for cell in cells {
@@ -961,18 +986,18 @@ pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<
                 }
                 Value::String(value) if value.is_empty() => ("", String::new()),
                 Value::String(value) => (" t=\"str\"", format!("<v>{}</v>", cell_text(value))),
-                Value::Object(_) => (
-                    " t=\"e\"",
-                    format!(
-                        "<v>{}</v>",
-                        cell_text(
-                            value
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .ok_or("Invalid formula error value.")?
-                        )
-                    ),
-                ),
+                Value::Object(_) => {
+                    let error = value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .ok_or("Invalid formula error value.")?;
+                    // An error the file format has no code for keeps the
+                    // formula's own cache
+                    if !OOXML_CELL_ERRORS.contains(&error) {
+                        continue;
+                    }
+                    (" t=\"e\"", format!("<v>{}</v>", cell_text(error)))
+                }
                 _ => return Err("Invalid formula cache value.".into()),
             };
             let opening = cell
@@ -1142,5 +1167,28 @@ mod tests {
         .unwrap();
         assert!(output.contains("<c r=\"A1\" s=\"3\"><f>1+1</f><v>2</v></c>"));
         assert!(output.contains("<c r=\"B1\"><v>7</v></c>"));
+    }
+    #[test]
+    fn cache_refresh_writes_only_errors_the_file_format_has() {
+        let xml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>1/0</f><v>1</v></c><c r=\"B1\"><f>B1</f><v>2</v></c><c r=\"C1\"><f>X1</f><v>3</v></c><c r=\"D1\"><f>\"#N/A\"</f><v>4</v></c></row></sheetData></worksheet>";
+        let output = patch_cached_formula_values(
+            xml,
+            &[
+                json!({"row":0,"column":0,"value":{"error":"#DIV/0!"}}),
+                json!({"row":0,"column":1,"value":{"error":"#CIRC!"}}),
+                json!({"row":0,"column":2,"value":{"error":"#SPILL!"}}),
+                json!({"row":0,"column":3,"value":"#N/A"}),
+            ],
+        )
+        .unwrap();
+        assert!(output.contains("<c r=\"A1\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>"));
+        // an error only the formula engine has keeps the formula's own cache
+        assert!(
+            output.contains("<c r=\"B1\"><f>B1</f><v>2</v></c>"),
+            "{output}"
+        );
+        assert!(output.contains("<c r=\"C1\" t=\"e\"><f>X1</f><v>#SPILL!</v></c>"));
+        // text that spells an error stays text
+        assert!(output.contains("<c r=\"D1\" t=\"str\"><f>\"#N/A\"</f><v>#N/A</v></c>"));
     }
 }

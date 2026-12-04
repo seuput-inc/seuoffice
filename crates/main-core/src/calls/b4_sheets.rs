@@ -781,8 +781,8 @@ fn outcome_value(outcome: &Settled) -> Value {
             map.insert("ok".into(), value.clone());
         }
         Ok(None) => {}
-        Err(message) => {
-            map.insert("err".into(), Value::from(message.as_str()));
+        Err(failure) => {
+            map.insert("err".into(), Value::from(failure.message.as_str()));
         }
     }
     Value::Object(map)
@@ -855,7 +855,7 @@ fn client_call(args: &[Value], cx: &mut Context) -> Answer {
                         labels.push((request_id, label));
                     }
                     Submitted::Rejected(message) => {
-                        outcomes.push((label, outcome_value(&Err(message))));
+                        outcomes.push((label, outcome_value(&Err(message.into()))));
                     }
                 }
                 Value::Null

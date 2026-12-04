@@ -7,7 +7,9 @@ import { afterAll, describe, expect, it } from 'vitest'
 import JSZip from 'jszip'
 import { z } from 'zod'
 
+import { recalcErrorForRenderer } from '../src/main/workbook-recalc-resolve'
 import { XlsxSidecarClient } from '../src/main/xlsx-sidecar-client'
+import { RECALC_UNREADABLE } from '../src/shared/recalc-limits'
 
 const recalcResultSchema = z
   .object({
@@ -355,6 +357,35 @@ describe('sidecar IronCalc recalculation channel', () => {
       expect(result.cells).toEqual([
         expect.objectContaining({ row: 3, column: 1, formatted: 'Data', isFormula: true }),
       ])
+    } finally {
+      client.stop()
+    }
+  })
+
+  // A relationship to a part the package lacks fails the repair before the import, the same way
+  // on every try: the host is told it is refused for good, and the renderer why
+  it('refuses for good a package the import cannot repair', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'xlsx-recalc-test-'))
+    cleanups.push(directory)
+    const zip = await JSZip.loadAsync(await buildRecalcFixture())
+    const rels = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+    zip.file(
+      'xl/_rels/workbook.xml.rels',
+      rels.replace(
+        '</Relationships>',
+        '<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="/xl/missing.xml"/></Relationships>',
+      ),
+    )
+    const path = join(directory, 'dangling.xlsx')
+    await writeFile(path, await zip.generateAsync({ type: 'nodebuffer' }))
+    const reads = [
+      { sheet: 'Data', range: { startRow: 0, endRow: 2, startColumn: 0, endColumn: 0 } },
+    ]
+    const client = new XlsxSidecarClient(sidecarBinaryPath())
+    try {
+      const error = await client.recalcCells({ path, edits: [], reads }).catch((e: unknown) => e)
+      expect(error).toMatchObject({ code: 'recalc_refused' })
+      expect((recalcErrorForRenderer(error) as Error).message).toBe(RECALC_UNREADABLE)
     } finally {
       client.stop()
     }

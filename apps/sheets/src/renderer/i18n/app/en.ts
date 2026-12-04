@@ -663,6 +663,14 @@ export const en = {
   appRecalcPartial:
     'Formulas recalculated from your edits — {count} kept cached values (functions the fallback engine lacks).',
   appRecalcDone: 'Formulas recalculated from your edits ({count} cells, engine fallback).',
+  appRecalcWindowTooLarge:
+    'Formulas recalculated from your edits — {count} formulas on screen kept cached values: the view is too large to read whole.',
+  appRecalcUnreadable:
+    'The formulas of this workbook cannot be calculated here: formula cells show the values saved in the file.',
+  appRecalcDate1904:
+    'This workbook counts dates from 1904, which the formula engine here does not: formula cells show the values saved in the file.',
+  appRecalcTooLarge:
+    'This workbook is too large to calculate formulas here: formula cells show the values saved in the file.',
   appIndexing: 'Indexing {name}: {rows} rows ready.',
   appStreamingRows: 'Streaming {name}: {rows} rows available.',
   appLoadRangeFailed: 'Unable to load the visible range.',
@@ -1464,6 +1472,19 @@ export const en = {
   appCtxFilterByFill: "Filter by Selected Cell's Color",
   appCtxFilterByFont: "Filter by Selected Cell's Font Color",
   appCtxClearFilter: 'Clear Filter',
+  appCtxInsertRowsAbovePrefix: 'Insert',
+  appCtxInsertRowsAboveSuffix: 'rows above',
+  appCtxInsertRowsBelowPrefix: 'Insert',
+  appCtxInsertRowsBelowSuffix: 'rows below',
+  appCtxInsertColsLeftPrefix: 'Insert',
+  appCtxInsertColsLeftSuffix: 'columns left',
+  appCtxInsertColsRightPrefix: 'Insert',
+  appCtxInsertColsRightSuffix: 'columns right',
+  appClipboardDeniedTitle: 'Clipboard access denied',
+  appClipboardDeniedBody:
+    'The browser did not allow access to the clipboard. Use Ctrl+C, Ctrl+X and Ctrl+V (⌘ on a Mac) instead, or allow clipboard access in the site settings.',
+  appRibbonScrollLeft: 'Show the tools on the left',
+  appRibbonScrollRight: 'Show more tools on the right',
   appCtxNumberFormat: 'Number Format',
   appCtxMoreNumberFormats: 'More Number Formats…',
   appCtxFormatCells: 'Format Cells…',

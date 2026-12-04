@@ -13,7 +13,11 @@ const SHEET = 'Data'
 
 /** The fixture's D2 is `=SUM(A1:A2)` with a cached value. */
 async function saveWithFormulaValues(
-  cells: { row: number; column: number; value: string | number | boolean | null }[],
+  cells: {
+    row: number
+    column: number
+    value: string | number | boolean | null | { error: string }
+  }[],
 ) {
   const mutation = await applyCellEditsToXlsx(
     await buildStructureFixture(),
@@ -52,6 +56,33 @@ describe('formula cached values', () => {
     expect(cell).toContain('t="str"')
     expect(cell).toContain('<v>N/A &amp; more</v>')
     expect(cell).toContain('<f>')
+  })
+
+  it('a boolean result gets t="b" with 1/0', async () => {
+    const xml = await saveWithFormulaValues([{ row: 1, column: 3, value: true }])
+    const cell = /<c[^>]*r="D2"[^>]*>[\s\S]*?<\/c>/.exec(xml)?.[0] ?? ''
+    expect(cell).toContain('t="b"')
+    expect(cell).toContain('<v>1</v>')
+    expect(cell).toContain('<f>')
+  })
+
+  it('an Excel error result gets t="e"', async () => {
+    const xml = await saveWithFormulaValues([{ row: 1, column: 3, value: { error: '#DIV/0!' } }])
+    const cell = /<c[^>]*r="D2"[^>]*>[\s\S]*?<\/c>/.exec(xml)?.[0] ?? ''
+    expect(cell).toContain('t="e"')
+    expect(cell).toContain('<v>#DIV/0!</v>')
+  })
+
+  // Excel reports a file caching an error it has no code for as corrupt. An error only the
+  // formula engine has (IronCalc's circular-reference #CIRC!) keeps the formula's own cache.
+  it('an engine-only error keeps the cell as the file had it', async () => {
+    const d2 = (xml: string) => /<c[^>]*r="D2"[^>]*>[\s\S]*?<\/c>/.exec(xml)?.[0] ?? ''
+    const before = d2(await saveWithFormulaValues([]))
+    for (const error of ['#CIRC!', '#ERROR!', '#N/IMPL!']) {
+      const after = d2(await saveWithFormulaValues([{ row: 1, column: 3, value: { error } }]))
+      expect(after).toBe(before)
+      expect(after).not.toContain(error)
+    }
   })
 
   it('a null result clears the cached value but keeps the formula', async () => {
