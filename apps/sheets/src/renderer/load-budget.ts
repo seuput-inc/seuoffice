@@ -44,8 +44,12 @@ export function workbookCellCounts(sheets: readonly CellCountedSheet[]): Workboo
 /// Formula mode preloads the whole workbook at open, so it is bounded like
 /// Full Load and additionally by the formulas the engine must hold (value
 /// cells) and by the preload's own cost (stored cells, style-only blanks too).
-export function opensInFormulaMode(counts: WorkbookCellCounts): boolean {
+/// A 1904 workbook never opens in it: the grid's engine counts dates from
+/// 1900 and would recompute every date 1462 days off, so the file's cached
+/// values stand instead.
+export function opensInFormulaMode(counts: WorkbookCellCounts, date1904 = false): boolean {
   return (
+    !date1904 &&
     counts.valueCells <= FORMULA_MODE_MAX_CELLS &&
     counts.storedCells <= FORMULA_MODE_MAX_STORED_CELLS &&
     fitsFullLoad(counts)
