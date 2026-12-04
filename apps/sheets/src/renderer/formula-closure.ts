@@ -410,6 +410,8 @@ export interface RecalcFollow {
   readonly anchorRow: number
   readonly complete: boolean
   readonly window?: ClosureRange
+  /// the run read the grid's window only in part: no window the grid loads counts as read
+  readonly windowUnread?: true
 }
 
 function rangeCells(range: ClosureRange): number {
@@ -425,8 +427,12 @@ function withinRange(range: ClosureRange, row: number, column: number): boolean 
   )
 }
 
-/// A window past this many requests is read in part: the grid never loads one this large
-const RECALC_MAX_WINDOW_BATCHES = 16
+/// The most requests one window may take. Packed in order, two requests in a row hold more
+/// than the budget unless one is full of ranges, so a window takes at most twice its cells over
+/// the budget plus one per RECALC_MAX_READS bands: 201 holds the cells of any grid the engine
+/// accepts (RECALC_MAX_GRID_CELLS in univer-sync.ts). A window past it is read in part and
+/// stays stale.
+export const RECALC_MAX_WINDOW_BATCHES = 201
 
 /// The ranges a recalc reads for the grid's loaded window, as requests the bridge takes (each
 /// within the cell budget and RECALC_MAX_READS ranges): every formula cell inside the window,
@@ -438,6 +444,7 @@ export function recalcWindowBatches(
   keys: ReadonlySet<number>,
   window: ClosureRange | undefined,
   budget: number,
+  maxBatches = RECALC_MAX_WINDOW_BATCHES,
 ): { batches: ClosureRange[][]; complete: boolean; windowRead: boolean } {
   if (window === undefined) {
     const reads = recalcReadRanges(keys, 0, budget)
@@ -463,7 +470,7 @@ export function recalcWindowBatches(
     if (last && used + area <= budget && last.length < RECALC_MAX_READS) {
       last.push(band)
       used += area
-    } else if (area <= budget && batches.length < RECALC_MAX_WINDOW_BATCHES) {
+    } else if (area <= budget && batches.length < maxBatches) {
       batches.push([band])
       used = area
     } else {
@@ -489,6 +496,7 @@ export function recalcWindowBatches(
 /// True when the grid has loaded cells the last recalc did not read for
 export function recalcWindowStale(follow: RecalcFollow, loaded: ClosureRange): boolean {
   if (follow.complete) return false
+  if (follow.windowUnread) return true
   if (follow.window === undefined) return Math.abs(loaded.startRow - follow.anchorRow) > 200
   return !(
     withinRange(follow.window, loaded.startRow, loaded.startColumn) &&
