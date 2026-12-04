@@ -39,14 +39,17 @@ const worksheet = (rows: string[], extra = '') =>
   `<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.join('')}</sheetData>${extra}</worksheet>`
 
-/** `bare`: no cellStyles part in the styles, as some minimal generators write it */
-function workbook(sheets: { name: string; xml: string }[], bare = false): Buffer {
+/**
+ * `bare`: no cellStyles part in the styles, as some minimal generators write it.
+ * `date1904`: serial dates count from 1904 (workbookPr/@date1904).
+ */
+function workbook(sheets: { name: string; xml: string }[], bare = false, date1904 = false): Buffer {
   const files: Record<string, Uint8Array> = {
     '[Content_Types].xml': strToU8(CONTENT_TYPES(sheets.length)),
     '_rels/.rels': strToU8(ROOT_RELS),
     'xl/styles.xml': strToU8(styles(!bare)),
     'xl/workbook.xml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${date1904 ? '<workbookPr date1904="1"/>' : ''}<sheets>${sheets
       .map(
         (sheet, index) =>
           `<sheet name="${sheet.name}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`,
@@ -100,7 +103,7 @@ function monthlySales(): Buffer {
 const BIG_ROWS = 30_000
 
 /** Too many cells to load whole at open: the page streams it and computes its formulas itself */
-function largeExport(bare = false): Buffer {
+function largeExport(bare = false, date1904 = false): Buffer {
   const rows = [
     `<row r="1">${['Id', 'Region', 'Item', 'Note', 'Qty', 'Price', 'Amount'].map((head, index) => text(`${'ABCDEFG'[index]}1`, head)).join('')}${text('I1', 'Sum')}${formula('J1', `SUM(G2:G${BIG_ROWS + 1})`)}</row>`,
   ]
@@ -109,7 +112,7 @@ function largeExport(bare = false): Buffer {
       `<row r="${row}">${number(`A${row}`, row - 1)}${text(`B${row}`, `R${row % 7}`)}${text(`C${row}`, `I${row % 13}`)}${text(`D${row}`, 'n')}${number(`E${row}`, (row % 9) + 1)}${number(`F${row}`, (row % 5) + 2)}${formula(`G${row}`, `E${row}*F${row}`)}</row>`,
     )
   }
-  return workbook([{ name: 'Export', xml: worksheet(rows) }], bare)
+  return workbook([{ name: 'Export', xml: worksheet(rows) }], bare, date1904)
 }
 
 const nameBox = (frame: FrameLocator) => frame.locator('input.univer-appearance-none').first()
@@ -238,4 +241,21 @@ test('a streamed workbook the formula engine cannot read says so and stays usabl
   )
   // the viewer's own engine still reads the file: a row far down shows its values
   await expect.poll(() => valueAt(page, 'E20001'), { timeout: 30_000 }).toBe((20001 % 9) + 1)
+})
+
+// The formula engine counts dates from 1900 whatever the file says: on a 1904 workbook every
+// date it computed would be 1462 days off, so it refuses, and the formula cells keep the file's
+// values, not the engine's
+test('a streamed workbook on the 1904 date system is not recalculated, and says why', async ({
+  page,
+}) => {
+  test.setTimeout(120_000)
+  const frame = await upload(page, 'export-1904.xlsx', largeExport(false, true))
+  await expect(nameBox(frame)).toBeVisible({ timeout: 60_000 })
+  await expect(frame.locator('footer.status-bar')).toContainText('1904 날짜 체계', {
+    timeout: 60_000,
+  })
+  // an uncached formula stays blank; the file's own values are there
+  expect(await valueAt(page, 'G2')).toBeNull()
+  expect(await valueAt(page, 'E2')).toBe((2 % 9) + 1)
 })
