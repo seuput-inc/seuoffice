@@ -6417,8 +6417,8 @@ async function preloadEntireWorkbookInner(
     // The person is told the workbook is in once a click selects the cell under it and the
     // open's full recalculation has filled the formula cells: told earlier, the first click was
     // lost, the typing after it overwrote A1, and the formula columns still showed blank.
-    void Promise.all([whenGridTakesInput(runtime), recalculated]).then(() => {
-      if (lazyWorkbookRef.current !== state) return
+    void Promise.all([whenGridTakesInput(runtime), recalculated]).then(([readiness]) => {
+      if (lazyWorkbookRef.current !== state || readiness !== 'rendered') return
       // a read-only open (the web viewer) is told the workbook is in, not that it can be edited
       setMessage(t(state.file.readOnly ? 'appFullyLoadedReadOnly' : 'appFullyLoaded'))
     })

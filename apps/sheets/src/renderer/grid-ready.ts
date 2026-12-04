@@ -13,35 +13,43 @@ export interface LifecycleSource {
 export const GRID_READY_TIMEOUT_MS = 5_000
 
 /**
- * Resolves once the grid takes input. Univer reaches its Rendered stage 300 ms after it boots,
- * and only then attaches the canvas's pointer handling, the cell editor and the defined-names
- * service. A small workbook opened at boot (the web page) is fully loaded before that: a click
- * then selected nothing, the editor took focus on A1 a moment later and the typing that followed
- * overwrote A1, and the name box threw a missing-dependency error. Resolves a task after the
- * stage, so the stage's own subscribers (the plugin hooks) have run.
+ * How a wait for the grid ended: it rendered and takes input, or the wait gave up on a runtime
+ * that has not rendered, whose grid must not be focused nor said to be ready.
+ */
+export type GridReadiness = 'rendered' | 'timed_out'
+
+/**
+ * Resolves once the grid takes input, or once the wait gives up. Univer reaches its Rendered
+ * stage 300 ms after it boots, and only then attaches the canvas's pointer handling, the cell
+ * editor and the defined-names service. A small workbook opened at boot (the web page) is fully
+ * loaded before that: a click then selected nothing, the editor took focus on A1 a moment later
+ * and the typing that followed overwrote A1, and the name box threw a missing-dependency error.
+ * Resolves a task after the stage, so the stage's own subscribers (the plugin hooks) have run.
  */
 export function whenGridTakesInput(
   runtime: LifecycleSource,
   timeoutMs = GRID_READY_TIMEOUT_MS,
-): Promise<void> {
+): Promise<GridReadiness> {
   const api = runtime.univerAPI
-  if (api.getCurrentLifecycleStage() >= LifecycleStages.Rendered) return Promise.resolve()
+  if (api.getCurrentLifecycleStage() >= LifecycleStages.Rendered) {
+    return Promise.resolve('rendered')
+  }
   return new Promise((resolve) => {
     let done = false
-    const finish = (): void => {
+    const finish = (readiness: GridReadiness): void => {
       if (done) return
       done = true
       clearTimeout(timer)
       // a task later: the event may replay the current stage before addEvent returns
       setTimeout(() => {
         subscription.dispose()
-        resolve()
+        resolve(readiness)
       }, 0)
     }
-    const timer = setTimeout(finish, timeoutMs)
+    const timer = setTimeout(() => finish('timed_out'), timeoutMs)
     const subscription = api.addEvent(api.Event.LifeCycleChanged, (params) => {
       const { stage } = params as { stage: LifecycleStages }
-      if (stage >= LifecycleStages.Rendered) finish()
+      if (stage >= LifecycleStages.Rendered) finish('rendered')
     })
   })
 }
