@@ -2,7 +2,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { AgentToolCall, AgentToolDef, ToolExecution } from '@seuoffice/agent-core'
 import type { OutlineNode } from '../OutlinePanel'
 import type { PageEntry, SearchIndex } from '../search'
-import { runSpanX, searchInIndex } from '../search'
+import { runCharsInX, runSpanX, searchInIndex } from '../search'
 import { foldCase } from '@seuoffice/ui'
 import { geomDispSize, pdfRectToCss, pdfToView, quadToRect, viewToPdf } from '../annotations'
 import type { PageGeom } from '../annotations'
@@ -1637,11 +1637,8 @@ function textUnderRect(entry: PageEntry, rect: readonly [number, number, number,
   for (const it of entry.items) {
     const yOverlap = Math.min(y2, it.y + it.h) - Math.max(y1, it.y)
     if (yOverlap < it.h * 0.5) continue
-    const lo = Math.max(0, Math.min(1, (x1 - it.x) / (it.w || 1)))
-    const hi = Math.max(0, Math.min(1, (x2 - it.x) / (it.w || 1)))
-    if (hi <= lo) continue
-    const len = it.end - it.start
-    out += entry.text.slice(it.start + Math.round(len * lo), it.start + Math.round(len * hi))
+    const span = runCharsInX(entry.text, it, x1, x2)
+    if (span) out += entry.text.slice(span[0], span[1])
   }
   return out.replace(/\s+/g, ' ').trim()
 }
