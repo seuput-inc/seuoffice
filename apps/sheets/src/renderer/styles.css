@@ -76,6 +76,7 @@
   --sheets-toast-error-bg: rgb(196 49 75 / 95%);
   --sheets-toast-ink: #fff;
   --sheets-toast-ok: #34c759;
+  --sheets-toast-close-hover: rgb(255 255 255 / 16%);
   --sheets-on-accent-hover: rgb(255 255 255 / 22%);
   --sheets-mask-bg: rgb(0 0 0 / 50%);
   --sheets-mask-bg-strong: rgb(0 0 0 / 50%);
@@ -5834,28 +5835,33 @@ textarea:focus {
 
 .app-toast {
   position: fixed;
-  top: 64px;
+  /* the toast host sets top to just below the ribbon (the sheet area's top);
+     this covers screens without a sheet area */
+  top: 132px;
   left: 50%;
   transform: translate(-50%, -8px);
   z-index: 2000;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  box-sizing: border-box;
   padding: 8px 16px;
   border-radius: 8px;
   background: var(--sheets-toast-bg);
   color: var(--sheets-toast-ink);
   font-size: 13px;
+  line-height: 18px;
   box-shadow: var(--sheets-shadow-toast);
   opacity: 0;
   pointer-events: none;
   transition:
     opacity 0.18s ease,
     transform 0.18s ease;
-  max-width: 60vw;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* long messages wrap in full instead of being cut */
+  width: max-content;
+  max-width: min(640px, calc(100vw - 32px));
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .app-toast.show {
@@ -5867,10 +5873,39 @@ textarea:focus {
   background: var(--sheets-toast-error-bg);
 }
 
+/* an error can be pointed at (holds it) and closed */
+.app-toast.error.show {
+  pointer-events: auto;
+}
+
+.app-toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  user-select: text;
+}
+
 .app-toast-icon {
   width: 16px;
   height: 16px;
+  margin-top: 1px;
   flex: none;
+}
+
+.app-toast-close {
+  flex: none;
+  margin: -2px -8px -2px 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 22px;
+  cursor: pointer;
+}
+
+.app-toast-close:hover {
+  background: var(--sheets-toast-close-hover);
 }
 
 .app-toast.success .app-toast-icon {
