@@ -2901,6 +2901,14 @@ function storeSharedFormulaGroups(
   return lookup
 }
 
+/// Forgets where a run past the request cap stopped: no run reads on from it
+function dropRecalcResume(state: LazyWorkbookState, sheetId: string): void {
+  const follow = state.recalc.follow.get(sheetId)
+  if (!follow?.resume) return
+  const { resume: _dropped, ...rest } = follow
+  state.recalc.follow.set(sheetId, rest)
+}
+
 /// Keep the formula text around for the formula bar — the closure may
 /// still give up, and the recalc overlay only carries values.
 function storeFormulaText(
@@ -2949,6 +2957,31 @@ export function overlayCellFromRecalc(
   }
 }
 
+type RecalcEdit = { sheetId: string; row: number; column: number; input: string }
+
+/// The session's cell edits as the engine takes them, or null when it cannot take them: more
+/// than a run sends, or a sheet added this session
+function recalcEdits(state: LazyWorkbookState): RecalcEdit[] | null {
+  const edits: RecalcEdit[] = []
+  for (const [editSheetId, entries] of state.editJournal.cells) {
+    if (isSheetRemoved(state.editJournal, editSheetId)) continue
+    // A sheet added this session has no file part; formulas may reference
+    // it, so the file-backed engine cannot represent this workbook.
+    if (state.editJournal.sheets.added.has(editSheetId)) return null
+    for (const entry of entries.values()) {
+      if (!entry.hasValue && !entry.formula) continue
+      if (edits.length >= RECALC_MAX_EDITS) return null
+      edits.push({
+        sheetId: editSheetId,
+        row: entry.row,
+        column: entry.column,
+        input: toRecalcUserInput(entry),
+      })
+    }
+  }
+  return edits
+}
+
 async function runFormulaRecalc(
   runtime: UniverRuntime,
   lazyWorkbookRef: { current: LazyWorkbookState | null },
@@ -2960,23 +2993,8 @@ async function runFormulaRecalc(
   if (!workbook || !worksheet) return
   const sheetId = worksheet.getSheetId()
   if (state.editJournal.sheets.added.has(sheetId)) return
-  const edits: { sheetId: string; row: number; column: number; input: string }[] = []
-  for (const [editSheetId, entries] of state.editJournal.cells) {
-    if (isSheetRemoved(state.editJournal, editSheetId)) continue
-    // A sheet added this session has no file part; formulas may reference
-    // it, so the file-backed engine cannot represent this workbook.
-    if (state.editJournal.sheets.added.has(editSheetId)) return
-    for (const entry of entries.values()) {
-      if (!entry.hasValue && !entry.formula) continue
-      if (edits.length >= RECALC_MAX_EDITS) return
-      edits.push({
-        sheetId: editSheetId,
-        row: entry.row,
-        column: entry.column,
-        input: toRecalcUserInput(entry),
-      })
-    }
-  }
+  const edits = recalcEdits(state)
+  if (!edits) return
   const generation = ++state.recalc.generation
   state.recalc.running = true
   state.recalc.lastRunAt = Date.now()
@@ -3040,6 +3058,16 @@ async function runFormulaRecalc(
       })
       // A newer run superseded this one while the sidecar was evaluating.
       if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
+      // An edit came in while the sidecar was evaluating: what this run found and the overlay it
+      // carries from the run before are of edits the grid no longer has, and put on the grid
+      // they would cover the new input. Nothing of it stands; the run the edit asked for reads
+      // the window from the start.
+      const current = recalcEdits(state)
+      if (current === null || JSON.stringify(current) !== editsKey) {
+        dropRecalcResume(state, sheetId)
+        if (state.recalc.timer === null) queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
+        return
+      }
       result.cells.push(...answer.cells)
     }
     const overlay = new Map<string, PinnedClosureCell>(
