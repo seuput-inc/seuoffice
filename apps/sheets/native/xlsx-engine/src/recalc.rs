@@ -2223,8 +2223,7 @@ mod tests {
         let mut cache = RecalcCache::new();
         for report_stale in [false, true] {
             let error = recalc_cells_reporting(&mut cache, &dated, &[], &reads, report_stale)
-                .err()
-                .expect("a 1904 workbook must not evaluate");
+                .expect_err("a 1904 workbook must not evaluate");
             assert!(matches!(error, SidecarError::Refused(_)));
             assert_eq!(error.to_string(), DATE_1904_REFUSAL);
         }
@@ -2252,8 +2251,7 @@ mod tests {
             },
         }];
         let error = recalc_cells(&mut RecalcCache::new(), &path, &[], &reads)
-            .err()
-            .expect("an unreadable worksheet must not evaluate");
+            .expect_err("an unreadable worksheet must not evaluate");
         assert!(matches!(error, SidecarError::Refused(_)), "{error:?}");
     }
 
