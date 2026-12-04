@@ -423,7 +423,8 @@ hwp/studio/fonts/SourceHanSerifK-OFL.txt.
 
 The web build also ships, from the same rhwp assets/fonts/ folder, the faces
 the studio puts in place of the system and commercial fonts Korean documents
-name, all under the SIL Open Font License, Version 1.1:
+name, and the regular Nanum faces those documents often name, all under the
+SIL Open Font License, Version 1.1:
 
 - Pretendard-Regular.woff2: Pretendard, Copyright (c) 2021 Kil Hyung-jin, with
   Reserved Font Name 'Pretendard' (unmodified official release)
@@ -435,6 +436,11 @@ name, all under the SIL Open Font License, Version 1.1:
   Reserved Font Name D2Coding (the official program, WOFF2 compressed)
 - GowunBatang-Regular.woff2: Gowun Batang, Copyright 2021 The Gowun Batang
   Project Authors
+- NanumGothic-Regular.woff2, NanumMyeongjo-Regular.woff2,
+  NanumGothicCoding-Regular.woff2: Nanum Gothic, Nanum Myeongjo and Nanum
+  Gothic Coding, Copyright (c) 2010 NHN Corporation, with Reserved Font Names
+  including Nanum, NanumGothic and NanumMyeongjo (the official programs, WOFF2
+  compressed)
 
 Their license texts ship in hwp/studio/fonts/licenses/, with rhwp's
 font-notices.json, which records each file's hash, copyright and source.

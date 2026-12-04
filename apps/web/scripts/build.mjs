@@ -48,9 +48,11 @@ function run(command, args) {
  *   HY Gyeongothic (Noto Sans KR Bold), GulimChe (D2Coding) and Gungsuh (Gowun Batang). Without the
  *   file the request failed (a 404, or an OTS error when the host answers with its index page) and
  *   the text was drawn in a browser fallback, with other line breaks than on the desktop.
+ * - Nanum Gothic, Nanum Myeongjo and Nanum Gothic Coding, regular weight: free faces Korean
+ *   documents often name, which the studio fetches wherever the PC does not have them.
  *
- * Faces a document can name only by their own free name (Nanum, Spoqa and the like) stay out: the
- * studio falls back for them as for any face it lacks.
+ * Other faces a document can name only by their own free name (Spoqa, other weights and the like)
+ * stay out: the studio falls back for them as for any face it lacks.
  */
 const STUDIO_FONTS = [
   {
@@ -97,6 +99,21 @@ const STUDIO_FONTS = [
     font: 'GowunBatang-Regular.woff2',
     license: 'licenses/GowunBatang-OFL.txt',
     sha256: '0c6a288aa0c12081dccde769c312f71f290b353243747dd24fb8c57f94f01d72',
+  },
+  {
+    font: 'NanumGothic-Regular.woff2',
+    license: 'licenses/NanumGothic-OFL.txt',
+    sha256: 'b2b25ce9c9179e0a4c867bd2610e1db5595965345aa1cdb857964ab802c4ee3e',
+  },
+  {
+    font: 'NanumMyeongjo-Regular.woff2',
+    license: 'licenses/NanumMyeongjo-OFL.txt',
+    sha256: '52d27bf4ee205020a4aa9eb19ef4835e4aa04a94f7742b13e69e5c8b9a74072a',
+  },
+  {
+    font: 'NanumGothicCoding-Regular.woff2',
+    license: 'licenses/NanumGothicCoding-OFL.txt',
+    sha256: '6bd0831252dc3bd96f3257ec4eaf794d88ffb185346eb5d3f889248a7a3c6239',
   },
 ]
 
