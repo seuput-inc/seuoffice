@@ -9,7 +9,7 @@
 //! problem (including panics from IronCalc's strict importer) surfaces as a
 //! normal sidecar error and the renderer keeps showing cached values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -1019,10 +1019,69 @@ pub struct RecalcBounds {
     pub max_xml_bytes: u64,
 }
 
+/// The parts the workbook's relationships name, and the worksheets among
+/// them, as lowercase package names: a producer may store a worksheet under
+/// any name, and the import follows these relationships, not the names.
+/// None when the package has no readable workbook relationships, which the
+/// import refuses on its own.
+fn workbook_parts(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+) -> Option<(HashSet<String>, HashSet<String>)> {
+    let relationships = |archive: &mut zip::ZipArchive<std::fs::File>,
+                         rels: &str,
+                         source: &str|
+     -> Option<Vec<(String, String)>> {
+        let xml = crate::xml_util::read_zip_string(archive, rels).ok()?;
+        let document = roxmltree::Document::parse(&xml).ok()?;
+        Some(
+            document
+                .descendants()
+                .filter(|node| node.has_tag_name("Relationship"))
+                .filter(|node| node.attribute("TargetMode") != Some("External"))
+                .filter_map(|node| {
+                    let target = crate::archive::resolve_relationship_target(
+                        source,
+                        node.attribute("Target")?,
+                    )
+                    .ok()?;
+                    Some((node.attribute("Type")?.to_owned(), target))
+                })
+                .collect(),
+        )
+    };
+    let workbook = relationships(archive, "_rels/.rels", "")
+        .and_then(|root| {
+            root.into_iter()
+                .find(|(kind, _)| kind.ends_with("/officeDocument"))
+                .map(|(_, target)| target)
+        })
+        .unwrap_or_else(|| "xl/workbook.xml".to_owned());
+    let (folder, file) = workbook.rsplit_once('/').unwrap_or(("", &workbook));
+    let rels = if folder.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{folder}/_rels/{file}.rels")
+    };
+    let targets = relationships(archive, &rels, &workbook)?;
+    let mut parts = HashSet::from([workbook.to_ascii_lowercase(), rels.to_ascii_lowercase()]);
+    let mut worksheets = HashSet::new();
+    for (kind, target) in targets {
+        let name = target.to_ascii_lowercase();
+        if kind.ends_with("/worksheet") {
+            worksheets.insert(name.clone());
+        }
+        parts.insert(name);
+    }
+    Some((parts, worksheets))
+}
+
 /// Refuses with [`RECALC_TOO_LARGE`] a workbook whose worksheets hold more
-/// cells, or whose XML parts inflate to more bytes, than `bounds` allow. Each
-/// part is inflated and scanned as a stream, stopping at the first bound it
-/// passes, so the check costs one read of what the import would read.
+/// cells, or whose XML parts inflate to more bytes, than `bounds` allow. The
+/// worksheets are the ones the workbook's relationships name, wherever they
+/// are stored; the bytes are every XML part's plus every part those
+/// relationships name. Each part is inflated and scanned as a stream,
+/// stopping at the first bound it passes, so the check costs one read of what
+/// the import would read.
 pub fn check_recalc_bounds(path: &Path, bounds: RecalcBounds) -> Result<(), SidecarError> {
     let file = std::fs::File::open(path).map_err(|error| SidecarError::Io(error.to_string()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
@@ -1031,6 +1090,7 @@ pub fn check_recalc_bounds(path: &Path, bounds: RecalcBounds) -> Result<(), Side
         ))
     })?;
     let too_large = || SidecarError::Refused(RECALC_TOO_LARGE.into());
+    let (parts, worksheets) = workbook_parts(&mut archive).unwrap_or_default();
     let mut cells = 0u64;
     let mut xml_bytes = 0u64;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -1048,12 +1108,20 @@ pub fn check_recalc_bounds(path: &Path, bounds: RecalcBounds) -> Result<(), Side
                 ))
             })?
             .to_ascii_lowercase();
-        if !name.ends_with(".xml") {
+        let name = crate::archive::canonical_entry_name(&name).unwrap_or(name);
+        let worksheet = if worksheets.is_empty() {
+            name.starts_with("xl/worksheets/") && name.ends_with(".xml")
+        } else {
+            worksheets.contains(&name)
+        };
+        if !(worksheet
+            || parts.contains(&name)
+            || name.ends_with(".xml")
+            || name.ends_with(".rels"))
+        {
             continue;
         }
-        let mut counter = name
-            .starts_with("xl/worksheets/")
-            .then(CellElementCounter::default);
+        let mut counter = worksheet.then(CellElementCounter::default);
         loop {
             let read = entry
                 .read(&mut buffer)
@@ -2092,6 +2160,12 @@ mod tests {
 
     /// Boilerplate parts of a one-sheet package around `sheet_xml`.
     fn write_sheet_package(path: &Path, date_1904: bool, sheet_xml: &str) {
+        write_sheet_package_at(path, date_1904, "xl/worksheets/sheet1.xml", sheet_xml);
+    }
+
+    /// The package of [`write_sheet_package`] with its worksheet stored at
+    /// `sheet_part`, wherever the workbook's relationship points
+    fn write_sheet_package_at(path: &Path, date_1904: bool, sheet_part: &str, sheet_xml: &str) {
         use std::io::Write;
 
         let workbook_xml = format!(
@@ -2101,6 +2175,9 @@ mod tests {
             } else {
                 ""
             }
+        );
+        let workbook_rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/{sheet_part}"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#
         );
         let entries: [(&str, &str); 6] = [
             (
@@ -2112,15 +2189,12 @@ mod tests {
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
             ),
             ("xl/workbook.xml", &workbook_xml),
-            (
-                "xl/_rels/workbook.xml.rels",
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
-            ),
+            ("xl/_rels/workbook.xml.rels", &workbook_rels),
             (
                 "xl/styles.xml",
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#,
             ),
-            ("xl/worksheets/sheet1.xml", sheet_xml),
+            (sheet_part, sheet_xml),
         ];
         let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         let options = zip::write::SimpleFileOptions::default()
@@ -2285,6 +2359,40 @@ mod tests {
         write_sheet_package(&prefixed, false, sheet);
         assert!(check_recalc_bounds(&prefixed, bounds(1, 1 << 20)).is_err());
         check_recalc_bounds(&prefixed, bounds(2, 1 << 20)).unwrap();
+    }
+
+    /// The bound follows the workbook's relationships to its worksheets: a
+    /// worksheet stored outside `xl/worksheets/`, under a name that does not
+    /// end in `.xml`, still counts its cells and its inflated bytes.
+    #[test]
+    fn bounds_a_recalculation_by_worksheets_wherever_the_workbook_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><f>A1+B1</f></c></row><row r="2"><c r="A2"><v>3</v></c><c r="B2"/></row>"#;
+        let sheet = worksheet("A1", rows);
+        let bounds = |max_cells, max_xml_bytes| RecalcBounds {
+            max_cells,
+            max_xml_bytes,
+        };
+        for part in ["xl/sheets/grid.xml", "xl/data/grid.dat"] {
+            let path = dir.path().join("elsewhere.xlsx");
+            write_sheet_package_at(&path, false, part, &sheet);
+            let refusal = check_recalc_bounds(&path, bounds(4, 1 << 20)).unwrap_err();
+            assert_eq!(refusal.to_string(), RECALC_TOO_LARGE, "{part}");
+            check_recalc_bounds(&path, bounds(5, 1 << 20)).unwrap();
+
+            // every part the package inflates to, the worksheet's included
+            let total = package_inflated_bytes(&path);
+            check_recalc_bounds(&path, bounds(5, total)).unwrap();
+            let refusal = check_recalc_bounds(&path, bounds(5, total - 1)).unwrap_err();
+            assert_eq!(refusal.to_string(), RECALC_TOO_LARGE, "{part}");
+        }
+    }
+
+    fn package_inflated_bytes(path: &Path) -> u64 {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().size())
+            .sum()
     }
 
     /// A formula-free 1904 workbook cannot carry a stale cache: the audit
