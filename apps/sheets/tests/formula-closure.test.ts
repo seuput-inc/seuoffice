@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
+import { workbookRecalcRequestSchema } from '../src/shared/desktop-api'
+
 import {
   cellKey,
   closureFetchRanges,
   computeFormulaClosure,
   containsUnresolvedNames,
   parseFormulaReferences,
+  RECALC_MAX_READS,
   recalcReadRanges,
   recalcWindowReads,
   recalcWindowStale,
@@ -404,6 +407,27 @@ describe('recalcWindowReads', () => {
     expect(recalcWindowStale({ ...follow, complete: true }, { ...window, endColumn: 900 })).toBe(
       false,
     )
+  })
+
+  // The bridge takes 200 ranges a request: the window's bands and the bands near it together
+  // went past that on a sheet of scattered formulas, and the request was refused whole
+  it('asks for no more ranges than one recalc request carries', () => {
+    const scattered = new Set<number>()
+    for (let row = 0; row < 400 * 40; row += 40) scattered.add(cellKey(row, 0))
+    const tall = { startRow: 0, endRow: 150 * 40, startColumn: 0, endColumn: 40 }
+    const { reads, complete } = recalcWindowReads(scattered, tall, 20_000)
+    expect(reads).toHaveLength(RECALC_MAX_READS)
+    const request = workbookRecalcRequestSchema.safeParse({
+      sessionId: '00000000-0000-4000-8000-000000000000',
+      edits: [],
+      reads: reads.map((range) => ({ sheetId: 'sheet-1', range })),
+    })
+    expect(request.success, JSON.stringify(request.error?.issues[0])).toBe(true)
+    // the window's own bands come first
+    const inWindow = reads.filter((range) => range.startRow <= tall.endRow)
+    expect(inWindow).toHaveLength(151)
+    expect(reads.slice(0, 151)).toEqual(inWindow)
+    expect(complete).toBe(false)
   })
 
   it('reads the whole sheet when it fits', () => {
