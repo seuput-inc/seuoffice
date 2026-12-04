@@ -70,10 +70,11 @@ import {
   applyTableFilterState,
   FilterEditError,
 } from './xlsx-filter'
-import { normalizeOoxmlPartPrefix, relationshipIdOf } from './xlsx-namespace'
+import { normalizeOoxmlPartPrefix } from './xlsx-namespace'
 import { resolvedStyleEntries } from './xlsx-style-entries'
-import { decodeAttribute, escapeRegExp, readAttribute } from './xlsx-sheets'
+import { escapeRegExp } from './xlsx-sheets'
 import type { SheetAllocation, SheetEditPlan, SheetElement } from './xlsx-sheets'
+import { MalformedXmlError, scopedElements, type ScopedElement } from './xlsx-xml-scan'
 import {
   addWorksheetOverride,
   addWorksheetRelationship,
@@ -2470,14 +2471,21 @@ async function readTextEntry(zip: JSZip, path: string): Promise<string> {
   return entry.async('text')
 }
 
+/// SpreadsheetML in the transitional format and in the strict one.
+const SPREADSHEET_MAIN_NAMESPACES: ReadonlySet<string> = new Set([
+  'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
+  'http://purl.oclc.org/ooxml/spreadsheetml/main',
+])
+
 /// Drawing anchors, table ranges and OLE objects' legacy VML anchors live in
 /// sibling parts wired through the worksheet rels; they must shift with the
 /// same structural op batch or the sheet's visuals and tables would drift.
 ///
 /// A reference that reaches no part (no rels part, no relationship for the
-/// id, or a target the package lacks) has nothing to shift: it is left as it
-/// is and the rest of the sheet still shifts. Only a part too large to
-/// rewrite stops the save.
+/// id, or a package path the package lacks) has nothing to shift: it is left
+/// as it is and the rest of the sheet still shifts. A rels part that is not
+/// well-formed, a target that is not a package path, and a part too large to
+/// rewrite stop the save.
 async function shiftAnchoredSheetParts(
   pkg: PackageEditor,
   worksheetPath: string,
@@ -2487,12 +2495,17 @@ async function shiftAnchoredSheetParts(
   tableInsertions?: Array<{ partPath: string; insertions: TableColumnInsertion[] }>,
 ): Promise<void> {
   if (!ops.some(isShiftingOp)) return
-  // Relationship ids are read under whatever prefix and quotes the worksheet
-  // uses; its namespace bindings sit on the root start tag.
-  const root = /<(?![?!])(?:[^>"']|"[^"]*"|'[^']*')*?\/?>/.exec(worksheetXml)?.[0] ?? ''
-  const relIds = (name: string): string[] =>
-    [...worksheetXml.matchAll(new RegExp(`<${name}\\b(?:[^>"']|"[^"]*"|'[^']*')*>`, 'g'))]
-      .map((match) => relationshipIdOf(match[0], root))
+  // Relationship ids are read under whatever prefix the scope of each
+  // reference binds to the relationships namespace.
+  const anchored = new Set(['drawing', 'tablePart', 'legacyDrawing', 'oleObjects'])
+  const elements = scopedElements(worksheetXml, false, (local) => anchored.has(local)).filter(
+    (element) =>
+      element.namespace === undefined || SPREADSHEET_MAIN_NAMESPACES.has(element.namespace),
+  )
+  const relIds = (local: string): string[] =>
+    elements
+      .filter((element) => element.local === local)
+      .map((element) => element.relationshipId)
       .filter((id): id is string => id !== undefined && id !== '')
   const parts: Array<{ relId: string; kind: 'drawing' | 'table' | 'vml' }> = []
   const drawingRelId = relIds('drawing')[0]
@@ -2501,24 +2514,44 @@ async function shiftAnchoredSheetParts(
   // The legacy VML part holds the OLE objects' fallback anchors; only needed
   // when the sheet actually has <oleObjects> (notes-only VML stays untouched).
   const legacyRelId = relIds('legacyDrawing')[0]
-  if (legacyRelId !== undefined && worksheetXml.includes('<oleObjects')) {
+  if (legacyRelId !== undefined && elements.some((element) => element.local === 'oleObjects')) {
     parts.push({ relId: legacyRelId, kind: 'vml' })
   }
   if (parts.length === 0) return
   const relsPath = relsPathFor(worksheetPath)
   if (!(await pkg.has(relsPath))) return
-  const relsXml = await pkg.readText(relsPath)
-  // Attribute order and quotes vary by producer (openpyxl puts Target
-  // before Id), so each attribute is read on its own.
-  const relationships = [...relsXml.matchAll(/<Relationship\b(?:[^>"']|"[^"]*"|'[^']*')*>/g)].map(
-    (match) => match[0],
-  )
+  let relationships: ScopedElement[]
+  try {
+    relationships = scopedElements(await pkg.readText(relsPath), true, (local) =>
+      ['Relationships', 'Relationship'].includes(local),
+    )
+  } catch (error) {
+    if (error instanceof MalformedXmlError) {
+      throw new Error(
+        `${relsPath} is not well-formed XML, so its sheet's rows and columns cannot move.`,
+        { cause: error },
+      )
+    }
+    throw error
+  }
+  if (relationships[0]?.local !== 'Relationships') {
+    throw new Error(
+      `${relsPath} is not a relationships part, so its sheet's rows and columns cannot move.`,
+    )
+  }
   for (const { relId, kind } of parts) {
-    const relationshipXml = relationships.find((tag) => readAttribute(tag, 'Id') === relId)
-    const target =
-      relationshipXml === undefined ? undefined : readAttribute(relationshipXml, 'Target')
+    const target = relationships
+      .find((element) => element.local === 'Relationship' && element.attributes.get('Id') === relId)
+      ?.attributes.get('Target')
     if (target === undefined) continue
-    const partPath = resolveRelTarget(worksheetPath, decodeAttribute(target))
+    let partPath: string
+    try {
+      partPath = resolveRelTarget(worksheetPath, target)
+    } catch (error) {
+      throw new Error(`${relsPath}: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error,
+      })
+    }
     if (!(await pkg.has(partPath))) continue
     if (!(await pkg.canPatch(partPath))) {
       throw new StructuralShiftError(

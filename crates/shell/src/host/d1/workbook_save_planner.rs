@@ -17,6 +17,7 @@ mod page_setup;
 mod pivots;
 mod protection;
 mod redaction;
+mod scoped_xml;
 mod sheet_allocate;
 mod sheets;
 mod slicers;
