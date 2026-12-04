@@ -16,7 +16,7 @@ import {
  * Zotero reaches a document through the desktop app, which talks to the Zotero running on the
  * same computer. A web page has no such connection, so an embedded edit page offers no Zotero
  * tool on any ribbon tab: there is nothing to press that could only fail. Read at a desktop
- * width (1440 px) and at a phone width (390 px, as YUYU shows it on a phone).
+ * width (1440 px) and at a phone width (390 px, as a host shows it on a phone).
  */
 
 test.beforeAll(buildEmbedScript)
