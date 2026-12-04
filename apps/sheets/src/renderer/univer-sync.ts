@@ -126,6 +126,7 @@ import {
   recalculableDefinedNames,
   usedDefinedNames,
   type ClosureSheetInput,
+  type RecalcFollow,
 } from './formula-closure'
 import { isPlainArithmeticFormula } from './formula-cached-fallback'
 import { degradeQuadraticFormulaCells } from './formula-cost'
@@ -2997,11 +2998,12 @@ async function runFormulaRecalc(
       complete: windowComplete,
       windowRead,
     } = recalcWindowBatches(keys, loadedWindow, RECALC_READ_BUDGET)
-    // A window read only in part keeps no window: it is followed by how far the grid scrolls
-    const follow = {
+    // A window read only in part is never taken for read: the grid loading it again runs again
+    const follow: RecalcFollow = {
       anchorRow: viewportStartRow,
       complete: windowComplete,
       ...(loadedWindow && windowRead ? { window: { ...loadedWindow } } : {}),
+      ...(loadedWindow && !windowRead ? { windowUnread: true as const } : {}),
     }
     if (batches.length === 0) {
       state.recalc.follow.set(sheetId, follow)

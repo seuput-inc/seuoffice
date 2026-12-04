@@ -471,6 +471,38 @@ describe('recalcWindowBatches', () => {
     expect(complete).toBe(false)
   })
 
+  // A fully loaded 4,000-row sheet with 17 formulas a row spread over 161 columns: 68,000
+  // formulas in 37 bands, one request each. Sixteen requests left 21 bands unread, and the window
+  // still counted as read, so the grid never asked for them again
+  it('reads a window past sixteen requests whole', () => {
+    const spread = new Set<number>()
+    for (let row = 0; row < 4000; row += 1) {
+      for (let column = 0; column <= 160; column += 10) spread.add(cellKey(row, column))
+    }
+    expect(spread.size).toBe(68_000)
+    const loaded = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const { batches, complete, windowRead } = recalcWindowBatches(spread, loaded, 20_000)
+    expect(batches.length).toBeGreaterThan(16)
+    expectRequests(batches)
+    const read = cellsRead(batches)
+    expect([...spread].filter((key) => !read.has(key))).toEqual([])
+    expect(windowRead).toBe(true)
+    expect(complete).toBe(true)
+  })
+
+  it('never counts a window read in part as read', () => {
+    const spread = new Set<number>()
+    for (let row = 0; row < 4000; row += 1) {
+      for (let column = 0; column <= 160; column += 10) spread.add(cellKey(row, column))
+    }
+    const loaded = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const { batches, windowRead } = recalcWindowBatches(spread, loaded, 20_000, 16)
+    expect(batches).toHaveLength(16)
+    expect(windowRead).toBe(false)
+    const follow = { anchorRow: 0, complete: false, windowUnread: true as const }
+    expect(recalcWindowStale(follow, loaded)).toBe(true)
+  })
+
   it('reads the whole sheet when it fits', () => {
     const small = new Set([cellKey(2, 1), cellKey(80, 2)])
     const { batches, complete } = recalcWindowBatches(small, window, 20_000)
