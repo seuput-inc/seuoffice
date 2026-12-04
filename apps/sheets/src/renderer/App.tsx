@@ -499,6 +499,7 @@ import { installSortFormulaRefs } from './sort-formula-refs'
 import { installFilterRangeOutlineSuppression } from './filter-range-outline'
 import { createSheetTabActions } from './sheet-tab-actions'
 import { installVeryHiddenSheetGuard } from './very-hidden-sheets'
+import { installStructureLockedSheetGuard } from './structure-locked-sheets'
 import { installNewSheetNaming } from './new-sheet-name'
 import { installFormulaBarAutosize } from './formula-bar-autosize'
 import {
@@ -699,7 +700,7 @@ import { ExcelShell, type SelectedShapeRibbon } from './ExcelShell'
 import { ChangeWorkbookPasswordDialog } from './ChangeWorkbookPasswordDialog'
 import { odsConversionNoticeOf, type OdsConversionNotice } from './ods-import'
 import { ToastHost } from './toast'
-import { setNoticeEmitter, showToast, type NoticeData } from './toast-bus'
+import { setNoticeEmitter, showNotice, showToast, type NoticeData } from './toast-bus'
 import { AdvancedFilterDialog, type AdvancedFilterColumn } from './AdvancedFilterDialog'
 import { EquationDialog } from './EquationDialog'
 import { IconsDialog } from './IconsDialog'
@@ -1076,7 +1077,13 @@ export function App({
   /// Each cancelled entry keeps its own notice, so the text of none is lost.
   const [notices, setNotices] = useState<readonly NoticeData[]>([])
   useEffect(() => {
-    const add = (notice: NoticeData) => setNotices((shown) => [...shown, notice])
+    // A notice already on screen with the same words is not shown twice.
+    const add = (notice: NoticeData) =>
+      setNotices((shown) =>
+        shown.some((open) => open.text === notice.text && open.copy === notice.copy)
+          ? shown
+          : [...shown, notice],
+      )
     setNoticeEmitter(add)
     const unsubscribe = window.desktopApi?.onRecoveryNotice?.((text) => add({ text }))
     return () => {
@@ -2866,6 +2873,11 @@ export function App({
     installFilterRangeOutlineSuppression(runtime)
     const selectionAppearance = installSelectionAppearance(runtime)
     installVeryHiddenSheetGuard(runtime, lazyWorkbookRef)
+    installStructureLockedSheetGuard(runtime, lazyWorkbookRef, (sheet) => {
+      const refused = t('appStructureLocked', { sheet })
+      setMessage(refused)
+      showNotice({ text: refused })
+    })
     // Sheet2, Sheet3 after Sheet1 whatever the UI language (issue #389)
     installNewSheetNaming(runtime)
     loadSnapshotIntoUniver(runtime, initialSnapshot, 'new-workbook', 'Untitled')

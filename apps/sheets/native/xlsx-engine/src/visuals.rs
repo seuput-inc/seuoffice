@@ -1897,6 +1897,51 @@ pub fn table_part_paths(
     Ok(paths)
 }
 
+/// The largest part the save reads into memory to rewrite; it mirrors the
+/// save's own limit (`MAX_PATCH_ENTRY_BYTES` of the save planner).
+const MAX_PATCH_ENTRY_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Whether a part the save shifts with this worksheet's rows and columns is
+/// too large to rewrite: its drawing, its tables, and its legacy VML when it
+/// holds OLE objects. A relationship whose target is missing has nothing to
+/// shift and does not count.
+pub(crate) fn anchored_part_too_large(
+    archive: &mut ZipArchive<File>,
+    worksheet_path: &str,
+    worksheet_xml: &str,
+) -> Result<bool, SidecarError> {
+    anchored_part_larger_than(
+        archive,
+        worksheet_path,
+        worksheet_xml,
+        MAX_PATCH_ENTRY_BYTES,
+    )
+}
+
+fn anchored_part_larger_than(
+    archive: &mut ZipArchive<File>,
+    worksheet_path: &str,
+    worksheet_xml: &str,
+    limit: u64,
+) -> Result<bool, SidecarError> {
+    let ole_objects = worksheet_xml.contains("<oleObjects");
+    for relationship in read_relationships(archive, worksheet_path)?.values() {
+        let kind = relationship.relationship_type.rsplit('/').next();
+        let anchored = matches!(kind, Some("drawing" | "table"))
+            || (ole_objects && kind == Some("vmlDrawing"));
+        if !anchored {
+            continue;
+        }
+        let Ok(path) = resolve_part_target(worksheet_path, &relationship.target) else {
+            continue;
+        };
+        if crate::zip_entry(archive, &path).is_ok_and(|entry| entry.size() > limit) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Relationship id → hyperlink target for a worksheet part. Internal
 /// (location-only) links carry no relationship and are not included here.
 pub fn hyperlink_targets(
@@ -2241,5 +2286,56 @@ mod worksheet_without_cells_tests {
         let out = trimmed(&xml);
         assert!(out.contains(r#"<legacyDrawing r:id="rId2"/>"#), "{out}");
         assert!(!out.contains("sheetData") && !out.contains("<row"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod anchored_part_size_tests {
+    use super::anchored_part_larger_than;
+    use crate::tests::open_fixture;
+    use std::fs::File;
+    use zip::ZipArchive;
+
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+
+    fn larger_than(rels: &str, sheet: &str, limit: u64) -> bool {
+        let (_dir, path) = open_fixture(&[
+            (SHEET, sheet),
+            ("xl/worksheets/_rels/sheet1.xml.rels", rels),
+            ("xl/drawings/drawing1.xml", "<wsDr>0123456789</wsDr>"),
+            ("xl/drawings/vmlDrawing1.vml", "<xml>0123456789</xml>"),
+        ]);
+        let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        anchored_part_larger_than(&mut archive, SHEET, sheet, limit).unwrap()
+    }
+
+    fn rels(kind: &str, target: &str) -> String {
+        format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/></Relationships>"#
+        )
+    }
+
+    #[test]
+    fn a_drawing_over_the_limit_locks_the_structure() {
+        let rels = rels("drawing", "../drawings/drawing1.xml");
+        assert!(larger_than(&rels, "<worksheet/>", 8));
+        assert!(!larger_than(&rels, "<worksheet/>", 1024));
+    }
+
+    #[test]
+    fn legacy_vml_counts_only_with_ole_objects() {
+        let rels = rels("vmlDrawing", "../drawings/vmlDrawing1.vml");
+        assert!(!larger_than(&rels, "<worksheet/>", 8));
+        assert!(larger_than(
+            &rels,
+            "<worksheet><oleObjects/></worksheet>",
+            8
+        ));
+    }
+
+    #[test]
+    fn a_missing_target_does_not_lock_the_structure() {
+        let rels = rels("table", "../tables/table9.xml");
+        assert!(!larger_than(&rels, "<worksheet/>", 0));
     }
 }
