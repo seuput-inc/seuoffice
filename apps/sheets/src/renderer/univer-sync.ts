@@ -121,6 +121,7 @@ import {
   computeFormulaClosure,
   keyColumn,
   keyRow,
+  recalcResumeFrom,
   recalcWindowBatches,
   recalcWindowStale,
   recalculableDefinedNames,
@@ -2993,17 +2994,35 @@ async function runFormulaRecalc(
     }
     const loadedWindow = state.loadedRanges.get(sheetId)
     const viewportStartRow = loadedWindow?.startRow ?? 0
+    // A run over the window the last one read in part, with the same edits, reads on from where
+    // that one stopped and adds to what it found
+    const editsKey = edits
+      .map((edit) => `${edit.sheetId}\t${edit.row}\t${edit.column}\t${edit.input}`)
+      .join('\n')
+    const from = recalcResumeFrom(state.recalc.follow.get(sheetId), loadedWindow, editsKey)
     const {
       batches,
       complete: windowComplete,
       windowRead,
-    } = recalcWindowBatches(keys, loadedWindow, RECALC_READ_BUDGET)
-    // A window read only in part is never taken for read: the grid loading it again runs again
+      readThrough,
+      unread,
+    } = recalcWindowBatches(keys, loadedWindow, RECALC_READ_BUDGET, undefined, from)
+    // A window read in part stays stale and the next run reads on; one where no request fits
+    // more of it is given up, its rest keeping the file's cached values
+    const stalled = loadedWindow !== undefined && !windowRead && readThrough === from
     const follow: RecalcFollow = {
       anchorRow: viewportStartRow,
       complete: windowComplete,
-      ...(loadedWindow && windowRead ? { window: { ...loadedWindow } } : {}),
-      ...(loadedWindow && !windowRead ? { windowUnread: true as const } : {}),
+      ...(loadedWindow && (windowRead || stalled) ? { window: { ...loadedWindow } } : {}),
+      ...(loadedWindow && !windowRead && !stalled
+        ? {
+            windowUnread: true as const,
+            resume: { window: { ...loadedWindow }, readThrough, edits: editsKey },
+          }
+        : {}),
+    }
+    if (stalled && isActiveSheet(runtime, sheetId)) {
+      setMessage(t('appRecalcWindowTooLarge', { count: unread }))
     }
     if (batches.length === 0) {
       state.recalc.follow.set(sheetId, follow)
@@ -3022,7 +3041,9 @@ async function runFormulaRecalc(
       if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
       result.cells.push(...answer.cells)
     }
-    const overlay = new Map<string, PinnedClosureCell>()
+    const overlay = new Map<string, PinnedClosureCell>(
+      from > 0 ? state.recalc.overlay.get(sheetId) : undefined,
+    )
     let unsupported = 0
     const journalCells = state.editJournal.cells.get(sheetId)
     const formulaTextBySheet = state.formulaText.get(sheetId)
@@ -3062,7 +3083,7 @@ async function runFormulaRecalc(
       overlay.set(candidate.key, candidate.cell)
     }
     if (incompleteRun) state.recalc.incompleteRuns.add(sheetId)
-    else state.recalc.incompleteRuns.delete(sheetId)
+    else if (from === 0) state.recalc.incompleteRuns.delete(sheetId)
     state.recalc.overlay.set(sheetId, overlay)
     state.recalc.follow.set(sheetId, follow)
     const loaded = state.loadedRanges.get(sheetId)
@@ -3077,7 +3098,9 @@ async function runFormulaRecalc(
       }
     }
     state.recalc.failures = 0
-    if (isActiveSheet(runtime, sheetId)) {
+    // the rest of a window read in part, once this run ends
+    if (follow.resume) state.recalc.windowPending = sheetId
+    if (isActiveSheet(runtime, sheetId) && !stalled) {
       setMessage(
         unsupported > 0
           ? t('appRecalcPartial', { count: unsupported })

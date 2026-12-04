@@ -689,6 +689,8 @@ export const ko = {
   appRecalcPartial:
     '편집에 따라 수식을 다시 계산했습니다. {count}개는 캐시된 값을 유지했습니다(대체 엔진이 지원하지 않는 함수).',
   appRecalcDone: '편집에 따라 수식을 다시 계산했습니다({count}개 셀, 엔진 대체).',
+  appRecalcWindowTooLarge:
+    '편집에 따라 수식을 다시 계산했습니다. 화면이 한 번에 읽기에 너무 커서 화면의 수식 {count}개는 캐시된 값을 유지했습니다.',
   appRecalcUnreadable:
     '이 통합 문서의 수식은 여기서 계산할 수 없습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
   appRecalcDate1904:

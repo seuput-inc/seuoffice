@@ -663,6 +663,8 @@ export const en = {
   appRecalcPartial:
     'Formulas recalculated from your edits — {count} kept cached values (functions the fallback engine lacks).',
   appRecalcDone: 'Formulas recalculated from your edits ({count} cells, engine fallback).',
+  appRecalcWindowTooLarge:
+    'Formulas recalculated from your edits — {count} formulas on screen kept cached values: the view is too large to read whole.',
   appRecalcUnreadable:
     'The formulas of this workbook cannot be calculated here: formula cells show the values saved in the file.',
   appRecalcDate1904:

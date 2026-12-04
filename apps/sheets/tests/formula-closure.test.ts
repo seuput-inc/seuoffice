@@ -10,6 +10,7 @@ import {
   parseFormulaReferences,
   RECALC_MAX_READS,
   recalcReadRanges,
+  recalcResumeFrom,
   recalcWindowBatches,
   recalcWindowStale,
   recalculableDefinedNames,
@@ -501,6 +502,67 @@ describe('recalcWindowBatches', () => {
     expect(windowRead).toBe(false)
     const follow = { anchorRow: 0, complete: false, windowUnread: true as const }
     expect(recalcWindowStale(follow, loaded)).toBe(true)
+  })
+
+  // Past the cap, every run asked for the same first sixteen requests again and the 37,740
+  // formulas past them never got a value: a run now reads on from where the last one stopped
+  it('reads on from where a run past the cap stopped, asking for nothing twice', () => {
+    const spread = new Set<number>()
+    for (let row = 0; row < 4000; row += 1) {
+      for (let column = 0; column <= 160; column += 10) spread.add(cellKey(row, column))
+    }
+    const loaded = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const asked = new Set<string>()
+    const read = new Set<number>()
+    let from = 0
+    let runs = 0
+    for (;;) {
+      const run = recalcWindowBatches(spread, loaded, 20_000, 16, from)
+      runs += 1
+      expectRequests(run.batches)
+      for (const range of run.batches.flat()) {
+        const key = JSON.stringify(range)
+        expect(asked.has(key), key).toBe(false)
+        asked.add(key)
+      }
+      for (const key of cellsRead(run.batches)) read.add(key)
+      if (run.windowRead) {
+        expect(run.unread).toBe(0)
+        break
+      }
+      expect(run.readThrough).toBeGreaterThan(from)
+      expect(run.unread).toBeGreaterThan(0)
+      from = run.readThrough
+    }
+    expect(runs).toBe(3)
+    expect([...spread].filter((key) => !read.has(key))).toEqual([])
+  })
+
+  it('reads on only over the same window with the same edits', () => {
+    const window = { startRow: 0, endRow: 3999, startColumn: 0, endColumn: 160 }
+    const follow = {
+      anchorRow: 0,
+      complete: false,
+      windowUnread: true as const,
+      resume: { window, readThrough: 16, edits: 'A1' },
+    }
+    expect(recalcResumeFrom(follow, window, 'A1')).toBe(16)
+    expect(recalcResumeFrom(follow, { ...window }, 'A1')).toBe(16)
+    expect(recalcResumeFrom(follow, window, 'A1 B2')).toBe(0)
+    expect(recalcResumeFrom(follow, { ...window, endRow: 4000 }, 'A1')).toBe(0)
+    expect(recalcResumeFrom({ anchorRow: 0, complete: false }, window, 'A1')).toBe(0)
+  })
+
+  // No request fits a band of the window: the run reads none of it and says how much it left
+  it('reads nothing more of a window no request can take, and counts what it left', () => {
+    const wide = new Set<number>()
+    for (let column = 0; column < 300; column += 1) wide.add(cellKey(0, column))
+    const loaded = { startRow: 0, endRow: 0, startColumn: 0, endColumn: 299 }
+    const { batches, windowRead, readThrough, unread } = recalcWindowBatches(wide, loaded, 100)
+    expect(batches).toEqual([])
+    expect(windowRead).toBe(false)
+    expect(readThrough).toBe(0)
+    expect(unread).toBe(300)
   })
 
   it('reads the whole sheet when it fits', () => {
