@@ -4,7 +4,7 @@
   "keep": {
     "v0.12.37": "Electron baseline downloaded by .github/workflows/proto-measure.yml, proto-tauri2.yml, proto/common/stage-dist.sh and update-proof-mac.sh",
     "v0.12.15": "install example URLs in docs/seuoffice/판-내기.md and packages/embed/README.md",
-    "v0.12.44": "a release YUYU keeps to roll back to: its job definition ba19f3087390 pins it (production scope 21, b803736db)",
-    "v0.12.51": "the release YUYU production scope 22 (aa1a45884) pins"
+    "v0.12.44": "a release a downstream host keeps pinned to roll back to",
+    "v0.12.51": "the release a downstream host pins in production"
   }
 }

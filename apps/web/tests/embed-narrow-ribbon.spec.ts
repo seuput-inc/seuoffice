@@ -13,7 +13,7 @@ import {
 } from './cross-origin-embed'
 
 /**
- * A phone-width embed in edit mode (390 px, as YUYU shows it on a phone) next to a desktop width
+ * A phone-width embed in edit mode (390 px, as a host shows it on a phone) next to a desktop width
  * (1440 px). At both widths every tab name of the ribbon renders on one line, and every tab can be
  * brought on screen by scrolling the tab row (by the keyboard where the tabs are buttons). Nothing in
  * the ribbon's body wraps at 390 that does not wrap at 1440, and a body wider than the page scrolls.
