@@ -1036,7 +1036,13 @@ fn relationships_part(part: &str) -> String {
 /// The package's entry names by their canonical form, gathered once: most
 /// parts have no relationships of their own, and asking the archive for each
 /// missing one would pass over every entry, a cost quadratic in the parts.
-struct EntryNames(std::collections::HashMap<String, String>);
+/// Every entry a canonical name stands for is kept, in archive order: two may
+/// differ only in case or separators, and the import reads the one under the
+/// exact name, or else the first.
+struct EntryNames {
+    exact: HashSet<String>,
+    canonical: std::collections::HashMap<String, Vec<String>>,
+}
 
 impl EntryNames {
     fn canonical(name: &str) -> Option<String> {
@@ -1044,24 +1050,46 @@ impl EntryNames {
     }
 
     fn of(archive: &zip::ZipArchive<std::fs::File>) -> Self {
-        Self(
-            archive
-                .file_names()
-                .filter_map(Result::ok)
-                .filter_map(|name| Some((Self::canonical(&name)?, name.into_owned())))
-                .collect(),
-        )
+        let mut names = Self {
+            exact: HashSet::new(),
+            canonical: std::collections::HashMap::new(),
+        };
+        for name in archive.file_names().filter_map(Result::ok) {
+            if let Some(canonical) = Self::canonical(&name) {
+                names
+                    .canonical
+                    .entry(canonical)
+                    .or_default()
+                    .push(name.to_string());
+            }
+            names.exact.insert(name.into_owned());
+        }
+        names
     }
 
-    /// The entry stored under `name`, read as tolerantly as `zip_entry` reads
-    /// one: '\' separators, a leading '/', case drift, percent-encoding
-    fn find(&self, name: &str) -> Option<&str> {
-        let decoded = crate::xml_util::decode_uri_path(name).ok();
-        [Some(name), decoded.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|candidate| self.0.get(&Self::canonical(candidate)?))
+    /// Every entry stored under `name`, read as tolerantly as `zip_entry`
+    /// reads one ('\' separators, a leading '/', case drift, percent-encoding):
+    /// the one `zip_entry` reads first, then the rest
+    fn candidates(&self, name: &str) -> Vec<&str> {
+        let mut found: Vec<&str> = self
+            .exact
+            .get(name)
             .map(String::as_str)
+            .into_iter()
+            .collect();
+        let decoded = crate::xml_util::decode_uri_path(name).ok();
+        for candidate in [Some(name), decoded.as_deref()].into_iter().flatten() {
+            let Some(entries) = Self::canonical(candidate).and_then(|key| self.canonical.get(&key))
+            else {
+                continue;
+            };
+            for entry in entries {
+                if !found.contains(&entry.as_str()) {
+                    found.push(entry);
+                }
+            }
+        }
+        found
     }
 }
 
@@ -1081,23 +1109,32 @@ fn workbook_parts(
                          rels: &str,
                          source: &str|
      -> Option<Vec<(String, String)>> {
-        let xml = crate::xml_util::read_zip_string(archive, names.find(rels)?).ok()?;
-        let document = roxmltree::Document::parse(&xml).ok()?;
-        Some(
-            document
-                .descendants()
-                .filter(|node| node.has_tag_name("Relationship"))
-                .filter(|node| node.attribute("TargetMode") != Some("External"))
-                .filter_map(|node| {
-                    let target = crate::archive::resolve_relationship_target(
-                        source,
-                        node.attribute("Target")?,
-                    )
-                    .ok()?;
-                    Some((node.attribute("Type")?.to_owned(), target))
-                })
-                .collect(),
-        )
+        // every entry the name could mean: the import reads one, and which
+        // one is no business of the bound
+        let mut found: Option<Vec<(String, String)>> = None;
+        for entry in names.candidates(rels) {
+            let Ok(xml) = crate::xml_util::read_zip_string(archive, entry) else {
+                continue;
+            };
+            let Ok(document) = roxmltree::Document::parse(&xml) else {
+                continue;
+            };
+            found.get_or_insert_with(Vec::new).extend(
+                document
+                    .descendants()
+                    .filter(|node| node.has_tag_name("Relationship"))
+                    .filter(|node| node.attribute("TargetMode") != Some("External"))
+                    .filter_map(|node| {
+                        let target = crate::archive::resolve_relationship_target(
+                            source,
+                            node.attribute("Target")?,
+                        )
+                        .ok()?;
+                        Some((node.attribute("Type")?.to_owned(), target))
+                    }),
+            );
+        }
+        found
     };
     let root = relationships(archive, "_rels/.rels", "").unwrap_or_default();
     let workbook = root
@@ -2535,13 +2572,12 @@ mod tests {
         writer.finish().unwrap();
     }
 
-    /// The package's own relationships name more than the workbook: its
-    /// properties parts, under any name, and what those name in turn. They
-    /// count toward the bound like the workbook's parts.
-    #[test]
-    fn bounds_a_recalculation_by_every_part_the_package_relationships_reach() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("properties.xlsx");
+    /// A package whose root relationships name a properties part `docProps/app.bin` beside
+    /// the workbook, for a test to append that part and its relationships to
+    fn package_with_properties(dir: &Path) -> std::path::PathBuf {
+        use std::io::{Read, Write};
+
+        let path = dir.join("properties.xlsx");
         let rows = r#"<row r="1"><c r="A1"><v>1</v></c></row>"#;
         write_sheet_package_at(
             &path,
@@ -2552,47 +2588,110 @@ mod tests {
         // the root relationships, rewritten with a properties part next to the workbook
         let root = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.bin"/></Relationships>"#;
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-        let rebuilt = dir.path().join("rebuilt.xlsx");
-        {
-            use std::io::{Read, Write};
-            let mut writer = zip::ZipWriter::new(std::fs::File::create(&rebuilt).unwrap());
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            for index in 0..archive.len() {
-                let mut entry = archive.by_index(index).unwrap();
-                let name = entry.name().unwrap().into_owned();
-                let mut content = Vec::new();
-                entry.read_to_end(&mut content).unwrap();
-                writer.start_file(name.as_str(), options).unwrap();
-                if name == "_rels/.rels" {
-                    writer.write_all(root.as_bytes()).unwrap();
-                } else {
-                    writer.write_all(&content).unwrap();
-                }
+        let rebuilt = dir.join("rebuilt.xlsx");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&rebuilt).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            writer.start_file(name.as_str(), options).unwrap();
+            if name == "_rels/.rels" {
+                writer.write_all(root.as_bytes()).unwrap();
+            } else {
+                writer.write_all(&content).unwrap();
             }
-            writer.finish().unwrap();
         }
-        let child = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="extra.dat"/></Relationships>"#;
+        writer.finish().unwrap();
+        rebuilt
+    }
+
+    /// Relationships naming one part `target`
+    fn relationships_to(target: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="{target}"/></Relationships>"#
+        )
+    }
+
+    fn assert_bounded_by_whole_package(path: &Path) {
+        let bounds = |max_xml_bytes| RecalcBounds {
+            max_cells: 1 << 20,
+            max_xml_bytes,
+        };
+        let total = package_inflated_bytes(path);
+        check_recalc_bounds(path, bounds(total)).unwrap();
+        let refusal = check_recalc_bounds(path, bounds(total - 1)).unwrap_err();
+        assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
+    }
+
+    /// The package's own relationships reach parts the workbook's do not (its
+    /// properties); a part they name, and what that part names in turn, must
+    /// count toward the bound like the workbook's parts.
+    #[test]
+    fn bounds_a_recalculation_by_every_part_the_package_relationships_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let rebuilt = package_with_properties(dir.path());
         append_entries(
             &rebuilt,
             &[
                 ("docProps/app.bin", "<Properties/>".to_owned()),
-                ("docProps/_rels/app.bin.rels", child.to_owned()),
+                ("docProps/_rels/app.bin.rels", relationships_to("extra.dat")),
                 (
                     "docProps/extra.dat",
                     format!("<x>{}</x>", " ".repeat(32 * 1024)),
                 ),
             ],
         );
+        assert_bounded_by_whole_package(&rebuilt);
+    }
 
-        let bounds = |max_xml_bytes| RecalcBounds {
-            max_cells: 1 << 20,
-            max_xml_bytes,
-        };
-        let total = package_inflated_bytes(&rebuilt);
-        check_recalc_bounds(&rebuilt, bounds(total)).unwrap();
-        let refusal = check_recalc_bounds(&rebuilt, bounds(total - 1)).unwrap_err();
-        assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
+    /// Two entries may name the same part once case and separators are set
+    /// aside. The import reads the one stored under the exact name; the bound
+    /// must count what that one names whichever entry came last, and what any
+    /// other one names too, so no reading of the names leaves a part out.
+    #[test]
+    fn bounds_a_recalculation_by_every_entry_a_part_name_could_mean() {
+        let dir = tempfile::tempdir().unwrap();
+        let rebuilt = package_with_properties(dir.path());
+        append_entries(
+            &rebuilt,
+            &[
+                ("docProps/app.bin", "<Properties/>".to_owned()),
+                ("docProps/_rels/app.bin.rels", relationships_to("extra.dat")),
+                (
+                    "docProps/extra.dat",
+                    format!("<x>{}</x>", " ".repeat(32 * 1024)),
+                ),
+                (
+                    "docProps\\_rels\\APP.bin.rels",
+                    relationships_to("other.dat"),
+                ),
+                (
+                    "docProps/other.dat",
+                    format!("<y>{}</y>", " ".repeat(16 * 1024)),
+                ),
+            ],
+        );
+        assert_bounded_by_whole_package(&rebuilt);
+
+        let archive = zip::ZipArchive::new(std::fs::File::open(&rebuilt).unwrap()).unwrap();
+        let names = EntryNames::of(&archive);
+        assert_eq!(
+            names.candidates("docProps/_rels/app.bin.rels"),
+            [
+                "docProps/_rels/app.bin.rels",
+                "docProps\\_rels\\APP.bin.rels"
+            ]
+        );
+        assert_eq!(
+            names.candidates("docProps/_rels/App.bin.rels"),
+            [
+                "docProps/_rels/app.bin.rels",
+                "docProps\\_rels\\APP.bin.rels"
+            ]
+        );
     }
 
     /// The name index finds a part as tolerantly as the archive lookup it
@@ -2614,11 +2713,11 @@ mod tests {
         let archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let names = EntryNames::of(&archive);
         assert_eq!(
-            names.find("/xl/_rels/workbook.xml.rels"),
-            Some("xl\\_rels\\Workbook.xml.rels")
+            names.candidates("/xl/_rels/workbook.xml.rels"),
+            ["xl\\_rels\\Workbook.xml.rels"]
         );
-        assert_eq!(names.find("xl/My%20Part.xml"), Some("xl/My Part.xml"));
-        assert_eq!(names.find("xl/_rels/missing.xml.rels"), None);
+        assert_eq!(names.candidates("xl/My%20Part.xml"), ["xl/My Part.xml"]);
+        assert!(names.candidates("xl/_rels/missing.xml.rels").is_empty());
     }
 
     /// A part without relationships of its own is looked up once by name, not
