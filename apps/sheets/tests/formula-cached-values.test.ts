@@ -54,6 +54,14 @@ describe('formula cached values', () => {
     expect(cell).toContain('<f>')
   })
 
+  it('a boolean result gets t="b" with 1/0', async () => {
+    const xml = await saveWithFormulaValues([{ row: 1, column: 3, value: true }])
+    const cell = /<c[^>]*r="D2"[^>]*>[\s\S]*?<\/c>/.exec(xml)?.[0] ?? ''
+    expect(cell).toContain('t="b"')
+    expect(cell).toContain('<v>1</v>')
+    expect(cell).toContain('<f>')
+  })
+
   it('a null result clears the cached value but keeps the formula', async () => {
     const xml = await saveWithFormulaValues([{ row: 1, column: 3, value: null }])
     const cell = /<c[^>]*r="D2"[^>]*>[\s\S]*?<\/c>/.exec(xml)?.[0] ?? ''
