@@ -1004,6 +1004,113 @@ fn numbers_agree(a: f64, b: f64) -> bool {
     (a - b).abs() <= a.abs().max(b.abs()) * 1e-13
 }
 
+/// The refusal for a workbook past [`RecalcBounds`]. The renderer recognizes
+/// the text (`RECALC_TOO_LARGE` in recalc-limits.ts), so the two must match.
+pub const RECALC_TOO_LARGE: &str = "The workbook is too large for the formula engine here.";
+
+/// What a host lets the formula engine import, measured on the package as it
+/// is: each worksheet's `<dimension>` is whatever its producer wrote, so a
+/// bound read from it is no bound at all.
+#[derive(Debug, Clone, Copy)]
+pub struct RecalcBounds {
+    /// Cell elements across all worksheet parts
+    pub max_cells: u64,
+    /// Bytes the package's XML parts inflate to
+    pub max_xml_bytes: u64,
+}
+
+/// Refuses with [`RECALC_TOO_LARGE`] a workbook whose worksheets hold more
+/// cells, or whose XML parts inflate to more bytes, than `bounds` allow. Each
+/// part is inflated and scanned as a stream, stopping at the first bound it
+/// passes, so the check costs one read of what the import would read.
+pub fn check_recalc_bounds(path: &Path, bounds: RecalcBounds) -> Result<(), SidecarError> {
+    let file = std::fs::File::open(path).map_err(|error| SidecarError::Io(error.to_string()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        SidecarError::Workbook(format!(
+            "The formula engine could not read the workbook archive: {error}"
+        ))
+    })?;
+    let too_large = || SidecarError::Refused(RECALC_TOO_LARGE.into());
+    let mut cells = 0u64;
+    let mut xml_bytes = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|error| {
+            SidecarError::Workbook(format!(
+                "The formula engine could not read the workbook archive: {error}"
+            ))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|error| {
+                SidecarError::Workbook(format!(
+                    "The formula engine could not read the workbook archive: {error}"
+                ))
+            })?
+            .to_ascii_lowercase();
+        if !name.ends_with(".xml") {
+            continue;
+        }
+        let mut counter = name
+            .starts_with("xl/worksheets/")
+            .then(CellElementCounter::default);
+        loop {
+            let read = entry
+                .read(&mut buffer)
+                .map_err(|error| SidecarError::Io(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            xml_bytes += read as u64;
+            if xml_bytes > bounds.max_xml_bytes {
+                return Err(too_large());
+            }
+            if let Some(counter) = counter.as_mut() {
+                cells += counter.feed(&buffer[..read]);
+                if cells > bounds.max_cells {
+                    return Err(too_large());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Counts `<c>` start tags (`<c ...>`, `<c/>`, `<x:c ...>`) in a stream of
+/// XML bytes, carrying a tag name split across chunks.
+#[derive(Default)]
+struct CellElementCounter {
+    /// Inside a tag name, and its bytes so far (only the last few matter)
+    in_name: bool,
+    name: Vec<u8>,
+}
+
+impl CellElementCounter {
+    fn feed(&mut self, bytes: &[u8]) -> u64 {
+        let mut found = 0;
+        for &byte in bytes {
+            if self.in_name {
+                if byte.is_ascii_whitespace() || byte == b'>' || byte == b'/' {
+                    self.in_name = false;
+                    let local = match self.name.iter().rposition(|&b| b == b':') {
+                        Some(colon) => &self.name[colon + 1..],
+                        None => &self.name[..],
+                    };
+                    if local == b"c" {
+                        found += 1;
+                    }
+                } else if self.name.len() < 64 {
+                    self.name.push(byte);
+                }
+            } else if byte == b'<' {
+                self.in_name = true;
+                self.name.clear();
+            }
+        }
+        found
+    }
+}
+
 /// True when any worksheet part carries a `<f>` element. A stale-cache audit
 /// needs the workbook imported; scanning the deflated worksheet parts first
 /// lets a formula-free workbook skip that import entirely.
@@ -2148,6 +2255,38 @@ mod tests {
             .err()
             .expect("an unreadable worksheet must not evaluate");
         assert!(matches!(error, SidecarError::Refused(_)), "{error:?}");
+    }
+
+    /// `<dimension>` is whatever the producer wrote: a sheet that claims one
+    /// cell may hold any number. The bounds count the cell elements the
+    /// package really holds (namespace prefix or not) and the XML bytes it
+    /// really inflates to.
+    #[test]
+    fn bounds_a_recalculation_by_the_cells_a_package_really_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><f>A1+B1</f></c></row><row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"/></row>"#;
+        let path = dir.path().join("understated.xlsx");
+        write_sheet_package(&path, false, &worksheet("A1", rows));
+        let bounds = |max_cells, max_xml_bytes| RecalcBounds {
+            max_cells,
+            max_xml_bytes,
+        };
+
+        let refusal = check_recalc_bounds(&path, bounds(4, 1 << 20)).unwrap_err();
+        assert!(matches!(refusal, SidecarError::Refused(_)));
+        assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
+        check_recalc_bounds(&path, bounds(5, 1 << 20)).unwrap();
+
+        // the XML the package inflates to, whatever its entries declare
+        let refusal = check_recalc_bounds(&path, bounds(5, 512)).unwrap_err();
+        assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
+
+        // a prefixed SpreadsheetML document counts the same cells
+        let prefixed = dir.path().join("prefixed.xlsx");
+        let sheet = r#"<?xml version="1.0"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:dimension ref="A1"/><x:sheetData><x:row r="1"><x:c r="A1"><x:v>1</x:v></x:c><x:c r="B1"><x:v>2</x:v></x:c></x:row></x:sheetData><x:cols/></x:worksheet>"#;
+        write_sheet_package(&prefixed, false, sheet);
+        assert!(check_recalc_bounds(&prefixed, bounds(1, 1 << 20)).is_err());
+        check_recalc_bounds(&prefixed, bounds(2, 1 << 20)).unwrap();
     }
 
     /// A formula-free 1904 workbook cannot carry a stale cache: the audit

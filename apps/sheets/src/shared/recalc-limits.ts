@@ -3,7 +3,10 @@
  * then stops asking and tells the person why the formula cells keep the file's values.
  */
 
-/** The workbook is past what the formula engine may evaluate here (the web page's memory bound) */
+/**
+ * The workbook is past what the formula engine may evaluate here (the web page's memory bound).
+ * The engine sends this text too (RECALC_TOO_LARGE in recalc.rs).
+ */
 export const RECALC_TOO_LARGE = 'The workbook is too large for the formula engine here.'
 
 /** The formula engine stopped on this workbook (its importer refused the file) */

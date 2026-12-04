@@ -20,7 +20,8 @@ describe('recalcRefusal', () => {
     expect(recalcRefusal('xlsx engine is busy with another recalculation')).toBeNull()
   })
 
-  it('reads the 1904 refusal the engine sends', () => {
+  it('reads the refusals the engine sends', () => {
     expect(engineSource('recalc.rs')).toContain(`"${RECALC_DATE_1904}"`)
+    expect(engineSource('recalc.rs')).toContain(`"${RECALC_TOO_LARGE}"`)
   })
 })

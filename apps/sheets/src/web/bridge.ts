@@ -86,8 +86,11 @@ interface WebSession {
 
 /**
  * The formula engine evaluates the whole workbook inside the page's worker, at about 460 bytes
- * of memory per grid cell while it imports (the desktop allows 2M cells in a process of its
- * own). Past either bound a page keeps the file's cached values and says why.
+ * of memory per cell while it imports (the desktop allows 2M cells in a process of its own).
+ * Past either bound a page keeps the file's cached values and says why. The grid size is the
+ * one the open reports, read from each sheet's `<dimension>` where it is large, which a
+ * producer writes as it likes: the engine measures the cells and XML the package really holds
+ * before it imports (RECALC_BOUNDS in xlsx-wasm), and this check only spares it that work.
  */
 const WEB_RECALC_MAX_GRID_CELLS = 1_000_000
 const WEB_RECALC_MAX_FILE_BYTES = 32 * 1024 * 1024
