@@ -7,7 +7,8 @@
 //! archive commands.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,9 @@ use serde_json::Value;
 use xlsx_sidecar::archive::{
     EntryContent, archive_manifest, read_entries_to_dir, save_archive, scan_entries_for_text,
 };
-use xlsx_sidecar::recalc::{RecalcCache, RecalcEdit, RecalcRead, recalc_cells};
+use xlsx_sidecar::recalc::{
+    RecalcBounds, RecalcCache, RecalcEdit, RecalcRead, check_recalc_bounds, recalc_cells,
+};
 use xlsx_sidecar::{CellRange, SidecarError, WorkbookSessions};
 
 const PROTOCOL_VERSION: u8 = 1;
@@ -159,9 +162,30 @@ fn to_json_value<T: Serialize>(value: T) -> Result<Value, SidecarError> {
     serde_json::to_value(value).map_err(SidecarError::from)
 }
 
+/// What the formula engine may import in a page: about 460 bytes of memory per
+/// cell while it imports, in an instance of its own. Measured on the package
+/// (the cells it really holds, the XML it really inflates to), not on the
+/// `<dimension>` the open reports, which a producer writes as it likes.
+const RECALC_BOUNDS: RecalcBounds = RecalcBounds {
+    max_cells: 1_000_000,
+    max_xml_bytes: 256 * 1024 * 1024,
+};
+
 thread_local! {
     static SESSIONS: RefCell<WorkbookSessions> = RefCell::new(WorkbookSessions::new());
     static RECALC: RefCell<RecalcCache> = RefCell::new(RecalcCache::new());
+    /// Files that passed RECALC_BOUNDS: a /work file never changes under its
+    /// name, so each is measured once until the worker forgets it
+    static ADMITTED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn admit(path: &Path) -> Result<(), SidecarError> {
+    if ADMITTED.with(|admitted| admitted.borrow().contains(path)) {
+        return Ok(());
+    }
+    check_recalc_bounds(path, RECALC_BOUNDS)?;
+    ADMITTED.with(|admitted| admitted.borrow_mut().insert(path.to_path_buf()));
+    Ok(())
 }
 
 fn handle(request: Request) -> Response {
@@ -182,8 +206,11 @@ fn handle(request: Request) -> Response {
             );
         }
         Command::RecalcCells { path, edits, reads } => {
-            let result = RECALC.with(|cache| {
-                recalc_cells(&mut cache.borrow_mut(), &path, &edits, &reads).and_then(to_json_value)
+            let result = admit(&path).and_then(|()| {
+                RECALC.with(|cache| {
+                    recalc_cells(&mut cache.borrow_mut(), &path, &edits, &reads)
+                        .and_then(to_json_value)
+                })
             });
             return match result {
                 Ok(value) => Response::success(request_id, value),
@@ -192,6 +219,7 @@ fn handle(request: Request) -> Response {
         }
         Command::ForgetRecalc { path } => {
             RECALC.with(|cache| cache.borrow_mut().purge(&path));
+            ADMITTED.with(|admitted| admitted.borrow_mut().remove(&path));
             return Response::success(request_id, serde_json::json!({ "forgotten": true }));
         }
         command => command,
