@@ -8195,12 +8195,25 @@ export function customWithoutErrorFlag(
 /// editor copies the cell's custom into the value it writes); the rest of either custom stays.
 /// Each such cell gets a new data object, and its row a new map: one value object may stand for
 /// many cells of a range, each with custom of its own, and is never changed in place.
+/// A value object that stands for many cells (Ctrl+Enter fills the selection with the value of
+/// the cell it edits) carries one cell's custom: each cell keeps its own instead, its lock and
+/// the rest, without the error flag.
 export function clearReplacedErrorConstants(
   current: (row: number, column: number) => ICellData | null | undefined,
   cellValue: unknown,
 ): void {
   if (typeof cellValue !== 'object' || cellValue === null) return
   const rows = cellValue as Record<string, unknown>
+  const seen = new Set<object>()
+  const shared = new Set<object>()
+  for (const rowValue of Object.values(rows)) {
+    if (typeof rowValue !== 'object' || rowValue === null) continue
+    for (const cell of Object.values(rowValue as Record<string, unknown>)) {
+      if (typeof cell !== 'object' || cell === null) continue
+      if (seen.has(cell)) shared.add(cell)
+      else seen.add(cell)
+    }
+  }
   for (const [rowKey, rowValue] of Object.entries(rows)) {
     if (typeof rowValue !== 'object' || rowValue === null) continue
     let row: Record<string, unknown> | undefined
@@ -8208,10 +8221,14 @@ export function clearReplacedErrorConstants(
       if (typeof cell !== 'object' || cell === null) continue
       const data = cell as ICellData
       if (!('v' in data || 'p' in data || 'f' in data || 'si' in data)) continue
-      const base =
-        data.custom !== undefined ? data.custom : current(Number(rowKey), Number(columnKey))?.custom
-      const custom = customWithoutErrorFlag(base)
-      if (custom === undefined) continue
+      const own = current(Number(rowKey), Number(columnKey))?.custom
+      let custom: Record<string, unknown> | null | undefined
+      if (shared.has(cell) && typeof data.custom === 'object' && data.custom !== null) {
+        custom = customWithoutErrorFlag(own) ?? own ?? null
+      } else {
+        custom = customWithoutErrorFlag(data.custom !== undefined ? data.custom : own)
+        if (custom === undefined) continue
+      }
       row ??= { ...(rowValue as Record<string, unknown>) }
       row[columnKey] = { ...data, custom: custom as ICellData['custom'] }
     }

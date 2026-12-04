@@ -23,6 +23,7 @@ import '@univerjs/sheets/facade'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { formulaCacheValue } from '../src/renderer/formula-values'
+import { CELL_LOCKED_KEY } from '../src/renderer/sheet-protection'
 import {
   CELL_ERROR_KEY,
   clearErrorConstantsBeforeWrite,
@@ -58,7 +59,21 @@ describe('an error constant across Univer commands, undo and redo', () => {
           name: 'Sheet1',
           rowCount: 10,
           columnCount: 5,
-          cellData: { 0: { 0: errorConstant() } },
+          cellData: {
+            0: { 0: errorConstant() },
+            1: {
+              0: {
+                ...errorConstant(),
+                custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: false },
+              },
+              1: { v: 'b', custom: { [CELL_LOCKED_KEY]: true } },
+              2: { v: 'c' },
+            },
+            2: {
+              0: { v: 'a', custom: { [CELL_LOCKED_KEY]: false } },
+              1: { v: 'b', custom: { [CELL_LOCKED_KEY]: true } },
+            },
+          },
         },
       },
     })
@@ -127,5 +142,29 @@ describe('an error constant across Univer commands, undo and redo', () => {
     commands.syncExecuteCommand(RedoCommand.id)
     expect(raw(0, 0)?.custom?.[CELL_ERROR_KEY]).toBeUndefined()
     expect(cacheOfReference()).toBe('#REF!')
+  })
+
+  /// Ctrl+Enter: one value object for every cell of the selection, with the custom Univer's
+  /// editor copied from the cell it edits
+  const fill = (row: number, columns: number, value: ICellData) =>
+    commands.syncExecuteCommand(SetRangeValuesCommand.id, {
+      unitId: 'wb',
+      subUnitId: 's1',
+      range: { startRow: row, startColumn: 0, endRow: row, endColumn: columns - 1 },
+      value,
+    })
+
+  // The edited cell's custom went to every cell of the selection: the next cell lost its lock
+  it('keeps each cell its own custom when one value fills the selection', () => {
+    fill(1, 3, { v: 'x', custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: false } })
+    expect(raw(1, 0)).toMatchObject({ v: 'x', custom: { [CELL_LOCKED_KEY]: false } })
+    expect(raw(1, 0)?.custom?.[CELL_ERROR_KEY]).toBeUndefined()
+    expect(raw(1, 1)).toMatchObject({ v: 'x', custom: { [CELL_LOCKED_KEY]: true } })
+    expect(raw(1, 2)?.v).toBe('x')
+    expect(raw(1, 2)?.custom ?? undefined).toBeUndefined()
+
+    fill(2, 2, { v: 'y', custom: { [CELL_LOCKED_KEY]: false } })
+    expect(raw(2, 0)).toMatchObject({ v: 'y', custom: { [CELL_LOCKED_KEY]: false } })
+    expect(raw(2, 1)).toMatchObject({ v: 'y', custom: { [CELL_LOCKED_KEY]: true } })
   })
 })
