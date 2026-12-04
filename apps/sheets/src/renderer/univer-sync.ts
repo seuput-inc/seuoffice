@@ -2997,10 +2997,9 @@ async function runFormulaRecalc(
     const loadedWindow = state.loadedRanges.get(sheetId)
     const viewportStartRow = loadedWindow?.startRow ?? 0
     // A run over the window the last one read in part, with the same edits, reads on from where
-    // that one stopped and adds to what it found
-    const editsKey = edits
-      .map((edit) => `${edit.sheetId}\t${edit.row}\t${edit.column}\t${edit.input}`)
-      .join('\n')
+    // that one stopped and adds to what it found. The key is JSON: a value holding a tab or a
+    // newline cannot make two edit lists read the same.
+    const editsKey = JSON.stringify(edits)
     const from = recalcResumeFrom(state.recalc.follow.get(sheetId), loadedWindow, editsKey)
     const {
       batches,
