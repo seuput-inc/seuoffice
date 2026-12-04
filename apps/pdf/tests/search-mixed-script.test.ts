@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { PDFDocument, StandardFonts } from 'pdf-lib'
 import { describe, expect, it } from 'vitest'
 import { subsetTtf } from '../src/main/font-subset'
 import { loadPdfium, saveDoc } from '../src/main/text-edit'
@@ -102,4 +103,26 @@ describe('search hits in a line mixing Hangul, Latin and digits', () => {
       }
     })
   }
+})
+
+describe('search hits in a fixed-pitch run', () => {
+  it('land on the exact glyph cells (Courier 20pt)', async () => {
+    const pdf = await PDFDocument.create()
+    const page = pdf.addPage([300, 200])
+    const courier = await pdf.embedFont(StandardFonts.Courier)
+    page.drawText('iiiiiiiiWW', { x: 20, y: 100, size: 20, font: courier })
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+    const doc = await getDocument({ data: await pdf.save() }).promise
+    try {
+      const index = await buildSearchIndex(doc)
+      const hits = searchInIndex(index, 'WW')
+      expect(hits).toHaveLength(1)
+      // Courier's glyphs are all 0.6 em: 'WW' starts after eight 12pt cells
+      const [x1, , x2] = hits[0]!.rects[0]!
+      expect(x1).toBeCloseTo(116, 3)
+      expect(x2).toBeCloseTo(140, 3)
+    } finally {
+      await doc.loadingTask.destroy()
+    }
+  })
 })
