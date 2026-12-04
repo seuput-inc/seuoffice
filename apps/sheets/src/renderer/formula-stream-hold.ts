@@ -63,11 +63,13 @@ export function noteFormulaStreamChunk(): void {
  * evaluated while its precedent still read an unloaded sheet keeps that stale
  * value (SUMIFS keyed on a cross-sheet lookup stuck at 0). Recalculate
  * everything once the workbook is complete, like Excel's recalc on open.
+ * False when no hold is installed to run it.
  */
-export function requestFullRecalcAfterStream(): void {
-  if (!current) return
+export function requestFullRecalcAfterStream(): boolean {
+  if (!current?.schedule) return false
   current.fullRecalc = true
-  current.schedule?.()
+  current.schedule()
+  return true
 }
 
 export function installFormulaStreamHold(runtime: UniverRuntime): void {

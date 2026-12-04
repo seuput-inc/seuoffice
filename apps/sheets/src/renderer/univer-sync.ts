@@ -199,6 +199,7 @@ import type { ExternalLinkCell } from '../shared/desktop-api'
 import { RECALC_DATE_1904, RECALC_TOO_LARGE, RECALC_UNREADABLE } from '../shared/recalc-limits'
 import { isManualCalculation } from './calc-options'
 import { whenGridTakesInput } from './grid-ready'
+import { fullRecalcApplied } from './full-recalc-applied'
 import { runFacesFor } from './cell-font-fallback'
 import { noteFormulaStreamChunk, requestFullRecalcAfterStream } from './formula-stream-hold'
 import { endLoadingNotice, showLoadingNotice } from './loading-notice'
@@ -6411,39 +6412,21 @@ async function preloadEntireWorkbookInner(
   }
   if (lazyWorkbookRef.current === state) {
     state.flags.preloadComplete = true
-    const recalculating = state.formulaMode && !isManualCalculation(runtime)
-    const recalculated = recalculating ? calculationEnded(runtime) : Promise.resolve()
-    if (recalculating) requestFullRecalcAfterStream()
+    // the forced cycle starts a hold period after the request, so the wait subscribes in time
+    const requested =
+      state.formulaMode && !isManualCalculation(runtime) && requestFullRecalcAfterStream()
+    const recalculated = requested
+      ? fullRecalcApplied(runtime.univerAPI.getFormula(), () => lazyWorkbookRef.current === state)
+      : Promise.resolve(true)
     // The person is told the workbook is in once a click selects the cell under it and the
     // open's full recalculation has filled the formula cells: told earlier, the first click was
     // lost, the typing after it overwrote A1, and the formula columns still showed blank.
-    void Promise.all([whenGridTakesInput(runtime), recalculated]).then(([readiness]) => {
-      if (lazyWorkbookRef.current !== state || readiness !== 'rendered') return
+    void Promise.all([whenGridTakesInput(runtime), recalculated]).then(([readiness, applied]) => {
+      if (lazyWorkbookRef.current !== state || readiness !== 'rendered' || !applied) return
       // a read-only open (the web viewer) is told the workbook is in, not that it can be edited
       setMessage(t(state.file.readOnly ? 'appFullyLoadedReadOnly' : 'appFullyLoaded'))
     })
   }
-}
-
-/** The open's full recalculation is held while file data streams in, then runs as one cycle */
-const OPEN_RECALC_WAIT_MS = 10_000
-
-/** Resolves at the formula engine's next calculation end, or after OPEN_RECALC_WAIT_MS */
-function calculationEnded(runtime: UniverRuntime): Promise<void> {
-  return new Promise((resolve) => {
-    let disposable: { dispose(): void } | undefined
-    const finish = (): void => {
-      clearTimeout(timer)
-      disposable?.dispose()
-      resolve()
-    }
-    const timer = setTimeout(finish, OPEN_RECALC_WAIT_MS)
-    try {
-      disposable = runtime.univerAPI.getFormula().calculationEnd(finish) ?? undefined
-    } catch {
-      finish()
-    }
-  })
 }
 
 function recordHyperlinks(
