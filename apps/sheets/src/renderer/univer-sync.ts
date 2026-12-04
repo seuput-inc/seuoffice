@@ -5610,10 +5610,12 @@ export function patchWorksheetRangeInner(
               },
             }
           : {}),
+        // A formula installed without its formula (cache mode) holds its cached error as a
+        // constant: a formula passing it on caches that error too.
         ...installCustom(
           shrinks && typeof displayValue === 'number',
           effectiveStyle,
-          cell.isError === true && !cell.formula,
+          cell.isError === true && !(useFormulas && cell.formula),
         ),
       }
       // Only cells with their own xf override row/col defaults.
