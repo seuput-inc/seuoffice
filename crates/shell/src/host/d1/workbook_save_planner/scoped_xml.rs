@@ -140,7 +140,8 @@ pub(super) fn elements(
         }
         let local = name.rsplit_once(':').map_or(name, |(_, local)| local);
         let kept = keep(local);
-        let attributes = if kept || body[name_end..].contains("xmlns") {
+        // strict reading checks every tag's attributes, collected or not
+        let attributes = if kept || strict || body[name_end..].contains("xmlns") {
             match attributes(&body[name_end..], strict) {
                 Some(attributes) => attributes,
                 None if strict => return malformed(),
@@ -297,6 +298,19 @@ mod tests {
     fn a_binding_on_the_element_itself_counts() {
         let xml = format!(r#"<root><part xmlns:x='{REL}' x:id='one'/></root>"#);
         assert_eq!(ids(&xml), [Some("one".into())]);
+    }
+
+    #[test]
+    fn strict_reading_checks_the_attributes_of_elements_it_does_not_collect() {
+        for xml in [
+            r#"<a dup="1" dup="2"><b/></a>"#,
+            r#"<a><c x="&bogus;"/><b/></a>"#,
+            r#"<a><c x="<"/><b/></a>"#,
+            "<a><c x=1/><b/></a>",
+        ] {
+            assert!(elements(xml, true, &|local| local == "b").is_err(), "{xml}");
+            assert!(elements(xml, false, &|local| local == "b").is_ok(), "{xml}");
+        }
     }
 
     #[test]

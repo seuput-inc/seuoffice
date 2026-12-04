@@ -367,7 +367,8 @@ export function scopedElements(
     const local = colon < 0 ? name : name.slice(colon + 1)
     const kept = keep(local)
     let attributes = new Map<string, string>()
-    if (kept || rest.includes('xmlns')) {
+    // strict reading checks every tag's attributes, collected or not
+    if (kept || strict || rest.includes('xmlns')) {
       const read = readAttributes(rest, strict)
       if (read === null && strict) throw malformed()
       attributes = read ?? attributes
