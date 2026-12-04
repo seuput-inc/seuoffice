@@ -39,6 +39,7 @@ import {
   type ImageAdd,
   relsPathFor,
   resolveChartPivotSource,
+  resolvePartNameTarget,
   resolveRelTarget,
   type ShapeAdd,
 } from './xlsx-drawing-add'
@@ -2552,7 +2553,7 @@ async function shiftAnchoredSheetParts(
     if (target === undefined) continue
     let partPath: string
     try {
-      partPath = resolveRelTarget(worksheetPath, target)
+      partPath = resolvePartNameTarget(worksheetPath, target)
     } catch (error) {
       throw new Error(`${relsPath}: ${error instanceof Error ? error.message : String(error)}`, {
         cause: error,

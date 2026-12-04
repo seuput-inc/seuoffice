@@ -216,6 +216,39 @@ pub(in crate::host::d1) fn resolve_rel_target(
         Ok(parts.join("/"))
     }
 }
+/// The part a relationship target names, read the way a part name must be
+/// written (OPC part names): a target with a backslash, an empty segment, a
+/// segment ending in a dot, a percent-encoded slash, a fragment or query, or
+/// whitespace is refused, as is everything `resolve_rel_target` refuses.
+/// Callers that must not take a malformed target for a missing part use this.
+pub(in crate::host::d1) fn resolve_part_name_target(
+    from_part: &str,
+    target: &str,
+) -> Result<String, String> {
+    let invalid = || Err("Invalid OPC relationship target.".to_string());
+    let lower = target.to_ascii_lowercase();
+    if target.is_empty()
+        || target
+            .chars()
+            .any(|c| matches!(c, '\\' | '#' | '?') || c.is_whitespace() || c.is_control())
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return invalid();
+    }
+    let resolved = resolve_rel_target(from_part, target)?;
+    let decoded = percent_encoding::percent_decode_str(target)
+        .decode_utf8()
+        .map_err(|_| "Invalid OPC relationship target.")?;
+    // an absolute target starts with one empty segment before its first slash
+    let path = decoded.strip_prefix('/').unwrap_or(&decoded);
+    if path.split('/').any(|segment| {
+        segment.is_empty() || (segment.ends_with('.') && segment != "." && segment != "..")
+    }) {
+        return invalid();
+    }
+    Ok(resolved)
+}
 /// Resolve the original name through workbook.xml and its relationship part.
 pub(super) fn resolve_worksheet_path(
     pkg: &mut PackageEditor<'_>,

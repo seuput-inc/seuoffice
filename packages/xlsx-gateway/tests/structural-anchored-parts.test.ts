@@ -200,7 +200,18 @@ describe('rows shift the drawings and tables a worksheet anchors', () => {
   })
 
   it('refuses to save when a relationship target is not a package path', async () => {
-    for (const target of ['../../../outside.xml', '%zz', 'https://example.com/drawing.xml']) {
+    for (const target of [
+      '../../../outside.xml',
+      '%zz',
+      'https://example.com/drawing.xml',
+      'C:/drawings/drawing1.xml',
+      '..\\drawings\\drawing1.xml',
+      '../drawings//drawing1.xml',
+      '../drawings/drawing1.xml/',
+      '../drawings/drawing1.xml.',
+      '..%2Fdrawings%2Fdrawing1.xml',
+      '../drawings/drawing1.xml#part',
+    ]) {
       const broken = rels('"').replace('../drawings/drawing1.xml', target)
       await expect(save(await workbook(sheetXml('"'), broken), INSERT)).rejects.toThrow(
         'Invalid OPC relationship target',

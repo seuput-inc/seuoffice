@@ -1025,6 +1025,31 @@ export function resolveRelTarget(fromPart: string, target: string): string {
   return resolved
 }
 
+/// The part a relationship target names, read the way a part name must be
+/// written (OPC part names): a target with a backslash, an empty segment, a
+/// segment ending in a dot, a percent-encoded slash, a fragment or query, or
+/// whitespace is refused, as is everything resolveRelTarget refuses. Callers
+/// that must not take a malformed target for a missing part use this one.
+export function resolvePartNameTarget(fromPart: string, target: string): string {
+  if (
+    target === '' ||
+    /[\\#?\s]/.test(target) ||
+    [...target].some((char) => char.charCodeAt(0) < 0x20) ||
+    /%2f|%5c/i.test(target)
+  ) {
+    throw new Error('Invalid OPC relationship target.')
+  }
+  const resolved = resolveRelTarget(fromPart, target)
+  const segments = decodeURIComponent(target).split('/')
+  // an absolute target starts with one empty segment before its first slash
+  for (const segment of target.startsWith('/') ? segments.slice(1) : segments) {
+    if (segment === '' || (segment.endsWith('.') && segment !== '.' && segment !== '..')) {
+      throw new Error('Invalid OPC relationship target.')
+    }
+  }
+  return resolved
+}
+
 /// Adds a relationship (creating the rels part when missing); returns its id.
 export async function appendRelationship(
   pkg: MutablePackage,
