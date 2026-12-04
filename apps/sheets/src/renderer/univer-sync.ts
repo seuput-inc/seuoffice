@@ -6437,7 +6437,11 @@ async function preloadEntireWorkbookInner(
     const requested =
       state.formulaMode && !isManualCalculation(runtime) && requestFullRecalcAfterStream()
     const recalculated = requested
-      ? fullRecalcApplied(runtime.univerAPI.getFormula(), () => lazyWorkbookRef.current === state)
+      ? fullRecalcApplied(
+          runtime.univerAPI.getFormula(),
+          () => lazyWorkbookRef.current === state,
+          () => void requestFullRecalcAfterStream(),
+        )
       : Promise.resolve(true)
     // The person is told the workbook is in once a click selects the cell under it and the
     // open's full recalculation has filled the formula cells: told earlier, the first click was
