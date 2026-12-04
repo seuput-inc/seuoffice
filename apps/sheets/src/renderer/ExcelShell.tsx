@@ -2511,7 +2511,7 @@ function Ribbon({
         {selectedShape && (
           <RibbonGroup label={t('appGroupShapeStyles')}>
             <ColorDropdown
-              label="Shape fill"
+              label={t('appShapeFill')}
               data-tip={t('appShapeFill')}
               split={hasPaint(selectedShape.fillColor)}
               display={
@@ -2525,7 +2525,7 @@ function Ribbon({
               onPick={(hex) => onCommand(`shape-fill:${hex ?? 'none'}`)}
             />
             <ColorDropdown
-              label="Shape outline"
+              label={t('appShapeOutline')}
               data-tip={t('appShapeOutline')}
               split={hasPaint(selectedShape.lineColor)}
               display={
@@ -2687,7 +2687,7 @@ function Ribbon({
               {t('appShapes')}
               <CaretIcon />
               <ShapeGallerySelect
-                label="Shapes"
+                label={t('appShapes')}
                 onPick={(prst) => onCommand(`insert-shape:${prst}`)}
               />
             </span>
@@ -3122,7 +3122,7 @@ function Ribbon({
             </span>
             <MenuSelect
               cover
-              label="AutoSum"
+              label={t('appAutoSum')}
               options={autoSumOptions(t)}
               onPick={(value) => onCommand(`autofn:${value}`)}
             />
@@ -3859,7 +3859,7 @@ function Ribbon({
           <div className="inline-tools">
             <EditableMenuSelect
               className="select-like font-name"
-              label="Font family"
+              label={t('appFontFamilyTip')}
               data-tip={t('appFontFamilyTip')}
               value={echoFamily}
               options={familyOptions}
@@ -3877,7 +3877,7 @@ function Ribbon({
             />
             <EditableMenuSelect
               className="select-like font-size"
-              label="Font size"
+              label={t('appFontSizeTip')}
               data-tip={t('appFontSizeTip')}
               value={String(echoSize)}
               options={sizeOptions.map((size) => ({ value: String(size), label: String(size) }))}
@@ -3964,7 +3964,7 @@ function Ribbon({
               <ToolSymbol symbol="x₂" />
             </button>
             <ColorDropdown
-              label="Font color"
+              label={t('appFontColor')}
               data-tip={t('appFontColor')}
               split
               display={
@@ -3980,7 +3980,7 @@ function Ribbon({
               }}
             />
             <ColorDropdown
-              label="Fill color"
+              label={t('appFillColor')}
               data-tip={t('appFillColor')}
               split
               display={
@@ -3998,7 +3998,7 @@ function Ribbon({
             />
             <MenuSelect
               className="select-like compact"
-              label="Borders"
+              label={t('appBorders')}
               data-tip={t('appBorders')}
               display={
                 <>
@@ -4022,7 +4022,7 @@ function Ribbon({
               onPick={(value) => onCommand(`border:${value}:${borderColor}`)}
             />
             <ColorDropdown
-              label="Border color"
+              label={t('appBorderColor')}
               data-tip={t('appBorderColor')}
               display={
                 <span className="swatch-letter">
@@ -4072,7 +4072,7 @@ function Ribbon({
             </button>
             <MenuSelect
               className="select-like compact"
-              label="Orientation"
+              label={t('dlgFcOrientation')}
               data-tip={t('dlgFcOrientation')}
               display={<ToolSymbol symbol="⤴" />}
               options={[
@@ -4126,7 +4126,7 @@ function Ribbon({
             </button>
             <MenuSelect
               className="select-like compact"
-              label="Merge cells"
+              label={t('appMergeCells')}
               data-tip={t('appMergeCells')}
               display={
                 <>
@@ -4203,7 +4203,7 @@ function Ribbon({
             <CaretIcon />
             <MenuSelect
               cover
-              label="Format as Table"
+              label={t('appFormatAsTable')}
               options={[
                 { value: 'TableStyleLight1', label: t('appTableStyleLight1') },
                 { value: 'TableStyleLight9', label: t('appTableStyleLight9') },
@@ -4221,7 +4221,7 @@ function Ribbon({
             <CaretIcon />
             <MenuSelect
               cover
-              label="Cell Styles"
+              label={t('appCellStyles')}
               options={[
                 { value: 'good', label: t('appStyleGood') },
                 { value: 'bad', label: t('appStyleBad') },
@@ -4302,7 +4302,7 @@ function Ribbon({
             </button>
             <MenuSelect
               className="select-like compact"
-              label="Format"
+              label={t('appFormatMenu')}
               data-tip={t('appFormatMenu')}
               display={
                 <>
@@ -4325,7 +4325,7 @@ function Ribbon({
           <div className="inline-tools">
             <MenuSelect
               className="select-like compact"
-              label="AutoSum"
+              label={t('appAutoSum')}
               data-tip={t('appAutoSumTitle')}
               display={
                 <>
@@ -4337,7 +4337,7 @@ function Ribbon({
             />
             <MenuSelect
               className="select-like compact"
-              label="Sort & Filter"
+              label={t('appGroupSortFilter')}
               data-tip={t('appGroupSortFilter')}
               display={
                 <>
@@ -4356,7 +4356,7 @@ function Ribbon({
             />
             <MenuSelect
               className="select-like compact"
-              label="Fill"
+              label={t('appFillMenu')}
               data-tip={t('appFillMenu')}
               display={
                 <>
@@ -4375,7 +4375,7 @@ function Ribbon({
             />
             <MenuSelect
               className="select-like compact"
-              label="Clear"
+              label={t('appClear')}
               data-tip={t('appClear')}
               display={
                 <>
@@ -4898,7 +4898,7 @@ function NumberFormatSelect({
   return (
     <MenuSelect
       className="select-like"
-      label="Number format"
+      label={t('appCtxNumberFormat')}
       data-tip={pattern || t('dlgFcNumGeneral')}
       value={current}
       display={localized(current)}
