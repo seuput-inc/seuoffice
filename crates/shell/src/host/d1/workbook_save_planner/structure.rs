@@ -2197,7 +2197,7 @@ fn shift_anchored_parts(
         else {
             continue;
         };
-        let path = super::state::resolve_rel_target(sheet_path, target)
+        let path = super::state::resolve_part_name_target(sheet_path, target)
             .map_err(|error| format!("{rels_path}: {error}"))?;
         if !pkg.has(&path)? {
             continue;
@@ -2980,6 +2980,13 @@ mod tests {
             "../../../outside.xml",
             "%zz",
             "https://example.com/drawing.xml",
+            "C:/drawings/drawing1.xml",
+            r"..\drawings\drawing1.xml",
+            "../drawings//drawing1.xml",
+            "../drawings/drawing1.xml/",
+            "../drawings/drawing1.xml.",
+            "..%2Fdrawings%2Fdrawing1.xml",
+            "../drawings/drawing1.xml#part",
         ] {
             let rels = BOTH_RELS.replace("../drawings/drawing1.xml", target);
             let mut source = package("r", Some(&rels));
