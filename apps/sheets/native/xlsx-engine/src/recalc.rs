@@ -2128,6 +2128,28 @@ mod tests {
         assert_eq!(result.cells.len(), 1);
     }
 
+    /// A model the importer rejects is rejected the same way on every try, so
+    /// the failure is a refusal a host stops asking on, not a failed run.
+    #[test]
+    fn refuses_a_workbook_the_importer_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.xlsx");
+        write_sheet_package(&path, false, "<worksheet><sheetData><row r=\"1\">");
+        let reads = [RecalcRead {
+            sheet: "Sheet1".into(),
+            range: CellRange {
+                start_row: 0,
+                end_row: 0,
+                start_column: 0,
+                end_column: 0,
+            },
+        }];
+        let error = recalc_cells(&mut RecalcCache::new(), &path, &[], &reads)
+            .err()
+            .expect("an unreadable worksheet must not evaluate");
+        assert!(matches!(error, SidecarError::Refused(_)), "{error:?}");
+    }
+
     /// A formula-free 1904 workbook cannot carry a stale cache: the audit
     /// answers empty without importing, so it need not be skipped.
     #[test]
