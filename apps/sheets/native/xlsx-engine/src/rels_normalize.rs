@@ -52,8 +52,10 @@ pub(crate) fn load_model(path: &Path) -> Result<Model<'static>, SidecarError> {
     Model::from_workbook(workbook, "en").map_err(import_error)
 }
 
+/// The importer reads the same bytes the same way every time: a model it
+/// rejects is a refusal, not a run that may succeed on the next try.
 fn import_error(error: impl std::fmt::Display) -> SidecarError {
-    SidecarError::Workbook(format!("Formula engine import failed: {error}"))
+    SidecarError::Refused(format!("Formula engine import failed: {error}"))
 }
 
 /// One relationship part of the package.

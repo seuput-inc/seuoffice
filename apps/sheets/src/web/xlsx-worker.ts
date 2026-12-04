@@ -4,6 +4,7 @@ import wasmUrl from './generated/xlsx-wasm.wasm?url'
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from '@seuoffice/web-platform/wasi'
 import type { ResolvedWorkbookSave } from '../main/workbook-save-resolve'
 import { RECALC_UNREADABLE } from '../shared/recalc-limits'
+import { settleRecalcReply } from './recalc-reply'
 import { readRedactions } from './xlsx-entries'
 
 const PROTOCOL_VERSION = 1
@@ -113,13 +114,17 @@ async function call(request: unknown): Promise<unknown> {
   // nothing to forget in an instance that never started
   if (name === 'forget_recalc' && recalcEngine === null) return { ok: true, result: {} }
   const instance = (recalcEngine ??= startEngine())
+  let reply: unknown
   try {
-    return await callOn(instance, request)
+    reply = await callOn(instance, request)
   } catch (error) {
     if (recalcEngine === instance) recalcEngine = null
     console.warn('xlsx engine: the formula engine stopped', error)
     throw new Error(RECALC_UNREADABLE, { cause: error })
   }
+  const settled = settleRecalcReply(reply)
+  if (settled !== reply) console.warn('xlsx engine: the formula engine refused the workbook', reply)
+  return settled
 }
 
 let nextRequestId = 0
