@@ -36,36 +36,37 @@ describe('whenGridTakesInput', () => {
 
   it('waits for the Rendered stage, not Ready, and lets go of the event', async () => {
     const boot = runtimeAt(LifecycleStages.Starting)
-    let ready = false
-    void whenGridTakesInput(boot.runtime).then(() => (ready = true))
+    let stage: string | null = null
+    void whenGridTakesInput(boot.runtime).then((answer) => (stage = answer))
     boot.advance(LifecycleStages.Ready)
     await vi.advanceTimersByTimeAsync(10)
-    expect(ready).toBe(false)
+    expect(stage).toBeNull()
     boot.advance(LifecycleStages.Rendered)
     await vi.advanceTimersByTimeAsync(0)
-    expect(ready).toBe(true)
+    expect(stage).toBe('rendered')
     expect(boot.listeners()).toBe(0)
   })
 
   it('answers at once on a grid that has rendered', async () => {
     const boot = runtimeAt(LifecycleStages.Steady)
-    let ready = false
-    void whenGridTakesInput(boot.runtime).then(() => (ready = true))
+    let stage: string | null = null
+    void whenGridTakesInput(boot.runtime).then((answer) => (stage = answer))
     await Promise.resolve()
-    expect(ready).toBe(true)
+    expect(stage).toBe('rendered')
     expect(boot.listeners()).toBe(0)
   })
 
-  it('gives up waiting on a runtime that never renders', async () => {
+  // a timed-out wait is not a grid that takes input: the open must not focus it or say so
+  it('gives up waiting on a runtime that never renders, and says it timed out', async () => {
     const boot = runtimeAt(LifecycleStages.Ready)
-    let ready = false
-    void whenGridTakesInput(boot.runtime, 1000).then(() => (ready = true))
+    let stage: string | null = null
+    void whenGridTakesInput(boot.runtime, 1000).then((answer) => (stage = answer))
     await vi.advanceTimersByTimeAsync(999)
-    expect(ready).toBe(false)
+    expect(stage).toBeNull()
     // the timeout, then the task the answer waits for
     await vi.advanceTimersByTimeAsync(1)
     await vi.advanceTimersByTimeAsync(1)
-    expect(ready).toBe(true)
+    expect(stage).toBe('timed_out')
     expect(boot.listeners()).toBe(0)
   })
 })

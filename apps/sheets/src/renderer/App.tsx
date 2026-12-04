@@ -6228,11 +6228,15 @@ export function App({
     // before Univer attaches the grid's pointer handling and cell editor.
     const finishOpening = (): void => {
       const runtime = univerRef.current
-      void (runtime ? whenGridTakesInput(runtime) : Promise.resolve()).then(() => {
-        workbookOpeningRef.current = false
-        setOpeningWorkbook(false)
-        focusSheetGrid()
-      })
+      void (runtime ? whenGridTakesInput(runtime) : Promise.resolve('rendered' as const)).then(
+        (readiness) => {
+          workbookOpeningRef.current = false
+          setOpeningWorkbook(false)
+          // A wait that gave up did not see the grid render: keys sent to it now would land
+          // in A1 once its editor attaches, so it is not focused
+          if (readiness === 'rendered') focusSheetGrid()
+        },
+      )
     }
     let savedLoadId: string | undefined
     let savedResultSent = false
