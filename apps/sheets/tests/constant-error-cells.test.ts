@@ -6,8 +6,12 @@
 import type { ICellData } from '@univerjs/core'
 import { describe, expect, it } from 'vitest'
 
+import { createEditJournal, recordBulkConstantFill } from '../src/renderer/edit-journal'
+import { CELL_LOCKED_KEY } from '../src/renderer/sheet-protection'
 import {
+  applyJournalOverlay,
   CELL_ERROR_KEY,
+  clearReplacedErrorConstants,
   lazyCellReader,
   patchWorksheetRangeInner,
 } from '../src/renderer/univer-sync'
@@ -65,5 +69,94 @@ describe('an error constant in the grid', () => {
     const read = reader(row)
     expect(read('A1')).toMatchObject({ value: '#N/A', isError: true })
     expect(read('B1').isError).toBeUndefined()
+  })
+})
+
+describe('a value written over an error constant', () => {
+  const flagged = (): ICellData => ({ v: '#REF!', t: 1, custom: { [CELL_ERROR_KEY]: true } })
+
+  it('drops the flag for a typed value, a paste and a clear alike', () => {
+    const current = [
+      flagged(),
+      flagged(),
+      flagged(),
+      { ...flagged(), custom: { [CELL_ERROR_KEY]: true, [CELL_LOCKED_KEY]: false } },
+    ]
+    const payload: Record<number, Record<number, ICellData>> = {
+      0: {
+        0: { v: '#REF!', t: 1 },
+        1: { p: { body: { dataStream: 'pasted\r\n' } } } as ICellData,
+        2: { v: null, p: null, f: null, si: null },
+        3: { f: '=1+1' },
+      },
+    }
+    clearReplacedErrorConstants((_row, column) => current[column], payload)
+    expect(payload[0]![0]!.custom).toBeNull()
+    expect(payload[0]![1]!.custom).toBeNull()
+    expect(payload[0]![2]!.custom).toBeNull()
+    expect(payload[0]![3]!.custom).toEqual({ [CELL_LOCKED_KEY]: false })
+  })
+
+  it('leaves a style write, a cell without the flag and a pasted error constant alone', () => {
+    const payload: Record<number, Record<number, ICellData>> = {
+      0: {
+        0: { s: { bl: 1 } },
+        1: { v: 'x' },
+        2: { v: '#N/A', t: 1, custom: { [CELL_ERROR_KEY]: true } },
+      },
+    }
+    const current = [flagged(), { v: 'y' }, flagged()]
+    clearReplacedErrorConstants((_row, column) => current[column], payload)
+    expect('custom' in payload[0]![0]!).toBe(false)
+    expect('custom' in payload[0]![1]!).toBe(false)
+    expect(payload[0]![2]!.custom).toEqual({ [CELL_ERROR_KEY]: true })
+  })
+
+  // A reload installs the file's cell (the error constant) and replays the session's edit on it
+  it('loses the flag when the journal replays an edit over a reloaded cell', () => {
+    const cells: ICellData[] = [flagged(), flagged()]
+    const write = (column: number, data: ICellData) => {
+      const cell: Record<string, unknown> = { ...cells[column] }
+      for (const [key, value] of Object.entries(data)) {
+        if (value === null) delete cell[key]
+        else if (value !== undefined) cell[key] = value
+      }
+      cells[column] = cell as ICellData
+    }
+    const worksheet = {
+      getSheetId: () => 's1',
+      getRange: (_row: number, column: number) => ({
+        setValues: (matrix: ICellData[][]) =>
+          matrix[0]!.forEach((data, offset) => write(column + offset, data)),
+        clearContent: () => write(column, { v: null }),
+      }),
+      getSheet: () => ({
+        getCellRaw: (_row: number, column: number) => cells[column],
+        getComposedCellStyle: () => ({}),
+      }),
+    }
+    const journal = createEditJournal()
+    journal.cells.set(
+      's1',
+      new Map([['0:0', { row: 0, column: 0, hasValue: true, value: '#REF!' }]]),
+    )
+    recordBulkConstantFill(journal, {
+      sheetId: 's1',
+      startRow: 0,
+      endRow: 0,
+      startColumn: 1,
+      endColumn: 1,
+      value: '#N/A',
+    })
+    applyJournalOverlay(worksheet as never, journal, {
+      startRow: 0,
+      endRow: 0,
+      startColumn: 0,
+      endColumn: 1,
+    })
+    expect(cells[0]).toMatchObject({ v: '#REF!' })
+    expect(cells[0]?.custom).toBeUndefined()
+    expect(cells[1]).toMatchObject({ v: '#N/A' })
+    expect(cells[1]?.custom).toBeUndefined()
   })
 })
