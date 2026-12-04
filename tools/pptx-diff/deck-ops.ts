@@ -136,7 +136,7 @@ function renameIds(node: unknown, ids: Map<string, string>): unknown {
 }
 
 /** The archive of `args.deck` with `text` under `args.textPart`, as a zip `openPptx` reads. */
-async function deckBytes(text: string, args: Record<string, unknown>): Promise<Uint8Array> {
+export async function deckBytes(text: string, args: Record<string, unknown>): Promise<Uint8Array> {
   const archive = await PackageArchive.open(Buffer.from(args.deck as string, 'base64'))
   if (typeof args.textPart === 'string') {
     archive.entries.set(args.textPart, new TextEncoder().encode(text))
