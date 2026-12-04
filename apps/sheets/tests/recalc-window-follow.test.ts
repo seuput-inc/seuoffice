@@ -69,6 +69,38 @@ describe('a recalc window the grid loads while a run holds it back', () => {
     expect(state.recalc.windowTimer).toBeNull()
   })
 
+  // The grid shows A (read), moves to B (a run for B starts), and comes back to A while it runs:
+  // A matched the last run's window and was dropped, then the run for B left A on raw cache
+  it('runs once for a window the grid returns to while a run reads another', () => {
+    const state = followingState()
+    const ref = { current: state }
+    state.recalc.running = true
+    state.recalc.lastRunAt = Date.now() - 10_000
+    followRecalcWindow(runtime, ref, quiet, 'sheet-1', { ...read, endRow: 40 })
+    expect(state.recalc.windowPending).toBe('sheet-1')
+
+    // the run for B ends: it followed B
+    state.recalc.follow.set('sheet-1', { anchorRow: 400, complete: false, window: scrolled })
+    state.loadedRanges.set('sheet-1', { ...read, endRow: 40 })
+    state.recalc.running = false
+    followPendingRecalcWindow(runtime, ref, quiet)
+    expect(state.recalc.timer).not.toBeNull()
+  })
+
+  it('does not run again for the window the run in flight reads', () => {
+    const state = followingState()
+    const ref = { current: state }
+    state.recalc.running = true
+    state.recalc.lastRunAt = Date.now() - 10_000
+    followRecalcWindow(runtime, ref, quiet, 'sheet-1', scrolled)
+
+    state.recalc.follow.set('sheet-1', { anchorRow: 400, complete: false, window: scrolled })
+    state.recalc.running = false
+    followPendingRecalcWindow(runtime, ref, quiet)
+    expect(state.recalc.timer).toBeNull()
+    expect(state.recalc.windowPending).toBeNull()
+  })
+
   it('leaves a window the last run read alone', () => {
     const state = followingState()
     const ref = { current: state }

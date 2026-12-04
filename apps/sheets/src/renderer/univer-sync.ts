@@ -2766,12 +2766,15 @@ export function followRecalcWindow(
   const state = lazyWorkbookRef.current
   if (!state || state.formulaMode || state.closure.status !== 'unavailable') return
   const recalc = state.recalc
-  const follow = recalc.follow.get(sheetId)
-  if (follow && !recalcWindowStale(follow, loaded)) return
+  // A run in flight (or about to start) follows its own window when it ends, whatever the last
+  // one read: a window the grid came back to may match that one and still be left unread, so it
+  // is checked against the run's window once the run ends
   if (recalc.running || recalc.timer !== null) {
     recalc.windowPending = sheetId
     return
   }
+  const follow = recalc.follow.get(sheetId)
+  if (follow && !recalcWindowStale(follow, loaded)) return
   const wait = recalc.lastRunAt + RECALC_FOLLOW_COOLDOWN_MS - Date.now()
   if (wait > 0) {
     recalc.windowPending = sheetId
