@@ -4643,7 +4643,11 @@ export function applyJournalOverlay(
           startRow + rowOffset,
           startColumn + columnOffset,
         )
-        return result.found ? { v: result.value } : {}
+        if (!result.found) return {}
+        const custom = customWithoutErrorFlag(
+          worksheet.getSheet().getCellRaw(startRow + rowOffset, startColumn + columnOffset)?.custom,
+        )
+        return custom === undefined ? { v: result.value } : { v: result.value, custom }
       }),
     )
     worksheet.getRange(startRow, startColumn, rows, columns).setValues(matrix)
@@ -4662,6 +4666,11 @@ export function applyJournalOverlay(
       } else if (typeof entry.value === 'string' && entry.value.includes('\n')) {
         cellRange.setValues([[{ p: toRichTextDocument(entry.value, [], baseFont()) }]])
       } else cellRange.setValues([[{ v: entry.value }]])
+      // the file's error constant under the edit is gone: the edit is a value of its own
+      const custom = customWithoutErrorFlag(
+        worksheet.getSheet().getCellRaw(entry.row, entry.column)?.custom,
+      )
+      if (custom !== undefined) cellRange.setValues([[{ custom } as ICellData]])
     }
     // The set-range-values mutation merges style patches, so re-applying the
     // delta over the just-installed original reproduces the edited look.
@@ -8137,6 +8146,38 @@ function applyDxfFormat(
 /// ICellData.custom flag of an error constant (`t="e"`): Univer holds it as the same string as
 /// text spelled like the error, and a formula passing it on caches an error, not that text
 export const CELL_ERROR_KEY = 'xlsxError'
+
+/// The custom a cell keeps once something other than its error constant is written over it, or
+/// undefined when it has no error flag to drop. Univer replaces `custom` only when a write names
+/// it, so a value written without one would keep the flag of the error it replaced.
+export function customWithoutErrorFlag(
+  custom: ICellData['custom'] | null | undefined,
+): Record<string, unknown> | null | undefined {
+  if (custom?.[CELL_ERROR_KEY] !== true) return undefined
+  const { [CELL_ERROR_KEY]: _dropped, ...rest } = custom
+  return Object.keys(rest).length > 0 ? rest : null
+}
+
+/// Drops the error flag of every cell a set-range-values payload writes content over (a typed
+/// value, a paste, a clear, an AI write), unless the write itself installs an error constant.
+/// Mutates `cellValue` in place: called on the payload before the mutation applies it.
+export function clearReplacedErrorConstants(
+  current: (row: number, column: number) => ICellData | null | undefined,
+  cellValue: unknown,
+): void {
+  if (typeof cellValue !== 'object' || cellValue === null) return
+  for (const [rowKey, rowValue] of Object.entries(cellValue)) {
+    if (typeof rowValue !== 'object' || rowValue === null) continue
+    for (const [columnKey, cell] of Object.entries(rowValue as Record<string, unknown>)) {
+      if (typeof cell !== 'object' || cell === null) continue
+      const data = cell as ICellData
+      if (!('v' in data || 'p' in data || 'f' in data || 'si' in data)) continue
+      if (data.custom !== undefined) continue
+      const custom = customWithoutErrorFlag(current(Number(rowKey), Number(columnKey))?.custom)
+      if (custom !== undefined) data.custom = custom as ICellData['custom']
+    }
+  }
+}
 
 function installCustom(
   shrink: boolean,
