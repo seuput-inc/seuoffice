@@ -5591,7 +5591,11 @@ export function patchWorksheetRangeInner(
               },
             }
           : {}),
-        ...installCustom(shrinks && typeof displayValue === 'number', effectiveStyle),
+        ...installCustom(
+          shrinks && typeof displayValue === 'number',
+          effectiveStyle,
+          cell.isError === true && !cell.formula,
+        ),
       }
       // Only cells with their own xf override row/col defaults.
       if (effectiveStyle && rowColStyleKeys?.size) {
@@ -8120,13 +8124,19 @@ function applyDxfFormat(
   return styled
 }
 
+/// ICellData.custom flag of an error constant (`t="e"`): Univer holds it as the same string as
+/// text spelled like the error, and a formula passing it on caches an error, not that text
+export const CELL_ERROR_KEY = 'xlsxError'
+
 function installCustom(
   shrink: boolean,
   style: WorkbookCellStyle | undefined,
+  errorConstant = false,
 ): { custom?: Record<string, boolean> } {
   const custom = {
     ...(shrink ? { [SHRINK_TO_FIT_KEY]: true } : {}),
     ...protectionCustom(style).custom,
+    ...(errorConstant ? { [CELL_ERROR_KEY]: true } : {}),
   }
   return Object.keys(custom).length > 0 ? { custom } : {}
 }
@@ -8570,6 +8580,7 @@ export function lazyCellReader(worksheet: UniverWorksheet): (address: string) =>
     // and error values like #REF!/#DIV/0!; drift checks compare only formula
     // text for formula cells, see planStillMatches)
     if (formula) return { value, formula, rawValue }
+    if (rawCell?.custom?.[CELL_ERROR_KEY] === true) return { value, rawValue, isError: true }
     return { value, rawValue }
   }
 }

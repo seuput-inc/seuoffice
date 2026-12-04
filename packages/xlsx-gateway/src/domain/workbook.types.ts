@@ -21,6 +21,8 @@ export interface CellState {
    * interceptors rewrite dates/formatted numbers into strings); ops that must
    * not corrupt cell types read this when present */
   readonly rawValue?: CellScalar | undefined
+  /** an error constant (`t="e"`), which reads as the same text as text spelled like it */
+  readonly isError?: boolean | undefined
 }
 
 /** resolved per-cell formatting; unlike CellFormatPatch, never holds nulls */

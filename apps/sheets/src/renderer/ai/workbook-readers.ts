@@ -619,10 +619,13 @@ export function readCells(
   ctx: WorkbookReadContext,
   addresses: readonly string[],
   sheetId?: string,
-): Record<string, { value: CellScalar; formula?: string; rawValue?: CellScalar | undefined }> {
+): Record<
+  string,
+  { value: CellScalar; formula?: string; rawValue?: CellScalar | undefined; isError?: boolean }
+> {
   const result: Record<
     string,
-    { value: CellScalar; formula?: string; rawValue?: CellScalar | undefined }
+    { value: CellScalar; formula?: string; rawValue?: CellScalar | undefined; isError?: boolean }
   > = {}
   const workbook = ctx.univerRef.current?.univerAPI.getActiveWorkbook()
   const state = ctx.lazyWorkbookRef.current
@@ -652,7 +655,9 @@ export function readCells(
       // latter — see modelCellValue in univer-sync.ts.
       result[address] = cell.formula
         ? { value: cell.value, formula: cell.formula, rawValue: cell.rawValue }
-        : { value: cell.value, rawValue: cell.rawValue }
+        : cell.isError
+          ? { value: cell.value, rawValue: cell.rawValue, isError: true }
+          : { value: cell.value, rawValue: cell.rawValue }
     }
     return result
   }

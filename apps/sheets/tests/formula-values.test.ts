@@ -82,6 +82,27 @@ describe('verifiedFormulaValues', () => {
     ])
   })
 
+  // An error constant (t="e") reads as the same "#N/A" as text; passed on, it stays an error,
+  // as Excel caches it, never text
+  it('keeps an error a formula passes on from an error constant as an error', () => {
+    rememberFormulaValue('s1', 'B1', { formula: '=T(A1)' })
+    rememberFormulaValue('s1', 'B2', { formula: '=A1' })
+    rememberFormulaValue('s1', 'B3', { formula: '=B2' })
+    const read = reader({
+      s1: {
+        A1: { value: '#N/A', isError: true },
+        B1: { value: '#N/A', formula: '=T(A1)' },
+        B2: { value: '#N/A', formula: '=A1' },
+        B3: { value: '#N/A', formula: '=B2' },
+      },
+    })
+    expect(verifiedFormulaValues(read)).toEqual([
+      { sheetId: 's1', row: 0, column: 1, value: { error: '#N/A' } },
+      { sheetId: 's1', row: 1, column: 1, value: { error: '#N/A' } },
+      { sheetId: 's1', row: 2, column: 1, value: { error: '#N/A' } },
+    ])
+  })
+
   it('writes the live value, not the one observed when the batch settled', () => {
     rememberFormulaValue('s1', 'B1', { formula: '=A1*2' })
     const read = reader({ s1: { B1: { value: 14, formula: '=A1*2' } } })
