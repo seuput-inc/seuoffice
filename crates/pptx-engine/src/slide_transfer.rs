@@ -351,7 +351,7 @@ pub fn collect_slide_bundle(
 
 /// `source.slice(0, source.lastIndexOf('/'))`: with no slash the index is -1 and
 /// the last code unit goes.
-fn dir_of(path: &str) -> String {
+pub(crate) fn dir_of(path: &str) -> String {
     match path.rfind('/') {
         Some(at) => path.get(..at).unwrap_or_default().to_owned(),
         None => slice_utf16(path, 0.0, Some(-1.0)),
@@ -382,7 +382,7 @@ fn free_path(archive: &PackageArchive, source_path: &str, taken: &HashSet<String
     }
 }
 
-fn relative(from_part: &str, to_path: &str) -> String {
+pub(crate) fn relative(from_part: &str, to_path: &str) -> String {
     let from_dir = dir_of(from_part);
     let from: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
     let to: Vec<&str> = to_path.split('/').filter(|s| !s.is_empty()).collect();

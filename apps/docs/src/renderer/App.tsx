@@ -2191,7 +2191,10 @@ export function App() {
   // StreamingTailGuardExtension; saves wait for the full content).
   useEffect(() => {
     if (!editor) return
-    editor.setEditable(!readMode && !isProtected)
+    // no update event: Tiptap emits one by default, and the editor's update
+    // handler would count a change of editability as an edit (an opened
+    // document then reported unsaved changes to its host until the load ended)
+    editor.setEditable(!readMode && !isProtected, false)
     if (!readMode) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setReadMode(false)
