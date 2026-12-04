@@ -1,10 +1,11 @@
 // The editing half of the desktop's `slides:*` handlers (main/slides-main.ts) for a page in edit
 // mode: the same transactions, history snapshots and autofit write-back, run against the deck the
 // page opened. A save packs the deck with the engine's writer and hands the bytes to the host.
-// Only the members listed here edit on the web; the rest of the editing family stays unsupported.
+// Only the members listed here edit on the web; the rest of the editing family stays unsupported
+// (bridge.ts tells the person they need the desktop app).
 // AI runs are held for review as on the desktop (decision 0012): main/ai-proposal.ts begins,
 // holds, accepts and rejects them against this deck; this file keeps the page's revisions in step.
-import { commitSaved, savePptx } from '@seuoffice/pptx-engine'
+import { commitSaved, getSections, savePptx } from '@seuoffice/pptx-engine'
 import { runTxn, type TxnRequest, type TxnResult } from '@seuoffice/pptx-ops'
 import {
   documentByPath,
@@ -40,7 +41,13 @@ import {
   type Session,
 } from '../main/session-state'
 import { applyTxnToSession } from '../main/session-txn'
+import {
+  batchTransformOps,
+  transformPayload,
+  type TransformPayload,
+} from '../main/transform-payload'
 import type { HistoryChange, SlidesApi } from '../shared/ipc'
+import { planSlideDuplicates, planSlideMoves } from '../shared/slide-selection'
 import { currentSession, forPage, renderDeck } from './session'
 
 /** session-state.ts MAX_HISTORY */
@@ -115,13 +122,55 @@ function settle(session: Session): void {
   if (!coEditSave) reportDirty(isDirty(session))
 }
 
+/**
+ * The undo step a previewed drag pushed with its first frame, while the drag lasts. Escape takes
+ * back this step and no other: an undo, a redo or another edit made meanwhile ends the drag.
+ */
+const gestureSteps = new WeakMap<Session, HistorySnapshot>()
+
+/** The drag's frames stay as one undo step; later frames start a new drag */
+function endGesture(session: Session): void {
+  session.transformPreview = false
+  session.previewRedo = undefined
+  session.previewEvicted = undefined
+  gestureSteps.delete(session)
+}
+
 /** session-state.ts pushHistory, without the main-process notify it schedules */
 function pushHistory(session: Session): void {
+  // another edit while a drag is previewed: the drag so far is its own undo step
+  if (session.transformPreview) endGesture(session)
   session.undoStack.push(snapshot(session))
-  while (session.undoStack.length > MAX_HISTORY) session.undoStack.shift()
+  const evicted = session.undoStack.length > MAX_HISTORY ? session.undoStack.shift() : undefined
+  session.pendingPush = { redo: session.redoStack, ...(evicted ? { evicted } : {}) }
   session.redoStack = []
   revisionsOf(session).shown = ++lastRevision
 }
+
+/**
+ * Take back the undo step pushHistory just pushed for an edit that was not made: the deck shows
+ * that step's revision again, and the redo steps the push cleared and the oldest undo step it
+ * shifted out are back.
+ */
+function dropHistory(session: Session): HistorySnapshot | undefined {
+  const snap = session.undoStack.pop()
+  if (snap) revisionsOf(session).shown = snapshotRevisions.get(snap)!
+  const pending = session.pendingPush
+  if (pending) {
+    session.redoStack = pending.redo
+    if (pending.evicted) session.undoStack.unshift(pending.evicted)
+  }
+  session.pendingPush = undefined
+  return snap
+}
+
+/** A slide position in a deck of `count` slides */
+const isSlideIndex = (index: unknown, count: number): index is number =>
+  Number.isInteger(index) && (index as number) >= 0 && (index as number) < count
+
+/** A gap between slides (0 before the first, `count` after the last) */
+const isSlideGap = (gap: unknown, count: number): gap is number =>
+  Number.isInteger(gap) && (gap as number) >= 0 && (gap as number) <= count
 
 /**
  * slides-main.ts sessionTxn: one undo step around a transaction, planned first so an invalid
@@ -136,8 +185,7 @@ function sessionTxn(session: Session, req: TxnRequest): TxnResult | null {
   const r = runTxn(session.opened, req)
   if (!r.applied) {
     // the executor already rolled the deck back to the snapshot's state
-    const snap = session.undoStack.pop()!
-    revisionsOf(session).shown = snapshotRevisions.get(snap)!
+    dropHistory(session)
     return null
   }
   return r
@@ -168,6 +216,8 @@ async function edit<T>(run: (session: Session) => T): Promise<T | null> {
   try {
     return run(session)
   } finally {
+    // the edit is made or dropped by now: what its push cleared is not kept for it
+    session.pendingPush = undefined
     settle(session)
   }
 }
@@ -341,6 +391,143 @@ export const deckEdits: Partial<SlidesApi> = {
       markMetaDirty(session)
       return forPage(buildSlideUpdate(session, before))
     }),
+  // slides-main.ts slides:duplicate-slides: the copies land in order after the last selected slide
+  duplicateSlides: (op) =>
+    edit((session) => {
+      const steps = planSlideDuplicates(op.slideIndexes)
+      if (!steps.length) return null
+      const before = slidePaths(session)
+      const r = sessionTxn(session, {
+        ops: steps.map((st) =>
+          'duplicate' in st
+            ? { op: 'duplicateSlide' as const, target: { slide: st.duplicate } }
+            : { op: 'moveSlide' as const, target: { slide: st.from }, to: st.to },
+        ),
+      })
+      if (!r) return null
+      session.fitWidthPx = op.fitWidthPx
+      markMetaDirty(session)
+      return forPage({
+        ...buildSlideUpdate(session, before),
+        index: Math.max(...op.slideIndexes) + 1,
+      })
+    }),
+  // slides-main.ts slides:move-slide and slides:move-slides (thumbnail drag)
+  moveSlide: (op) =>
+    edit((session) => {
+      const before = slidePaths(session)
+      // a move to where the slide already is changes nothing and keeps the redo steps
+      if (
+        !isSlideIndex(op.fromIndex, before.length) ||
+        !isSlideIndex(op.toIndex, before.length) ||
+        op.fromIndex === op.toIndex
+      )
+        return null
+      const r = sessionTxn(session, {
+        ops: [{ op: 'moveSlide', target: { slide: op.fromIndex }, to: op.toIndex }],
+      })
+      if (!r) return null
+      markMetaDirty(session)
+      return forPage({
+        ...buildSlideUpdate(session, before),
+        sections: getSections(session.opened),
+      })
+    }),
+  moveSlides: (op) =>
+    edit((session) => {
+      const before = slidePaths(session)
+      if (
+        !op.slideIndexes.length ||
+        !op.slideIndexes.every((i) => isSlideIndex(i, before.length)) ||
+        !isSlideGap(op.insertAt, before.length)
+      )
+        return null
+      const steps = planSlideMoves(before.length, op.slideIndexes, op.insertAt)
+      if (!steps.length) return null
+      const r = sessionTxn(session, {
+        ops: steps.map((st) => ({
+          op: 'moveSlide' as const,
+          target: { slide: st.from },
+          to: st.to,
+        })),
+      })
+      if (!r) return null
+      markMetaDirty(session)
+      return forPage({
+        ...buildSlideUpdate(session, before),
+        sections: getSections(session.opened),
+      })
+    }),
+  // slides-main.ts slides:edit-transform: a whole previewed drag is one undo step, pushed by its
+  // first preview frame; the commit that ends it pushes nothing
+  editTransform: (op) =>
+    edit((session) => {
+      const payload = transformPayload(session, op.slideIndex, op.fitWidthPx, op)
+      if (!payload) return null
+      // validated before the preview bookkeeping: a refused first frame must not start a gesture
+      if (runTxn(session.opened, { dryRun: true, ops: [payload] }).failures?.length) return null
+      let pushed = false
+      if (op.preview) {
+        if (!session.transformPreview) {
+          pushHistory(session)
+          pushed = true
+          session.previewRedo = session.pendingPush?.redo
+          session.previewEvicted = session.pendingPush?.evicted
+          session.transformPreview = true
+          gestureSteps.set(session, session.undoStack.at(-1)!)
+        }
+      } else if (session.transformPreview) {
+        endGesture(session)
+      } else {
+        pushHistory(session)
+        pushed = true
+      }
+      const r = runTxn(session.opened, { ops: [payload] })
+      if (!r.applied) {
+        // unwind what this call did, the drag included, so the next gesture gets its step
+        if (pushed) {
+          if (op.preview) endGesture(session)
+          dropHistory(session)
+        }
+        return null
+      }
+      return forPage(rebuildSlide(session, op.slideIndex))
+    }),
+  // slides-main.ts slides:cancel-transform-preview: Escape mid-resize leaves no trace of the
+  // gesture. Only the drag's own step is taken back, never one an earlier edit pushed.
+  cancelTransformPreview: (op) =>
+    edit((session) => {
+      if (!session.transformPreview) return null
+      const step = gestureSteps.get(session)
+      const { previewRedo: redo, previewEvicted: evicted } = session
+      endGesture(session)
+      if (step && session.undoStack.at(-1) === step) {
+        session.undoStack.pop()
+        restore(session, step)
+        if (redo) session.redoStack = redo
+        if (evicted) session.undoStack.unshift(evicted)
+      }
+      return forPage(rebuildSlide(session, op.slideIndex))
+    }),
+  // slides-main.ts slides:edit-transform-multi: a multi-selection nudge or turn is one undo step
+  editTransformMulti: (op) =>
+    edit((session) => {
+      const ops: TransformPayload[] = []
+      for (const item of op.items) {
+        const payload = transformPayload(session, op.slideIndex, op.fitWidthPx, item)
+        if (!payload) return null
+        ops.push(payload)
+      }
+      if (!ops.length) return null
+      return sessionTxn(session, { ops }) ? forPage(rebuildSlide(session, op.slideIndex)) : null
+    }),
+  // slides-main.ts slides:batch-edit-transform (align, distribute): positions only, one undo step
+  batchEditTransform: (op) =>
+    edit((session) => {
+      const ops = batchTransformOps(session, op)
+      if (!ops) return null
+      return sessionTxn(session, { ops }) ? forPage(rebuildSlide(session, op.slideIndex)) : null
+    }),
   setNotes: async (op) =>
     (await edit((session) => {
       const r = sessionTxn(session, {
@@ -355,6 +542,8 @@ export const deckEdits: Partial<SlidesApi> = {
       // batch a request left open closes first so it never collapses the person's later steps
       if (session.aiRun) return null
       settleStaleHistoryBatch(session)
+      // an undo during a drag ends it: its frames so far are the step this undo takes back
+      if (session.transformPreview) endGesture(session)
       const snap = session.undoStack.pop()
       if (!snap) return null
       session.redoStack.push(snapshot(session))
@@ -365,6 +554,7 @@ export const deckEdits: Partial<SlidesApi> = {
     edit((session) => {
       if (session.aiRun) return null
       settleStaleHistoryBatch(session)
+      if (session.transformPreview) endGesture(session)
       const snap = session.redoStack.pop()
       if (!snap) return null
       session.undoStack.push(snapshot(session))
@@ -376,10 +566,7 @@ export const deckEdits: Partial<SlidesApi> = {
     edit((session) => {
       const r = applyTxnToSession(session, req, {
         push: pushHistory,
-        drop: (s) => {
-          const snap = s.undoStack.pop()!
-          revisionsOf(s).shown = snapshotRevisions.get(snap)!
-        },
+        drop: (s) => void dropHistory(s),
         run: (s, txn) => runTxn(s.opened, txn),
       })
       return r?.slides ? { ...r, slides: forPage(r.slides) } : r

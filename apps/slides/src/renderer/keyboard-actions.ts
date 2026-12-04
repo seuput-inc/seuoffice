@@ -412,7 +412,11 @@ export function handleGlobalKeydown(
       void slideActions.deleteSlides(ctx, ctx.selectedSlides)
       return
     }
-    if (mod && !e.altKey && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+    // ⌘D duplicates the selected slides, as the thumbnail menu's Duplicate Slide (PowerPoint)
+    if (mod && !e.altKey && !e.shiftKey && (e.key === 'd' || e.key === 'D')) {
+      e.preventDefault()
+      if (!ctx.masterItems) void slideActions.duplicateSlides(ctx, ctx.selectedSlides)
+    } else if (mod && !e.altKey && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
       e.preventDefault()
       void clipboardActions.copySlides(ctx, ctx.selectedSlides)
     } else if (mod && !e.altKey && !e.shiftKey && (e.key === 'x' || e.key === 'X')) {
