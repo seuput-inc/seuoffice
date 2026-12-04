@@ -689,6 +689,14 @@ export const ko = {
   appRecalcPartial:
     '편집에 따라 수식을 다시 계산했습니다. {count}개는 캐시된 값을 유지했습니다(대체 엔진이 지원하지 않는 함수).',
   appRecalcDone: '편집에 따라 수식을 다시 계산했습니다({count}개 셀, 엔진 대체).',
+  appRecalcWindowTooLarge:
+    '편집에 따라 수식을 다시 계산했습니다. 화면이 한 번에 읽기에 너무 커서 화면의 수식 {count}개는 캐시된 값을 유지했습니다.',
+  appRecalcUnreadable:
+    '이 통합 문서의 수식은 여기서 계산할 수 없습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
+  appRecalcDate1904:
+    '이 통합 문서는 1904 날짜 체계를 써서 여기서는 수식을 계산하지 않습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
+  appRecalcTooLarge:
+    '통합 문서가 너무 커서 여기서는 수식을 계산할 수 없습니다. 수식 셀에는 파일에 저장된 값이 표시됩니다.',
   appIndexing: '{name}의 인덱스를 만드는 중: {rows}행 준비됨.',
   appStreamingRows: '{name}을(를) 스트리밍하는 중: {rows}행 사용 가능.',
   appLoadRangeFailed: '표시 범위를 로드할 수 없습니다.',
@@ -1505,6 +1513,19 @@ export const ko = {
   appCtxFilterByFill: '선택한 셀 색으로 필터링',
   appCtxFilterByFont: '선택한 셀 글꼴 색으로 필터링',
   appCtxClearFilter: '필터 지우기',
+  appCtxInsertRowsAbovePrefix: '위에',
+  appCtxInsertRowsAboveSuffix: '행 삽입',
+  appCtxInsertRowsBelowPrefix: '아래에',
+  appCtxInsertRowsBelowSuffix: '행 삽입',
+  appCtxInsertColsLeftPrefix: '왼쪽에',
+  appCtxInsertColsLeftSuffix: '열 삽입',
+  appCtxInsertColsRightPrefix: '오른쪽에',
+  appCtxInsertColsRightSuffix: '열 삽입',
+  appClipboardDeniedTitle: '클립보드 권한 없음',
+  appClipboardDeniedBody:
+    '브라우저가 클립보드 접근을 허용하지 않았습니다. Ctrl+C, Ctrl+X, Ctrl+V(Mac은 ⌘) 단축키를 쓰거나 사이트 설정에서 클립보드 권한을 허용하세요.',
+  appRibbonScrollLeft: '왼쪽 도구 보기',
+  appRibbonScrollRight: '오른쪽 도구 더 보기',
   appCtxNumberFormat: '표시 형식',
   appCtxMoreNumberFormats: '기타 표시 형식…',
   appCtxFormatCells: '셀 서식…',

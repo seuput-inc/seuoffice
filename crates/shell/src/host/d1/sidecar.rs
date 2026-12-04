@@ -284,7 +284,7 @@ impl Client {
             .map_err(|_| "XLSX sidecar transport stopped.".to_owned())?;
         receive
             .recv()
-            .unwrap_or_else(|_| Err("XLSX sidecar transport stopped.".to_owned()))
+            .unwrap_or_else(|_| Err("XLSX sidecar transport stopped.".into()))
     }
 
     pub fn request_native(
@@ -302,7 +302,7 @@ impl Client {
         .map_err(|_| "XLSX sidecar transport stopped.".to_owned())?;
         receive
             .recv()
-            .unwrap_or_else(|_| Err("XLSX sidecar transport stopped.".to_owned()))
+            .unwrap_or_else(|_| Err("XLSX sidecar transport stopped.".into()))
     }
 
     pub fn request_saved(
@@ -320,7 +320,7 @@ impl Client {
         .map_err(|_| "XLSX sidecar transport stopped.".to_owned())?;
         receive
             .recv()
-            .unwrap_or_else(|_| Err("XLSX sidecar transport stopped.".to_owned()))
+            .unwrap_or_else(|_| Err("XLSX sidecar transport stopped.".into()))
     }
 
     pub fn on_process_exit(&self, callback: ExitListener) -> Result<(), String> {
@@ -427,7 +427,7 @@ fn run(mut client: XlsxSidecarClient<Transport>, events: mpsc::Receiver<Event>) 
                         client.host_mut().pending.insert(id, answer);
                     }
                     Submitted::Rejected(error) => {
-                        let _ = answer.send(Err(error));
+                        let _ = answer.send(Err(error.into()));
                     }
                 }
             }

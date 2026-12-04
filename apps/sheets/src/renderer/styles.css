@@ -703,6 +703,38 @@ html.seuoffice-popover-open .ribbon-tabs {
   background: var(--sheets-scroll-thumb);
 }
 
+/* Edge arrows over a ribbon wider than the window (ribbon-scroll-cues.tsx): macOS
+   hides the scrollbar above until the row is scrolled. Each covers the band's
+   end padding and fades into the band, so no tool sits under it at rest. */
+.ribbon-scroll-cue {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  padding: 0;
+  border: none;
+  color: var(--text-primary);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ribbon-scroll-cue.left {
+  left: 0;
+  background: linear-gradient(to right, var(--surface) 60%, transparent);
+}
+
+.ribbon-scroll-cue.right {
+  right: 0;
+  background: linear-gradient(to left, var(--surface) 60%, transparent);
+}
+
+.ribbon-scroll-cue:hover {
+  color: var(--accent-dark);
+}
+
 .ribbon-group {
   position: relative;
   display: flex;

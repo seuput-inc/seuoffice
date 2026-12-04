@@ -155,7 +155,7 @@ test.describe('sheets: merge over merged cells, bold inside the editor', () => {
         await sheets.keyboard.up('Shift')
       }
       const pickMerge = async (option: string) => {
-        await sheets.locator('button[aria-label="Merge cells"]').click()
+        await sheets.locator('button[aria-label="Merge Cells"]').click()
         await sheets.getByRole('option', { name: option, exact: true }).click()
       }
 

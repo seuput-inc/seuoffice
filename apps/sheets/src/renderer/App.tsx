@@ -21,7 +21,7 @@ import {
   queueFormulaRecalc,
   queueSparklineInstall,
   resolveRenderedSheetId,
-  recalcOverBudgetAtOpen,
+  recalcRefusalAtOpen,
   RECALC_MAX_FAILURES,
   queueVisualInstall,
   sheetOutline,
@@ -31,6 +31,7 @@ import {
   installInjectorResolutionGuard,
   installWrapMeasureLifecycle,
   noteSidecarCrash,
+  clearErrorConstantsBeforeWrite,
 } from './univer-sync'
 import { installGridGrowth } from './grid-growth'
 import { installAltEnterWrap } from './alt-enter-wrap'
@@ -498,6 +499,7 @@ import { installFilteredCopyHook } from './filtered-copy'
 import { installSortFormulaRefs } from './sort-formula-refs'
 import { installFilterRangeOutlineSuppression } from './filter-range-outline'
 import { createSheetTabActions } from './sheet-tab-actions'
+import { whenGridTakesInput } from './grid-ready'
 import { installVeryHiddenSheetGuard } from './very-hidden-sheets'
 import { installNewSheetNaming } from './new-sheet-name'
 import { installFormulaBarAutosize } from './formula-bar-autosize'
@@ -598,6 +600,7 @@ import {
 } from './status-bar-stats'
 import {
   applyUniverLocale,
+  appWordingLocale,
   hideFromAiLocale,
   insertRowsBelowLocale,
   numberAsTextAlertLocale,
@@ -2819,9 +2822,15 @@ export function App({
           UniverPresetSheetsTableEnUS,
           numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS),
           // last wins per namespace: feed the alert-patched pack through so
-          // both sheets-ui patches survive the shallow merge
-          hideFromAiLocale(
-            insertRowsBelowLocale(numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS)),
+          // every sheets-ui patch survives the shallow merge
+          appWordingLocale(
+            {
+              ...UniverPresetSheetsCoreEnUS,
+              ...hideFromAiLocale(
+                insertRowsBelowLocale(numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS)),
+                'en',
+              ),
+            },
             'en',
           ),
         ),
@@ -4025,6 +4034,14 @@ export function App({
         const state = lazyWorkbookRef.current
         if (journalSuppression.active || !state) return
         if (event.id === SET_RANGE_VALUES_COMMAND || event.id === SET_RANGE_VALUES_MUTATION) {
+          if (event.id === SET_RANGE_VALUES_MUTATION) {
+            // A value written over an error constant is no longer that error
+            clearErrorConstantsBeforeWrite(
+              (subUnitId) =>
+                runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(subUnitId)?.getSheet(),
+              event.params,
+            )
+          }
           // Quadratic array-criteria formulas (distinct-count COUNTIF idioms
           // over 80k+ rows) freeze the main-thread formula engine for
           // minutes; block them at the edit gate. The AI path is rejected
@@ -5780,6 +5797,11 @@ export function App({
       ),
     }
     const cellCounts = workbookCellCounts(selected.sheets)
+    const openRefusal = recalcRefusalAtOpen(
+      selected.fileBytes,
+      cellCounts.gridCells,
+      selected.date1904 === true,
+    )
     setWorkbookFile(selected)
     // Calculation mode is workbook state: the next file starts automatic,
     // in the engine and in the menu alike.
@@ -5829,7 +5851,7 @@ export function App({
       showFormulaSheets: new Set(
         selected.sheets.filter((sheet) => sheet.showFormulas).map((sheet) => sheet.id),
       ),
-      formulaMode: opensInFormulaMode(cellCounts),
+      formulaMode: opensInFormulaMode(cellCounts, selected.date1904 === true),
       editJournal: createEditJournal(),
       flags: { preloadComplete: false, preloadRunning: false },
       closure: { status: 'idle', pinned: new Map() },
@@ -5846,7 +5868,9 @@ export function App({
         timer: null,
         generation: 0,
         failures: 0,
-        engineOverBudget: recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells),
+        engineOverBudget: openRefusal !== null,
+        refusal: openRefusal,
+        refusalNoticed: false,
         formulaCells: new Map(),
         overlay: new Map(),
         externalOverlay: new Map(),
@@ -5854,6 +5878,8 @@ export function App({
         follow: new Map(),
         running: false,
         lastRunAt: 0,
+        windowPending: null,
+        windowTimer: null,
       },
     }
     // Column outline levels arrive with the sheet metadata; seed them now.
@@ -6213,10 +6239,19 @@ export function App({
     setOpeningWorkbook(true)
     // each open starts fresh: a cancel belongs to the open it happened in
     importCancelledRef.current = false
+    // The opening screen stays until the grid takes input: a workbook opened at boot can be in
+    // before Univer attaches the grid's pointer handling and cell editor.
     const finishOpening = (): void => {
-      workbookOpeningRef.current = false
-      setOpeningWorkbook(false)
-      focusSheetGrid()
+      const runtime = univerRef.current
+      void (runtime ? whenGridTakesInput(runtime) : Promise.resolve('rendered' as const)).then(
+        (readiness) => {
+          workbookOpeningRef.current = false
+          setOpeningWorkbook(false)
+          // A wait that gave up did not see the grid render: keys sent to it now would land
+          // in A1 once its editor attaches, so it is not focused
+          if (readiness === 'rendered') focusSheetGrid()
+        },
+      )
     }
     let savedLoadId: string | undefined
     let savedResultSent = false

@@ -106,6 +106,61 @@ export function hideFromAiLocale(pack: LocalePack, lang: Lang): LocalePack {
   }
 }
 
+/**
+ * Univer texts the app words from its own strings, so every language reads
+ * them the way the rest of the window does: the footer's selection aggregates
+ * (the ko pack leaves them English, while the footer's own menu ticks the same
+ * six by the app's names), the clipboard permission notice (both packs name
+ * the grid library, not the product, and the notice is the product's), and the
+ * insert rows/columns entries, which put a number box between a prefix and a
+ * suffix: the ko pack says the direction in both ("위에 행 삽입 [1] 행 위").
+ * Like `hideFromAiLocale`, a language with no pack here reads English.
+ */
+export function appWordingLocale(pack: LocalePack, lang: Lang): LocalePack {
+  const t = translateFor(UNIVER_LOCALES[lang] ? lang : 'en')
+  const ns = (name: string) => (pack[name] ?? {}) as Record<string, unknown>
+  const sheetsUi = ns('sheets-ui')
+  const ui = ns('ui')
+  const statusbar = (sheetsUi.statusbar ?? {}) as Record<string, string>
+  const rightClick = (sheetsUi.rightClick ?? {}) as Record<string, string>
+  const clipboard = (ui.clipboard ?? {}) as Record<string, unknown>
+  return {
+    'sheets-ui': {
+      ...sheetsUi,
+      statusbar: {
+        ...statusbar,
+        sum: t('appStatSum'),
+        average: t('appStatAverage'),
+        min: t('appStatMin'),
+        max: t('appStatMax'),
+        count: t('appStatNumericalCount'),
+        countA: t('appStatCount'),
+      },
+      rightClick: {
+        ...rightClick,
+        insertRowsAbove: t('appCtxInsertRowsAbovePrefix'),
+        insertRowsAboveSuffix: t('appCtxInsertRowsAboveSuffix'),
+        insertRowsAfter: t('appCtxInsertRowsBelowPrefix'),
+        insertRowsAfterSuffix: t('appCtxInsertRowsBelowSuffix'),
+        insertColsLeft: t('appCtxInsertColsLeftPrefix'),
+        insertColsLeftSuffix: t('appCtxInsertColsLeftSuffix'),
+        insertColsRight: t('appCtxInsertColsRightPrefix'),
+        insertColsRightSuffix: t('appCtxInsertColsRightSuffix'),
+      },
+    },
+    ui: {
+      ...ui,
+      clipboard: {
+        ...clipboard,
+        authentication: {
+          title: t('appClipboardDeniedTitle'),
+          content: t('appClipboardDeniedBody'),
+        },
+      },
+    },
+  }
+}
+
 export function univerLocaleFor(lang: string): LocaleType | null {
   return UNIVER_LOCALES[lang]?.type ?? null
 }
@@ -148,6 +203,7 @@ export async function applyUniverLocale(runtime: UniverRuntime, lang: Lang): Pro
   Object.assign(merged, numberAsTextAlertLocale(merged))
   Object.assign(merged, insertRowsBelowLocale(merged))
   Object.assign(merged, hideFromAiLocale(merged, lang))
+  Object.assign(merged, appWordingLocale(merged, lang))
   const localeService = runtime.univer.__getInjector().get(LocaleService)
   localeService.load({ [entry.type]: merged } as unknown as ILocales)
   localeService.setLocale(entry.type)

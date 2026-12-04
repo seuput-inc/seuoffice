@@ -2,17 +2,22 @@
 //!
 //! The host (a Web Worker) writes the workbook into a preopened directory and
 //! then sends the same JSON requests the desktop sidecar speaks, one buffer in
-//! and one buffer out. Only the commands the web viewer and its save need are
-//! answered: the save plans in the worker and calls the archive commands.
+//! and one buffer out. Only the commands the web viewer, its formula values and
+//! its save need are answered: the save plans in the worker and calls the
+//! archive commands.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xlsx_sidecar::archive::{
     EntryContent, archive_manifest, read_entries_to_dir, save_archive, scan_entries_for_text,
+};
+use xlsx_sidecar::recalc::{
+    RecalcBounds, RecalcCache, RecalcEdit, RecalcRead, check_recalc_bounds, recalc_cells,
 };
 use xlsx_sidecar::{CellRange, SidecarError, WorkbookSessions};
 
@@ -48,6 +53,22 @@ enum Command {
         session_id: String,
         visual_id: String,
     },
+    #[serde(rename_all = "camelCase")]
+    ReadFormulaCells {
+        session_id: String,
+        sheet_id: String,
+    },
+    /// Evaluates the workbook at `path` with the session's pending edits; the
+    /// engine keeps the imported model for the next call on the same file
+    RecalcCells {
+        path: PathBuf,
+        #[serde(default)]
+        edits: Vec<RecalcEdit>,
+        #[serde(default)]
+        reads: Vec<RecalcRead>,
+    },
+    /// Frees the formula model kept for `path`: the worker sends it when it drops the file
+    ForgetRecalc { path: PathBuf },
     #[serde(rename_all = "camelCase")]
     ArchiveManifest { path: PathBuf },
     #[serde(rename_all = "camelCase")]
@@ -130,6 +151,7 @@ impl Response {
             SidecarError::InvalidRequest(_) => "invalid_request",
             SidecarError::Io(_) => "io_error",
             SidecarError::Workbook(_) => "workbook_error",
+            SidecarError::Refused(_) => "recalc_refused",
             SidecarError::Cancelled => "cancelled",
         };
         Self::failure(request_id, code, error.to_string())
@@ -140,8 +162,30 @@ fn to_json_value<T: Serialize>(value: T) -> Result<Value, SidecarError> {
     serde_json::to_value(value).map_err(SidecarError::from)
 }
 
+/// What the formula engine may import in a page: about 460 bytes of memory per
+/// cell while it imports, in an instance of its own. Measured on the package
+/// (the cells it really holds, the XML it really inflates to), not on the
+/// `<dimension>` the open reports, which a producer writes as it likes.
+const RECALC_BOUNDS: RecalcBounds = RecalcBounds {
+    max_cells: 1_000_000,
+    max_xml_bytes: 256 * 1024 * 1024,
+};
+
 thread_local! {
     static SESSIONS: RefCell<WorkbookSessions> = RefCell::new(WorkbookSessions::new());
+    static RECALC: RefCell<RecalcCache> = RefCell::new(RecalcCache::new());
+    /// Files that passed RECALC_BOUNDS: a /work file never changes under its
+    /// name, so each is measured once until the worker forgets it
+    static ADMITTED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn admit(path: &Path) -> Result<(), SidecarError> {
+    if ADMITTED.with(|admitted| admitted.borrow().contains(path)) {
+        return Ok(());
+    }
+    check_recalc_bounds(path, RECALC_BOUNDS)?;
+    ADMITTED.with(|admitted| admitted.borrow_mut().insert(path.to_path_buf()));
+    Ok(())
 }
 
 fn handle(request: Request) -> Response {
@@ -160,6 +204,23 @@ fn handle(request: Request) -> Response {
                 "unsupported_on_web",
                 "This command is not available in the web build.".into(),
             );
+        }
+        Command::RecalcCells { path, edits, reads } => {
+            let result = admit(&path).and_then(|()| {
+                RECALC.with(|cache| {
+                    recalc_cells(&mut cache.borrow_mut(), &path, &edits, &reads)
+                        .and_then(to_json_value)
+                })
+            });
+            return match result {
+                Ok(value) => Response::success(request_id, value),
+                Err(error) => Response::from_error(request_id, error),
+            };
+        }
+        Command::ForgetRecalc { path } => {
+            RECALC.with(|cache| cache.borrow_mut().purge(&path));
+            ADMITTED.with(|admitted| admitted.borrow_mut().remove(&path));
+            return Response::success(request_id, serde_json::json!({ "forgotten": true }));
         }
         command => command,
     };
@@ -194,6 +255,12 @@ fn handle(request: Request) -> Response {
             } => sessions
                 .read_media(&session_id, &visual_id)
                 .and_then(to_json_value),
+            Command::ReadFormulaCells {
+                session_id,
+                sheet_id,
+            } => sessions
+                .read_formula_cells(&session_id, &sheet_id)
+                .and_then(to_json_value),
             Command::ArchiveManifest { path } => archive_manifest(&path)
                 .and_then(|entries| to_json_value(serde_json::json!({ "entries": entries }))),
             Command::ReadEntries {
@@ -226,7 +293,9 @@ fn handle(request: Request) -> Response {
             Command::IndexStep { chunks } => {
                 to_json_value(serde_json::json!({ "pending": sessions.index_step(chunks) }))
             }
-            Command::Unsupported => unreachable!("rejected above"),
+            Command::Unsupported | Command::RecalcCells { .. } | Command::ForgetRecalc { .. } => {
+                unreachable!("answered above")
+            }
         }
     });
     match result {
