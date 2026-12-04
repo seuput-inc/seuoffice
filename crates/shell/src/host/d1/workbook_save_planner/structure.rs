@@ -2098,6 +2098,18 @@ fn pivot_reads_sheet(xml: &str, name: &str) -> bool {
         .any(|value| super::cells::decode_xml(value).to_lowercase() == name.to_lowercase())
 }
 
+/// SpreadsheetML in the transitional format and in the strict one.
+const SPREADSHEET_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+];
+
+/// Shifts the drawing, table and (with OLE objects) legacy VML parts the
+/// worksheet anchors. A reference that reaches no part (no rels part, no
+/// relationship for the id, or a package path the package lacks) has nothing
+/// to shift: it is left as it is and the rest still shifts. A rels part that
+/// is not well-formed, a target that is not a package path, and a part too
+/// large to rewrite stop the save.
 fn shift_anchored_parts(
     pkg: &mut super::package::PackageEditor<'_>,
     sheet_path: &str,
@@ -2110,26 +2122,39 @@ fn shift_anchored_parts(
     if !shifting(ops) {
         return Ok(());
     }
-    let mut nodes = Vec::new();
-    super::sheets::descendants(sheet_xml, &mut nodes);
+    // Relationship ids are read under whatever prefix the scope of each
+    // reference binds to the relationships namespace.
+    let elements: Vec<_> = super::scoped_xml::elements(sheet_xml, false, &|local| {
+        matches!(
+            local,
+            "drawing" | "tablePart" | "legacyDrawing" | "oleObjects"
+        )
+    })?
+    .into_iter()
+    .filter(|element| {
+        element
+            .namespace
+            .as_deref()
+            .is_none_or(|namespace| SPREADSHEET_NAMESPACES.contains(&namespace))
+    })
+    .collect();
+    let ids = |local: &str| -> Vec<String> {
+        elements
+            .iter()
+            .filter(|element| element.local == local)
+            .filter_map(|element| element.relationship_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect()
+    };
     let mut parts = Vec::new();
-    if let Some(id) = nodes
-        .iter()
-        .find(|e| e.name == "drawing")
-        .and_then(|e| super::styles::attr(e.xml, "r:id"))
-    {
+    if let Some(id) = ids("drawing").into_iter().next() {
         parts.push((id, "drawing"));
     }
-    for node in nodes.iter().filter(|e| e.name == "tablePart") {
-        if let Some(id) = super::styles::attr(node.xml, "r:id") {
-            parts.push((id, "table"));
-        }
+    for id in ids("tablePart") {
+        parts.push((id, "table"));
     }
-    if sheet_xml.contains("<oleObjects")
-        && let Some(id) = nodes
-            .iter()
-            .find(|e| e.name == "legacyDrawing")
-            .and_then(|e| super::styles::attr(e.xml, "r:id"))
+    if elements.iter().any(|element| element.local == "oleObjects")
+        && let Some(id) = ids("legacyDrawing").into_iter().next()
     {
         parts.push((id, "vml"));
     }
@@ -2138,19 +2163,52 @@ fn shift_anchored_parts(
     }
     let rels_path = part_rels_path(sheet_path);
     if !pkg.has(&rels_path)? {
-        return Err(format!(
-            "{sheet_path} has anchored parts but {rels_path} is missing — rows/columns cannot shift here."
-        ));
+        return Ok(());
     }
     let rels = pkg.read_text(&rels_path)?;
-    let mut relationships = Vec::new();
-    super::sheets::descendants(&rels, &mut relationships);
+    let relationships = super::scoped_xml::elements(&rels, true, &|local| {
+        matches!(local, "Relationships" | "Relationship")
+    })
+    .map_err(|error| {
+        format!("{rels_path} {error}, so its sheet's rows and columns cannot move.")
+    })?;
+    if relationships.first().map(|element| element.local.as_str()) != Some("Relationships") {
+        return Err(format!(
+            "{rels_path} is not a relationships part, so its sheet's rows and columns cannot move."
+        ));
+    }
+    let records: Vec<_> = relationships
+        .iter()
+        .filter(|rel| rel.local == "Relationship")
+        .collect();
+    if records
+        .iter()
+        .any(|rel| rel.attribute("Id").is_none() || rel.attribute("Target").is_none())
+    {
+        return Err(format!(
+            "{rels_path} has a relationship without its Id or Target, so its sheet's rows and columns cannot move."
+        ));
+    }
     for (id, kind) in parts {
-        let target = relationships.iter().find(|rel| rel.name == "Relationship" && super::styles::attr(rel.xml, "Id") == Some(id))
-            .and_then(|rel| super::styles::attr(rel.xml, "Target"))
-            .ok_or_else(|| format!("{sheet_path} references {kind} {id} but its relationship is missing — rows/columns cannot shift here."))?;
-        let target = super::cells::decode_xml(target);
-        let path = super::state::resolve_rel_target(sheet_path, &target)?;
+        let Some(target) = records
+            .iter()
+            .find(|rel| rel.attribute("Id") == Some(id.as_str()))
+            .and_then(|rel| rel.attribute("Target"))
+        else {
+            continue;
+        };
+        let candidates = super::state::resolve_part_name_targets(sheet_path, target)
+            .map_err(|error| format!("{rels_path}: {error}"))?;
+        let mut found = None;
+        for candidate in candidates {
+            if pkg.has(&candidate)? {
+                found = Some(candidate);
+                break;
+            }
+        }
+        let Some(path) = found else {
+            continue;
+        };
         if !pkg.can_patch(&path)? {
             return Err(format!(
                 "{path} is too large to rewrite — rows/columns cannot shift here."
@@ -2700,6 +2758,320 @@ mod tests {
         assert!(result.contains("<c r=\"B4\"><v>2</v></c>"));
         assert!(result.contains("<mergeCell ref=\"A1:A4\"/>"));
     }
+    struct Source {
+        entries: Vec<(String, String)>,
+        too_large: Vec<String>,
+    }
+    impl super::super::package::EntrySource for Source {
+        fn paths(&mut self) -> Result<Vec<String>, String> {
+            Ok(self.entries.iter().map(|(path, _)| path.clone()).collect())
+        }
+        fn read_text(&mut self, path: &str) -> Result<std::sync::Arc<String>, String> {
+            self.entries
+                .iter()
+                .find(|(name, _)| name == path)
+                .map(|(_, xml)| std::sync::Arc::new(xml.clone()))
+                .ok_or_else(|| format!("missing {path}"))
+        }
+        fn can_patch(&mut self, path: &str) -> Result<bool, String> {
+            Ok(!self.too_large.iter().any(|large| large == path))
+        }
+        fn contains_text(&mut self, path: &str, needle: &str) -> Result<bool, String> {
+            Ok(self.read_text(path)?.contains(needle))
+        }
+        fn release_text(&mut self, _: &str) {}
+        fn short_date_pattern(&mut self) -> Result<String, String> {
+            Ok("m/d/yyyy".into())
+        }
+    }
+
+    const DRAWING: &str = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to></xdr:twoCellAnchor></xdr:wsDr>"#;
+    const TABLE: &str = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A3:B5"><autoFilter ref="A3:B5"/><tableColumns count="2"><tableColumn id="1" name="A"/><tableColumn id="2" name="B"/></tableColumns></table>"#;
+
+    /// A one-sheet package whose worksheet points at a drawing and a table
+    /// through `prefix:id`, with `rels` as its relationship part (or none).
+    fn package(prefix: &str, rels: Option<&str>) -> Source {
+        package_with_sheet(
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:{prefix}="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="3"><c r="A3"><v>7</v></c></row></sheetData><drawing {prefix}:id="rId1"/><tableParts count="1"><tablePart {prefix}:id="rId2"/></tableParts></worksheet>"#
+            ),
+            rels,
+        )
+    }
+
+    fn package_with_sheet(sheet: String, rels: Option<&str>) -> Source {
+        let mut entries = vec![
+            ("xl/workbook.xml".to_string(), r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_string()),
+            ("xl/_rels/workbook.xml.rels".to_string(), r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string()),
+            ("xl/worksheets/sheet1.xml".to_string(), sheet),
+            ("xl/drawings/drawing1.xml".to_string(), DRAWING.to_string()),
+            ("xl/tables/table1.xml".to_string(), TABLE.to_string()),
+        ];
+        if let Some(rels) = rels {
+            entries.push(("xl/worksheets/_rels/sheet1.xml.rels".into(), rels.into()));
+        }
+        Source {
+            entries,
+            too_large: Vec::new(),
+        }
+    }
+
+    const BOTH_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
+
+    /// Replays `ops` on sheet "Data" and returns the sheet, drawing and
+    /// table parts as the save would write them.
+    fn replay(
+        source: &mut Source,
+        ops: serde_json::Value,
+    ) -> Result<(String, String, String), String> {
+        let mut pkg = super::super::package::PackageEditor::new(source);
+        let mut state = super::super::state::PlannerState::new(&mut pkg)?;
+        let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":ops}]});
+        state.load_referenced_sheets(&mut pkg, &request)?;
+        let mut touched = std::collections::HashSet::new();
+        apply(&mut pkg, &mut state, &request, None, &mut touched)?;
+        let sheet = state.worksheet("Data").unwrap().xml.to_string();
+        let drawing = pkg.read_text("xl/drawings/drawing1.xml")?.to_string();
+        let table = pkg.read_text("xl/tables/table1.xml")?.to_string();
+        Ok((sheet, drawing, table))
+    }
+
+    #[test]
+    fn inserted_rows_move_drawing_anchors_and_table_ranges() {
+        let mut source = package("r", Some(BOTH_RELS));
+        let (sheet, drawing, table) = replay(
+            &mut source,
+            serde_json::json!([{"kind":"insert-rows","index":1,"count":2}]),
+        )
+        .unwrap();
+        assert!(sheet.contains(r#"<row r="5"><c r="A5"><v>7</v></c></row>"#));
+        assert!(drawing.contains("<xdr:row>4</xdr:row>"));
+        assert!(drawing.contains("<xdr:row>8</xdr:row>"));
+        assert!(table.contains(r#"ref="A5:B7""#));
+    }
+
+    #[test]
+    fn removed_rows_move_drawing_anchors_and_table_ranges() {
+        let mut source = package("r", Some(BOTH_RELS));
+        let (sheet, drawing, table) = replay(
+            &mut source,
+            serde_json::json!([{"kind":"remove-rows","index":0,"count":1}]),
+        )
+        .unwrap();
+        assert!(sheet.contains(r#"<row r="2"><c r="A2"><v>7</v></c></row>"#));
+        assert!(drawing.contains("<xdr:row>1</xdr:row>"));
+        assert!(drawing.contains("<xdr:row>5</xdr:row>"));
+        assert!(table.contains(r#"ref="A2:B4""#));
+    }
+
+    #[test]
+    fn missing_sheet_relationships_leave_anchored_references_alone() {
+        for ops in [
+            serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+            serde_json::json!([{"kind":"remove-rows","index":0,"count":1}]),
+        ] {
+            let mut source = package("r", None);
+            let (sheet, drawing, table) = replay(&mut source, ops).unwrap();
+            assert!(sheet.contains(r#"<drawing r:id="rId1"/>"#));
+            assert!(sheet.contains(r#"<tablePart r:id="rId2"/>"#));
+            assert!(!sheet.contains(r#"<row r="3">"#));
+            assert_eq!(drawing, DRAWING);
+            assert_eq!(table, TABLE);
+        }
+    }
+
+    #[test]
+    fn dangling_relationship_ids_skip_only_their_part() {
+        // rId1 (the drawing) has no relationship; the table still moves.
+        let rels = r#"<Relationships><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
+        let mut source = package("r", Some(rels));
+        let (sheet, drawing, table) = replay(
+            &mut source,
+            serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+        )
+        .unwrap();
+        assert!(sheet.contains(r#"<row r="4"><c r="A4"><v>7</v></c></row>"#));
+        assert!(sheet.contains(r#"<drawing r:id="rId1"/>"#));
+        assert_eq!(drawing, DRAWING);
+        assert!(table.contains(r#"ref="A4:B6""#));
+    }
+
+    #[test]
+    fn relationship_targets_missing_from_the_package_are_skipped() {
+        let mut source = package("r", Some(BOTH_RELS));
+        source
+            .entries
+            .retain(|(path, _)| path != "xl/drawings/drawing1.xml");
+        let mut pkg = super::super::package::PackageEditor::new(&mut source);
+        let mut state = super::super::state::PlannerState::new(&mut pkg).unwrap();
+        let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":[{"kind":"insert-rows","index":0,"count":1}]}]});
+        state.load_referenced_sheets(&mut pkg, &request).unwrap();
+        let mut touched = std::collections::HashSet::new();
+        apply(&mut pkg, &mut state, &request, None, &mut touched).unwrap();
+        assert!(touched.contains("xl/tables/table1.xml"));
+        assert!(!pkg.has("xl/drawings/drawing1.xml").unwrap());
+    }
+
+    #[test]
+    fn relationship_ids_follow_the_bound_namespace_prefix() {
+        let mut source = package("rel", Some(BOTH_RELS));
+        let (_, drawing, table) = replay(
+            &mut source,
+            serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+        )
+        .unwrap();
+        assert!(drawing.contains("<xdr:row>3</xdr:row>"));
+        assert!(table.contains(r#"ref="A4:B6""#));
+    }
+
+    #[test]
+    fn relationship_prefixes_bound_on_inner_elements_are_read() {
+        // the root binds no relationships prefix; each reference binds its own
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="3"><c r="A3"><v>7</v></c></row></sheetData><drawing xmlns:d="http://schemas.openxmlformats.org/officeDocument/2006/relationships" d:id="rId1"/><tableParts count="1" xmlns:q="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><tablePart q:id="rId2"/></tableParts></worksheet>"#;
+        let mut source = package_with_sheet(sheet.into(), Some(BOTH_RELS));
+        let (sheet, drawing, table) = replay(
+            &mut source,
+            serde_json::json!([{"kind":"insert-rows","index":1,"count":2}]),
+        )
+        .unwrap();
+        assert!(sheet.contains(r#"<row r="5"><c r="A5"><v>7</v></c></row>"#));
+        assert!(drawing.contains("<xdr:row>4</xdr:row>"));
+        assert!(table.contains(r#"ref="A5:B7""#));
+    }
+
+    #[test]
+    fn a_prefix_rebound_on_an_inner_element_follows_its_own_binding() {
+        // r means relationships at the root but something else under
+        // tableParts, where q is the relationships prefix
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="3"><c r="A3"><v>7</v></c></row></sheetData><drawing r:id="rId1"/><tableParts count="1" xmlns:r="urn:example:other" xmlns:q="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><tablePart r:id="rId1" q:id="rId2"/></tableParts></worksheet>"#;
+        let mut source = package_with_sheet(sheet.into(), Some(BOTH_RELS));
+        let (_, drawing, table) = replay(
+            &mut source,
+            serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+        )
+        .unwrap();
+        assert!(drawing.contains("<xdr:row>3</xdr:row>"));
+        assert!(table.contains(r#"ref="A4:B6""#));
+    }
+
+    #[test]
+    fn a_sheet_relationship_part_that_is_not_well_formed_stops_the_save() {
+        for rels in [
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/dr"#,
+            r#"<Relationships><Relationship Id="rId1" Target="../drawings/drawing1.xml"/>"#,
+            r#"<Relationships><Relationship Id="rId1" Target="../drawings/drawing1.xml"></Relationships>"#,
+            // the same attribute twice
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml" Target="../drawings/drawing2.xml"/></Relationships>"#,
+            // an entity XML does not define
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing&bogus;1.xml"/></Relationships>"#,
+            // a relationship without its target, or without its id
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"/></Relationships>"#,
+            r#"<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
+            // the same breakage on elements the read does not collect
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships dup="1" dup="2">"#),
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships><Other a="&bogus;"/>"#),
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships><Other a="<"/>"#),
+            &BOTH_RELS.replace("<Relationships>", r#"<Relationships><Other a=1/>"#),
+        ] {
+            let mut source = package("r", Some(rels));
+            let error = replay(
+                &mut source,
+                serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("xl/worksheets/_rels/sheet1.xml.rels"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_percent_encoded_part_name_is_found_under_its_encoded_entry() {
+        let rels = BOTH_RELS.replace("../drawings/drawing1.xml", "../drawings/a%20b.xml");
+        let mut source = package("r", Some(&rels));
+        for (path, _) in source.entries.iter_mut() {
+            if path == "xl/drawings/drawing1.xml" {
+                *path = "xl/drawings/a%20b.xml".into();
+            }
+        }
+        let mut pkg = super::super::package::PackageEditor::new(&mut source);
+        let mut state = super::super::state::PlannerState::new(&mut pkg).unwrap();
+        let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":[{"kind":"insert-rows","index":1,"count":2}]}]});
+        state.load_referenced_sheets(&mut pkg, &request).unwrap();
+        let mut touched = std::collections::HashSet::new();
+        apply(&mut pkg, &mut state, &request, None, &mut touched).unwrap();
+        let drawing = pkg.read_text("xl/drawings/a%20b.xml").unwrap();
+        assert!(drawing.contains("<xdr:row>4</xdr:row>"), "{drawing}");
+        assert!(touched.contains("xl/drawings/a%20b.xml"));
+    }
+
+    #[test]
+    fn a_percent_encoded_part_name_still_finds_a_decoded_entry() {
+        let rels = BOTH_RELS.replace("../drawings/drawing1.xml", "../drawings/a%20b.xml");
+        let mut source = package("r", Some(&rels));
+        for (path, _) in source.entries.iter_mut() {
+            if path == "xl/drawings/drawing1.xml" {
+                *path = "xl/drawings/a b.xml".into();
+            }
+        }
+        let mut pkg = super::super::package::PackageEditor::new(&mut source);
+        let mut state = super::super::state::PlannerState::new(&mut pkg).unwrap();
+        let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":[{"kind":"insert-rows","index":1,"count":2}]}]});
+        state.load_referenced_sheets(&mut pkg, &request).unwrap();
+        let mut touched = std::collections::HashSet::new();
+        apply(&mut pkg, &mut state, &request, None, &mut touched).unwrap();
+        assert!(
+            pkg.read_text("xl/drawings/a b.xml")
+                .unwrap()
+                .contains("<xdr:row>4</xdr:row>")
+        );
+    }
+
+    #[test]
+    fn relationship_targets_that_are_not_package_paths_stop_the_save() {
+        for target in [
+            "../../../outside.xml",
+            "%zz",
+            "https://example.com/drawing.xml",
+            "C:/drawings/drawing1.xml",
+            r"..\drawings\drawing1.xml",
+            "../drawings//drawing1.xml",
+            "../drawings/drawing1.xml/",
+            "../drawings/drawing1.xml.",
+            "..%2Fdrawings%2Fdrawing1.xml",
+            "../drawings/drawing1.xml#part",
+            // a directory, not a part
+            "../drawings/drawing1.xml/.",
+            "../drawings/drawing1.xml/..",
+        ] {
+            let rels = BOTH_RELS.replace("../drawings/drawing1.xml", target);
+            let mut source = package("r", Some(&rels));
+            let error = replay(
+                &mut source,
+                serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("Invalid OPC relationship target"),
+                "{target}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_anchored_parts_still_refuse_to_shift() {
+        let mut source = package("r", Some(BOTH_RELS));
+        source.too_large.push("xl/drawings/drawing1.xml".into());
+        let error = replay(
+            &mut source,
+            serde_json::json!([{"kind":"insert-rows","index":0,"count":1}]),
+        )
+        .unwrap_err();
+        assert!(error.contains("too large to rewrite"), "{error}");
+        assert!(error.contains("cannot shift here"), "{error}");
+    }
+
     #[test]
     fn vml_clamps_deleted_ole_anchor_without_moving_note_shape() {
         let xml = "<xml><v:shape><x:ClientData ObjectType=\"Pict\"><x:Anchor>0, 3, 2, 8, 4, 7, 5, 9</x:Anchor></x:ClientData></v:shape><v:shape><x:ClientData ObjectType=\"Note\"><x:Anchor>0, 3, 2, 8, 4, 7, 5, 9</x:Anchor></x:ClientData></v:shape></xml>";

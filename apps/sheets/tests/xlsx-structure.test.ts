@@ -924,7 +924,7 @@ describe('structural save integration', () => {
     expect(await out.file('xl/tables/table1.xml')?.async('text')).toContain('ref="A1:B4"')
   })
 
-  it('fails closed when the referenced relationship is genuinely missing', async () => {
+  it('shifts the rest and leaves a reference whose relationship is missing as it is', async () => {
     const zip = await JSZip.loadAsync(await buildAnchoredFixture())
     zip.file(
       'xl/worksheets/_rels/sheet1.xml.rels',
@@ -934,25 +934,28 @@ describe('structural save integration', () => {
         '</Relationships>',
       { createFolders: false },
     )
-    await expect(
-      applyCellEditsToXlsx(
-        await zip.generateAsync({ type: 'nodebuffer' }),
-        [],
-        [{ sheetName: SHEET, ops: [{ kind: 'insert-rows', index: 1, count: 1 }] }],
-      ),
-    ).rejects.toThrow('relationship is missing')
+    const mutation = await applyCellEditsToXlsx(
+      await zip.generateAsync({ type: 'nodebuffer' }),
+      [],
+      [{ sheetName: SHEET, ops: [{ kind: 'insert-rows', index: 1, count: 1 }] }],
+    )
+    expect(mutation.touchedEntries).not.toContain('xl/drawings/drawing1.xml')
+    expect(mutation.touchedEntries).toContain('xl/tables/table1.xml')
+    const out = await JSZip.loadAsync(mutation.buffer)
+    expect(await out.file('xl/tables/table1.xml')?.async('text')).toContain('ref="A1:B4"')
   })
 
-  it('fails closed with a distinct message when the rels part itself is missing', async () => {
+  it('shifts the cells and leaves every reference alone when the rels part is missing', async () => {
     const zip = await JSZip.loadAsync(await buildAnchoredFixture())
     zip.remove('xl/worksheets/_rels/sheet1.xml.rels')
-    await expect(
-      applyCellEditsToXlsx(
-        await zip.generateAsync({ type: 'nodebuffer' }),
-        [],
-        [{ sheetName: SHEET, ops: [{ kind: 'insert-rows', index: 1, count: 1 }] }],
-      ),
-    ).rejects.toThrow('sheet1.xml.rels is missing')
+    const mutation = await applyCellEditsToXlsx(
+      await zip.generateAsync({ type: 'nodebuffer' }),
+      [],
+      [{ sheetName: SHEET, ops: [{ kind: 'insert-rows', index: 1, count: 1 }] }],
+    )
+    expect(mutation.touchedEntries).toContain('xl/worksheets/sheet1.xml')
+    expect(mutation.touchedEntries).not.toContain('xl/drawings/drawing1.xml')
+    expect(mutation.touchedEntries).not.toContain('xl/tables/table1.xml')
   })
 })
 

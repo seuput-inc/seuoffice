@@ -252,3 +252,202 @@ export function rewriteElementTexts(
 function escapeText(text: string): string {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 }
+
+/// The relationships namespace of the transitional format and of the strict one.
+const RELATIONSHIP_NAMESPACE_URIS: ReadonlySet<string> = new Set([
+  'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+  'http://purl.oclc.org/ooxml/officeDocument/relationships',
+])
+
+export interface ScopedElement {
+  readonly local: string
+  /** The namespace the element's own name is in, when one is bound. */
+  readonly namespace: string | undefined
+  /** Qualified attribute names with their decoded values. */
+  readonly attributes: ReadonlyMap<string, string>
+  /** The element's `id` in the relationships namespace, under whatever
+   * prefix the scope binds to it. */
+  readonly relationshipId: string | undefined
+}
+
+export class MalformedXmlError extends Error {}
+
+/// The elements of `xml` in document order whose local name `keep` accepts,
+/// each with the namespace bindings in scope at it. A prefix may be bound on
+/// any element, rebound lower down, or bound only on the element that uses
+/// it, so bindings follow the element nesting. Strict reading throws
+/// MalformedXmlError on anything that is not well-formed: an unterminated tag,
+/// comment or attribute, an end tag that closes another element, an element
+/// left open, or no single root.
+export function scopedElements(
+  xml: string,
+  strict: boolean,
+  keep: (local: string) => boolean,
+): ScopedElement[] {
+  const malformed = () => new MalformedXmlError('not well-formed XML')
+  const open: string[] = []
+  // one frame of declarations per open element, plus the element being read
+  const frames: Array<Array<[string, string]>> = []
+  const found: ScopedElement[] = []
+  let roots = 0
+  let cursor = 0
+  const bound = (prefix: string): string | undefined => {
+    for (let frame = frames.length - 1; frame >= 0; frame -= 1) {
+      const declarations = frames[frame]!
+      for (let index = declarations.length - 1; index >= 0; index -= 1) {
+        if (declarations[index]![0] === prefix) return declarations[index]![1]
+      }
+    }
+    return undefined
+  }
+  for (;;) {
+    const next = xml.indexOf('<', cursor)
+    const start = next < 0 ? xml.length : next
+    if (strict && !referencesAreDefined(xml.slice(cursor, start))) throw malformed()
+    if (next < 0) break
+    const special: Array<[string, string]> = [
+      ['<!--', '-->'],
+      ['<![CDATA[', ']]>'],
+      ['<?', '?>'],
+      ['<!', '>'],
+    ]
+    const skip = special.find(([opening]) => xml.startsWith(opening, start))
+    if (skip) {
+      const end = xml.indexOf(skip[1], start + skip[0].length)
+      if (end < 0) {
+        if (strict) throw malformed()
+        break
+      }
+      cursor = end + skip[1].length
+      continue
+    }
+    let at = start + 1
+    let quote = ''
+    for (; at < xml.length; at += 1) {
+      const char = xml[at]!
+      if (quote !== '') {
+        if (char === quote) quote = ''
+      } else if (char === '"' || char === "'") quote = char
+      else if (char === '>') break
+    }
+    if (at >= xml.length) {
+      if (strict) throw malformed()
+      break
+    }
+    cursor = at + 1
+    const closing = xml[start + 1] === '/'
+    let body = xml.slice(start + 1 + (closing ? 1 : 0), at)
+    const selfClosing = !closing && body.endsWith('/')
+    if (selfClosing) body = body.slice(0, -1)
+    const nameEnd = body.search(/\s/)
+    const name = nameEnd < 0 ? body : body.slice(0, nameEnd)
+    const rest = nameEnd < 0 ? '' : body.slice(nameEnd)
+    if (name === '') {
+      if (strict) throw malformed()
+      continue
+    }
+    if (closing) {
+      if (strict) {
+        if (open.pop() !== name || rest.trim() !== '') throw malformed()
+        frames.pop()
+      } else {
+        const index = open.lastIndexOf(name)
+        if (index >= 0) {
+          open.length = index
+          frames.length = index
+        }
+      }
+      continue
+    }
+    if (open.length === 0) {
+      roots += 1
+      if (strict && roots > 1) throw malformed()
+    }
+    const colon = name.lastIndexOf(':')
+    const local = colon < 0 ? name : name.slice(colon + 1)
+    const kept = keep(local)
+    let attributes = new Map<string, string>()
+    // strict reading checks every tag's attributes, collected or not
+    if (kept || strict || rest.includes('xmlns')) {
+      const read = readAttributes(rest, strict)
+      if (read === null && strict) throw malformed()
+      attributes = read ?? attributes
+    }
+    const declarations: Array<[string, string]> = []
+    for (const [key, value] of attributes) {
+      if (key === 'xmlns') declarations.push(['', value])
+      else if (key.startsWith('xmlns:')) declarations.push([key.slice('xmlns:'.length), value])
+    }
+    frames.push(declarations)
+    if (kept) {
+      let relationshipId: string | undefined
+      for (const [key, value] of attributes) {
+        if (!key.endsWith(':id')) continue
+        const prefix = key.slice(0, -':id'.length)
+        if (prefix.includes(':') || prefix === 'xmlns') continue
+        const uri = bound(prefix)
+        // an `r` nobody declares is read the conventional way
+        if (uri === undefined ? prefix === 'r' : RELATIONSHIP_NAMESPACE_URIS.has(uri)) {
+          relationshipId = value
+          break
+        }
+      }
+      found.push({
+        local,
+        namespace: bound(colon < 0 ? '' : name.slice(0, colon)),
+        attributes,
+        relationshipId,
+      })
+    }
+    if (selfClosing) frames.pop()
+    else open.push(name)
+  }
+  if (strict && (open.length > 0 || roots === 0)) throw malformed()
+  return found
+}
+
+/// The attributes of a start tag after its name, or null when one is cut
+/// short or unquoted. Strict reading also refuses an attribute given twice and
+/// a value holding `<` or a reference XML does not define.
+function readAttributes(text: string, strict: boolean): Map<string, string> | null {
+  const attributes = new Map<string, string>()
+  const pattern = /\s*([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y
+  let at = 0
+  while (text.slice(at).trim() !== '') {
+    pattern.lastIndex = at
+    const match = pattern.exec(text)
+    if (match === null) return null
+    const raw = match[2] ?? match[3] ?? ''
+    if (strict && (attributes.has(match[1]!) || raw.includes('<') || !referencesAreDefined(raw))) {
+      return null
+    }
+    attributes.set(match[1]!, decodeXmlEntities(raw))
+    at = pattern.lastIndex
+  }
+  return attributes
+}
+
+/// Whether every `&` in `text` starts one of the five entities XML defines or
+/// a character reference to a character XML allows.
+function referencesAreDefined(text: string): boolean {
+  for (let at = text.indexOf('&'); at >= 0; at = text.indexOf('&', at + 1)) {
+    const end = text.indexOf(';', at)
+    if (end < 0) return false
+    const name = text.slice(at + 1, end)
+    if (['amp', 'lt', 'gt', 'quot', 'apos'].includes(name)) continue
+    const number = /^#x[0-9A-Fa-f]+$/.test(name)
+      ? Number.parseInt(name.slice(2), 16)
+      : /^#[0-9]+$/.test(name)
+        ? Number.parseInt(name.slice(1), 10)
+        : Number.NaN
+    const allowed =
+      number === 0x9 ||
+      number === 0xa ||
+      number === 0xd ||
+      (number >= 0x20 && number <= 0xd7ff) ||
+      (number >= 0xe000 && number <= 0xfffd) ||
+      (number >= 0x10000 && number <= 0x10ffff)
+    if (!allowed) return false
+  }
+  return true
+}

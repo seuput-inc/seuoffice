@@ -333,6 +333,7 @@ fn rejects_oversized_ranges() {
         freeze: None,
         hidden: false,
         very_hidden: false,
+        structure_locked: false,
         tab_color: None,
         show_grid_lines: true,
         show_formulas: false,
@@ -507,6 +508,7 @@ fn omits_empty_sparklines_field_from_metadata_json() {
         freeze: None,
         hidden: false,
         very_hidden: false,
+        structure_locked: false,
         tab_color: None,
         show_grid_lines: true,
         show_formulas: false,
@@ -5056,6 +5058,57 @@ fn rejects_xml_entry_that_inflates_past_its_declared_size() {
         result.is_err(),
         "an entry declaring 12 bytes inflated to 4 MiB and was read anyway"
     );
+}
+
+/// A table part above the metadata read limit is left out of what the open
+/// reports instead of failing the whole workbook: its cells still open, and
+/// whether its rows may shift is the save's limit to decide, not this one.
+#[test]
+fn a_table_part_above_the_read_limit_opens_without_that_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big-table.xlsx");
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, text) in [
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
+            ),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+        }
+        writer.start_file("xl/tables/table1.xml", options).unwrap();
+        writer
+            .write_all(br#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:A2">"#)
+            .unwrap();
+        let chunk = vec![b' '; 1 << 20];
+        let mut written = 0;
+        while written <= crate::xml_util::MAX_METADATA_PART_BYTES as usize {
+            writer.write_all(&chunk).unwrap();
+            written += chunk.len();
+        }
+        writer.write_all(b"</table>").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut sessions = WorkbookSessions::new();
+    let metadata = sessions.open(&path).unwrap();
+    assert!(metadata.sheets[0].tables.is_empty());
+    assert!(!metadata.sheets[0].structure_locked);
 }
 
 /// An honestly declared metadata part still has a ceiling: a highly

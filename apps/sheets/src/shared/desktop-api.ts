@@ -143,6 +143,10 @@ const worksheetMetadataSchema = z
     hidden: z.boolean(),
     /// state="veryHidden": only VBA can unhide it in Excel.
     veryHidden: z.boolean().optional(),
+    /// A drawing, table or OLE part this sheet anchors is too large for the
+    /// save to rewrite, so rows and columns there cannot be inserted,
+    /// removed or moved.
+    structureLocked: z.boolean().optional(),
     tabColor: z.string().nullable(),
     showGridLines: z.boolean(),
     /// sheetView/@showFormulas — the sheet opens in formula view.

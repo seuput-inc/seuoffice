@@ -627,7 +627,9 @@ export const en = {
   appNoteNextTitle: 'Jump to the next comment',
   appShowCommentsTitle: "Pin/unpin the selected cell's comment bubble",
   appStructuralShiftBlocked:
-    "A chart or table on this sheet is anchored to the affected rows/columns, so they can't shift; the structural change was not saved. Undo it (Cmd+Z) and save again.",
+    'A chart, table or picture part on this sheet is too large (over 500 MB uncompressed) to rewrite, so the row/column changes could not be saved. Undo them (Cmd+Z) and save again.',
+  appStructureLocked:
+    'Rows and columns on "{sheet}" cannot be inserted, deleted or moved: a chart, table or picture part on it is too large (over 500 MB uncompressed) to rewrite. Cells can still be edited.',
   appAiChangesNotSaved:
     'AI changes applied (not saved). Undo with Cmd+Z; save to the file with Cmd+S.',
   appChartUpdated: 'Chart updated.',

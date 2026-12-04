@@ -1248,7 +1248,11 @@ export function ExcelShell({
             {notices.length > 0 && (
               <div className="sheet-notices">
                 {notices.map((notice, index) => (
-                  <div key={index} className="csv-empty-notice" role="status">
+                  <div
+                    key={index}
+                    className={`csv-empty-notice${notice.tone === 'error' ? ' error' : ''}`}
+                    role={notice.tone === 'error' ? 'alert' : 'status'}
+                  >
                     <span>{notice.text}</span>
                     {notice.copy !== undefined && (
                       <CopyButton key={notice.copy} text={notice.copy} />
