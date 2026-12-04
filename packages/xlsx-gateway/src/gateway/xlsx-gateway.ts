@@ -39,7 +39,7 @@ import {
   type ImageAdd,
   relsPathFor,
   resolveChartPivotSource,
-  resolvePartNameTarget,
+  resolvePartNameTargets,
   resolveRelTarget,
   type ShapeAdd,
 } from './xlsx-drawing-add'
@@ -2551,15 +2551,22 @@ async function shiftAnchoredSheetParts(
       .find((record) => record.attributes.get('Id') === relId)
       ?.attributes.get('Target')
     if (target === undefined) continue
-    let partPath: string
+    let candidates: string[]
     try {
-      partPath = resolvePartNameTarget(worksheetPath, target)
+      candidates = resolvePartNameTargets(worksheetPath, target)
     } catch (error) {
       throw new Error(`${relsPath}: ${error instanceof Error ? error.message : String(error)}`, {
         cause: error,
       })
     }
-    if (!(await pkg.has(partPath))) continue
+    let partPath: string | undefined
+    for (const candidate of candidates) {
+      if (await pkg.has(candidate)) {
+        partPath = candidate
+        break
+      }
+    }
+    if (partPath === undefined) continue
     if (!(await pkg.canPatch(partPath))) {
       throw new StructuralShiftError(
         `${partPath} is too large to rewrite — rows/columns cannot shift here.`,
