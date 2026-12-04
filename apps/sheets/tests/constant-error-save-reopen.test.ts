@@ -233,4 +233,22 @@ describe('an error constant across a save and a reopen', () => {
     )
     expect(at(row, 3)).toMatchObject({ value: '#REF!', formula: '=B1', isError: true })
   })
+
+  it('keeps an error code the grid has no type for an error', async () => {
+    const source = join(directory, 'field.xlsx')
+    await workbook(source)
+    const grid = await openInGrid(source)
+
+    const row = await saveAndReopen(
+      source,
+      grid,
+      [],
+      [
+        { column: 3, formula: '=C1', live: '#FIELD!' },
+        { column: 4, formula: '=T(C1)', live: '#FIELD!' },
+      ],
+    )
+    expect(at(row, 3)).toMatchObject({ value: '#FIELD!', formula: '=C1', isError: true })
+    expect(at(row, 4)).toMatchObject({ value: '#FIELD!', isError: true })
+  })
 })
