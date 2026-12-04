@@ -651,7 +651,7 @@ export const ko = {
   appNoteNextTitle: '다음 메모로 이동',
   appShowCommentsTitle: '선택한 셀의 메모 풍선 고정/고정 해제',
   appStructuralShiftBlocked:
-    '이 시트의 차트나 표가 해당 행/열에 고정되어 있어 이동할 수 없으며, 구조 변경은 저장되지 않았습니다. 실행 취소(⌘Z) 후 다시 저장하세요.',
+    '이 시트의 차트·표·그림 데이터가 너무 커서(압축을 풀면 500MB 초과) 함께 옮겨 쓸 수 없으므로 행·열 변경을 저장하지 못했습니다. 실행 취소(⌘Z)로 행·열 변경을 되돌린 뒤 다시 저장하세요.',
   appStructureLocked:
     '"{sheet}" 시트의 차트·표·그림 데이터가 너무 커서(압축을 풀면 500MB 초과) 행·열을 삽입·삭제·이동할 수 없습니다. 셀 내용은 그대로 고칠 수 있습니다.',
   appAiChangesNotSaved:

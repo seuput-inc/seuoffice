@@ -45,7 +45,7 @@ import { isErrorResult, verifiedFormulaValues } from './formula-values'
 import { COORDINATE_SHIFTING_OPS } from './formula-cached-fallback'
 import { t } from './i18n/locale'
 import { abortStagedEditsTransfer, stageEditsForSave, type StagedEdits } from './save-edits-staging'
-import { showToast } from './toast-bus'
+import { showNotice, showToast } from './toast-bus'
 import { captureUndoCarry, hasPendingUndoCarry, stashUndoCarry } from './undo-carry'
 import {
   collectCfStates,
@@ -528,7 +528,7 @@ export async function handleSave(
   } catch (error: unknown) {
     const failed = error instanceof Error ? error.message : t('appFilterSnapshotFailed')
     ctx.setMessage(failed)
-    if (mode !== 'recovery' && !quiet) showToast(failed, 'error')
+    reportSaveFailure(failed, failed, mode === 'recovery' || quiet)
     return { ok: false }
   }
   const cfStates = collectCfStates(ctx.univerRef.current, state)
@@ -647,7 +647,7 @@ export async function handleSave(
     if (strandedHeld) {
       if (mode !== 'recovery') {
         ctx.setMessage(t('appSaveHeldStranded'))
-        if (!quiet) showToast(t('appSaveHeldStranded'), 'error')
+        if (!quiet) showNotice({ text: t('appSaveHeldStranded') })
       }
       return { ok: false }
     }
@@ -801,7 +801,7 @@ export async function handleSave(
   if (sheetOps.length > 0 && sheetOrder.length === 0) {
     if (mode !== 'recovery') {
       ctx.setMessage(t('appSheetOrderReadFailed'))
-      if (!quiet) showToast(t('appSheetOrderReadFailed'), 'error')
+      if (!quiet) showNotice({ text: t('appSheetOrderReadFailed') })
     }
     return { ok: false }
   }
@@ -817,7 +817,7 @@ export async function handleSave(
     const message = stripIpcErrorWrapper(error instanceof Error ? error.message : '')
     const failed = message || t('appSaveFailed')
     ctx.setMessage(failed)
-    if (!quiet) showToast(failed, 'error')
+    reportSaveFailure(failed, message, quiet)
     return { ok: false }
   }
   const payload = {
@@ -1086,11 +1086,10 @@ export async function handleSave(
       if (!(await reopenCarryingLateEdits(ctx, state, cellsAtSave, result.file))) {
         return { ok: false }
       }
-      const failed = t('appSaveSecondFailed', {
-        reason: error instanceof Error ? error.message : String(error),
-      })
+      const reason = error instanceof Error ? error.message : String(error)
+      const failed = t('appSaveSecondFailed', { reason })
       ctx.setMessage(failed)
-      if (!quiet) showToast(failed, 'error')
+      reportSaveFailure(failed, reason, quiet)
       return { ok: false }
     }
   } catch (error: unknown) {
@@ -1100,7 +1099,7 @@ export async function handleSave(
     const message = stripIpcErrorWrapper(error instanceof Error ? error.message : '')
     const failed = localizeSaveError(message) ?? (message || t('appSaveFailed'))
     ctx.setMessage(failed)
-    if (!quiet) showToast(failed, 'error')
+    reportSaveFailure(failed, message, quiet)
     return { ok: false, error: message || failed }
   }
 }
@@ -1128,6 +1127,16 @@ async function reopenCarryingLateEdits(
 /// only <message> is meant for the user.
 export function stripIpcErrorWrapper(message: string): string {
   return message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+}
+
+/// A failed save stays on screen until it is closed: a toast is gone before a
+/// long reason can be read. The engine's own words go to the console, since a
+/// localized message replaces them on screen, and ride along in the copy so a
+/// report carries the cause. Quiet saves (autosave, recovery) show nothing.
+export function reportSaveFailure(text: string, detail: string, quiet: boolean): void {
+  console.error('[sheets] save failed:', detail || text)
+  if (quiet) return
+  showNotice({ text, copy: detail && !text.includes(detail) ? `${text}\n\n${detail}` : text })
 }
 
 /// Gateway save errors users can trigger through normal editing, keyed by a
