@@ -394,6 +394,10 @@ function startsRun(step: GlyphStep, run: TextRun): boolean {
 /** How far a run's first letters may lie past where the stream stands when its origin cannot place it */
 const LOOK_AHEAD = 256
 
+/** A coordinate whose rounding is a safe integer to key a cell by: anything
+    larger is no real page, and its runs keep the estimate */
+const inCellRange = (v: number): boolean => Number.isFinite(v) && Math.abs(v) <= 1e9
+
 /** Index of the first entry of the ascending `list` that is at least `p` */
 function firstAtOrAfter(list: number[], p: number): number {
   let lo = 0
@@ -419,7 +423,7 @@ function firstAtOrAfter(list: number[], p: number): number {
  * glyphs leave the stream, but keep the estimate. A run that does not match
  * (reordered right-to-left text, a glyph mapped to other characters) keeps the
  * estimate, and the next run picks the stream up where its own text starts.
- * That start is looked up by font and origin rather than scanned for, so runs
+ * That start is looked up by font, origin and first letter rather than scanned for, so runs
  * that never match cost each other nothing and a page takes time linear in
  * its glyphs and runs; a run whose origin says nothing (it opens with a space,
  * or names no font) looks a fixed number of glyphs ahead.
@@ -438,14 +442,25 @@ async function attachGlyphAdvances(page: PDFPageProxy, runs: TextRun[]): Promise
     const step = steps[q]
     return step && 'unicode' in step && !isBlank(step.unicode) ? step : null
   }
-  // every glyph by font and origin, rounded to whole PDF units, in stream order
+  // every glyph by font, origin (rounded to whole PDF units) and first letter, in
+  // stream order: glyphs of other letters drawn at the same spot, such as
+  // overlapping lines that never match, stay out of a run's way
   const byOrigin = new Map<string, number[]>()
-  const cell = (font: string, x: number, y: number): string =>
-    `${font}|${Math.round(x)}|${Math.round(y)}`
+  const cell = (font: string, x: number, y: number, letter: string): string =>
+    `${font}|${x}|${y}|${letter}`
+  const firstLetter = (u: string): string => {
+    const code = u.normalize('NFKC').codePointAt(0)
+    return code === undefined ? '' : String.fromCodePoint(code)
+  }
   for (let q = 0; q < steps.length; q++) {
     const glyph = glyphAt(q)
-    if (!glyph || !Number.isFinite(glyph.x) || !Number.isFinite(glyph.y)) continue
-    const key = cell(glyph.font, glyph.x, glyph.y)
+    if (!glyph || !inCellRange(glyph.x) || !inCellRange(glyph.y)) continue
+    const key = cell(
+      glyph.font,
+      Math.round(glyph.x),
+      Math.round(glyph.y),
+      firstLetter(glyph.unicode),
+    )
     const list = byOrigin.get(key)
     if (list) list.push(q)
     else byOrigin.set(key, [q])
@@ -470,12 +485,17 @@ async function attachGlyphAdvances(page: PDFPageProxy, runs: TextRun[]): Promise
     }
     let start = -1
     const [a = 0, b = 0, , , e = 0, f = 0] = run.transform
-    if (item.font !== undefined && !/^\s/u.test(str) && Number.isFinite(e) && Number.isFinite(f)) {
-      // the glyphs drawn at the run's origin (and the cells its tolerance reaches), not yet taken
-      const reach = Math.ceil(Math.hypot(a, b) * 0.02 + 0.01)
-      for (let cx = Math.round(e) - reach; cx <= Math.round(e) + reach; cx++) {
-        for (let cy = Math.round(f) - reach; cy <= Math.round(f) + reach; cy++) {
-          const list = byOrigin.get(cell(item.font, cx, cy))
+    // a run placed or sized beyond any real page keeps the estimate
+    if (!inCellRange(e) || !inCellRange(f) || !inCellRange(Math.hypot(a, b))) continue
+    if (item.font !== undefined && !/^\s/u.test(str)) {
+      // the glyphs of the run's first letter drawn at its origin and the eight
+      // cells around it (pdf.js places both from the same numbers), not yet taken
+      const letter = firstLetter(head)
+      const ex = Math.round(e)
+      const fy = Math.round(f)
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const list = byOrigin.get(cell(item.font, ex + dx, fy + dy, letter))
           if (!list) continue
           for (
             let n = firstAtOrAfter(list, p), tries = 0;

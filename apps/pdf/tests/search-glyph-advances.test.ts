@@ -183,7 +183,7 @@ describe('matching runs to a page whose glyphs do not match them', () => {
  * an embedded program whose /W gives the syllable a full em and every other
  * glyph half of one.
  */
-async function rtlThenCidFixture(): Promise<Uint8Array> {
+async function rtlThenCidFixture(lines = 6, overlap = false): Promise<Uint8Array> {
   const pdf = await PDFDocument.create()
   const page = pdf.addPage([300, 300])
   const ctx = pdf.context
@@ -250,10 +250,11 @@ async function rtlThenCidFixture(): Promise<Uint8Array> {
     }),
   )
   const name = page.node.newFontDictionary('DoubleWidthCid', type0)
-  const rtl = Array.from({ length: 6 }, (_, n) => [
+  const rtl = Array.from({ length: lines }, (_, n) => [
     beginText(),
     setFontAndSize(name, 20),
-    moveText(20, 260 - n * 24),
+    // overlapping lines start where the CID line does
+    moveText(20, overlap ? 100 : 260 - n * 24),
     showText(PDFHexString.of('0004000500060007')),
     endText(),
   ]).flat()
@@ -276,5 +277,37 @@ describe('runs after right-to-left runs that do not match', () => {
     const [x1, x2] = wwOnLine(idx)
     expect(x1).toBeCloseTo(120, 3)
     expect(x2).toBeCloseTo(140, 3)
+  })
+
+  it('still get them when unmatched runs start at the same origin first (nine overlapping RTL lines)', async () => {
+    const idx = await index(await rtlThenCidFixture(9, true))
+    const rects = searchInIndex(idx, 'WW').flatMap((hit) => hit.rects)
+    expect(rects).toHaveLength(1)
+    expect(rects[0]![0]).toBeCloseTo(120, 3)
+    expect(rects[0]![2]).toBeCloseTo(140, 3)
+  })
+})
+
+describe('a page drawn at coordinates no PDF unit can hold', () => {
+  it('is indexed at once, its runs on the estimate', async () => {
+    // a damaged or hostile page: origin and size far beyond the safe integers
+    const huge = 1e20
+    const ops: [number, unknown[]][] = [
+      [OPS.setFont, ['F', huge]],
+      [OPS.beginText, []],
+      [OPS.setTextMatrix, [[1, 0, 0, 1, huge, huge]]],
+      [OPS.showText, [[...'abcd'].map((unicode) => ({ unicode, width: 500 }))]],
+      [OPS.endText, []],
+    ]
+    const doc = fakeDoc(
+      [{ str: 'abcd', transform: [huge, 0, 0, huge, huge, huge], width: 4 * huge, fontName: 'F' }],
+      ops.map((o) => o[0]),
+      ops.map((o) => o[1]),
+    )
+    const t0 = performance.now()
+    const idx = await buildSearchIndex(doc)
+    expect(performance.now() - t0).toBeLessThan(500)
+    expect(idx[0]!.text).toBe('abcd')
+    expect(idx[0]!.items[0]!.adv).toBeUndefined()
   })
 })
