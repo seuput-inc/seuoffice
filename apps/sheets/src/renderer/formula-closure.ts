@@ -376,13 +376,17 @@ export function closureFetchRanges(
   return ranges
 }
 
+/// The ranges one recalc request carries (`reads` in workbookRecalcRequestSchema)
+export const RECALC_MAX_READS = 200
+
 /// Read bands over formula cells for the sidecar recalc fallback: nearest
-/// the viewport first, within the per-request cell budget. Bands past the
-/// budget wait for a later run.
+/// the viewport first, within the per-request cell budget and range count. Bands past them wait
+/// for a later run.
 export function recalcReadRanges(
   keys: ReadonlySet<number>,
   viewportStartRow: number,
   budget: number,
+  maxRanges = RECALC_MAX_READS,
 ): ClosureRange[] {
   const bands = closureFetchRanges(keys).sort(
     (left, right) =>
@@ -393,9 +397,9 @@ export function recalcReadRanges(
   for (const band of bands) {
     const area = (band.endRow - band.startRow + 1) * (band.endColumn - band.startColumn + 1)
     if (used + area > budget) continue
+    if (ranges.length >= maxRanges) break
     used += area
     ranges.push(band)
-    if (ranges.length >= 200) break
   }
   return ranges
 }
@@ -442,7 +446,12 @@ export function recalcWindowReads(
   }
   const insideReads = recalcReadRanges(inside, window.startRow, budget)
   const used = insideReads.reduce((total, range) => total + rangeCells(range), 0)
-  const outsideReads = recalcReadRanges(outside, window.startRow, budget - used)
+  const outsideReads = recalcReadRanges(
+    outside,
+    window.startRow,
+    budget - used,
+    RECALC_MAX_READS - insideReads.length,
+  )
   return {
     reads: [...insideReads, ...outsideReads],
     complete:
