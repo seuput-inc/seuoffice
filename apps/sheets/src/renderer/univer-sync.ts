@@ -188,6 +188,7 @@ import {
   type ActiveWorkbook,
   type LazyWorkbookState,
   type PinnedClosureCell,
+  type RecalcRefusal,
   type UniverRuntime,
   type UniverWorksheet,
   type WrapMeasureCoverage,
@@ -2676,9 +2677,21 @@ export function recalcOverBudgetAtOpen(
   return (fileBytes ?? 0) > RECALC_MAX_FILE_BYTES || gridCellCount > RECALC_MAX_GRID_CELLS
 }
 
+/// Tells the person once a session why formulas are not recalculated, whether the open's size
+/// gate or a host refused
+function noticeRecalcRefusal(
+  state: LazyWorkbookState,
+  setMessage: (message: string) => void,
+): void {
+  const refusal = state.recalc.refusal
+  if (!refusal || state.recalc.refusalNoticed) return
+  state.recalc.refusalNoticed = true
+  setMessage(t(refusal))
+}
+
 /// The message for a recalculation the host refused for the session, or null for a failure
 /// worth another try
-export function recalcRefusal(message: string): 'appRecalcTooLarge' | 'appRecalcUnreadable' | null {
+export function recalcRefusal(message: string): RecalcRefusal | null {
   if (message.includes(RECALC_TOO_LARGE)) return 'appRecalcTooLarge'
   if (message.includes(RECALC_UNREADABLE)) return 'appRecalcUnreadable'
   return null
@@ -2696,7 +2709,10 @@ export function queueFormulaRecalc(
   if (!state || state.formulaMode || state.closure.status !== 'unavailable') return
   // minimal states (tests, partial teardown) may carry no recalc slot
   if (!state.recalc || state.recalc.failures >= RECALC_MAX_FAILURES) return
-  if (state.recalc.engineOverBudget) return
+  if (state.recalc.engineOverBudget) {
+    noticeRecalcRefusal(state, setMessage)
+    return
+  }
   // The engine loads the file from disk; session structural edits would
   // desync every coordinate — fail soft to cached values.
   if ([...state.editJournal.structuralOps.values()].some((ops) => ops.length > 0)) return
@@ -2975,7 +2991,8 @@ async function runFormulaRecalc(
     const refusal = error instanceof Error ? recalcRefusal(error.message) : null
     if (refusal) {
       state.recalc.engineOverBudget = true
-      if (isActiveSheet(runtime, sheetId)) setMessage(t(refusal))
+      state.recalc.refusal = refusal
+      if (isActiveSheet(runtime, sheetId)) noticeRecalcRefusal(state, setMessage)
       return
     }
     const busy = error instanceof Error && error.message.includes('busy with another recalculation')

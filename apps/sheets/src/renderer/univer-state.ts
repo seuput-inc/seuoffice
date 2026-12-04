@@ -189,6 +189,12 @@ export interface LazyWorkbookState {
     /// so the engine fallback is off for the session — cached values stand
     /// (unless the file has none: see truncatedIndexRetiresEngine)
     engineOverBudget: boolean
+    /// why the engine is off for the session, when the person should be told:
+    /// set by the open's size gate or by a host that refused a run (null after
+    /// a truncated index, whose cached values stand without a word)
+    refusal: RecalcRefusal | null
+    /// whether the refusal was shown; it is shown once a session
+    refusalNoticed: boolean
     readonly formulaCells: Map<string, ReadonlySet<number>>
     readonly overlay: Map<string, Map<string, PinnedClosureCell>>
     /// Sheets whose latest engine run had to keep at least one cached value
@@ -212,6 +218,9 @@ export interface LazyWorkbookState {
     lastRunAt: number
   }
 }
+
+/// The notice for a recalculation refused for the session
+export type RecalcRefusal = 'appRecalcTooLarge' | 'appRecalcUnreadable'
 
 export interface PinnedClosureCell {
   readonly f?: string

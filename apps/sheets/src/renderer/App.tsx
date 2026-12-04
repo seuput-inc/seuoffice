@@ -5788,6 +5788,7 @@ export function App({
       ),
     }
     const cellCounts = workbookCellCounts(selected.sheets)
+    const overBudget = recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells)
     setWorkbookFile(selected)
     // Calculation mode is workbook state: the next file starts automatic,
     // in the engine and in the menu alike.
@@ -5854,7 +5855,9 @@ export function App({
         timer: null,
         generation: 0,
         failures: 0,
-        engineOverBudget: recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells),
+        engineOverBudget: overBudget,
+        refusal: overBudget ? 'appRecalcTooLarge' : null,
+        refusalNoticed: false,
         formulaCells: new Map(),
         overlay: new Map(),
         externalOverlay: new Map(),
