@@ -2177,10 +2177,22 @@ fn shift_anchored_parts(
             "{rels_path} is not a relationships part, so its sheet's rows and columns cannot move."
         ));
     }
+    let records: Vec<_> = relationships
+        .iter()
+        .filter(|rel| rel.local == "Relationship")
+        .collect();
+    if records
+        .iter()
+        .any(|rel| rel.attribute("Id").is_none() || rel.attribute("Target").is_none())
+    {
+        return Err(format!(
+            "{rels_path} has a relationship without its Id or Target, so its sheet's rows and columns cannot move."
+        ));
+    }
     for (id, kind) in parts {
-        let Some(target) = relationships
+        let Some(target) = records
             .iter()
-            .find(|rel| rel.local == "Relationship" && rel.attribute("Id") == Some(id.as_str()))
+            .find(|rel| rel.attribute("Id") == Some(id.as_str()))
             .and_then(|rel| rel.attribute("Target"))
         else {
             continue;
@@ -2941,6 +2953,13 @@ mod tests {
             r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/dr"#,
             r#"<Relationships><Relationship Id="rId1" Target="../drawings/drawing1.xml"/>"#,
             r#"<Relationships><Relationship Id="rId1" Target="../drawings/drawing1.xml"></Relationships>"#,
+            // the same attribute twice
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml" Target="../drawings/drawing2.xml"/></Relationships>"#,
+            // an entity XML does not define
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing&bogus;1.xml"/></Relationships>"#,
+            // a relationship without its target, or without its id
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"/></Relationships>"#,
+            r#"<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
         ] {
             let mut source = package("r", Some(rels));
             let error = replay(

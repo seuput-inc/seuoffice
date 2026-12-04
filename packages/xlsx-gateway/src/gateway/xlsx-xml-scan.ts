@@ -301,8 +301,10 @@ export function scopedElements(
     return undefined
   }
   for (;;) {
-    const start = xml.indexOf('<', cursor)
-    if (start < 0) break
+    const next = xml.indexOf('<', cursor)
+    const start = next < 0 ? xml.length : next
+    if (strict && !referencesAreDefined(xml.slice(cursor, start))) throw malformed()
+    if (next < 0) break
     const special: Array<[string, string]> = [
       ['<!--', '-->'],
       ['<![CDATA[', ']]>'],
@@ -366,7 +368,7 @@ export function scopedElements(
     const kept = keep(local)
     let attributes = new Map<string, string>()
     if (kept || rest.includes('xmlns')) {
-      const read = readAttributes(rest)
+      const read = readAttributes(rest, strict)
       if (read === null && strict) throw malformed()
       attributes = read ?? attributes
     }
@@ -404,8 +406,9 @@ export function scopedElements(
 }
 
 /// The attributes of a start tag after its name, or null when one is cut
-/// short or unquoted.
-function readAttributes(text: string): Map<string, string> | null {
+/// short or unquoted. Strict reading also refuses an attribute given twice and
+/// a value holding `<` or a reference XML does not define.
+function readAttributes(text: string, strict: boolean): Map<string, string> | null {
   const attributes = new Map<string, string>()
   const pattern = /\s*([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y
   let at = 0
@@ -413,8 +416,37 @@ function readAttributes(text: string): Map<string, string> | null {
     pattern.lastIndex = at
     const match = pattern.exec(text)
     if (match === null) return null
-    attributes.set(match[1]!, decodeXmlEntities(match[2] ?? match[3] ?? ''))
+    const raw = match[2] ?? match[3] ?? ''
+    if (strict && (attributes.has(match[1]!) || raw.includes('<') || !referencesAreDefined(raw))) {
+      return null
+    }
+    attributes.set(match[1]!, decodeXmlEntities(raw))
     at = pattern.lastIndex
   }
   return attributes
+}
+
+/// Whether every `&` in `text` starts one of the five entities XML defines or
+/// a character reference to a character XML allows.
+function referencesAreDefined(text: string): boolean {
+  for (let at = text.indexOf('&'); at >= 0; at = text.indexOf('&', at + 1)) {
+    const end = text.indexOf(';', at)
+    if (end < 0) return false
+    const name = text.slice(at + 1, end)
+    if (['amp', 'lt', 'gt', 'quot', 'apos'].includes(name)) continue
+    const number = /^#x[0-9A-Fa-f]+$/.test(name)
+      ? Number.parseInt(name.slice(2), 16)
+      : /^#[0-9]+$/.test(name)
+        ? Number.parseInt(name.slice(1), 10)
+        : Number.NaN
+    const allowed =
+      number === 0x9 ||
+      number === 0xa ||
+      number === 0xd ||
+      (number >= 0x20 && number <= 0xd7ff) ||
+      (number >= 0xe000 && number <= 0xfffd) ||
+      (number >= 0x10000 && number <= 0x10ffff)
+    if (!allowed) return false
+  }
+  return true
 }

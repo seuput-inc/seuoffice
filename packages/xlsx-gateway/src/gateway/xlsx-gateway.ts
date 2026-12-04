@@ -2539,9 +2539,15 @@ async function shiftAnchoredSheetParts(
       `${relsPath} is not a relationships part, so its sheet's rows and columns cannot move.`,
     )
   }
+  const records = relationships.filter((element) => element.local === 'Relationship')
+  if (records.some((record) => !record.attributes.has('Id') || !record.attributes.has('Target'))) {
+    throw new Error(
+      `${relsPath} has a relationship without its Id or Target, so its sheet's rows and columns cannot move.`,
+    )
+  }
   for (const { relId, kind } of parts) {
-    const target = relationships
-      .find((element) => element.local === 'Relationship' && element.attributes.get('Id') === relId)
+    const target = records
+      .find((record) => record.attributes.get('Id') === relId)
       ?.attributes.get('Target')
     if (target === undefined) continue
     let partPath: string

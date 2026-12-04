@@ -52,6 +52,9 @@ pub(super) fn elements(
     let malformed = || Err::<Vec<ScopedElement>, String>(MALFORMED.into());
     while let Some(relative) = xml[cursor..].find('<') {
         let start = cursor + relative;
+        if strict && !references_are_defined(&xml[cursor..start]) {
+            return malformed();
+        }
         let rest = &xml[start..];
         let skip_to = |opening: usize, closing: &str| {
             rest[opening..]
@@ -138,7 +141,7 @@ pub(super) fn elements(
         let local = name.rsplit_once(':').map_or(name, |(_, local)| local);
         let kept = keep(local);
         let attributes = if kept || body[name_end..].contains("xmlns") {
-            match attributes(&body[name_end..]) {
+            match attributes(&body[name_end..], strict) {
                 Some(attributes) => attributes,
                 None if strict => return malformed(),
                 None => Vec::new(),
@@ -195,16 +198,17 @@ pub(super) fn elements(
             open.push(name);
         }
     }
-    if strict && (!open.is_empty() || roots == 0) {
+    if strict && (!open.is_empty() || roots == 0 || !references_are_defined(&xml[cursor..])) {
         return malformed();
     }
     Ok(out)
 }
 
 /// The attributes of a start tag after its name, or None when one is cut
-/// short or unquoted.
-fn attributes(text: &str) -> Option<Vec<(String, String)>> {
-    let mut found = Vec::new();
+/// short or unquoted. Strict reading also refuses an attribute given twice and
+/// a value holding `<` or a reference XML does not define.
+fn attributes(text: &str, strict: bool) -> Option<Vec<(String, String)>> {
+    let mut found: Vec<(String, String)> = Vec::new();
     let mut rest = text.trim_start();
     while !rest.is_empty() {
         let name_end = rest.find(|c: char| c == '=' || c.is_ascii_whitespace())?;
@@ -215,13 +219,49 @@ fn attributes(text: &str) -> Option<Vec<(String, String)>> {
             .trim_start();
         let quote = after.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let close = after[1..].find(quote)?;
-        found.push((
-            name.to_owned(),
-            super::cells::decode_xml(&after[1..1 + close]),
-        ));
+        let raw = &after[1..1 + close];
+        if strict
+            && (found.iter().any(|(seen, _)| seen == name)
+                || raw.contains('<')
+                || !references_are_defined(raw))
+        {
+            return None;
+        }
+        found.push((name.to_owned(), super::cells::decode_xml(raw)));
         rest = after[1 + close + 1..].trim_start();
     }
     Some(found)
+}
+
+/// Whether every `&` in `text` starts one of the five entities XML defines or
+/// a character reference to a character XML allows.
+fn references_are_defined(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        let Some(end) = rest[at..].find(';') else {
+            return false;
+        };
+        let name = &rest[at + 1..at + end];
+        let defined = matches!(name, "amp" | "lt" | "gt" | "quot" | "apos")
+            || name
+                .strip_prefix("#x")
+                .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    name.strip_prefix('#')
+                        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                        .map(|digits| digits.parse::<u32>().ok())
+                })
+                .flatten()
+                .is_some_and(|code| {
+                    matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF)
+                });
+        if !defined {
+            return false;
+        }
+        rest = &rest[at + end + 1..];
+    }
+    true
 }
 
 #[cfg(test)]
@@ -269,12 +309,18 @@ mod tests {
             r#"<a b="1/>"#,
             r#"<a b=1/>"#,
             "<a><!-- open</a>",
+            r#"<a b="1" b="2"/>"#,
+            r#"<a b="&bogus;"/>"#,
+            r#"<a b="a & b"/>"#,
+            r#"<a b="&#0;"/>"#,
+            r#"<a b="<"/>"#,
+            "<a>&bogus;</a>",
         ] {
             assert!(elements(xml, true, &|_| true).is_err(), "{xml}");
         }
         assert!(
             elements(
-                r#"<?xml version="1.0"?><a><b c='1'/><!-- x --></a>"#,
+                r#"<?xml version="1.0"?><a><b c='1 &amp; &#x41;&#66;'/><!-- x &bogus; -->&lt;</a>"#,
                 true,
                 &|_| true
             )
