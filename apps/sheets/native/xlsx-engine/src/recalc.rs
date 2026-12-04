@@ -2133,13 +2133,15 @@ mod tests {
         assert_eq!(sum_value(&again), "30");
     }
 
+    /// The package fails the same way on every try, so the import refuses
+    /// it for good, naming the part
     #[test]
     fn names_a_missing_part_of_an_absolute_relationship_target() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absolute-rels-missing.xlsx");
         write_absolute_relationship_fixture(&path, false);
         let error = recalc_cells(&mut RecalcCache::new(), &path, &[], &[read_a1_a3()]).unwrap_err();
-        let SidecarError::Workbook(message) = error else {
+        let SidecarError::Refused(message) = error else {
             panic!("unexpected error: {error:?}");
         };
         assert!(
