@@ -96,6 +96,21 @@ async function expectWhole(text: Locator) {
   expect(fits).toBe(true)
 }
 
+/** The element is drawn in the error tone: red text on a fill whose red leads. */
+async function expectErrorTone(element: Locator) {
+  const [fill, ink] = await element.evaluate((node) => {
+    const style = getComputedStyle(node)
+    const channels = (color: string) =>
+      color
+        .match(/\d+(\.\d+)?/g)!
+        .slice(0, 3)
+        .map(Number)
+    return [channels(style.backgroundColor), channels(style.color)]
+  })
+  expect(fill[0]!).toBeGreaterThan(Math.max(fill[1]!, fill[2]!))
+  expect(ink[0]! - Math.max(ink[1]!, ink[2]!)).toBeGreaterThan(60)
+}
+
 /** Where a visual check of this spec can be found (set SEUOFFICE_UX_CAPTURES to keep them). */
 async function capture(page: Page, name: string) {
   const dir = process.env.SEUOFFICE_UX_CAPTURES
@@ -109,7 +124,7 @@ const LONG_REASON =
   'The save target refused the workbook because the storage quota of this folder is used up; ' +
   'free some space or choose another folder, then save again. Nothing in the open workbook was lost.'
 
-test('a failed save stays below the ribbon with its whole text until it is closed', async ({
+test('a failed save stays below the ribbon in the error tone with its whole text until it is closed', async ({
   page,
 }) => {
   await page.addInitScript((message) => {
@@ -136,6 +151,8 @@ test('a failed save stays below the ribbon with its whole text until it is close
   // still there long after a toast would have gone
   await page.waitForTimeout(5000)
   await expect(notice).toBeVisible()
+  await expect(notice).toHaveClass(/\berror\b/)
+  await expectErrorTone(notice)
   await expectWhole(notice.locator('span').first())
   await expectApart(notice, frame.locator('.ribbon').first())
   await capture(page, 'after-sheet-error-notice-1440.png')

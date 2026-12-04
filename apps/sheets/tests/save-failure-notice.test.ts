@@ -18,11 +18,11 @@ describe('reportSaveFailure', () => {
     vi.restoreAllMocks()
   })
 
-  it('keeps a localized failure on screen with the engine words to copy and in the console', () => {
+  it('keeps a localized failure on screen as an error with the engine words to copy and in the console', () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     const text = localizeSaveError(ENGINE)!
     reportSaveFailure(text, ENGINE, false)
-    expect(notices).toEqual([{ text, copy: `${text}\n\n${ENGINE}` }])
+    expect(notices).toEqual([{ text, copy: `${text}\n\n${ENGINE}`, tone: 'error' }])
     expect(logged).toHaveBeenCalledWith('[sheets] save failed:', ENGINE)
   })
 
@@ -30,7 +30,11 @@ describe('reportSaveFailure', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     reportSaveFailure('Relationship rId9 not found.', 'Relationship rId9 not found.', false)
     expect(notices).toEqual([
-      { text: 'Relationship rId9 not found.', copy: 'Relationship rId9 not found.' },
+      {
+        text: 'Relationship rId9 not found.',
+        copy: 'Relationship rId9 not found.',
+        tone: 'error',
+      },
     ])
   })
 

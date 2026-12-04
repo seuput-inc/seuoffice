@@ -28,6 +28,9 @@
   --sheets-ai-error-border: rgb(198 40 40 / 45%);
   --sheets-ai-error-bg: rgb(198 40 40 / 8%);
   --sheets-notice-border: rgb(33 115 70 / 25%);
+  --sheets-notice-error-bg: #fdecea;
+  --sheets-notice-error-border: rgb(179 38 30 / 35%);
+  --sheets-notice-error-text: #8c1d18;
   --sheets-statusbar-bg: #f3f4f6;
   --sheets-statusbar-border: #e1e4e8;
   --sheets-statusbar-hover: rgb(0 0 0 / 8%);
@@ -118,6 +121,9 @@
   --sheets-ai-error-border: rgb(242 139 130 / 45%);
   --sheets-ai-error-bg: rgb(242 139 130 / 12%);
   --sheets-notice-border: rgb(52 168 83 / 35%);
+  --sheets-notice-error-bg: #3b1f1e;
+  --sheets-notice-error-border: rgb(242 139 130 / 40%);
+  --sheets-notice-error-text: #f6b8b2;
   --sheets-statusbar-bg: #252525;
   --sheets-statusbar-border: #3a3a3a;
   --sheets-statusbar-hover: rgb(255 255 255 / 10%);
@@ -150,6 +156,9 @@
     --sheets-ai-error-border: rgb(242 139 130 / 45%);
     --sheets-ai-error-bg: rgb(242 139 130 / 12%);
     --sheets-notice-border: rgb(52 168 83 / 35%);
+    --sheets-notice-error-bg: #3b1f1e;
+    --sheets-notice-error-border: rgb(242 139 130 / 40%);
+    --sheets-notice-error-text: #f6b8b2;
     --sheets-statusbar-bg: #252525;
     --sheets-statusbar-border: #3a3a3a;
     --sheets-statusbar-hover: rgb(255 255 255 / 10%);
@@ -1867,6 +1876,22 @@ button.check-item:hover {
   border: 0;
   background: transparent;
   font-size: 16px;
+}
+
+/* a failed save or a refused change: told apart from the green notices */
+.csv-empty-notice.error {
+  border-color: var(--sheets-notice-error-border);
+  background: var(--sheets-notice-error-bg);
+  color: var(--sheets-notice-error-text);
+}
+
+.csv-empty-notice.error button {
+  border-color: var(--sheets-notice-error-border);
+  color: var(--sheets-notice-error-text);
+}
+
+.csv-empty-notice.error button.csv-empty-notice-close {
+  background: transparent;
 }
 
 /* ================= status bar (unified with docs/slides) ================= */

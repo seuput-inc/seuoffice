@@ -647,7 +647,7 @@ export async function handleSave(
     if (strandedHeld) {
       if (mode !== 'recovery') {
         ctx.setMessage(t('appSaveHeldStranded'))
-        if (!quiet) showNotice({ text: t('appSaveHeldStranded') })
+        if (!quiet) showNotice({ text: t('appSaveHeldStranded'), tone: 'error' })
       }
       return { ok: false }
     }
@@ -801,7 +801,7 @@ export async function handleSave(
   if (sheetOps.length > 0 && sheetOrder.length === 0) {
     if (mode !== 'recovery') {
       ctx.setMessage(t('appSheetOrderReadFailed'))
-      if (!quiet) showNotice({ text: t('appSheetOrderReadFailed') })
+      if (!quiet) showNotice({ text: t('appSheetOrderReadFailed'), tone: 'error' })
     }
     return { ok: false }
   }
@@ -1136,7 +1136,11 @@ export function stripIpcErrorWrapper(message: string): string {
 export function reportSaveFailure(text: string, detail: string, quiet: boolean): void {
   console.error('[sheets] save failed:', detail || text)
   if (quiet) return
-  showNotice({ text, copy: detail && !text.includes(detail) ? `${text}\n\n${detail}` : text })
+  showNotice({
+    text,
+    copy: detail && !text.includes(detail) ? `${text}\n\n${detail}` : text,
+    tone: 'error',
+  })
 }
 
 /// Gateway save errors users can trigger through normal editing, keyed by a
