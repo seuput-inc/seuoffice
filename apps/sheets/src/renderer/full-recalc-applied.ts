@@ -10,12 +10,18 @@ export interface FormulaCycles {
  * Resolves true once the full recalculation the open asked for has run to its end and its
  * results are in the grid, false when the workbook was replaced first (`alive` turned false).
  * Call it before asking for the recalculation. The forced cycle starts some time after the
- * request (the stream hold merges it with the last chunks), a cycle still running from the
- * stream can end first, and an edit can stop the forced one, which then restarts and ends
- * again: only the first completed end after a forced start counts. Nothing else stands in for
- * it, not a deadline either: a formula column said to be computed must be.
+ * request (the stream hold merges it with the last chunks), and a cycle still running from the
+ * stream can end first: only a completed end after a forced start counts. A forced cycle that
+ * ends any other way (an edit stopped it, it failed) computed nothing whole, and the cycle the
+ * edit starts next computes only what the edit dirtied, so the wait asks for the full one again
+ * (`again`) and counts only that. Nothing else stands in for it, not a deadline either: a
+ * formula column said to be computed must be.
  */
-export function fullRecalcApplied(formula: FormulaCycles, alive: () => boolean): Promise<boolean> {
+export function fullRecalcApplied(
+  formula: FormulaCycles,
+  alive: () => boolean,
+  again: () => void,
+): Promise<boolean> {
   return new Promise((resolve) => {
     let forced = false
     const finish = (applied: boolean): void => {
@@ -35,7 +41,10 @@ export function fullRecalcApplied(formula: FormulaCycles, alive: () => boolean):
         state === FormulaExecutedStateType.NOT_EXECUTED
       ) {
         finish(true)
+        return
       }
+      forced = false
+      again()
     })
   })
 }

@@ -36,7 +36,12 @@ describe('fullRecalcApplied', () => {
   it('waits for the forced cycle to finish, not for an earlier or a stopped one', async () => {
     const formula = engine()
     let applied: boolean | null = null
-    void fullRecalcApplied(formula.cycles, () => true).then((answer) => (applied = answer))
+    let asked = 0
+    void fullRecalcApplied(
+      formula.cycles,
+      () => true,
+      () => (asked += 1),
+    ).then((answer) => (applied = answer))
 
     // a cycle still running from the stream ends, then the forced one is stopped by an edit
     formula.end(FormulaExecutedStateType.SUCCESS)
@@ -44,12 +49,16 @@ describe('fullRecalcApplied', () => {
     formula.end(FormulaExecutedStateType.SUCCESS)
     formula.start(true)
     formula.end(FormulaExecutedStateType.STOP_EXECUTION)
+    expect(asked).toBe(1)
+    // the edit's own cycle computes only what the edit dirtied: it is not the full one
+    formula.start(false)
+    formula.end(FormulaExecutedStateType.SUCCESS)
     // no deadline stands in for the result
     await vi.advanceTimersByTimeAsync(60_000)
     expect(applied).toBeNull()
 
-    // the restarted cycle completes; its results land a task later
-    formula.start(false)
+    // the full recalculation asked for again completes; its results land a task later
+    formula.start(true)
     formula.end(FormulaExecutedStateType.SUCCESS)
     await vi.advanceTimersByTimeAsync(0)
     expect(applied).toBe(true)
@@ -60,7 +69,11 @@ describe('fullRecalcApplied', () => {
     const formula = engine()
     let alive = true
     let applied: boolean | null = null
-    void fullRecalcApplied(formula.cycles, () => alive).then((answer) => (applied = answer))
+    void fullRecalcApplied(
+      formula.cycles,
+      () => alive,
+      () => undefined,
+    ).then((answer) => (applied = answer))
     formula.start(true)
     alive = false
     formula.end(FormulaExecutedStateType.SUCCESS)
