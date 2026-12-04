@@ -1,4 +1,5 @@
-import type { PDFDocumentProxy } from 'pdfjs-dist'
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
+import { AnnotationMode, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { foldCase, isWordChar } from '@seuoffice/ui'
 
 /** One hit: original page + PDF user-space rects (multiple when spanning several text items) */
@@ -21,6 +22,9 @@ interface IndexedItem {
   /** Set in a fixed-pitch font (pdf.js gives its style the 'monospace' family, from the
       font's FixedPitch flag or equal widths): every glyph has the same advance */
   mono?: boolean
+  /** The advance of each UTF-16 unit of the run in PDF units, read off the glyphs the
+      page draws (`pageGlyphAdvances`); absent when they could not be matched to the text */
+  adv?: Float64Array
 }
 
 export interface PageEntry {
@@ -79,6 +83,7 @@ export async function buildSearchIndex(doc: PDFDocumentProxy): Promise<SearchInd
     const styles = (content as { styles?: Record<string, { fontFamily?: string }> }).styles ?? {}
     let text = ''
     const items: IndexedItem[] = []
+    const runs: { item: IndexedItem; str: string; scale: number }[] = []
     for (const it of content.items as RawTextItem[]) {
       if (typeof it.str !== 'string') continue
       if (it.str.length > 0) {
@@ -90,7 +95,7 @@ export async function buildSearchIndex(doc: PDFDocumentProxy): Promise<SearchInd
           // shear — synthetic italics — which stays horizontally set and must keep
           // participating in block grouping.
           const rot = Math.abs(it.transform[1] ?? 0) > h * 1e-3
-          items.push({
+          const item: IndexedItem = {
             start: text.length,
             end: text.length + it.str.length,
             x: it.transform[4] ?? 0,
@@ -102,15 +107,202 @@ export async function buildSearchIndex(doc: PDFDocumentProxy): Promise<SearchInd
             ...(typeof it.fontName === 'string' && styles[it.fontName]?.fontFamily === 'monospace'
               ? { mono: true }
               : {}),
-          })
+          }
+          items.push(item)
+          if (!rot) {
+            // the run's horizontal scale: PDF units per em of its font size
+            runs.push({
+              item,
+              str: it.str,
+              scale: Math.hypot(it.transform[0] ?? 0, it.transform[1] ?? 0),
+            })
+          }
         }
         text += it.str
       }
       if (it.hasEOL) text += '\n'
     }
+    if (runs.length > 0) await attachGlyphAdvances(page, runs)
     entries.push({ text, lower: foldCase(text), items })
   }
   return entries
+}
+
+/** One step of the text a page draws: a glyph, or a move between glyphs */
+type GlyphStep = { unicode: string; em: number; usable: boolean } | { gap: number }
+
+interface DrawnGlyph {
+  unicode?: string
+  width?: number
+  isSpace?: boolean
+}
+
+/**
+ * The glyphs the page draws, in drawing order, with each advance in em of the
+ * font size: the glyph's width from the font (the PDF's /Widths or /W, which
+ * pdf.js reads) plus the character and word spacing, the same sum pdf.js draws
+ * with. Moves inside a text array (kerning, or the gap that becomes a space in
+ * the text content) are gap steps. Null when the page offers no operator list.
+ */
+async function pageGlyphSteps(page: PDFPageProxy): Promise<GlyphStep[] | null> {
+  if (typeof page.getOperatorList !== 'function') return null
+  const ops = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE })
+  // the font objects (for fontMatrix and writing mode) of every font the page sets
+  const fontIds = new Set<string>()
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    if (ops.fnArray[i] === OPS.setFont) fontIds.add(String((ops.argsArray[i] as unknown[])[0]))
+  }
+  const fonts = new Map<string, { fontMatrix?: number[]; vertical?: boolean } | null>()
+  await Promise.all(
+    [...fontIds].map(
+      (id) =>
+        new Promise<void>((resolve) => {
+          // a font pdf.js never resolves leaves its runs on the estimate
+          const timer = setTimeout(resolve, 5000)
+          page.commonObjs.get(id, (font: unknown) => {
+            clearTimeout(timer)
+            fonts.set(id, (font as { fontMatrix?: number[]; vertical?: boolean } | null) ?? null)
+            resolve()
+          })
+        }),
+    ),
+  )
+  type TextState = { em: number; size: number; usable: boolean; tc: number; tw: number }
+  let state: TextState = { em: 0.001, size: 1, usable: false, tc: 0, tw: 0 }
+  const saved: TextState[] = []
+  const steps: GlyphStep[] = []
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i]
+    const args = ops.argsArray[i] as unknown[]
+    if (fn === OPS.save) saved.push({ ...state })
+    else if (fn === OPS.restore) state = saved.pop() ?? state
+    else if (fn === OPS.setCharSpacing) state.tc = Number(args[0]) || 0
+    else if (fn === OPS.setWordSpacing) state.tw = Number(args[0]) || 0
+    else if (fn === OPS.setFont) {
+      const font = fonts.get(String(args[0]))
+      const size = Math.abs(Number(args[1]))
+      state.em = font?.fontMatrix?.[0] ?? 0.001
+      state.size = size > 0 ? size : 1
+      // a vertical font advances down the page; its runs keep the estimate
+      state.usable = !!font && !font.vertical && size > 0
+    } else if (fn === OPS.showText) {
+      for (const glyph of args[0] as (DrawnGlyph | number | null)[]) {
+        if (typeof glyph === 'number') steps.push({ gap: -glyph / 1000 })
+        else if (glyph) {
+          const spacing = state.tc + (glyph.isSpace ? state.tw : 0)
+          steps.push({
+            unicode: glyph.unicode ?? '',
+            em: (glyph.width ?? 0) * state.em + spacing / state.size,
+            usable: state.usable && Number.isFinite(glyph.width),
+          })
+        }
+      }
+    }
+  }
+  return steps
+}
+
+const isBlank = (s: string): boolean => s === '' || /^\s+$/u.test(s)
+
+/**
+ * Give each run the advances of the glyphs that drew it (`IndexedItem.adv`).
+ * pdf.js builds the text content from the same glyphs in the same order, so
+ * the runs' characters are matched to the glyph stream in turn: each glyph's
+ * advance goes to its first code point (split over the letters of a ligature),
+ * a move or a space glyph widens the character before it, and a space pdf.js
+ * put in for a gap gets that gap. A run that does not match (reordered
+ * right-to-left text, a glyph mapped to other characters) keeps the estimate,
+ * and the next run picks the stream up again where its own text starts.
+ */
+async function attachGlyphAdvances(
+  page: PDFPageProxy,
+  runs: { item: IndexedItem; str: string; scale: number }[],
+): Promise<void> {
+  let steps: GlyphStep[] | null = null
+  try {
+    steps = await pageGlyphSteps(page)
+  } catch {
+    // an unreadable page keeps the estimates
+  } finally {
+    if (typeof page.cleanup === 'function') page.cleanup()
+  }
+  if (!steps) return
+  const glyphText = (step: GlyphStep | undefined): string | null =>
+    step && 'unicode' in step && !isBlank(step.unicode) ? step.unicode : null
+  let p = 0
+  for (const { item, str, scale } of runs) {
+    if (!(scale > 0) || !(item.w > 0)) continue
+    // pick the stream up where the run's first letters are drawn: right here
+    // unless a run before did not match
+    const head = str.replace(/\s+/gu, '').slice(0, 4)
+    const drawsHead = (q: number): boolean => {
+      let drawn = ''
+      for (let r = q; r < steps.length && drawn.length < head.length; r++) {
+        drawn += (glyphText(steps[r]) ?? '').normalize('NFKC')
+      }
+      return drawn.startsWith(head.normalize('NFKC'))
+    }
+    for (let q = p; head && q < Math.min(steps.length, p + 4096); q++) {
+      if (glyphText(steps[q]) === null || !drawsHead(q)) continue
+      // back up over the moves just before it, which belong to the run too
+      while (q > p && glyphText(steps[q - 1]) === null) q--
+      p = q
+      break
+    }
+    const adv = new Float64Array(str.length)
+    const gapFed = new Uint8Array(str.length)
+    let k = 0
+    let ok = true
+    let pending = 0
+    while (k < str.length) {
+      // moves and blank glyphs before the next character
+      while (p < steps.length && glyphText(steps[p]) === null) {
+        const step = steps[p]!
+        pending += 'gap' in step ? step.gap : step.em
+        p++
+      }
+      if (/\s/u.test(str[k]!)) {
+        if (pending > 0) {
+          adv[k] = pending * scale
+          gapFed[k] = 1
+        }
+        pending = 0
+        k++
+        continue
+      }
+      if (k > 0) adv[k - 1]! += pending * scale
+      pending = 0
+      const step = steps[p]
+      if (!step || !('unicode' in step) || !step.usable) {
+        ok = false
+        break
+      }
+      let u = step.unicode
+      if (!str.startsWith(u, k)) u = u.normalize('NFKC')
+      if (!str.startsWith(u, k)) {
+        ok = false
+        break
+      }
+      // the glyph's advance over the letters it stands for; marks and low surrogates add none
+      const letters: number[] = []
+      for (let j = 0; j < u.length; j++) if (!isClusterTail(str, k + j)) letters.push(k + j)
+      for (const j of letters) adv[j] = (step.em * scale) / letters.length
+      k += u.length
+      p++
+    }
+    if (!ok) continue
+    // spaces pdf.js put in for a move between text operators share what is left of the run's width
+    let known = 0
+    const unfed: number[] = []
+    for (let j = 0; j < str.length; j++) {
+      known += adv[j]!
+      if (/\s/u.test(str[j]!) && !gapFed[j]) unfed.push(j)
+    }
+    const rest = item.w - known
+    if (unfed.length > 0 && rest > 0) for (const j of unfed) adv[j] = rest / unfed.length
+    if (!(known > 0)) continue
+    item.adv = adv
+  }
 }
 
 /** One text extraction per loaded document, shared by every consumer */
@@ -157,16 +349,15 @@ const isMark = (s: string, i: number): boolean => {
 const isClusterTail = (s: string, i: number): boolean => isLowSurrogate(s, i) || isMark(s, i)
 
 /**
- * Estimated advance of the UTF-16 unit at `i` of `s`, in em. A text item only
- * carries its total width, so a hit inside it is placed by these estimates.
- * Counting characters instead put a hit in a run that mixes Hangul or other
+ * Estimated advance of the UTF-16 unit at `i` of `s`, in em: the fallback for a
+ * run whose glyphs could not be matched (`attachGlyphAdvances`), since a text
+ * item only carries its total width. Counting characters instead put a hit in a run that mixes Hangul or other
  * wide CJK glyphs with Latin, digits and spaces about one glyph to the left,
  * since a wide glyph is about one and a half digits across. The values are the
  * median advances of common Korean text faces (Gothic and Myeongjo): what
  * matters is the ratio between the classes, as the item's real width is shared
  * out in proportion. Faces differ on that ratio, so an edge can still be off
- * by up to about a fifth of an em (more in display faces); the glyph advances
- * themselves are not in the text content pdf.js hands out.
+ * by up to about a fifth of an em (more in display faces).
  *
  * In a fixed-pitch run every glyph has the same advance, so the estimate is
  * exact there: one cell, two for a wide CJK glyph (Hangul in D2Coding or a
@@ -194,6 +385,7 @@ export interface RunGeometry {
   x: number
   w: number
   mono?: boolean
+  adv?: Float64Array
 }
 
 /**
@@ -210,7 +402,10 @@ function runPrefix(text: string, it: RunGeometry): Float64Array {
   const len = Math.max(0, it.end - it.start)
   const prefix = new Float64Array(len + 1)
   const mono = it.mono === true
-  for (let k = 0; k < len; k++) prefix[k + 1] = prefix[k]! + charAdvance(text, it.start + k, mono)
+  const adv = it.adv?.length === len ? it.adv : null
+  for (let k = 0; k < len; k++) {
+    prefix[k + 1] = prefix[k]! + (adv ? adv[k]! : charAdvance(text, it.start + k, mono))
+  }
   runPrefixes.set(it, { text, prefix })
   return prefix
 }
@@ -218,7 +413,8 @@ function runPrefix(text: string, it: RunGeometry): Float64Array {
 /**
  * PDF-space x range of the text [from, to) within one item, clipped to the
  * item. `text` is the page text the item's start/end index into. The item's
- * width is shared out by estimated glyph advances (`charAdvance`). A combining
+ * width is shared out by its glyph advances (`adv`, else the `charAdvance`
+ * estimates). A combining
  * mark belongs to the glyph before it, so an edge never splits that glyph from
  * its marks: a hit on a lone mark covers the glyph it sits on.
  */
@@ -297,7 +493,7 @@ export function runCharsInX(
   return [it.start + start, it.start + end]
 }
 
-/** Full-text search with optional case/word modifiers; rects placed within items by estimated glyph advances (see `runSpanX`; bounding box for rotated glyphs) */
+/** Full-text search with optional case/word modifiers; rects placed within items by glyph advances (see `runSpanX`; bounding box for rotated glyphs) */
 export function searchInIndex(
   index: SearchIndex,
   query: string,
