@@ -182,6 +182,16 @@ describe('rows shift the drawings and tables a worksheet anchors', () => {
       whole.slice(0, whole.indexOf('../tables/') + 5),
       whole.replace('</Relationships>', ''),
       whole.replace('/>', '>'),
+      // the same attribute twice
+      whole.replace(
+        'Target="../drawings/drawing1.xml"',
+        'Target="../drawings/drawing1.xml" Target="x.xml"',
+      ),
+      // an entity XML does not define
+      whole.replace('../drawings/drawing1.xml', '../drawings/drawing&bogus;1.xml'),
+      // a relationship without its target, or without its id
+      whole.replace('Target="../drawings/drawing1.xml" ', ''),
+      whole.replace(' Id="rId2"', ''),
     ]) {
       await expect(save(await workbook(sheetXml('"'), broken), INSERT)).rejects.toThrow(
         SHEET_RELS_PATH,
