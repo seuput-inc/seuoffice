@@ -73,9 +73,8 @@ describe('formula cached values', () => {
     expect(cell).toContain('<v>#DIV/0!</v>')
   })
 
-  // ST_CellError lists the codes a file may cache; Excel reports a file with any other as
-  // corrupt. An error only the formula engine has (IronCalc's circular-reference #CIRC!)
-  // keeps the formula's own cache.
+  // Excel reports a file caching an error it has no code for as corrupt. An error only the
+  // formula engine has (IronCalc's circular-reference #CIRC!) keeps the formula's own cache.
   it('an engine-only error keeps the cell as the file had it', async () => {
     const d2 = (xml: string) => /<c[^>]*r="D2"[^>]*>[\s\S]*?<\/c>/.exec(xml)?.[0] ?? ''
     const before = d2(await saveWithFormulaValues([]))
