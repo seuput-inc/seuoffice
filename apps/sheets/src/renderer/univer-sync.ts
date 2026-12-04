@@ -121,7 +121,7 @@ import {
   computeFormulaClosure,
   keyColumn,
   keyRow,
-  recalcWindowReads,
+  recalcWindowBatches,
   recalcWindowStale,
   recalculableDefinedNames,
   usedDefinedNames,
@@ -2989,27 +2989,34 @@ async function runFormulaRecalc(
     }
     const loadedWindow = state.loadedRanges.get(sheetId)
     const viewportStartRow = loadedWindow?.startRow ?? 0
-    const { reads, complete: windowComplete } = recalcWindowReads(
-      keys,
-      loadedWindow,
-      RECALC_READ_BUDGET,
-    )
+    const {
+      batches,
+      complete: windowComplete,
+      windowRead,
+    } = recalcWindowBatches(keys, loadedWindow, RECALC_READ_BUDGET)
+    // A window read only in part keeps no window: it is followed by how far the grid scrolls
     const follow = {
       anchorRow: viewportStartRow,
       complete: windowComplete,
-      ...(loadedWindow ? { window: { ...loadedWindow } } : {}),
+      ...(loadedWindow && windowRead ? { window: { ...loadedWindow } } : {}),
     }
-    if (reads.length === 0) {
+    if (batches.length === 0) {
       state.recalc.follow.set(sheetId, follow)
       return
     }
-    const result = await window.desktopApi.recalcWorkbook({
-      sessionId: state.file.sessionId,
-      edits,
-      reads: reads.map((range) => ({ sheetId, range })),
-    })
-    // A newer run superseded this one while the sidecar was evaluating.
-    if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
+    // One request at a time: the engine keeps the workbook it imported for the first, so the
+    // rest only read
+    const result: { cells: WorkbookRecalcResult['cells'] } = { cells: [] }
+    for (const batch of batches) {
+      const answer = await window.desktopApi.recalcWorkbook({
+        sessionId: state.file.sessionId,
+        edits,
+        reads: batch.map((range) => ({ sheetId, range })),
+      })
+      // A newer run superseded this one while the sidecar was evaluating.
+      if (lazyWorkbookRef.current !== state || state.recalc.generation !== generation) return
+      result.cells.push(...answer.cells)
+    }
     const overlay = new Map<string, PinnedClosureCell>()
     let unsupported = 0
     const journalCells = state.editJournal.cells.get(sheetId)

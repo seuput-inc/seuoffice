@@ -425,18 +425,24 @@ function withinRange(range: ClosureRange, row: number, column: number): boolean 
   )
 }
 
-/// The ranges a recalc reads for the grid's loaded window: every formula cell inside the window
-/// first, rows and columns both, then the nearest bands outside it while budget remains. A band
-/// spans the sheet's full width, so on a wide sheet the bands alone spend the budget on columns
-/// nobody sees and leave the rows below the first few empty.
-export function recalcWindowReads(
+/// A window past this many requests is read in part: the grid never loads one this large
+const RECALC_MAX_WINDOW_BATCHES = 16
+
+/// The ranges a recalc reads for the grid's loaded window, as requests the bridge takes (each
+/// within the cell budget and RECALC_MAX_READS ranges): every formula cell inside the window,
+/// rows and columns both, in as many requests as that takes, then the nearest bands outside it
+/// in what the last request has left. A band spans the sheet's full width, so on a wide sheet the
+/// bands alone spend the budget on columns nobody sees and leave the rows below the first few
+/// empty. `windowRead` says the window was read whole; `complete`, the whole sheet.
+export function recalcWindowBatches(
   keys: ReadonlySet<number>,
   window: ClosureRange | undefined,
   budget: number,
-): { reads: ClosureRange[]; complete: boolean } {
+): { batches: ClosureRange[][]; complete: boolean; windowRead: boolean } {
   if (window === undefined) {
     const reads = recalcReadRanges(keys, 0, budget)
-    return { reads, complete: reads.length === closureFetchRanges(keys).length }
+    const complete = reads.length === closureFetchRanges(keys).length
+    return { batches: reads.length ? [reads] : [], complete, windowRead: complete }
   }
   const inside = new Set<number>()
   const outside = new Set<number>()
@@ -444,19 +450,39 @@ export function recalcWindowReads(
     if (withinRange(window, keyRow(key), keyColumn(key))) inside.add(key)
     else outside.add(key)
   }
-  const insideReads = recalcReadRanges(inside, window.startRow, budget)
-  const used = insideReads.reduce((total, range) => total + rangeCells(range), 0)
+  const bands = closureFetchRanges(inside).sort(
+    (left, right) =>
+      Math.abs(left.startRow - window.startRow) - Math.abs(right.startRow - window.startRow),
+  )
+  const batches: ClosureRange[][] = []
+  let used = 0
+  let windowRead = true
+  for (const band of bands) {
+    const area = rangeCells(band)
+    const last = batches.at(-1)
+    if (last && used + area <= budget && last.length < RECALC_MAX_READS) {
+      last.push(band)
+      used += area
+    } else if (area <= budget && batches.length < RECALC_MAX_WINDOW_BATCHES) {
+      batches.push([band])
+      used = area
+    } else {
+      windowRead = false
+    }
+  }
+  const last = batches.at(-1)
   const outsideReads = recalcReadRanges(
     outside,
     window.startRow,
-    budget - used,
-    RECALC_MAX_READS - insideReads.length,
+    last ? budget - used : budget,
+    RECALC_MAX_READS - (last?.length ?? 0),
   )
+  if (last) last.push(...outsideReads)
+  else if (outsideReads.length) batches.push(outsideReads)
   return {
-    reads: [...insideReads, ...outsideReads],
-    complete:
-      insideReads.length === closureFetchRanges(inside).length &&
-      outsideReads.length === closureFetchRanges(outside).length,
+    batches,
+    complete: windowRead && outsideReads.length === closureFetchRanges(outside).length,
+    windowRead,
   }
 }
 
