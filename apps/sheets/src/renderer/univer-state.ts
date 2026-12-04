@@ -217,6 +217,11 @@ export interface LazyWorkbookState {
     /// one every few seconds — each run reads thousands of sidecar cells
     running: boolean
     lastRunAt: number
+    /// the sheet whose loaded window a run in flight, a pending debounce or the cooldown held
+    /// back: followed once they end, so the window is not left on raw file cache
+    windowPending: string | null
+    /// the timer that follows `windowPending` when the cooldown ends
+    windowTimer: ReturnType<typeof setTimeout> | null
   }
 }
 
