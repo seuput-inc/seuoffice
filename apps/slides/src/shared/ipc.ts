@@ -1408,6 +1408,11 @@ export type ReadUrlResult =
   | { ok: false; error: string; errorCode: string }
 
 export interface SlidesApi {
+  /**
+   * Web page only: the members that refuse because only the desktop app does what they do.
+   * The renderer marks the commands built on them; absent on the desktop.
+   */
+  webUnavailable?: ReadonlyArray<keyof SlidesApi>
   /** current UI language (persisted by the shell in app-settings.json) */
   getLanguage: () => Promise<'en' | 'ko'>
   /** language switched from the shell home page */

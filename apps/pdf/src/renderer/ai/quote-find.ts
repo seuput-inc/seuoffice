@@ -13,7 +13,7 @@
  *
  * Pure: the viewer turns the span into rectangles with the search index.
  */
-import type { PageEntry } from '../search'
+import { runSpanX, type PageEntry } from '../search'
 
 /** a span of the page text, [start, end) */
 export interface QuoteSpan {
@@ -68,17 +68,13 @@ export function findQuoteSpan(pageText: string, quote: string): QuoteSpan | null
   return at >= 0 ? spanOf(page.map, at, q.length) : null
 }
 
-/** the PDF user-space rectangles of a span, interpolated within runs like the viewer search */
+/** the PDF user-space rectangles of a span, placed within runs like the viewer search */
 export function spanRects(entry: PageEntry, span: QuoteSpan): [number, number, number, number][] {
   const rects: [number, number, number, number][] = []
   for (const it of entry.items) {
     if (it.end <= span.start || it.start >= span.end) continue
-    const len = it.end - it.start
-    if (len <= 0) continue
-    const lo = (Math.max(span.start, it.start) - it.start) / len
-    const hi = (Math.min(span.end, it.end) - it.start) / len
-    const x1 = it.x + it.w * lo
-    const x2 = it.x + it.w * hi
+    if (it.end <= it.start) continue
+    const [x1, x2] = runSpanX(entry.text, it, span.start, span.end)
     if (x2 - x1 < 0.01) continue
     rects.push([x1, it.y, x2, it.y + it.h])
   }

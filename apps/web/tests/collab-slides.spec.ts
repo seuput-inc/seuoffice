@@ -55,22 +55,16 @@ type SlidesPage = Window & { slidesApi: SlidesBridge }
 const viewerFrame = (editor: CoEditor): Frame =>
   editor.page.frames().find((candidate) => candidate !== editor.page.mainFrame())!
 
-/**
- * What the session answers a person whose edit it does not take, as the page throws it (the
- * renderer's call is rejected, the way an edit is on a page opened for viewing)
- */
-const REFUSALS = [
-  'This presentation is view only.',
-  'This edit is not available while editing together. You can change text, add and delete slides, and write speaker notes.',
-]
-
 /** Every page this test opened, closed when it ends, and what any of them threw */
 const opened: CoEditor[] = []
 const pageErrors: string[] = []
 
-/** Errors no refusal explains */
-const unexpectedErrors = (): string[] =>
-  pageErrors.filter((error) => !REFUSALS.some((refusal) => error.endsWith(refusal)))
+/**
+ * What any page threw. A refusal the session explained to the person (the renderer's call is
+ * rejected, the way an edit is on a page opened for viewing) is not among them: nobody awaits
+ * it, and it goes no further (apps/slides/src/web/refusals.ts).
+ */
+const unexpectedErrors = (): string[] => pageErrors
 
 test.afterEach(async () => {
   pageErrors.length = 0
@@ -811,6 +805,11 @@ test('undo and an edit the session cannot carry are refused with a message and c
   await alice.page.keyboard.press('Delete')
   await alice.page.waitForTimeout(1_000)
   await expect.poll(() => slidePicture(alice)).toBe(picture)
+  // duplicating a slide with Ctrl/Cmd+D in the slide list is refused the same way
+  await alice.frame.locator('.thumb').nth(1).click()
+  await alice.page.keyboard.press('ControlOrMeta+D')
+  await alice.page.waitForTimeout(1_000)
+  await expect(alice.frame.locator('.thumb')).toHaveCount(5)
 
   expect(await ownEdits(alice)).toBe(own)
   expect(await settled([alice, bob])).toBe(version)
@@ -985,6 +984,8 @@ test('a refused drag of a table border, an adjust handle or a shape point puts t
     return { x: box.x, y: box.y }
   })
   await refusedTwice(bob, corner, { x: 30, y: 30 }, 'setShapeGeometry')
+  // each refusal is explained, never thrown at the page
+  expect(unexpectedErrors()).toEqual([])
 })
 
 test('notes written while a save holds input are kept and written once it is over', async ({
