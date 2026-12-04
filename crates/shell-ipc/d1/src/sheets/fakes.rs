@@ -535,6 +535,11 @@ impl WorkbookEngine for FakeEngine {
                 column: edit.column,
                 formatted: edit.input.clone(),
                 number: edit.input.parse().ok(),
+                boolean: match edit.input.as_str() {
+                    "=TRUE" => Some(true),
+                    "=FALSE" => Some(false),
+                    _ => None,
+                },
                 is_error: false,
                 is_formula: edit.input.starts_with('='),
             })

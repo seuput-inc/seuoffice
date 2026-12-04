@@ -328,26 +328,53 @@ impl Rpc {
             "recalc_cells",
             json!({ "path": path, "edits": edits, "reads": reads }),
         )?;
-        let result = workbook_schema::parse("sidecarRecalc", &result)?;
-        let IpcValue::Array(cells) = field(&result, "cells") else {
-            return Err(engine_error("workbook recalc result has invalid cells"));
-        };
-        cells
-            .iter()
-            .map(|cell| {
-                Ok(RecalcCell {
-                    sheet: required(cell, "sheet")?.to_owned(),
-                    row: as_num(field(cell, "row"))
-                        .ok_or_else(|| engine_error("invalid recalculation row"))?,
-                    column: as_num(field(cell, "column"))
-                        .ok_or_else(|| engine_error("invalid recalculation column"))?,
-                    formatted: required(cell, "formatted")?.to_owned(),
-                    number: as_num(field(cell, "number")),
-                    is_error: as_bool(field(cell, "isError")).unwrap_or(false),
-                    is_formula: as_bool(field(cell, "isFormula"))
-                        .ok_or_else(|| engine_error("invalid recalculation formula flag"))?,
-                })
+        recalc_cells_from(&workbook_schema::parse("sidecarRecalc", &result)?)
+    }
+}
+
+/// The cells of a checked `sidecarRecalc` answer
+fn recalc_cells_from(result: &IpcValue) -> EngineResult<Vec<RecalcCell>> {
+    let IpcValue::Array(cells) = field(result, "cells") else {
+        return Err(engine_error("workbook recalc result has invalid cells"));
+    };
+    cells
+        .iter()
+        .map(|cell| {
+            Ok(RecalcCell {
+                sheet: required(cell, "sheet")?.to_owned(),
+                row: as_num(field(cell, "row"))
+                    .ok_or_else(|| engine_error("invalid recalculation row"))?,
+                column: as_num(field(cell, "column"))
+                    .ok_or_else(|| engine_error("invalid recalculation column"))?,
+                formatted: required(cell, "formatted")?.to_owned(),
+                number: as_num(field(cell, "number")),
+                boolean: as_bool(field(cell, "boolean")),
+                is_error: as_bool(field(cell, "isError")).unwrap_or(false),
+                is_formula: as_bool(field(cell, "isFormula"))
+                    .ok_or_else(|| engine_error("invalid recalculation formula flag"))?,
             })
-            .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine's answer for a FALSE and a TRUE result, both kept as booleans
+    #[test]
+    fn keeps_a_boolean_recalculation_result() {
+        let answer = ipc(&json!({
+            "cells": [
+                { "sheet": "Data", "row": 0, "column": 2, "formatted": "FALSE", "boolean": false, "isError": false, "isFormula": true },
+                { "sheet": "Data", "row": 1, "column": 2, "formatted": "TRUE", "boolean": true, "isError": false, "isFormula": true },
+                { "sheet": "Data", "row": 2, "column": 2, "formatted": "12", "number": 12, "isError": false, "isFormula": true }
+            ],
+            "cached": true
+        }));
+        let cells = recalc_cells_from(&answer).unwrap();
+        let booleans: Vec<_> = cells.iter().map(|cell| cell.boolean).collect();
+        assert_eq!(booleans, [Some(false), Some(true), None]);
+        assert_eq!(cells[2].number, Some(12.0));
     }
 }
