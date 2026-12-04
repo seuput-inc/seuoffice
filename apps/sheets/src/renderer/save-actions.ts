@@ -41,6 +41,7 @@ import type { SheetRedactionState } from '@seuoffice/xlsx-gateway/gateway/xlsx-r
 type WorkbookSlicerSaveState = NonNullable<WorkbookSaveRequest['slicerState']>
 import type { ExternalLinkOps } from '../shared/desktop-api'
 import { formatAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
+import { isOoxmlCellError } from '@seuoffice/xlsx-gateway/domain/cell-errors'
 import { isErrorResult, verifiedFormulaValues } from './formula-values'
 import { COORDINATE_SHIFTING_OPS } from './formula-cached-fallback'
 import { t } from './i18n/locale'
@@ -156,8 +157,10 @@ function formulaValueEntry(
   key: string,
   cell: PinnedClosureCell,
 ): RecalculatedFormulaValue | null {
-  // #ERROR! is IronCalc's own failure, never a value Excel would cache.
+  // #ERROR! is IronCalc's own failure, never a value Excel would cache, nor is any error the
+  // file format has no code for (#CIRC!): the file keeps its own cached result.
   if (cell.v === undefined || cell.v === '#ERROR!') return null
+  if (cell.isError && typeof cell.v === 'string' && !isOoxmlCellError(cell.v)) return null
   if (state.editJournal.cells.get(sheetId)?.get(key)?.formula !== undefined) return null
   const [row, column] = key.split(':').map(Number)
   if (row === undefined || column === undefined) return null
