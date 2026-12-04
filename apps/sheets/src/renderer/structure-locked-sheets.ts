@@ -4,6 +4,8 @@
  * save could not move what is anchored to them. The open result marks such a
  * sheet (`structureLocked`), and the commands are refused before they change
  * the grid, rather than failing at save time with the grid already changed.
+ * The row and column mutations are refused too: a paste that grows the grid,
+ * undo and redo run them directly, without a structural command around them.
  */
 import { ICommandService } from '@univerjs/core'
 
@@ -15,6 +17,9 @@ import { vetoUniverCommand } from './very-hidden-sheets'
 /// before/after/by-range variants share the prefixes.
 const ROW_COLUMN_COMMAND =
   /^sheet\.command\.(?:insert-(?:row|col|multi-rows|multi-cols)|remove-(?:row|col)|move-(?:rows|cols)|append-row)(?:$|-)/
+/// The mutations that apply them, whoever runs them.
+const ROW_COLUMN_MUTATION =
+  /^sheet\.mutation\.(?:insert-row|insert-col|remove-rows|remove-col|move-rows|move-columns)$/
 
 export function isStructureLockedSheet(file: WorkbookFile | undefined, sheetId: string): boolean {
   return file?.sheets.find((sheet) => sheet.id === sheetId)?.structureLocked === true
@@ -27,7 +32,7 @@ export function lockedSheetShiftedBy(
   command: { id: string; params?: unknown },
   activeSheetId: string | undefined,
 ): string | null {
-  if (!ROW_COLUMN_COMMAND.test(command.id)) return null
+  if (!ROW_COLUMN_COMMAND.test(command.id) && !ROW_COLUMN_MUTATION.test(command.id)) return null
   const subUnitId = (command.params as { subUnitId?: unknown } | undefined)?.subUnitId
   const sheetId = typeof subUnitId === 'string' ? subUnitId : activeSheetId
   return sheetId !== undefined && isStructureLockedSheet(file, sheetId) ? sheetId : null

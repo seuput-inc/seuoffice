@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 
-import { ICommandService } from '@univerjs/core'
+import { ICommandService, sequenceExecute } from '@univerjs/core'
 
 import type { WorkbookFile } from '../src/shared/desktop-api'
 import {
@@ -48,6 +48,24 @@ describe('structure-locked sheet guard', () => {
     expect(lockedSheetShiftedBy(file, insert, 'open')).toBe(null)
   })
 
+  it('refuses the row and column mutations that undo, redo and paste run directly', () => {
+    for (const id of [
+      'sheet.mutation.insert-row',
+      'sheet.mutation.insert-col',
+      'sheet.mutation.remove-rows',
+      'sheet.mutation.remove-col',
+      'sheet.mutation.move-rows',
+      'sheet.mutation.move-columns',
+    ]) {
+      expect(lockedSheetShiftedBy(file, { id, params: { subUnitId: 'locked' } }, 'open'), id).toBe(
+        'locked',
+      )
+      expect(lockedSheetShiftedBy(file, { id, params: { subUnitId: 'open' } }, 'locked'), id).toBe(
+        null,
+      )
+    }
+  })
+
   it('leaves cell edits, sizing and range moves alone', () => {
     for (const id of [
       'sheet.command.set-range-values',
@@ -56,6 +74,8 @@ describe('structure-locked sheet guard', () => {
       'sheet.command.move-range',
       'sheet.command.insert-range-move-down',
       'sheet.command.remove-sheet',
+      'sheet.mutation.set-range-values',
+      'sheet.mutation.move-range',
     ]) {
       expect(
         lockedSheetShiftedBy(file, { id, params: { subUnitId: 'locked' } }, 'locked'),
@@ -68,9 +88,8 @@ describe('structure-locked sheet guard', () => {
 describe('structure-locked sheet guard on a live grid', () => {
   function boot(locked: boolean) {
     const runtime = bootWorkbook()
-    const state = {
-      file: { sheets: [{ id: 'sheet-1', name: 'Sheet1', structureLocked: locked }] },
-    } as unknown as LazyWorkbookState
+    const entry = { id: 'sheet-1', name: 'Sheet1', structureLocked: locked }
+    const state = { file: { sheets: [entry] } } as unknown as LazyWorkbookState
     const refused: string[] = []
     installStructureLockedSheetGuard(runtime, { current: state }, (name) => refused.push(name))
     const mutations: string[] = []
@@ -79,14 +98,17 @@ describe('structure-locked sheet guard on a live grid', () => {
       .get(ICommandService)
       .onCommandExecuted((command) => {
         if (
-          /^sheet\.mutation\.(insert-row|remove-rows|insert-col|remove-col|move-rows|move-cols)$/.test(
+          /^sheet\.mutation\.(insert-row|remove-rows|insert-col|remove-col|move-rows|move-columns)$/.test(
             command.id,
           )
         )
           mutations.push(command.id)
       })
     const sheet = () => runtime.univerAPI.getActiveWorkbook()!.getActiveSheet()
-    return { runtime, refused, mutations, sheet }
+    const lock = () => {
+      entry.structureLocked = true
+    }
+    return { runtime, refused, mutations, sheet, lock }
   }
 
   // the veto surfaces as the command's failure; anything else is a broken test
@@ -116,5 +138,77 @@ describe('structure-locked sheet guard on a live grid', () => {
     expect(mutations).toContain('sheet.mutation.insert-row')
     expect(refused).toEqual([])
     expect(cellOf(runtime, 'A2')).toBe(10)
+  })
+
+  it('refuses a paste that grows the grid before it writes anything', () => {
+    const { runtime, refused, mutations, sheet } = boot(true)
+    const rows = sheet().getMaxRows()
+    // what the paste runs when the pasted block reaches past the last row
+    const range = { startRow: rows, endRow: rows + 1, startColumn: 0, endColumn: 0 }
+    const pasted = sequenceExecute(
+      [
+        {
+          id: 'sheet.mutation.insert-row',
+          params: { unitId: 'wb', subUnitId: 'sheet-1', range },
+        },
+        {
+          id: 'sheet.mutation.set-range-values',
+          params: {
+            unitId: 'wb',
+            subUnitId: 'sheet-1',
+            cellValue: { [rows]: { 0: { v: 99 } } },
+          },
+        },
+      ],
+      runtime.univer.__getInjector().get(ICommandService),
+    )
+    expect(pasted.result).toBe(false)
+    expect(mutations).toEqual([])
+    expect(refused).toEqual(['Sheet1'])
+    expect(sheet().getMaxRows()).toBe(rows)
+  })
+
+  it('refuses a row mutation run on its own', () => {
+    const { runtime, refused, mutations } = boot(true)
+    attempt(() =>
+      runtime.univer
+        .__getInjector()
+        .get(ICommandService)
+        .syncExecuteCommand('sheet.mutation.insert-row', {
+          unitId: 'wb',
+          subUnitId: 'sheet-1',
+          range: { startRow: 0, endRow: 0, startColumn: 0, endColumn: 0 },
+        }),
+    )
+    expect(mutations).toEqual([])
+    expect(refused).toEqual(['Sheet1'])
+    expect(cellOf(runtime, 'A1')).toBe(10)
+    expect(cellOf(runtime, 'A2')).toBe(20)
+  })
+
+  it('refuses undo of a row shift once the sheet is locked', async () => {
+    const { runtime, refused, mutations, sheet, lock } = boot(false)
+    sheet().insertRowBefore(0)
+    expect(cellOf(runtime, 'A2')).toBe(10)
+    lock()
+    mutations.length = 0
+    await runtime.univerAPI.undo()
+    expect(mutations).toEqual([])
+    expect(refused).toEqual(['Sheet1'])
+    expect(cellOf(runtime, 'A2')).toBe(10)
+  })
+
+  it('refuses redo of a row shift once the sheet is locked', async () => {
+    const { runtime, refused, mutations, sheet, lock } = boot(false)
+    sheet().insertRowBefore(0)
+    await runtime.univerAPI.undo()
+    expect(cellOf(runtime, 'A1')).toBe(10)
+    lock()
+    mutations.length = 0
+    await runtime.univerAPI.redo()
+    expect(mutations).toEqual([])
+    expect(refused).toEqual(['Sheet1'])
+    expect(cellOf(runtime, 'A1')).toBe(10)
+    expect(cellOf(runtime, 'A2')).toBe(20)
   })
 })
