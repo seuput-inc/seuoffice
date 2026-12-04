@@ -386,3 +386,183 @@ pub fn default_content_type_for(ct: &str, ext: &str) -> Option<String> {
 pub fn has_default_for(ct: &str, ext: &str) -> bool {
     default_content_type_for(ct, ext).is_some()
 }
+
+/// One `Relationship` element of a .rels part, as [`edit_relationships`] hands it over.
+pub(crate) struct RelationshipTag<'a> {
+    /// Its open tag, `<` through `>` (or `/>`).
+    open_tag: &'a str,
+    /// What follows the open tag through the end of the element: its content and close tag,
+    /// empty for an empty-element tag.
+    rest: &'a str,
+}
+
+impl RelationshipTag<'_> {
+    /// The decoded value of attribute `name` (`Id`, `Type`, `Target`, `TargetMode`).
+    pub(crate) fn attribute(&self, name: &str) -> Option<String> {
+        tag_attributes(self.open_tag)
+            .find(|(found, ..)| *found == name)
+            .map(|(_, value, ..)| value)
+    }
+
+    /// The element with attribute `name` set to `value`: written in double quotes where it was,
+    /// or added at the end of the open tag. Everything else is kept as written.
+    pub(crate) fn with_attribute(&self, name: &str, value: &str) -> String {
+        let written = format!("{name}=\"{}\"", escape_xml_attr(value));
+        let tag = self.open_tag;
+        let open = match tag_attributes(tag).find(|(found, ..)| *found == name) {
+            Some((_, _, start, end)) => format!("{}{written}{}", &tag[..start], &tag[end..]),
+            None => {
+                let close = if tag.ends_with("/>") { 2 } else { 1 };
+                let at = tag.len() - close;
+                format!("{} {written}{}", &tag[..at], &tag[at..])
+            }
+        };
+        format!("{open}{}", self.rest)
+    }
+}
+
+/// What [`edit_relationships`] does with one `Relationship` element.
+pub(crate) enum RelationshipEdit {
+    Keep,
+    Remove,
+    Replace(String),
+}
+
+/// The attributes of an open tag: name, decoded value, and the byte range of the attribute
+/// from its name through its closing quote. Either quote delimits a value, which may hold `>`.
+fn tag_attributes(open_tag: &str) -> impl Iterator<Item = (&str, String, usize, usize)> {
+    js_regex!(r#"\s([^\s=/>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+        .find_iter(open_tag)
+        .map(|found| {
+            let value = found.get(2).or_else(|| found.get(3)).unwrap_or_default();
+            (
+                found.get(1).unwrap_or_default(),
+                decode_xml(value),
+                found.range(1).map_or(found.start(), |name| name.start),
+                found.end(),
+            )
+        })
+}
+
+/// `rels_xml` with each `Relationship` element kept, removed or replaced as `edit` says, and
+/// every other byte as it was. The elements are read with the tag scanner of ooxml-xml, not
+/// matched as text: a `>` inside a quoted value does not end a tag, either quote delimits a
+/// value, attributes come in any order and spacing, an element is an empty tag or runs to its
+/// `</Relationship>`, and comments, CDATA sections and processing instructions are passed over.
+/// An element that is never closed is left as it is.
+pub(crate) fn edit_relationships(
+    rels_xml: &str,
+    mut edit: impl FnMut(&RelationshipTag<'_>) -> RelationshipEdit,
+) -> String {
+    let local = |name: &str| name.rsplit(':').next().unwrap_or_default().to_owned();
+    // the next tag at or after `from` that is not a comment, CDATA section or instruction
+    let next_tag = |from: usize| {
+        let mut at = from;
+        while let Some(found) = rels_xml.get(at..).and_then(|rest| rest.find('<')) {
+            let start = at + found;
+            match ooxml_xml::opaque_end(rels_xml, start) {
+                Some(end) => at = end,
+                None => return Some(ooxml_xml::tag_at(rels_xml, start)),
+            }
+        }
+        None
+    };
+    let mut out = String::with_capacity(rels_xml.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(tag) = next_tag(at) {
+        at = tag.end.max(tag.start + 1);
+        if tag.closing || local(tag.name) != "Relationship" {
+            continue;
+        }
+        let end = if tag.self_closing {
+            Some(tag.end)
+        } else {
+            let mut depth = 1;
+            let mut scan = tag.end;
+            let mut closed = None;
+            while let Some(inner) = next_tag(scan) {
+                scan = inner.end.max(inner.start + 1);
+                if inner.name != tag.name {
+                    continue;
+                }
+                if inner.closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = Some(inner.end);
+                        break;
+                    }
+                } else if !inner.self_closing {
+                    depth += 1;
+                }
+            }
+            closed
+        };
+        let Some(end) = end else {
+            continue;
+        };
+        let rel = RelationshipTag {
+            open_tag: &rels_xml[tag.start..tag.end],
+            rest: &rels_xml[tag.end..end],
+        };
+        match edit(&rel) {
+            RelationshipEdit::Keep => {}
+            RelationshipEdit::Remove => {
+                out.push_str(&rels_xml[copied..tag.start]);
+                copied = end;
+            }
+            RelationshipEdit::Replace(text) => {
+                out.push_str(&rels_xml[copied..tag.start]);
+                out.push_str(&text);
+                copied = end;
+            }
+        }
+        at = end;
+    }
+    out.push_str(&rels_xml[copied..]);
+    out
+}
+
+#[cfg(test)]
+mod relationship_edit_tests {
+    use super::{RelationshipEdit, edit_relationships};
+
+    fn drop_notes(rels: &str) -> String {
+        edit_relationships(rels, |rel| {
+            if rel.attribute("Type").as_deref() == Some("n") {
+                RelationshipEdit::Remove
+            } else {
+                RelationshipEdit::Keep
+            }
+        })
+    }
+
+    #[test]
+    fn a_quoted_close_and_a_commented_element_are_not_elements_of_the_part() {
+        let rels = "<Relationships><!-- <Relationship Type=\"n\"/> -->\
+                    <Relationship Target='a>b' Type='n'></Relationship>\
+                    <Relationship Type=\"s\" Target=\"x\"/></Relationships>";
+        assert_eq!(
+            drop_notes(rels),
+            "<Relationships><!-- <Relationship Type=\"n\"/> -->\
+             <Relationship Type=\"s\" Target=\"x\"/></Relationships>"
+        );
+    }
+
+    #[test]
+    fn an_element_never_closed_is_left_as_it_is() {
+        let rels = "<Relationships><Relationship Type=\"n\">";
+        assert_eq!(drop_notes(rels), rels);
+    }
+
+    #[test]
+    fn a_rewritten_target_keeps_the_rest_of_the_element() {
+        let rels = "<Relationships><Relationship\n Target = 'old' Id='r1' ></Relationship></Relationships>";
+        let out = edit_relationships(rels, |rel| {
+            RelationshipEdit::Replace(rel.with_attribute("Target", "a&b"))
+        });
+        assert_eq!(
+            out,
+            "<Relationships><Relationship\n Target=\"a&amp;b\" Id='r1' ></Relationship></Relationships>"
+        );
+    }
+}
