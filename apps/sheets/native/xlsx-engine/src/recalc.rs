@@ -1033,6 +1033,38 @@ fn relationships_part(part: &str) -> String {
     }
 }
 
+/// The package's entry names by their canonical form, gathered once: most
+/// parts have no relationships of their own, and asking the archive for each
+/// missing one would pass over every entry, a cost quadratic in the parts.
+struct EntryNames(std::collections::HashMap<String, String>);
+
+impl EntryNames {
+    fn canonical(name: &str) -> Option<String> {
+        crate::archive::canonical_entry_name(name).map(|name| name.to_ascii_lowercase())
+    }
+
+    fn of(archive: &zip::ZipArchive<std::fs::File>) -> Self {
+        Self(
+            archive
+                .file_names()
+                .filter_map(Result::ok)
+                .filter_map(|name| Some((Self::canonical(&name)?, name.into_owned())))
+                .collect(),
+        )
+    }
+
+    /// The entry stored under `name`, read as tolerantly as `zip_entry` reads
+    /// one: '\' separators, a leading '/', case drift, percent-encoding
+    fn find(&self, name: &str) -> Option<&str> {
+        let decoded = crate::xml_util::decode_uri_path(name).ok();
+        [Some(name), decoded.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|candidate| self.0.get(&Self::canonical(candidate)?))
+            .map(String::as_str)
+    }
+}
+
 /// Every part the package's relationships reach, followed from the package
 /// (its workbook and properties parts) through the workbook to its worksheets
 /// and on to their tables, drawings and whatever those name, with the
@@ -1044,11 +1076,12 @@ fn relationships_part(part: &str) -> String {
 fn workbook_parts(
     archive: &mut zip::ZipArchive<std::fs::File>,
 ) -> Option<(HashSet<String>, HashSet<String>)> {
+    let names = EntryNames::of(archive);
     let relationships = |archive: &mut zip::ZipArchive<std::fs::File>,
                          rels: &str,
                          source: &str|
      -> Option<Vec<(String, String)>> {
-        let xml = crate::xml_util::read_zip_string(archive, rels).ok()?;
+        let xml = crate::xml_util::read_zip_string(archive, names.find(rels)?).ok()?;
         let document = roxmltree::Document::parse(&xml).ok()?;
         Some(
             document
@@ -2560,6 +2593,96 @@ mod tests {
         check_recalc_bounds(&rebuilt, bounds(total)).unwrap();
         let refusal = check_recalc_bounds(&rebuilt, bounds(total - 1)).unwrap_err();
         assert_eq!(refusal.to_string(), RECALC_TOO_LARGE);
+    }
+
+    /// The name index finds a part as tolerantly as the archive lookup it
+    /// stands in for: '\' separators, a leading '/', case drift, percent-encoding.
+    #[test]
+    fn finds_a_part_under_the_names_producers_write() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for name in ["xl\\_rels\\Workbook.xml.rels", "xl/My Part.xml"] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"<x/>").unwrap();
+        }
+        writer.finish().unwrap();
+        let archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let names = EntryNames::of(&archive);
+        assert_eq!(
+            names.find("/xl/_rels/workbook.xml.rels"),
+            Some("xl\\_rels\\Workbook.xml.rels")
+        );
+        assert_eq!(names.find("xl/My%20Part.xml"), Some("xl/My Part.xml"));
+        assert_eq!(names.find("xl/_rels/missing.xml.rels"), None);
+    }
+
+    /// A part without relationships of its own is looked up once by name, not
+    /// by a pass over every entry of the package: a package of many small
+    /// parts, each named by the workbook, is bounded in time linear in them.
+    #[test]
+    fn bounds_a_package_of_many_parts_in_linear_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.xlsx");
+        let rows = r#"<row r="1"><c r="A1"><v>1</v></c></row>"#;
+        let parts = 6_000;
+        let targets: String = (0..parts)
+            .map(|index| {
+                format!(
+                    r#"<Relationship Id="rX{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item{index}.xml"/>"#
+                )
+            })
+            .collect();
+        write_sheet_package_at(
+            &path,
+            false,
+            "xl/worksheets/sheet1.xml",
+            &worksheet("A1", rows),
+        );
+        // the workbook's relationships, rewritten to name every part
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let rebuilt = dir.path().join("rebuilt.xlsx");
+        {
+            use std::io::{Read, Write};
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&rebuilt).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut content = String::new();
+                entry.read_to_string(&mut content).unwrap();
+                if name == "xl/_rels/workbook.xml.rels" {
+                    content =
+                        content.replace("</Relationships>", &format!("{targets}</Relationships>"));
+                }
+                writer.start_file(name.as_str(), options).unwrap();
+                writer.write_all(content.as_bytes()).unwrap();
+            }
+            for index in 0..parts {
+                writer
+                    .start_file(format!("customXml/item{index}.xml"), options)
+                    .unwrap();
+                writer.write_all(b"<item/>").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let bounds = RecalcBounds {
+            max_cells: 1 << 20,
+            max_xml_bytes: 1 << 30,
+        };
+        let started = std::time::Instant::now();
+        check_recalc_bounds(&rebuilt, bounds).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "{parts} parts took {elapsed:?}"
+        );
     }
 
     fn package_inflated_bytes(path: &Path) -> u64 {
