@@ -58,6 +58,7 @@ const NEEDS = {
   shapes: desktopOnly('addElement'),
   smartArt: desktopOnly('addSmartArt'),
   chart: desktopOnly('addChart'),
+  /** a shape's link; a link on selected text is written by the text edit */
   link: desktopOnly('setLink'),
   zoom: desktopOnly('addImageBytes', 'setLink'),
   comment: desktopOnly('addComment'),
@@ -114,6 +115,8 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
     tableHover,
     tableOpen,
   } = rb
+  // a link on selected text goes in with the text edit; only a whole shape's link needs setLink
+  const shapeLinkOff = NEEDS.link && !editing
   return (
     <>
       <Group label={t('ribbonGroupSlides')}>
@@ -397,13 +400,13 @@ export function RibbonInsertTab({ rb }: { rb: RibbonTabCtx }) {
           }}
           onClick={onOpenLink}
           title={
-            NEEDS.link
+            shapeLinkOff
               ? undefined
               : hasSelection || editing
                 ? t('ribbonLinkTip')
                 : t('ribbonLinkTipDisabled')
           }
-          {...desktopOnlyButton(NEEDS.link)}
+          {...desktopOnlyButton(shapeLinkOff)}
         >
           <span className="rb-big-icon">
             <IconLink size={BIG} />
