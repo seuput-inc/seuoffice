@@ -326,6 +326,33 @@ describe('placing a hit inside a run', () => {
     expect(runCharsInX('e\u0301x', accented, 0, x2)).toEqual([0, 2])
   })
 
+  it('quotes only the glyph under the range, not the one whose mark or second half precedes it', () => {
+    // 'e' + COMBINING ACUTE ACCENT + 'x': the box of 'x' alone quotes 'x'
+    const accented = { start: 0, end: 3, x: 0, w: 20 }
+    const [ax1, ax2] = runSpanX('e\u0301x', accented, 2, 3)
+    expect(runCharsInX('e\u0301x', accented, ax1, ax2)).toEqual([2, 3])
+    // an emoji is two UTF-16 units; the box of the 'x' after it quotes 'x'
+    const emoji = { start: 0, end: 3, x: 0, w: 20 }
+    const [ex1, ex2] = runSpanX('\u{1F600}x', emoji, 2, 3)
+    expect(runCharsInX('\u{1F600}x', emoji, ex1, ex2)).toEqual([2, 3])
+    // and the box of the emoji alone quotes both of its units, never half of it
+    const [gx1, gx2] = runSpanX('\u{1F600}x', emoji, 0, 2)
+    expect(runCharsInX('\u{1F600}x', emoji, gx1, gx2)).toEqual([0, 2])
+  })
+
+  it('reads marks outside the BMP by code point', () => {
+    // 'a' + VARIATION SELECTOR-17 (U+E0100, a surrogate pair) + 'b': the selector
+    // draws nothing, so 'a' and 'b' share the width evenly
+    const selector = { start: 0, end: 4, x: 0, w: 20 }
+    expect(runSpanX('a\u{E0100}b', selector, 3, 4)).toEqual([10, 20])
+    // an accent on an emoji: a hit on the accent covers the whole emoji, from its first unit
+    const text = '\u{1F600}\u0301x'
+    const run = { start: 0, end: 4, x: 0, w: 23 }
+    const [x1, x2] = runSpanX(text, run, 2, 3)
+    expect(x1).toBe(0)
+    expect(x2).toBeCloseTo(12, 6)
+  })
+
   it('places a thousand hits in one ten-thousand-character run in linear time', () => {
     // each hit used to sum the whole run again: about 1.3 s of a blocked renderer here
     const text = 'abcdefghi '.repeat(1000)
