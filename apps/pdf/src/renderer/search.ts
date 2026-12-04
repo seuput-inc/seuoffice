@@ -137,19 +137,24 @@ export function createSearchIndexCache(): SearchIndexCache {
   }
 }
 
-/** A combining mark: it draws on the glyph before it and adds no advance */
-const isMark = (s: string, i: number): boolean => {
-  const code = s.charCodeAt(i)
-  return code >= 0x300 && /\p{M}/u.test(s[i]!)
-}
-
-/** The low half of a surrogate pair: the high half carries the glyph */
+/** The low half of a surrogate pair: the high half starts the code point */
 const isLowSurrogate = (s: string, i: number): boolean => {
   const code = s.charCodeAt(i)
   if (code < 0xdc00 || code > 0xdfff || i === 0) return false
   const prev = s.charCodeAt(i - 1)
   return prev >= 0xd800 && prev <= 0xdbff
 }
+
+/** The code point starting at UTF-16 index `i` is a combining mark (variation
+    selectors outside the BMP included): it draws on the glyph before it and adds no advance */
+const isMark = (s: string, i: number): boolean => {
+  const code = s.codePointAt(i)
+  return code !== undefined && code >= 0x300 && /\p{M}/u.test(String.fromCodePoint(code))
+}
+
+/** UTF-16 unit `i` belongs to the glyph before it: the low half of a surrogate
+    pair, or a combining mark (either half of one outside the BMP) */
+const isClusterTail = (s: string, i: number): boolean => isLowSurrogate(s, i) || isMark(s, i)
 
 /**
  * Estimated advance of the UTF-16 unit at `i` of `s`, in em. A text item only
@@ -168,9 +173,8 @@ const isLowSurrogate = (s: string, i: number): boolean => {
  * Korean console face takes two Latin cells).
  */
 function charAdvance(s: string, i: number, mono: boolean): number {
-  if (isLowSurrogate(s, i) || isMark(s, i)) return 0
-  const code = s.charCodeAt(i)
-  const ch = String.fromCodePoint(s.codePointAt(i) ?? code)
+  if (isClusterTail(s, i)) return 0
+  const ch = String.fromCodePoint(s.codePointAt(i) ?? s.charCodeAt(i))
   if (CJK_RE.test(ch)) return mono ? 2 : 0.93
   if (mono) return 1
   if (/\s/u.test(ch)) return 0.28
@@ -228,8 +232,9 @@ export function runSpanX(
   let hi = Math.min(to, it.end)
   // nothing of the range in this item: an empty box, which every caller drops
   if (hi <= lo) return [it.x, it.x]
-  while (lo > it.start && isMark(text, lo)) lo--
-  while (hi < it.end && isMark(text, hi)) hi++
+  // whole glyphs: back to the code point that starts the cluster, on past its marks
+  while (lo > it.start && isClusterTail(text, lo)) lo--
+  while (hi < it.end && isClusterTail(text, hi)) hi++
   const len = it.end - it.start
   const prefix = runPrefix(text, it)
   const total = prefix[len]!
@@ -244,9 +249,9 @@ export function runSpanX(
 
 /**
  * The page-text range [start, end) of one item under the PDF x range [x1, x2],
- * the inverse of `runSpanX`: a character is in when the middle of its advance
- * is. A character with no advance of its own (a mark) goes with the glyph
- * before it. Null when no character is in.
+ * the inverse of `runSpanX`: a glyph is in when the middle of its advance
+ * is, and its marks and the rest of its code point go with it. Null when no
+ * glyph is in.
  */
 export function runCharsInX(
   text: string,
@@ -280,11 +285,14 @@ export function runCharsInX(
     if (mid(m) <= right) c = m + 1
     else d = m
   }
+  // a unit with no advance of its own (a mark, a low surrogate) is never picked by
+  // its own middle: it goes with the glyph before it, in or out with that glyph
+  const attached = (k: number): boolean =>
+    isClusterTail(text, it.start + k) || prefix[k + 1] === prefix[k]
   let start = a
   let end = c
-  // zero-advance units travel with the glyph before them
-  while (start > 0 && start < len && prefix[start + 1] === prefix[start]) start--
-  while (end < len && prefix[end + 1] === prefix[end]) end++
+  while (start < len && attached(start)) start++
+  while (end < len && attached(end)) end++
   if (end <= start) return null
   return [it.start + start, it.start + end]
 }
