@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   applyNumfmtLocale,
   applyUniverLocale,
+  appWordingLocale,
   insertRowsBelowLocale,
   numberAsTextAlertLocale,
   univerLocaleFor,
@@ -136,5 +137,46 @@ describe('numfmt locale', () => {
       'en',
     )
     expect(seen).toEqual(['de-DE'])
+  })
+})
+
+describe('appWordingLocale', () => {
+  const korean = async () =>
+    appWordingLocale(
+      (await import('@univerjs/preset-sheets-core/locales/ko-KR')).default as Record<
+        string,
+        Record<string, unknown>
+      >,
+      'ko',
+    ) as Record<string, Record<string, Record<string, unknown>>>
+
+  it('reads the insert entries once around the count', async () => {
+    const rightClick = (await korean())['sheets-ui']?.rightClick as Record<string, string>
+    // Univer draws "<prefix> [n] <suffix>"
+    const entry = (prefix: string) => `${rightClick[prefix]} 1 ${rightClick[`${prefix}Suffix`]}`
+    expect(entry('insertRowsAbove')).toBe('위에 1 행 삽입')
+    expect(entry('insertRowsAfter')).toBe('아래에 1 행 삽입')
+    expect(entry('insertColsLeft')).toBe('왼쪽에 1 열 삽입')
+    expect(entry('insertColsRight')).toBe('오른쪽에 1 열 삽입')
+  })
+
+  it('words the status sums in the language and keeps the other status entries', async () => {
+    const core = (await import('@univerjs/preset-sheets-core/locales/ko-KR')).default as Record<
+      string,
+      Record<string, Record<string, string>>
+    >
+    const statusbar = (await korean())['sheets-ui']?.statusbar as Record<string, string>
+    expect(statusbar.sum).toBe('합계')
+    expect(statusbar.countA).toBe('개수')
+    expect(Object.keys(statusbar).sort()).toEqual(
+      Object.keys(core['sheets-ui']?.statusbar ?? {}).sort(),
+    )
+  })
+
+  it('says what to do about a denied clipboard without naming the grid library', async () => {
+    const clipboard = (await korean()).ui?.clipboard as Record<string, Record<string, string>>
+    const text = `${clipboard.authentication?.title} ${clipboard.authentication?.content}`
+    expect(text).not.toMatch(/univer/i)
+    expect(text).toMatch(/Ctrl\+V/)
   })
 })
