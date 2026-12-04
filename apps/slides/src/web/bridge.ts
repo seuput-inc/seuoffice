@@ -20,12 +20,14 @@ import {
 } from '@seuoffice/web-platform'
 import { setUiLang } from '@seuoffice/i18n'
 import { getPrivateFontData, listPrivateFontFaces } from '../main/fonts'
+import { explainDesktopOnly } from '../renderer/web-support'
 import type { DeckChange, DesktopFilesApi, OpenResult, SlidesApi } from '../shared/ipc'
 import type { SlidesOp } from './collab-ops'
 import type { Redraw, SlidesCollabHandles } from './collab-side'
 import type { SlidePresence } from '../renderer/slide-presence'
 import { coEditDeck, deckEdits, installHostSave, requestRendererSave } from './deck-edits'
 import { deckReads } from './deck-reads'
+import { guardUnansweredRefusals } from './refusals'
 import { currentSession, openPptxForWeb, renderDeck } from './session'
 
 // `ready` must say so before anything asks for the document
@@ -189,11 +191,34 @@ const AI_MEMBERS = [
   'webSearch',
 ] as const satisfies ReadonlyArray<keyof SlidesApi>
 
+/** The members built by `desktopOnly`, so the renderer can be told which ones refuse */
+const refusals = new WeakSet<object>()
+
+/**
+ * Whether a refusal is explained: a page the host lets edit offers the editing tools, and one
+ * that is not available here is left to the desktop app. A view-mode page offers none of them.
+ */
+const EXPLAINS = editMode()
+
+/**
+ * A member the page refuses: in edit mode it explains itself to the person, then rejects with
+ * WebUnsupportedError as before, so callers that wait for an answer see the refusal.
+ */
+function desktopOnly(feature: string): (...args: unknown[]) => Promise<never> {
+  const refuse = unsupported(feature)
+  const explained = (...args: unknown[]): Promise<never> => {
+    if (EXPLAINS) explainDesktopOnly()
+    return refuse(...args)
+  }
+  refusals.add(explained)
+  return explained
+}
+
 function unsupportedMembers(
   feature: string,
   names: ReadonlyArray<keyof SlidesApi>,
 ): Partial<SlidesApi> {
-  return Object.fromEntries(names.map((name) => [name, unsupported(feature)]))
+  return Object.fromEntries(names.map((name) => [name, desktopOnly(feature)]))
 }
 
 let reported = false
@@ -284,7 +309,8 @@ const slidesApi: Partial<SlidesApi> = {
   ...unsupportedMembers('slides.edit', EDIT_MEMBERS),
   ...unsupportedMembers('slides.save', SAVE_MEMBERS),
   ...unsupportedMembers('slides.presenter', PRESENTER_MEMBERS),
-  ...unsupportedMembers('slides.ai', AI_MEMBERS),
+  // AI tools hand a refusal to the model, which answers the person itself
+  ...Object.fromEntries(AI_MEMBERS.map((name) => [name, unsupported('slides.ai')])),
   ...deckReads,
   consumePendingOpen: async (fitWidthPx) => {
     if (pendingTaken) return null
@@ -306,13 +332,13 @@ const slidesApi: Partial<SlidesApi> = {
     const doc = !coEditing && documentByPath(path)
     return doc ? reportFirst(await openPptxForWeb(doc, fitWidthPx)) : null
   },
-  openPptx: unsupported('slides.open-dialog'),
+  openPptx: desktopOnly('slides.open-dialog'),
   getRenderSlides: async () => renderDeck(),
   privateFontFaces: async () => listPrivateFontFaces(),
   privateFontData: async (id) => getPrivateFontData(id),
   fontFamilyInfo: async () => [],
-  fontInstallLocal: unsupported('slides.fonts'),
-  openTemplateFontsFolder: unsupported('slides.fonts'),
+  fontInstallLocal: desktopOnly('slides.fonts'),
+  openTemplateFontsFolder: desktopOnly('slides.fonts'),
   renderTemplateCover: async () => null,
   getLanguage: async () => webLanguage() as SlidesLang,
   getTheme: async () => 'system',
@@ -385,18 +411,27 @@ const slidesApi: Partial<SlidesApi> = {
   ...(editMode() ? deckEdits : {}),
 }
 
+// what the renderer marks as desktop-only: every member that still refuses once edit mode's are in
+slidesApi.webUnavailable = (Object.keys(slidesApi) as Array<keyof SlidesApi>).filter((name) =>
+  refusals.has(slidesApi[name] as object),
+)
+
 /** Chat attachments are local files; the page has none to hand over */
 const desktopFiles: Partial<DesktopFilesApi> = {
-  pickAttachments: unsupported('slides.attachments'),
-  addAttachmentPaths: unsupported('slides.attachments'),
-  addPastedImage: unsupported('slides.attachments'),
-  readAttachment: unsupported('slides.attachments'),
-  readAttachmentImage: unsupported('slides.attachments'),
+  pickAttachments: desktopOnly('slides.attachments'),
+  addAttachmentPaths: desktopOnly('slides.attachments'),
+  addPastedImage: desktopOnly('slides.attachments'),
+  readAttachment: desktopOnly('slides.attachments'),
+  readAttachmentImage: desktopOnly('slides.attachments'),
   getPathForFile: () => '',
 }
 
 export function installBridges(): void {
   setUiLang(webLanguage() as SlidesLang)
+  // an unawaited refusal goes no further, and in edit mode it is explained to the person
+  guardUnansweredRefusals(window, () => {
+    if (EXPLAINS) explainDesktopOnly()
+  })
   if (editMode()) installHostSave()
   installWebBridge('slidesApi', createWebBridge<SlidesApi>('slidesApi', slidesApi))
   installWebBridge('desktop', createWebBridge<DesktopFilesApi>('desktop', desktopFiles))

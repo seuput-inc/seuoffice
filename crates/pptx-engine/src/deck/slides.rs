@@ -25,6 +25,7 @@ use crate::layout::{
     parse_layout_placeholders, placeholder_sp_xml, prepare_insert_slide_with_layout,
 };
 use crate::master_edit::{list_master_parts, parse_master_part};
+use crate::notes::copy_notes_slide;
 use crate::resource_cleanup::remove_part_with_owned_resources;
 use crate::sections::move_slide;
 use crate::slide_ids::{can_list_slide, with_slide_listed, with_slide_unlisted};
@@ -33,6 +34,7 @@ use crate::slide_transfer::{
     materialize_slide_bundle,
 };
 use crate::types::{Paragraph, Slide, SlideElement, SlideSize, TextRun};
+use crate::xml_utils::{RelationshipEdit, edit_relationships};
 use crate::xml_utils::{
     attribute_of, escape_xml_attr, has_default_for, max_relationship_id_number,
     with_relationship_ids,
@@ -198,7 +200,8 @@ pub struct DuplicateSlideOptions {
 
 /// `duplicateSlide`: duplicate the `source_index` slide as a new slide
 /// inserted after it. The new slideK.xml includes the source slide's unsaved
-/// patches; rels are copied verbatim but with notesSlide removed.
+/// patches; rels are copied verbatim but with notesSlide removed, and the copy gets a notes
+/// slide part of its own with the source's notes (none for a `clear_text` copy).
 pub fn duplicate_slide(
     opened: &mut OpenedPptx,
     source_index: f64,
@@ -222,9 +225,21 @@ pub fn duplicate_slide(
 
         let src_path = path_of(src);
         if let Some(src_rels) = read_nonempty(archive, &rels_path_for(&src_path)) {
-            let cleaned = js_regex!(r#"<Relationship\s[^>]*\/notesSlide"[^>]*\/>"#, "g")
-                .replace_all(&src_rels, |_| String::new());
+            // the copy's notes are its own (copy_notes_slide), or none for a cleared copy
+            let cleaned = edit_relationships(&src_rels, |rel| {
+                if rel
+                    .attribute("Type")
+                    .is_some_and(|kind| kind.ends_with("/relationships/notesSlide"))
+                {
+                    RelationshipEdit::Remove
+                } else {
+                    RelationshipEdit::Keep
+                }
+            });
             set_entry(archive, &rels_path_for(&new_path), &cleaned);
+        }
+        if opts.and_then(|o| o.clear_text) != Some(true) {
+            copy_notes_slide(archive, &src_path, &new_path)?;
         }
     }
 

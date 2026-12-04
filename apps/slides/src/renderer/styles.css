@@ -780,6 +780,16 @@ button {
   cursor: default;
 }
 
+/* left to the desktop app on the web page: reads as off, but still hovers for its tip (web-support.ts) */
+.rb-big[data-web-off] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.rb-big[data-web-off]:hover .rb-big-icon {
+  background: none;
+}
+
 .rb-big.active {
   color: var(--text);
 }
