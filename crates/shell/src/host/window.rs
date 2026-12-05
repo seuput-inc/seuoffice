@@ -531,6 +531,12 @@ pub struct Bounds {
     pub height: f64,
 }
 
+fn parent_window<R: tauri::Runtime>(app: &AppHandle<R>, label: &str) -> Option<tauri::Window<R>> {
+    // An editor tab adds a child webview. The shell remains a Window with
+    // the same label, but no longer qualifies as a Tauri WebviewWindow.
+    app.get_window(label)
+}
+
 pub struct Windows {
     app: AppHandle,
     views: Arc<ViewTable>,
@@ -733,11 +739,13 @@ impl Windows {
             let parent = self
                 .views
                 .label_of_window(parent)
-                .and_then(|l| self.app.get_webview_window(&l))
+                .and_then(|label| parent_window(&self.app, &label))
                 .ok_or_else(|| format!("no parent window {}", parent.0))?;
-            builder = builder
-                .parent(&parent)
-                .map_err(|e| format!("parenting a window: {e}"))?;
+            #[cfg(target_os = "macos")]
+            let parented = parent.ns_window().map(|handle| builder.parent_raw(handle));
+            #[cfg(windows)]
+            let parented = parent.hwnd().map(|handle| builder.owner_raw(handle));
+            builder = parented.map_err(|e| format!("parenting a window: {e}"))?;
         }
         trace!(
             "window",
@@ -1253,4 +1261,30 @@ pub fn install(hosts: &mut Hosts, cx: &HostContext) {
 pub fn install_main_window(hosts: &mut Hosts, views: &Arc<ViewTable>) {
     let main: MainWindowHost = Arc::new(ShellMain(views.clone()));
     hosts.insert(main);
+}
+
+#[cfg(test)]
+mod parent_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_window_with_an_editor_child_can_still_parent_the_update_card() {
+        let app = tauri::test::mock_app();
+        let shell = WebviewWindowBuilder::new(&app, "shell", WebviewUrl::default())
+            .build()
+            .unwrap();
+        shell
+            .as_ref()
+            .window()
+            .add_child(
+                WebviewBuilder::new("editor", WebviewUrl::default()),
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(100.0, 100.0),
+            )
+            .unwrap();
+        assert_eq!(
+            parent_window(app.handle(), "shell").unwrap().label(),
+            "shell"
+        );
+    }
 }
