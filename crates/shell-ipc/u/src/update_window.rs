@@ -56,7 +56,7 @@ pub trait UpdateWindows: Send + Sync {
     /// Creates the window and shows it once it is ready to show, without
     /// taking the focus when `inactive`. When it closes, by any means, the
     /// shell calls [`UpdateWindow::closed`] on the core thread.
-    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> WindowId;
+    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> Result<WindowId, String>;
     /// `showInactive()`, or `show()` and `focus()`
     fn show(&self, window: WindowId, inactive: bool);
     fn close(&self, window: WindowId);
@@ -126,7 +126,6 @@ impl UpdateWindow {
             let mut s = self.state.borrow_mut();
             s.current = Some(state.clone());
             s.actions = Some(actions);
-            s.dialog_ipc = true;
             s.window
         };
         self.broadcast_state();
@@ -146,8 +145,14 @@ impl UpdateWindow {
             parent: self.main_window.window(),
             title: state.strings.title.clone(),
         };
-        let window = self.windows.create(&spec, inactive);
-        self.state.borrow_mut().window = Some(window);
+        match self.windows.create(&spec, inactive) {
+            Ok(window) => {
+                let mut state = self.state.borrow_mut();
+                state.window = Some(window);
+                state.dialog_ipc = true;
+            }
+            Err(error) => eprintln!("shell: the update window did not open: {error}"),
+        }
     }
 
     /// `pushUpdateState(patch)`: `{ ...currentState, ...patch }`
@@ -245,6 +250,9 @@ impl UpdateWindow {
                 .clone()
                 .unwrap_or_else(|| Rc::new(|_| {}));
             self.show(current.clone(), actions, false);
+            if !self.is_open() {
+                return false;
+            }
         }
         if matches!(
             current.phase,

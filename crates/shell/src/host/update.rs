@@ -91,8 +91,8 @@ struct CardWindows {
 }
 
 impl UpdateWindows for CardWindows {
-    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> WindowId {
-        let opened = self.windows.open_window(WindowSpec {
+    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> Result<WindowId, String> {
+        let (window, _view) = self.windows.open_window(WindowSpec {
             title: spec.title.clone(),
             size: (f64::from(spec.width), f64::from(spec.height)),
             min_size: None,
@@ -107,35 +107,26 @@ impl UpdateWindows for CardWindows {
                 url: "genoffice-app://shell/update.html".into(),
                 bridge: Bridge::Surface(Surface::ShellUpdate),
             },
-        });
-        let (window, _view) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                // the card is not there: the updater goes on as if it was closed
-                eprintln!("shell: the update window did not open: {error}");
-                return WindowId(u32::MAX);
-            }
-        };
-        if let Some(tauri_window) = self
+        })?;
+        let tauri_window = self
             .views
             .label_of_window(window)
             .and_then(|label| self.app.get_window(&label))
-        {
-            tauri_window.on_window_event(move |event| {
-                if let WindowEvent::Destroyed = event {
-                    // the card is gone: a quit that waited for it goes on
-                    if let Some(quit) = card_close::with_gate(|gate| gate.destroyed(window)) {
-                        quit();
-                    }
-                    post_core(move |_, _| {
-                        if let Some(card) = update_window::current() {
-                            card.closed(window);
-                        }
-                    });
+            .ok_or_else(|| format!("update window {} is gone", window.0))?;
+        tauri_window.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event {
+                // the card is gone: a quit that waited for it goes on
+                if let Some(quit) = card_close::with_gate(|gate| gate.destroyed(window)) {
+                    quit();
                 }
-            });
-        }
-        window
+                post_core(move |_, _| {
+                    if let Some(card) = update_window::current() {
+                        card.closed(window);
+                    }
+                });
+            }
+        });
+        Ok(window)
     }
 
     fn show(&self, window: WindowId, inactive: bool) {
