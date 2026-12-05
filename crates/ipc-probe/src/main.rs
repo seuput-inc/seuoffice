@@ -936,12 +936,26 @@ fn run_case(dir: &str, case: &Value) -> Result<Value, String> {
         }
         calls.push(out);
     }
+    // Settings writes use their own FIFO outside TrackedWorkers. Let queued
+    // writes finish on the live core before the harness snapshots this folder.
+    let settings = trigger_services
+        .paths
+        .path(PathName::UserData)
+        .join("app-settings.json");
+    let (written, done) = mpsc::channel();
+    main_core::shell::app_settings::queue::for_path(&settings.to_string_lossy()).submit(
+        move |_| {
+            let _ = written.send(());
+        },
+    );
+    let settled = done.recv_timeout(CALL_TIMEOUT);
     run_on(core.as_ref(), || {
         DISPATCHER.with(|d| drop(d.borrow_mut().take()));
         PROVIDED.with(|p| drop(p.borrow_mut().take()));
     });
     core.stop();
     ui.stop();
+    settled.map_err(|error| format!("waiting for the settings queue: {error}"))?;
     let log = std::mem::take(&mut *log.lock().unwrap());
     Ok(json!({ "calls": calls, "log": log }))
 }
