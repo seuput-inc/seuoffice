@@ -49,7 +49,7 @@ impl FakeWindows {
 }
 
 impl UpdateWindows for FakeWindows {
-    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> WindowId {
+    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> Result<WindowId, String> {
         self.push(json!([
             "updateWindow.create",
             {
@@ -61,7 +61,7 @@ impl UpdateWindows for FakeWindows {
         ]));
         // shown once ready to show
         self.push(json!(["updateWindow.show", self.id, inactive]));
-        WindowId(self.id)
+        Ok(WindowId(self.id))
     }
     fn show(&self, window: WindowId, inactive: bool) {
         self.push(json!(["updateWindow.show", window.0, inactive]));
