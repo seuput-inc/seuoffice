@@ -1503,15 +1503,11 @@ origin_update() {
 session_drops() { node "$here/g6-profile.mjs" session-drops --profile "$ud" --doc "$1" 2>"$out/session-drops.txt"; }
 # what the app does with a document that has unsaved changes when Restart & Install quits it
 # $1 the document, $2 the text typed into it, $3 the installed version
-# Tauri releases whose macOS app offers the update only once in a run that
-# opened a document. In the shipped 0.13.0, opening a document releases the
-# main window's Home view ("Renderer document is no longer available"), and
-# the update window, parented to the main window, can then no longer be made
-# ("the update window did not open: no parent window 1"); the card closes at
-# Restart & Install, so after Cancel nothing offers the update again in that
-# run (G6 runs 47156524773, 47166278433 and 47169629755). Listed by version so
-# that a release without the defect keeps the single-run check.
-origin_offers_once() { case "$1" in 0.13.0) return 0 ;; *) return 1 ;; esac; }
+# The released macOS 0.13.0 and 0.13.1 updaters cannot reopen the update card
+# over a document after Cancel: the parent window has multiple webviews.
+# Starting with 0.13.2 the updater looks up the native window, so exercise
+# both attempts in the same process.
+origin_offers_once() { case "$1" in 0.13.0|0.13.1) return 0 ;; *) return 1 ;; esac; }
 # For such an origin: after the Cancel round the app is quit without saving,
 # as a person does, and started again; the offer is taken on Home, the
 # document opened and typed into again, and the Save round runs on that.

@@ -161,6 +161,7 @@ windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Graphics_Im
 webview2-com = "0.39"
 
 [dev-dependencies]
+tauri = { version = "=2.12.5", features = ["test"] }
 # the runtime's own error, to stand in for a window an accepted close let go
 tauri-runtime = "=2.12.2"
 # the fakes of A's, M's and U's hosts for the_batches_register_over_the_stubs
