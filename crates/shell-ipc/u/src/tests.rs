@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use main_core::shell::launch_recovery::RecoveryListItem;
@@ -127,23 +128,32 @@ impl MainWindow for Shell {
 }
 
 #[derive(Default)]
-struct Windows(Mutex<Vec<String>>);
+struct Windows {
+    calls: Mutex<Vec<String>>,
+    fail_create: AtomicBool,
+}
 impl UpdateWindows for Windows {
-    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> WindowId {
-        self.0.lock().unwrap().push(format!(
+    fn create(&self, spec: &UpdateWindowSpec, inactive: bool) -> Result<WindowId, String> {
+        self.calls.lock().unwrap().push(format!(
             "create {}x{} parent {:?} inactive {inactive}",
             spec.width, spec.height, spec.parent
         ));
-        UPDATE_WINDOW
+        if self.fail_create.load(Ordering::Relaxed) {
+            return Err("could not open the window".into());
+        }
+        Ok(UPDATE_WINDOW)
     }
     fn show(&self, window: WindowId, inactive: bool) {
-        self.0
+        self.calls
             .lock()
             .unwrap()
             .push(format!("show {} inactive {inactive}", window.0));
     }
     fn close(&self, window: WindowId) {
-        self.0.lock().unwrap().push(format!("close {}", window.0));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("close {}", window.0));
     }
 }
 
@@ -336,7 +346,7 @@ fn the_window_shows_the_state_and_relays_its_buttons() {
     let (seen, actions) = recorder();
     window.show(state(UpdatePhase::Available), actions, true);
     assert_eq!(
-        f.windows.0.lock().unwrap().as_slice(),
+        f.windows.calls.lock().unwrap().as_slice(),
         ["create 400x430 parent Some(WindowId(1)) inactive true"]
     );
     assert_eq!(
@@ -404,6 +414,32 @@ fn open_for_update_downloads_only_when_nothing_started() {
 }
 
 #[test]
+fn settings_retries_after_the_update_card_cannot_be_created() {
+    let f = fixture();
+    let card = update_window::current().unwrap();
+    let (seen, actions) = recorder();
+    f.windows.fail_create.store(true, Ordering::Relaxed);
+    card.show(state(UpdatePhase::Downloaded), actions, false);
+    assert!(!card.is_open());
+    assert_eq!(
+        f.call("update:open-for-update", vec![]),
+        Ok(IpcValue::Bool(false))
+    );
+    assert_eq!(
+        f.call("update:install", vec![]),
+        Err(IpcError::no_handler("update:install"))
+    );
+    f.windows.fail_create.store(false, Ordering::Relaxed);
+    assert_eq!(
+        f.call("update:open-for-update", vec![]),
+        Ok(IpcValue::Bool(true))
+    );
+    assert!(card.is_open());
+    assert_eq!(f.call("update:install", vec![]), Ok(IpcValue::Undefined));
+    assert_eq!(*seen.borrow(), [UpdateAction::Install]);
+}
+
+#[test]
 fn a_close_the_user_made_counts_as_later() {
     let f = fixture();
     let window = update_window::current().unwrap();
@@ -417,7 +453,7 @@ fn a_close_the_user_made_counts_as_later() {
     window.close();
     window.closed(UPDATE_WINDOW);
     assert_eq!(*seen.borrow(), [UpdateAction::Later], "install closes it");
-    assert_eq!(f.windows.0.lock().unwrap().last().unwrap(), "close 7");
+    assert_eq!(f.windows.calls.lock().unwrap().last().unwrap(), "close 7");
 }
 
 fn row(id: &str) -> RecoveryListItem {

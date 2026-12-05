@@ -2100,7 +2100,7 @@ out="${root}"
 ud="${root}"
 app=/Applications/SeuOffice.app
 origin=tauri
-to_version=0.13.1
+to_version=0.13.3
 result() { printf 'RESULT %s\\n' "$1"; }
 unsaved_fail() { echo "FAIL $1: $2"; exit 1; }
 probe() { echo "PROBE $1"; }
@@ -2138,27 +2138,25 @@ unsaved_prompt "${doc}" MARK ${installed}
       .split('\n')
       .filter((line) => /^(TYPE|EDITOR|UI_UPDATE|CLICK|QUIT|START|OFFER|OPEN)/.test(line))
   }
-  const steps = stepsOf(run('0.13.0'))
-  // 0.13.0 offers no update again in a run that opened a document (G6 run
-  // 47169629755): after Cancel it quits without saving and starts again,
-  // takes the offer on Home, opens and types, and the Save round follows
-  assert.deepEqual(steps, [
-    'TYPE MARK',
-    'UI_UPDATE 0.13.0 0.13.1',
-    'EDITOR MARK',
-    'CLICK Cancel',
-    'EDITOR MARK',
-    'QUIT',
-    "CLICK Don't Save",
-    'START',
-    'OFFER 0.13.0 0.13.1',
-    'OPEN_FILE doc.docx',
-    'OPEN doc.docx',
-    'TYPE MARK',
-    'UI_UPDATE 0.13.0 0.13.1',
-    'EDITOR MARK',
-    'CLICK Save',
-  ])
+  for (const origin of ['0.13.0', '0.13.1']) {
+    assert.deepEqual(stepsOf(run(origin)), [
+      'TYPE MARK',
+      `UI_UPDATE ${origin} 0.13.3`,
+      'EDITOR MARK',
+      'CLICK Cancel',
+      'EDITOR MARK',
+      'QUIT',
+      "CLICK Don't Save",
+      'START',
+      `OFFER ${origin} 0.13.3`,
+      'OPEN_FILE doc.docx',
+      'OPEN doc.docx',
+      'TYPE MARK',
+      `UI_UPDATE ${origin} 0.13.3`,
+      'EDITOR MARK',
+      'CLICK Save',
+    ])
+  }
   // the quit after Don't Save must be a clean one
   const crashed = run('0.13.0', 3)
   assert.notEqual(crashed.status, 0, crashed.stdout)
@@ -2168,13 +2166,13 @@ unsaved_prompt "${doc}" MARK ${installed}
   )
   assert.doesNotMatch(crashed.stdout, /^START/m)
   // a release without the defect keeps both rounds in one run
-  assert.deepEqual(stepsOf(run('0.13.1')), [
+  assert.deepEqual(stepsOf(run('0.13.2')), [
     'TYPE MARK',
-    'UI_UPDATE 0.13.1 0.13.1',
+    'UI_UPDATE 0.13.2 0.13.3',
     'EDITOR MARK',
     'CLICK Cancel',
     'EDITOR MARK',
-    'UI_UPDATE 0.13.1 0.13.1',
+    'UI_UPDATE 0.13.2 0.13.3',
     'EDITOR MARK',
     'CLICK Save',
   ])
