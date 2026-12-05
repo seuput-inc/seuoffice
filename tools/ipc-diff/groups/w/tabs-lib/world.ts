@@ -619,8 +619,8 @@ export async function loadWorld(cx: LoadContext): Promise<void> {
   console.error = (text: unknown, err?: unknown) =>
     calledByApp() ? push('console', text, message(err)) : real.error(text, err)
 
-  // handlers that start file work they do not wait for (the copy of a duplicated
-  // file, a new blank file) are given the time it takes before the next call:
+  // Menu and drop handlers can start file work they do not wait for. Give
+  // that work time before the next call:
   // until the log has been quiet for 60 ms (at most 5 s), so a loaded machine
   // does not move the tab the work opens into the next call's record
   const later =
@@ -635,10 +635,8 @@ export async function loadWorld(cx: LoadContext): Promise<void> {
       }
       return out
     }
-  for (const channel of ['tabs:show-tab-menu', 'home:new-sheet', 'home:new-pdf']) {
-    const fn = electron.handlers.invoke.get(channel)
-    if (fn) electron.handlers.invoke.set(channel, later(fn))
-  }
+  const tabMenu = electron.handlers.invoke.get('tabs:show-tab-menu')
+  if (tabMenu) electron.handlers.invoke.set('tabs:show-tab-menu', later(tabMenu))
   const dropped = electron.handlers.on.get('app:open-dropped-files')
   if (dropped) electron.handlers.on.set('app:open-dropped-files', dropped.map(later))
 

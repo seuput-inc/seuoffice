@@ -3485,7 +3485,7 @@ function registerHomeIpc(): void {
 
   ipcMain.handle(HOME_CHANNELS.newSheet, (_event, opts?: NewFileOpts) => {
     rememberPendingDir('sheet', opts)
-    void newSheetTab()
+    return newSheetTab()
   })
 
   ipcMain.handle(HOME_CHANNELS.newSlide, (_event, opts?: NewFileOpts) => {
@@ -3520,7 +3520,7 @@ function registerHomeIpc(): void {
 
   ipcMain.handle(HOME_CHANNELS.newPdf, (_event, opts?: NewFileOpts) => {
     rememberPendingDir('pdf', opts)
-    void newPdfTab()
+    return newPdfTab()
   })
 
   ipcMain.handle(HOME_CHANNELS.removeRecent, (_event, paths: unknown) => {
