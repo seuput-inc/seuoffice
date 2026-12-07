@@ -11,30 +11,32 @@ const LIMIT: usize = 200 * 1024 * 1024;
 const MAX_ITEMS: usize = 12;
 
 fn mime(name: &str) -> Option<&'static str> {
-    match Path::new(name)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        "heic" => Some("image/heic"),
-        "mp4" | "m4v" => Some("video/mp4"),
-        "mov" => Some("video/quicktime"),
-        "webm" => Some("video/webm"),
-        "mkv" => Some("video/x-matroska"),
-        "mp3" => Some("audio/mpeg"),
-        "wav" => Some("audio/wav"),
-        "m4a" => Some("audio/mp4"),
-        "aac" => Some("audio/aac"),
-        "ogg" => Some("audio/ogg"),
-        "flac" => Some("audio/flac"),
-        _ => None,
-    }
+    Some(
+        match Path::new(name)
+            .extension()?
+            .to_str()?
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            "heic" => "image/heic",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "mkv" => "video/x-matroska",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "ogg" => "audio/ogg",
+            "flac" => "audio/flac",
+            _ => return None,
+        },
+    )
 }
 
 fn data_parts(reference: &str) -> Option<(&str, &str)> {
@@ -196,25 +198,12 @@ mod tests {
     #[test]
     fn loads_inline_media_and_respects_cancellation() {
         let cancel = CancelToken::default();
-        let loaded = load(
-            &["data:image/png;base64,YWJj".into()],
-            &[],
-            &cancel,
-            &no_network,
-        )
-        .unwrap();
+        let inline = ["data:image/png;base64,YWJj".into()];
+        let loaded = load(&inline, &[], &cancel, &no_network).unwrap();
         assert_eq!(loaded[0].bytes, b"abc");
         assert_eq!(loaded[0].mime, "image/png");
         cancel.cancel();
-        assert!(
-            load(
-                &["data:image/png;base64,YWJj".into()],
-                &[],
-                &cancel,
-                &no_network
-            )
-            .is_err()
-        );
+        assert!(load(&inline, &[], &cancel, &no_network).is_err());
         assert!(
             load(
                 &vec!["x".into(); 13],
@@ -235,8 +224,7 @@ mod tests {
         ));
         let allowed = root.join("allowed");
         std::fs::create_dir_all(&allowed).unwrap();
-        let inside = allowed.join("inside.png");
-        let outside = root.join("outside.png");
+        let (inside, outside) = (allowed.join("inside.png"), root.join("outside.png"));
         std::fs::write(&inside, b"inside").unwrap();
         std::fs::write(&outside, b"outside").unwrap();
         let roots = vec![allowed.to_string_lossy().into_owned()];

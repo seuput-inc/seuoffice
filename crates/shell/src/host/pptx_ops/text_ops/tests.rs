@@ -1,39 +1,11 @@
-use std::collections::HashMap;
-
 use pptx_engine::types::SlideElement;
 use shell_contract::IpcValue as V;
-use shell_ipc_d1::slides::engine::TxnRequest;
 
-use super::super::registry::{ipc_obj, text};
-use super::super::run_txn;
+use super::super::registry::test_util::{fixture, run, target};
+use super::super::registry::{ipc_obj, num_v, text};
 
-fn target(id: &str) -> V {
-    ipc_obj! { "slide" => V::Number(0.0), "el" => text(id) }
-}
 fn paragraph(runs: Vec<V>) -> V {
     ipc_obj! { "runs" => V::Array(runs) }
-}
-fn fixture() -> (pptx_engine::deck::OpenedPptx, String) {
-    let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-    let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
-    let add = ipc_obj! {
-        "op" => text("addElement"),
-        "target" => ipc_obj! { "slide" => V::Number(0.0) },
-        "kind" => text("textbox"),
-        "offset" => ipc_obj! { "x" => V::Number(0.0), "y" => V::Number(0.0), "cx" => V::Number(2000000.0), "cy" => V::Number(1000000.0) },
-        "paragraphs" => V::Array(vec![paragraph(vec![ipc_obj! { "text" => text("Hello 😀") }])]),
-    };
-    let result = run_txn(
-        &mut opened,
-        &mut HashMap::new(),
-        &TxnRequest::atomic(vec![add]),
-    );
-    assert!(result.applied, "{:?}", result.failures);
-    let records = result.records.unwrap();
-    let V::String(id) = &records[0].created.as_ref().unwrap()[0] else {
-        panic!("created id is not a string");
-    };
-    (opened, id.clone())
 }
 fn request(name: &str, id: &str, key: &str, value: V) -> V {
     ipc_obj! { "op" => text(name), "target" => target(id), key => value }
@@ -41,28 +13,24 @@ fn request(name: &str, id: &str, key: &str, value: V) -> V {
 
 #[test]
 fn text_and_format_transactions_update_model_and_records() {
-    let (mut opened, id) = fixture();
+    let (mut opened, id) = fixture("Hello 😀");
     let font = request(
         "setFont",
         &id,
         "font",
-        ipc_obj! { "fontSizePt" => V::Number(24.0), "bold" => V::Bool(true) },
+        ipc_obj! { "fontSizePt" => num_v(24.0), "bold" => V::Bool(true) },
     );
     let edited = paragraph(vec![
-        ipc_obj! { "text" => text("안녕 😀"), "srcRun" => V::Number(0.0), "fontSize" => V::Number(18.0) },
+        ipc_obj! { "text" => text("안녕 😀"), "srcRun" => num_v(0.0), "fontSize" => num_v(18.0) },
     ]);
     let edit = request("setText", &id, "paragraphs", V::Array(vec![edited]));
     let format = request(
         "setParagraphFormat",
         &id,
         "format",
-        ipc_obj! { "lineSpacingPct" => V::Number(120.0), "rtl" => V::Bool(false) },
+        ipc_obj! { "lineSpacingPct" => num_v(120.0), "rtl" => V::Bool(false) },
     );
-    let result = run_txn(
-        &mut opened,
-        &mut HashMap::new(),
-        &TxnRequest::atomic(vec![font, edit, format]),
-    );
+    let result = run(&mut opened, vec![font, edit, format]);
     assert!(result.applied, "{:?}", result.failures);
     let records = result.records.unwrap();
     assert_eq!(records.len(), 3);
@@ -96,12 +64,12 @@ fn text_and_format_transactions_update_model_and_records() {
 
 #[test]
 fn invalid_range_and_invalid_links_are_rejected_before_apply() {
-    let (mut opened, id) = fixture();
+    let (mut opened, id) = fixture("Hello 😀");
     let bad_size = request(
         "setFont",
         &id,
         "font",
-        ipc_obj! { "fontSizePt" => V::Number(4001.0) },
+        ipc_obj! { "fontSizePt" => num_v(4001.0) },
     );
     let bad_link = request(
         "setText",
@@ -109,14 +77,10 @@ fn invalid_range_and_invalid_links_are_rejected_before_apply() {
         "paragraphs",
         V::Array(vec![paragraph(vec![ipc_obj! {
             "text" => text("x"),
-            "link" => ipc_obj! { "kind" => text("slide"), "slideIndex" => V::Number(-1.0) },
+            "link" => ipc_obj! { "kind" => text("slide"), "slideIndex" => num_v(-1.0) },
         }])]),
     );
-    let result = run_txn(
-        &mut opened,
-        &mut HashMap::new(),
-        &TxnRequest::atomic(vec![bad_size, bad_link]),
-    );
+    let result = run(&mut opened, vec![bad_size, bad_link]);
     assert!(!result.applied);
     let failures = result.failures.unwrap();
     assert_eq!(failures.len(), 2);

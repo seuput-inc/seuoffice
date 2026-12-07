@@ -71,15 +71,16 @@ impl AgentWindowFrame for Frame {
         let Some(window) = self.window() else {
             return;
         };
-        if restore && let Err(error) = window.unminimize() {
-            eprintln!("shell: restoring the agent window: {error}");
+        let log = |what, res: tauri::Result<()>| {
+            if let Err(error) = res {
+                eprintln!("shell: {what} the agent window: {error}");
+            }
+        };
+        if restore {
+            log("restoring", window.unminimize());
         }
-        if let Err(error) = window.show() {
-            eprintln!("shell: showing the agent window: {error}");
-        }
-        if let Err(error) = window.set_focus() {
-            eprintln!("shell: focusing the agent window: {error}");
-        }
+        log("showing", window.show());
+        log("focusing", window.set_focus());
     }
 
     fn window_title(&self, lang: &str) -> String {
@@ -165,16 +166,11 @@ impl AgentWindowFrame for Frame {
                 }
             }
         });
+        let opt_bool = |k| options.get(k).and_then(Value::as_bool).unwrap_or(true);
         let open = self.open.clone();
         let extras = WindowOptions {
-            center: options
-                .get("center")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            fullscreenable: options
-                .get("fullscreenable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            center: opt_bool("center"),
+            fullscreenable: opt_bool("fullscreenable"),
             on_frame: Some(on_frame),
             on_closed: Some(Box::new(move |window| {
                 let mut open = lock_mutex(&open);

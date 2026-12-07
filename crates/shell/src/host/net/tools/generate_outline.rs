@@ -52,10 +52,12 @@ struct Outline {
     sections: Vec<Section>,
 }
 
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
 fn leading_blanks(line: &str) -> usize {
-    line.bytes()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'))
-        .count()
+    line.bytes().take_while(|&b| is_blank(b)).count()
 }
 
 fn next_column(column: usize, byte: u8) -> usize {
@@ -83,35 +85,25 @@ fn without_indent(line: &str, columns: usize) -> &str {
 }
 
 fn heading(rest: &str) -> Option<(usize, usize)> {
-    let level = rest.bytes().take_while(|byte| *byte == b'#').count();
-    if !(1..=6).contains(&level) {
-        return None;
-    }
-    let tail = &rest[level..];
-    if !tail.is_empty() && !matches!(tail.as_bytes()[0], b' ' | b'\t') {
-        return None;
-    }
-    Some((level, level + leading_blanks(tail)))
+    let level = rest.bytes().take_while(|&b| b == b'#').count();
+    let tail = rest.get(level..)?;
+    ((1..=6).contains(&level) && tail.as_bytes().first().is_none_or(|&b| is_blank(b)))
+        .then(|| (level, level + leading_blanks(tail)))
 }
 
 fn marker_length(rest: &str) -> usize {
     let bytes = rest.as_bytes();
-    let gap = |at| at == bytes.len() || matches!(bytes[at], b' ' | b'\t');
+    let gap = |at| bytes.get(at).is_none_or(|&b| is_blank(b));
     if bytes
         .first()
-        .is_some_and(|byte| matches!(*byte, b'-' | b'+' | b'*'))
+        .is_some_and(|b| matches!(b, b'-' | b'+' | b'*'))
         && gap(1)
     {
         return 1;
     }
-    let digits = bytes
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if (1..=9).contains(&digits)
-        && bytes
-            .get(digits)
-            .is_some_and(|byte| matches!(*byte, b'.' | b')'))
+        && bytes.get(digits).is_some_and(|b| matches!(b, b'.' | b')'))
         && gap(digits + 1)
     {
         digits + 1
@@ -170,31 +162,21 @@ fn without_closing_hashes(text: &str) -> &str {
     }
 }
 
-fn punctuation(byte: u8) -> bool {
-    byte.is_ascii_punctuation()
-}
-
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '\\'
-            && chars
-                .peek()
-                .is_some_and(|next| next.is_ascii() && punctuation(*next as u8))
-        {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|n| n.is_ascii_punctuation()) {
+            out.extend(chars.next());
         } else {
-            out.push(character);
+            out.push(c);
         }
     }
     out
 }
 
 fn starts_word(text: &str, at: usize) -> bool {
-    at == 0 || matches!(text.as_bytes()[at - 1], b' ' | b'\t')
+    at == 0 || is_blank(text.as_bytes()[at - 1])
 }
 
 fn read_topic_line(text: &str, item: bool) -> Draft {
@@ -232,7 +214,7 @@ fn read_topic_line(text: &str, item: bool) -> Draft {
         let mut escaped = vec![false; bytes.len()];
         let mut at = 0;
         while at + 1 < bytes.len() {
-            if bytes[at] == b'\\' && punctuation(bytes[at + 1]) {
+            if bytes[at] == b'\\' && bytes[at + 1].is_ascii_punctuation() {
                 escaped[at + 1] = true;
                 at += 2;
             } else {
@@ -602,66 +584,35 @@ fn sheets(outline: &str, untitled: &str) -> Result<Vec<Value>, String> {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 if let Some(topic) = &mut topics[at] {
-                    topic["children"] = object([("attached", Value::Array(children))]);
+                    topic["children"] = json!({"attached": children});
                 }
             }
         }
         let root = topics[root]
             .take()
             .ok_or("outline central topic was not built")?;
-        sheets.push(object([
-            ("id", Value::String(sheet_id)),
-            ("class", Value::String("sheet".into())),
-            ("rootTopic", root),
-            ("title", Value::String(title)),
-            ("theme", theme),
-        ]));
+        sheets.push(json!({
+            "id": sheet_id,
+            "class": "sheet",
+            "rootTopic": root,
+            "title": title,
+            "theme": theme,
+        }));
     }
     Ok(sheets)
-}
-
-fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Object(
-        fields
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect(),
-    )
 }
 
 /// The default loaded by the package index (`pill/paper/light`). These are
 /// writtenThemeProperties plus the new sheet's default line settings; ids
 /// remain fresh for every level, as themeTable writes them.
 fn default_theme() -> Value {
-    let properties = [
-        (
-            "map",
-            json!({"svg:fill":"#faf8f3","multi-line-colors":"#bb4a36 #106758 #b48427 #264684","color-list":"#faf8f3 #bb4a36 #106758 #b48427 #264684 #1f2328","line-tapered":"none"}),
-        ),
-        (
-            "centralTopic",
-            json!({"fo:font-size":"18pt","fo:font-weight":"700","fo:color":"#faf8f3","svg:fill":"#1f2328","fill-pattern":"solid","line-width":"2pt","line-color":"#1f2328","border-line-color":"#1f2328","border-line-width":"0pt","shape-class":"org.xmind.topicShape.roundedRect","line-class":"org.xmind.branchConnection.curve"}),
-        ),
-        (
-            "mainTopic",
-            json!({"fo:font-size":"14pt","fo:font-weight":"600","fo:color":"#1f2328","svg:fill":"#e8e7e3","fill-pattern":"solid","line-width":"1pt","line-color":"inherited","border-line-color":"inherited","border-line-width":"0pt","shape-class":"org.xmind.topicShape.roundedRect","line-class":"org.xmind.branchConnection.curve"}),
-        ),
-        (
-            "subTopic",
-            json!({"fo:font-size":"13pt","fo:font-weight":"400","fo:color":"#404346","svg:fill":"inherited","fill-pattern":"none","line-width":"1pt","line-color":"inherited","border-line-color":"inherited","border-line-width":"0pt","shape-class":"org.xmind.topicShape.roundedRect","line-class":"org.xmind.branchConnection.curve"}),
-        ),
-    ];
-    let mut table = serde_json::Map::new();
-    for (name, properties) in properties {
-        table.insert(
-            name.to_owned(),
-            object([
-                ("id", Value::String(jscompat::random_uuid())),
-                ("properties", properties),
-            ]),
-        );
-    }
-    Value::Object(table)
+    let entry = |properties| json!({"id": jscompat::random_uuid(), "properties": properties});
+    json!({
+        "map": entry(json!({"svg:fill":"#faf8f3","multi-line-colors":"#bb4a36 #106758 #b48427 #264684","color-list":"#faf8f3 #bb4a36 #106758 #b48427 #264684 #1f2328","line-tapered":"none"})),
+        "centralTopic": entry(json!({"fo:font-size":"18pt","fo:font-weight":"700","fo:color":"#faf8f3","svg:fill":"#1f2328","fill-pattern":"solid","line-width":"2pt","line-color":"#1f2328","border-line-color":"#1f2328","border-line-width":"0pt","shape-class":"org.xmind.topicShape.roundedRect","line-class":"org.xmind.branchConnection.curve"})),
+        "mainTopic": entry(json!({"fo:font-size":"14pt","fo:font-weight":"600","fo:color":"#1f2328","svg:fill":"#e8e7e3","fill-pattern":"solid","line-width":"1pt","line-color":"inherited","border-line-color":"inherited","border-line-width":"0pt","shape-class":"org.xmind.topicShape.roundedRect","line-class":"org.xmind.branchConnection.curve"})),
+        "subTopic": entry(json!({"fo:font-size":"13pt","fo:font-weight":"400","fo:color":"#404346","svg:fill":"inherited","fill-pattern":"none","line-width":"1pt","line-color":"inherited","border-line-color":"inherited","border-line-width":"0pt","shape-class":"org.xmind.topicShape.roundedRect","line-class":"org.xmind.branchConnection.curve"})),
+    })
 }
 
 /// Mirrors JSON.stringify for this generated string-only model without
@@ -672,19 +623,23 @@ fn serialize(sheets: &[Value]) -> Result<Vec<u8>, String> {
         Quoted(&'a str),
         Byte(u8),
     }
-    let mut pending = vec![Piece::Byte(b']')];
-    for (index, sheet) in sheets.iter().enumerate().rev() {
-        pending.push(Piece::Value(sheet));
-        if index > 0 {
-            pending.push(Piece::Byte(b','));
+    fn push_array<'a>(out: &mut Vec<u8>, pending: &mut Vec<Piece<'a>>, items: &'a [Value]) {
+        out.push(b'[');
+        pending.push(Piece::Byte(b']'));
+        for (index, item) in items.iter().enumerate().rev() {
+            pending.push(Piece::Value(item));
+            if index > 0 {
+                pending.push(Piece::Byte(b','));
+            }
         }
     }
-    let mut out = vec![b'['];
+    let (mut out, mut pending) = (Vec::new(), Vec::new());
+    push_array(&mut out, &mut pending, sheets);
     while let Some(piece) = pending.pop() {
         match piece {
             Piece::Byte(byte) => out.push(byte),
             Piece::Quoted(text) => {
-                serde_json::to_writer(&mut out, text).map_err(|error| error.to_string())?
+                serde_json::to_writer(&mut out, text).map_err(|e| e.to_string())?
             }
             Piece::Value(Value::Object(fields)) => {
                 out.push(b'{');
@@ -698,18 +653,9 @@ fn serialize(sheets: &[Value]) -> Result<Vec<u8>, String> {
                     }
                 }
             }
-            Piece::Value(Value::Array(items)) => {
-                out.push(b'[');
-                pending.push(Piece::Byte(b']'));
-                for (index, item) in items.iter().enumerate().rev() {
-                    pending.push(Piece::Value(item));
-                    if index > 0 {
-                        pending.push(Piece::Byte(b','));
-                    }
-                }
-            }
+            Piece::Value(Value::Array(items)) => push_array(&mut out, &mut pending, items),
             Piece::Value(value) => {
-                serde_json::to_writer(&mut out, value).map_err(|error| error.to_string())?
+                serde_json::to_writer(&mut out, value).map_err(|e| e.to_string())?
             }
         }
     }
@@ -780,11 +726,12 @@ pub(super) fn create_xmind_document_from_outline(
     outline: &str,
     untitled: &str,
 ) -> Result<(), String> {
+    let err = |msg: &str| format!("xmind: cannot create, {msg}");
     let sheets = sheets(outline, untitled)?;
-    check_structure(&sheets).map_err(|error| format!("xmind: cannot create, {error}"))?;
+    check_structure(&sheets).map_err(|e| err(&e))?;
     let content = serialize(&sheets)?;
     let metadata = serde_json::to_vec(&json!({"creator":{"name":"SeuOffice","version":"0.1.0"}}))
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     let manifest = br#"{"file-entries":{"content.json":{},"metadata.json":{}}}"#.to_vec();
     let package = ooxml_pkg::Package::from_parts([
         ("content.json", content),
@@ -792,37 +739,35 @@ pub(super) fn create_xmind_document_from_outline(
         ("manifest.json", manifest),
     ]);
     let now = main_core::packages::pdf_structure::files::system_now_ms();
-    let bytes = ooxml_pkg::write::generate(&package, now).map_err(|error| error.to_string())?;
+    let bytes = ooxml_pkg::write::generate(&package, now).map_err(|e| e.to_string())?;
     ooxml_pkg::assert_zip_inflates_within_limits(&bytes, &ooxml_pkg::DEFAULT_ZIP_LIMITS)
-        .map_err(|error| format!("xmind: cannot create, {error}"))?;
+        .map_err(|e| err(&e))?;
     let entries = ooxml_pkg::jszip::load(&bytes, false)
-        .map_err(|error| format!("xmind: cannot create, the archive cannot be read: {error}"))?;
+        .map_err(|e| err(&format!("the archive cannot be read: {e}")))?;
     if entries.len() != 3
         || entries
             .iter()
-            .any(|entry| entry.is_dir || entry.name != entry.unsafe_original_name)
+            .any(|e| e.is_dir || e.name != e.unsafe_original_name)
     {
-        return Err(
-            "xmind: cannot create, the archive has entries a save could not carry over by name"
-                .into(),
-        );
+        return Err(err(
+            "the archive has entries a save could not carry over by name",
+        ));
     }
     let reopened = entries
         .iter()
-        .find(|entry| entry.name == "content.json")
-        .ok_or("xmind: cannot create, the archive has no content.json")?;
-    let reopened = reopened
+        .find(|e| e.name == "content.json")
+        .ok_or_else(|| err("the archive has no content.json"))?
         .content
         .as_ref()
-        .map_err(|error| format!("xmind: cannot create, content.json cannot be parsed: {error}"))?;
+        .map_err(|e| err(&format!("content.json cannot be parsed: {e}")))?;
     // Exact round-trip bytes prove the generated, already structure-checked
     // JSON is the same document. No shallow serde parser depth cap is applied.
     let expected = package
         .bytes("content.json")
-        .map_err(|error| error.to_string())?
-        .ok_or("xmind: cannot create, generated content.json missing")?;
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| err("generated content.json missing"))?;
     if reopened.as_slice() != expected {
-        return Err("xmind: cannot create, content.json changed while reopening".into());
+        return Err(err("content.json changed while reopening"));
     }
     Ok(())
 }

@@ -7,9 +7,9 @@
 use std::time::Duration;
 
 use jscompat::{JsonValue, json_parse, json_stringify};
-use main_core::packages::ai_provider::jsval::{as_str, number, object, prop, text};
+use main_core::packages::ai_provider::jsval::{number, prop, text};
 
-use crate::host::net::{header_str, http};
+use crate::host::net::{bool_prop, empty_obj, header_str, http, json_obj, str_prop};
 
 const ENDPOINT: &str = "https://search.parallel.ai/mcp";
 /// `LATEST_PROTOCOL_VERSION` of the MCP SDK the TypeScript runs on
@@ -23,12 +23,12 @@ struct Session {
 }
 
 fn request(id: u32, method: &str, params: JsonValue) -> JsonValue {
-    object(vec![
-        ("jsonrpc", text("2.0")),
-        ("id", number(f64::from(id))),
-        ("method", text(method)),
-        ("params", params),
-    ])
+    json_obj!(
+        "jsonrpc" => text("2.0"),
+        "id" => number(f64::from(id)),
+        "method" => text(method),
+        "params" => params
+    )
 }
 
 /// The JSON-RPC message of an event stream's `data:` lines, when it answers `id`
@@ -122,7 +122,7 @@ impl Session {
 
 /// The text blocks of a tool result may carry the structured result as JSON
 fn tool_answer(result: &JsonValue) -> Option<JsonValue> {
-    if prop(result, "isError").is_some_and(JsonValue::truthy) {
+    if bool_prop(result, "isError") {
         return None;
     }
     if let Some(structured) = prop(result, "structuredContent").filter(|v| v.truthy()) {
@@ -131,17 +131,12 @@ fn tool_answer(result: &JsonValue) -> Option<JsonValue> {
     let Some(JsonValue::Array(blocks)) = prop(result, "content") else {
         return None;
     };
-    for block in blocks {
-        if as_str(prop(block, "type")) != Some("text") {
-            continue;
-        }
-        if let Some(body) = as_str(prop(block, "text"))
-            && let Ok(parsed) = json_parse(body)
-        {
-            return Some(parsed);
-        }
-    }
-    None
+    blocks.iter().find_map(|block| {
+        (str_prop(block, "type") == Some("text"))
+            .then(|| str_prop(block, "text"))
+            .flatten()
+            .and_then(|body| json_parse(body).ok())
+    })
 }
 
 async fn exchange(query: &str) -> Result<Option<JsonValue>, String> {
@@ -168,41 +163,32 @@ async fn run(session: &mut Session, query: &str) -> Result<Option<JsonValue>, St
     let init = request(
         0,
         "initialize",
-        object(vec![
-            ("protocolVersion", text(PROTOCOL_VERSION)),
-            ("capabilities", object(Vec::new())),
-            (
-                "clientInfo",
-                object(vec![
-                    ("name", text("seuoffice")),
-                    ("version", text("0.1.0")),
-                ]),
-            ),
-        ]),
+        json_obj!(
+            "protocolVersion" => text(PROTOCOL_VERSION),
+            "capabilities" => empty_obj(),
+            "clientInfo" => json_obj!("name" => text("seuoffice"), "version" => text("0.1.0"))
+        ),
     );
     let started = session.post(&init, Some(0)).await?;
     session.version = started
         .as_ref()
-        .and_then(|result| as_str(prop(result, "protocolVersion")))
+        .and_then(|result| str_prop(result, "protocolVersion"))
         .map(str::to_owned);
-    let initialized = object(vec![
-        ("jsonrpc", text("2.0")),
-        ("method", text("notifications/initialized")),
-    ]);
+    let initialized = json_obj!(
+        "jsonrpc" => text("2.0"),
+        "method" => text("notifications/initialized")
+    );
     session.post(&initialized, None).await?;
     let call = request(
         1,
         "tools/call",
-        object(vec![
-            ("name", text("web_search")),
-            (
-                "arguments",
-                object(vec![
-                    ("objective", text(query)),
-                    ("search_queries", JsonValue::Array(vec![text(query)])),
-                ]),
-            ),
-        ]),
+        json_obj!(
+            "name" => text("web_search"),
+            "arguments" => json_obj!(
+                "objective" => text(query),
+                "search_queries" => JsonValue::Array(vec![text(query)])
+            )
+        ),
     );
     Ok(session
         .post(&call, Some(1))

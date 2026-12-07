@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use jscompat::{JsObject, JsonValue};
+use jscompat::JsonValue;
 use main_core::packages::ai_provider::image_backend::AiImageBackend;
 use main_core::packages::ai_provider::jsval::js_string_checked;
 use main_core::packages::ai_provider::media_protocols::{
@@ -16,12 +16,13 @@ use main_core::slides::ai_ipc::MediaToolOptions;
 use shell_contract::runtime::CancelToken;
 use shell_ipc_a::app_ai_image::CodexImage;
 
-use super::super::{load_normalized_settings, run_subscription_task, tool_routing_state};
-use super::{
-    acquire_headless_turn, context, failure, field, provider_config, provider_failure, refs,
-    task_failure, text,
+use super::super::{
+    load_normalized_settings, run_subscription_task, tool_call_context, tool_routing_state,
 };
-use crate::host::net::now_ms;
+use super::{
+    acquire_headless_turn, failure, provider_config, provider_failure, refs, task_failure,
+};
+use crate::host::net::{bool_prop, json_obj, now_ms, obj_prop, str_prop};
 
 const MODEL_NOTE: &str = "The `model` option is no longer supported and was ignored: special-purpose image models (background removal, upscaling, outpainting, text removal) are gone, and the image was generated with the configured image backend.";
 const CODEX_NO_REFERENCES: &str = "Reference images are not supported when images are generated through the Codex subscription. Call again without referenceImageUrls, or select an image provider key under Settings > AI > Advanced to edit images.";
@@ -41,12 +42,10 @@ fn answer(op: &JsonValue, image: CodexImage) -> JsonValue {
             }
         }
     };
-    let mut result = JsObject::new();
-    result.set("url", JsonValue::String(url));
-    if field(op, "model").is_some_and(JsonValue::truthy) {
-        result.set("note", JsonValue::String(MODEL_NOTE.into()));
-    }
-    JsonValue::Object(result)
+    json_obj!(
+        "url" => JsonValue::String(url)
+        ; ? "note" => obj_prop(op, "model").is_some_and(JsonValue::truthy).then(|| JsonValue::String(MODEL_NOTE.into()))
+    )
 }
 
 pub(crate) fn generate_image(
@@ -55,7 +54,7 @@ pub(crate) fn generate_image(
     options: &MediaToolOptions,
     cancel: &CancelToken,
 ) -> Result<JsonValue, JsonValue> {
-    let prompt = match field(op, "prompt") {
+    let prompt = match obj_prop(op, "prompt") {
         None | Some(JsonValue::Null) => String::new(),
         Some(value) => js_string_checked(value).map_err(|error| JsonValue::String(error.0))?,
     };
@@ -64,7 +63,7 @@ pub(crate) fn generate_image(
         return Ok(failure("prompt must not be empty", None));
     }
     let settings = load_normalized_settings(settings_path);
-    let context = context(&options.context);
+    let context = tool_call_context(&options.context);
     let routing = tool_routing_state();
     let route = resolve_image_route(&routing, &settings, &context);
     let (provider, config) = match route {
@@ -76,7 +75,7 @@ pub(crate) fn generate_image(
             ));
         }
         AiImageBackend::Codex => {
-            let has_references = match field(op, "referenceImageUrls") {
+            let has_references = match obj_prop(op, "referenceImageUrls") {
                 Some(JsonValue::Array(items)) => !items.is_empty(),
                 Some(JsonValue::String(items)) => !items.is_empty(),
                 _ => false,
@@ -93,12 +92,9 @@ pub(crate) fn generate_image(
             };
             let request = super::super::codex_image::CodexImageRequest {
                 prompt,
-                aspect_ratio: text(field(op, "aspectRatio")).map(str::to_owned),
-                image_size: text(field(op, "imageSize")).map(str::to_owned),
-                transparent: matches!(
-                    field(op, "transparentBackground"),
-                    Some(JsonValue::Bool(true))
-                ),
+                aspect_ratio: str_prop(op, "aspectRatio").map(str::to_owned),
+                image_size: str_prop(op, "imageSize").map(str::to_owned),
+                transparent: bool_prop(op, "transparentBackground"),
             };
             let result = super::super::codex_image::generate(&request, cancel);
             drop(turn);
@@ -108,7 +104,7 @@ pub(crate) fn generate_image(
             });
         }
     };
-    let references = match field(op, "referenceImageUrls") {
+    let references = match obj_prop(op, "referenceImageUrls") {
         None | Some(JsonValue::Null) => Vec::new(),
         Some(JsonValue::Array(items)) => {
             let mut refs = Vec::with_capacity(items.len());
@@ -130,12 +126,9 @@ pub(crate) fn generate_image(
     };
     let input = GenerateImageInput {
         prompt,
-        aspect_ratio: text(field(op, "aspectRatio")).map(str::to_owned),
+        aspect_ratio: str_prop(op, "aspectRatio").map(str::to_owned),
         references: Some(references),
-        transparent: Some(matches!(
-            field(op, "transparentBackground"),
-            Some(JsonValue::Bool(true))
-        )),
+        transparent: Some(bool_prop(op, "transparentBackground")),
     };
     let result = run_subscription_task(
         cancel,
@@ -175,40 +168,20 @@ mod tests {
 
     #[test]
     fn empty_prompt_returns_tool_error_before_provider_selection() {
-        let mut op = JsObject::new();
-        op.set("prompt", JsonValue::String("  \n ".into()));
+        let op = json_obj!("prompt" => JsonValue::String("  \n ".into()));
         let options = MediaToolOptions {
             media_roots: vec![],
             context: JsonValue::Null,
         };
-        let result = generate_image(
-            "",
-            &JsonValue::Object(op),
-            &options,
-            &CancelToken::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            field(&result, "error"),
-            Some(&JsonValue::String("prompt must not be empty".into()))
-        );
+        let result = generate_image("", &op, &options, &CancelToken::default()).unwrap();
+        assert_eq!(str_prop(&result, "error"), Some("prompt must not be empty"));
     }
 
     #[test]
     fn returned_url_preserves_the_ignored_model_note() {
-        let mut op = JsObject::new();
-        op.set("model", JsonValue::String("old-model".into()));
-        let result = answer(
-            &JsonValue::Object(op),
-            CodexImage::Url("https://example.test/image".into()),
-        );
-        assert_eq!(
-            field(&result, "url"),
-            Some(&JsonValue::String("https://example.test/image".into()))
-        );
-        assert_eq!(
-            field(&result, "note"),
-            Some(&JsonValue::String(MODEL_NOTE.into()))
-        );
+        let op = json_obj!("model" => JsonValue::String("old-model".into()));
+        let result = answer(&op, CodexImage::Url("https://example.test/image".into()));
+        assert_eq!(str_prop(&result, "url"), Some("https://example.test/image"));
+        assert_eq!(str_prop(&result, "note"), Some(MODEL_NOTE));
     }
 }

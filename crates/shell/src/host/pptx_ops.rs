@@ -345,36 +345,21 @@ fn run_in_context(ctx: &mut OpContext<'_>, req: &TxnRequest) -> TxnResult {
 
 #[cfg(test)]
 mod tests {
+    use super::registry::test_util::{deck, run, slide0};
+    use super::registry::text;
     use super::*;
 
-    fn deck() -> OpenedPptx {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        pptx_engine::deck::open_pptx(&bytes).unwrap()
-    }
-
     fn op(name: &str) -> IpcValue {
-        IpcValue::Object(vec![
-            ("op".into(), IpcValue::String(name.into())),
-            (
-                "target".into(),
-                IpcValue::Object(vec![("slide".into(), IpcValue::Number(0.0))]),
-            ),
-        ])
+        ipc_obj! { "op" => text(name), "target" => slide0() }
     }
 
     #[test]
     fn atomic_apply_error_restores_deck_and_archive() {
         let mut opened = deck();
-        let before_deck = opened.deck.clone();
-        let before_entries = opened.archive.entries().clone();
-        let result = run_txn(
+        let (before_deck, before_entries) = (opened.deck.clone(), opened.archive.entries().clone());
+        let result = run(
             &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![
-                op("duplicateSlide"),
-                op("deleteSlide"),
-                op("deleteSlide"),
-            ]),
+            vec![op("duplicateSlide"), op("deleteSlide"), op("deleteSlide")],
         );
         assert!(!result.applied);
         assert_eq!(result.failures.unwrap()[0].index, 2);
@@ -412,18 +397,13 @@ mod tests {
         assert_eq!(result.failures.unwrap()[0].index, 0);
         assert_eq!(opened.deck.slides.len(), 2);
     }
-}
-
-#[cfg(test)]
-mod withhold_tests {
-    use super::*;
-    use pptx_engine::notes::{notes_path_for_slide, set_slide_notes};
-    use pptx_engine::redaction_xml::redact_ext_xml;
 
     #[test]
     fn withheld_notes_cannot_be_overwritten() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        use pptx_engine::notes::{notes_path_for_slide, set_slide_notes};
+        use pptx_engine::redaction_xml::redact_ext_xml;
+
+        let mut opened = deck();
         assert!(set_slide_notes(&mut opened, 0, "private").unwrap());
         let slide_path = opened.deck.slides[0].path.as_deref().unwrap();
         let path = notes_path_for_slide(&opened.archive, slide_path)
@@ -441,14 +421,7 @@ mod withhold_tests {
             .archive
             .entries_mut()
             .set(path.clone(), marked.clone().into_bytes());
-        let op = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("setNotes".into())),
-            (
-                "target".into(),
-                IpcValue::Object(vec![("slide".into(), IpcValue::Number(0.0))]),
-            ),
-            ("text".into(), IpcValue::String("replacement".into())),
-        ]);
+        let op = ipc_obj! { "op" => text("setNotes"), "target" => slide0(), "text" => text("replacement") };
         let mut request = TxnRequest::atomic(vec![op]);
         request.withhold = true;
         let result = run_txn(&mut opened, &mut HashMap::new(), &request);

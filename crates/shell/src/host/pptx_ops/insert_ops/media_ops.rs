@@ -9,9 +9,9 @@ use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::super::registry::{
-    OpContext, SlideTarget, decode_media_bytes, ensure_op, field, is_true, nonempty_str, now_ms,
-    num_field, op_name, parse_emu_rect, present, record, resolve_element, resolve_element_id,
-    resolve_media_ext, resolve_slide, slide_elements, str_field, text,
+    OpContext, decode_media_bytes, ensure_op, field, is_finite_field, is_true, nonempty_str,
+    now_ms, num_field, op_in, op_name, opt_field, parse_emu_rect, record, resolve_element,
+    resolve_element_id, resolve_media_ext, resolve_slide, str_field, text,
 };
 
 fn poster(op: &IpcValue) -> Result<Option<MediaBytes>, String> {
@@ -26,21 +26,14 @@ fn poster(op: &IpcValue) -> Result<Option<MediaBytes>, String> {
     let data = field(p, "bytes");
     let extension = resolve_media_ext(data, field(p, "ext"), true);
     let data = decode_media_bytes(data, "addMedia", "poster.bytes")?;
-    let ext = extension
-        .ok_or_else(|| "op \"addMedia\" needs \"poster.ext\" when a poster is given.".to_owned())?;
+    let ext = extension.ok_or("op \"addMedia\" needs \"poster.ext\" when a poster is given.")?;
     Ok(Some(MediaBytes { bytes: data, ext }))
 }
 
 fn known(name: &str) -> bool {
-    matches!(
+    op_in(
         name,
-        "addPicture"
-            | "replacePicture"
-            | "addMedia"
-            | "addNarration"
-            | "clearNarration"
-            | "addModel3d"
-            | "setModel3dView"
+        "addPicture replacePicture addMedia addNarration clearNarration addModel3d setModel3dView",
     )
 }
 
@@ -57,7 +50,7 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
     if matches!(name, "replacePicture" | "setModel3dView") {
         let (target, index) = resolve_element(ctx, op, false)?;
         if name == "setModel3dView" {
-            let el = &slide_elements(ctx.slide(&target))[index];
+            let el = ctx.element(&target, index);
             ensure_op!(
                 matches!(el, SlideElement::Picture(p) if p.model3d.is_some()),
                 "op \"setModel3dView\": element \"{}\" is not a 3D model.",
@@ -65,11 +58,11 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
             );
             for axis in ["ax", "ay", "az"] {
                 ensure_op!(
-                    num_field(op, axis).is_some_and(f64::is_finite),
+                    is_finite_field(op, axis),
                     "op \"setModel3dView\": \"{axis}\" must be a finite number."
                 );
             }
-            if let Some(p) = field(op, "poster").filter(|v| present(Some(v))) {
+            if let Some(p) = opt_field(op, "poster") {
                 decode_media_bytes(Some(p), name, "poster")?;
                 ensure_op!(
                     nonempty_str(op, "posterExt").is_some(),
@@ -105,7 +98,7 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
         poster(op)?;
     }
     ensure_op!(
-        name != "addNarration" || num_field(op, "durationMs").is_some_and(f64::is_finite),
+        name != "addNarration" || is_finite_field(op, "durationMs"),
         "op \"addNarration\": \"durationMs\" must be a finite number."
     );
     Ok(())
@@ -126,15 +119,14 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
         } else {
             (resolve_slide(ctx, op, false)?, String::new())
         };
-        let SlideTarget::Slide(index) = target else { unreachable!() };
+        let index = target.index();
         if name == "clearNarration" {
             narration::clear_narration(ctx.opened, index)?;
             return Ok(result);
         }
         let uuid = jscompat::random_uuid();
         if name == "setModel3dView" {
-            let poster = field(op, "poster")
-                .filter(|v| present(Some(v)))
+            let poster = opt_field(op, "poster")
                 .map(|v| {
                     Ok::<_, String>(MediaBytes {
                         bytes: decode_media_bytes(Some(v), name, "poster")?,
@@ -184,23 +176,19 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
             "addMedia" => {
                 let opts = NewMediaOptions {
                     kind: if str_field(op, "kind") == Some("video") { NewMediaKind::Video } else { NewMediaKind::Audio },
-                    bytes: data,
-                    ext: extension,
-                    poster: poster(op)?,
-                    offset: parse_emu_rect(op, "offset", false)?,
-                    name: label,
+                    bytes: data, ext: extension, poster: poster(op)?,
+                    offset: parse_emu_rect(op, "offset", false)?, name: label,
                 };
                 Some(media_insert::add_media(ctx.opened, index, &opts, &uuid)?
-                    .ok_or_else(|| "op \"addMedia\": the media could not be embedded.".to_owned())?)
+                    .ok_or("op \"addMedia\": the media could not be embedded.")?)
             }
             "addNarration" => {
                 let audio = NarrationAudio {
-                    bytes: data,
-                    ext: extension,
+                    bytes: data, ext: extension,
                     duration_ms: JsNum(num_field(op, "durationMs").unwrap_or_default()),
                 };
                 let id = narration::add_narration(ctx.opened, index, &audio, &uuid)?
-                    .ok_or_else(|| "op \"addNarration\": the narration could not be embedded.".to_owned())?;
+                    .ok_or("op \"addNarration\": the narration could not be embedded.")?;
                 narration::set_show_narration(ctx.opened)?;
                 Some(id)
             }
@@ -210,15 +198,11 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     .map(super::ipc_de::decode)
                     .transpose()?;
                 let opts = NewModel3dOptions {
-                    bytes: data,
-                    ext: extension,
-                    poster: model_poster,
-                    offset: parse_emu_rect(op, "offset", false)?,
-                    name: label,
-                    rot: None,
+                    bytes: data, ext: extension, poster: model_poster,
+                    offset: parse_emu_rect(op, "offset", false)?, name: label, rot: None,
                 };
                 Some(media_insert::add_model3d(ctx.opened, index, &opts, &uuid)?
-                    .ok_or_else(|| "op \"addModel3d\": the model could not be embedded.".to_owned())?)
+                    .ok_or("op \"addModel3d\": the model could not be embedded.")?)
             }
             _ => unreachable!(),
         };
@@ -230,6 +214,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
 #[cfg(test)]
 mod tests {
     use super::super::super::registry::ipc_obj;
+    use super::super::super::registry::test_util::{deck, rect_v, slide0};
     use super::*;
 
     #[test]
@@ -256,21 +241,22 @@ mod tests {
 
     #[test]
     fn image_data_url_lands_and_unsupported_image_reports_format() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        let mut opened = deck();
         let mut ctx = OpContext::new(&mut opened);
         let input = ipc_obj! {
-            "op" => text("addPicture"),
-            "target" => ipc_obj! { "slide" => IpcValue::Number(0.0) },
-            "offset" => ipc_obj! {
-                "x" => IpcValue::Number(0.0), "y" => IpcValue::Number(0.0),
-                "cx" => IpcValue::Number(100.0), "cy" => IpcValue::Number(100.0),
-            },
-            "bytes" => text("data:image/png;base64,aGk="),
+            "op" => text("addPicture"), "target" => slide0(),
+            "offset" => rect_v(0.0, 0.0, 100.0, 100.0), "bytes" => text("data:image/png;base64,aGk="),
         };
         validate(&input, &mut ctx).unwrap().unwrap();
-        let record = apply(&input, &mut ctx).unwrap().unwrap();
-        assert_eq!(record.created.unwrap().len(), 1);
+        assert_eq!(
+            apply(&input, &mut ctx)
+                .unwrap()
+                .unwrap()
+                .created
+                .unwrap()
+                .len(),
+            1
+        );
         let mut unsupported = input.clone();
         if let IpcValue::Object(fields) = &mut unsupported {
             fields.push(("ext".into(), text("svg")));

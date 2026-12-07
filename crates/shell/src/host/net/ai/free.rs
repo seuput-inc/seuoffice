@@ -50,11 +50,7 @@ impl FreeAi {
 
 impl FreeAiHost for FreeAi {
     fn read_settings(&self) -> JsonValue {
-        self.settings.stored().unwrap_or_else(|error| {
-            // `storedAiSettings()` threw: the free connection cannot be changed either
-            eprintln!("shell: reading the AI settings: {error}");
-            JsonValue::Object(jscompat::JsObject::new())
-        })
+        self.settings.stored_or_empty()
     }
 
     fn write_settings(&self, settings: &JsonValue) -> bool {

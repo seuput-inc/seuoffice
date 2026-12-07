@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use jscompat::{JsObject, JsonValue, json_parse};
+use jscompat::{JsonValue, json_parse};
 use main_core::packages::ai_provider::ai_settings_guard::{GuardHost, sanitize_ai_settings};
 use main_core::packages::ai_provider::key_model_refresh::{
     KeyModelRefresher, KeyModelRefresherDeps, SettingsUpdate, create_key_model_refresher,
@@ -25,7 +25,7 @@ use shell_contract::ipc::Target;
 use shell_ipc_a::runtime::Driver;
 
 use super::codec;
-use crate::host::net::provided_first;
+use crate::host::net::{empty_obj, provided_first};
 
 /// What `sanitizeAiSettings` checks a path against: the home folder and the files on disk
 struct FsGuard(String);
@@ -59,7 +59,7 @@ impl SettingsFile {
         std::fs::read(&self.path)
             .ok()
             .and_then(|bytes| json_parse(&String::from_utf8_lossy(&bytes)).ok())
-            .unwrap_or_else(|| JsonValue::Object(JsObject::new()))
+            .unwrap_or_else(empty_obj)
     }
 
     /// `writeAiSettingsFile(settings)`; the shell has no headless export
@@ -85,6 +85,13 @@ impl SettingsFile {
             None => raw,
         };
         Ok(normalize_ai_settings(codec(), Some(&raw), None))
+    }
+
+    pub fn stored_or_empty(&self) -> JsonValue {
+        self.stored().unwrap_or_else(|error| {
+            eprintln!("shell: reading the AI settings: {error}");
+            empty_obj()
+        })
     }
 
     /// `writeRendererAiSettings(settings)`: persist what a renderer sent,

@@ -69,8 +69,7 @@ pub(super) fn install(hosts: &mut Hosts, _cx: &HostContext) {
         home: hosts.get::<HomeFilesHost>().cloned().expect("W home files"),
     });
     hosts.insert(shell);
-    let client: DriveClientHost = Arc::new(ShellDriveClient::new());
-    hosts.insert(client);
+    hosts.insert(Arc::new(ShellDriveClient::new()) as DriveClientHost);
     hosts.insert(shell_ipc_a::drive::factory());
 }
 
@@ -281,43 +280,35 @@ fn rig(services: &Services, shared: &Arc<Shared>) -> Option<Rc<Rig>> {
     let driver = Driver::new(services, net);
     let browser = BrowserSlot::default();
 
-    {
+    fn register_vault(
+        driver: &Driver,
+        services: &Services,
+        vault: &Arc<DriveVault>,
+        name: &'static str,
+        work: fn(Arc<DriveVault>, JsonValue) -> Option<JsonValue>,
+    ) {
         let (vault, services) = (vault.clone(), services.clone());
-        driver.on_call("vault.load", move |_, reply| {
-            let vault: Arc<DriveVault> = vault.clone();
-            offload(&services, reply, move || {
-                Some(vault.load().map_or(JsonValue::Null, JsonValue::String))
-            });
+        driver.on_call(name, move |args, reply| {
+            let vault = vault.clone();
+            offload(&services, reply, move || work(vault, args));
         });
     }
-    {
-        let (vault, services) = (vault.clone(), services.clone());
-        driver.on_call("vault.save", move |args, reply| {
-            let token = first_string_arg(&args);
-            let vault: Arc<DriveVault> = vault.clone();
-            offload(&services, reply, move || {
-                Some(JsonValue::Bool(
-                    token.is_some_and(|token| vault.save(&token)),
-                ))
-            });
-        });
-    }
-    {
-        let (vault, services) = (vault, services.clone());
-        driver.on_call("vault.clear", move |_, reply| {
-            let vault: Arc<DriveVault> = vault.clone();
-            offload(&services, reply, move || {
-                vault.clear();
-                None
-            });
-        });
-    }
+    register_vault(&driver, services, &vault, "vault.load", |v, _| {
+        Some(v.load().map_or(JsonValue::Null, JsonValue::String))
+    });
+    register_vault(&driver, services, &vault, "vault.save", |v, args| {
+        Some(JsonValue::Bool(
+            first_string_arg(&args).is_some_and(|t| v.save(&t)),
+        ))
+    });
+    register_vault(&driver, services, &vault, "vault.clear", |v, _| {
+        v.clear();
+        None
+    });
     {
         let browser = browser.clone();
         driver.on_call("openBrowser", move |args, reply| {
-            let address = first_string_arg(&args);
-            let open = browser.borrow().clone();
-            match (open, address) {
+            match (browser.borrow().clone(), first_string_arg(&args)) {
                 (Some(open), Some(address)) => reply.value(JsonValue::Bool(open(&address))),
                 _ => reply.fail(JsError::error("no browser round is waiting")),
             }
@@ -346,14 +337,20 @@ fn rig(services: &Services, shared: &Arc<Shared>) -> Option<Rc<Rig>> {
 
 /// `DriveError` of a failed call: a rejected promise is a network failure
 fn error_of(failure: DriveFailure) -> DriveError {
-    match failure.kind() {
-        Some(DriveErrorKind::NotConnected) => DriveError::NotConnected,
-        Some(DriveErrorKind::NotFound) => DriveError::NotFound,
-        Some(DriveErrorKind::Forbidden) => DriveError::Forbidden,
-        Some(DriveErrorKind::TooLarge) => DriveError::TooLarge,
-        Some(DriveErrorKind::RateLimit) => DriveError::RateLimit,
-        Some(DriveErrorKind::Network) | None => DriveError::Network,
+    macro_rules! map_err {
+        ($v:expr, $($k:ident),* $(,)?) => {
+            match $v { $(Some(DriveErrorKind::$k) => DriveError::$k,)* None => DriveError::Network }
+        };
     }
+    map_err!(
+        failure.kind(),
+        NotConnected,
+        NotFound,
+        Forbidden,
+        TooLarge,
+        RateLimit,
+        Network
+    )
 }
 
 fn file_of(file: api::DriveFile) -> DriveFile {
@@ -374,14 +371,15 @@ fn file_of(file: api::DriveFile) -> DriveFile {
 }
 
 fn sign_in_failure(failure: ConnectFailure) -> SignInFailure {
-    match failure {
-        ConnectFailure::Google(GoogleSignInFailure::Cancelled) => SignInFailure::Cancelled,
-        ConnectFailure::Google(GoogleSignInFailure::Timeout) => SignInFailure::Timeout,
-        ConnectFailure::Google(GoogleSignInFailure::Denied) => SignInFailure::Denied,
-        ConnectFailure::Google(GoogleSignInFailure::Scope) => SignInFailure::Scope,
-        ConnectFailure::Google(GoogleSignInFailure::Network) => SignInFailure::Network,
-        ConnectFailure::Unavailable => SignInFailure::Unavailable,
+    macro_rules! map_fail {
+        ($v:expr, $($k:ident),* $(,)?) => {
+            match $v {
+                $(ConnectFailure::Google(GoogleSignInFailure::$k) => SignInFailure::$k,)*
+                ConnectFailure::Unavailable => SignInFailure::Unavailable,
+            }
+        };
     }
+    map_fail!(failure, Cancelled, Timeout, Denied, Scope, Network)
 }
 
 fn pages_of(round: &BrowserRound) -> SignInPages {
@@ -487,9 +485,9 @@ impl DriveClient for ShellDriveClient {
     }
 
     fn load(&self) {
-        self.run_conn(|connection, rt| {
+        self.run_conn(|c, rt| {
             Box::pin(async move {
-                connection.load(&rt).await;
+                c.load(&rt).await;
             })
         });
     }
@@ -499,28 +497,27 @@ impl DriveClient for ShellDriveClient {
     }
 
     fn connect(&self, round: &BrowserRound) -> Result<(), SignInFailure> {
-        self.browser_round(round, |conn, rt, pages| {
-            Box::pin(async move { conn.connect(&rt, &pages).await })
+        self.browser_round(round, |c, rt, p| {
+            Box::pin(async move { c.connect(&rt, &p).await })
         })
     }
 
     fn pick(&self, round: &BrowserRound, multiple: bool) -> Result<Vec<String>, SignInFailure> {
-        self.browser_round(round, move |conn, rt, pages| {
-            Box::pin(async move { conn.pick(&rt, &pages, multiple).await })
+        self.browser_round(round, move |c, rt, p| {
+            Box::pin(async move { c.pick(&rt, &p, multiple).await })
         })
     }
 
     fn cancel_connect(&self) {
         post_core(|_, _| {
-            let connection = RIG.with(|slot| slot.borrow().as_ref().map(|r| r.connection.clone()));
-            if let Some(connection) = connection {
-                connection.cancel_connect();
+            if let Some(c) = RIG.with(|slot| slot.borrow().as_ref().map(|r| r.connection.clone())) {
+                c.cancel_connect();
             }
         });
     }
 
     fn disconnect(&self) {
-        self.run_conn(|connection, rt| Box::pin(async move { connection.disconnect(&rt).await }));
+        self.run_conn(|c, rt| Box::pin(async move { c.disconnect(&rt).await }));
     }
 
     fn list(
@@ -537,9 +534,9 @@ impl DriveClient for ShellDriveClient {
             page_token: page_token.map(str::to_owned),
             page_size: page_size.map(f64::from),
         };
-        self.api(move |connection, rt| {
+        self.api(move |c, rt| {
             Box::pin(async move {
-                let list = connection.api.list(&rt, &listing, &options, None).await?;
+                let list = c.api.list(&rt, &listing, &options, None).await?;
                 Ok(ListPage {
                     files: list.files.into_iter().map(file_of).collect(),
                     next_page_token: list.next_page_token,
@@ -550,32 +547,22 @@ impl DriveClient for ShellDriveClient {
 
     fn file(&self, id: &str) -> DriveResult<DriveFile> {
         let id = id.to_owned();
-        self.api(move |connection, rt| {
-            Box::pin(async move { connection.api.file(&rt, &id, None).await.map(file_of) })
+        self.api(move |c, rt| {
+            Box::pin(async move { c.api.file(&rt, &id, None).await.map(file_of) })
         })
     }
 
     fn download(&self, id: &str, max_bytes: usize) -> DriveResult<Vec<u8>> {
         let id = id.to_owned();
-        self.api(move |connection, rt| {
-            Box::pin(async move {
-                connection
-                    .api
-                    .download(&rt, &id, max_bytes as f64, None)
-                    .await
-            })
+        self.api(move |c, rt| {
+            Box::pin(async move { c.api.download(&rt, &id, max_bytes as f64, None).await })
         })
     }
 
     fn export(&self, id: &str, mime: &str, max_bytes: usize) -> DriveResult<Vec<u8>> {
         let (id, mime) = (id.to_owned(), mime.to_owned());
-        self.api(move |connection, rt| {
-            Box::pin(async move {
-                connection
-                    .api
-                    .export(&rt, &id, &mime, max_bytes as f64, None)
-                    .await
-            })
+        self.api(move |c, rt| {
+            Box::pin(async move { c.api.export(&rt, &id, &mime, max_bytes as f64, None).await })
         })
     }
 
@@ -588,10 +575,9 @@ impl DriveClient for ShellDriveClient {
             },
         };
         let (bytes, mime) = (bytes.to_vec(), mime.to_owned());
-        self.api(move |connection, rt| {
+        self.api(move |c, rt| {
             Box::pin(async move {
-                connection
-                    .api
+                c.api
                     .upload(&rt, &target, &bytes, &mime, None)
                     .await
                     .map(file_of)
@@ -614,15 +600,12 @@ impl DriveClient for ShellDriveClient {
     fn is_google_native(&self, mime_type: &str) -> bool {
         formats::is_google_native(mime_type)
     }
-
-    fn local_file_name(&self, drive_name: &str, extension: &str) -> String {
-        formats::local_file_name(drive_name, extension)
+    fn local_file_name(&self, drive_name: &str, ext: &str) -> String {
+        formats::local_file_name(drive_name, ext)
     }
-
-    fn office_copy_name(&self, drive_name: &str, extension: &str) -> String {
-        formats::office_copy_name(drive_name, extension)
+    fn office_copy_name(&self, drive_name: &str, ext: &str) -> String {
+        formats::office_copy_name(drive_name, ext)
     }
-
     fn upload_mime(&self, name: &str) -> String {
         formats::upload_mime(name)
     }

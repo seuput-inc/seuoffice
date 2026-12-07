@@ -28,30 +28,40 @@ fn group(s: String) -> String {
         format!("({s})")
     }
 }
+fn pr_attr<'a>(nodes: &'a [Node], n: &Node, pr: &str, tag: &str) -> Option<&'a str> {
+    attr(child(nodes, n, pr).and_then(|p| child(nodes, p, tag)))
+}
+
+fn join_tag(nodes: &[Node], n: &Node, tag: &str, sep: &str) -> String {
+    n.children
+        .iter()
+        .map(|i| &nodes[*i])
+        .filter(|c| c.name == tag)
+        .map(|c| linear(nodes, c))
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
 fn linear(nodes: &[Node], n: &Node) -> String {
     let part = |name| {
         child(nodes, n, name)
             .map(|c| linear(nodes, c))
             .unwrap_or_default()
     };
-    let all = || {
-        n.children
-            .iter()
-            .map(|i| linear(nodes, &nodes[*i]))
-            .collect::<String>()
-    };
+    const PR_TAGS: &str = "m:rPr m:ctrlPr m:fPr m:sSupPr m:sSubPr m:sSubSupPr m:radPr m:dPr \
+        m:naryPr m:accPr m:barPr m:mPr m:funcPr m:limLowPr m:limUppPr m:boxPr m:borderBoxPr \
+        m:groupChrPr m:eqArrPr m:oMathParaPr";
     match n.name.as_str() {
-        "m:t" => n
-            .text
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&"),
-        "m:rPr" | "m:ctrlPr" | "m:fPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:radPr"
-        | "m:dPr" | "m:naryPr" | "m:accPr" | "m:barPr" | "m:mPr" | "m:funcPr" | "m:limLowPr"
-        | "m:limUppPr" | "m:boxPr" | "m:borderBoxPr" | "m:groupChrPr" | "m:eqArrPr"
-        | "m:oMathParaPr" => String::new(),
+        "m:t" => [
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&amp;", "&"),
+        ]
+        .into_iter()
+        .fold(n.text.clone(), |s, (a, b)| s.replace(a, b)),
+        tag if PR_TAGS.split(' ').any(|p| p == tag) => String::new(),
         "m:f" => format!("{}/{}", group(part("m:num")), group(part("m:den"))),
         "m:sSup" => format!("{}^{}", part("m:e"), group(part("m:sup"))),
         "m:sSub" => format!("{}_{}", part("m:e"), group(part("m:sub"))),
@@ -70,71 +80,58 @@ fn linear(nodes: &[Node], n: &Node) -> String {
         "m:rad" => format!("{}√({})", part("m:deg"), part("m:e")),
         "m:d" => {
             let pr = child(nodes, n, "m:dPr");
-            let start = pr
-                .and_then(|p| child(nodes, p, "m:begChr"))
-                .map(|p| attr(Some(p)).unwrap_or(""))
-                .unwrap_or("(");
-            let end = pr
-                .and_then(|p| child(nodes, p, "m:endChr"))
-                .map(|p| attr(Some(p)).unwrap_or(""))
-                .unwrap_or(")");
-            let parts = n
-                .children
-                .iter()
-                .map(|i| &nodes[*i])
-                .filter(|n| n.name == "m:e")
-                .map(|n| linear(nodes, n))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{start}{parts}{end}")
+            let delim = |tag, def| {
+                pr.and_then(|p| child(nodes, p, tag))
+                    .map(|p| attr(Some(p)).unwrap_or(""))
+                    .unwrap_or(def)
+            };
+            format!(
+                "{}{}{}",
+                delim("m:begChr", "("),
+                join_tag(nodes, n, "m:e", ", "),
+                delim("m:endChr", ")")
+            )
         }
         "m:nary" => {
-            let chr = attr(child(nodes, n, "m:naryPr").and_then(|p| child(nodes, p, "m:chr")))
-                .unwrap_or("∫");
-            let sub = part("m:sub");
-            let sup = part("m:sup");
+            let chr = pr_attr(nodes, n, "m:naryPr", "m:chr").unwrap_or("∫");
+            let opt = |tag, pfx| {
+                let s = part(tag);
+                if s.is_empty() {
+                    String::new()
+                } else {
+                    format!("{pfx}{}", group(s))
+                }
+            };
             format!(
                 "{chr}{}{} {}",
-                if sub.is_empty() {
-                    String::new()
-                } else {
-                    format!("_{}", group(sub))
-                },
-                if sup.is_empty() {
-                    String::new()
-                } else {
-                    format!("^{}", group(sup))
-                },
+                opt("m:sub", "_"),
+                opt("m:sup", "^"),
                 part("m:e")
             )
         }
         "m:func" => format!("{} {}", part("m:fName"), part("m:e")),
         "m:limLow" => format!("{}_{}", part("m:e"), group(part("m:lim"))),
         "m:limUpp" => format!("{}^{}", part("m:e"), group(part("m:lim"))),
-        "m:bar" => {
-            let pos = attr(child(nodes, n, "m:barPr").and_then(|p| child(nodes, p, "m:pos")));
-            format!(
-                "{}{}",
-                part("m:e"),
-                if pos == Some("bot") {
-                    '\u{0332}'
-                } else {
-                    '\u{0304}'
-                }
-            )
-        }
+        "m:bar" => format!(
+            "{}{}",
+            part("m:e"),
+            if pr_attr(nodes, n, "m:barPr", "m:pos") == Some("bot") {
+                '\u{0332}'
+            } else {
+                '\u{0304}'
+            }
+        ),
         "m:acc" => format!(
             "{}{}",
             part("m:e"),
-            attr(child(nodes, n, "m:accPr").and_then(|p| child(nodes, p, "m:chr")))
-                .unwrap_or("\u{0304}")
+            pr_attr(nodes, n, "m:accPr", "m:chr").unwrap_or("\u{0304}")
         ),
         "m:m" => format!(
             "[{}]",
             n.children
                 .iter()
                 .map(|i| &nodes[*i])
-                .filter(|n| n.name == "m:mr")
+                .filter(|c| c.name == "m:mr")
                 .map(|r| r
                     .children
                     .iter()
@@ -144,15 +141,12 @@ fn linear(nodes: &[Node], n: &Node) -> String {
                 .collect::<Vec<_>>()
                 .join("; ")
         ),
-        "m:eqArr" => n
+        "m:eqArr" => join_tag(nodes, n, "m:e", "; "),
+        _ => n
             .children
             .iter()
-            .map(|i| &nodes[*i])
-            .filter(|n| n.name == "m:e")
-            .map(|n| linear(nodes, n))
-            .collect::<Vec<_>>()
-            .join("; "),
-        _ => all(),
+            .map(|i| linear(nodes, &nodes[*i]))
+            .collect(),
     }
 }
 

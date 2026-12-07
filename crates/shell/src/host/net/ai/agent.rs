@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jscompat::{JsonValue, json_value_to_serde};
-use main_core::packages::ai_provider::jsval::{as_str, object, prop, text};
+use main_core::packages::ai_provider::jsval::{prop, text};
 use main_core::shell::agent::agent_session_folders::ExecRequest;
 use main_core::shell::agent::agent_sessions::{AgentSessionOptions, AgentSkillBundle};
 use main_core::shell::agent::agent_skills::{AgentSkillListEntry, DeckEntry};
@@ -51,7 +51,10 @@ use super::{UiLang, subscription_statuses};
 use crate::host::HostContext;
 use crate::host::app_mcp::{self, AgentMcpEnv};
 use crate::host::d2::docs_tabs;
-use crate::host::net::{current_theme, on_core_local_cb, on_core_provided, provided_first};
+use crate::host::net::{
+    bool_prop, current_theme, json_obj, on_core_local_cb, on_core_provided, provided_first,
+    str_prop,
+};
 use crate::host::update;
 use crate::paths::ShellPaths;
 
@@ -73,13 +76,13 @@ fn reason(failure: Failure) -> String {
 
 /// A skill of `userSkills.list()` as the card's target needs it
 fn list_entry(skill: &JsonValue) -> AgentSkillListEntry {
-    let word = |key: &str| as_str(prop(skill, key)).unwrap_or_default().to_owned();
+    let word = |key: &str| str_prop(skill, key).unwrap_or_default().to_owned();
     AgentSkillListEntry {
         id: word("id"),
         source: word("source"),
         name: word("name"),
         title: word("title"),
-        owned: matches!(prop(skill, "owned"), Some(JsonValue::Bool(true))),
+        owned: bool_prop(skill, "owned"),
         unreadable: prop(skill, "unreadable").cloned(),
         editors: prop(skill, "editors").cloned(),
     }
@@ -87,20 +90,17 @@ fn list_entry(skill: &JsonValue) -> AgentSkillListEntry {
 
 /// An `AgentEnabledSkill` as the skills service lists it
 fn enabled_json(skill: &AgentEnabledSkill) -> JsonValue {
-    let mut entries = vec![
-        ("id", text(&skill.id)),
-        ("source", text(&skill.source)),
-        ("name", text(&skill.name)),
-        ("title", text(&skill.title)),
-        ("description", text(&skill.description)),
-        ("dir", text(&skill.dir)),
-        ("invoke", text(&skill.invoke)),
-        ("agentOnly", JsonValue::Bool(skill.agent_only)),
-    ];
-    if let Some(plugin) = &skill.plugin {
-        entries.push(("plugin", text(plugin)));
-    }
-    object(entries)
+    json_obj!(
+        "id" => text(&skill.id),
+        "source" => text(&skill.source),
+        "name" => text(&skill.name),
+        "title" => text(&skill.title),
+        "description" => text(&skill.description),
+        "dir" => text(&skill.dir),
+        "invoke" => text(&skill.invoke),
+        "agentOnly" => JsonValue::Bool(skill.agent_only)
+        ; ? "plugin" => skill.plugin.as_deref().map(text)
+    )
 }
 
 /// `process.kill(pid, 0)` did not throw, or threw `EPERM`
@@ -226,10 +226,7 @@ impl AgentServices for Services {
 
     /// `readStoredAiSettings()`
     fn ai_settings(&self) -> JsonValue {
-        self.settings.stored().unwrap_or_else(|error| {
-            eprintln!("shell: reading the AI settings: {error}");
-            JsonValue::Object(jscompat::JsObject::new())
-        })
+        self.settings.stored_or_empty()
     }
 
     /// `[...tabManager.openFilePaths(), ...detachedFilePaths()]`

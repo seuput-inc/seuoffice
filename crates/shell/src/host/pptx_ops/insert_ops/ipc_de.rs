@@ -122,6 +122,7 @@ impl<'de> MapAccess<'de> for Object<'de> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::registry::{ipc_obj, text};
     use super::*;
     #[test]
     fn nonfinite_numbers_follow_binding_spelling() {
@@ -131,34 +132,29 @@ mod tests {
     }
     #[test]
     fn media_poster_preserves_binary() {
-        let value = IpcValue::Object(vec![
-            (
-                "bytes".into(),
-                IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, vec![0, 255]),
-            ),
-            ("ext".into(), IpcValue::String("png".into())),
-        ]);
+        let value = ipc_obj! {
+            "bytes" => IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, vec![0, 255]),
+            "ext" => text("png"),
+        };
         let poster: pptx_engine::media_insert::MediaBytes = decode(&value).unwrap();
         assert_eq!(poster.bytes, vec![0, 255]);
         assert_eq!(poster.ext, "png");
     }
     #[test]
     fn paragraph_input_matches_lenient_engine_binding() {
-        let input = IpcValue::Object(vec![
-            ("runs".into(), IpcValue::Array(vec![])),
-            ("level".into(), IpcValue::String("2".into())),
-            ("omitted".into(), IpcValue::Undefined),
-        ]);
+        let input = ipc_obj! {
+            "runs" => IpcValue::Array(vec![]),
+            "level" => text("2"),
+            "omitted" => IpcValue::Undefined,
+        };
         let actual: pptx_engine::types::Paragraph = decode(&input).unwrap();
         let expected: pptx_engine::types::Paragraph = jscompat::reading_leniently(|| {
             serde_json::from_value(serde_json::json!({"runs": [], "level": "2"}))
         })
         .unwrap();
         assert_eq!(actual, expected);
-        let unknown = IpcValue::Object(vec![
-            ("runs".into(), IpcValue::Array(vec![])),
-            ("extra".into(), IpcValue::Bool(true)),
-        ]);
+        let unknown =
+            ipc_obj! { "runs" => IpcValue::Array(vec![]), "extra" => IpcValue::Bool(true) };
         let engine = jscompat::reading_leniently(|| {
             serde_json::from_value::<pptx_engine::types::Paragraph>(
                 serde_json::json!({"runs": [], "extra": true}),

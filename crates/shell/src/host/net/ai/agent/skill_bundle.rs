@@ -23,7 +23,7 @@ use std::time::UNIX_EPOCH;
 use jscompat::node_path::host;
 use jscompat::{JsObject, JsonValue, json_parse, json_stringify};
 use main_core::packages::ai_provider::agent_session_skills::AGENT_SKILL_PLUGIN_NAME;
-use main_core::packages::ai_provider::jsval::{as_str, object, prop, text};
+use main_core::packages::ai_provider::jsval::text;
 use main_core::packages::ai_provider::user_skill_md::{
     EditorsText, FieldValue, IEUM_TEMPLATE_KEY, IEUM_TITLE_KEY, MAX_USER_SKILL_BYTES,
     MAX_USER_SKILL_FILES, SkillMdInput, USER_SKILL_PRIORITY, is_reserved_user_skill_name,
@@ -38,7 +38,7 @@ use main_core::shell::agent::agent_skills::AgentSkillEntry;
 use sha2::{Digest, Sha256};
 use shell_ipc_a::agent::Fault;
 
-use crate::host::net::lock_mutex;
+use crate::host::net::{json_obj, lock_mutex, str_prop};
 
 const MANIFEST_FILE: &str = ".ieum-skills.json";
 /// The longest name in the copy
@@ -63,11 +63,11 @@ struct Input {
 
 impl Input {
     fn of(skill: &JsonValue) -> Input {
-        let word = |key: &str| as_str(prop(skill, key)).unwrap_or_default().to_owned();
+        let word = |key: &str| str_prop(skill, key).unwrap_or_default().to_owned();
         Input {
             id: word("id"),
             source: word("source"),
-            plugin: as_str(prop(skill, "plugin")).map(str::to_owned),
+            plugin: str_prop(skill, "plugin").map(str::to_owned),
             name: word("name"),
             title: word("title"),
             description: word("description"),
@@ -319,18 +319,16 @@ fn adjust_skill_md(to: &Path, name: &str, invoke: &str) -> std::io::Result<bool>
         .fields
         .get("disable-model-invocation")
         .is_some_and(|value| matches!(value.to_lowercase().as_str(), "true" | "yes" | "on"));
-    let fields = if invoke == "manual" {
-        vec![(
+    let fields = match (invoke == "manual", says_manual) {
+        (true, _) => vec![(
             "disable-model-invocation".to_owned(),
             FieldValue::Bool(true),
-        )]
-    } else if says_manual {
-        vec![(
+        )],
+        (false, true) => vec![(
             "disable-model-invocation".to_owned(),
             FieldValue::Bool(false),
-        )]
-    } else {
-        Vec::new()
+        )],
+        (false, false) => Vec::new(),
     };
     if parsed.name.as_deref() == Some(name) && fields.is_empty() {
         return Ok(true);
@@ -369,9 +367,13 @@ fn read_manifest(path: &Path) -> HashMap<String, Kept> {
         .entries()
         .into_iter()
         .filter_map(|(name, value)| {
-            let signature = as_str(prop(value, "signature"))?.to_owned();
-            let copied = as_str(prop(value, "copied"))?.to_owned();
-            Some((name.to_owned(), Kept { signature, copied }))
+            Some((
+                name.to_owned(),
+                Kept {
+                    signature: str_prop(value, "signature")?.to_owned(),
+                    copied: str_prop(value, "copied")?.to_owned(),
+                },
+            ))
         })
         .collect()
 }
@@ -400,10 +402,9 @@ fn build_now(input: Vec<Input>, bundle_dir: &str) -> std::io::Result<AgentSkillB
     fs::create_dir_all(&skills_dir)?;
     fs::write(
         bundle.join(".claude-plugin").join("plugin.json"),
-        json_stringify(&object(vec![
-            ("name", text(AGENT_SKILL_PLUGIN_NAME)),
-            ("version", text("1.0.0")),
-        ])),
+        json_stringify(
+            &json_obj!("name" => text(AGENT_SKILL_PLUGIN_NAME), "version" => text("1.0.0")),
+        ),
     )?;
     let manifest = read_manifest(&bundle.join(MANIFEST_FILE));
 
@@ -521,10 +522,7 @@ fn build_now(input: Vec<Input>, bundle_dir: &str) -> std::io::Result<AgentSkillB
     for (name, kept) in &next {
         written.set(
             name.clone(),
-            object(vec![
-                ("signature", text(&kept.signature)),
-                ("copied", text(&kept.copied)),
-            ]),
+            json_obj!("signature" => text(&kept.signature), "copied" => text(&kept.copied)),
         );
     }
     fs::write(
@@ -569,15 +567,15 @@ mod tests {
     }
 
     fn enabled(id: &str, source: &str, name: &str, dir: &str, invoke: &str) -> JsonValue {
-        object(vec![
-            ("id", text(id)),
-            ("source", text(source)),
-            ("name", text(name)),
-            ("title", text(name)),
-            ("description", text("d")),
-            ("dir", text(dir)),
-            ("invoke", text(invoke)),
-        ])
+        json_obj!(
+            "id" => text(id),
+            "source" => text(source),
+            "name" => text(name),
+            "title" => text(name),
+            "description" => text("d"),
+            "dir" => text(dir),
+            "invoke" => text(invoke)
+        )
     }
 
     #[test]

@@ -55,38 +55,15 @@ impl NetBody for ResponseBody {
     }
 }
 
-/// What a request that got no answer rejects with: Chromium's name of the
-/// failure, as `net.fetch` throws it
 fn failure(error: &reqwest::Error) -> FetchError {
-    let mut text = error.to_string();
-    let mut refused = false;
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if let Some(io) = current.downcast_ref::<std::io::Error>() {
-            refused |= io.kind() == std::io::ErrorKind::ConnectionRefused;
-        }
-        text = current.to_string();
-        source = current.source();
-    }
-    let name = if refused {
-        "net::ERR_CONNECTION_REFUSED"
-    } else if error.is_timeout() {
-        "net::ERR_TIMED_OUT"
-    } else if text.contains("dns error") || text.contains("failed to lookup address") {
-        "net::ERR_NAME_NOT_RESOLVED"
-    } else if error.is_redirect() {
-        "net::ERR_TOO_MANY_REDIRECTS"
-    } else {
-        "net::ERR_FAILED"
-    };
-    FetchError::type_error(name)
-}
-
-/// Fetch: a null body for HEAD and the null-body statuses
-fn has_body(method: &reqwest::Method, status: u16) -> bool {
-    !(method == reqwest::Method::HEAD
-        || method == reqwest::Method::CONNECT
-        || matches!(status, 101 | 103 | 204 | 205 | 304))
+    let (code, _) = http::node_cause(error);
+    FetchError::type_error(match code {
+        Some("ECONNREFUSED") => "net::ERR_CONNECTION_REFUSED",
+        _ if error.is_timeout() => "net::ERR_TIMED_OUT",
+        Some("ENOTFOUND") => "net::ERR_NAME_NOT_RESOLVED",
+        _ if error.is_redirect() => "net::ERR_TOO_MANY_REDIRECTS",
+        _ => "net::ERR_FAILED",
+    })
 }
 
 impl McpNet for ShellMcpNet {
@@ -137,7 +114,7 @@ impl McpNet for ShellMcpNet {
             headers.append(name.as_str(), &String::from_utf8_lossy(value.as_bytes()));
         }
         let answered = sent.url().to_string();
-        let has_body = has_body(&method, status.as_u16());
+        let has_body = http::has_body(method.as_str(), status.as_u16());
         Ok(NetResponse {
             status: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or("").to_owned(),

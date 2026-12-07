@@ -18,7 +18,7 @@ use jscompat::{
     JsonValue, encode_uri_component, js_regex, json_parse, json_stringify, slice_utf16, trim,
 };
 use main_core::packages::ai_provider::fetch::{AiRedirectRefusal, ai_redirect_refused_error};
-use main_core::packages::ai_provider::jsval::{length16, number, object, prop2, str_trim, text};
+use main_core::packages::ai_provider::jsval::{length16, number, prop2, str_trim, text};
 use main_core::packages::ai_provider::settings_secrets::open_ai_secrets;
 use main_core::packages::ai_search::media_tools::read_ai_settings_file;
 use main_core::packages::electron_utils::remote_image::{BodyError, read_body_capped};
@@ -31,7 +31,7 @@ use shell_contract::runtime::CancelToken;
 use super::codec;
 use super::fetch::{guarded_fetcher_with_cap, guarded_resolver};
 use super::html_text::html_to_text;
-use crate::host::net::lock_mutex;
+use crate::host::net::{json_obj, lock_mutex};
 
 /// The part of one page the model gets in one call; the rest is read with offset
 const PAGE_CHARS: usize = 50_000;
@@ -78,15 +78,12 @@ fn failure(code: &'static str, error: impl Into<String>) -> Failure {
 
 impl Failure {
     fn json(self) -> JsonValue {
-        let mut fields = vec![
-            ("ok", JsonValue::Bool(false)),
-            ("error", text(self.error)),
-            ("errorCode", text(self.code)),
-        ];
-        if let Some(status) = self.status {
-            fields.push(("status", number(f64::from(status))));
-        }
-        object(fields)
+        json_obj!(
+            "ok" => JsonValue::Bool(false),
+            "error" => text(self.error),
+            "errorCode" => text(self.code)
+            ; ? "status" => self.status.map(|s| number(f64::from(s)))
+        )
     }
 }
 
@@ -261,21 +258,20 @@ fn slice_page(page: &Page, offset: f64) -> JsonValue {
     let slice = String::from_utf16_lossy(&page.units[from..to]);
     let end = offset + (to - from) as f64;
     let truncated = end < total as f64;
-    let mut fields = vec![
-        ("ok", JsonValue::Bool(true)),
-        ("url", text(&page.final_url)),
-    ];
+    let mut out = jscompat::JsObject::new();
+    out.set("ok", JsonValue::Bool(true));
+    out.set("url", text(&page.final_url));
     if let Some(title) = &page.title {
-        fields.push(("title", text(title)));
+        out.set("title", text(title));
     }
-    fields.push(("text", text(slice)));
-    fields.push(("offset", number(offset)));
-    fields.push(("totalChars", number(total as f64)));
-    fields.push(("truncated", JsonValue::Bool(truncated)));
+    out.set("text", text(slice));
+    out.set("offset", number(offset));
+    out.set("totalChars", number(total as f64));
+    out.set("truncated", JsonValue::Bool(truncated));
     if truncated {
-        fields.push(("nextOffset", number(end)));
+        out.set("nextOffset", number(end));
     }
-    object(fields)
+    JsonValue::Object(out)
 }
 
 // ── what the request is ─────────────────────────────────────────────
@@ -465,14 +461,10 @@ fn key_in_address(name: &str) -> bool {
 
 /// `UNKEYED_HEADERS`: the request headers that say nothing about who is asking
 fn unkeyed_header(name: &str) -> bool {
-    [
-        "accept",
-        "accept-encoding",
-        "accept-language",
-        "range",
-        "user-agent",
-    ]
-    .contains(&name.to_lowercase().as_str())
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept" | "accept-encoding" | "accept-language" | "range" | "user-agent"
+    )
 }
 
 /// `siteOf(url)`: scheme and host of an address, for an error text
@@ -557,22 +549,22 @@ fn keyed_download<'s>(
 /// Content types read as page text; anything else is a download
 fn is_readable_type(mime: &str) -> bool {
     mime.starts_with("text/")
-        || mime == "application/json"
         || mime.ends_with("+json")
-        || mime == "application/xml"
-        || mime == "application/xhtml+xml"
-        || mime == "application/vnd.github.raw"
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/vnd.github.raw"
+        )
 }
 
 fn bom_encoding(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        Some("utf-8")
-    } else if bytes.starts_with(&[0xff, 0xfe]) {
-        Some("utf-16le")
-    } else if bytes.starts_with(&[0xfe, 0xff]) {
-        Some("utf-16be")
-    } else {
-        None
+    match bytes {
+        [0xef, 0xbb, 0xbf, ..] => Some("utf-8"),
+        [0xff, 0xfe, ..] => Some("utf-16le"),
+        [0xfe, 0xff, ..] => Some("utf-16be"),
+        _ => None,
     }
 }
 
@@ -803,9 +795,13 @@ mod tests {
         (url.to_owned(), None, text.encode_utf16().collect())
     }
 
+    fn url(s: &str) -> reqwest::Url {
+        reqwest::Url::parse(s).unwrap()
+    }
+
     #[test]
     fn github_blob_is_rewritten_by_token() {
-        let blob = reqwest::Url::parse("https://github.com/o/r/blob/main/dir/a.md").unwrap();
+        let blob = url("https://github.com/o/r/blob/main/dir/a.md");
         assert_eq!(
             github_request(&blob, "").url,
             "https://raw.githubusercontent.com/o/r/main/dir/a.md"
@@ -816,31 +812,24 @@ mod tests {
             "https://api.github.com/repos/o/r/contents/dir/a.md?ref=main"
         );
         assert!(keyed.blob_api && keyed.token_for_api);
-        let other = reqwest::Url::parse("https://example.com/o/r/blob/main/a").unwrap();
-        assert!(!github_request(&other, "t").token_for_api);
-        let api = reqwest::Url::parse("https://api.github.com/repos/o/r/contents/a").unwrap();
-        let direct = github_request(&api, "t");
+        assert!(!github_request(&url("https://example.com/o/r/blob/main/a"), "t").token_for_api);
+        let direct = github_request(&url("https://api.github.com/repos/o/r/contents/a"), "t");
         assert!(direct.token_for_api && !direct.blob_api);
     }
 
     #[test]
     fn token_headers_follow_the_request_kind() {
-        let blob = Request {
+        let req = |blob_api, token_for_api| Request {
             url: String::new(),
-            blob_api: true,
-            token_for_api: true,
+            blob_api,
+            token_for_api,
         };
-        let names: Vec<String> = request_headers(&blob, "t")
+        let names: Vec<String> = request_headers(&req(true, true), "t")
             .into_iter()
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, ["User-Agent", "Accept", "Authorization"]);
-        let plain = Request {
-            url: String::new(),
-            blob_api: false,
-            token_for_api: false,
-        };
-        assert_eq!(request_headers(&plain, "t").len(), 1);
+        assert_eq!(request_headers(&req(false, false), "t").len(), 1);
     }
 
     #[test]

@@ -2,35 +2,18 @@ use pptx_engine::deck::{ElementFontPatch, ParagraphFormatPatch};
 use shell_contract::IpcValue;
 
 use super::super::registry::{
-    bool_field, ensure_op, field, finite_num, is_hex_digits, nonnull, num, num_field,
-    parse_text_align, present, str_field, string,
+    bool_field, check_hex, ensure_op, field, finite_num, is_obj_or_arr, nonnull, num, num_field,
+    parse_text_align, present, str_field, str_owned,
 };
 
 fn hex(value: Option<&IpcValue>, op: &str, name: &str) -> Result<(), String> {
-    if value
-        .and_then(string)
-        .is_some_and(|s| is_hex_digits(s.trim(), true))
-    {
-        return Ok(());
-    }
-    let got = match value {
-        Some(IpcValue::String(s)) => serde_json::to_string(s).unwrap_or_default(),
-        Some(IpcValue::Number(n)) if n.is_finite() => jscompat::number_to_string(*n),
-        Some(IpcValue::Bool(b)) => b.to_string(),
-        Some(IpcValue::Null | IpcValue::Number(_)) => "null".into(),
-        None | Some(IpcValue::Undefined) => "undefined".into(),
-        Some(IpcValue::Array(_)) => "[]".into(),
-        _ => "{}".into(),
-    };
-    Err(format!(
-        "op \"{op}\": \"{name}\" must be a hex color \"#RRGGBB\" (or \"#RRGGBBAA\"), got {got}."
-    ))
+    check_hex(value, op, name, Some(("{}", "[]"))).map(|_| ())
 }
 
 pub(super) fn validate_font(op: &IpcValue) -> Result<(), String> {
-    let Some(font @ (IpcValue::Object(_) | IpcValue::Array(_))) = field(op, "font") else {
-        return Err("op \"setFont\" needs \"font\": an ElementFontPatch object.".into());
-    };
+    let font = field(op, "font")
+        .filter(|v| is_obj_or_arr(Some(v)))
+        .ok_or("op \"setFont\" needs \"font\": an ElementFontPatch object.")?;
     if present(field(font, "color")) {
         hex(field(font, "color"), "setFont", "font.color")?;
     }
@@ -71,19 +54,17 @@ pub(super) fn validate_font(op: &IpcValue) -> Result<(), String> {
 }
 
 pub(super) fn font_patch(font: &IpcValue) -> ElementFontPatch {
-    let nullable_string =
-        |v: Option<&IpcValue>| present(v).then(|| v.and_then(string).map(str::to_owned));
-    let nullable_number = |v: Option<&IpcValue>| present(v).then(|| num(v));
     ElementFontPatch {
-        font_family: str_field(font, "fontFamily").map(str::to_owned),
+        font_family: str_owned(font, "fontFamily"),
         font_size_pt: num_field(font, "fontSizePt"),
         strike: bool_field(font, "strike"),
         bold: bool_field(font, "bold"),
         italic: bool_field(font, "italic"),
         underline: bool_field(font, "underline"),
-        color: str_field(font, "color").map(str::to_owned),
-        highlight: nullable_string(field(font, "highlight")),
-        letter_spacing_pt: nullable_number(field(font, "letterSpacingPt")),
+        color: str_owned(font, "color"),
+        highlight: present(field(font, "highlight")).then(|| str_owned(font, "highlight")),
+        letter_spacing_pt: present(field(font, "letterSpacingPt"))
+            .then(|| num(field(font, "letterSpacingPt"))),
     }
 }
 
@@ -120,11 +101,9 @@ pub(super) fn font_step(step: &IpcValue, value: Option<f64>) -> f64 {
 }
 
 pub(super) fn validate_format(op: &IpcValue) -> Result<(), String> {
-    let Some(fmt @ (IpcValue::Object(_) | IpcValue::Array(_))) = field(op, "format") else {
-        return Err(
-            "op \"setParagraphFormat\" needs \"format\": a ParagraphFormatPatch object.".into(),
-        );
-    };
+    let fmt = field(op, "format")
+        .filter(|v| is_obj_or_arr(Some(v)))
+        .ok_or("op \"setParagraphFormat\" needs \"format\": a ParagraphFormatPatch object.")?;
     for (key, min, max) in [
         ("lineSpacingPct", 0., 13200.),
         ("spaceBeforePt", 0., 1584.),
@@ -181,17 +160,16 @@ pub(super) fn validate_format(op: &IpcValue) -> Result<(), String> {
 }
 
 pub(super) fn paragraph_patch(fmt: &IpcValue) -> ParagraphFormatPatch {
-    let s = |key| str_field(fmt, key).map(str::to_owned);
     ParagraphFormatPatch {
-        bullet: s("bullet"),
-        num_type: s("numType"),
+        bullet: str_owned(fmt, "bullet"),
+        num_type: str_owned(fmt, "numType"),
         start_at: num_field(fmt, "startAt"),
         bullet_blip: None,
-        bullet_char: s("bulletChar"),
-        bullet_font: s("bulletFont"),
+        bullet_char: str_owned(fmt, "bulletChar"),
+        bullet_font: str_owned(fmt, "bulletFont"),
         bullet_hang_emu: num_field(fmt, "bulletHangEmu"),
         bullet_size_pct: num_field(fmt, "bulletSizePct"),
-        bullet_color: s("bulletColor"),
+        bullet_color: str_owned(fmt, "bulletColor"),
         line_spacing_pct: num_field(fmt, "lineSpacingPct"),
         space_before_pt: num_field(fmt, "spaceBeforePt"),
         space_after_pt: num_field(fmt, "spaceAfterPt"),

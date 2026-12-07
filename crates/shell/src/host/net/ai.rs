@@ -45,12 +45,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use jscompat::{JsObject, JsonValue, json_parse};
+use jscompat::{JsonValue, json_parse};
 use main_core::packages::ai_provider::legacy_settings::normalize_ai_settings;
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
 use main_core::packages::ai_provider::subscription_ipc::shared_subscription_statuses;
 use main_core::packages::ai_provider::task::{JsError, Rt, Signal};
-use main_core::packages::ai_search::tool_routing::ToolRoutingState;
+use main_core::packages::ai_search::tool_routing::{
+    AiToolCallContext, AiToolCallPath, ToolRoutingState,
+};
 use main_core::packages::i18n::{Lang, document_locale_for, normalize_lang};
 use shell_contract::hosts::Hosts;
 use shell_contract::ids::ViewId;
@@ -69,7 +71,7 @@ use tauri::{AppHandle, Manager};
 
 use super::super::HostContext;
 use super::super::secrets::CODEC;
-use super::{on_core_provided, provided_first};
+use super::{empty_obj, obj_prop, on_core_provided, provided_first, str_prop};
 use crate::host::w::post_core;
 use crate::views::ViewTable;
 
@@ -157,6 +159,18 @@ where
     }
 }
 
+pub(super) fn tool_call_context(value: &JsonValue) -> AiToolCallContext {
+    AiToolCallContext {
+        path: if str_prop(value, "path") == Some("headless") {
+            AiToolCallPath::Headless
+        } else {
+            AiToolCallPath::Screen
+        },
+        statuses: obj_prop(value, "statuses").cloned(),
+        data_dir: str_prop(value, "dataDir").map(str::to_owned),
+    }
+}
+
 pub(super) fn load_normalized_settings(settings_path: &str) -> JsonValue {
     let stored = std::fs::read_to_string(settings_path)
         .ok()
@@ -197,7 +211,7 @@ fn codec() -> Option<&'static dyn AiSecretCodec> {
 /// the core thread. `{}` before the subscription port registered.
 pub(crate) fn subscription_statuses() -> JsonValue {
     on_core_provided::<SubscriptionShared, _>(|shared| shared_subscription_statuses(&shared.ipc))
-        .unwrap_or_else(|| JsonValue::Object(JsObject::new()))
+        .unwrap_or_else(empty_obj)
 }
 
 /// `codexImageGenerationAvailable()`, from the subscription service's state
@@ -284,7 +298,7 @@ impl SubscriptionShell for UiLang {
     fn login_window_text(&self, lang: &str, provider: &str) -> JsonValue {
         // `{ title?, guide?, closing? }`: a provider the strings do not know keeps the program's own text
         subscription_text::login_window_text(normalize_lang(Some(lang)), provider)
-            .unwrap_or_else(|| JsonValue::Object(JsObject::new()))
+            .unwrap_or_else(empty_obj)
     }
 
     fn chat_gpt_sign_in_pages(&self, lang: &str) -> JsonValue {

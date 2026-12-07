@@ -18,7 +18,11 @@ use std::sync::Arc;
 use jscompat::{JsonValue, json_value_from_serde};
 use main_core::packages::ai_provider::user_skills_import::{
     ChangedCheck, GitHubSkillUpdateCheck, InstallImportedSkillsResult, InstalledSkill, SkillImport,
-    SkillImportSource, Thrown, remove_quietly,
+    SkillImportError, SkillImportSource, Thrown, remove_quietly,
+};
+use main_core::packages::ai_provider::{
+    user_skills_archive as archive, user_skills_github as github, user_skills_import as import,
+    user_skills_preview as preview,
 };
 use main_core::packages::cli_agent_skills as skills;
 use main_core::packages::cli_install::{
@@ -50,18 +54,13 @@ pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
         resources: crate::paths::resources_path(&cx.app),
         repo: repo_root(),
     };
-    let agent_skills: AgentSkillsHost = Arc::new(ShellAgentSkills {
+    hosts.insert(Arc::new(ShellAgentSkills {
         layout: layout.clone(),
-    });
-    hosts.insert(agent_skills);
+    }) as AgentSkillsHost);
     hosts.insert(shell_ipc_a::integrations::factory());
-
-    let importer: SkillImporterHost = Arc::new(ShellSkillImporter);
-    hosts.insert(importer);
-    let skills_shell: SkillsShellHost = Arc::new(ShellSkills { layout });
-    hosts.insert(skills_shell);
-    let tabs: TemplateCopyTabsHost = Arc::new(ShellTemplateCopyTabs);
-    hosts.insert(tabs);
+    hosts.insert(Arc::new(ShellSkillImporter) as SkillImporterHost);
+    hosts.insert(Arc::new(ShellSkills { layout }) as SkillsShellHost);
+    hosts.insert(Arc::new(ShellTemplateCopyTabs) as TemplateCopyTabsHost);
     hosts.insert(shell_ipc_a::user_skills::factory());
     hosts.insert(shell_ipc_a::user_skills::template_tabs_factory());
 }
@@ -139,6 +138,21 @@ fn target_of(target: skills::AgentTarget) -> AgentTarget {
     }
 }
 
+fn targets_of(targets: Vec<skills::AgentTarget>) -> Vec<AgentTarget> {
+    targets.into_iter().map(target_of).collect()
+}
+
+fn commit_install_opts(
+    discard: Discard<'_>,
+) -> main_core::packages::ai_provider::user_skills_import::CommitSkillInstallOptions<'_> {
+    main_core::packages::ai_provider::user_skills_import::CommitSkillInstallOptions {
+        now_ms: now_ms(),
+        discard_replaced: Some(discard),
+        limits: None,
+        random: None,
+    }
+}
+
 fn bundled_of(bundled: &BundledSkill) -> skills::BundledSkill {
     skills::BundledSkill {
         bytes: bundled.bytes.clone(),
@@ -192,10 +206,7 @@ impl AgentSkills for ShellAgentSkills {
     }
 
     fn detect_agents(&self) -> Vec<AgentTarget> {
-        skills::detect_agents(&env_of, &home())
-            .into_iter()
-            .map(target_of)
-            .collect()
+        targets_of(skills::detect_agents(&env_of, &home()))
     }
 
     fn agent_target(&self, id: &str) -> Option<AgentTarget> {
@@ -203,17 +214,16 @@ impl AgentSkills for ShellAgentSkills {
     }
 
     fn skill_rows(&self, ledger: &Ledger) -> Vec<AgentTarget> {
-        skills::skill_rows(ledger, &env_of, &home())
-            .into_iter()
-            .map(target_of)
-            .collect()
+        targets_of(skills::skill_rows(ledger, &env_of, &home()))
     }
 
     fn legacy_skill_copies(&self, ledger: &Ledger, only: &str) -> Vec<AgentTarget> {
-        skills::legacy_skill_copies(ledger, &env_of, &home(), Some(only))
-            .into_iter()
-            .map(target_of)
-            .collect()
+        targets_of(skills::legacy_skill_copies(
+            ledger,
+            &env_of,
+            &home(),
+            Some(only),
+        ))
     }
 
     fn skill_files_written(&self, skills_dir: &str, ledger: &Ledger) -> Vec<String> {
@@ -309,8 +319,7 @@ fn github_get(
     accept: &str,
     limit: usize,
     aborted: Option<Aborted<'_>>,
-) -> Result<Vec<u8>, main_core::packages::ai_provider::user_skills_import::SkillImportError> {
-    use main_core::packages::ai_provider::user_skills_import::SkillImportError;
+) -> Result<Vec<u8>, SkillImportError> {
     use std::io::Read;
     let error = |kind, message: String| SkillImportError::new(kind, message);
     let validate = |url: reqwest::Url| -> Result<reqwest::Url, SkillImportError> {
@@ -434,10 +443,6 @@ impl SkillImporter for ShellSkillImporter {
         env: &PrepareEnv,
         aborted: Option<Aborted<'_>>,
     ) -> Result<SkillImport, Thrown> {
-        use main_core::packages::ai_provider::{
-            user_skills_archive as archive, user_skills_github as github,
-            user_skills_import as import, user_skills_preview as preview,
-        };
         let describe = |root: &str, rels: &[String], app: &str| {
             preview::describe_candidates(root, rels, app, None)
         };
@@ -468,10 +473,7 @@ impl SkillImporter for ShellSkillImporter {
             ),
             SkillImportSource::Github { address } => {
                 let parsed = github::parse_github_skill_address(address).ok_or_else(|| {
-                    import::SkillImportError::new(
-                        "bad-address",
-                        "Not a GitHub address the app accepts",
-                    )
+                    SkillImportError::new("bad-address", "Not a GitHub address the app accepts")
                 })?;
                 let mut get =
                     |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
@@ -509,17 +511,12 @@ impl SkillImporter for ShellSkillImporter {
         options: &ImportOptions,
         discard: Discard<'_>,
     ) -> Result<InstallImportedSkillsResult, Thrown> {
-        main_core::packages::ai_provider::user_skills_import::install_imported_skills(
+        import::install_imported_skills(
             imported,
             &options.app_skills_dir,
             &options.selected,
             &options.on_collision,
-            &mut main_core::packages::ai_provider::user_skills_import::CommitSkillInstallOptions {
-                now_ms: now_ms(),
-                discard_replaced: Some(discard),
-                limits: None,
-                random: None,
-            },
+            &mut commit_install_opts(discard),
         )
     }
 
@@ -535,13 +532,9 @@ impl SkillImporter for ShellSkillImporter {
         options: &CheckUpdateOptions,
         aborted: Option<Aborted<'_>>,
     ) -> Result<GitHubSkillUpdateCheck, Thrown> {
-        use main_core::packages::ai_provider::{
-            user_skills_archive as archive, user_skills_github as github,
-            user_skills_import as import, user_skills_preview as preview,
-        };
         let parse_repo = |repo: &str| {
             github::parse_github_skill_address(repo).ok_or_else(|| {
-                import::SkillImportError::new("not-github", "The source record names no repository")
+                SkillImportError::new("not-github", "The source record names no repository")
             })
         };
         import::check_github_skill_update(
@@ -550,24 +543,16 @@ impl SkillImporter for ShellSkillImporter {
             &options.temp_dir,
             |repo| github::validate_repo(repo).map_err(Into::into),
             |repo, ref_| {
-                let address = parse_repo(repo)?;
-                let mut get =
-                    |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
-                github::github_ref_commit(&address.owner, &address.repo, ref_, &mut get)
+                let addr = parse_repo(repo)?;
+                let mut get = |u: &str, a: &str, l: usize| github_get(u, a, l, aborted);
+                github::github_ref_commit(&addr.owner, &addr.repo, ref_, &mut get)
                     .map_err(Into::into)
             },
             |repo, commit| {
-                let address = parse_repo(repo)?;
-                let mut get =
-                    |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
-                github::download_github_archive(
-                    &address.owner,
-                    &address.repo,
-                    commit,
-                    None,
-                    &mut get,
-                )
-                .map_err(Into::into)
+                let addr = parse_repo(repo)?;
+                let mut get = |u: &str, a: &str, l: usize| github_get(u, a, l, aborted);
+                github::download_github_archive(&addr.owner, &addr.repo, commit, None, &mut get)
+                    .map_err(Into::into)
             },
             |bytes, root, path| archive::extract(bytes, root, true, path, false),
             |dir, rel, app, ignored| {
@@ -583,50 +568,38 @@ impl SkillImporter for ShellSkillImporter {
         options: &ApplyUpdateOptions,
         discard: Discard<'_>,
     ) -> Result<InstalledSkill, Thrown> {
-        use main_core::packages::ai_provider::user_skills_import::{
-            CommitSkillInstallOptions, SkillImportError, SkillInstallPlan, SkillInstallSource,
-            commit_skill_install,
-        };
         let result = (|| {
             let candidate = check
                 .update
                 .candidates
                 .first()
                 .ok_or_else(|| SkillImportError::new("no-skills", "Nothing to update"))?;
-            if candidate.problem == Some("too-large") {
-                return Err(SkillImportError::new(
-                    "too-large",
-                    format!("{} is too large", candidate.name),
-                )
-                .into());
+            if let Some(problem) = candidate.problem {
+                let (kind, msg) = if problem == "too-large" {
+                    ("too-large", format!("{} is too large", candidate.name))
+                } else {
+                    (
+                        "not-installable",
+                        format!("{} cannot be installed", candidate.name),
+                    )
+                };
+                return Err(SkillImportError::new(kind, msg).into());
             }
-            if candidate.problem.is_some() {
-                return Err(SkillImportError::new(
-                    "not-installable",
-                    format!("{} cannot be installed", candidate.name),
-                )
-                .into());
-            }
-            let plan = SkillInstallPlan {
+            let plan = import::SkillInstallPlan {
                 candidate: candidate.clone(),
                 folder_name: jscompat::node_path::host::basename(&options.skill_dir, None),
                 replace_dirs: vec![options.skill_dir.clone()],
-                source: Some(SkillInstallSource {
+                source: Some(import::SkillInstallSource {
                     repo: check.record.repo.clone(),
                     ref_: check.record.ref_.clone(),
                     path: check.record.path.clone(),
                     commit: check.commit.clone(),
                 }),
             };
-            let mut dirs = commit_skill_install(
+            let mut dirs = import::commit_skill_install(
                 &options.app_skills_dir,
                 &[plan],
-                &mut CommitSkillInstallOptions {
-                    now_ms: now_ms(),
-                    discard_replaced: Some(discard),
-                    limits: None,
-                    random: None,
-                },
+                &mut commit_install_opts(discard),
             )?;
             Ok(InstalledSkill {
                 key: candidate.key.clone(),
@@ -640,19 +613,11 @@ impl SkillImporter for ShellSkillImporter {
     }
 
     fn export_skill_zip(&self, skill_dir: &str, out_path: &str) -> Result<(), Thrown> {
-        main_core::packages::ai_provider::user_skills_import::export_skill_bundle_zip(
-            &[skill_dir.to_owned()],
-            out_path,
-            now_ms(),
-        )
+        self.export_skill_bundle_zip(&[skill_dir.to_owned()], out_path)
     }
 
     fn export_skill_bundle_zip(&self, skill_dirs: &[String], out_path: &str) -> Result<(), Thrown> {
-        main_core::packages::ai_provider::user_skills_import::export_skill_bundle_zip(
-            skill_dirs,
-            out_path,
-            now_ms(),
-        )
+        import::export_skill_bundle_zip(skill_dirs, out_path, now_ms())
     }
 }
 
