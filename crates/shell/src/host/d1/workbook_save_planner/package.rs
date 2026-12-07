@@ -115,15 +115,10 @@ impl<'a> PackageEditor<'a> {
         Err(format!("Workbook is missing {path}."))
     }
     pub fn write(&mut self, path: &str, content: String) -> Result<(), String> {
-        if self.removed.contains(path) {
-            return Err(format!("Cannot write removed entry {path}."));
-        }
-        self.overlay.insert(path.to_owned(), Arc::new(content));
-        Ok(())
+        self.write_shared(path, Arc::new(content))
     }
     pub fn add(&mut self, path: &str, content: String) {
-        self.added.insert(path.to_owned(), ());
-        self.overlay.insert(path.to_owned(), Arc::new(content));
+        self.add_shared(path, Arc::new(content));
     }
     pub fn write_shared(&mut self, path: &str, content: Arc<String>) -> Result<(), String> {
         if self.removed.contains(path) {
@@ -223,6 +218,29 @@ impl<'a> PackageEditor<'a> {
         self.remove(path);
         touched.insert(path.to_owned());
     }
+    pub fn remove_part_with_override(
+        &mut self,
+        path: &str,
+        touch_removed: bool,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if !self.has(path)? {
+            return Ok(());
+        }
+        let rels = super::xml::rels_path(path);
+        let has_rels = self.has(&rels)?;
+        for target in [Some(path), has_rels.then_some(rels.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            if touch_removed {
+                self.remove_touched(target, touched);
+            } else {
+                self.remove(target);
+            }
+        }
+        self.remove_override(path, touched)
+    }
     pub fn xml_parts_in(&mut self, dir: &str) -> Result<Vec<String>, String> {
         Ok(self
             .paths()?
@@ -232,6 +250,118 @@ impl<'a> PackageEditor<'a> {
                     .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".xml"))
             })
             .collect())
+    }
+    pub fn ensure_override(
+        &mut self,
+        part_path: &str,
+        content_type: &str,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        const PATH: &str = "[Content_Types].xml";
+        let xml = self.read_text(PATH)?;
+        let part_name = format!("/{part_path}");
+        if xml.contains(&format!("PartName=\"{part_name}\"")) {
+            return Ok(());
+        }
+        let at = xml
+            .rfind("</Types>")
+            .ok_or("[Content_Types].xml is malformed.")?;
+        let el = format!(
+            "<Override PartName=\"{}\" ContentType=\"{}\"/>",
+            super::xml::escape(&part_name),
+            super::xml::escape(content_type)
+        );
+        self.write_touched(PATH, super::xml::insert_at(&xml, at, &el), touched)
+    }
+    pub fn remove_override(
+        &mut self,
+        part_path: &str,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        const PATH: &str = "[Content_Types].xml";
+        let Some(types) = self.read_optional(PATH)? else {
+            return Ok(());
+        };
+        let target = format!("/{part_path}");
+        let matching: Vec<_> = super::xml::root_elements(&types, "Override")?
+            .into_iter()
+            .filter(|e| e.attribute("PartName") == Some(target.as_str()))
+            .collect();
+        if !matching.is_empty() {
+            self.write_touched(
+                PATH,
+                super::xml::remove_elements(&types, &matching),
+                touched,
+            )?;
+        }
+        Ok(())
+    }
+    pub fn ensure_default_type(
+        &mut self,
+        ext: &str,
+        mime: &str,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        const PATH: &str = "[Content_Types].xml";
+        let xml = self.read_text(PATH)?;
+        for found in super::xml::regex_flags(r#"<Default\b[^>]*\bExtension="([^"]+)"[^>]*/>"#, "g")?
+            .try_find_iter(&xml)
+        {
+            if found
+                .map_err(|e| e.to_string())?
+                .get(1)
+                .is_some_and(|v| v.eq_ignore_ascii_case(ext))
+            {
+                return Ok(());
+            }
+        }
+        let at = xml
+            .rfind("</Types>")
+            .ok_or("[Content_Types].xml is malformed.")?;
+        let el = format!(
+            "<Default Extension=\"{}\" ContentType=\"{}\"/>",
+            super::xml::escape(ext),
+            super::xml::escape(mime)
+        );
+        self.write_touched(PATH, super::xml::insert_at(&xml, at, &el), touched)
+    }
+    pub fn register_workbook_part(
+        &mut self,
+        path: &str,
+        content: String,
+        rel_type: &str,
+        target: &str,
+        content_type: &str,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        self.add_touched(path, content, touched);
+        const RELS: &str = "xl/_rels/workbook.xml.rels";
+        let rels = self.read_text(RELS)?;
+        if !rels.contains(&format!("Type=\"{rel_type}\"")) {
+            let id = super::sheets::next_free_relationship_id(&rels);
+            let entry =
+                format!("<Relationship Id=\"{id}\" Type=\"{rel_type}\" Target=\"{target}\"/>");
+            self.write_touched(
+                RELS,
+                rels.replace("</Relationships>", &format!("{entry}</Relationships>")),
+                touched,
+            )?;
+        }
+        self.ensure_override(path, content_type, touched)
+    }
+    pub fn allocate_free_path(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        err: &str,
+    ) -> Result<String, String> {
+        for i in 1..10_000 {
+            let p = format!("{prefix}{i}{suffix}");
+            if !self.has(&p)? {
+                return Ok(p);
+            }
+        }
+        Err(err.to_owned())
     }
     pub fn into_plan(self, touched: HashSet<String>) -> MutationPlan {
         let mut plan = MutationPlan::default();

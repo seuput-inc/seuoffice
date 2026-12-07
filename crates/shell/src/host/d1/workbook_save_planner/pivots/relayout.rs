@@ -1,6 +1,9 @@
 use super::super::package::PackageEditor;
 use super::super::state::resolve_rel_target;
-use super::super::xml::{decode_basic, find_cap, find_str, parse_rels, regex};
+use super::super::xml::{
+    REL_NS, XML_DECL, decode_basic, find_attr_dq as attr_value, find_str, parse_rels, regex,
+    rels_path,
+};
 use std::collections::HashSet;
 
 fn attributes(name: &str) -> Option<&'static str> {
@@ -38,10 +41,6 @@ fn attributes(name: &str) -> Option<&'static str> {
         "cacheField" => "name numFmtId formula databaseField",
         _ => return None,
     })
-}
-
-fn attr_value(raw: &str, name: &str) -> Result<Option<String>, String> {
-    find_cap(raw, &format!(r#"\b{name}="([^"]*)""#), 1)
 }
 
 pub(super) fn assert_modelled(xml: &str, part: &str) -> Result<(), String> {
@@ -133,11 +132,11 @@ where
     let records_id = attr_value(root, "r:id")?
         .ok_or("The pivot cache definition is missing its records relationship.")?;
     pkg.write_touched(cache_path, cache_builder(&records_id)?, touched)?;
-    if let Some(xml) = pkg.read_optional(&super::rels_path_for(cache_path))? {
+    if let Some(xml) = pkg.read_optional(&rels_path(cache_path))? {
         for rel in parse_rels(&xml)? {
             if rel.kind.contains("pivotCacheRecords") && !rel.target.is_empty() {
                 let path = resolve_rel_target(cache_path, &rel.target)?;
-                pkg.write_touched(&path, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"0\"/>".to_owned(), touched)?;
+                pkg.write_touched(&path, format!("{XML_DECL}<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL_NS}\" count=\"0\"/>"), touched)?;
                 break;
             }
         }

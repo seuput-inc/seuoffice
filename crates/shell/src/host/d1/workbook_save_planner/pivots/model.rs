@@ -1,11 +1,8 @@
-use super::super::xml::JsonExt;
+use super::super::xml::{JsonExt, column_letters};
 use super::table::{PivotTable, PivotValue};
 use super::{AxisLine, CacheField, CalculatedCacheField, LabelOp, PivotFilter};
 use serde_json::Value;
 
-fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value.arr_f(key).unwrap_or(&[])
-}
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value
         .str_f(key)
@@ -18,7 +15,7 @@ fn index(value: &Value) -> Result<usize, String> {
         .ok_or_else(|| "Invalid pivot index.".into())
 }
 fn indices(value: &Value, key: &str) -> Result<Vec<usize>, String> {
-    array(value, key).iter().map(index).collect()
+    value.arr_or_empty(key).iter().map(index).collect()
 }
 fn strings(value: &Value) -> Result<Vec<String>, String> {
     value
@@ -33,10 +30,11 @@ fn strings(value: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 fn levels(value: &Value, key: &str) -> Result<Vec<Vec<String>>, String> {
-    array(value, key).iter().map(strings).collect()
+    value.arr_or_empty(key).iter().map(strings).collect()
 }
 fn hidden(value: &Value, key: &str) -> Result<Vec<Vec<usize>>, String> {
-    array(value, key)
+    value
+        .arr_or_empty(key)
         .iter()
         .map(|v| {
             v.as_array()
@@ -56,7 +54,8 @@ fn lines(value: &Value, key: &str, defaults: &[String]) -> Result<Vec<AxisLine>,
             })
             .collect());
     }
-    array(value, key)
+    value
+        .arr_or_empty(key)
         .iter()
         .map(|line| {
             Ok(AxisLine {
@@ -65,17 +64,6 @@ fn lines(value: &Value, key: &str, defaults: &[String]) -> Result<Vec<AxisLine>,
             })
         })
         .collect()
-}
-pub(super) fn column_label(mut col: usize) -> String {
-    let mut chars = Vec::new();
-    loop {
-        chars.push((b'A' + (col % 26) as u8) as char);
-        if col < 26 {
-            break;
-        }
-        col = col / 26 - 1;
-    }
-    chars.iter().rev().collect()
 }
 fn area_index(value: &Value, key: &str) -> Result<usize, String> {
     index(
@@ -96,9 +84,9 @@ fn area_ref(value: &Value) -> Result<String, String> {
     let (r1, c1, r2, c2) = area_bounds(value)?;
     Ok(format!(
         "{}{}:{}{}",
-        column_label(c1),
+        column_letters(c1 as i64),
         r1 + 1,
-        column_label(c2),
+        column_letters(c2 as i64),
         r2 + 1
     ))
 }
@@ -169,7 +157,8 @@ impl<'a> Model<'a> {
         let col_lines = lines(addition, "colLines", &default_cols)?;
         let row_hidden = hidden(addition, "rowHiddenItems")?;
         let col_hidden = hidden(addition, "colHiddenItems")?;
-        let page_selected = array(addition, "pageItems")
+        let page_selected = addition
+            .arr_or_empty("pageItems")
             .iter()
             .map(|v| {
                 if v.is_null() {
@@ -180,7 +169,7 @@ impl<'a> Model<'a> {
             })
             .collect::<Result<_, _>>()?;
         let mut calculated = Vec::new();
-        for value in array(addition, "values") {
+        for value in addition.arr_or_empty("values") {
             if let Some(formula) = value.str_f("formula") {
                 calculated.push((
                     value.str_f("calcName").unwrap_or("").to_owned(),
@@ -245,7 +234,7 @@ impl<'a> Model<'a> {
     }
     pub fn table_xml(&self, cache_id: u64, short_date: &str) -> Result<String, String> {
         let mut values = Vec::new();
-        for value in array(self.addition, "values") {
+        for value in self.addition.arr_or_empty("values") {
             let calculated_name = value
                 .non_null("formula")
                 .map(|_| value.str_f("calcName").unwrap_or(""));
@@ -265,7 +254,7 @@ impl<'a> Model<'a> {
             });
         }
         let mut filters = Vec::new();
-        for filter in array(self.addition, "filters") {
+        for filter in self.addition.arr_or_empty("filters") {
             let field = filter["field"]
                 .as_f64()
                 .ok_or("Invalid pivot filter field.")?;
@@ -323,7 +312,7 @@ impl<'a> Model<'a> {
                 page_selected: &self.page_selected,
                 values: &values,
                 filters: &filters,
-                groupings: array(self.addition, "groupings"),
+                groupings: self.addition.arr_or_empty("groupings"),
                 short_date,
             },
         )
@@ -355,6 +344,6 @@ impl<'a> Model<'a> {
         )
     }
     pub fn groupings(&self) -> &[Value] {
-        array(self.addition, "groupings")
+        self.addition.arr_or_empty("groupings")
     }
 }

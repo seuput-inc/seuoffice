@@ -1,4 +1,6 @@
-use super::super::xml::{decode_basic, find_cap, regex, regex_flags};
+use super::super::xml::{
+    REL_NS, XML_DECL, column_letters, decode_basic, find_cap, regex, regex_flags,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,7 +95,7 @@ pub(super) fn source_rows(
         .map(|row| {
             (start_column..=end_column)
                 .map(|col| {
-                    let addr = format!("{}{}", super::model::column_label(col), row + 1);
+                    let addr = format!("{}{}", column_letters(col as i64), row + 1);
                     cells.get(&addr).cloned().unwrap_or(SourceValue::Missing)
                 })
                 .collect()
@@ -311,7 +313,7 @@ pub(super) fn build_records(
         records.push_str("</r>");
     }
     let prefix = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{}\"",
+        "{XML_DECL}<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL_NS}\" count=\"{}\"",
         rows.len()
     );
     Ok(if rows.is_empty() {

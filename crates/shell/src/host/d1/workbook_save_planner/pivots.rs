@@ -1,8 +1,9 @@
 use super::package::PackageEditor;
 use super::state::{PlannerState, resolve_rel_target};
 use super::xml::{
-    JsonExt, ensure_root_xmlns_r, escape, find_cap, find_span, insert_at, is_match, max_u64_cap,
-    parse_rels, regex, splice,
+    EMPTY_RELS, JsonExt, REL_NS, XML_DECL, column_letters, ensure_root_xmlns_r, escape, find_cap,
+    find_span, insert_at, insert_before_or_end, is_match, max_u64_cap, parse_a1, parse_rels, regex,
+    rels_path, replace_first, splice,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -37,13 +38,6 @@ pub(super) fn allocate_part_path(
     Ok(format!("{prefix}{next}{suffix}"))
 }
 
-pub(super) fn rels_path_for(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, name)) => format!("{dir}/_rels/{name}.rels"),
-        None => format!("/_rels/{path}.rels"),
-    }
-}
-
 pub(super) fn relative_target(from: &str, to: &str) -> String {
     let mut from_parts: Vec<_> = from.split('/').collect();
     from_parts.pop();
@@ -71,10 +65,7 @@ pub(super) fn append_relationship(
 ) -> Result<String, String> {
     let existing = pkg.read_optional(path)?;
     let exists = existing.is_some();
-    let xml = existing.as_deref().map_or(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>",
-        String::as_str,
-    );
+    let xml = existing.as_deref().map_or(EMPTY_RELS, String::as_str);
     let mut used = HashSet::new();
     for found in regex(r#"\bId\s*=\s*(["'])rId(\d+)\1"#)?.try_find_iter(xml) {
         if let Some(number) = found.map_err(|e| e.to_string())?.get(2) {
@@ -108,30 +99,6 @@ pub(super) fn append_relationship(
     Ok(id)
 }
 
-pub(super) fn register_content_type_override(
-    pkg: &mut PackageEditor<'_>,
-    part_path: &str,
-    content_type: &str,
-    touched: &mut HashSet<String>,
-) -> Result<(), String> {
-    const PATH: &str = "[Content_Types].xml";
-    let xml = pkg.read_text(PATH)?;
-    let part_name = format!("/{part_path}");
-    if xml.contains(&format!("PartName=\"{part_name}\"")) {
-        return Ok(());
-    }
-    let index = xml
-        .rfind("</Types>")
-        .ok_or("[Content_Types].xml is malformed.")?;
-    let element = format!(
-        "<Override PartName=\"{}\" ContentType=\"{}\"/>",
-        escape(&part_name),
-        escape(content_type)
-    );
-    pkg.write_touched(PATH, insert_at(&xml, index, &element), touched)
-}
-
-const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PIVOT_TABLE_CONTENT: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml";
 const PIVOT_CACHE_CONTENT: &str =
@@ -140,18 +107,18 @@ const PIVOT_RECORDS_CONTENT: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";
 
 fn add_workbook_cache(xml: &str, cache_id: u64, rel_id: &str) -> Result<String, String> {
-    let mut xml = ensure_root_xmlns_r(xml, OFFICE_REL)?;
+    let xml = ensure_root_xmlns_r(xml, REL_NS)?;
     let entry = format!("<pivotCache cacheId=\"{cache_id}\" r:id=\"{rel_id}\"/>");
     if let Some(index) = xml.find("</pivotCaches>") {
-        xml.insert_str(index, &entry);
-        return Ok(xml);
+        return Ok(insert_at(&xml, index, &entry));
     }
-    let index = find_span(&xml, r#"<extLst\b"#)?
-        .map(|m| m.0)
-        .or_else(|| xml.rfind("</workbook>"))
-        .ok_or("xl/workbook.xml is malformed.")?;
-    xml.insert_str(index, &format!("<pivotCaches>{entry}</pivotCaches>"));
-    Ok(xml)
+    insert_before_or_end(
+        &xml,
+        &format!("<pivotCaches>{entry}</pivotCaches>"),
+        r#"<extLst\b"#,
+        "</workbook>",
+        "xl/workbook.xml is malformed.",
+    )
 }
 
 /// Installs already-built pivot parts and returns the updated workbook XML.
@@ -176,11 +143,11 @@ where
                 to: &str,
                 touched: &mut HashSet<String>|
      -> Result<String, String> {
-        let rels = rels_path_for(from);
+        let rels = rels_path(from);
         let id = append_relationship(
             pkg,
             &rels,
-            &format!("{OFFICE_REL}/{kind}"),
+            &format!("{REL_NS}/{kind}"),
             &relative_target(from, to),
             false,
         )?;
@@ -189,7 +156,7 @@ where
     };
     let records_path = allocate_part_path(pkg, "xl/pivotCache/pivotCacheRecords", ".xml")?;
     pkg.add_touched(&records_path, records_xml, touched);
-    register_content_type_override(pkg, &records_path, PIVOT_RECORDS_CONTENT, touched)?;
+    pkg.ensure_override(&records_path, PIVOT_RECORDS_CONTENT, touched)?;
 
     let cache_path = allocate_part_path(pkg, "xl/pivotCache/pivotCacheDefinition", ".xml")?;
     let records_id = link(
@@ -200,7 +167,7 @@ where
         touched,
     )?;
     pkg.add_touched(&cache_path, cache_xml(&records_id)?, touched);
-    register_content_type_override(pkg, &cache_path, PIVOT_CACHE_CONTENT, touched)?;
+    pkg.ensure_override(&cache_path, PIVOT_CACHE_CONTENT, touched)?;
 
     let table_path = allocate_part_path(pkg, "xl/pivotTables/pivotTable", ".xml")?;
     link(
@@ -211,7 +178,7 @@ where
         touched,
     )?;
     pkg.add_touched(&table_path, table_xml, touched);
-    register_content_type_override(pkg, &table_path, PIVOT_TABLE_CONTENT, touched)?;
+    pkg.ensure_override(&table_path, PIVOT_TABLE_CONTENT, touched)?;
 
     link(pkg, worksheet_path, "pivotTable", &table_path, touched)?;
     let id = link(
@@ -272,7 +239,7 @@ pub(super) fn build_cache_definition(
         ));
     }
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{OFFICE_REL}\" r:id=\"{records_id}\" refreshedBy=\"seuoffice\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" recordCount=\"{record_count}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{source_ref}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{body}</cacheFields></pivotCacheDefinition>",
+        "{XML_DECL}<pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL_NS}\" r:id=\"{records_id}\" refreshedBy=\"seuoffice\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" recordCount=\"{record_count}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{source_ref}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{body}</cacheFields></pivotCacheDefinition>",
         escape(source_sheet),
         fields.len() + calculated.len()
     )
@@ -317,29 +284,54 @@ pub(super) fn build_pivot_filters(filters: &[PivotFilter<'_>]) -> String {
         .iter()
         .enumerate()
         .map(|(i, filter)| {
-            let id = i + 1;
-            match filter {
+            let (fld, kind, extra, body) = match filter {
                 PivotFilter::Label { field, op, value } => {
-                    let (kind, wc) = match op {
+                    let (k, wc) = match op {
                         LabelOp::Equal => ("captionEqual", (*value).to_owned()),
                         LabelOp::Contains => ("captionContains", format!("*{value}*")),
                         LabelOp::BeginsWith => ("captionBeginsWith", format!("{value}*")),
                     };
-                    format!("<filter fld=\"{}\" type=\"{kind}\" evalOrder=\"-1\" id=\"{id}\" stringValue1=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters><customFilter val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>", num(*field), escape(value), escape(&wc))
+                    (
+                        *field,
+                        k,
+                        format!(" stringValue1=\"{}\"", escape(value)),
+                        format!(
+                            "<customFilters><customFilter val=\"{}\"/></customFilters>",
+                            escape(&wc)
+                        ),
+                    )
                 }
-                PivotFilter::Top { field, data_field, count } => format!(
-                    "<filter fld=\"{}\" type=\"count\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><top10 val=\"{}\"/></filterColumn></autoFilter></filter>",
-                    num(*field), num(*data_field), num(*count)
+                PivotFilter::Top { field, data_field, count } => (
+                    *field,
+                    "count",
+                    format!(" iMeasureFld=\"{}\"", num(*data_field)),
+                    format!("<top10 val=\"{}\"/>", num(*count)),
                 ),
-                PivotFilter::Greater { field, data_field, from } => format!(
-                    "<filter fld=\"{}\" type=\"valueGreaterThan\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters><customFilter operator=\"greaterThan\" val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
-                    num(*field), num(*data_field), num(*from)
+                PivotFilter::Greater { field, data_field, from } => (
+                    *field,
+                    "valueGreaterThan",
+                    format!(" iMeasureFld=\"{}\"", num(*data_field)),
+                    format!(
+                        "<customFilters><customFilter operator=\"greaterThan\" val=\"{}\"/></customFilters>",
+                        num(*from)
+                    ),
                 ),
-                PivotFilter::Between { field, data_field, from, to } => format!(
-                    "<filter fld=\"{}\" type=\"valueBetween\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/><customFilter operator=\"lessThanOrEqual\" val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
-                    num(*field), num(*data_field), num(*from), num(*to)
+                PivotFilter::Between { field, data_field, from, to } => (
+                    *field,
+                    "valueBetween",
+                    format!(" iMeasureFld=\"{}\"", num(*data_field)),
+                    format!(
+                        "<customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/><customFilter operator=\"lessThanOrEqual\" val=\"{}\"/></customFilters>",
+                        num(*from),
+                        num(*to)
+                    ),
                 ),
-            }
+            };
+            format!(
+                "<filter fld=\"{}\" type=\"{kind}\" evalOrder=\"-1\" id=\"{}\"{extra}><autoFilter ref=\"A1\"><filterColumn colId=\"0\">{body}</filterColumn></autoFilter></filter>",
+                num(fld),
+                i + 1
+            )
         })
         .collect();
     format!("<filters count=\"{}\">{entries}</filters>", filters.len())
@@ -426,26 +418,9 @@ struct Area {
 }
 
 fn parse_cell(input: &str) -> Result<Cell, String> {
-    let value = input.trim().to_ascii_uppercase();
-    let split = value.bytes().take_while(u8::is_ascii_uppercase).count();
-    let (letters, digits) = value.split_at(split);
-    if letters.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("Cannot parse cell address \"{input}\"."));
-    }
-    let mut col = 0_i64;
-    for b in letters.bytes() {
-        col = col
-            .checked_mul(26)
-            .and_then(|n| n.checked_add(i64::from(b - b'A' + 1)))
-            .ok_or_else(|| format!("Cannot parse cell address \"{input}\"."))?;
-    }
-    let row = digits
-        .parse::<i64>()
-        .map_err(|_| format!("Cannot parse cell address \"{input}\"."))?;
-    Ok(Cell {
-        col: col - 1,
-        row: row - 1,
-    })
+    let (row, col) = parse_a1(&input.trim().to_ascii_uppercase())
+        .ok_or_else(|| format!("Cannot parse cell address \"{input}\"."))?;
+    Ok(Cell { col, row })
 }
 
 fn parse_area(input: &str) -> Result<Area, String> {
@@ -464,17 +439,7 @@ fn parse_area(input: &str) -> Result<Area, String> {
 }
 
 fn cell_label(cell: Cell) -> String {
-    let (mut col, mut letters) = (cell.col + 1, Vec::new());
-    while col > 0 {
-        col -= 1;
-        letters.push((b'A' + (col % 26) as u8) as char);
-        col /= 26;
-    }
-    format!(
-        "{}{}",
-        letters.iter().rev().collect::<String>(),
-        cell.row + 1
-    )
+    format!("{}{}", column_letters(cell.col), cell.row + 1)
 }
 fn area_label(area: Area) -> String {
     format!("{}:{}", cell_label(area.start), cell_label(area.end))
@@ -705,10 +670,7 @@ fn refresh_on_load(xml: &str) -> Result<String, String> {
         .ok_or("pivotCacheDefinition part has no root element.")?;
     let tag = &xml[a..b];
     let updated = if tag.contains(" refreshOnLoad=\"") {
-        match find_span(tag, r#" refreshOnLoad="[^"]*""#)? {
-            Some((x, y)) => splice(tag, x, y, " refreshOnLoad=\"1\""),
-            None => tag.to_owned(),
-        }
+        replace_first(tag, r#" refreshOnLoad="[^"]*""#, " refreshOnLoad=\"1\"")?
     } else {
         tag.replacen(
             "<pivotCacheDefinition",

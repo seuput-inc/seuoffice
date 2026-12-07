@@ -1,8 +1,8 @@
+use super::super::xml::XML_DECL;
 use super::{
     AxisLine, PivotFilter, build_axis_items, build_axis_pivot_field, build_pivot_filters,
     escape_attribute,
 };
-use std::collections::HashSet;
 
 pub(super) struct PivotValue<'a> {
     pub field_index: usize,
@@ -104,43 +104,32 @@ fn data_field(
     };
     let mode = value.show_data_as;
     let percent = mode.is_some_and(|m| {
-        ![
-            "difference",
-            "runTotal",
-            "rankAscending",
-            "rankDescending",
-            "index",
-        ]
-        .contains(&m)
+        !matches!(
+            m,
+            "difference" | "runTotal" | "rankAscending" | "rankDescending" | "index"
+        )
     });
     let format_id = value
         .number_format
         .filter(|v| !v.is_empty())
         .map(|v| num_format(v, short_date))
         .unwrap_or(if percent { 10 } else { 0 });
-    let needs_base = mode.is_some_and(|m| {
-        [
-            "percentOf",
-            "percentOfParent",
-            "difference",
-            "percentDiff",
-            "runTotal",
-            "percentOfRunningTotal",
-            "rankAscending",
-            "rankDescending",
-        ]
-        .contains(&m)
-    });
-    let needs_item = mode.is_some_and(|m| ["percentOf", "difference", "percentDiff"].contains(&m));
-    let base = if needs_base {
-        value.base_field.unwrap_or(0)
-    } else {
-        0
+    let base = match mode {
+        Some(
+            "percentOf"
+            | "percentOfParent"
+            | "difference"
+            | "percentDiff"
+            | "runTotal"
+            | "percentOfRunningTotal"
+            | "rankAscending"
+            | "rankDescending",
+        ) => value.base_field.unwrap_or(0),
+        _ => 0,
     };
-    let item = if needs_item {
-        value.base_item.unwrap_or(0)
-    } else {
-        0
+    let item = match mode {
+        Some("percentOf" | "difference" | "percentDiff") => value.base_item.unwrap_or(0),
+        _ => 0,
     };
     let show = mode
         .map(|m| {
@@ -150,10 +139,10 @@ fn data_field(
             )
         })
         .unwrap_or_default();
-    let number = if format_id == 0 {
-        String::new()
-    } else {
+    let number = if format_id != 0 {
         format!(" numFmtId=\"{format_id}\"")
+    } else {
+        String::new()
     };
     format!(
         "<dataField name=\"{}\" fld=\"{field}\"{subtotal}{show} baseField=\"{base}\" baseItem=\"{item}\"{number}/>",
@@ -169,24 +158,30 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
     } else {
         ""
     };
+    let axis_field = |axis: &str, items: &[Vec<String>], hidden: &[Vec<usize>], level: usize| {
+        let count = items.get(level).map_or(0, Vec::len);
+        let hide = hidden
+            .get(level)
+            .map(|v| v.iter().copied().collect())
+            .unwrap_or_default();
+        build_axis_pivot_field(axis, count, tabular, &hide)
+    };
     let mut pivot_fields = String::new();
     for index in 0..model.field_names.len() {
         if let Some(level) = model.row_fields.iter().rposition(|f| *f == index) {
-            let count = model.row_items.get(level).map_or(0, Vec::len);
-            let hidden = model
-                .row_hidden
-                .get(level)
-                .map(|v| v.iter().copied().collect())
-                .unwrap_or_default();
-            pivot_fields.push_str(&build_axis_pivot_field("axisRow", count, tabular, &hidden));
+            pivot_fields.push_str(&axis_field(
+                "axisRow",
+                model.row_items,
+                model.row_hidden,
+                level,
+            ));
         } else if let Some(level) = model.column_fields.iter().rposition(|f| *f == index) {
-            let count = model.column_items.get(level).map_or(0, Vec::len);
-            let hidden = model
-                .column_hidden
-                .get(level)
-                .map(|v| v.iter().copied().collect())
-                .unwrap_or_default();
-            pivot_fields.push_str(&build_axis_pivot_field("axisCol", count, tabular, &hidden));
+            pivot_fields.push_str(&axis_field(
+                "axisCol",
+                model.column_items,
+                model.column_hidden,
+                level,
+            ));
         } else if model
             .values
             .iter()
@@ -196,13 +191,7 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
                 "<pivotField dataField=\"1\" showAll=\"0\"{shape}/>"
             ));
         } else if let Some(level) = model.page_fields.iter().rposition(|f| *f == index) {
-            let count = model.page_items.get(level).map_or(0, Vec::len);
-            pivot_fields.push_str(&build_axis_pivot_field(
-                "axisPage",
-                count,
-                tabular,
-                &HashSet::new(),
-            ));
+            pivot_fields.push_str(&axis_field("axisPage", model.page_items, &[], level));
         } else {
             pivot_fields.push_str(&format!("<pivotField showAll=\"0\"{shape}/>"));
         }
@@ -307,34 +296,12 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
         )
     };
     Ok(format!(
-        concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
-            "<pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" ",
-            "applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" ",
-            "applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"Values\" updatedVersion=\"8\" createdVersion=\"8\" ",
-            "minRefreshableVersion=\"3\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" {mode}multipleFieldFilters=\"0\">",
-            "<location ref=\"{}\" firstHeaderRow=\"1\" firstDataRow=\"{}\" firstDataCol=\"{levels}\"{page_count}/>",
-            "<pivotFields count=\"{}\">{pivot_fields}</pivotFields>{row_fields}{rows}{pages}{columns}",
-            "<dataFields count=\"{}\">{data}</dataFields><pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" ",
-            "showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/>{filters}{grouping}</pivotTableDefinition>"
-        ),
+        "{XML_DECL}<pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"Values\" updatedVersion=\"8\" createdVersion=\"8\" minRefreshableVersion=\"3\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" {mode}multipleFieldFilters=\"0\"><location ref=\"{}\" firstHeaderRow=\"1\" firstDataRow=\"{}\" firstDataCol=\"{levels}\"{page_count}/><pivotFields count=\"{}\">{pivot_fields}</pivotFields>{row_fields}{rows}{pages}{columns}<dataFields count=\"{}\">{data}</dataFields><pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/>{filters}{grouping}</pivotTableDefinition>",
         escape_attribute(model.name),
         model.location,
         col_levels.max(1),
         model.field_names.len() + calc_count,
         model.values.len(),
-        cache_id = cache_id,
-        mode = mode,
-        levels = levels,
-        page_count = page_count,
-        pivot_fields = pivot_fields,
-        row_fields = row_fields,
-        rows = rows,
-        pages = pages,
-        columns = columns,
-        data = data,
-        filters = filters,
-        grouping = grouping,
     ))
 }
 

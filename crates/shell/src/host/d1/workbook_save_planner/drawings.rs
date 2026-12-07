@@ -1,18 +1,15 @@
 use super::package::PackageEditor;
-use super::pivots::{
-    allocate_part_path, append_relationship, register_content_type_override, relative_target,
-    rels_path_for,
-};
+use super::pivots::{allocate_part_path, append_relationship, relative_target};
 use super::state::{PlannerState, resolve_rel_target};
 use super::xml::{
-    JsonExt, escape, find_cap, find_span, insert_at, max_u64_cap, owner_for_rels, parse_rels,
-    regex, regex_flags, remove_matches, splice,
+    JsonExt, REL_NS, escape, find_cap, find_caps, find_span, insert_at, max_u64_cap,
+    owner_for_rels, parse_rels, regex, regex_flags, rels_path, remove_matches, remove_rel_by_id,
+    replace_first, splice,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 mod cell_images;
 
-const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const HLINK_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
@@ -248,43 +245,6 @@ fn append_anchor(
     pkg.write(path, xml)
 }
 
-fn register_default(
-    pkg: &mut PackageEditor<'_>,
-    ext: &str,
-    mime: &str,
-    touched: &mut HashSet<String>,
-) -> Result<(), String> {
-    let path = "[Content_Types].xml";
-    let xml = pkg.read_text(path)?;
-    for found in
-        regex_flags(r#"<Default\b[^>]*\bExtension="([^"]+)"[^>]*/>"#, "g")?.try_find_iter(&xml)
-    {
-        if found
-            .map_err(|e| e.to_string())?
-            .get(1)
-            .is_some_and(|v| v.eq_ignore_ascii_case(ext))
-        {
-            return Ok(());
-        }
-    }
-    let at = xml
-        .rfind("</Types>")
-        .ok_or("[Content_Types].xml is malformed.")?;
-    pkg.write_touched(
-        path,
-        insert_at(
-            &xml,
-            at,
-            &format!(
-                "<Default Extension=\"{}\" ContentType=\"{}\"/>",
-                escape(ext),
-                escape(mime)
-            ),
-        ),
-        touched,
-    )
-}
-
 fn hyperlink(
     pkg: &mut PackageEditor<'_>,
     path: &str,
@@ -294,7 +254,7 @@ fn hyperlink(
     let Some(url) = properties.str_f("hyperlink").filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let rels = rels_path_for(path);
+    let rels = rels_path(path);
     let id = append_relationship(pkg, &rels, HLINK_REL, url, true)?;
     touched.insert(rels);
     Ok(Some(id))
@@ -331,7 +291,7 @@ fn add_media_image(
         .map_err(|e| e.to_string())?;
     pkg.add_binary(&path, data)?;
     touched.insert(path.clone());
-    register_default(pkg, ext, mime, touched)?;
+    pkg.ensure_default_type(ext, mime, touched)?;
     Ok(path)
 }
 
@@ -348,7 +308,22 @@ fn add_visuals(
         let anchor = addition
             .get("anchor")
             .ok_or("Visual addition has no anchor.")?;
-        let rels = rels_path_for(&drawing);
+        let rels = rels_path(&drawing);
+        let link_rel = |pkg: &mut PackageEditor<'_>,
+                        kind: &str,
+                        path: &str,
+                        touched: &mut HashSet<String>|
+         -> Result<String, String> {
+            let rid = append_relationship(
+                pkg,
+                &rels,
+                &format!("{REL_NS}/{kind}"),
+                &relative_target(&drawing, path),
+                false,
+            )?;
+            touched.insert(rels.clone());
+            Ok(rid)
+        };
         if let Some(chart) = addition.non_null("chart") {
             let mut chart = chart.clone();
             if let Some(path) = chart.str_f("pivotTablePath")
@@ -363,20 +338,12 @@ fn add_visuals(
             }
             let path = allocate_part_path(pkg, "xl/charts/chart", ".xml")?;
             pkg.add_touched(&path, super::charts::build_new_chart(&chart)?, touched);
-            register_content_type_override(
-                pkg,
+            pkg.ensure_override(
                 &path,
                 "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
                 touched,
             )?;
-            let rid = append_relationship(
-                pkg,
-                &rels,
-                &format!("{REL_NS}/chart"),
-                &relative_target(&drawing, &path),
-                false,
-            )?;
-            touched.insert(rels);
+            let rid = link_rel(pkg, "chart", &path, touched)?;
             append_anchor(pkg, &drawing, anchor, &chart, |id| {
                 Ok(chart_frame(id, &rid, &chart))
             })?;
@@ -393,14 +360,7 @@ fn add_visuals(
                 "Image has no media type.",
                 "Image has no bytes.",
             )?;
-            let rid = append_relationship(
-                pkg,
-                &rels,
-                &format!("{REL_NS}/image"),
-                &relative_target(&drawing, &path),
-                false,
-            )?;
-            touched.insert(rels);
+            let rid = link_rel(pkg, "image", &path, touched)?;
             let link = hyperlink(pkg, &drawing, image, touched)?;
             append_anchor(pkg, &drawing, anchor, image, |id| {
                 Ok(picture_xml(id, &rid, image, link.as_deref()))
@@ -414,10 +374,7 @@ fn add_visuals(
 }
 
 fn set_attr(tag: &str, name: &str, value: Option<&str>) -> Result<String, String> {
-    let stripped = match find_span(tag, &format!(r#"\s{name}="[^"]*""#))? {
-        Some((a, b)) => splice(tag, a, b, ""),
-        None => tag.to_owned(),
-    };
+    let stripped = replace_first(tag, &format!(r#"\s{name}="[^"]*""#), "")?;
     Ok(match value {
         None => stripped,
         Some(v) => {
@@ -571,13 +528,11 @@ fn apply_one(
             open = set_attr(&open, "descr", (!text.is_empty()).then_some(text))?;
         }
         if edit.get("hyperlink").is_some() {
-            for m in
-                regex_flags(r#"<a:hlinkClick\b[^>]*?\br:id="([^"]+)""#, "g")?.try_find_iter(&inner)
-            {
-                if let Some(id) = m.map_err(|e| e.to_string())?.get(1) {
-                    dropped.push(id.to_owned());
-                }
-            }
+            dropped.extend(find_caps(
+                &inner,
+                r#"<a:hlinkClick\b[^>]*?\br:id="([^"]+)""#,
+                1,
+            )?);
             inner = remove_matches(
                 &inner,
                 r"<a:hlinkClick\b[^>]*?(?:/>|>[\s\S]*?</a:hlinkClick>)",
@@ -612,31 +567,9 @@ fn apply_one(
 }
 
 fn has_attr_value(xml: &str, value: &str) -> Result<bool, String> {
-    for found in regex_flags(r#"\s[\w:.-]+="([^"]*)""#, "g")?.try_find_iter(xml) {
-        if found.map_err(|e| e.to_string())?.get(1) == Some(value) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-fn remove_rel(xml: &str, id: &str) -> Result<String, String> {
-    Ok(match parse_rels(xml)?.into_iter().find(|r| r.id == id) {
-        Some(r) => splice(xml, r.start, r.end, ""),
-        None => xml.to_owned(),
-    })
-}
-fn remove_override(xml: &str, path: &str) -> Result<String, String> {
-    let target = format!("PartName=\"/{path}\"");
-    let (mut out, mut at) = (String::new(), 0);
-    for m in regex_flags(r#"<Override\b[^>]*?/>"#, "g")?.try_find_iter(xml) {
-        let m = m.map_err(|e| e.to_string())?;
-        if m.as_str().contains(&target) {
-            out.push_str(&xml[at..m.start()]);
-            at = m.end();
-        }
-    }
-    out.push_str(&xml[at..]);
-    Ok(out)
+    Ok(find_caps(xml, r#"\s[\w:.-]+="([^"]*)""#, 1)?
+        .iter()
+        .any(|v| v == value))
 }
 
 fn collect_owned(
@@ -658,43 +591,25 @@ fn collect_owned(
             continue;
         }
         closure.insert(path.clone());
-        let rels_path = rels_path_for(&path);
-        if !pkg.has(&rels_path)? {
+        let rels_file = rels_path(&path);
+        if !pkg.has(&rels_file)? {
             continue;
         }
-        closure.insert(rels_path.clone());
+        closure.insert(rels_file.clone());
         if !recursive {
             continue;
         }
-        for rel in parse_rels(&read_rels(pkg, &rels_path)?)? {
+        for rel in parse_rels(&read_rels(pkg, &rels_file)?)? {
             if rel.external {
                 continue;
             }
-            let valid_type = [
-                "chartStyle",
-                "chartColorStyle",
-                "package",
-                "oleObject",
-                "theme",
-                "themeOverride",
-                "chartUserShapes",
-                "image",
-                "externalLink",
-            ]
-            .iter()
-            .any(|k| rel.kind.ends_with(&format!("/{k}")));
+            let valid_type = "chartStyle chartColorStyle package oleObject theme themeOverride chartUserShapes image externalLink"
+                .split(' ')
+                .any(|k| rel.kind.ends_with(&format!("/{k}")));
             let target = resolve_rel_target(&path, &rel.target)?;
-            let valid_path = [
-                "xl/charts/",
-                "xl/media/",
-                "xl/embeddings/",
-                "xl/theme/",
-                "xl/drawings/",
-                "xl/externalLinks/",
-                "xl/oleObjects/",
-            ]
-            .iter()
-            .any(|p| target.starts_with(p));
+            let valid_path = "xl/charts/ xl/media/ xl/embeddings/ xl/theme/ xl/drawings/ xl/externalLinks/ xl/oleObjects/"
+                .split(' ')
+                .any(|p| target.starts_with(p));
             if !valid_type || !valid_path {
                 return Err(format!(
                     "The chart carries an unsupported relationship ({}) — deletion aborted.",
@@ -705,34 +620,38 @@ fn collect_owned(
         }
     }
     let mut retained = HashSet::new();
-    for path in pkg.paths()? {
-        if !path.ends_with(".rels") || closure.contains(&path) {
-            continue;
-        }
-        let owner = owner_for_rels(&path);
-        for rel in parse_rels(&read_rels(pkg, &path)?)? {
+    let scan_retained = |pkg: &mut PackageEditor<'_>,
+                         owner: &str,
+                         rels_file: &str,
+                         retained: &mut HashSet<String>,
+                         queue: &mut Vec<String>|
+     -> Result<(), String> {
+        for rel in parse_rels(&read_rels(pkg, rels_file)?)? {
             if !rel.external {
-                let target = resolve_rel_target(&owner, &rel.target)?;
-                if closure.contains(&target) {
-                    retained.insert(target);
-                }
-            }
-        }
-    }
-    let mut queue: Vec<_> = retained.iter().cloned().collect();
-    while let Some(path) = queue.pop() {
-        let rels_path = rels_path_for(&path);
-        if !closure.contains(&rels_path) || retained.contains(&rels_path) {
-            continue;
-        }
-        retained.insert(rels_path.clone());
-        for rel in parse_rels(&read_rels(pkg, &rels_path)?)? {
-            if !rel.external {
-                let target = resolve_rel_target(&path, &rel.target)?;
+                let target = resolve_rel_target(owner, &rel.target)?;
                 if closure.contains(&target) && retained.insert(target.clone()) {
                     queue.push(target);
                 }
             }
+        }
+        Ok(())
+    };
+    let mut queue = Vec::new();
+    for path in pkg.paths()? {
+        if path.ends_with(".rels") && !closure.contains(&path) {
+            scan_retained(
+                pkg,
+                &owner_for_rels(&path),
+                &path,
+                &mut retained,
+                &mut queue,
+            )?;
+        }
+    }
+    while let Some(path) = queue.pop() {
+        let rels_file = rels_path(&path);
+        if closure.contains(&rels_file) && retained.insert(rels_file.clone()) {
+            scan_retained(pkg, &path, &rels_file, &mut retained, &mut queue)?;
         }
     }
     Ok(closure.difference(&retained).cloned().collect())
@@ -745,7 +664,7 @@ fn cleanup_removed(
     removed: &[(String, &str)],
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let path = rels_path_for(drawing);
+    let path = rels_path(drawing);
     let mut rels = pkg
         .read_optional(&path)?
         .ok_or("The drawing is missing its relationships part.")?
@@ -773,7 +692,7 @@ fn cleanup_removed(
                 rel.kind
             ));
         }
-        rels = remove_rel(&rels, &id)?;
+        rels = remove_rel_by_id(&rels, &id)?;
         if rel.external {
             continue;
         }
@@ -792,20 +711,12 @@ fn cleanup_removed(
         }
     }
     let removed = collect_owned(pkg, roots, &path, &rels)?;
-    let (mut types, old_types) = if removed.is_empty() {
-        (String::new(), String::new())
-    } else {
-        let t = pkg.read_text("[Content_Types].xml")?.as_str().to_owned();
-        (t.clone(), t)
-    };
-    for item in &removed {
-        types = remove_override(&types, item)?;
-    }
     pkg.write_touched(&path, rels, touched)?;
     for item in removed {
         pkg.remove(&item);
+        pkg.remove_override(&item, touched)?;
     }
-    pkg.write_if_changed("[Content_Types].xml", &old_types, types, touched)
+    Ok(())
 }
 
 fn cleanup_empty(
@@ -823,7 +734,7 @@ fn cleanup_empty(
     {
         return Ok(());
     }
-    let drawing_rels = rels_path_for(drawing);
+    let drawing_rels = rels_path(drawing);
     if let Some(text) = pkg.read_optional(&drawing_rels)?
         && !parse_rels(&text)?.is_empty()
     {
@@ -844,7 +755,7 @@ fn cleanup_empty(
     if incoming.len() != 1 {
         return Ok(());
     }
-    let (owner, rels_path, rel) = incoming.pop().unwrap();
+    let (owner, rels_file, rel) = incoming.pop().unwrap();
     if !owner
         .strip_prefix("xl/worksheets/")
         .is_some_and(|r| r.ends_with(".xml") && !r.contains('/'))
@@ -869,24 +780,18 @@ fn cleanup_empty(
     if has_attr_value(&sheet, &rel.id)? {
         return Ok(());
     }
-    let rels = pkg.read_text(&rels_path)?;
-    let updated = remove_rel(&rels, &rel.id)?;
+    let rels = pkg.read_text(&rels_file)?;
+    let updated = remove_rel_by_id(&rels, &rel.id)?;
     if updated == *rels {
         return Ok(());
     }
-    let types = pkg.read_text("[Content_Types].xml")?;
-    let stripped = remove_override(&types, drawing)?;
     pkg.write_touched(&owner, sheet, touched)?;
     if !parse_rels(&updated)?.is_empty() {
-        pkg.write_touched(&rels_path, updated, touched)?;
+        pkg.write_touched(&rels_file, updated, touched)?;
     } else {
-        pkg.remove(&rels_path);
+        pkg.remove(&rels_file);
     }
-    pkg.remove(drawing);
-    if pkg.has(&drawing_rels)? {
-        pkg.remove(&drawing_rels);
-    }
-    pkg.write_if_changed("[Content_Types].xml", &types, stripped, touched)
+    pkg.remove_part_with_override(drawing, false, touched)
 }
 
 fn edit_visuals(
@@ -921,7 +826,7 @@ fn edit_visuals(
                 ));
             }
         }
-        let rels = rels_path_for(&path);
+        let rels = rels_path(&path);
         let mut links = HashMap::new();
         for edit in &group {
             let index = edit.u64_f("drawingIndex").unwrap() as usize;
@@ -952,12 +857,8 @@ fn edit_visuals(
                     .ok_or("This graphic frame is not a chart — deleting it is not supported.")?;
                     removed.push((id, "chart"));
                 } else if anchor.contains(&format!("<{prefix}pic")) {
-                    for m in regex_flags(r#"\s[\w.-]+:(?:embed|link)="([^"]+)""#, "g")?
-                        .try_find_iter(anchor)
-                    {
-                        if let Some(id) = m.map_err(|e| e.to_string())?.get(1) {
-                            removed.push((id.to_owned(), "image"));
-                        }
+                    for id in find_caps(anchor, r#"\s[\w.-]+:(?:embed|link)="([^"]+)""#, 1)? {
+                        removed.push((id, "image"));
                     }
                 }
                 patched.push(None);
@@ -1014,7 +915,7 @@ fn edit_visuals(
         {
             let mut contents = text.as_str().to_owned();
             for id in orphans {
-                contents = remove_rel(&contents, &id)?;
+                contents = remove_rel_by_id(&contents, &id)?;
             }
             pkg.write_touched(&rels, contents, touched)?;
         }

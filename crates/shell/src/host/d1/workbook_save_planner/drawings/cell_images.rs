@@ -1,16 +1,17 @@
 use super::super::{
     package::PackageEditor,
-    pivots::{append_relationship, register_content_type_override, relative_target, rels_path_for},
+    pivots::{append_relationship, relative_target},
     state::PlannerState,
-    xml::{JsonExt, find_cap, find_span, insert_at, regex, regex_flags, splice},
+    xml::{
+        JsonExt, REL_NS, XML_DECL, column_index, column_letters, find_all_spans, find_cap,
+        find_caps, find_span, insert_at, regex, regex_flags, rels_path, splice,
+    },
 };
 use super::add_media_image;
 use serde_json::Value;
 use std::collections::HashSet;
 
-const HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 const RICH: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata";
-const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const METADATA: &str = "xl/metadata.xml";
 const STRUCTURE: &str = "xl/richData/rdrichvaluestructure.xml";
 const VALUES: &str = "xl/richData/rdrichvalue.xml";
@@ -18,17 +19,9 @@ const RICH_RELS: &str = "xl/richData/richValueRel.xml";
 const META_TYPE: &str = "<metadataType name=\"XLRICHVALUE\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\"/>";
 const STRUCTURE_XML: &str = "<s t=\"_localImage\"><k n=\"_rvRel:LocalImageIdentifier\" t=\"i\"/><k n=\"CalcOrigin\" t=\"i\"/></s>";
 
-fn count(xml: &str, pattern: &str) -> Result<usize, String> {
-    let mut n = 0;
-    for m in regex_flags(pattern, "g")?.try_find_iter(xml) {
-        m.map_err(|e| e.to_string())?;
-        n += 1;
-    }
-    Ok(n)
-}
 fn count_part(pkg: &mut PackageEditor<'_>, path: &str, pattern: &str) -> Result<usize, String> {
     match pkg.read_optional(path)? {
-        Some(xml) => count(&xml, pattern),
+        Some(xml) => Ok(find_all_spans(&xml, pattern)?.len()),
         None => Ok(0),
     }
 }
@@ -83,7 +76,7 @@ fn metadata_new(indexes: &[usize]) -> String {
         .map(|i| format!("<bk><rc t=\"1\" v=\"{i}\"/></bk>"))
         .collect();
     format!(
-        "{HEADER}<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:xlrd=\"{RICH}\"><metadataTypes count=\"1\">{META_TYPE}</metadataTypes><futureMetadata name=\"XLRICHVALUE\" count=\"{}\">{future}</futureMetadata><valueMetadata count=\"{}\">{values}</valueMetadata></metadata>",
+        "{XML_DECL}<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:xlrd=\"{RICH}\"><metadataTypes count=\"1\">{META_TYPE}</metadataTypes><futureMetadata name=\"XLRICHVALUE\" count=\"{}\">{future}</futureMetadata><valueMetadata count=\"{}\">{values}</valueMetadata></metadata>",
         indexes.len(),
         indexes.len()
     )
@@ -97,15 +90,7 @@ fn metadata_append(xml: &str, indexes: &[usize]) -> Result<(String, Vec<usize>),
     }
     let (a, b) = find_span(&xml, r"<metadataTypes\b[^>]*>[\s\S]*?</metadataTypes>")?.ok_or(ERR)?;
     let block = &xml[a..b];
-    let mut names = Vec::new();
-    for m in regex_flags(r#"<metadataType\b[^>]*\bname="([^"]*)""#, "g")?.try_find_iter(block) {
-        names.push(
-            m.map_err(|e| e.to_string())?
-                .get(1)
-                .unwrap_or("")
-                .to_owned(),
-        );
-    }
+    let names = find_caps(block, r#"<metadataType\b[^>]*\bname="([^"]*)""#, 1)?;
     let type_index = if let Some(i) = names.iter().position(|s| s == "XLRICHVALUE") {
         i + 1
     } else {
@@ -118,7 +103,7 @@ fn metadata_append(xml: &str, indexes: &[usize]) -> Result<(String, Vec<usize>),
         &xml,
         r#"<futureMetadata\b[^>]*\bname="XLRICHVALUE"[^>]*>[\s\S]*?</futureMetadata>"#,
     )? {
-        let n = count(&xml[a..b], r"<bk\b")?;
+        let n = find_all_spans(&xml[a..b], r"<bk\b")?.len();
         let updated = append_counted(&xml[a..b], "futureMetadata", &records, indexes.len(), ERR)?;
         xml = splice(&xml, a, b, &updated);
         n
@@ -149,7 +134,7 @@ fn metadata_append(xml: &str, indexes: &[usize]) -> Result<(String, Vec<usize>),
     let base = if let Some((a, b)) =
         find_span(&xml, r"<valueMetadata\b[^>]*>[\s\S]*?</valueMetadata>")?
     {
-        let n = count(&xml[a..b], r"<bk\b")?;
+        let n = find_all_spans(&xml[a..b], r"<bk\b")?.len();
         let updated = append_counted(&xml[a..b], "valueMetadata", &records, indexes.len(), ERR)?;
         xml = splice(&xml, a, b, &updated);
         n
@@ -168,23 +153,12 @@ fn metadata_append(xml: &str, indexes: &[usize]) -> Result<(String, Vec<usize>),
     Ok((xml, (1..=indexes.len()).map(|i| base + i).collect()))
 }
 
-fn cell_address(row: u64, mut col: u64) -> String {
-    let mut letters = String::new();
-    loop {
-        letters.insert(0, (b'A' + (col % 26) as u8) as char);
-        if col < 26 {
-            break;
-        }
-        col = col / 26 - 1;
-    }
-    format!("{letters}{}", row + 1)
+fn cell_address(row: u64, col: u64) -> String {
+    format!("{}{}", column_letters(col as i64), row + 1)
 }
 fn column(address: &str) -> u64 {
-    address
-        .bytes()
-        .take_while(u8::is_ascii_uppercase)
-        .fold(0u64, |n, b| n * 26 + u64::from(b - b'A' + 1))
-        .saturating_sub(1)
+    let n = address.bytes().take_while(u8::is_ascii_uppercase).count();
+    column_index(&address[..n]).unwrap_or(0) as u64
 }
 fn patch_cell(xml: &str, row: u64, col: u64, vm: usize) -> Result<String, String> {
     let address = cell_address(row, col);
@@ -282,10 +256,7 @@ pub(super) fn apply(
     let value_base = count_part(pkg, VALUES, r"<rv\b")?;
     let rel_base = count_part(pkg, RICH_RELS, r"<rel\b")?;
     let structure_index = if let Some(xml) = pkg.read_optional(STRUCTURE)? {
-        let mut structures = Vec::new();
-        for m in regex_flags(r"<s\b[^>]*>", "g")?.try_find_iter(&xml) {
-            structures.push(m.map_err(|e| e.to_string())?.as_str().to_owned());
-        }
+        let structures = find_caps(&xml, r"(<s\b[^>]*>)", 1)?;
         if let Some(i) = structures
             .iter()
             .position(|s| s.contains("t=\"_localImage\""))
@@ -306,7 +277,7 @@ pub(super) fn apply(
         pkg.add_touched(
             STRUCTURE,
             format!(
-                "{HEADER}<rvStructures xmlns=\"{RICH}\" count=\"1\">{STRUCTURE_XML}</rvStructures>"
+                "{XML_DECL}<rvStructures xmlns=\"{RICH}\" count=\"1\">{STRUCTURE_XML}</rvStructures>"
             ),
             touched,
         );
@@ -322,34 +293,31 @@ pub(super) fn apply(
         })
         .collect();
     if let Some(xml) = pkg.read_optional(VALUES)? {
-        pkg.write_touched(
-            VALUES,
-            append_counted(
-                &xml,
-                "rvData",
-                &values,
-                additions.len(),
-                "rdrichvalue.xml is malformed.",
-            )?,
-            touched,
+        let next = append_counted(
+            &xml,
+            "rvData",
+            &values,
+            additions.len(),
+            "rdrichvalue.xml is malformed.",
         )?;
+        pkg.write_touched(VALUES, next, touched)?;
     } else {
         pkg.add_touched(
             VALUES,
             format!(
-                "{HEADER}<rvData xmlns=\"{RICH}\" count=\"{}\">{values}</rvData>",
+                "{XML_DECL}<rvData xmlns=\"{RICH}\" count=\"{}\">{values}</rvData>",
                 additions.len()
             ),
             touched,
         );
     }
-    let rels = rels_path_for(RICH_RELS);
+    let rels = rels_path(RICH_RELS);
     let mut elements = String::new();
     for path in &paths {
         let id = append_relationship(
             pkg,
             &rels,
-            &format!("{OFFICE}/image"),
+            &format!("{REL_NS}/image"),
             &relative_target(RICH_RELS, path),
             false,
         )?;
@@ -362,7 +330,7 @@ pub(super) fn apply(
             .ok_or("richValueRel.xml is malformed.")?;
         pkg.write_touched(RICH_RELS, insert_at(&xml, at, &elements), touched)?;
     } else {
-        pkg.add_touched(RICH_RELS, format!("{HEADER}<richValueRels xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel\" xmlns:r=\"{OFFICE}\">{elements}</richValueRels>"), touched);
+        pkg.add_touched(RICH_RELS, format!("{XML_DECL}<richValueRels xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel\" xmlns:r=\"{REL_NS}\">{elements}</richValueRels>"), touched);
     }
     let vm = if let Some(xml) = pkg.read_optional(METADATA)? {
         let (next, vm) = metadata_append(&xml, &indexes)?;
@@ -374,37 +342,39 @@ pub(super) fn apply(
     };
     let workbook_rels = "xl/_rels/workbook.xml.rels";
     let original_rels = pkg.read_text(workbook_rels)?;
+    const MS_REL: &str = "http://schemas.microsoft.com/office/";
+    const MS_CT: &str = "application/vnd.ms-excel.";
     for (kind, target, path, content) in [
         (
-            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata",
+            format!("{REL_NS}/sheetMetadata"),
             "metadata.xml",
             METADATA,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml".into(),
         ),
         (
-            "http://schemas.microsoft.com/office/2022/10/relationships/richValueRel",
+            format!("{MS_REL}2022/10/relationships/richValueRel"),
             "richData/richValueRel.xml",
             RICH_RELS,
-            "application/vnd.ms-excel.richvaluerel+xml",
+            format!("{MS_CT}richvaluerel+xml"),
         ),
         (
-            "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValue",
+            format!("{MS_REL}2017/06/relationships/rdRichValue"),
             "richData/rdrichvalue.xml",
             VALUES,
-            "application/vnd.ms-excel.rdrichvalue+xml",
+            format!("{MS_CT}rdrichvalue+xml"),
         ),
         (
-            "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueStructure",
+            format!("{MS_REL}2017/06/relationships/rdRichValueStructure"),
             "richData/rdrichvaluestructure.xml",
             STRUCTURE,
-            "application/vnd.ms-excel.rdrichvaluestructure+xml",
+            format!("{MS_CT}rdrichvaluestructure+xml"),
         ),
     ] {
         if !original_rels.contains(&format!("Type=\"{kind}\"")) {
-            append_relationship(pkg, workbook_rels, kind, target, false)?;
+            append_relationship(pkg, workbook_rels, &kind, target, false)?;
             touched.insert(workbook_rels.into());
         }
-        register_content_type_override(pkg, path, content, touched)?;
+        pkg.ensure_override(path, &content, touched)?;
     }
     for (index, image) in additions.iter().enumerate() {
         let path = state.path_for(

@@ -1,6 +1,7 @@
 //! Shared workbook and worksheet state for interleaved save stages.
 use super::package::PackageEditor;
-use jscompat::TryJsRegex;
+use super::xml::{JsonExt, is_match, root_elements, sheet_rel_id};
+use serde_json::Value;
 use std::sync::Arc;
 
 pub(super) struct SheetAllocation {
@@ -65,38 +66,39 @@ impl PlannerState {
         });
         Ok(())
     }
+    /// Apply a worksheet XML rewrite for each entry of `request[key]`.
+    pub fn patch_sheets(
+        &mut self,
+        request: &Value,
+        key: &str,
+        missing_err: Option<&str>,
+        mut edit: impl FnMut(&str, &Value) -> Result<String, String>,
+    ) -> Result<(), String> {
+        for item in request.arr_or_empty(key) {
+            let name = match (item.str_f("sheetName"), missing_err) {
+                (Some(name), _) => name,
+                (None, Some(err)) => return Err(err.to_owned()),
+                (None, None) => continue,
+            };
+            if let Some(sheet) = self.worksheet_mut(name) {
+                sheet.xml = Arc::new(edit(&sheet.xml, item)?);
+            }
+        }
+        Ok(())
+    }
     /// Load every sheet that the later worksheet stages mutate, in gateway order.
     pub fn load_referenced_sheets(
         &mut self,
         pkg: &mut PackageEditor<'_>,
-        request: &serde_json::Value,
+        request: &Value,
     ) -> Result<(), String> {
-        for field in [
-            "edits",
-            "formulaValues",
-            "bulkConstantFills",
-            "structuralOps",
-            "filterStates",
-            "hyperlinkEdits",
-            "cfStates",
-            "dvStates",
-            "sheetProtections",
-            "tabColorStates",
-            "pageSetupStates",
-            "protectedRangeStates",
-        ] {
-            match request.get(field) {
-                None | Some(serde_json::Value::Null) => {}
-                Some(serde_json::Value::Array(values)) => {
-                    for value in values {
-                        let name = value
-                            .get("sheetName")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| format!("{field} has no sheetName"))?;
-                        self.load_sheet(pkg, name)?;
-                    }
-                }
-                Some(_) => return Err(format!("{field} must be an array")),
+        const FIELDS: &str = "edits formulaValues bulkConstantFills structuralOps filterStates hyperlinkEdits cfStates dvStates sheetProtections tabColorStates pageSetupStates protectedRangeStates";
+        for field in FIELDS.split_ascii_whitespace() {
+            for value in request.opt_arr(field)? {
+                let name = value
+                    .str_f("sheetName")
+                    .ok_or_else(|| format!("{field} has no sheetName"))?;
+                self.load_sheet(pkg, name)?;
             }
         }
         Ok(())
@@ -121,34 +123,6 @@ impl PlannerState {
         }
         Ok(())
     }
-}
-fn regex(pattern: &str) -> Result<TryJsRegex, String> {
-    TryJsRegex::new(pattern, "").map_err(|e| e.to_string())
-}
-fn decode_xml(text: &str) -> Result<String, String> {
-    let re = regex(r"&(?:#x([0-9A-Fa-f]+)|#([0-9]+)|(quot|apos|lt|gt|amp));")?;
-    re.try_replace_all(text, |m| {
-        if let Some(named) = m.get(3) {
-            return match named {
-                "quot" => "\"",
-                "apos" => "'",
-                "lt" => "<",
-                "gt" => ">",
-                "amp" => "&",
-                _ => m.as_str(),
-            }
-            .to_owned();
-        }
-        let parsed = m
-            .get(1)
-            .and_then(|v| u32::from_str_radix(v, 16).ok())
-            .or_else(|| m.get(2).and_then(|v| v.parse().ok()));
-        parsed
-            .filter(|n| *n <= 0x10ffff)
-            .map(|n| char::from_u32(n).unwrap_or('\u{fffd}').to_string())
-            .unwrap_or_else(|| m.as_str().to_owned())
-    })
-    .map_err(|e| e.to_string())
 }
 pub(in crate::host::d1) fn resolve_rel_target(
     from_part: &str,
@@ -181,9 +155,7 @@ pub(in crate::host::d1) fn resolve_rel_target(
         || decoded.contains('\0')
         || decoded.starts_with("//")
         || decoded.starts_with('\\')
-        || regex(r"^[A-Za-z][A-Za-z0-9+.-]*:")?
-            .try_test(&decoded)
-            .map_err(|e| e.to_string())?
+        || is_match(&decoded, r"^[A-Za-z][A-Za-z0-9+.-]*:")?
     {
         return Err("Invalid OPC relationship target.".into());
     }
@@ -282,81 +254,24 @@ pub(super) fn resolve_worksheet_path(
     sheet_name: &str,
 ) -> Result<String, String> {
     let workbook = pkg.read_text("xl/workbook.xml")?;
-    let token = regex(
-        r#"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>|<(\/?)([^\s/>!?]+)((?:"[^"]*"|'[^']*'|[^>"'])*)>"#,
-    )?;
-    let attributes = regex(r#"([^\s=<>/"']+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)?;
-    let mut root_prefix: Option<String> = None;
-    let mut relationship = None;
-    for found in token.try_find_iter(&workbook) {
-        let found = found.map_err(|e| e.to_string())?;
-        let Some(name) = found.get(2) else {
-            continue;
-        };
-        if found.get(1) == Some("/") {
-            continue;
-        }
-        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
-        if root_prefix.is_none() {
-            root_prefix = Some(prefix.to_owned());
-        }
-        if local != "sheet" || root_prefix.as_deref() != Some(prefix) {
-            continue;
-        }
-        let mut name_value = None;
-        let mut r_id = None;
-        let mut other_id = None;
-        for attr in attributes.try_find_iter(found.get(3).unwrap_or("")) {
-            let attr = attr.map_err(|e| e.to_string())?;
-            let key = attr.get(1).unwrap_or("");
-            let value = decode_xml(attr.get(2).or_else(|| attr.get(3)).unwrap_or(""))?;
-            if key == "name" {
-                name_value = Some(value);
-            } else if key == "r:id" {
-                r_id = Some(value);
-            } else if key.ends_with(":id")
-                && key.split_once(':').is_some_and(|(prefix, _)| {
-                    !prefix.is_empty()
-                        && prefix
-                            .bytes()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-                        && prefix
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-                })
-                && other_id.is_none()
-            {
-                other_id = Some(value);
-            }
-        }
-        if name_value.as_deref() == Some(sheet_name) {
-            relationship = r_id.or(other_id);
-            break;
-        }
-    }
-    let relationship = relationship
+    let relationship = root_elements(&workbook, "sheet")?
+        .into_iter()
+        .find(|el| el.attribute("name") == Some(sheet_name))
+        .and_then(|el| sheet_rel_id(&el))
         .ok_or_else(|| format!("Sheet \"{sheet_name}\" was not found in workbook.xml."))?;
     let rels = pkg.read_text("xl/_rels/workbook.xml.rels")?;
-    let tags = regex(r#"<Relationship\b[^>]*/?>"#)?;
-    let ids = regex(r#"\bId="([^"]*)""#)?;
-    let targets = regex(r#"\bTarget="([^"]+)""#)?;
-    for tag in tags.try_find_iter(&rels) {
-        let tag = tag.map_err(|e| e.to_string())?;
-        let id = ids.try_exec(tag.as_str()).map_err(|e| e.to_string())?;
-        if id.as_ref().and_then(|m| m.get(1)) != Some(relationship.as_str()) {
+    for rel in root_elements(&rels, "Relationship")? {
+        if rel.attribute("Id") != Some(relationship.as_str()) {
             continue;
         }
-        let target = targets
-            .try_exec(tag.as_str())
-            .map_err(|e| e.to_string())?
-            .and_then(|m| m.get(1))
+        let target = rel
+            .attribute("Target")
+            .filter(|t| !t.is_empty())
             .ok_or_else(|| format!("Relationship {relationship} was not found."))?;
-        let decoded = decode_xml(target)?;
-        let target = decoded
+        let target = target
             .strip_prefix("/xl/")
-            .or_else(|| decoded.strip_prefix("xl/"))
-            .unwrap_or(&decoded);
+            .or_else(|| target.strip_prefix("xl/"))
+            .unwrap_or(target);
         return resolve_rel_target("xl/workbook.xml", target);
     }
     Err(format!("Relationship {relationship} was not found."))
@@ -364,37 +279,20 @@ pub(super) fn resolve_worksheet_path(
 
 #[cfg(test)]
 mod tests {
-    use super::super::package::EntrySource;
+    use super::super::package::MemSource;
     use super::*;
-    struct Source;
-    impl EntrySource for Source {
-        fn paths(&mut self) -> Result<Vec<String>, String> {
-            Ok(vec![
-                "xl/workbook.xml".into(),
-                "xl/_rels/workbook.xml.rels".into(),
-            ])
-        }
-        fn read_text(&mut self, path: &str) -> Result<Arc<String>, String> {
-            Ok(Arc::new(match path {
-                "xl/workbook.xml" => "<workbook><sheets><sheet name=\"A&gt;B\" q:id=\"rId7\"/></sheets></workbook>".into(),
-                "xl/_rels/workbook.xml.rels" => "<Relationships><Relationship Target=\"worksheets/sheet%201.xml\" Id=\"rId7\"/></Relationships>".into(),
-                _ => return Err("missing".into()),
-            }))
-        }
-        fn can_patch(&mut self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn contains_text(&mut self, _: &str, _: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn release_text(&mut self, _: &str) {}
-        fn short_date_pattern(&mut self) -> Result<String, String> {
-            Ok("m/d/yyyy".into())
-        }
-    }
     #[test]
     fn resolves_decoded_sheet_name_and_unordered_relationship() {
-        let mut source = Source;
+        let mut source = MemSource::new([
+            (
+                "xl/workbook.xml",
+                "<workbook><sheets><sheet name=\"A&gt;B\" q:id=\"rId7\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Target=\"worksheets/sheet%201.xml\" Id=\"rId7\"/></Relationships>",
+            ),
+        ]);
         let mut pkg = PackageEditor::new(&mut source);
         assert_eq!(
             resolve_worksheet_path(&mut pkg, "A>B").unwrap(),

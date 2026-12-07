@@ -2,7 +2,7 @@ use super::{
     package::PackageEditor,
     state::PlannerState,
     tables::{self, Area},
-    xml,
+    xml::{self, JsonExt, escape, first_element, insert_at, set_el_attr, splice},
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,27 +10,19 @@ use std::collections::HashSet;
 fn text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
         Value::Null => "null".into(),
         _ => v.to_string(),
     }
 }
 fn columns(filter: &Value, offset: i64, width: Option<i64>) -> Result<String, String> {
-    let mut cols = filter
-        .get("columns")
-        .and_then(Value::as_array)
-        .ok_or("Filter columns are missing.")?
+    let mut cols: Vec<_> = filter
+        .req_arr("columns", "Filter columns are missing.")?
         .iter()
-        .collect::<Vec<_>>();
-    cols.sort_by_key(|v| v.get("colId").and_then(Value::as_i64).unwrap_or(0));
+        .collect();
+    cols.sort_by_key(|v| v.i64_f("colId").unwrap_or(0));
     let mut out = String::new();
     for col in cols {
-        let id = col
-            .get("colId")
-            .and_then(Value::as_i64)
-            .ok_or("Filter column needs colId.")?
-            + offset;
+        let id = col.req_i64("colId", "Filter column needs colId.")? + offset;
         if id < 0 || width.is_some_and(|w| id >= w) {
             return Err(if width.is_some() {
                 "A filter column falls outside its table and cannot be saved."
@@ -40,41 +32,28 @@ fn columns(filter: &Value, offset: i64, width: Option<i64>) -> Result<String, St
             .into());
         }
         let mut body = String::new();
-        if col.get("values").is_some_and(|v| !v.is_null())
-            || col.get("blank").and_then(Value::as_bool) == Some(true)
-        {
-            let blank = if col.get("blank").and_then(Value::as_bool) == Some(true) {
+        if col.non_null("values").is_some() || col.is_true("blank") {
+            let blank = if col.is_true("blank") {
                 " blank=\"1\""
             } else {
                 ""
             };
-            let mut values = String::new();
-            if let Some(items) = col.get("values").and_then(Value::as_array) {
-                for item in items {
-                    values.push_str(&format!(
-                        "<filter val=\"{}\"/>",
-                        tables::escape(&text(item))
-                    ));
-                }
-            }
+            let values: String = col
+                .arr_or_empty("values")
+                .iter()
+                .map(|item| format!("<filter val=\"{}\"/>", escape(&text(item))))
+                .collect();
             body.push_str(&format!("<filters{blank}>{values}</filters>"));
         }
-        if let Some(custom) = col.get("customs").filter(|v| !v.is_null()) {
-            let and = if custom.get("and").and_then(Value::as_bool) == Some(true) {
+        if let Some(custom) = col.non_null("customs") {
+            let and = if custom.is_true("and") {
                 " and=\"1\""
             } else {
                 ""
             };
             let mut filters = String::new();
-            for item in custom
-                .get("filters")
-                .and_then(Value::as_array)
-                .ok_or("Custom filters are missing.")?
-            {
-                let operator = item
-                    .get("operator")
-                    .and_then(Value::as_str)
-                    .unwrap_or("equal");
+            for item in custom.req_arr("filters", "Custom filters are missing.")? {
+                let operator = item.str_f("operator").unwrap_or("equal");
                 if !matches!(
                     operator,
                     "equal"
@@ -95,7 +74,7 @@ fn columns(filter: &Value, offset: i64, width: Option<i64>) -> Result<String, St
                 };
                 filters.push_str(&format!(
                     "<customFilter{attr} val=\"{}\"/>",
-                    tables::escape(&text(item.get("val").unwrap_or(&Value::Null)))
+                    escape(&text(item.get("val").unwrap_or(&Value::Null)))
                 ));
             }
             body.push_str(&format!("<customFilters{and}>{filters}</customFilters>"));
@@ -135,12 +114,12 @@ fn insert_after_data(xml_text: &str, element: &str) -> Result<String, String> {
         "protectedRanges",
         "scenarios",
     ] {
-        if let Some(e) = tables::first(xml_text, name)? {
+        if let Some(e) = first_element(xml_text, name)? {
             end = Some(end.unwrap_or(0usize).max(e.end));
         }
     }
     let at = end.ok_or("Worksheet has no sheetData element.")?;
-    Ok(tables::replace_range(xml_text, at, at, element))
+    Ok(insert_at(xml_text, at, element))
 }
 fn visibility(xml_text: &str, range: Area, hidden: &HashSet<i64>) -> Result<String, String> {
     let mut result = xml_text.to_owned();
@@ -155,58 +134,45 @@ fn visibility(xml_text: &str, range: Area, hidden: &HashSet<i64>) -> Result<Stri
             continue;
         }
         seen.insert(index);
-        let mut attrs = row.attributes.clone();
-        attrs.retain(|(k, _)| k != "hidden");
-        if hidden.contains(&index) {
-            attrs.push(("hidden".into(), "1".into()));
-        }
-        let attr = attrs
-            .iter()
-            .map(|(k, v)| format!(" {k}=\"{}\"", tables::escape(v)))
-            .collect::<String>();
-        let self_closing = row.open_end == row.end;
-        let opener = format!(
-            "<{}{attr}{}>",
-            row.name,
-            if self_closing { "/" } else { "" }
+        result = set_el_attr(
+            &result,
+            row,
+            "hidden",
+            hidden.contains(&index).then(|| "1".into()),
         );
-        result = tables::replace_range(&result, row.start, row.open_end, &opener);
     }
-    let mut missing = hidden
+    let mut missing: Vec<_> = hidden
         .iter()
         .copied()
         .filter(|r| *r > range.r1 && *r <= range.r2 && !seen.contains(r))
-        .collect::<Vec<_>>();
+        .collect();
     missing.sort_unstable();
     for row in missing {
         let number = row + 1;
         let item = format!("<row r=\"{number}\" hidden=\"1\"/>");
-        let mut at = None;
-        for existing in xml::root_elements(&result, "row")? {
-            if existing
-                .attribute("r")
-                .and_then(|n| n.parse::<i64>().ok())
-                .is_some_and(|n| n > number)
-            {
-                at = Some(existing.start);
-                break;
-            }
-        }
+        let at = xml::root_elements(&result, "row")?
+            .into_iter()
+            .find(|e| {
+                e.attribute("r")
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .is_some_and(|n| n > number)
+            })
+            .map(|e| e.start);
         if let Some(at) = at {
-            result = tables::replace_range(&result, at, at, &item);
+            result = insert_at(&result, at, &item);
         } else {
-            let data = tables::first(&result, "sheetData")?
+            let data = first_element(&result, "sheetData")?
                 .ok_or("Worksheet has no sheetData element.")?;
-            if data.open_end == data.end {
-                result = tables::replace_range(
+            result = if data.open_end == data.end {
+                splice(
                     &result,
                     data.start,
                     data.end,
                     &format!("<sheetData>{item}</sheetData>"),
-                );
+                )
             } else {
-                result = tables::replace_range(&result, data.close_start, data.close_start, &item);
-            }
+                insert_at(&result, data.close_start, &item)
+            };
         }
     }
     Ok(result)
@@ -217,7 +183,7 @@ fn apply_state(
     state: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let filter = state.get("filter").filter(|v| !v.is_null());
+    let filter = state.non_null("filter");
     let visibility_range = Area::from_value(
         state
             .get("visibilityRange")
@@ -228,15 +194,13 @@ fn apply_state(
         None => visibility_range,
     };
     let hidden = state
-        .get("hiddenRows")
-        .and_then(Value::as_array)
-        .ok_or("Filter needs hiddenRows.")?
+        .req_arr("hiddenRows", "Filter needs hiddenRows.")?
         .iter()
         .map(|v| v.as_i64().ok_or_else(|| "Invalid hidden row.".to_owned()))
         .collect::<Result<HashSet<_>, _>>()?;
     let mut route = None;
     for table in tables::sheet_tables(pkg, worksheet)? {
-        let Some(root) = tables::first(&table.xml, "table")? else {
+        let Some(root) = first_element(&table.xml, "table")? else {
             continue;
         };
         let Some(area) = root
@@ -263,9 +227,9 @@ fn apply_state(
         }
     }
     let sheet = pkg.read_text(worksheet)?;
-    if let Some((table, mut area, header, totals)) = route {
+    let sheet_xml = if let Some((table, mut area, header, totals)) = route {
         let mut xml_text = table.xml.clone();
-        let old = tables::first(&xml_text, "autoFilter")?;
+        let old = first_element(&xml_text, "autoFilter")?;
         let element = if header == 0 {
             String::new()
         } else {
@@ -278,29 +242,31 @@ fn apply_state(
             )?
         };
         if let Some(old) = old {
-            xml_text = tables::replace_range(&xml_text, old.start, old.end, &element);
+            xml_text = splice(&xml_text, old.start, old.end, &element);
         } else if !element.is_empty() {
-            let root = tables::first(&xml_text, "table")?.ok_or("Malformed table.")?;
-            xml_text = tables::replace_range(&xml_text, root.open_end, root.open_end, &element);
+            let root = first_element(&xml_text, "table")?.ok_or("Malformed table.")?;
+            xml_text = insert_at(&xml_text, root.open_end, &element);
         }
-        pkg.write(&table.path, xml_text)?;
-        touched.insert(table.path);
-        pkg.write(worksheet, visibility(&sheet, visibility_range, &hidden)?)?;
+        pkg.write_touched(&table.path, xml_text, touched)?;
+        sheet.as_ref().clone()
     } else {
         let element = match filter {
             Some(f) => filter_element(match_area, Some(f), 0, None)?,
             None => String::new(),
         };
-        let mut xml_text = sheet.as_ref().clone();
-        if let Some(old) = tables::first(&xml_text, "autoFilter")? {
-            xml_text = tables::replace_range(&xml_text, old.start, old.end, &element);
+        if let Some(old) = first_element(&sheet, "autoFilter")? {
+            splice(&sheet, old.start, old.end, &element)
         } else if !element.is_empty() {
-            xml_text = insert_after_data(&xml_text, &element)?;
+            insert_after_data(&sheet, &element)?
+        } else {
+            sheet.as_ref().clone()
         }
-        pkg.write(worksheet, visibility(&xml_text, visibility_range, &hidden)?)?;
-    }
-    touched.insert(worksheet.into());
-    Ok(())
+    };
+    pkg.write_touched(
+        worksheet,
+        visibility(&sheet_xml, visibility_range, &hidden)?,
+        touched,
+    )
 }
 pub(super) fn apply(
     pkg: &mut PackageEditor<'_>,
@@ -308,15 +274,10 @@ pub(super) fn apply(
     resolved: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    if let Some(states) = resolved.get("filterStates").and_then(Value::as_array) {
-        for filter in states {
-            let name = filter
-                .get("sheetName")
-                .and_then(Value::as_str)
-                .ok_or("Filter needs sheetName.")?;
-            let path = state.path_for(pkg, name)?;
-            apply_state(pkg, &path, filter, touched)?;
-        }
+    for filter in resolved.arr_or_empty("filterStates") {
+        let name = filter.req_str("sheetName", "Filter needs sheetName.")?;
+        let path = state.path_for(pkg, name)?;
+        apply_state(pkg, &path, filter, touched)?;
     }
     Ok(())
 }
@@ -366,36 +327,20 @@ mod tests {
     }
     #[test]
     fn routes_table_filter_and_updates_sheet_visibility() {
-        use super::super::package::EntrySource;
-        use std::{collections::HashMap, sync::Arc};
-        struct Source(HashMap<String, String>);
-        impl EntrySource for Source {
-            fn paths(&mut self) -> Result<Vec<String>, String> {
-                Ok(self.0.keys().cloned().collect())
-            }
-            fn read_text(&mut self, p: &str) -> Result<Arc<String>, String> {
-                self.0
-                    .get(p)
-                    .cloned()
-                    .map(Arc::new)
-                    .ok_or_else(|| format!("missing {p}"))
-            }
-            fn can_patch(&mut self, _: &str) -> Result<bool, String> {
-                Ok(true)
-            }
-            fn contains_text(&mut self, p: &str, n: &str) -> Result<bool, String> {
-                Ok(self.0.get(p).is_some_and(|v| v.contains(n)))
-            }
-            fn short_date_pattern(&mut self) -> Result<String, String> {
-                Ok("m/d/yyyy".into())
-            }
-            fn release_text(&mut self, _: &str) {}
-        }
-        let mut source=Source(HashMap::from([
-            ("xl/worksheets/sheet1.xml".into(),"<worksheet><sheetData><row r=\"1\"/><row r=\"2\"/></sheetData></worksheet>".into()),
-            ("xl/worksheets/_rels/sheet1.xml.rels".into(),"<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table1.xml\"/></Relationships>".into()),
-            ("xl/tables/table1.xml".into(),"<table name=\"Sales\" ref=\"A1:C4\" totalsRowCount=\"1\"><autoFilter ref=\"A1:C3\"/></table>".into()),
-        ]));
+        let mut source = super::super::package::MemSource::new([
+            (
+                "xl/worksheets/sheet1.xml",
+                "<worksheet><sheetData><row r=\"1\"/><row r=\"2\"/></sheetData></worksheet>",
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table1.xml\"/></Relationships>",
+            ),
+            (
+                "xl/tables/table1.xml",
+                "<table name=\"Sales\" ref=\"A1:C4\" totalsRowCount=\"1\"><autoFilter ref=\"A1:C3\"/></table>",
+            ),
+        ]);
         let mut pkg = PackageEditor::new(&mut source);
         let mut touched = HashSet::new();
         let snapshot = json!({"filter":{"range":{"startRow":0,"startColumn":1,"endRow":2,"endColumn":2},"columns":[{"colId":0,"values":["x"]}]},"visibilityRange":{"startRow":0,"startColumn":0,"endRow":2,"endColumn":2},"hiddenRows":[1]});

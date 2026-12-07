@@ -1,81 +1,26 @@
 //! Copy-on-write editor for workbook styles.
 use super::style_entries::{children, resolve, slots};
+pub(super) use super::xml::escape as esc;
+use super::xml::{JsonExt, find_attr_span, insert_at, span_in, splice};
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub(super) fn attr<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let mut quote = 0;
-    let end = xml
-        .bytes()
-        .position(|b| {
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                }
-                false
-            } else if b == b'\'' || b == b'"' {
-                quote = b;
-                false
-            } else {
-                b == b'>'
-            }
-        })
-        .unwrap_or(xml.len());
-    let opening = &xml[..end];
-    let bytes = opening.as_bytes();
-    let mut at = opening.find(char::is_whitespace)?;
-    while at < bytes.len() {
-        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
-            at += 1;
-        }
-        let start = at;
-        while at < bytes.len()
-            && !bytes[at].is_ascii_whitespace()
-            && !matches!(bytes[at], b'=' | b'/')
-        {
-            at += 1;
-        }
-        if start == at {
-            at += 1;
-            continue;
-        }
-        let key = &opening[start..at];
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        if bytes.get(at) != Some(&b'=') {
-            continue;
-        }
-        at += 1;
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        let quote = *bytes.get(at)?;
-        if quote != b'"' && quote != b'\'' {
-            return None;
-        }
-        at += 1;
-        let start_value = at;
-        while at < bytes.len() && bytes[at] != quote {
-            at += 1;
-        }
-        if at == bytes.len() {
-            return None;
-        }
-        if key == name {
-            return Some(&opening[start_value..at]);
-        }
-        at += 1;
-    }
-    None
+    find_attr_span(xml, name).map(|(_, _, vs, ve)| &xml[vs..ve])
 }
-pub(super) fn esc(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+fn wrap_section(tag: &str, entries: &[String]) -> String {
+    format!(
+        "<{tag} count=\"{}\">{}</{tag}>",
+        entries.len(),
+        entries.concat()
+    )
+}
+fn child_xml<'a>(base: &'a str, tag: &str) -> &'a str {
+    let inner = children(base).into_iter().next().map_or("", |e| e.inner);
+    children(inner)
+        .into_iter()
+        .find(|e| e.name == tag)
+        .map_or("", |e| e.xml)
 }
 fn string(value: &Value) -> String {
     match value {
@@ -100,33 +45,29 @@ fn replace_section(xml: &str, tag: &str, elements: &[String]) -> String {
     let Some(entry) = children(root.inner).into_iter().find(|e| e.name == tag) else {
         return xml.to_owned();
     };
-    let start = entry.xml.as_ptr() as usize - xml.as_ptr() as usize;
-    let open_end = entry.xml.find('>').unwrap_or(entry.xml.len());
-    let open = &entry.xml[..open_end];
+    let (start, end) = span_in(xml, entry.xml);
+    let open = &entry.xml[..entry.xml.find('>').unwrap_or(entry.xml.len())];
     let attrs = open
         .strip_prefix(&format!("<{tag}"))
         .unwrap_or("")
         .trim_end_matches('/')
         .trim_end();
     let count_attr = format!("count=\"{}\"", elements.len());
-    let attrs = if let Some(old) = attr(open, "count") {
-        attrs.replacen(&format!("count=\"{old}\""), &count_attr, 1)
-    } else {
-        format!(" {count_attr}{attrs}")
+    let attrs = match attr(open, "count") {
+        Some(old) => attrs.replacen(&format!("count=\"{old}\""), &count_attr, 1),
+        None => format!(" {count_attr}{attrs}"),
     };
-    let replacement = format!("<{tag}{attrs}>{}</{tag}>", elements.concat());
-    format!(
-        "{}{}{}",
-        &xml[..start],
-        replacement,
-        &xml[start + entry.xml.len()..]
+    splice(
+        xml,
+        start,
+        end,
+        &format!("<{tag}{attrs}>{}</{tag}>", elements.concat()),
     )
 }
 fn insert_after_section(xml: &str, tag: &str, insertion: &str) -> Option<String> {
     let root = children(xml).into_iter().next()?;
     let entry = children(root.inner).into_iter().find(|e| e.name == tag)?;
-    let end = entry.xml.as_ptr() as usize - xml.as_ptr() as usize + entry.xml.len();
-    Some(format!("{}{insertion}{}", &xml[..end], &xml[end..]))
+    Some(insert_at(xml, span_in(xml, entry.xml).1, insertion))
 }
 fn intern(entries: &mut Vec<String>, value: String) -> usize {
     if let Some(index) = entries.iter().position(|e| e == &value) {
@@ -162,29 +103,20 @@ fn solid_fill(value: &Value) -> Result<String, String> {
 }
 fn fill(value: &Value) -> Result<String, String> {
     if let Some(gradient) = value.get("gradient") {
-        let kind = gradient.get("type").and_then(Value::as_str).unwrap_or("");
+        let kind = gradient.str_or("type");
         let mut attrs = Vec::new();
         if kind == "path" {
             attrs.push("type=\"path\"".to_owned());
-        }
-        if kind != "path"
-            && let Some(angle) = gradient.get("angle")
-        {
-            attrs.push(format!("degree=\"{}\"", string(angle)));
-        }
-        if kind == "path" {
             for edge in ["left", "right", "top", "bottom"] {
                 if let Some(v) = gradient.get(edge) {
                     attrs.push(format!("{edge}=\"{}\"", string(v)));
                 }
             }
+        } else if let Some(angle) = gradient.get("angle") {
+            attrs.push(format!("degree=\"{}\"", string(angle)));
         }
         let mut stops = String::new();
-        for stop in gradient
-            .get("stops")
-            .and_then(Value::as_array)
-            .ok_or("Gradient fill has no stops.")?
-        {
+        for stop in gradient.req_arr("stops", "Gradient fill has no stops.")? {
             stops.push_str(&format!(
                 "<stop position=\"{}\"><color {}/></stop>",
                 string(
@@ -203,10 +135,7 @@ fn fill(value: &Value) -> Result<String, String> {
             "<fill><gradientFill{attrs}>{stops}</gradientFill></fill>"
         ));
     }
-    let pattern = value
-        .get("pattern")
-        .and_then(Value::as_str)
-        .ok_or("Fill has no pattern.")?;
+    let pattern = value.req_str("pattern", "Fill has no pattern.")?;
     let fg = value.get("fg").ok_or("Fill has no foreground color.")?;
     if pattern == "solid" && value.get("bg").is_none() {
         return solid_fill(fg);
@@ -223,41 +152,24 @@ fn fill(value: &Value) -> Result<String, String> {
     ))
 }
 fn font(base: &str, delta: &Value) -> Result<String, String> {
-    let original = children(base)
-        .into_iter()
-        .next()
-        .map(|e| e.inner)
-        .unwrap_or("");
-    let mut removed = Vec::new();
-    let mut added = String::new();
-    for (field, tag) in [("bold", "b"), ("italic", "i")] {
-        if let Some(v) = delta.get(field) {
+    let original = children(base).into_iter().next().map_or("", |e| e.inner);
+    let (mut removed, mut added) = (Vec::new(), String::new());
+    for (field, tag) in [("bold", "b"), ("italic", "i"), ("strikethrough", "strike")] {
+        if delta.get(field).is_some() {
             removed.push(tag);
-            if v.as_bool() == Some(true) {
+            if delta.is_true(field) {
                 added.push_str(&format!("<{tag}/>"));
             }
         }
     }
     if delta.get("underline").is_some() || delta.get("underlineStyle").is_some() {
         removed.push("u");
-        if delta
-            .get("underline")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
-            added.push_str(
-                if delta.get("underlineStyle").and_then(Value::as_str) == Some("double") {
-                    "<u val=\"double\"/>"
-                } else {
-                    "<u/>"
-                },
-            );
-        }
-    }
-    if let Some(v) = delta.get("strikethrough") {
-        removed.push("strike");
-        if v.as_bool() == Some(true) {
-            added.push_str("<strike/>");
+        if !delta.is_false("underline") {
+            added.push_str(if delta.str_f("underlineStyle") == Some("double") {
+                "<u val=\"double\"/>"
+            } else {
+                "<u/>"
+            });
         }
     }
     if let Some(v) = delta.get("vertAlign") {
@@ -276,19 +188,18 @@ fn font(base: &str, delta: &Value) -> Result<String, String> {
             added.push_str(&format!("<color {}/>", color(v)?));
         }
     }
-    if let Some(v) = delta.get("fontFamily").and_then(Value::as_str) {
+    if let Some(v) = delta.str_f("fontFamily") {
         removed.extend(["name", "scheme"]);
         added.push_str(&format!("<name val=\"{}\"/>", esc(v)));
     }
-    let mut inner = String::new();
-    let mut cursor = 0;
+    let (mut inner, mut cursor) = (String::new(), 0);
     for child in children(original) {
-        let start = child.xml.as_ptr() as usize - original.as_ptr() as usize;
+        let (start, end) = span_in(original, child.xml);
         inner.push_str(&original[cursor..start]);
         if !removed.contains(&child.name) {
             inner.push_str(child.xml);
         }
-        cursor = start + child.xml.len();
+        cursor = end;
     }
     inner.push_str(&original[cursor..]);
     let content = format!("{added}{inner}");
@@ -403,23 +314,12 @@ fn alignment(base: &str, delta: &Value) -> String {
     }
 }
 fn protection(base: &str, delta: &Value) -> String {
-    let inner = children(base)
-        .into_iter()
-        .next()
-        .map(|e| e.inner)
-        .unwrap_or("");
-    let existing = children(inner)
-        .into_iter()
-        .find(|e| e.name == "protection")
-        .map(|e| e.xml)
-        .unwrap_or("");
+    let existing = child_xml(base, "protection");
     let locked = delta
-        .get("protectionLocked")
-        .and_then(Value::as_bool)
+        .bool_f("protectionLocked")
         .or_else(|| (attr(existing, "locked") == Some("0")).then_some(false));
     let hidden = delta
-        .get("protectionHidden")
-        .and_then(Value::as_bool)
+        .bool_f("protectionHidden")
         .or_else(|| (attr(existing, "hidden") == Some("1")).then_some(true));
     let mut attrs = Vec::new();
     if locked == Some(false) {
@@ -533,11 +433,7 @@ impl StylesheetEditor {
     }
 
     pub(super) fn intern_dxf(&mut self, xml: &str) -> Result<usize, String> {
-        if let Some(index) = self.dxfs.iter().position(|existing| existing == xml) {
-            return Ok(index);
-        }
-        self.dxfs.push(xml.to_owned());
-        Ok(self.dxfs.len() - 1)
+        Ok(intern(&mut self.dxfs, xml.to_owned()))
     }
 
     fn intern_number_format(&mut self, pattern: &str) -> Result<usize, String> {
@@ -598,19 +494,9 @@ impl StylesheetEditor {
         let mut fill_id = index(&base, "fillId");
         let mut number_id = index(&base, "numFmtId");
         let mut border_id = index(&base, "borderId");
-        if [
-            "bold",
-            "italic",
-            "underline",
-            "underlineStyle",
-            "strikethrough",
-            "vertAlign",
-            "fontFamily",
-            "fontSize",
-            "fontColor",
-        ]
-        .iter()
-        .any(|key| delta.get(*key).is_some())
+        if "bold italic underline underlineStyle strikethrough vertAlign fontFamily fontSize fontColor"
+            .split(' ')
+            .any(|key| delta.get(key).is_some())
         {
             let value = font(
                 resolve(
@@ -697,11 +583,7 @@ impl StylesheetEditor {
         if self.had_borders {
             result = replace_section(&result, "borders", &self.borders);
         } else if self.borders.len() > self.original_counts[3] {
-            let section = format!(
-                "<borders count=\"{}\">{}</borders>",
-                self.borders.len(),
-                self.borders.concat()
-            );
+            let section = wrap_section("borders", &self.borders);
             if let Some(updated) = insert_after_section(&result, "fills", &section) {
                 result = updated;
             }
@@ -710,11 +592,7 @@ impl StylesheetEditor {
         if self.had_dxfs {
             result = replace_section(&result, "dxfs", &self.dxfs);
         } else if !self.dxfs.is_empty() {
-            let section = format!(
-                "<dxfs count=\"{}\">{}</dxfs>",
-                self.dxfs.len(),
-                self.dxfs.concat()
-            );
+            let section = wrap_section("dxfs", &self.dxfs);
             if let Some(updated) = insert_after_section(&result, "cellStyles", &section)
                 .or_else(|| insert_after_section(&result, "cellXfs", &section))
             {
@@ -725,14 +603,7 @@ impl StylesheetEditor {
             if section(&result, "numFmts").is_some() {
                 result = replace_section(&result, "numFmts", &self.num_fmts);
             } else if let Some(at) = result.find("<fonts") {
-                result.insert_str(
-                    at,
-                    &format!(
-                        "<numFmts count=\"{}\">{}</numFmts>",
-                        self.num_fmts.len(),
-                        self.num_fmts.concat()
-                    ),
-                );
+                result.insert_str(at, &wrap_section("numFmts", &self.num_fmts));
             }
         }
         result
@@ -754,31 +625,14 @@ pub(super) fn add_default_stylesheet(
         "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
     );
     const TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
-    pkg.add("xl/styles.xml", STYLE_XML.into());
-    touched.insert("xl/styles.xml".into());
-    let rel_path = "xl/_rels/workbook.xml.rels";
-    let rels = pkg.read_text(rel_path)?;
-    if !rels.contains(&format!("Type=\"{TYPE}\"")) {
-        let id = super::sheets::next_free_relationship_id(&rels);
-        let relationship =
-            format!("<Relationship Id=\"{id}\" Type=\"{TYPE}\" Target=\"styles.xml\"/>");
-        pkg.write(
-            rel_path,
-            rels.replace(
-                "</Relationships>",
-                &format!("{relationship}</Relationships>"),
-            ),
-        )?;
-        touched.insert(rel_path.into());
-    }
-    let path = "[Content_Types].xml";
-    let types = pkg.read_text(path)?;
-    if !types.contains("PartName=\"/xl/styles.xml\"") {
-        let entry = "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>";
-        pkg.write(path, types.replace("</Types>", &format!("{entry}</Types>")))?;
-        touched.insert(path.into());
-    }
-    Ok(())
+    pkg.register_workbook_part(
+        "xl/styles.xml",
+        STYLE_XML.into(),
+        TYPE,
+        "styles.xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+        touched,
+    )
 }
 
 #[cfg(test)]

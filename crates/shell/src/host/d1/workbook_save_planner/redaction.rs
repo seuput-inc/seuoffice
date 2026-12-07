@@ -1,125 +1,56 @@
 //! The redaction record follows sheet copies, renames and structural moves.
-use super::{package::PackageEditor, xml};
+use super::{
+    package::PackageEditor,
+    sheets::next_free_relationship_id,
+    structure::{Axis, Span, move_range, parse_shift},
+    xml::{self, JsonExt, append_defined_names, escape_text, regex},
+};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 const PART: &str = "xl/gxRedactions.json";
 const RELS: &str = "xl/_rels/workbook.xml.rels";
 const TYPES: &str = "[Content_Types].xml";
 const REL_TYPE: &str = "https://schemas.genspark.ai/genoffice/2026/relationships/redactions";
-use serde_json::{Value, json};
 
-fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
-}
-fn list<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], String> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(&[]),
-        Some(Value::Array(items)) => Ok(items),
-        _ => Err(format!("{key} must be an array")),
-    }
-}
 fn integer(value: &Value, key: &str) -> Result<i64, String> {
     value
-        .get(key)
-        .and_then(Value::as_i64)
+        .i64_f(key)
         .ok_or_else(|| format!("Invalid redaction coordinate {key}."))
-}
-fn moved_range(start: i64, end: i64, op: &Value) -> Result<Option<(i64, i64)>, String> {
-    let index = integer(op, "index")?;
-    let count = integer(op, "count")?;
-    if index < 0 || count <= 0 {
-        return Err("Invalid structural operation.".into());
-    }
-    let last = index
-        .checked_add(count - 1)
-        .ok_or("Structural operation overflow.")?;
-    let kind = text(op, "kind").ok_or("Invalid structural operation.")?;
-    if kind == "move-rows" {
-        let before = integer(op, "before")?;
-        let after = index
-            .checked_add(count)
-            .ok_or("Structural operation overflow.")?;
-        if before >= index && before <= after {
-            return Err("A row move has a target inside the moved block — aborted.".into());
-        }
-        let (a, b, c, d) = if before > index {
-            (index, last, after, before - 1)
-        } else {
-            (before, index - 1, index, last)
-        };
-        if end < a || start > d || (start <= a && end >= d) {
-            return Ok(Some((start, end)));
-        }
-        if start >= a && end <= b {
-            let delta = d - c + 1;
-            return Ok(Some((start + delta, end + delta)));
-        }
-        if start >= c && end <= d {
-            let delta = b - a + 1;
-            return Ok(Some((start - delta, end - delta)));
-        }
-        return Err("A range partially overlaps the moved rows — the move cannot be saved.".into());
-    }
-    if kind == "insert-rows" || kind == "insert-cols" {
-        let shift = |n: i64| {
-            if n >= index {
-                n.checked_add(count).ok_or("Structural operation overflow.")
-            } else {
-                Ok(n)
-            }
-        };
-        return Ok(Some((shift(start)?, shift(end)?)));
-    }
-    if kind == "remove-rows" || kind == "remove-cols" {
-        if start >= index && end <= last {
-            return Ok(None);
-        }
-        let first = if start > last {
-            start - count
-        } else if start >= index {
-            index
-        } else {
-            start
-        };
-        let final_ = if end > last {
-            end - count
-        } else if end >= index {
-            index - 1
-        } else {
-            end
-        };
-        return Ok((final_ >= first).then_some((first, final_)));
-    }
-    Err(format!("Unknown structural operation {kind}."))
 }
 fn moved_mark(mark: &Value, ops: &[Value]) -> Result<Option<Value>, String> {
     let mut value = mark.clone();
     for op in ops.iter().filter(|op| op.get("index").is_some()) {
-        let kind = text(op, "kind").ok_or("Invalid structural operation.")?;
-        let (from, to) = if kind == "insert-cols" || kind == "remove-cols" {
+        if integer(op, "index")? < 0 || integer(op, "count")? <= 0 {
+            return Err("Invalid structural operation.".into());
+        }
+        let kind = op.req_str("kind", "Invalid structural operation.")?;
+        let (axis, shift) =
+            parse_shift(op)?.ok_or_else(|| format!("Unknown structural operation {kind}."))?;
+        let (from, to) = if axis == Axis::Column {
             ("startColumn", "endColumn")
         } else {
             ("startRow", "endRow")
         };
-        let Some((start, end)) = moved_range(integer(&value, from)?, integer(&value, to)?, op)?
-        else {
+        let span = Span {
+            start: integer(&value, from)?,
+            end: integer(&value, to)?,
+        };
+        let Some(moved) = move_range(span, shift)? else {
             return Ok(None);
         };
         let object = value.as_object_mut().ok_or("Invalid redaction mark.")?;
-        object.insert(from.into(), json!(start));
-        object.insert(to.into(), json!(end));
+        object.insert(from.into(), json!(moved.start));
+        object.insert(to.into(), json!(moved.end));
     }
     Ok(Some(value))
-}
-fn marks_for(state: &Value) -> Result<&[Value], String> {
-    list(state, "marks")
 }
 fn moved_marks(marks: &[Value], sheet: &str, structural: &[Value]) -> Result<Vec<Value>, String> {
     let ops = match structural
         .iter()
-        .find(|op| text(op, "sheetName") == Some(sheet))
+        .find(|op| op.str_f("sheetName") == Some(sheet))
     {
-        Some(entry) => list(entry, "ops")?,
+        Some(entry) => entry.opt_arr("ops")?,
         None => &[],
     };
     let mut result = Vec::new();
@@ -136,46 +67,45 @@ pub(super) fn rekey(
     plan: Option<&Value>,
     structural: &[Value],
 ) -> Result<Vec<Value>, String> {
-    let renames = match plan {
-        Some(plan) => list(plan, "renames")?,
-        None => &[],
+    let plan_arr = |k| match plan {
+        Some(p) => p.opt_arr(k),
+        None => Ok(&[][..]),
     };
-    let removals = match plan {
-        Some(plan) => list(plan, "removals")?,
-        None => &[],
-    };
-    let additions = match plan {
-        Some(plan) => list(plan, "additions")?,
-        None => &[],
-    };
+    let (renames, removals, additions) = (
+        plan_arr("renames")?,
+        plan_arr("removals")?,
+        plan_arr("additions")?,
+    );
     let renamed: HashMap<&str, &str> = renames
         .iter()
-        .filter_map(|v| Some((text(v, "sheetName")?, text(v, "newName")?)))
+        .filter_map(|v| Some((v.str_f("sheetName")?, v.str_f("newName")?)))
         .collect();
     let removed: HashSet<&str> = removals.iter().filter_map(Value::as_str).collect();
-    let added: HashSet<&str> = additions.iter().filter_map(|v| text(v, "name")).collect();
+    let added: HashSet<&str> = additions.iter().filter_map(|v| v.str_f("name")).collect();
     let is_added = |state: &Value| {
-        text(state, "sheetName").is_some_and(|name| {
+        state.str_f("sheetName").is_some_and(|name| {
             added.contains(name) && !removed.contains(name) && !renamed.contains_key(name)
         })
     };
     let mut result = Vec::new();
     for state in states.iter().filter(|state| !is_added(state)) {
-        let name = text(state, "sheetName").ok_or("Invalid redaction sheet.")?;
+        let name = state.req_str("sheetName", "Invalid redaction sheet.")?;
         if !removed.contains(name) {
-            result.push(json!({"sheetName":renamed.get(name).copied().unwrap_or(name),"marks":moved_marks(marks_for(state)?, name, structural)?}));
+            result.push(json!({
+                "sheetName": renamed.get(name).copied().unwrap_or(name),
+                "marks": moved_marks(state.opt_arr("marks")?, name, structural)?
+            }));
         }
     }
     for addition in additions {
-        let name = text(addition, "name").ok_or("Invalid added sheet.")?;
-        let source = text(addition, "sourceSheetName");
-        let mut seen = HashSet::new();
-        let mut marks = Vec::new();
+        let name = addition.req_str("name", "Invalid added sheet.")?;
+        let source = addition.str_f("sourceSheetName");
+        let (mut seen, mut marks) = (HashSet::new(), Vec::new());
         for state in states.iter().filter(|state| {
-            (!is_added(state) && source.is_some() && text(state, "sheetName") == source)
-                || (is_added(state) && text(state, "sheetName") == Some(name))
+            (!is_added(state) && source.is_some() && state.str_f("sheetName") == source)
+                || (is_added(state) && state.str_f("sheetName") == Some(name))
         }) {
-            for mark in marks_for(state)? {
+            for mark in state.opt_arr("marks")? {
                 let key = serde_json::to_string(&json!([
                     mark.get("startRow"),
                     mark.get("endRow"),
@@ -190,7 +120,10 @@ pub(super) fn rekey(
             }
         }
         if !marks.is_empty() {
-            result.push(json!({"sheetName":name,"marks":moved_marks(&marks, name, structural)?}));
+            result.push(json!({
+                "sheetName": name,
+                "marks": moved_marks(&marks, name, structural)?
+            }));
         }
     }
     Ok(result)
@@ -203,11 +136,12 @@ pub(super) fn prepare(
     request: &Value,
     original_workbook: &str,
 ) -> Result<Option<Vec<Value>>, String> {
-    let structural = list(request, "structuralOps")?;
-    let plan = request.get("sheetPlan").filter(|v| !v.is_null());
+    let structural = request.opt_arr("structuralOps")?;
+    let plan = request.non_null("sheetPlan");
     let mut moves = false;
     for sheet in structural {
-        if list(sheet, "ops")?
+        if sheet
+            .opt_arr("ops")?
             .iter()
             .any(|op| op.get("index").is_some())
         {
@@ -218,20 +152,19 @@ pub(super) fn prepare(
     if let Some(plan) = plan {
         let names: Vec<_> = xml::root_elements(original_workbook, "sheet")?
             .into_iter()
-            .filter_map(|element| element.attribute("name").map(str::to_owned))
+            .filter_map(|el| el.attribute("name").map(str::to_owned))
             .collect();
-        let order = list(plan, "order")?;
-        moves |= !list(plan, "renames")?.is_empty()
-            || !list(plan, "removals")?.is_empty()
-            || !list(plan, "additions")?.is_empty()
+        let order = plan.opt_arr("order")?;
+        moves |= !plan.opt_arr("renames")?.is_empty()
+            || !plan.opt_arr("removals")?.is_empty()
+            || !plan.opt_arr("additions")?.is_empty()
             || order.len() != names.len()
             || order
                 .iter()
                 .zip(&names)
                 .any(|(name, original)| name.as_str() != Some(original.as_str()));
     }
-    let explicit = request.get("redactionStates").filter(|v| !v.is_null());
-    let states = if let Some(value) = explicit {
+    let states = if let Some(value) = request.non_null("redactionStates") {
         Some(
             value
                 .as_array()
@@ -254,16 +187,15 @@ pub(super) fn prepare(
 fn write_order(states: &[Value]) -> Result<Vec<&Value>, String> {
     let mut result = Vec::new();
     for state in states {
-        if !marks_for(state)?.is_empty() {
-            text(state, "sheetName").ok_or("Invalid redaction sheet.")?;
+        if !state.opt_arr("marks")?.is_empty() {
+            state.req_str("sheetName", "Invalid redaction sheet.")?;
             result.push(state);
         }
     }
     result.sort_by(|left, right| {
-        text(left, "sheetName")
-            .unwrap_or("")
+        left.str_or("sheetName")
             .encode_utf16()
-            .cmp(text(right, "sheetName").unwrap_or("").encode_utf16())
+            .cmp(right.str_or("sheetName").encode_utf16())
     });
     Ok(result)
 }
@@ -271,10 +203,10 @@ fn write_order(states: &[Value]) -> Result<Vec<&Value>, String> {
 fn serialize(states: &[Value]) -> Result<String, String> {
     let mut sheets = Vec::new();
     for state in write_order(states)? {
-        let mut marks = marks_for(state)?.to_vec();
+        let mut marks = state.opt_arr("marks")?.to_vec();
         marks.sort_by_key(|mark| {
             ["startRow", "startColumn", "endRow", "endColumn"]
-                .map(|key| mark.get(key).and_then(Value::as_i64).unwrap_or(0))
+                .map(|key| mark.i64_f(key).unwrap_or(0))
         });
         let mut output = Vec::new();
         for mark in marks {
@@ -290,7 +222,7 @@ fn serialize(states: &[Value]) -> Result<String, String> {
             }
             output.push(Value::Object(object));
         }
-        sheets.push(json!({"name":text(state, "sheetName").ok_or("Invalid redaction sheet.")?,"marks":output}));
+        sheets.push(json!({"name": state.req_str("sheetName", "Invalid redaction sheet.")?, "marks": output}));
     }
     serde_json::to_string_pretty(&json!({"version":1,"sheets":sheets}))
         .map(|s| format!("{s}\n"))
@@ -311,7 +243,7 @@ pub(super) fn recorded(
             Ok(Value::Array(states)) => {
                 return Ok(states
                     .iter()
-                    .any(|s| marks_for(s).is_ok_and(|m| !m.is_empty()))
+                    .any(|s| s.opt_arr("marks").is_ok_and(|m| !m.is_empty()))
                     .then_some(states));
             }
             Ok(_) => damage = Some("Invalid redaction record.".to_owned()),
@@ -320,15 +252,14 @@ pub(super) fn recorded(
         Ok(false) => {}
         Err(error) => damage = Some(error),
     }
-    let parsed = file_parse::xlsx::workbook_redaction_mirror(workbook);
-    let result = match parsed {
+    let result = match file_parse::xlsx::workbook_redaction_mirror(workbook) {
         Ok(Value::Array(states)) if damage.is_none() || !states.is_empty() => Ok(states),
         Ok(_) => Err(damage.unwrap_or_else(|| "Invalid redaction mirror.".into())),
         Err(error) => Err(error),
     }.map_err(|error| format!("The record of the cells hidden from AI cannot be read, so this save cannot move rows, columns or sheets: the hidden cells would no longer be covered. Undo the row, column and sheet changes and save again. ({error})"))?;
     Ok(result
         .iter()
-        .any(|s| marks_for(s).is_ok_and(|m| !m.is_empty()))
+        .any(|s| s.opt_arr("marks").is_ok_and(|m| !m.is_empty()))
         .then_some(result))
 }
 
@@ -339,82 +270,48 @@ pub(super) fn apply_part(
     states: &[Value],
 ) -> Result<(), String> {
     let empty = states.iter().try_fold(true, |empty, state| {
-        Ok::<_, String>(empty && marks_for(state)?.is_empty())
+        Ok::<_, String>(empty && state.opt_arr("marks")?.is_empty())
     })?;
     if empty {
         if !pkg.has(PART)? {
             return Ok(());
         }
-        pkg.remove(PART);
-        touched.insert(PART.into());
+        pkg.remove_touched(PART, touched);
         let rels = pkg.read_text(RELS)?;
         let matches: Vec<_> = xml::root_elements(&rels, "Relationship")?
             .into_iter()
-            .filter(|element| element.attribute("Type") == Some(REL_TYPE))
+            .filter(|el| el.attribute("Type") == Some(REL_TYPE))
             .collect();
-        let updated = xml::remove_elements(&rels, &matches);
-        if updated != *rels {
-            pkg.write(RELS, updated)?;
-            touched.insert(RELS.into());
-        }
-        let types = pkg.read_text(TYPES)?;
-        let matches: Vec<_> = xml::root_elements(&types, "Override")?
-            .into_iter()
-            .filter(|element| element.attribute("PartName") == Some("/xl/gxRedactions.json"))
-            .collect();
-        let updated = xml::remove_elements(&types, &matches);
-        if updated != *types {
-            pkg.write(TYPES, updated)?;
-            touched.insert(TYPES.into());
-        }
-        return Ok(());
+        pkg.write_if_changed(RELS, &rels, xml::remove_elements(&rels, &matches), touched)?;
+        return pkg.remove_override(PART, touched);
     }
     let content = serialize(states)?;
-    if pkg.has(PART)? {
-        pkg.write(PART, content)?;
-    } else {
-        pkg.add(PART, content);
-    }
-    touched.insert(PART.into());
+    let exists = pkg.has(PART)?;
+    pkg.upsert_touched(PART, content, exists, touched)?;
     let rels = pkg.read_text(RELS)?;
-    let relationships = xml::root_elements(&rels, "Relationship")?;
-    if !relationships
+    if !xml::root_elements(&rels, "Relationship")?
         .iter()
-        .any(|element| element.attribute("Type") == Some(REL_TYPE))
+        .any(|el| el.attribute("Type") == Some(REL_TYPE))
     {
-        let id_re = jscompat::TryJsRegex::new(r#"\bId\s*=\s*(["'])rId(\d+)\1"#, "")
-            .map_err(|e| e.to_string())?;
-        let mut used = HashSet::new();
-        for found in id_re.try_find_iter(&rels) {
-            let found = found.map_err(|e| e.to_string())?;
-            if let Some(number) = found.get(2) {
-                used.insert(format!("rId{number}"));
-            }
-        }
-        let mut index = 1usize;
-        while used.contains(format!("rId{index}").as_str()) {
-            index += 1;
-        }
+        let id = next_free_relationship_id(&rels);
         let updated = xml::append_to_root(&rels, "Relationships", |prefix| {
             format!(
-                "<{prefix}Relationship Id=\"rId{index}\" Type=\"{REL_TYPE}\" Target=\"gxRedactions.json\"/>"
+                "<{prefix}Relationship Id=\"{id}\" Type=\"{REL_TYPE}\" Target=\"gxRedactions.json\"/>"
             )
         })?;
-        pkg.write(RELS, updated)?;
-        touched.insert(RELS.into());
+        pkg.write_touched(RELS, updated, touched)?;
     }
     let types = pkg.read_text(TYPES)?;
     if !xml::root_elements(&types, "Override")?
         .iter()
-        .any(|element| element.attribute("PartName") == Some("/xl/gxRedactions.json"))
+        .any(|el| el.attribute("PartName") == Some("/xl/gxRedactions.json"))
     {
         let updated = xml::append_to_root(&types, "Types", |prefix| {
             format!(
                 "<{prefix}Override PartName=\"/xl/gxRedactions.json\" ContentType=\"application/json\"/>"
             )
         })?;
-        pkg.write(TYPES, updated)?;
-        touched.insert(TYPES.into());
+        pkg.write_touched(TYPES, updated, touched)?;
     }
     Ok(())
 }
@@ -431,8 +328,7 @@ pub(super) fn apply_mirror(
     states: &[Value],
     sheet_order: &[String],
 ) -> Result<String, String> {
-    let mirror_re =
-        jscompat::TryJsRegex::new(r"^_gxRedaction_\d+$", "").map_err(|e| e.to_string())?;
+    let mirror_re = regex(r"^_gxRedaction_\d+$")?;
     let mut removed = Vec::new();
     for element in xml::root_elements(workbook, "definedName")? {
         if let Some(name) = element.attribute("name")
@@ -446,12 +342,12 @@ pub(super) fn apply_mirror(
     for state in write_order(states)? {
         let Some(sheet) = sheet_order
             .iter()
-            .position(|name| Some(name.as_str()) == text(state, "sheetName"))
+            .position(|name| Some(name.as_str()) == state.str_f("sheetName"))
         else {
             continue;
         };
-        for mark in marks_for(state)? {
-            let label = text(mark, "label").ok_or("Invalid redaction label.")?;
+        for mark in state.opt_arr("marks")? {
+            let label = mark.req_str("label", "Invalid redaction label.")?;
             let overhead = mirror_formula(sheet, mark, "")?.chars().count();
             let room = 255usize.saturating_sub(overhead);
             let label = if label.chars().count() <= room {
@@ -461,10 +357,7 @@ pub(super) fn apply_mirror(
                 shortened.push('…');
                 shortened
             };
-            let formula = mirror_formula(sheet, mark, &label)?
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
+            let formula = escape_text(&mirror_formula(sheet, mark, &label)?);
             additions.push(format!(
                 "<definedName name=\"_gxRedaction_{}\" hidden=\"1\">{formula}</definedName>",
                 additions.len() + 1
@@ -474,110 +367,20 @@ pub(super) fn apply_mirror(
     if additions.is_empty() {
         return Ok(stripped);
     }
-    let mut entries = additions.join("");
-    if let Some(section) = xml::root_elements(&stripped, "definedNames")?
-        .into_iter()
-        .next()
-    {
-        let prefix = section
-            .name
-            .split_once(':')
-            .map_or("", |(prefix, _)| prefix);
-        if !prefix.is_empty() {
-            entries = entries
-                .replace("<definedName ", &format!("<{prefix}:definedName "))
-                .replace("</definedName>", &format!("</{prefix}:definedName>"));
-        }
-        if section.close_start == section.end {
-            let open = stripped[section.start..section.open_end]
-                .strip_suffix('>')
-                .and_then(|s| s.trim_end_matches(jscompat::is_js_space).strip_suffix('/'))
-                .ok_or("Malformed definedNames.")?
-                .trim_end_matches(jscompat::is_js_space);
-            return Ok(format!(
-                "{}{open}>{entries}</{}>{}",
-                &stripped[..section.start],
-                section.name,
-                &stripped[section.end..]
-            ));
-        }
-        return Ok(format!(
-            "{}{entries}{}",
-            &stripped[..section.close_start],
-            &stripped[section.close_start..]
-        ));
-    }
-    let sheets = xml::root_elements(&stripped, "sheets")?
-        .into_iter()
-        .next()
-        .ok_or("workbook.xml has no sheets element.")?;
-    let groups = xml::root_elements(&stripped, "functionGroups")?
-        .into_iter()
-        .next();
-    let external = xml::root_elements(&stripped, "externalReferences")?
-        .into_iter()
-        .next();
-    let at = external
-        .map(|element| element.end)
-        .or_else(|| groups.map(|element| element.end))
-        .unwrap_or(sheets.end);
-    let prefix = sheets.name.split_once(':').map_or("", |(prefix, _)| prefix);
-    let element = if prefix.is_empty() {
-        "definedNames".to_owned()
-    } else {
-        format!("{prefix}:definedNames")
-    };
-    if !prefix.is_empty() {
-        entries = entries
-            .replace("<definedName ", &format!("<{prefix}:definedName "))
-            .replace("</definedName>", &format!("</{prefix}:definedName>"));
-    }
-    Ok(format!(
-        "{}<{element}>{entries}</{element}>{}",
-        &stripped[..at],
-        &stripped[at..]
-    ))
+    append_defined_names(&stripped, &additions.concat())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::package::EntrySource;
+    use super::super::package::MemSource;
     use super::*;
-    use std::sync::Arc;
-    struct Source(HashMap<String, String>);
-    impl EntrySource for Source {
-        fn paths(&mut self) -> Result<Vec<String>, String> {
-            Ok(self.0.keys().cloned().collect())
-        }
-        fn read_text(&mut self, path: &str) -> Result<Arc<String>, String> {
-            self.0
-                .get(path)
-                .cloned()
-                .map(Arc::new)
-                .ok_or_else(|| "missing".into())
-        }
-        fn can_patch(&mut self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn contains_text(&mut self, path: &str, needle: &str) -> Result<bool, String> {
-            Ok(self.0.get(path).is_some_and(|text| text.contains(needle)))
-        }
-        fn release_text(&mut self, _: &str) {}
-        fn short_date_pattern(&mut self) -> Result<String, String> {
-            Ok("m/d/yyyy".into())
-        }
-    }
     #[test]
     fn clearing_last_mark_removes_part_and_only_its_declarations() {
         let rels = format!(
             "<Relationships><Relationship Id=\"rId1\" Type=\"{REL_TYPE}\" Target=\"gxRedactions.json\"/><Relationship Id=\"rId2\" Type=\"other\" Target=\"other.xml\"/></Relationships>"
         );
         let types = "<Types><Override PartName=\"/xl/gxRedactions.json\" ContentType=\"application/json\"/><Override PartName=\"/other\" ContentType=\"x\"/></Types>";
-        let mut source = Source(HashMap::from([
-            (PART.into(), "{}".into()),
-            (RELS.into(), rels),
-            (TYPES.into(), types.into()),
-        ]));
+        let mut source = MemSource::new([(PART, "{}"), (RELS, rels.as_str()), (TYPES, types)]);
         let mut pkg = PackageEditor::new(&mut source);
         let mut touched = HashSet::new();
         apply_part(&mut pkg, &mut touched, &[]).unwrap();
