@@ -165,3 +165,8 @@ export type {
 } from './user-mcp-skill'
 export * from './skill-mcp-refs'
 export * from './skill-editors'
+export * from './define-tool'
+export * from './files-skill'
+export * from './search-skill'
+export * from './edit-queue'
+export * from './turn-proposal'

@@ -77,8 +77,38 @@ function cutLabel(text: string, max: number): string {
 }
 
 /** What the model reads in place of the withheld words. */
-export function placeholderSource(label: string): string {
-  return `${OPEN}${sanitizeLabel(label) || 'private'}${CLOSE}`
+export function placeholderSource(label: string, options?: SanitizeLabelOptions): string {
+  return `${OPEN}${sanitizeLabel(label, options) || 'private'}${CLOSE}`
+}
+
+/** Structured refusal returned by editor write guards when an edit targets withheld content. */
+export interface RedactionRefusal {
+  readonly reason: string
+  readonly label: string
+  readonly where?: string
+}
+
+/**
+ * Format a consistent write-guard refusal referencing the sanitized placeholder
+ * marker so the model never learns the withheld content.
+ */
+export function formatRedactionRefusal(
+  action: string,
+  label: string,
+  options?: {
+    readonly where?: string
+    readonly forComment?: boolean
+    readonly guidance?: string
+  },
+): RedactionRefusal {
+  const marker = placeholderSource(label, { forComment: options?.forComment })
+  const location = options?.where ? ` at ${options.where}` : ''
+  const tail = options?.guidance ? ` ${options.guidance}` : ''
+  return {
+    reason: `Refused to ${action}${location}: target contains withheld content (${marker}).${tail}`,
+    label,
+    ...(options?.where !== undefined ? { where: options.where } : {}),
+  }
 }
 
 /** True when the text is nothing but one whole marker. */
