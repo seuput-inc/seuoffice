@@ -206,38 +206,7 @@ impl DocsShell for Shell {
     ) -> Option<Result<Option<String>, String>> {
         Some(shells::write_new_document(view, file_name, &bytes))
     }
-    fn write_new_document_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
-        name: &str,
-        bytes: &[u8],
-    ) -> Result<
-        Option<(
-            shell_contract::ipc::SavedPublication,
-            shell_contract::ipc::NativeSavedInput,
-        )>,
-        String,
-    > {
-        crate::host::w_projects::write_new_document_publication_owned(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            admission,
-            name,
-            bytes,
-        )
-    }
+    shells::delegate_shell_methods!(write_new_document_publication_owned);
     fn write_new_document_existing_document(
         &self,
         binding: &shell_contract::ipc::NativeExistingDocumentBinding,

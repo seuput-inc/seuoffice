@@ -16,23 +16,15 @@ pub(crate) fn export_headless(
     if format != "pdf" {
         return Err(format!("unsupported HWP export format: {format}"));
     }
-    match operation.selection() {
-        shell_contract::ipc::NativeInvocationSelection::HeadlessExport {
-            surface,
-            input: selected_input,
-            output,
-            format: selected_format,
-            page,
-            ops,
-            batch,
-        } if *surface == shell_contract::Surface::Hwp
-            && selected_input == std::path::Path::new(input)
-            && output == std::path::Path::new(out)
-            && selected_format == format
-            && *page == _request.page
-            && ops.as_deref() == _request.ops.as_deref()
-            && batch.as_deref() == _request.batch => {}
-        _ => return Err("HWP headless request does not match its native invocation".into()),
+    if !crate::headless::matches_export_selection(
+        operation,
+        shell_contract::Surface::Hwp,
+        input,
+        out,
+        format,
+        _request,
+    ) {
+        return Err("HWP headless request does not match its native invocation".into());
     }
     let mut done = Some(done);
     let mut started = false;

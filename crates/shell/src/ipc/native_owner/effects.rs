@@ -971,6 +971,7 @@ fn is_command_recovery(
         && child.purpose() == NativeInvocationPurpose::Recovery
 }
 
+#[allow(clippy::too_many_arguments)]
 fn with_startup_target_fences<R>(
     startup: &NativeInvocationOperation,
     shell: &NativeRequestOwner,

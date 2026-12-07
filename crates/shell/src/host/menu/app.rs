@@ -1879,7 +1879,7 @@ fn build_node(app: &AppHandle, node: &Node, named: &mut Named) -> tauri::Result<
             QUIT_ID,
             label.as_deref().unwrap_or("Quit"),
             true,
-            Some("CmdOrCtrl+Q").filter(|_| !cfg!(windows)),
+            (!cfg!(windows)).then_some("CmdOrCtrl+Q"),
         )?),
         Node::Role { role, label } => Built::Predefined(predefined(app, *role, label.as_deref())?),
         Node::Item(item) => {

@@ -159,6 +159,7 @@ pub(crate) fn file_saved_many_owned(
     );
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SavedMode {
     Owned {
         origin: NativeRequestOwner,
