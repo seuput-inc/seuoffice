@@ -19,27 +19,26 @@ use super::super::{Returned, arg, optional, package, required, value};
 use super::text::{with_named, with_node};
 
 /// None: not a function of this module.
-pub fn dispatch(function: &str, text_arg: &str, args: &Value) -> Option<Returned> {
-    let call: fn(&str, &Value) -> Returned = match function {
-        "cellResolverOf" => cell_resolver_of,
-        "outlineOnlyHeading" => outline_only_heading,
-        "inheritedCsFont" => inherited_cs_font,
-        "paraCsSize" => para_cs_size,
-        "paraTextSizeHalfPoints" => para_text_size_half_points,
-        "charUnitsOf" => char_units_of,
-        "attachInlineContentControls" => attach_inline_content_controls,
-        "extractParaFormat" => extract_para_format,
-        "pPrOnlyFormat" => ppr_only_format,
-        "resolvedParaFormat" => resolved_para_format,
-        "anchorLineOf" => anchor_line_of,
-        "strayAnchorLine" => stray_anchor_line,
-        "anchoredRuleOverlays" => anchored_rule_overlays,
-        "extractRuns" => extract_runs,
-        "buildTextParagraph" => build_text_paragraph,
-        "standaloneNoteParagraphReader" => standalone_note_reader,
-        _ => return None,
-    };
-    Some(call(text_arg, args))
+pub fn dispatch(function: &str, text: &str, args: &Value) -> Option<Returned> {
+    let _ = (text, args);
+    wasm_fn! { opt; function;
+        "cellResolverOf" => call(cell_resolver_of(text, args));
+        "outlineOnlyHeading" => call(outline_only_heading(text, args));
+        "inheritedCsFont" => call(inherited_cs_font(text, args));
+        "paraCsSize" => call(para_cs_size(text, args));
+        "paraTextSizeHalfPoints" => call(para_text_size_half_points(text, args));
+        "charUnitsOf" => call(char_units_of(text, args));
+        "attachInlineContentControls" => call(attach_inline_content_controls(text, args));
+        "extractParaFormat" => call(extract_para_format(text, args));
+        "pPrOnlyFormat" => call(ppr_only_format(text, args));
+        "resolvedParaFormat" => call(resolved_para_format(text, args));
+        "anchorLineOf" => call(anchor_line_of(text, args));
+        "strayAnchorLine" => call(stray_anchor_line(text, args));
+        "anchoredRuleOverlays" => call(anchored_rule_overlays(text, args));
+        "extractRuns" => call(extract_runs(text, args));
+        "buildTextParagraph" => call(build_text_paragraph(text, args));
+        "standaloneNoteParagraphReader" => call(standalone_note_reader(text, args));
+    }
 }
 
 /// The `BuildContext` of `args`.

@@ -17,7 +17,231 @@
 
 use std::collections::HashMap;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+
+/// What a dispatch row answers: `None` is `undefined`.
+pub type Out = Result<Option<Value>, String>;
+
+pub(crate) fn at<'a>(args: Args<'a>, index: usize) -> &'a Value {
+    args.get(index).unwrap_or(&Value::Null)
+}
+
+/// The argument `index` as `T`; absent and `null` are `None`. Read from
+/// the request in place: a model argument or a long text is not copied first.
+pub(crate) fn opt<T: DeserializeOwned>(args: Args<'_>, index: usize) -> Result<Option<T>, String> {
+    let read = match (args.text(index)?, args.get(index)) {
+        (Some(text), _) => T::deserialize(
+            serde::de::value::StrDeserializer::<serde_json::Error>::new(text),
+        ),
+        (None, None | Some(Value::Null)) => return Ok(None),
+        (None, Some(value)) => T::deserialize(value),
+    };
+    read.map(Some)
+        .map_err(|error| format!("TypeError: argument {index}: {error}"))
+}
+
+/// A text argument, borrowed from the request.
+pub(crate) fn ostr<'a>(args: Args<'a>, index: usize) -> Result<Option<&'a str>, String> {
+    if let Some(text) = args.text(index)? {
+        return Ok(Some(text));
+    }
+    match args.get(index) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(format!("TypeError: argument {index}: expected a string")),
+    }
+}
+
+pub(crate) fn rstr<'a>(args: Args<'a>, index: usize) -> Result<&'a str, String> {
+    ostr(args, index)?.ok_or_else(|| format!("TypeError: argument {index} is missing"))
+}
+
+pub(crate) fn req<T: DeserializeOwned>(args: Args<'_>, index: usize) -> Result<T, String> {
+    opt(args, index)?.ok_or_else(|| format!("TypeError: argument {index} is missing"))
+}
+
+/// The property `key` of an object argument as `T`.
+pub(crate) fn field<T: DeserializeOwned>(object: &Value, key: &str) -> Result<Option<T>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => T::deserialize(value)
+            .map(Some)
+            .map_err(|error| format!("TypeError: {key}: {error}")),
+    }
+}
+
+/// A number argument: `null` is NaN; NaN and the infinities, which JSON
+/// cannot carry, cross as their JavaScript spelling (`jscompat::js_f64`).
+pub(crate) fn num(args: Args<'_>, index: usize) -> Result<f64, String> {
+    match args.get(index) {
+        None => Ok(f64::NAN),
+        Some(value @ (Value::Null | Value::Number(_) | Value::String(_))) => {
+            jscompat::js_f64(value).map_err(|error| format!("TypeError: argument {index}: {error}"))
+        }
+        Some(_) => Err(format!("TypeError: argument {index} is not a number")),
+    }
+}
+
+/// An optional number argument: absent and `null` are `None`.
+pub(crate) fn onum(args: Args<'_>, index: usize) -> Result<Option<f64>, String> {
+    match args.get(index) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => num(args, index).map(Some),
+    }
+}
+
+/// A list of numbers, each as `num` reads one; `null` items are `None`.
+pub(crate) fn onums(args: Args<'_>, index: usize) -> Result<Vec<Option<f64>>, String> {
+    let items: Vec<Value> = req(args, index)?;
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Null => Ok(None),
+            item => jscompat::js_f64(item)
+                .map(Some)
+                .map_err(|error| format!("TypeError: argument {index}: {error}")),
+        })
+        .collect()
+}
+
+/// A list of numbers; a `null` item is NaN.
+pub(crate) fn nums(args: Args<'_>, index: usize) -> Result<Vec<f64>, String> {
+    Ok(onums(args, index)?
+        .into_iter()
+        .map(|item| item.unwrap_or(f64::NAN))
+        .collect())
+}
+
+/// An optional list of numbers; absent and `null` are `None`.
+pub(crate) fn opt_nums(args: Args<'_>, index: usize) -> Result<Option<Vec<f64>>, String> {
+    match args.get(index) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => nums(args, index).map(Some),
+    }
+}
+
+/// The answer as JSON, a non-finite number as the host revives it.
+pub(crate) fn to_json(value: &impl Serialize) -> Result<Value, String> {
+    jscompat::writing_for_host(|| serde_json::to_value(value)).map_err(|error| error.to_string())
+}
+
+pub(crate) fn put(value: impl Serialize) -> Out {
+    to_json(&value).map(Some)
+}
+
+/// Declarative dispatch macro for `invoke/table.rs` (docx exports).
+macro_rules! docx_invoke {
+    ($env:ident, $name:ident, $args:ident; $( $key:literal => $kind:ident $body:tt );* $(;)?) => {
+        match $name {
+            $( $key => docx_invoke!(@arm $env, $args, $kind $body), )*
+            _ => Err(format!("no function {}", $name)),
+        }
+    };
+    (@arm $env:ident, $args:ident, route ($f:path)) => {
+        $f($env, &$args.resolved()?)
+    };
+    (@arm $env:ident, $args:ident, val ($e:expr)) => {
+        put($e)
+    };
+    (@arm $env:ident, $args:ident, err ($e:expr)) => {
+        put($e.map_err(|error| error.to_string())?)
+    };
+    (@arm $env:ident, $args:ident, blob ($e:expr)) => {
+        Ok(Some($env.put_blob($e)))
+    };
+    (@arm $env:ident, $args:ident, blob_err ($e:expr)) => {
+        Ok(Some($env.put_blob($e.map_err(|error| error.to_string())?)))
+    };
+    (@arm $env:ident, $args:ident, raw $b:block) => {
+        $b
+    };
+}
+
+/// Declarative dispatch macro for `invoke/pptx_table.rs` (pptx exports).
+macro_rules! pptx_invoke {
+    ($env:ident, $name:ident, $args:ident; $( $key:literal => $kind:ident $body:tt );* $(;)?) => {
+        match $name {
+            $( $key => pptx_invoke!(@arm $env, $args, $kind $body), )*
+            _ => Err(format!("no function pptx.{}", $name)),
+        }
+    };
+    (@arm $env:ident, $args:ident, route ($f:path)) => {
+        $f($env, &$args.resolved()?)
+    };
+    (@arm $env:ident, $args:ident, val ($e:expr)) => {
+        reply($e)
+    };
+    (@arm $env:ident, $args:ident, err ($e:expr)) => {
+        reply($e.map_err(|error| error.to_string())?)
+    };
+    (@arm $env:ident, $args:ident, blob ($e:expr)) => {
+        Ok(Some(pptx::answer(Some($env.put_blob($e)), vec![])))
+    };
+    (@arm $env:ident, $args:ident, blob_err ($e:expr)) => {
+        Ok(Some(pptx::answer(Some($env.put_blob($e.map_err(|error| error.to_string())?)), vec![])))
+    };
+    (@arm $env:ident, $args:ident, opened ($p:ident => $e:expr)) => {{
+        let mut $p = pptx::read_opened($env, at($args, 0))?;
+        let r = $e;
+        let value = to_json(&r)?;
+        Ok(Some(pptx::answer(Some(value), vec![(0, pptx::answer_opened($env, $p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, opened_err ($p:ident => $e:expr)) => {{
+        let mut $p = pptx::read_opened($env, at($args, 0))?;
+        let r = $e.map_err(|error| error.to_string())?;
+        let value = to_json(&r)?;
+        Ok(Some(pptx::answer(Some(value), vec![(0, pptx::answer_opened($env, $p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, opened_void ($p:ident => $e:expr)) => {{
+        let mut $p = pptx::read_opened($env, at($args, 0))?;
+        $e;
+        Ok(Some(pptx::answer(None, vec![(0, pptx::answer_opened($env, $p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, opened_void_err ($p:ident => $e:expr)) => {{
+        let mut $p = pptx::read_opened($env, at($args, 0))?;
+        $e.map_err(|error| error.to_string())?;
+        Ok(Some(pptx::answer(None, vec![(0, pptx::answer_opened($env, $p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, archive ($p:ident => $e:expr)) => {{
+        let mut $p = pptx::read_archive($env, at($args, 0))?;
+        let r = $e;
+        let value = to_json(&r)?;
+        Ok(Some(pptx::answer(Some(value), vec![(0, pptx::answer_archive($env, &$p.sent, &$p.archive))])))
+    }};
+    (@arm $env:ident, $args:ident, archive_err ($p:ident => $e:expr)) => {{
+        let mut $p = pptx::read_archive($env, at($args, 0))?;
+        let r = $e.map_err(|error| error.to_string())?;
+        let value = to_json(&r)?;
+        Ok(Some(pptx::answer(Some(value), vec![(0, pptx::answer_archive($env, &$p.sent, &$p.archive))])))
+    }};
+    (@arm $env:ident, $args:ident, mut0 ($p:ident : $t:ty => $e:expr)) => {{
+        let mut $p: $t = req($args, 0)?;
+        let r = $e;
+        let value = to_json(&r)?;
+        Ok(Some(pptx::answer(Some(value), vec![(0, to_json(&$p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, mut0_err ($p:ident : $t:ty => $e:expr)) => {{
+        let mut $p: $t = req($args, 0)?;
+        let r = $e.map_err(|error| error.to_string())?;
+        let value = to_json(&r)?;
+        Ok(Some(pptx::answer(Some(value), vec![(0, to_json(&$p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, mut0_void ($p:ident : $t:ty => $e:expr)) => {{
+        let mut $p: $t = req($args, 0)?;
+        $e;
+        Ok(Some(pptx::answer(None, vec![(0, to_json(&$p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, mut0_void_err ($p:ident : $t:ty => $e:expr)) => {{
+        let mut $p: $t = req($args, 0)?;
+        $e.map_err(|error| error.to_string())?;
+        Ok(Some(pptx::answer(None, vec![(0, to_json(&$p)?)])))
+    }};
+    (@arm $env:ident, $args:ident, raw $b:block) => {
+        $b
+    };
+}
 
 pub mod file_parse;
 pub mod host;

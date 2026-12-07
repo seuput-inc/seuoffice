@@ -57,35 +57,12 @@ fn xml_segments16(text: &str, tag: &str, from: f64, to: f64) -> Vec<Segment16> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "xmlSegments" => {
-            let tag: String = required(args, "tag")?;
-            let from: f64 = required(args, "from")?;
-            let to: f64 = required(args, "to")?;
-            value(xml_segments16(text, &tag, from, to))
-        }
-        "patchFieldParagraphXml" => {
-            let patch: FieldTextPatch = required(args, "patch")?;
-            value(text_patch::patch_field_paragraph_xml(text, &patch))
-        }
-        "patchMathTokens" => {
-            let tokens: Vec<String> = required(args, "tokens")?;
-            value(text_patch::patch_math_tokens(text, &tokens))
-        }
-        "patchTableCellTexts" => {
-            let texts: Vec<Option<Vec<Option<CellTextsPatch>>>> = required(args, "texts")?;
-            value(
-                text_patch::patch_table_cell_texts(text, &texts)
-                    .map_err(|limit| limit.to_string())?,
-            )
-        }
-        "patchTextboxParas" => {
-            let patches: TextboxParasPatchSet = required(args, "patches")?;
-            value(
-                text_patch::patch_textbox_paras(text, &patches)
-                    .map_err(|limit| limit.to_string())?,
-            )
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "xmlSegments" => raw { let tag: String = required(args, "tag")?; let from: f64 = required(args, "from")?; let to: f64 = required(args, "to")?; value(xml_segments16(text, &tag, from, to)) };
+        "patchFieldParagraphXml" => raw { let patch: FieldTextPatch = required(args, "patch")?; value(text_patch::patch_field_paragraph_xml(text, &patch)) };
+        "patchMathTokens" => raw { let tokens: Vec<String> = required(args, "tokens")?; value(text_patch::patch_math_tokens(text, &tokens)) };
+        "patchTableCellTexts" => raw { let texts: Vec<Option<Vec<Option<CellTextsPatch>>>> = required(args, "texts")?; value( text_patch::patch_table_cell_texts(text, &texts) .map_err(|limit| limit.to_string())?, ) };
+        "patchTextboxParas" => raw { let patches: TextboxParasPatchSet = required(args, "patches")?; value( text_patch::patch_textbox_paras(text, &patches) .map_err(|limit| limit.to_string())?, ) };
+        _ => Err(format!("unknown function {function}"));
     }
 }

@@ -76,12 +76,8 @@ fn generate(block: &GeneratedBlock, ctx: &CtxArg) -> Result<Generated, String> {
 }
 
 pub fn dispatch(function: &str, _text: &str, args: &Value) -> Returned {
-    match function {
-        "generateParagraphXml" => {
-            let block: GeneratedBlock = required(args, "block")?;
-            let ctx: CtxArg = required(args, "ctx")?;
-            value(generate(&block, &ctx)?)
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "generateParagraphXml" => raw { let block: GeneratedBlock = required(args, "block")?; let ctx: CtxArg = required(args, "ctx")?; value(generate(&block, &ctx)?) };
+        _ => Err(format!("unknown function {function}"));
     }
 }

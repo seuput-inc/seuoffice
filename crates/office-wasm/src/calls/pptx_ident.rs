@@ -118,103 +118,28 @@ fn model3d_constant(name: &str) -> Returned {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "identity.elementDurableId" => value(element_durable_id(&element_of(text, args)?)?),
-        "identity.slideDurableId" => {
-            let mut slide = Slide::default();
-            slide.path.set(text.to_owned());
-            value(slide_durable_id(&slide))
-        }
-        "identity.elementCNvPrId" => value(element_cnvpr_id(&element_of(text, args)?)?),
-        "identity.matchesElementRef" => value(matches_element_ref(
-            &element_of(text, args)?,
-            &required::<String>(args, "id")?,
-        )?),
-        "identity.withFreshCreationIds" => {
-            let uuid: String = required(args, "uuid")?;
-            value(with_fresh_creation_ids(text, || uuid.clone())?)
-        }
-        "identity.ensureCreationId" => {
-            let mut el = element_of(text, args)?;
-            ensure_creation_id(&mut el, &required::<String>(args, "uuid")?)?;
-            optional(match &el {
-                SlideElement::Text(text) => text
-                    .anchor
-                    .as_ref()
-                    .map(|anchor| json!({ "originalXml": &*anchor.original_xml })),
-                _ => None,
-            })
-        }
-        "identity.groupChildDurableId" => {
-            let grp_no_anchor: Option<bool> = arg(args, "grpNoAnchor")?;
-            let grp = element_with(
-                Some(String::new()),
-                (grp_no_anchor != Some(true)).then_some(text),
-                None,
-            );
-            let child_xml: String = arg(args, "childXml")?.unwrap_or_default();
-            let child = element_with(Some(String::new()), Some(&child_xml), nv_id_arg(args)?);
-            value(group_child_durable_id(&grp, &child)?)
-        }
-        "redaction-xml.constants" => redaction_constant(&required::<String>(args, "name")?),
-        "redaction-xml.redactExtXml" => value(redact_ext_xml(text)),
-        "redaction-xml.hasRedactExtIn" => {
-            value(has_redact_ext_in(text).map_err(|error| error.to_string())?)
-        }
-        "redaction-xml.diagramDataRedactLabel" => optional(diagram_data_redact_label(Some(text))?),
-        "redaction-xml.syncRedactExt" => {
-            let label: Option<String> = arg(args, "label")?;
-            value(
-                sync_redact_ext(text, &required::<String>(args, "tag")?, label.as_deref())
-                    .map_err(|error| error.to_string())?,
-            )
-        }
-        "redaction-xml.readRedactLabel" => {
-            let tree = parse_object(
-                text,
-                &ObjectOptions {
-                    trim_values: false,
-                    parse_tag_value: false,
-                    array_names: &PARSE_ARRAY_NAMES,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-            optional(read_redact_label(
-                tree.get(required::<String>(args, "name")?.as_str()),
-            ))
-        }
-        "redaction-xml.stripRedactExt" => {
-            value(strip_redact_ext(text).map_err(|error| error.to_string())?)
-        }
-        "redaction-xml.setRedactExt" => value(
-            set_redact_ext(text, &required::<String>(args, "label")?)
-                .map_err(|error| error.to_string())?,
-        ),
-        "model3d.constants" => model3d_constant(&required::<String>(args, "name")?),
-        "model3d.model3dFraming" => {
-            let bounds: Option<GlbBounds> = arg(args, "bounds")?;
-            value(model3d_framing(bounds.as_ref()))
-        }
-        "model3d.model3dXml" => {
-            let model_r_id: String = required(args, "modelRId")?;
-            let poster_r_id: String = required(args, "posterRId")?;
-            let options = Model3dXmlOptions {
-                id: required(args, "id")?,
-                name: text,
-                offset: required(args, "offset")?,
-                model_r_id: &model_r_id,
-                poster_r_id: &poster_r_id,
-                bounds: arg(args, "bounds")?,
-                rot: arg(args, "rot")?,
-            };
-            value(model3d_xml(&options, &required::<String>(args, "uuid")?))
-        }
-        "model3d.syncModel3dFrame" => value(sync_model3d_frame(text)),
-        "model3d.readModel3dRotation" => value(read_model3d_rotation(text)),
-        "model3d.setModel3dRotationXml" => value(set_model3d_rotation_xml(
-            text,
-            &required::<Model3dRotation>(args, "rot")?,
-        )),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "identity.elementDurableId" => val(element_durable_id(&element_of(text, args)?)?);
+        "identity.slideDurableId" => raw { let mut slide = Slide::default(); slide.path.set(text.to_owned()); value(slide_durable_id(&slide)) };
+        "identity.elementCNvPrId" => val(element_cnvpr_id(&element_of(text, args)?)?);
+        "identity.matchesElementRef" => val(matches_element_ref( &element_of(text, args)?, &required::<String>(args, "id")?, )?);
+        "identity.withFreshCreationIds" => raw { let uuid: String = required(args, "uuid")?; value(with_fresh_creation_ids(text, || uuid.clone())?) };
+        "identity.ensureCreationId" => raw { let mut el = element_of(text, args)?; ensure_creation_id(&mut el, &required::<String>(args, "uuid")?)?; optional(match &el { SlideElement::Text(text) => text .anchor .as_ref() .map(|anchor| json!({ "originalXml": &*anchor.original_xml })), _ => None, }) };
+        "identity.groupChildDurableId" => raw { let grp_no_anchor: Option<bool> = arg(args, "grpNoAnchor")?; let grp = element_with( Some(String::new()), (grp_no_anchor != Some(true)).then_some(text), None, ); let child_xml: String = arg(args, "childXml")?.unwrap_or_default(); let child = element_with(Some(String::new()), Some(&child_xml), nv_id_arg(args)?); value(group_child_durable_id(&grp, &child)?) };
+        "redaction-xml.constants" => call(redaction_constant(&required::<String>(args, "name")?));
+        "redaction-xml.redactExtXml" => val(redact_ext_xml(text));
+        "redaction-xml.hasRedactExtIn" => raw { value(has_redact_ext_in(text).map_err(|error| error.to_string())?) };
+        "redaction-xml.diagramDataRedactLabel" => opt(diagram_data_redact_label(Some(text))?);
+        "redaction-xml.syncRedactExt" => raw { let label: Option<String> = arg(args, "label")?; value( sync_redact_ext(text, &required::<String>(args, "tag")?, label.as_deref()) .map_err(|error| error.to_string())?, ) };
+        "redaction-xml.readRedactLabel" => raw { let tree = parse_object( text, &ObjectOptions { trim_values: false, parse_tag_value: false, array_names: &PARSE_ARRAY_NAMES, }, ) .map_err(|error| error.to_string())?; optional(read_redact_label( tree.get(required::<String>(args, "name")?.as_str()), )) };
+        "redaction-xml.stripRedactExt" => raw { value(strip_redact_ext(text).map_err(|error| error.to_string())?) };
+        "redaction-xml.setRedactExt" => val(set_redact_ext(text, &required::<String>(args, "label")?) .map_err(|error| error.to_string())?,);
+        "model3d.constants" => call(model3d_constant(&required::<String>(args, "name")?));
+        "model3d.model3dFraming" => raw { let bounds: Option<GlbBounds> = arg(args, "bounds")?; value(model3d_framing(bounds.as_ref())) };
+        "model3d.model3dXml" => raw { let model_r_id: String = required(args, "modelRId")?; let poster_r_id: String = required(args, "posterRId")?; let options = Model3dXmlOptions { id: required(args, "id")?, name: text, offset: required(args, "offset")?, model_r_id: &model_r_id, poster_r_id: &poster_r_id, bounds: arg(args, "bounds")?, rot: arg(args, "rot")?, }; value(model3d_xml(&options, &required::<String>(args, "uuid")?)) };
+        "model3d.syncModel3dFrame" => val(sync_model3d_frame(text));
+        "model3d.readModel3dRotation" => val(read_model3d_rotation(text));
+        "model3d.setModel3dRotationXml" => val(set_model3d_rotation_xml( text, &required::<Model3dRotation>(args, "rot")?, ));
+        _ => Err(format!("unknown function {function}"));
     }
 }

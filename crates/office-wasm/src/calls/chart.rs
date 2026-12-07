@@ -16,33 +16,11 @@ fn number(args: &Value, key: &str) -> Result<f64, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "constants" => match required::<String>(args, "name")?.as_str() {
-            "DEFAULT_FRAME_LINE" => value(chart::DEFAULT_FRAME_LINE),
-            "MAX_CHART_CACHE_POINTS" => value(JsNum(chart::MAX_CHART_CACHE_POINTS)),
-            "MAX_CHART_SERIES" => value(chart::MAX_CHART_SERIES),
-            "LEGEND_POSITIONS" => value(chart::LEGEND_POSITIONS),
-            "GRAYSCALE_PALETTE" => value(chart::GRAYSCALE_PALETTE),
-            name => Err(format!("no constant {name}")),
-        },
-        "parseChartPartXml" => value(chart::parse_chart_part_xml(
-            text,
-            &required::<String>(args, "partPath")?,
-            arg::<ThemeColors>(args, "theme")?.as_ref(),
-        )?),
-        "shadeHex" => value(chart::shade_hex(
-            &required::<String>(args, "hex")?,
-            number(args, "factor")?,
-        )),
-        "tintHex" => value(chart::tint_hex(
-            &required::<String>(args, "hex")?,
-            number(args, "factor")?,
-        )),
-        "lumHex" => value(chart::lum_hex(
-            &required::<String>(args, "hex")?,
-            number(args, "mod")?,
-            number(args, "off")?,
-        )),
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "constants" => call(match required::<String>(args, "name")?.as_str() { "DEFAULT_FRAME_LINE" => value(chart::DEFAULT_FRAME_LINE), "MAX_CHART_CACHE_POINTS" => value(JsNum(chart::MAX_CHART_CACHE_POINTS)), "MAX_CHART_SERIES" => value(chart::MAX_CHART_SERIES), "LEGEND_POSITIONS" => value(chart::LEGEND_POSITIONS), "GRAYSCALE_PALETTE" => value(chart::GRAYSCALE_PALETTE), name => Err(format!("no constant {name}")), });
+        "parseChartPartXml" => val(chart::parse_chart_part_xml( text, &required::<String>(args, "partPath")?, arg::<ThemeColors>(args, "theme")?.as_ref(), )?);
+        "shadeHex" => val(chart::shade_hex( &required::<String>(args, "hex")?, number(args, "factor")?, ));
+        "tintHex" => val(chart::tint_hex( &required::<String>(args, "hex")?, number(args, "factor")?, ));
+        "lumHex" => val(chart::lum_hex( &required::<String>(args, "hex")?, number(args, "mod")?, number(args, "off")?, ));
     }
 }
