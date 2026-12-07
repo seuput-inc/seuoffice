@@ -1,6 +1,6 @@
 //! Assemble analyzed PDF pages into DOCX saver blocks and options.
 use super::super::geometry::Rect;
-use super::super::ir::{Direction, FurnitureHf, IrPage, PageBlock, PageColumn, PageSection};
+use super::super::ir::{FurnitureHf, IrPage, PageBlock, PageColumn, PageSection};
 use super::numbering::Numbering;
 use super::{budget, card, fit, flow, furniture, geometry, image, leader, section, table, text};
 use serde_json::{Map, Value, json};
@@ -26,7 +26,7 @@ fn sections(page: &IrPage) -> Vec<PageSection> {
     let bounds = page
         .blocks
         .iter()
-        .map(flow::bounds)
+        .map(PageBlock::bounds)
         .reduce(Rect::union)
         .unwrap_or_default();
     vec![PageSection {
@@ -35,9 +35,7 @@ fn sections(page: &IrPage) -> Vec<PageSection> {
             bounds,
             blocks: page.blocks.clone(),
         }],
-        gutter_widths_pt: vec![],
-        direction: Direction::Ltr,
-        column_separator: false,
+        ..Default::default()
     }]
 }
 struct State {
@@ -486,7 +484,7 @@ pub(super) fn assemble(
                         continue;
                     }
                     let h = flow::height(b, &geo, budget.height_scale);
-                    let offset = s.bounds.y1 - flow::bounds(b).y1;
+                    let offset = s.bounds.y1 - b.bounds().y1;
                     let column_lead = if at_top && offset >= 24.0 {
                         offset * budget.height_scale
                     } else {
@@ -682,54 +680,29 @@ pub(super) fn assemble(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::ir::{Alignment, Footnote, Line, Span, TextBlock};
-    use super::super::super::script::Script;
+    use super::super::super::ir::{Footnote, Line, Span, TextBlock};
     use super::*;
 
     fn text(value: &str, href: Option<&str>) -> TextBlock {
-        let bounds = Rect {
-            x0: 72.0,
-            y0: 690.0,
-            x1: 180.0,
-            y1: 710.0,
-        };
+        let bounds = Rect::new(72.0, 690.0, 180.0, 710.0);
         let span = Span {
             text: value.into(),
             bounds,
             font_size: 12.0,
             font_family: "Arial".into(),
-            bold: false,
-            italic: false,
             color: "000000".into(),
-            direction: Direction::Ltr,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            char_scale: None,
-            char_spacing_pt: None,
-            note_ref: None,
-            invisible: false,
             href: href.map(str::to_owned),
+            ..Default::default()
         };
         TextBlock {
             lines: vec![Line {
                 spans: vec![span],
                 bounds,
                 baseline: 690.0,
-                ends_with_hyphen: false,
-                hard_break_before: false,
+                ..Default::default()
             }],
             bounds,
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            ..Default::default()
         }
     }
     #[test]

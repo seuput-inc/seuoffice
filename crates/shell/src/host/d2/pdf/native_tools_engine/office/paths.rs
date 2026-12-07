@@ -2,97 +2,76 @@
 use super::geometry::Rect;
 use super::ir::{RawPath, RawSubpath};
 use super::matrix::{Matrix, intersection};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, read_number};
-use serde_json::{Value, json};
+use crate::host::d2::pdf::pdfium_session::{
+    PdfiumError, PdfiumSession, f32_le_at as f32at, fpdf, ptr as p0, ptr_at as ptr,
+    u32_le_at as u32at,
+};
 
-pub(super) fn ptr(id: u64, offset: usize) -> Value {
-    json!({"ref":id,"offset":offset})
-}
-pub(super) fn number(
-    s: &mut PdfiumSession,
-    name: &str,
-    args: &[Value],
-) -> Result<f64, PdfiumError> {
-    read_number(&s.call(name, args)?)
-        .ok_or_else(|| PdfiumError::from(format!("invalid {name} result")))
-}
-pub(super) fn object(
-    s: &mut PdfiumSession,
-    name: &str,
-    args: &[Value],
-) -> Result<Option<u64>, PdfiumError> {
-    let v = s.call(name, args)?;
-    if v.as_u64() == Some(0) {
-        Ok(None)
-    } else {
-        v.get("ref")
-            .and_then(Value::as_u64)
-            .map(Some)
-            .ok_or_else(|| PdfiumError::from(format!("invalid {name} reference")))
-    }
-}
-fn u32at(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().expect("PDFium scratch buffer"))
-}
-fn f32at(b: &[u8], i: usize) -> f64 {
-    f32::from_le_bytes(b[i..i + 4].try_into().expect("PDFium scratch buffer")) as f64
-}
 pub(super) fn matrix(s: &mut PdfiumSession, obj: u64, scratch: u64) -> Result<Matrix, PdfiumError> {
-    if number(s, "FPDFPageObj_GetMatrix", &[ptr(obj, 0), ptr(scratch, 0)])? == 0.0 {
-        return Ok(Matrix::IDENTITY);
+    Ok(Matrix(s.obj_matrix_in(obj, scratch)?))
+}
+pub(super) fn rect_in(
+    s: &mut PdfiumSession,
+    obj: u64,
+    scratch: u64,
+) -> Result<Option<Rect>, PdfiumError> {
+    Ok(s.obj_bounds_in(obj, scratch)?
+        .map(|[x0, y0, x1, y1]| Rect::new(x0, y0, x1, y1)))
+}
+pub(super) fn draw_visibility(
+    s: &mut PdfiumSession,
+    obj: u64,
+    b: u64,
+) -> Result<(bool, bool, bool), PdfiumError> {
+    if !fpdf!(bool s, "FPDFPath_GetDrawMode", p0(obj), ptr(b, 0), ptr(b, 4))? {
+        return Ok((false, false, false));
     }
-    let b = s.read(scratch, 0, 24)?;
-    Ok(Matrix([
-        f32at(&b, 0),
-        f32at(&b, 4),
-        f32at(&b, 8),
-        f32at(&b, 12),
-        f32at(&b, 16),
-        f32at(&b, 20),
-    ]))
+    let data = s.read(b, 0, 8)?;
+    let (fill, stroke) = (u32at(&data, 0) != 0, u32at(&data, 4) != 0);
+    let (mut visible, mut opaque, mut colored) = (false, false, false);
+    for (on, name) in [
+        (fill, "FPDFPageObj_GetFillColor"),
+        (stroke, "FPDFPageObj_GetStrokeColor"),
+    ] {
+        if on && let Some(c) = s.obj_rgba_in(name, obj, b)? {
+            visible |= c[3] > 0;
+            if name == "FPDFPageObj_GetFillColor" {
+                opaque = c[3] >= 128;
+                colored = opaque && c[..3].iter().any(|&v| v < 0xf2);
+            }
+        }
+    }
+    Ok((visible, opaque, colored))
 }
 pub(super) fn clip_box(
     s: &mut PdfiumSession,
     obj: u64,
     scratch: u64,
 ) -> Result<Option<Rect>, PdfiumError> {
-    let Some(clip) = object(s, "FPDFPageObj_GetClipPath", &[ptr(obj, 0)])? else {
+    let Some(clip) = fpdf!(handle s, "FPDFPageObj_GetClipPath", p0(obj))? else {
         return Ok(None);
     };
-    let count = number(s, "FPDFClipPath_CountPaths", &[ptr(clip, 0)])? as i32;
+    let count = fpdf!(f64 s, "FPDFClipPath_CountPaths", p0(clip))? as i32;
     if count <= 0 {
         return Ok(None);
     }
     let mut bounds = None;
     for p in 0..count {
-        let segments = number(
-            s,
-            "FPDFClipPath_CountPathSegments",
-            &[ptr(clip, 0), json!(p)],
-        )? as i32;
+        let segments = fpdf!(f64 s, "FPDFClipPath_CountPathSegments", p0(clip), p)? as i32;
         if segments <= 0 {
             return Ok(None);
         }
-        let mut r = Rect {
-            x0: f64::INFINITY,
-            y0: f64::INFINITY,
-            x1: f64::NEG_INFINITY,
-            y1: f64::NEG_INFINITY,
-        };
+        let mut r = Rect::new(
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
         for n in 0..segments {
-            let Some(seg) = object(
-                s,
-                "FPDFClipPath_GetPathSegment",
-                &[ptr(clip, 0), json!(p), json!(n)],
-            )?
-            else {
+            let Some(seg) = fpdf!(handle s, "FPDFClipPath_GetPathSegment", p0(clip), p, n)? else {
                 continue;
             };
-            if number(
-                s,
-                "FPDFPathSegment_GetPoint",
-                &[ptr(seg, 0), ptr(scratch, 0), ptr(scratch, 4)],
-            )? == 0.0
+            if !fpdf!(bool s, "FPDFPathSegment_GetPoint", p0(seg), ptr(scratch, 0), ptr(scratch, 4))?
             {
                 continue;
             }
@@ -111,12 +90,7 @@ pub(super) fn clip_box(
             Some(prev) => match intersection(prev, r) {
                 Some(v) => v,
                 None => {
-                    return Ok(Some(Rect {
-                        x0: 0.0,
-                        y0: 0.0,
-                        x1: 0.0,
-                        y1: 0.0,
-                    }));
+                    return Ok(Some(Rect::new(0.0, 0.0, 0.0, 0.0)));
                 }
             },
         });
@@ -129,30 +103,10 @@ pub(super) fn color(
     obj: u64,
     scratch: u64,
 ) -> Result<(String, u32), PdfiumError> {
-    if number(
-        s,
-        name,
-        &[
-            ptr(obj, 0),
-            ptr(scratch, 0),
-            ptr(scratch, 4),
-            ptr(scratch, 8),
-            ptr(scratch, 12),
-        ],
-    )? == 0.0
-    {
+    let Some(c) = s.obj_rgba_in(name, obj, scratch)? else {
         return Ok(("000000".into(), 255));
-    }
-    let b = s.read(scratch, 0, 16)?;
-    Ok((
-        format!(
-            "{:02X}{:02X}{:02X}",
-            u32at(&b, 0),
-            u32at(&b, 4),
-            u32at(&b, 8)
-        ),
-        u32at(&b, 12),
-    ))
+    };
+    Ok((format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]), c[3]))
 }
 #[allow(clippy::too_many_arguments)]
 fn visit(
@@ -168,7 +122,7 @@ fn visit(
     forms: bool,
     out: &mut Vec<RawPath>,
 ) -> Result<(), PdfiumError> {
-    let kind = number(s, "FPDFPageObj_GetType", &[ptr(obj, 0)])? as i32;
+    let kind = fpdf!(f64 s, "FPDFPageObj_GetType", p0(obj))? as i32;
     if let Some(own) = if clips { clip_box(s, obj, f)? } else { None } {
         let mapped = parent.rect(own);
         clip = Some(if let Some(old) = clip {
@@ -185,9 +139,9 @@ fn visit(
             return Ok(());
         }
         let form = parent.compose(matrix(s, obj, f)?);
-        let children = number(s, "FPDFFormObj_CountObjects", &[ptr(obj, 0)])? as i32;
+        let children = fpdf!(f64 s, "FPDFFormObj_CountObjects", p0(obj))? as i32;
         for i in 0..children {
-            if let Some(child) = object(s, "FPDFFormObj_GetObject", &[ptr(obj, 0), json!(i)])? {
+            if let Some(child) = fpdf!(handle s, "FPDFFormObj_GetObject", p0(obj), i)? {
                 visit(s, child, form, depth + 1, z, clip, f, u, clips, forms, out)?;
             }
         }
@@ -196,11 +150,7 @@ fn visit(
     if kind != 2 {
         return Ok(());
     }
-    let drawn = number(
-        s,
-        "FPDFPath_GetDrawMode",
-        &[ptr(obj, 0), ptr(u, 0), ptr(u, 4)],
-    )? != 0.0;
+    let drawn = fpdf!(bool s, "FPDFPath_GetDrawMode", p0(obj), ptr(u, 0), ptr(u, 4))?;
     let (filled, stroked) = if drawn {
         let b = s.read(u, 0, 8)?;
         (u32at(&b, 0) != 0, u32at(&b, 4) != 0)
@@ -213,28 +163,22 @@ fn visit(
     let transform = parent.compose(matrix(s, obj, f)?);
     let (fill_color, fill_alpha) = color(s, "FPDFPageObj_GetFillColor", obj, u)?;
     let (stroke_color, _) = color(s, "FPDFPageObj_GetStrokeColor", obj, u)?;
-    let mut stroke_width =
-        if number(s, "FPDFPageObj_GetStrokeWidth", &[ptr(obj, 0), ptr(f, 0)])? != 0.0 {
-            f32at(&s.read(f, 0, 4)?, 0)
-        } else {
-            1.0
-        };
+    let mut stroke_width = if fpdf!(bool s, "FPDFPageObj_GetStrokeWidth", p0(obj), ptr(f, 0))? {
+        f32at(&s.read(f, 0, 4)?, 0)
+    } else {
+        1.0
+    };
     let [a, b, c, d, _, _] = transform.0;
     let scale = (a * d - b * c).abs().sqrt();
     stroke_width *= if scale == 0.0 { 1.0 } else { scale };
     let mut paths: Vec<RawSubpath> = Vec::new();
-    let count = number(s, "FPDFPath_CountSegments", &[ptr(obj, 0)])? as i32;
+    let count = fpdf!(f64 s, "FPDFPath_CountSegments", p0(obj))? as i32;
     for i in 0..count {
-        let Some(seg) = object(s, "FPDFPath_GetPathSegment", &[ptr(obj, 0), json!(i)])? else {
+        let Some(seg) = fpdf!(handle s, "FPDFPath_GetPathSegment", p0(obj), i)? else {
             continue;
         };
-        let kind = number(s, "FPDFPathSegment_GetType", &[ptr(seg, 0)])? as i32;
-        if number(
-            s,
-            "FPDFPathSegment_GetPoint",
-            &[ptr(seg, 0), ptr(f, 0), ptr(f, 4)],
-        )? == 0.0
-        {
+        let kind = fpdf!(f64 s, "FPDFPathSegment_GetType", p0(seg))? as i32;
+        if !fpdf!(bool s, "FPDFPathSegment_GetPoint", p0(seg), ptr(f, 0), ptr(f, 4))? {
             continue;
         }
         let bytes = s.read(f, 0, 8)?;
@@ -242,9 +186,8 @@ fn visit(
         if kind == 2 || paths.is_empty() {
             paths.push(RawSubpath {
                 points: vec![point],
-                closed: false,
-                has_curves: false,
                 line_to: Some(vec![false]),
+                ..Default::default()
             });
         } else if let Some(current) = paths.last_mut() {
             current.points.push(point);
@@ -255,7 +198,7 @@ fn visit(
                 current.has_curves = true;
             }
         }
-        if number(s, "FPDFPathSegment_GetClose", &[ptr(seg, 0)])? != 0.0
+        if fpdf!(bool s, "FPDFPathSegment_GetClose", p0(seg))?
             && let Some(current) = paths.last_mut()
         {
             current.closed = true;
@@ -282,46 +225,34 @@ pub(super) fn read_paths(
     page: u64,
     skip: usize,
 ) -> Result<Vec<RawPath>, PdfiumError> {
-    let f = s.alloc(24)?;
-    let u = match s.alloc(16) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = s.free(f);
-            return Err(e);
-        }
-    };
-    let result = (|| {
-        let clips = s.supports("FPDFPageObj_GetClipPath")?
-            && s.supports("FPDFClipPath_CountPaths")?
-            && s.supports("FPDFClipPath_CountPathSegments")?
-            && s.supports("FPDFClipPath_GetPathSegment")?;
-        let forms =
-            s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
-        let count = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as usize;
-        let mut out = Vec::new();
-        for i in skip..count {
-            if let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])? {
-                visit(
-                    s,
-                    obj,
-                    Matrix::IDENTITY,
-                    0,
-                    i,
-                    None,
-                    f,
-                    u,
-                    clips,
-                    forms,
-                    &mut out,
-                )?;
+    s.with_buffer(24, |s, f| {
+        s.with_buffer(16, |s, u| {
+            let clips = s.supports("FPDFPageObj_GetClipPath")?
+                && s.supports("FPDFClipPath_CountPaths")?
+                && s.supports("FPDFClipPath_CountPathSegments")?
+                && s.supports("FPDFClipPath_GetPathSegment")?;
+            let forms =
+                s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
+            let count = fpdf!(f64 s, "FPDFPage_CountObjects", p0(page))? as usize;
+            let mut out = Vec::new();
+            for i in skip..count {
+                if let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", p0(page), i)? {
+                    visit(
+                        s,
+                        obj,
+                        Matrix::IDENTITY,
+                        0,
+                        i,
+                        None,
+                        f,
+                        u,
+                        clips,
+                        forms,
+                        &mut out,
+                    )?;
+                }
             }
-        }
-        Ok(out)
-    })();
-    let free_f = s.free(f);
-    let free_u = s.free(u);
-    match (result, free_f, free_u) {
-        (Err(e), _, _) | (Ok(_), Err(e), _) | (Ok(_), Ok(()), Err(e)) => Err(e),
-        (Ok(v), Ok(()), Ok(())) => Ok(v),
-    }
+            Ok(out)
+        })
+    })
 }

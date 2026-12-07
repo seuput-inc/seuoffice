@@ -2,9 +2,9 @@
 use super::bitmap::{self, Rgba};
 use super::geometry::Rect;
 use super::ir::ImageBlock;
-use super::paths::{number, object, ptr};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use crate::host::d2::pdf::pdfium_session::{
+    PdfiumError, PdfiumSession, f32_le_at, fpdf, ptr, ptr_at, u32_le_at,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Crop {
@@ -20,54 +20,42 @@ pub(super) fn rendered(
     obj: u64,
     requested: f64,
 ) -> Result<Option<Rgba>, PdfiumError> {
-    let scratch = s.alloc(24)?;
-    let result = (|| {
-        let present = number(s, "FPDFPageObj_GetMatrix", &[ptr(obj, 0), ptr(scratch, 0)])? != 0.0;
-        let original = if present {
+    s.with_buffer(24, |s, scratch| {
+        let original = if fpdf!(bool s, "FPDFPageObj_GetMatrix", ptr(obj), ptr(scratch))? {
             Some(s.read(scratch, 0, 24)?)
         } else {
             None
         };
         let mut scale = requested;
         if let Some(bytes) = &original {
-            let f = |i: usize| {
-                f32::from_le_bytes(bytes[i..i + 4].try_into().expect("PDFium matrix buffer")) as f64
-            };
-            let area = f(0).hypot(f(4)) * f(8).hypot(f(12));
+            let area = f32_le_at(bytes, 0).hypot(f32_le_at(bytes, 4))
+                * f32_le_at(bytes, 8).hypot(f32_le_at(bytes, 12));
             if area * scale * scale > 24_000_000.0 {
                 scale = (24_000_000.0 / area.max(1.0)).sqrt();
             }
         }
-        let restore = if scale != 1.0 {
-            if let Some(bytes) = &original {
-                let mut changed = bytes.clone();
-                for i in (0..16).step_by(4) {
-                    let value = f32::from_le_bytes(
-                        bytes[i..i + 4].try_into().expect("PDFium matrix buffer"),
-                    );
-                    changed[i..i + 4]
-                        .copy_from_slice(&((value as f64 * scale) as f32).to_le_bytes());
-                }
-                s.write(scratch, 0, &changed)?;
-                number(s, "FPDFPageObj_SetMatrix", &[ptr(obj, 0), ptr(scratch, 0)])?;
-                true
-            } else {
-                false
+        let restore = if scale != 1.0
+            && let Some(bytes) = &original
+        {
+            let mut changed = bytes.clone();
+            for i in (0..16).step_by(4) {
+                changed[i..i + 4]
+                    .copy_from_slice(&((f32_le_at(bytes, i) * scale) as f32).to_le_bytes());
             }
+            s.write(scratch, 0, &changed)?;
+            fpdf!(f64 s, "FPDFPageObj_SetMatrix", ptr(obj), ptr(scratch))?;
+            true
         } else {
             false
         };
         let image = (|| {
-            let Some(bitmap) = object(
-                s,
-                "FPDFImageObj_GetRenderedBitmap",
-                &[ptr(doc, 0), ptr(page, 0), ptr(obj, 0)],
-            )?
+            let Some(bitmap) =
+                fpdf!(handle s, "FPDFImageObj_GetRenderedBitmap", ptr(doc), ptr(page), ptr(obj))?
             else {
                 return Ok(None);
             };
             let decoded = bitmap::bitmap_to_rgba(s, bitmap);
-            let destroyed = s.call("FPDFBitmap_Destroy", &[ptr(bitmap, 0)]);
+            let destroyed = fpdf!(s, "FPDFBitmap_Destroy", ptr(bitmap));
             match (decoded, destroyed) {
                 (Err(e), _) | (Ok(_), Err(e)) => Err(e),
                 (Ok(v), Ok(_)) => Ok(v),
@@ -75,8 +63,7 @@ pub(super) fn rendered(
         })();
         let restored = if restore {
             s.write(scratch, 0, original.as_ref().expect("matrix retained"))?;
-            s.call("FPDFPageObj_SetMatrix", &[ptr(obj, 0), ptr(scratch, 0)])
-                .map(|_| ())
+            fpdf!(s, "FPDFPageObj_SetMatrix", ptr(obj), ptr(scratch)).map(|_| ())
         } else {
             Ok(())
         };
@@ -84,66 +71,33 @@ pub(super) fn rendered(
             (Err(e), _) | (Ok(_), Err(e)) => Err(e),
             (Ok(v), Ok(())) => Ok(v),
         }
-    })();
-    let freed = s.free(scratch);
-    match (result, freed) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 fn filters(s: &mut PdfiumSession, obj: u64) -> Result<Vec<String>, PdfiumError> {
-    let n = number(s, "FPDFImageObj_GetImageFilterCount", &[ptr(obj, 0)])? as i32;
+    let n = fpdf!(f64 s, "FPDFImageObj_GetImageFilterCount", ptr(obj))? as i32;
     let mut result = Vec::new();
     for i in 0..n {
-        let len = number(
-            s,
-            "FPDFImageObj_GetImageFilter",
-            &[ptr(obj, 0), json!(i), json!(0), json!(0)],
-        )? as usize;
+        let len = fpdf!(f64 s, "FPDFImageObj_GetImageFilter", ptr(obj), i, 0, 0)? as usize;
         if len == 0 {
             continue;
         }
-        let buffer = s.alloc(len)?;
-        let value = (|| {
-            number(
-                s,
-                "FPDFImageObj_GetImageFilter",
-                &[ptr(obj, 0), json!(i), ptr(buffer, 0), json!(len)],
-            )?;
+        result.push(s.with_buffer(len, |s, buffer| {
+            fpdf!(f64 s, "FPDFImageObj_GetImageFilter", ptr(obj), i, ptr(buffer), len)?;
             Ok(String::from_utf8_lossy(&s.read(buffer, 0, len - 1)?).into_owned())
-        })();
-        let free = s.free(buffer);
-        match (value, free) {
-            (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
-            (Ok(v), Ok(())) => result.push(v),
-        }
+        })?);
     }
     Ok(result)
 }
 fn raw_jpeg(s: &mut PdfiumSession, obj: u64) -> Result<Option<Vec<u8>>, PdfiumError> {
-    let size = number(
-        s,
-        "FPDFImageObj_GetImageDataRaw",
-        &[ptr(obj, 0), json!(0), json!(0)],
-    )? as usize;
+    let size = fpdf!(f64 s, "FPDFImageObj_GetImageDataRaw", ptr(obj), 0, 0)? as usize;
     if size == 0 {
         return Ok(None);
     }
-    let buffer = s.alloc(size)?;
-    let result = (|| {
-        number(
-            s,
-            "FPDFImageObj_GetImageDataRaw",
-            &[ptr(obj, 0), ptr(buffer, 0), json!(size)],
-        )?;
+    s.with_buffer(size, |s, buffer| {
+        fpdf!(f64 s, "FPDFImageObj_GetImageDataRaw", ptr(obj), ptr(buffer), size)?;
         let bytes = s.read(buffer, 0, size)?;
         Ok(matches!(bitmap::jpeg_sof_components(&bytes), 1 | 3).then_some(bytes))
-    })();
-    let free = s.free(buffer);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract(
@@ -157,27 +111,14 @@ pub(super) fn extract(
     rotation: i32,
     mirror: (bool, bool),
 ) -> Result<Option<ImageBlock>, PdfiumError> {
-    let scratch = s.alloc(8)?;
-    let size = (|| {
-        if number(
-            s,
-            "FPDFImageObj_GetImagePixelSize",
-            &[ptr(obj, 0), ptr(scratch, 0), ptr(scratch, 4)],
-        )? == 0.0
+    let (w, h) = s.with_buffer(8, |s, scratch| {
+        if !fpdf!(bool s, "FPDFImageObj_GetImagePixelSize", ptr(obj), ptr_at(scratch, 0), ptr_at(scratch, 4))?
         {
             return Ok((0, 0));
         }
         let b = s.read(scratch, 0, 8)?;
-        Ok((
-            u32::from_le_bytes(b[0..4].try_into().expect("pixel width")),
-            u32::from_le_bytes(b[4..8].try_into().expect("pixel height")),
-        ))
-    })();
-    let free = s.free(scratch);
-    let (w, h) = match (size, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
-        (Ok(v), Ok(())) => v,
-    };
+        Ok((u32_le_at(&b, 0), u32_le_at(&b, 4)))
+    })?;
     let mut px = rendered(s, doc, page, obj, 1.0)?;
     let transparent = px
         .as_ref()
@@ -194,11 +135,7 @@ pub(super) fn extract(
             bounds,
             data,
             mime: "image/jpeg".into(),
-            float: None,
-            spacing_before_pt: None,
-            z: None,
-            synthetic: false,
-            card_id: None,
+            ..Default::default()
         }));
     }
     let Some(mut image) = px.take() else {
@@ -238,10 +175,6 @@ pub(super) fn extract(
         bounds,
         data,
         mime: "image/png".into(),
-        float: None,
-        spacing_before_pt: None,
-        z: None,
-        synthetic: false,
-        card_id: None,
+        ..Default::default()
     }))
 }

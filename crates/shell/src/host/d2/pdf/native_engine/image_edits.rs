@@ -1,136 +1,12 @@
 //! Request-scoped PDFium image editing and final-byte read-back.
-use super::super::pdfium_session::{PdfiumSession, read_number, wire_number};
+use super::super::job_source::{ipc_as_rect, ipc_field, ipc_num, ipc_obj, ipc_str};
+use super::super::pdfium_session::{
+    PdfiumSession, concat_matrix as concat, fpdf, ptr, transform_rect, wire_number,
+};
 use super::form_draw_tree;
 use main_core::pdf::image_edit::{ImageObj, Rect, match_image};
-use serde_json::{Value, json};
-use shell_contract::IpcValue;
-use shell_contract::runtime::CancelToken;
+use shell_contract::{IpcValue, runtime::CancelToken};
 
-fn reference(id: u64) -> Value {
-    json!({"ref": id})
-}
-fn offset(id: u64, at: usize) -> Value {
-    json!({"ref": id, "offset": at})
-}
-fn call(session: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<Value, String> {
-    session.call(name, args).map_err(|error| error.to_string())
-}
-fn number(value: Value) -> Result<f64, String> {
-    read_number(&value).ok_or_else(|| "invalid PDFium numeric result".into())
-}
-fn handle(value: Value) -> Result<Option<u32>, String> {
-    if value.as_u64() == Some(0) {
-        return Ok(None);
-    }
-    let id = value
-        .get("ref")
-        .and_then(Value::as_u64)
-        .filter(|id| *id != 0)
-        .ok_or("invalid PDFium handle")?;
-    Ok(Some(
-        u32::try_from(id).map_err(|_| "invalid PDFium handle")?,
-    ))
-}
-fn int(session: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<i64, String> {
-    call(session, name, args)?
-        .as_i64()
-        .ok_or_else(|| "invalid PDFium integer result".into())
-}
-fn with_buffer<T>(
-    session: &mut PdfiumSession,
-    size: usize,
-    f: impl FnOnce(&mut PdfiumSession, u64) -> Result<T, String>,
-) -> Result<T, String> {
-    let buffer = session.alloc(size).map_err(|error| error.to_string())?;
-    let result = f(session, buffer);
-    let freed = session.free(buffer).map_err(|error| error.to_string());
-    match result {
-        Err(error) => Err(error),
-        Ok(value) => {
-            freed?;
-            Ok(value)
-        }
-    }
-}
-fn floats<const N: usize>(bytes: &[u8]) -> Result<[f64; N], String> {
-    if bytes.len() != N * 4 {
-        return Err("invalid PDFium float buffer".into());
-    }
-    let mut out = [0.0; N];
-    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-        *slot = f64::from(f32::from_le_bytes(
-            chunk.try_into().map_err(|_| "invalid PDFium float")?,
-        ));
-    }
-    Ok(out)
-}
-const IDENTITY: [f64; 6] = [1., 0., 0., 1., 0., 0.];
-fn concat(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
-    [
-        a[0] * b[0] + a[1] * b[2],
-        a[0] * b[1] + a[1] * b[3],
-        a[2] * b[0] + a[3] * b[2],
-        a[2] * b[1] + a[3] * b[3],
-        a[4] * b[0] + a[5] * b[2] + b[4],
-        a[4] * b[1] + a[5] * b[3] + b[5],
-    ]
-}
-fn transform_rect(rect: Rect, matrix: [f64; 6]) -> Rect {
-    let mut result = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    for (x, y) in [
-        (rect[0], rect[1]),
-        (rect[2], rect[1]),
-        (rect[0], rect[3]),
-        (rect[2], rect[3]),
-    ] {
-        let px = matrix[0] * x + matrix[2] * y + matrix[4];
-        let py = matrix[1] * x + matrix[3] * y + matrix[5];
-        result[0] = jscompat::math_min(result[0], px);
-        result[1] = jscompat::math_min(result[1], py);
-        result[2] = jscompat::math_max(result[2], px);
-        result[3] = jscompat::math_max(result[3], py);
-    }
-    result
-}
-fn matrix(session: &mut PdfiumSession, object: u32) -> Result<[f64; 6], String> {
-    with_buffer(session, 24, |session, buffer| {
-        if int(
-            session,
-            "FPDFPageObj_GetMatrix",
-            &[reference(object.into()), reference(buffer)],
-        )? == 0
-        {
-            return Ok(IDENTITY);
-        }
-        floats(&session.read(buffer, 0, 24).map_err(|e| e.to_string())?)
-    })
-}
-pub(super) fn bounds(session: &mut PdfiumSession, object: u32) -> Result<Option<Rect>, String> {
-    with_buffer(session, 16, |session, buffer| {
-        if int(
-            session,
-            "FPDFPageObj_GetBounds",
-            &[
-                reference(object.into()),
-                offset(buffer, 0),
-                offset(buffer, 4),
-                offset(buffer, 8),
-                offset(buffer, 12),
-            ],
-        )? == 0
-        {
-            return Ok(None);
-        }
-        Ok(Some(floats(
-            &session.read(buffer, 0, 16).map_err(|e| e.to_string())?,
-        )?))
-    })
-}
 #[derive(Clone)]
 pub(super) struct FoundImage {
     pub(super) image: ImageObj,
@@ -151,24 +27,16 @@ fn walk_form(
     if depth > 8 {
         return Ok(());
     }
-    let count = int(
-        session,
-        "FPDFFormObj_CountObjects",
-        &[reference(form.into())],
-    )?;
+    let count = fpdf!(i64 session, "FPDFFormObj_CountObjects", ptr(form.into()))?;
     let mut form_ordinal = 0;
     for index in 0..count {
-        let Some(object) = handle(call(
-            session,
-            "FPDFFormObj_GetObject",
-            &[reference(form.into()), json!(index)],
-        )?)?
+        let Some(object) = fpdf!(u32 session, "FPDFFormObj_GetObject", ptr(form.into()), index)?
         else {
             continue;
         };
-        let kind = int(session, "FPDFPageObj_GetType", &[reference(object.into())])?;
+        let kind = fpdf!(i64 session, "FPDFPageObj_GetType", ptr(object.into()))?;
         if kind == 3 {
-            if let Some(rect) = bounds(session, object)? {
+            if let Some(rect) = session.obj_bounds(object.into())? {
                 out.push(FoundImage {
                     image: ImageObj {
                         obj: object,
@@ -181,7 +49,7 @@ fn walk_form(
                 });
             }
         } else if kind == 5 {
-            let child_matrix = matrix(session, object)?;
+            let child_matrix = session.obj_matrix(object.into())?;
             chain.push(object);
             ordinals.push(form_ordinal);
             walk_form(
@@ -205,22 +73,18 @@ pub(super) fn collect_images(
     session: &mut PdfiumSession,
     page: u32,
 ) -> Result<Vec<FoundImage>, String> {
-    let count = int(session, "FPDFPage_CountObjects", &[reference(page.into())])?;
+    let count = fpdf!(i64 session, "FPDFPage_CountObjects", ptr(page.into()))?;
     let mut out = Vec::new();
     let mut form_ordinal = 0;
     for index in 0..count {
-        let Some(object) = handle(call(
-            session,
-            "FPDFPage_GetObject",
-            &[reference(page.into()), json!(index)],
-        )?)?
+        let Some(object) = fpdf!(u32 session, "FPDFPage_GetObject", ptr(page.into()), index)?
         else {
             continue;
         };
-        let kind = int(session, "FPDFPageObj_GetType", &[reference(object.into())])?;
+        let kind = fpdf!(i64 session, "FPDFPageObj_GetType", ptr(object.into()))?;
         let top = i32::try_from(index).map_err(|_| "invalid page object index")?;
         if kind == 3 {
-            if let Some(rect) = bounds(session, object)? {
+            if let Some(rect) = session.obj_bounds(object.into())? {
                 out.push(FoundImage {
                     image: ImageObj {
                         obj: object,
@@ -233,7 +97,7 @@ pub(super) fn collect_images(
                 });
             }
         } else if kind == 5 {
-            let to_page = matrix(session, object)?;
+            let to_page = session.obj_matrix(object.into())?;
             walk_form(
                 session,
                 object,
@@ -249,76 +113,31 @@ pub(super) fn collect_images(
     }
     Ok(out)
 }
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
 fn rect(value: Option<&IpcValue>) -> Result<Rect, String> {
-    let Some(IpcValue::Array(items)) = value else {
-        return Err("invalid image rectangle".into());
-    };
-    if items.len() != 4 {
-        return Err("invalid image rectangle".into());
-    }
-    let mut out = [0.; 4];
-    for (slot, item) in out.iter_mut().zip(items) {
-        *slot = match item {
-            IpcValue::Number(n) => *n,
-            _ => return Err("invalid image rectangle".into()),
-        };
-    }
-    Ok(out)
+    ipc_as_rect(value).ok_or_else(|| "invalid image rectangle".into())
 }
 fn page_index(value: &IpcValue) -> Result<f64, String> {
-    match field(value, "pageIndex") {
-        Some(IpcValue::Number(n)) => Ok(*n),
-        _ => Err("invalid image page index".into()),
-    }
+    ipc_num(value, "pageIndex").ok_or_else(|| "invalid image page index".into())
 }
 fn failure(page: f64, reason: &str) -> IpcValue {
-    IpcValue::Object(vec![
-        ("pageIndex".into(), IpcValue::Number(page)),
-        ("reason".into(), IpcValue::String(reason.into())),
-    ])
-}
-
-fn text<'a>(value: &'a IpcValue, name: &str) -> Option<&'a str> {
-    match field(value, name) {
-        Some(IpcValue::String(text)) => Some(text),
-        _ => None,
-    }
-}
-fn optional_number(value: &IpcValue, name: &str) -> Option<f64> {
-    match field(value, name) {
-        Some(IpcValue::Number(number)) => Some(*number),
-        _ => None,
-    }
+    ipc_obj!("pageIndex" => IpcValue::Number(page), "reason" => IpcValue::String(reason.into()))
 }
 fn skipped(index: usize, page: f64, reason: String) -> IpcValue {
-    IpcValue::Object(vec![
-        ("editIndex".into(), IpcValue::Number(index as f64)),
-        ("pageIndex".into(), IpcValue::Number(page)),
-        ("reason".into(), IpcValue::String(reason)),
-    ])
+    ipc_obj!(
+        "editIndex" => IpcValue::Number(index as f64),
+        "pageIndex" => IpcValue::Number(page),
+        "reason" => IpcValue::String(reason),
+    )
 }
 pub(super) fn first_text(session: &mut PdfiumSession, page: u32) -> Result<Option<i64>, String> {
-    let count = int(session, "FPDFPage_CountObjects", &[reference(page.into())])?;
+    let count = fpdf!(i64 session, "FPDFPage_CountObjects", ptr(page.into()))?;
     for index in 0..count {
-        let Some(object) = handle(call(
-            session,
-            "FPDFPage_GetObject",
-            &[reference(page.into()), json!(index)],
-        )?)?
+        let Some(object) = fpdf!(u32 session, "FPDFPage_GetObject", ptr(page.into()), index)?
         else {
             continue;
         };
-        if bounds(session, object)?.is_some()
-            && int(session, "FPDFPageObj_GetType", &[reference(object.into())])? == 1
+        if session.obj_bounds(object.into())?.is_some()
+            && fpdf!(i64 session, "FPDFPageObj_GetType", ptr(object.into()))? == 1
         {
             return Ok(Some(index));
         }
@@ -332,28 +151,19 @@ fn insert_object(
     index: Option<i64>,
 ) -> Result<(), String> {
     if let Some(index) = index
-        && session
-            .supports("FPDFPage_InsertObjectAtIndex")
-            .map_err(|e| e.to_string())?
+        && session.supports("FPDFPage_InsertObjectAtIndex")?
     {
-        if int(
-            session,
-            "FPDFPage_InsertObjectAtIndex",
-            &[
-                reference(page.into()),
-                reference(object.into()),
-                json!(index),
-            ],
-        )? == 0
+        if !fpdf!(bool session, "FPDFPage_InsertObjectAtIndex", ptr(page.into()), ptr(object.into()), index)?
         {
             return Err("FPDFPage_InsertObjectAtIndex failed".into());
         }
         return Ok(());
     }
-    call(
+    fpdf!(
         session,
         "FPDFPage_InsertObject",
-        &[reference(page.into()), reference(object.into())],
+        ptr(page.into()),
+        ptr(object.into())
     )?;
     Ok(())
 }
@@ -363,12 +173,7 @@ fn move_layer(
     object: u32,
     layer: &str,
 ) -> Result<(), String> {
-    if int(
-        session,
-        "FPDFPage_RemoveObject",
-        &[reference(page.into()), reference(object.into())],
-    )? == 0
-    {
+    if !fpdf!(bool session, "FPDFPage_RemoveObject", ptr(page.into()), ptr(object.into()))? {
         return Err("FPDFPage_RemoveObject failed".into());
     }
     let target = match if layer == "belowText" {
@@ -386,12 +191,6 @@ fn move_layer(
         insert_object(session, page, object, None)?;
         return Err(error);
     }
-    Ok(())
-}
-fn transform(session: &mut PdfiumSession, object: u32, matrix: [f64; 6]) -> Result<(), String> {
-    let mut args = vec![reference(object.into())];
-    args.extend(matrix.into_iter().map(wire_number));
-    call(session, "FPDFPageObj_Transform", &args)?;
     Ok(())
 }
 
@@ -539,7 +338,7 @@ fn decode_image(edit: &IpcValue, cancel: &CancelToken) -> Result<(u32, u32, Vec<
     use std::io::{Read, Write};
     use std::sync::mpsc;
     use std::time::Duration;
-    let encoded = text(edit, "image").ok_or("could not decode the image data")?;
+    let encoded = ipc_str(edit, "image").ok_or("could not decode the image data")?;
     if cancel.is_cancelled() {
         return Err("image decode cancelled".into());
     }
@@ -664,24 +463,20 @@ fn with_bitmap<T>(
 ) -> Result<T, String> {
     let (width, height, pixels) = decode_image(edit, cancel)?;
     let stride = width.checked_mul(4).ok_or("image stride overflow")?;
-    with_buffer(session, pixels.len(), |session, pixels_buffer| {
-        session
-            .write(pixels_buffer, 0, &pixels)
-            .map_err(|e| e.to_string())?;
-        let bitmap = handle(call(
-            session,
+    session.with_buffer_str(pixels.len(), |session, pixels_buffer| {
+        session.write(pixels_buffer, 0, &pixels)?;
+        let bitmap = fpdf!(
+            u32 session,
             "FPDFBitmap_CreateEx",
-            &[
-                json!(width),
-                json!(height),
-                json!(4),
-                reference(pixels_buffer),
-                json!(stride),
-            ],
-        )?)?
+            width,
+            height,
+            4,
+            ptr(pixels_buffer),
+            stride
+        )?
         .ok_or("FPDFBitmap_CreateEx failed")?;
         let result = f(session, bitmap);
-        let destroyed = call(session, "FPDFBitmap_Destroy", &[reference(bitmap.into())]);
+        let destroyed = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap.into()));
         match result {
             Err(error) => Err(error),
             Ok(value) => {
@@ -697,55 +492,18 @@ fn set_bitmap(
     object: u32,
     bitmap: u32,
 ) -> Result<(), String> {
-    let result = if let Some(page) = page {
-        with_buffer(session, 4, |session, buffer| {
-            session
-                .write(buffer, 0, &page.to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            int(
-                session,
-                "FPDFImageObj_SetBitmap",
-                &[
-                    reference(buffer),
-                    json!(1),
-                    reference(object.into()),
-                    reference(bitmap.into()),
-                ],
-            )
+    let ok = if let Some(page) = page {
+        session.with_buffer_str(4, |session, buffer| {
+            session.write(buffer, 0, &page.to_le_bytes())?;
+            Ok(fpdf!(bool session, "FPDFImageObj_SetBitmap", ptr(buffer), 1, ptr(object.into()), ptr(bitmap.into()))?)
         })?
     } else {
-        int(
-            session,
-            "FPDFImageObj_SetBitmap",
-            &[
-                json!(0),
-                json!(0),
-                reference(object.into()),
-                reference(bitmap.into()),
-            ],
-        )?
+        fpdf!(bool session, "FPDFImageObj_SetBitmap", 0, 0, ptr(object.into()), ptr(bitmap.into()))?
     };
-    if result == 0 {
+    if !ok {
         return Err("FPDFImageObj_SetBitmap failed".into());
     }
     Ok(())
-}
-fn set_matrix(session: &mut PdfiumSession, object: u32, matrix: [f64; 6]) -> Result<(), String> {
-    let mut bytes = [0u8; 24];
-    for (chunk, value) in bytes.chunks_exact_mut(4).zip(matrix) {
-        chunk.copy_from_slice(&(value as f32).to_le_bytes());
-    }
-    with_buffer(session, bytes.len(), |session, buffer| {
-        session
-            .write(buffer, 0, &bytes)
-            .map_err(|e| e.to_string())?;
-        call(
-            session,
-            "FPDFPageObj_SetMatrix",
-            &[reference(object.into()), reference(buffer)],
-        )?;
-        Ok(())
-    })
 }
 fn insert_image(
     session: &mut PdfiumSession,
@@ -754,26 +512,25 @@ fn insert_image(
     edit: &IpcValue,
     cancel: &CancelToken,
 ) -> Result<(), String> {
-    let bounds = rect(field(edit, "rect"))?;
+    let bounds = rect(ipc_field(edit, "rect"))?;
     let object = with_bitmap(session, edit, cancel, |session, bitmap| {
-        let object = handle(call(session, "FPDFPageObj_NewImageObj", &[reference(doc)])?)?
+        let object = fpdf!(u32 session, "FPDFPageObj_NewImageObj", ptr(doc))?
             .ok_or("FPDFImageObj_SetBitmap failed")?;
         if let Err(error) = set_bitmap(session, None, object, bitmap) {
-            let _ = call(session, "FPDFPageObj_Destroy", &[reference(object.into())]);
+            let _ = fpdf!(session, "FPDFPageObj_Destroy", ptr(object.into()));
             return Err(error);
         }
         Ok(object)
     })?;
     let result = (|| {
-        set_matrix(
-            session,
-            object,
+        session.set_obj_matrix(
+            object.into(),
             main_core::pdf::image_edit::image_matrix(
                 &bounds,
-                optional_number(edit, "rotate").unwrap_or(0.0),
+                ipc_num(edit, "rotate").unwrap_or(0.0),
             ),
         )?;
-        let target = if text(edit, "layer") == Some("belowText") {
+        let target = if ipc_str(edit, "layer") == Some("belowText") {
             first_text(session, page)?
         } else {
             None
@@ -781,7 +538,7 @@ fn insert_image(
         insert_object(session, page, object, target)
     })();
     if result.is_err() {
-        let _ = call(session, "FPDFPageObj_Destroy", &[reference(object.into())]);
+        let _ = fpdf!(session, "FPDFPageObj_Destroy", ptr(object.into()));
     }
     result
 }
@@ -797,11 +554,11 @@ fn edit_image(
     cancel: &CancelToken,
     form_tree: &mut Option<Result<form_draw_tree::FormDrawTree, String>>,
 ) -> Result<(), String> {
-    let kind = text(edit, "kind").unwrap_or("");
+    let kind = ipc_str(edit, "kind").unwrap_or("");
     if kind == "insertImage" {
         return insert_image(session, doc, page, edit, cancel);
     }
-    let old = rect(field(edit, "oldRect"))?;
+    let old = rect(ipc_field(edit, "oldRect"))?;
     let images = collect_images(session, page)?;
     let candidates: Vec<_> = images.iter().map(|image| image.image).collect();
     let index =
@@ -831,22 +588,14 @@ fn edit_image(
         )?;
     }
     if kind != "transformImage" && kind != "replaceImage" {
-        if int(
-            session,
-            "FPDFPage_RemoveObject",
-            &[reference(page.into()), reference(target.image.obj.into())],
-        )? == 0
+        if !fpdf!(bool session, "FPDFPage_RemoveObject", ptr(page.into()), ptr(target.image.obj.into()))?
         {
             return Err("FPDFPage_RemoveObject failed".into());
         }
-        call(
-            session,
-            "FPDFPageObj_Destroy",
-            &[reference(target.image.obj.into())],
-        )?;
+        fpdf!(session, "FPDFPageObj_Destroy", ptr(target.image.obj.into()))?;
         return Ok(());
     }
-    if let Some(layer) = text(edit, "layer").filter(|layer| !layer.is_empty()) {
+    if let Some(layer) = ipc_str(edit, "layer").filter(|layer| !layer.is_empty()) {
         move_layer(session, page, target.image.obj, layer)?;
     }
     if kind == "replaceImage" {
@@ -854,56 +603,15 @@ fn edit_image(
             set_bitmap(session, Some(page), target.image.obj, bitmap)
         })?;
     }
-    let new_rect = rect(field(edit, "rect"))?;
+    let new_rect = rect(ipc_field(edit, "rect"))?;
     for transform_matrix in main_core::pdf::image_edit::image_geometry_transforms(
         &target.image.bounds,
         &new_rect,
-        optional_number(edit, "quarterTurns"),
+        ipc_num(edit, "quarterTurns"),
     )? {
-        transform(session, target.image.obj, transform_matrix)?;
+        session.transform_obj(target.image.obj.into(), transform_matrix)?;
     }
     Ok(())
-}
-fn save(session: &mut PdfiumSession) -> Result<Vec<u8>, String> {
-    let document = session.document();
-    let writer = handle(call(session, "PDFiumExt_OpenFileWriter", &[])?)?
-        .ok_or("PDFium could not create a file writer")?;
-    let result = (|| {
-        if int(
-            session,
-            "PDFiumExt_SaveAsCopy",
-            &[reference(document), reference(writer.into())],
-        )? == 0
-        {
-            return Err("PDFium could not save the document".into());
-        }
-        let size = usize::try_from(int(
-            session,
-            "PDFiumExt_GetFileWriterSize",
-            &[reference(writer.into())],
-        )?)
-        .map_err(|_| "invalid PDF writer size")?;
-        with_buffer(session, size, |session, buffer| {
-            call(
-                session,
-                "PDFiumExt_GetFileWriterData",
-                &[reference(writer.into()), reference(buffer), json!(size)],
-            )?;
-            session.read(buffer, 0, size).map_err(|e| e.to_string())
-        })
-    })();
-    let closed = call(
-        session,
-        "PDFiumExt_CloseFileWriter",
-        &[reference(writer.into())],
-    );
-    match result {
-        Err(error) => Err(error),
-        Ok(bytes) => {
-            closed?;
-            Ok(bytes)
-        }
-    }
 }
 /// Apply actual PDFium object edits. Per-edit failures are returned in the
 /// original indexed skip list; an unreadable page or failed save is an error.
@@ -915,10 +623,9 @@ pub fn apply(
     if edits.is_empty() {
         return Ok((bytes.to_vec(), Vec::new()));
     }
-    let mut session =
-        PdfiumSession::open_with_cancel(bytes, None, cancel.clone()).map_err(|e| e.to_string())?;
+    let mut session = PdfiumSession::open_with_cancel(bytes, None, cancel.clone())?;
     let doc = session.document();
-    let count = number(call(&mut session, "FPDF_GetPageCount", &[reference(doc)])?)?;
+    let count = fpdf!(f64 session, "FPDF_GetPageCount", ptr(doc))?;
     let mut groups: Vec<(f64, Vec<usize>)> = Vec::new();
     let mut failures = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
@@ -939,17 +646,13 @@ pub fn apply(
     let mut changed = false;
     let mut form_tree = None;
     for (page_index, indices) in groups {
-        let page = handle(call(
-            &mut session,
-            "FPDF_LoadPage",
-            &[reference(doc), wire_number(page_index)],
-        )?)?
-        .ok_or_else(|| {
-            format!(
-                "could not load page {}",
-                jscompat::number_to_string(page_index + 1.0)
-            )
-        })?;
+        let page = fpdf!(u32 session, "FPDF_LoadPage", ptr(doc), wire_number(page_index))?
+            .ok_or_else(|| {
+                format!(
+                    "could not load page {}",
+                    jscompat::number_to_string(page_index + 1.0)
+                )
+            })?;
         let result = (|| {
             let mut applied = false;
             for index in indices {
@@ -970,13 +673,7 @@ pub fn apply(
                     Err(error) => failures.push(skipped(index, page_index, error)),
                 }
             }
-            if applied
-                && int(
-                    &mut session,
-                    "FPDFPage_GenerateContent",
-                    &[reference(page.into())],
-                )? == 0
-            {
+            if applied && !fpdf!(bool session, "FPDFPage_GenerateContent", ptr(page.into()))? {
                 return Err(format!(
                     "could not regenerate page {}",
                     jscompat::number_to_string(page_index + 1.0)
@@ -985,12 +682,12 @@ pub fn apply(
             changed |= applied;
             Ok(())
         })();
-        let close = call(&mut session, "FPDF_ClosePage", &[reference(page.into())]);
+        let close = fpdf!(session, "FPDF_ClosePage", ptr(page.into()));
         result?;
         close?;
     }
     let output = if changed {
-        save(&mut session)?
+        session.save_as_copy()?
     } else {
         bytes.to_vec()
     };
@@ -1004,15 +701,14 @@ pub fn verify(
     password: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<Vec<IpcValue>, String> {
-    let mut session = PdfiumSession::open_with_cancel(bytes, password, cancel.clone())
-        .map_err(|e| e.to_string())?;
+    let mut session = PdfiumSession::open_with_cancel(bytes, password, cancel.clone())?;
     let doc = session.document();
-    let count = number(call(&mut session, "FPDF_GetPageCount", &[reference(doc)])?)?;
+    let count = fpdf!(f64 session, "FPDF_GetPageCount", ptr(doc))?;
     let mut groups: Vec<(f64, Vec<Rect>)> = Vec::new();
     let mut failures = Vec::new();
     for edit in edits {
         let page = page_index(edit)?;
-        let rect = rect(field(edit, "rect"))?;
+        let rect = rect(ipc_field(edit, "rect"))?;
         if page < 0.0 || page >= count {
             failures.push(failure(page, "page missing from saved output"));
             continue;
@@ -1027,11 +723,7 @@ pub fn verify(
         }
     }
     for (page_index, rects) in groups {
-        let Some(page) = handle(call(
-            &mut session,
-            "FPDF_LoadPage",
-            &[reference(doc), wire_number(page_index)],
-        )?)?
+        let Some(page) = fpdf!(u32 session, "FPDF_LoadPage", ptr(doc), wire_number(page_index))?
         else {
             failures.extend(
                 rects
@@ -1041,7 +733,7 @@ pub fn verify(
             continue;
         };
         let result = collect_images(&mut session, page);
-        let closed = call(&mut session, "FPDF_ClosePage", &[reference(page.into())]);
+        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page.into()));
         let images = result?;
         closed?;
         let plain: Vec<_> = images.iter().map(|image| image.image).collect();

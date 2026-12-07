@@ -389,10 +389,7 @@ fn table(bounds: Rect, xs: &[f64], rows: Vec<Vec<TableCell>>, confidence: f64) -
         col_widths_pt: xs.windows(2).map(|w| w[1] - w[0]).collect(),
         rows,
         confidence: Some(confidence),
-        border_color: None,
-        form: false,
-        separator_rule: None,
-        spacing_before_pt: None,
+        ..Default::default()
     }
 }
 fn verse_table(c: &Candidate, confidence: f64) -> TableBlock {
@@ -411,12 +408,7 @@ fn verse_table(c: &Candidate, confidence: f64) -> TableBlock {
                 .collect();
             build_stack_cell(
                 &units,
-                Rect {
-                    x0: xs[i],
-                    x1: xs[i + 1],
-                    y0: c.bounds.y0,
-                    y1: c.bounds.y1,
-                },
+                Rect::new(xs[i], c.bounds.y0, xs[i + 1], c.bounds.y1),
                 c.bounds.height(),
                 false,
             )
@@ -450,12 +442,7 @@ fn build_table(c: &Candidate, confidence: f64, fills: &[Fill]) -> Result<TableBl
     for (r, row) in c.entries.iter().enumerate() {
         let mut cells = Vec::new();
         for (col, e) in row.iter().enumerate() {
-            let bounds = Rect {
-                x0: xs[col],
-                x1: xs[col + 1],
-                y0: ys[r + 1],
-                y1: ys[r],
-            };
+            let bounds = Rect::new(xs[col], ys[r + 1], xs[col + 1], ys[r]);
             let blocks = if let Some(e) = e {
                 let mut units: Vec<_> = e.units.iter().collect();
                 units.sort_by(|a, b| a.bounds.x0.total_cmp(&b.bounds.x0));
@@ -467,11 +454,9 @@ fn build_table(c: &Candidate, confidence: f64, fills: &[Fill]) -> Result<TableBl
             cells.push(TableCell {
                 bounds,
                 grid_span: 1,
-                v_merge: None,
                 fill: cell_fill(bounds, fills),
-                v_align: None,
-                soft_edges: None,
                 blocks,
+                ..Default::default()
             });
         }
         rows.push(cells);
@@ -824,12 +809,7 @@ mod tests {
                     LineUnit {
                         id: row * 2 + col,
                         chars: Vec::new(),
-                        bounds: Rect {
-                            x0: x,
-                            x1: x + 10.0,
-                            y0: y,
-                            y1: y + 8.0,
-                        },
+                        bounds: Rect::new(x, y, x + 10.0, y + 8.0),
                         baseline: y,
                         word_count: 1,
                         font_size: 10.0,
@@ -840,12 +820,7 @@ mod tests {
     }
 
     fn shapes() -> PageShapes {
-        PageShapes {
-            strokes: Vec::new(),
-            fills: Vec::new(),
-            ignored_paths: 0,
-            curved_fills: Vec::new(),
-        }
+        PageShapes::default()
     }
 
     #[test]
@@ -855,12 +830,7 @@ mod tests {
         assert_eq!(found.tables.len(), 1);
         assert_eq!(found.tables[0].rows.len(), 3);
         assert!(found.remaining_units.is_empty());
-        let excluded = [Rect {
-            x0: 0.0,
-            x1: 40.0,
-            y0: 70.0,
-            y1: 110.0,
-        }];
+        let excluded = [Rect::new(0.0, 70.0, 40.0, 110.0)];
         let blocked = detect_stream_tables(&units, &shapes(), &excluded, false, false).unwrap();
         assert!(blocked.tables.is_empty());
         assert_eq!(
@@ -884,12 +854,7 @@ mod tests {
                 .is_empty()
         );
         shapes.strokes.push(super::super::super::ir::Stroke {
-            bounds: Rect {
-                x0: 0.0,
-                x1: 40.0,
-                y0: 108.0,
-                y1: 108.5,
-            },
+            bounds: Rect::new(0.0, 108.0, 40.0, 108.5),
             orientation: "h".into(),
             width_pt: 0.5,
             color: "000000".into(),

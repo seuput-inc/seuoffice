@@ -1,19 +1,21 @@
 //! Intermediate page representation shared by PDF analysis and Office rebuilds.
 use super::{geometry::Rect, script::Script};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Direction {
+    #[default]
     Ltr,
     Rtl,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Alignment {
+    #[default]
     Left,
     Center,
     Right,
     Justify,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PdfChar {
     pub code: u32,
     pub text: String,
@@ -40,7 +42,7 @@ pub(super) struct PdfChar {
     pub note_ref: Option<String>,
     pub href: Option<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Span {
     pub text: String,
     pub bounds: Rect,
@@ -60,7 +62,7 @@ pub(super) struct Span {
     pub invisible: bool,
     pub href: Option<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Line {
     pub spans: Vec<Span>,
     pub bounds: Rect,
@@ -68,7 +70,7 @@ pub(super) struct Line {
     pub ends_with_hyphen: bool,
     pub hard_break_before: bool,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ListInfo {
     pub kind: String,
     pub level: usize,
@@ -78,12 +80,12 @@ pub(super) struct ListInfo {
     pub start_values: Option<Vec<i64>>,
     pub marker: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct TocEntry {
     pub level: usize,
     pub page_number: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct DecorBorder {
     pub side: String,
     pub color: String,
@@ -92,7 +94,7 @@ pub(super) struct DecorBorder {
     pub indent_right_pt: Option<f64>,
     pub indent_left_pt: Option<f64>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct TextBlock {
     pub lines: Vec<Line>,
     pub bounds: Rect,
@@ -106,17 +108,17 @@ pub(super) struct TextBlock {
     pub border: Option<DecorBorder>,
     pub card_id: Option<usize>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct CardRegion {
     pub bounds: Rect,
     pub color: String,
     pub rounded: bool,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FloatPlacement {
     pub wrap: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ImageBlock {
     pub bounds: Rect,
     pub data: Vec<u8>,
@@ -127,7 +129,7 @@ pub(super) struct ImageBlock {
     pub synthetic: bool,
     pub card_id: Option<usize>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Stroke {
     pub bounds: Rect,
     pub orientation: String,
@@ -135,7 +137,7 @@ pub(super) struct Stroke {
     pub color: String,
     pub from_form: bool,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Fill {
     pub bounds: Rect,
     pub color: String,
@@ -145,21 +147,21 @@ pub(super) struct Fill {
     pub geometry: Option<String>,
     pub corner_radius_pt: Option<f64>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PageShapes {
     pub strokes: Vec<Stroke>,
     pub fills: Vec<Fill>,
     pub ignored_paths: usize,
     pub curved_fills: Vec<Fill>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct RawSubpath {
     pub points: Vec<(f64, f64)>,
     pub closed: bool,
     pub has_curves: bool,
     pub line_to: Option<Vec<bool>>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct RawPath {
     pub subpaths: Vec<RawSubpath>,
     pub filled: bool,
@@ -179,7 +181,7 @@ pub(super) struct SoftEdges {
     pub top: bool,
     pub bottom: bool,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct TableCell {
     pub bounds: Rect,
     pub grid_span: usize,
@@ -189,7 +191,7 @@ pub(super) struct TableCell {
     pub soft_edges: Option<SoftEdges>,
     pub blocks: Vec<TextBlock>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct TableBlock {
     pub bounds: Rect,
     pub col_widths_pt: Vec<f64>,
@@ -206,23 +208,32 @@ pub(super) enum PageBlock {
     Image(ImageBlock),
     Table(TableBlock),
 }
-#[derive(Debug, Clone)]
+impl PageBlock {
+    pub(super) fn bounds(&self) -> Rect {
+        match self {
+            Self::Text(b) => b.bounds,
+            Self::Image(b) => b.bounds,
+            Self::Table(b) => b.bounds,
+        }
+    }
+}
+#[derive(Debug, Clone, Default)]
 pub(super) struct Footnote {
     pub id: String,
     pub marker: Option<String>,
     pub blocks: Vec<TextBlock>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PageRender {
     pub data: Vec<u8>,
     pub mime: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PageColumn {
     pub bounds: Rect,
     pub blocks: Vec<PageBlock>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct PageSection {
     pub bounds: Rect,
     pub columns: Vec<PageColumn>,
@@ -255,7 +266,7 @@ pub(super) struct IrPage {
     pub canvas: bool,
     pub decor_images: Vec<ImageBlock>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ExtractedPage {
     pub index: usize,
     pub width_pt: f64,
@@ -276,7 +287,7 @@ pub(super) struct ExtractedPage {
     pub decor_images: Vec<ImageBlock>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FurnitureHf {
     pub band: String,
     pub text: String,

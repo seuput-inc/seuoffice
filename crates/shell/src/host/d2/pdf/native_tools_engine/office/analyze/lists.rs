@@ -191,11 +191,7 @@ fn block(lines: Vec<Line>, src: &TextBlock, prefix: bool, info: Option<ListInfo>
         },
         direction,
         list: info,
-        stitched_from_line: None,
-        toc_entry: None,
-        spacing_before_pt: None,
-        border: None,
-        card_id: None,
+        ..Default::default()
     }
 }
 fn info(item: &Item, level: usize, seq: Option<usize>, start: Option<i64>) -> ListInfo {
@@ -507,53 +503,27 @@ pub(super) fn detect_list_blocks(
 #[cfg(test)]
 mod tests {
     use super::super::super::ir::Span;
-    use super::super::super::script::Script;
     use super::*;
     fn item(text: &str, y: f64) -> TextBlock {
-        let bounds = Rect {
-            x0: 10.0,
-            y0: y,
-            x1: 100.0,
-            y1: y + 10.0,
-        };
+        let bounds = Rect::new(10.0, y, 100.0, y + 10.0);
         let span = Span {
             text: text.into(),
             bounds,
             font_size: 10.0,
             font_family: "Arial".into(),
-            bold: false,
-            italic: false,
             color: "000000".into(),
-            direction: Direction::Ltr,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            char_scale: None,
-            char_spacing_pt: None,
-            note_ref: None,
-            invisible: false,
-            href: None,
+            ..Default::default()
         };
         let line = Line {
             spans: vec![span],
             bounds,
             baseline: y,
-            ends_with_hyphen: false,
-            hard_break_before: false,
+            ..Default::default()
         };
         TextBlock {
             lines: vec![line],
             bounds,
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            ..Default::default()
         }
     }
     #[test]

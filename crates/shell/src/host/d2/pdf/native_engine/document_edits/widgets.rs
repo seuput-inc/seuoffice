@@ -1,45 +1,17 @@
 //! AcroForm widget policy over the request-owned pdf-lib object session.
 use super::forms::{date_format, widget_box};
 use super::session::Session;
-use super::{field, list};
+use super::{boolean, field, ipc_as_rect, list, number, text};
 use serde_json::{Value, json};
 use shell_contract::IpcValue;
 
-fn text(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(value)) => Some(value),
-        _ => None,
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(value)) => Some(*value),
-        _ => None,
-    }
-}
-fn boolean(value: Option<&IpcValue>) -> Option<bool> {
-    match value {
-        Some(IpcValue::Bool(value)) => Some(*value),
-        _ => None,
-    }
-}
 fn index(value: Option<&IpcValue>, count: usize) -> Option<usize> {
     let value = number(value)?;
     (value.is_finite() && value >= 0. && value.fract() == 0. && value < count as f64)
         .then_some(value as usize)
 }
 fn rect(value: Option<&IpcValue>) -> Result<[f64; 4], String> {
-    let Some(IpcValue::Array(values)) = value else {
-        return Err("invalid form widget rectangle".into());
-    };
-    if values.len() != 4 {
-        return Err("invalid form widget rectangle".into());
-    }
-    let mut rect = [0.; 4];
-    for (slot, value) in rect.iter_mut().zip(values) {
-        *slot = number(Some(value)).ok_or("invalid form widget rectangle")?;
-    }
-    Ok(rect)
+    ipc_as_rect(value).ok_or_else(|| "invalid form widget rectangle".into())
 }
 fn normalized(rect: [f64; 4]) -> [f64; 4] {
     [

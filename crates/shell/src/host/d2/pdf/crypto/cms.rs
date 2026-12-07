@@ -274,13 +274,8 @@ pub(super) mod tests {
     }
 
     pub(in super::super) fn fixture() -> (Vec<Vec<u8>>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        use openssl::asn1::Asn1Time;
-        use openssl::bn::BigNum;
         use openssl::hash::MessageDigest;
-        use openssl::pkey::PKey;
-        use openssl::rsa::Rsa;
         use openssl::sign::Signer;
-        use openssl::x509::{X509, X509NameBuilder};
 
         fn wrap(tag: u8, body: &[u8]) -> Vec<u8> {
             let mut out = vec![tag];
@@ -298,27 +293,7 @@ pub(super) mod tests {
         fn seq(parts: &[&[u8]]) -> Vec<u8> {
             wrap(0x30, &parts.concat())
         }
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "Synthetic CMS signer")
-            .unwrap();
-        let name = name.build();
-        let mut builder = X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        builder
-            .set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder
-            .set_not_before(&Asn1Time::from_unix(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
-            .unwrap();
-        builder.sign(&key, MessageDigest::sha256()).unwrap();
-        let cert = builder.build();
+        let (key, cert) = super::super::test_identity("Synthetic CMS signer", 1);
         let der = cert.to_der().unwrap();
         let chain = vec![der.clone(); 32];
         let attributes = [0x31, 0];

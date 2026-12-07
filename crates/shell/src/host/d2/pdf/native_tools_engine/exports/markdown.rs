@@ -1,5 +1,9 @@
 //! Reflow a structured PDF tree into Markdown and owned image assets.
 mod inline;
+use super::super::super::job_source::{
+    ipc_array as array, ipc_field as field, ipc_flag as flag, ipc_num_or as number,
+    ipc_str_or as string,
+};
 use sha2::{Digest, Sha256};
 use shell_contract::IpcValue;
 use shell_ipc_d2::pdf::tools::JobFailure;
@@ -20,33 +24,6 @@ pub(super) struct MarkdownConversion {
     pub warnings: IpcValue,
     pub assets: Vec<Asset>,
     pub manifest_entries: Vec<AssetRecord>,
-}
-fn field<'a>(v: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match v {
-        IpcValue::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-fn string<'a>(v: &'a IpcValue, key: &str) -> &'a str {
-    match field(v, key) {
-        Some(IpcValue::String(s)) => s,
-        _ => "",
-    }
-}
-fn number(v: &IpcValue, key: &str) -> f64 {
-    match field(v, key) {
-        Some(IpcValue::Number(n)) => *n,
-        _ => 0.,
-    }
-}
-fn array<'a>(v: &'a IpcValue, key: &str) -> &'a [IpcValue] {
-    match field(v, key) {
-        Some(IpcValue::Array(a)) => a,
-        _ => &[],
-    }
-}
-fn flag(v: &IpcValue, key: &str) -> bool {
-    matches!(field(v, key), Some(IpcValue::Bool(true)))
 }
 fn failure(s: &str) -> JobFailure {
     JobFailure::new("failed", Some(s))

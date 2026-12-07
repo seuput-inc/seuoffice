@@ -1,10 +1,10 @@
 //! PDF image enumeration and in-memory preview rendering.
 use base64::Engine;
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-use serde_json::{Value, json};
 use shell_contract::{IpcValue, runtime::CancelToken};
 
-use super::super::pdfium_session::{PdfiumSession, read_number, wire_number};
+use super::super::job_source::{ipc_array, ipc_field, ipc_num, ipc_obj};
+use super::super::pdfium_session::{PdfiumSession, fpdf, ptr, wire_number};
 use super::{annotation_delete, form_draw_tree, image_edits, text_edits};
 use image_edits::FoundImage;
 
@@ -18,46 +18,6 @@ fn open(bytes: &[u8], cancel: &CancelToken) -> Result<PdfiumSession, String> {
     })
 }
 
-fn call(session: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<Value, String> {
-    session.call(name, args).map_err(|error| error.to_string())
-}
-fn reference(id: u64) -> Value {
-    json!({"ref": id})
-}
-fn handle(value: &Value) -> Result<Option<u64>, String> {
-    if value.as_u64() == Some(0) {
-        return Ok(None);
-    }
-    value
-        .get("ref")
-        .and_then(Value::as_u64)
-        .filter(|id| *id != 0)
-        .map(Some)
-        .ok_or_else(|| "invalid PDFium handle".into())
-}
-fn integer(session: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<i64, String> {
-    call(session, name, args)?
-        .as_i64()
-        .ok_or_else(|| format!("invalid {name} result"))
-}
-fn number(session: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<f64, String> {
-    read_number(&call(session, name, args)?).ok_or_else(|| format!("invalid {name} result"))
-}
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-fn numeric(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(number)) => Some(*number),
-        _ => None,
-    }
-}
 fn js_number(value: Option<&IpcValue>) -> f64 {
     match value {
         None | Some(IpcValue::Undefined) => f64::NAN,
@@ -74,14 +34,10 @@ fn js_number(value: Option<&IpcValue>) -> f64 {
         _ => f64::NAN,
     }
 }
-fn array(value: Option<&IpcValue>) -> Option<&[IpcValue]> {
-    match value {
-        Some(IpcValue::Array(values)) => Some(values),
-        _ => None,
-    }
-}
 fn rectangle(value: &IpcValue) -> Option<[f64; 4]> {
-    let values = array(Some(value))?;
+    let IpcValue::Array(values) = value else {
+        return None;
+    };
     Some([
         js_number(values.first()),
         js_number(values.get(1)),
@@ -89,27 +45,18 @@ fn rectangle(value: &IpcValue) -> Option<[f64; 4]> {
         js_number(values.get(3)),
     ])
 }
-fn page_handle(session: &mut PdfiumSession, index: f64) -> Result<Option<u32>, String> {
-    let document = session.document();
-    let value = call(
-        session,
-        "FPDF_LoadPage",
-        &[reference(document), json!(jscompat::to_int32(index))],
-    )?;
-    handle(&value)?
-        .map(|value| u32::try_from(value).map_err(|_| "invalid PDFium page handle".into()))
-        .transpose()
-}
 fn with_page<T>(
     session: &mut PdfiumSession,
     index: f64,
     f: impl FnOnce(&mut PdfiumSession, u32) -> Result<T, String>,
 ) -> Result<Option<T>, String> {
-    let Some(page) = page_handle(session, index)? else {
+    let doc = session.document();
+    let Some(page) = fpdf!(u32 session, "FPDF_LoadPage", ptr(doc), jscompat::to_int32(index))?
+    else {
         return Ok(None);
     };
     let result = f(session, page);
-    let close = call(session, "FPDF_ClosePage", &[reference(page.into())]);
+    let close = fpdf!(session, "FPDF_ClosePage", ptr(page.into()));
     match result {
         Err(error) => Err(error),
         Ok(value) => {
@@ -158,7 +105,7 @@ fn resolve_image(
 pub(super) fn list_page_images(bytes: &[u8], cancel: &CancelToken) -> Result<IpcValue, String> {
     let mut session = open(bytes, cancel)?;
     let doc = session.document();
-    let count = integer(&mut session, "FPDF_GetPageCount", &[reference(doc)])?;
+    let count = fpdf!(i64 session, "FPDF_GetPageCount", ptr(doc))?;
     let mut output = Vec::new();
     for index in 0..count {
         if cancel.is_cancelled() {
@@ -177,21 +124,15 @@ pub(super) fn list_page_images(bytes: &[u8], cancel: &CancelToken) -> Result<Ipc
                     {
                         return None;
                     }
-                    Some(IpcValue::Object(vec![
-                        ("pageIndex".into(), IpcValue::Number(f64::from(index))),
-                        (
-                            "rect".into(),
-                            IpcValue::Array(
-                                image.bounds.into_iter().map(IpcValue::Number).collect(),
-                            ),
+                    Some(ipc_obj!(
+                        "pageIndex" => IpcValue::Number(f64::from(index)),
+                        "rect" => IpcValue::Array(
+                            image.bounds.into_iter().map(IpcValue::Number).collect(),
                         ),
-                        (
-                            "aboveText".into(),
-                            IpcValue::Bool(
-                                first_text.is_some_and(|text| i64::from(image.index) > text),
-                            ),
+                        "aboveText" => IpcValue::Bool(
+                            first_text.is_some_and(|text| i64::from(image.index) > text),
                         ),
-                    ]))
+                    ))
                 })
                 .collect::<Vec<_>>())
         })?;
@@ -261,14 +202,10 @@ fn bitmap_png(
     bitmap: u64,
     cancel: &CancelToken,
 ) -> Result<Option<String>, String> {
-    let width = integer(session, "FPDFBitmap_GetWidth", &[reference(bitmap)])?;
-    let height = integer(session, "FPDFBitmap_GetHeight", &[reference(bitmap)])?;
-    let stride = integer(session, "FPDFBitmap_GetStride", &[reference(bitmap)])?;
-    let buffer = handle(&call(
-        session,
-        "FPDFBitmap_GetBuffer",
-        &[reference(bitmap)],
-    )?)?;
+    let width = fpdf!(i64 session, "FPDFBitmap_GetWidth", ptr(bitmap))?;
+    let height = fpdf!(i64 session, "FPDFBitmap_GetHeight", ptr(bitmap))?;
+    let stride = fpdf!(i64 session, "FPDFBitmap_GetStride", ptr(bitmap))?;
+    let buffer = fpdf!(handle session, "FPDFBitmap_GetBuffer", ptr(bitmap))?;
     if width == 0 || height == 0 || buffer.is_none() {
         return Ok(None);
     }
@@ -278,9 +215,7 @@ fn bitmap_png(
     let length = stride
         .checked_mul(usize::try_from(height).map_err(|_| "invalid bitmap height")?)
         .ok_or("bitmap size overflow")?;
-    let bytes = session
-        .read(buffer.ok_or("missing bitmap buffer")?, 0, length)
-        .map_err(|error| error.to_string())?;
+    let bytes = session.read(buffer.ok_or("missing bitmap buffer")?, 0, length)?;
     Ok(Some(png_from_bgra(&bytes, width, height, stride, cancel)?))
 }
 
@@ -311,34 +246,30 @@ pub(super) fn render_image_png(
             if side > 0.0 { 2400.0 / side } else { 1.0 },
         );
         if k > 1.0 {
-            call(
+            fpdf!(
                 session,
                 "FPDFPageObj_Transform",
-                &[
-                    reference(target.image.obj.into()),
-                    wire_number(k),
-                    json!(0),
-                    json!(0),
-                    wire_number(k),
-                    json!(0),
-                    json!(0),
-                ],
+                ptr(target.image.obj.into()),
+                wire_number(k),
+                0,
+                0,
+                wire_number(k),
+                0,
+                0
             )?;
         }
-        let bitmap = call(
-            session,
+        let Some(bitmap) = fpdf!(
+            handle session,
             "FPDFImageObj_GetRenderedBitmap",
-            &[
-                reference(doc),
-                reference(page.into()),
-                reference(target.image.obj.into()),
-            ],
-        )?;
-        let Some(bitmap) = handle(&bitmap)? else {
+            ptr(doc),
+            ptr(page.into()),
+            ptr(target.image.obj.into())
+        )?
+        else {
             return Ok(None);
         };
         let result = bitmap_png(session, bitmap, cancel);
-        let destroy = call(session, "FPDFBitmap_Destroy", &[reference(bitmap)]);
+        let destroy = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap));
         match result {
             Err(error) => Err(error),
             Ok(value) => {
@@ -413,73 +344,56 @@ fn render_preview(
     let height = usize::try_from(geometry.height).map_err(|_| "invalid bitmap height")?;
     let stride = width.checked_mul(4).ok_or("bitmap row overflow")?;
     let length = stride.checked_mul(height).ok_or("bitmap size overflow")?;
-    let buffer = session.alloc(length).map_err(|error| error.to_string())?;
-    let created = call(
-        session,
-        "FPDFBitmap_CreateEx",
-        &[
-            json!(geometry.width),
-            json!(geometry.height),
-            json!(4),
-            reference(buffer),
-            json!(stride),
-        ],
-    );
-    let bitmap = match created.and_then(|value| handle(&value)) {
-        Ok(Some(bitmap)) => bitmap,
-        Ok(None) => {
-            session.free(buffer).map_err(|error| error.to_string())?;
+    session.with_buffer_str(length, |session, buffer| {
+        let Some(bitmap) = fpdf!(
+            handle session,
+            "FPDFBitmap_CreateEx",
+            geometry.width,
+            geometry.height,
+            4,
+            ptr(buffer),
+            stride
+        )?
+        else {
             return Ok(None);
+        };
+        let result = (|| {
+            fpdf!(
+                session,
+                "FPDFBitmap_FillRect",
+                ptr(bitmap),
+                0,
+                0,
+                geometry.width,
+                geometry.height,
+                u32::MAX
+            )?;
+            fpdf!(
+                session,
+                "FPDF_RenderPageBitmap",
+                ptr(bitmap),
+                ptr(page.into()),
+                geometry.x,
+                geometry.y,
+                geometry.render_width,
+                geometry.render_height,
+                geometry.rotation,
+                i32::from(annotations)
+            )?;
+            let bytes = session.read(buffer, 0, length)?;
+            let width = u32::try_from(geometry.width).map_err(|_| "invalid bitmap width")?;
+            let height = u32::try_from(geometry.height).map_err(|_| "invalid bitmap height")?;
+            png_from_bgra(&bytes, width, height, stride, cancel)
+        })();
+        let destroyed = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap));
+        match result {
+            Err(error) => Err(error),
+            Ok(png) => {
+                destroyed?;
+                Ok(Some(png))
+            }
         }
-        Err(error) => {
-            let _ = session.free(buffer);
-            return Err(error);
-        }
-    };
-    let result = (|| {
-        call(
-            session,
-            "FPDFBitmap_FillRect",
-            &[
-                reference(bitmap),
-                json!(0),
-                json!(0),
-                json!(geometry.width),
-                json!(geometry.height),
-                json!(u32::MAX),
-            ],
-        )?;
-        call(
-            session,
-            "FPDF_RenderPageBitmap",
-            &[
-                reference(bitmap),
-                reference(page.into()),
-                json!(geometry.x),
-                json!(geometry.y),
-                json!(geometry.render_width),
-                json!(geometry.render_height),
-                json!(geometry.rotation),
-                json!(if annotations { 1 } else { 0 }),
-            ],
-        )?;
-        let bytes = session
-            .read(buffer, 0, length)
-            .map_err(|error| error.to_string())?;
-        let width = u32::try_from(geometry.width).map_err(|_| "invalid bitmap width")?;
-        let height = u32::try_from(geometry.height).map_err(|_| "invalid bitmap height")?;
-        png_from_bgra(&bytes, width, height, stride, cancel)
-    })();
-    let destroyed = call(session, "FPDFBitmap_Destroy", &[reference(bitmap)]);
-    let freed = session.free(buffer).map_err(|error| error.to_string());
-    match result {
-        Err(error) => Err(error),
-        Ok(png) => {
-            destroyed?;
-            freed?;
-            Ok(Some(png))
-        }
-    }
+    })
 }
 
 pub(super) fn render_page_preview_png(
@@ -487,14 +401,15 @@ pub(super) fn render_page_preview_png(
     request: &IpcValue,
     cancel: &CancelToken,
 ) -> Result<IpcValue, String> {
-    let index = numeric(field(request, "pageIndex")).ok_or("invalid preview page index")?;
+    let index = ipc_num(request, "pageIndex").ok_or("invalid preview page index")?;
     let mut session = open(bytes, cancel)?;
     let document = session.document();
     let result = with_page(&mut session, index, |session, page| {
-        let excludes =
-            array(field(request, "excludeRects")).ok_or("invalid preview image rectangles")?;
-        let annots = array(field(request, "excludeAnnots")).unwrap_or(&[]);
-        let text = array(field(request, "excludeText")).unwrap_or(&[]);
+        let Some(IpcValue::Array(excludes)) = ipc_field(request, "excludeRects") else {
+            return Err("invalid preview image rectangles".into());
+        };
+        let annots = ipc_array(request, "excludeAnnots");
+        let text = ipc_array(request, "excludeText");
         for item in excludes {
             if cancel.is_cancelled() {
                 return Err("PDF image query cancelled".into());
@@ -509,17 +424,9 @@ pub(super) fn render_page_preview_png(
             let Some(target) = target.ok().flatten() else {
                 continue;
             };
-            if integer(
-                session,
-                "FPDFPage_RemoveObject",
-                &[reference(page.into()), reference(target.image.obj.into())],
-            )? != 0
+            if fpdf!(bool session, "FPDFPage_RemoveObject", ptr(page.into()), ptr(target.image.obj.into()))?
             {
-                call(
-                    session,
-                    "FPDFPageObj_Destroy",
-                    &[reference(target.image.obj.into())],
-                )?;
+                fpdf!(session, "FPDFPageObj_Destroy", ptr(target.image.obj.into()))?;
             }
         }
         for annotation in annots {
@@ -530,9 +437,9 @@ pub(super) fn render_page_preview_png(
         } else {
             text_edits::erase_text_runs(session, document, page.into(), index, bytes, text, cancel)?
         };
-        let width = number(session, "FPDF_GetPageWidthF", &[reference(page.into())])?;
-        let height = number(session, "FPDF_GetPageHeightF", &[reference(page.into())])?;
-        let clip = match field(request, "clip") {
+        let width = fpdf!(f64 session, "FPDF_GetPageWidthF", ptr(page.into()))?;
+        let height = fpdf!(f64 session, "FPDF_GetPageHeightF", ptr(page.into()))?;
+        let clip = match ipc_field(request, "clip") {
             None | Some(IpcValue::Undefined) => {
                 return Err("Cannot read properties of undefined (reading 'width')".into());
             }
@@ -542,13 +449,13 @@ pub(super) fn render_page_preview_png(
             Some(value) => value,
         };
         let clip = [
-            js_number(field(clip, "x")),
-            js_number(field(clip, "y")),
-            js_number(field(clip, "width")),
-            js_number(field(clip, "height")),
+            js_number(ipc_field(clip, "x")),
+            js_number(ipc_field(clip, "y")),
+            js_number(ipc_field(clip, "width")),
+            js_number(ipc_field(clip, "height")),
         ];
-        let px_width = numeric(field(request, "pxWidth")).ok_or("invalid preview width")?;
-        let rotation = numeric(field(request, "rotate")).ok_or("invalid preview rotation")?;
+        let px_width = ipc_num(request, "pxWidth").ok_or("invalid preview width")?;
+        let rotation = ipc_num(request, "rotate").ok_or("invalid preview rotation")?;
         let Some(geometry) = preview_geometry(clip, px_width, rotation, width, height) else {
             return Ok(None);
         };
@@ -556,13 +463,10 @@ pub(super) fn render_page_preview_png(
         else {
             return Ok(None);
         };
-        Ok(Some(IpcValue::Object(vec![
-            ("png".into(), IpcValue::String(png)),
-            (
-                "textErased".into(),
-                IpcValue::Array(erased.into_iter().map(IpcValue::Bool).collect()),
-            ),
-        ])))
+        Ok(Some(ipc_obj!(
+            "png" => IpcValue::String(png),
+            "textErased" => IpcValue::Array(erased.into_iter().map(IpcValue::Bool).collect()),
+        )))
     })?;
     Ok(result.flatten().unwrap_or(IpcValue::Null))
 }

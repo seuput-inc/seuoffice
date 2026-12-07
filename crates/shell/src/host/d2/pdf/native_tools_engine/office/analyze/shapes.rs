@@ -52,19 +52,9 @@ fn stroke(h: bool, a: f64, b: f64, pos: f64, width: f64, color: &str) -> Stroke 
     let w = width.max(0.1);
     Stroke {
         bounds: if h {
-            Rect {
-                x0: a.min(b),
-                x1: a.max(b),
-                y0: pos - w / 2.0,
-                y1: pos + w / 2.0,
-            }
+            Rect::new(a.min(b), pos - w / 2.0, a.max(b), pos + w / 2.0)
         } else {
-            Rect {
-                x0: pos - w / 2.0,
-                x1: pos + w / 2.0,
-                y0: a.min(b),
-                y1: a.max(b),
-            }
+            Rect::new(pos - w / 2.0, a.min(b), pos + w / 2.0, a.max(b))
         },
         orientation: if h { "h" } else { "v" }.into(),
         width_pt: w,
@@ -74,12 +64,12 @@ fn stroke(h: bool, a: f64, b: f64, pos: f64, width: f64, color: &str) -> Stroke 
 }
 fn clip(r: Rect, c: Option<Rect>) -> Option<Rect> {
     if let Some(c) = c {
-        let b = Rect {
-            x0: r.x0.max(c.x0),
-            y0: r.y0.max(c.y0),
-            x1: r.x1.min(c.x1),
-            y1: r.y1.min(c.y1),
-        };
+        let b = Rect::new(
+            r.x0.max(c.x0),
+            r.y0.max(c.y0),
+            r.x1.min(c.x1),
+            r.y1.min(c.y1),
+        );
         (b.x1 > b.x0 && b.y1 > b.y0).then_some(b)
     } else {
         Some(r)
@@ -193,8 +183,7 @@ fn fill(r: Rect, p: &RawPath, seq: usize) -> Fill {
         alpha: p.fill_alpha.filter(|&a| a < 255),
         z: p.z,
         sequence: Some(seq),
-        geometry: None,
-        corner_radius_pt: None,
+        ..Default::default()
     }
 }
 fn curved(s: &RawSubpath, b: Rect, f: &mut Fill) {
@@ -234,12 +223,7 @@ fn curved(s: &RawSubpath, b: Rect, f: &mut Fill) {
     }
 }
 pub(super) fn normalize_shapes(paths: &[RawPath], rounded_rect_edges: bool) -> PageShapes {
-    let mut out = PageShapes {
-        strokes: Vec::new(),
-        fills: Vec::new(),
-        ignored_paths: 0,
-        curved_fills: Vec::new(),
-    };
+    let mut out = PageShapes::default();
     for (seq, p) in paths.iter().enumerate() {
         let start = out.strokes.len();
         if !p.filled && !p.stroked {
@@ -460,12 +444,7 @@ pub(super) fn extract_page_background(
     height: f64,
     content: Option<Rect>,
 ) -> Option<String> {
-    let page = Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: width,
-        y1: height,
-    };
+    let page = Rect::new(0.0, 0.0, width, height);
     let mut color = None;
     for i in (0..fills.len()).rev() {
         let b = fills[i].bounds;
@@ -489,12 +468,7 @@ pub(super) fn extract_background_panels(
     if area <= 0.0 {
         return Vec::new();
     }
-    let edge = content.unwrap_or(Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: width,
-        y1: height,
-    });
+    let edge = content.unwrap_or(Rect::new(0.0, 0.0, width, height));
     let mut panels = Vec::new();
     while !fills.is_empty() {
         let f = &fills[0];
@@ -665,18 +639,9 @@ mod tests {
                 (0.0, 0.0),
             ],
             closed: true,
-            has_curves: false,
-            line_to: None,
+            ..Default::default()
         };
-        assert_eq!(
-            rect_of_subpath(&s),
-            Some(Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 10.0,
-                y1: 10.0
-            })
-        );
+        assert_eq!(rect_of_subpath(&s), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
         assert!(is_near_white("F7FFFF"));
         assert!(!is_near_white("F6FFFF"));
     }
@@ -686,8 +651,7 @@ mod tests {
             subpaths: vec![RawSubpath {
                 points: vec![(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)],
                 closed: true,
-                has_curves: false,
-                line_to: None,
+                ..Default::default()
             }],
             filled: true,
             stroked: true,
@@ -697,23 +661,10 @@ mod tests {
             fill_alpha: Some(255),
             from_form: true,
             z: Some(7),
-            clip_box: Some(Rect {
-                x0: 10.0,
-                y0: 0.0,
-                x1: 90.0,
-                y1: 50.0,
-            }),
+            clip_box: Some(Rect::new(10.0, 0.0, 90.0, 50.0)),
         };
         let shapes = normalize_shapes(&[path], false);
-        assert_eq!(
-            shapes.fills[0].bounds,
-            Rect {
-                x0: 10.0,
-                y0: 0.0,
-                x1: 90.0,
-                y1: 50.0
-            }
-        );
+        assert_eq!(shapes.fills[0].bounds, Rect::new(10.0, 0.0, 90.0, 50.0));
         assert_eq!(shapes.strokes.len(), 2);
         assert!(
             shapes

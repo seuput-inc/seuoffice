@@ -30,10 +30,8 @@ fn image(
         float: Some(FloatPlacement {
             wrap: "behind".into(),
         }),
-        spacing_before_pt: None,
         z,
-        synthetic: false,
-        card_id: None,
+        ..Default::default()
     })
 }
 pub(super) fn solid(

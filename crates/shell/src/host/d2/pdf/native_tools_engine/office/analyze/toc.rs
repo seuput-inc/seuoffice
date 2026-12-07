@@ -1,6 +1,6 @@
 //! Identify dot-leader and aligned leaderless table-of-contents entries.
 use super::super::geometry::Rect;
-use super::super::ir::{Alignment, Line, PdfChar, TextBlock, TocEntry};
+use super::super::ir::{Line, PdfChar, TextBlock, TocEntry};
 use super::super::{chars, rtl};
 use super::units::{LineUnit, cluster_unit_rows};
 use std::collections::HashSet;
@@ -135,18 +135,12 @@ fn make_block(lines: Vec<Line>, bounds: Rect, level: usize, num: String) -> Text
     TextBlock {
         lines,
         bounds,
-        align: Alignment::Left,
-        first_line_indent_pt: 0.0,
         direction,
-        list: None,
-        stitched_from_line: None,
         toc_entry: Some(TocEntry {
             level,
             page_number: num,
         }),
-        spacing_before_pt: None,
-        border: None,
-        card_id: None,
+        ..Default::default()
     }
 }
 pub(super) fn detect_toc_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {

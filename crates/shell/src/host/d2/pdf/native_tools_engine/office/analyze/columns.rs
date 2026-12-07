@@ -261,12 +261,7 @@ fn build<'a>(items: Vec<Item<'a>>, minimum: f64) -> LayoutSection<'a> {
                 order(col);
                 let content = union(col);
                 LayoutColumn {
-                    bounds: Rect {
-                        x0: content.x0,
-                        x1: content.x1,
-                        y0: bounds.y0,
-                        y1: bounds.y1,
-                    },
+                    bounds: Rect::new(content.x0, bounds.y0, content.x1, bounds.y1),
                     elements: col.iter().map(|e| e.value).collect(),
                 }
             })
@@ -461,12 +456,7 @@ mod tests {
         let elements: Vec<_> = rects
             .iter()
             .map(|(x, y)| SectionElement {
-                bounds: Rect {
-                    x0: *x,
-                    x1: x + 50.,
-                    y0: *y,
-                    y1: y + 10.,
-                },
+                bounds: Rect::new(*x, *y, x + 50., y + 10.),
                 unit: None,
                 block: None,
             })

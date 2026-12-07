@@ -370,30 +370,18 @@ mod tests {
     use super::*;
 
     fn merged_table() -> TableBlock {
-        let bounds = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 100.0,
-            y1: 20.0,
-        };
+        let bounds = Rect::new(0.0, 0.0, 100.0, 20.0);
         let cell = |merge: &str| TableCell {
             bounds,
             grid_span: 1,
             v_merge: Some(merge.into()),
-            fill: None,
-            v_align: None,
-            soft_edges: None,
-            blocks: Vec::new(),
+            ..Default::default()
         };
         TableBlock {
             bounds,
             col_widths_pt: vec![100.0],
             rows: vec![vec![cell("restart")], vec![cell("continue")]],
-            confidence: None,
-            border_color: None,
-            form: false,
-            separator_rule: None,
-            spacing_before_pt: None,
+            ..Default::default()
         }
     }
 

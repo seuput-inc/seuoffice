@@ -1,54 +1,27 @@
 //! Map applied content edits to their final pages for save read-back verification.
 
+use super::super::job_source::{ipc_array, ipc_as_num, ipc_field, ipc_num, ipc_obj, ipc_str};
 use shell_contract::IpcValue;
 use shell_ipc_d2::pdf::editor::hosts::SaveSkips;
 
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-fn array(value: Option<&IpcValue>) -> &[IpcValue] {
-    match value {
-        Some(IpcValue::Array(values)) => values,
-        _ => &[],
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(value)) => Some(*value),
-        _ => None,
-    }
-}
-fn text(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(value)) => Some(value),
-        _ => None,
-    }
-}
-
 fn final_page(request: &IpcValue, page: f64) -> Option<f64> {
-    if let Some(IpcValue::Array(order)) = field(request, "pageOrder") {
+    if let Some(IpcValue::Array(order)) = ipc_field(request, "pageOrder") {
         return order
             .iter()
-            .position(|value| number(Some(value)) == Some(page))
+            .position(|value| ipc_as_num(Some(value)) == Some(page))
             .map(|index| index as f64);
     }
-    let deleted = array(field(request, "deletedPages"));
+    let deleted = ipc_array(request, "deletedPages");
     if deleted
         .iter()
-        .any(|value| number(Some(value)) == Some(page))
+        .any(|value| ipc_as_num(Some(value)) == Some(page))
     {
         return None;
     }
     Some(
         page - deleted
             .iter()
-            .filter(|value| number(Some(value)).is_some_and(|deleted| deleted < page))
+            .filter(|value| ipc_as_num(Some(value)).is_some_and(|deleted| deleted < page))
             .count() as f64,
     )
 }
@@ -61,71 +34,62 @@ pub(super) struct Verification {
 
 pub(super) fn verification(request: &IpcValue, skips: &SaveSkips) -> Verification {
     let mut texts = Vec::new();
-    for edit in array(field(request, "textEdits")) {
-        let Some(page) = number(field(edit, "pageIndex")) else {
+    for edit in ipc_array(request, "textEdits") {
+        let Some(page) = ipc_num(edit, "pageIndex") else {
             continue;
         };
         if skips.text_edits.iter().any(|skip| {
-            number(field(skip, "pageIndex")) == Some(page)
-                && text(field(skip, "oldText")) == text(field(edit, "oldText"))
+            ipc_num(skip, "pageIndex") == Some(page)
+                && ipc_str(skip, "oldText") == ipc_str(edit, "oldText")
         }) {
             continue;
         }
-        if let (Some(page), Some(value)) = (final_page(request, page), field(edit, "newText")) {
-            texts.push(IpcValue::Object(vec![
-                ("pageIndex".into(), IpcValue::Number(page)),
-                ("newText".into(), value.clone()),
-            ]));
+        if let (Some(page), Some(value)) = (final_page(request, page), ipc_field(edit, "newText")) {
+            texts.push(ipc_obj!("pageIndex" => IpcValue::Number(page), "newText" => value.clone()));
         }
     }
-    for (index, edit) in array(field(request, "textInserts")).iter().enumerate() {
+    for (index, edit) in ipc_array(request, "textInserts").iter().enumerate() {
         if skips
             .text_inserts
             .iter()
-            .any(|skip| number(field(skip, "editIndex")) == Some(index as f64))
+            .any(|skip| ipc_num(skip, "editIndex") == Some(index as f64))
         {
             continue;
         }
         if let (Some(page), Some(value)) = (
-            number(field(edit, "pageIndex")).and_then(|page| final_page(request, page)),
-            field(edit, "text"),
+            ipc_num(edit, "pageIndex").and_then(|page| final_page(request, page)),
+            ipc_field(edit, "text"),
         ) {
-            texts.push(IpcValue::Object(vec![
-                ("pageIndex".into(), IpcValue::Number(page)),
-                ("newText".into(), value.clone()),
-            ]));
+            texts.push(ipc_obj!("pageIndex" => IpcValue::Number(page), "newText" => value.clone()));
         }
     }
     let mut images = Vec::new();
-    for (index, edit) in array(field(request, "imageEdits")).iter().enumerate() {
-        if text(field(edit, "kind")) == Some("deleteImage")
+    for (index, edit) in ipc_array(request, "imageEdits").iter().enumerate() {
+        if ipc_str(edit, "kind") == Some("deleteImage")
             || skips
                 .image_edits
                 .iter()
-                .any(|skip| number(field(skip, "editIndex")) == Some(index as f64))
+                .any(|skip| ipc_num(skip, "editIndex") == Some(index as f64))
         {
             continue;
         }
         if let (Some(page), Some(rect)) = (
-            number(field(edit, "pageIndex")).and_then(|page| final_page(request, page)),
-            field(edit, "rect"),
+            ipc_num(edit, "pageIndex").and_then(|page| final_page(request, page)),
+            ipc_field(edit, "rect"),
         ) {
-            images.push(IpcValue::Object(vec![
-                ("pageIndex".into(), IpcValue::Number(page)),
-                ("rect".into(), rect.clone()),
-            ]));
+            images.push(ipc_obj!("pageIndex" => IpcValue::Number(page), "rect" => rect.clone()));
         }
     }
     let protection = if matches!(
-        field(request, "protectionDirty"),
+        ipc_field(request, "protectionDirty"),
         Some(IpcValue::Bool(false))
     ) {
         "decryption"
     } else {
         "encryption"
     };
-    let password = field(request, protection)
-        .and_then(|value| text(field(value, "userPassword")))
+    let password = ipc_field(request, protection)
+        .and_then(|value| ipc_str(value, "userPassword"))
         .map(str::to_owned);
     Verification {
         texts,

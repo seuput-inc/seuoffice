@@ -1,13 +1,11 @@
 //! Extract a page into text, images, paths and page-quality signals.
 use super::geometry::{Rect, bbox_of_points};
 use super::ir::{ExtractedPage, ImageBlock};
-use super::paths::{number, object, ptr};
 use super::{
     analyze, background, content_box, glyphs, images, inkless, links, page_geometry, paths,
     pattern, quality, render, scan_overlay, shading, widgets,
 };
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
 use std::f64::consts::PI;
 fn on_page(r: Rect, w: f64, h: f64) -> bool {
     r.x1 > -0.01 && r.x0 < w + 0.01 && r.y1 > -0.01 && r.y0 < h + 0.01
@@ -21,23 +19,16 @@ pub(super) fn page(
     index: usize,
     cell_data: bool,
 ) -> Result<ExtractedPage, PdfiumError> {
-    let page = object(s, "FPDF_LoadPage", &[ptr(doc, 0), json!(index)])?
-        .ok_or_else(|| PdfiumError::from(format!("could not load page {}", index + 1)))?;
-    let result = (|| {
-        let mut width = number(s, "FPDF_GetPageWidthF", &[ptr(page, 0)])?;
-        let mut height = number(s, "FPDF_GetPageHeightF", &[ptr(page, 0)])?;
-        let rotation = number(s, "FPDFPage_GetRotation", &[ptr(page, 0)])? as i32;
-        let page_rect = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: width,
-            y1: height,
-        };
+    s.with_page(doc, index, |s, page| {
+        let mut width = fpdf!(f64 s, "FPDF_GetPageWidthF", ptr(page))?;
+        let mut height = fpdf!(f64 s, "FPDF_GetPageHeightF", ptr(page))?;
+        let rotation = fpdf!(f64 s, "FPDFPage_GetRotation", ptr(page))? as i32;
+        let page_rect = Rect::new(0.0, 0.0, width, height);
         let (dx, dy) = page_geometry::origin(s, page)?;
         let (display_width, display_height) = (width, height);
-        let mut chars = if let Some(tp) = object(s, "FPDFText_LoadPage", &[ptr(page, 0)])? {
+        let mut chars = if let Some(tp) = fpdf!(handle s, "FPDFText_LoadPage", ptr(page))? {
             let r = glyphs::read_chars(s, tp);
-            let close = s.call("FPDFText_ClosePage", &[ptr(tp, 0)]);
+            let close = fpdf!(s, "FPDFText_ClosePage", ptr(tp));
             match (r, close) {
                 (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
                 (Ok(v), Ok(_)) => v,
@@ -220,12 +211,7 @@ pub(super) fn page(
             let boxes = analyze::vector::detect_vector_regions(
                 &vectors,
                 &chars,
-                Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: width,
-                    y1: height,
-                },
+                Rect::new(0.0, 0.0, width, height),
             );
             let mut raster = Vec::new();
             for r in boxes {
@@ -235,11 +221,7 @@ pub(super) fn page(
                         bounds: r,
                         data: image.data,
                         mime: image.mime,
-                        float: None,
-                        spacing_before_pt: None,
-                        z: None,
-                        synthetic: false,
-                        card_id: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -305,10 +287,6 @@ pub(super) fn page(
             content_box: content,
             decor_images: decor,
         })
-    })();
-    let close = s.call("FPDF_ClosePage", &[ptr(page, 0)]);
-    match (result, close) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(_)) => Ok(v),
-    }
+    })?
+    .ok_or_else(|| PdfiumError::from(format!("FPDF_LoadPage failed for page {index}")))
 }

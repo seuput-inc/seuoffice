@@ -1,10 +1,8 @@
 //! Preserve untouched source objects, including their own fonts and spacing.
-use super::super::{
-    PdfiumSession, TextObject, buffer, call, field, integer, offset, ordered, reference, text,
-};
+use super::super::{PdfiumSession, TextObject, field, ordered, text};
 use super::fold::{fold, index_of, whitespace_clamp};
 use super::style::RunStyle;
-use serde_json::json;
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, f32_le, f64_le, fpdf, ptr, ptr_at};
 use shell_contract::IpcValue;
 use std::collections::HashMap;
 
@@ -29,17 +27,9 @@ pub(super) fn plan<'a>(
 ) -> Result<Option<Vec<Keep<'a>>>, String> {
     let mut chars: HashMap<u64, Vec<i64>> =
         matches.iter().map(|o| (o.handle, Vec::new())).collect();
-    let total = integer(call(
-        session,
-        "FPDFText_CountChars",
-        &[reference(text_page)],
-    )?)?;
+    let total = fpdf!(i64 session, "FPDFText_CountChars", ptr(text_page))?;
     for i in 0..total {
-        let value = call(
-            session,
-            "FPDFText_GetTextObject",
-            &[reference(text_page), json!(i)],
-        )?;
+        let value = fpdf!(session, "FPDFText_GetTextObject", ptr(text_page), i)?;
         if let Some(id) = value.get("ref").and_then(|v| v.as_u64())
             && let Some(list) = chars.get_mut(&id)
         {
@@ -59,56 +49,29 @@ pub(super) fn plan<'a>(
             .chars()
             .count();
         let geo = if !indices.is_empty() && (indices.len() == count || indices.len() == trimmed) {
-            buffer(session, 32, |s, b| {
+            session.with_buffer(32, |s, b| -> Result<Option<(f64, f64, f64)>, PdfiumError> {
                 let mut advance = 0.0;
                 for &i in indices {
-                    if integer(call(
-                        s,
-                        "FPDFText_GetLooseCharBox",
-                        &[reference(text_page), json!(i), reference(b)],
-                    )?)? == 0
-                    {
+                    if !fpdf!(bool s, "FPDFText_GetLooseCharBox", ptr(text_page), i, ptr(b))? {
                         return Ok(None);
                     }
-                    let bytes = s.read(b, 0, 16).map_err(|e| e.to_string())?;
-                    let left = f32::from_le_bytes(
-                        bytes[0..4]
-                            .try_into()
-                            .map_err(|_| "invalid character box")?,
-                    );
-                    let right = f32::from_le_bytes(
-                        bytes[8..12]
-                            .try_into()
-                            .map_err(|_| "invalid character box")?,
-                    );
-                    advance += f64::from(right - left);
+                    let bytes = s.read(b, 0, 16)?;
+                    advance += f32_le(&bytes, 8)? - f32_le(&bytes, 0)?;
                 }
                 if !advance.is_finite()
-                    || integer(call(
-                        s,
+                    || !fpdf!(
+                        bool s,
                         "FPDFText_GetCharOrigin",
-                        &[
-                            reference(text_page),
-                            json!(indices[0]),
-                            offset(b, 16),
-                            offset(b, 24),
-                        ],
-                    )?)? == 0
+                        ptr(text_page),
+                        indices[0],
+                        ptr_at(b, 16),
+                        ptr_at(b, 24)
+                    )?
                 {
                     return Ok(None);
                 }
-                let bytes = s.read(b, 16, 16).map_err(|e| e.to_string())?;
-                let x = f64::from_le_bytes(
-                    bytes[0..8]
-                        .try_into()
-                        .map_err(|_| "invalid character origin")?,
-                );
-                let y = f64::from_le_bytes(
-                    bytes[8..16]
-                        .try_into()
-                        .map_err(|_| "invalid character origin")?,
-                );
-                Ok(Some((x, y, advance)))
+                let bytes = s.read(b, 16, 16)?;
+                Ok(Some((f64_le(&bytes, 0)?, f64_le(&bytes, 8)?, advance)))
             })?
         } else {
             None

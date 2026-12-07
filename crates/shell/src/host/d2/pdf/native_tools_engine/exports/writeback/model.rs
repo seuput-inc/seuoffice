@@ -2,39 +2,17 @@
 use super::super::translation::{self, WritebackUnit};
 use super::analyze::{CellText, Owner};
 use super::layout::Rect;
+pub(super) use crate::host::d2::pdf::job_source::ipc_field_or as field;
+use crate::host::d2::pdf::job_source::{ipc_array as children, ipc_str_or as string};
 use shell_contract::IpcValue as V;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn field<'a>(value: &'a V, key: &str) -> &'a V {
-    if let V::Object(fields) = value {
-        fields
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value)
-            .unwrap_or(&V::Undefined)
-    } else {
-        &V::Undefined
-    }
-}
-fn text(value: &V) -> &str {
-    if let V::String(value) = value {
-        value
-    } else {
-        ""
-    }
-}
-fn string<'a>(value: &'a V, key: &str) -> &'a str {
-    text(field(value, key))
-}
 fn array(value: &V) -> &[V] {
     if let V::Array(value) = value {
         value
     } else {
         &[]
     }
-}
-fn children<'a>(value: &'a V, key: &str) -> &'a [V] {
-    array(field(value, key))
 }
 fn number(value: &V) -> Option<f64> {
     if let V::Number(value) = value {

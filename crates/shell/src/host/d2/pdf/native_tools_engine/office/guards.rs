@@ -62,12 +62,7 @@ fn authored(p: &ExtractedPage) -> Vec<Rect> {
 }
 fn emitted(p: &IrPage) -> Vec<Rect> {
     if p.render.is_some() {
-        return vec![Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: p.width_pt,
-            y1: p.height_pt,
-        }];
+        return vec![Rect::new(0.0, 0.0, p.width_pt, p.height_pt)];
     }
     let mut result: Vec<_> = p
         .blocks

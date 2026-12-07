@@ -1,16 +1,7 @@
 //! Save decisions shared by disk saves and in-memory page operations.
 
+use super::super::job_source::ipc_field as field;
 use shell_contract::IpcValue;
-
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
 
 pub(super) fn has_edits(request: &IpcValue) -> bool {
     const LISTS: &[&str] = &[

@@ -3,18 +3,11 @@ use super::super::chars;
 use super::super::geometry::Rect;
 use super::super::ir::{Direction, ImageBlock, Line, PageBlock, PageColumn, PageSection, PdfChar};
 use super::{blocks, columns, lists, toc, units};
-fn bounds(b: &PageBlock) -> Rect {
-    match b {
-        PageBlock::Text(b) => b.bounds,
-        PageBlock::Image(b) => b.bounds,
-        PageBlock::Table(b) => b.bounds,
-    }
-}
 pub(super) fn merge_blocks(mut text: Vec<PageBlock>, others: Vec<PageBlock>) -> Vec<PageBlock> {
     for b in others {
         let i = text
             .iter()
-            .position(|other| bounds(other).y1 < bounds(&b).y1)
+            .position(|other| other.bounds().y1 < b.bounds().y1)
             .unwrap_or(text.len());
         text.insert(i, b);
     }
@@ -33,15 +26,14 @@ pub(super) fn single_section(blocks: Vec<PageBlock>) -> Vec<PageSection> {
         .unwrap_or(Direction::Ltr);
     let bounds = blocks
         .iter()
-        .map(bounds)
+        .map(PageBlock::bounds)
         .reduce(Rect::union)
         .unwrap_or_default();
     vec![PageSection {
         bounds,
         columns: vec![PageColumn { bounds, blocks }],
-        gutter_widths_pt: vec![],
         direction: dir,
-        column_separator: false,
+        ..Default::default()
     }]
 }
 fn unit_runs(row: &[units::LineUnit]) -> Vec<Vec<PdfChar>> {
@@ -191,7 +183,7 @@ pub(super) fn place_float(sections: &mut [PageSection], img: ImageBlock) {
     let blocks = &mut columns[ci].blocks;
     let i = blocks
         .iter()
-        .position(|b| bounds(b).y1 < img.bounds.y1)
+        .position(|b| b.bounds().y1 < img.bounds.y1)
         .unwrap_or(blocks.len());
     blocks.insert(i, PageBlock::Image(img));
 }

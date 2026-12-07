@@ -1,20 +1,11 @@
 //! Per-page structured text in the PDF structure tree's reading order.
+use crate::host::d2::pdf::job_source::{ipc_array as a, ipc_field_or as field, ipc_str_or as s};
 use jscompat::{js_regex, try_js_regex};
 use shell_contract::IpcValue as V;
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-fn field<'a>(v: &'a V, key: &str) -> &'a V {
-    if let V::Object(fields) = v {
-        fields
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .unwrap_or(&V::Undefined)
-    } else {
-        &V::Undefined
-    }
-}
+#[cfg(test)]
 fn text(v: &V) -> &str {
     if let V::String(s) = v { s } else { "" }
 }
@@ -26,12 +17,6 @@ fn num(v: &V) -> i64 {
 }
 fn truth(v: &V) -> bool {
     matches!(v, V::Bool(true))
-}
-fn s<'a>(v: &'a V, key: &str) -> &'a str {
-    text(field(v, key))
-}
-fn a<'a>(v: &'a V, key: &str) -> &'a [V] {
-    arr(field(v, key))
 }
 fn runs(v: &V) -> &[V] {
     a(v, "runs")
