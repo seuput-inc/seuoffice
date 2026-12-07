@@ -26,7 +26,13 @@ export const AI_TOOL_STEP_LABELS: Record<Lang, AiToolStepLabels> = {
   },
 }
 
-export function AiStepIcon({ running, isError }: { running?: boolean; isError?: boolean }) {
+export function AiStepIcon({
+  running,
+  isError,
+}: {
+  running?: boolean | undefined
+  isError?: boolean | undefined
+}) {
   const cls = running ? 'running' : isError ? 'error' : 'done'
   return (
     <span className={`ai-step-icon ${cls}`} aria-hidden>

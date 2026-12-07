@@ -39,14 +39,14 @@ export interface BinaryViewRecoveryOptions {
 }
 
 interface ViewRecoveryState {
-  untitledCopy?: RecoveryIdentity
+  untitledCopy?: RecoveryIdentity | undefined
   owned: Map<string, RecoveryIdentity>
-  saveAsDefault?: string
-  title?: string
-  decision?: 'restore' | 'original'
-  crashed?: boolean
-  dropped?: ReturnType<typeof setTimeout>
-  blocked?: boolean
+  saveAsDefault?: string | undefined
+  title?: string | undefined
+  decision?: 'restore' | 'original' | undefined
+  crashed?: boolean | undefined
+  dropped?: ReturnType<typeof setTimeout> | undefined
+  blocked?: boolean | undefined
 }
 
 export interface BinaryViewRecovery {

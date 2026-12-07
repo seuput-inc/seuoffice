@@ -304,8 +304,7 @@ export function wrapLabel(label: string, maxUnits: number, maxLines = 2): string
   }
   if (current.trim()) lines.push(current.trimEnd())
   if (overflow && lines.length > 0) {
-    const last = lines[lines.length - 1]
-    lines[lines.length - 1] = fitEllipsis(last, safeMax)
+    lines[lines.length - 1] = fitEllipsis(lines[lines.length - 1] ?? '', safeMax)
   }
   return lines.length > 0 ? lines : [label]
 }
@@ -333,7 +332,7 @@ export interface MindMapLayoutNode {
   /** wrapped display lines (1-2) */
   lines: string[]
   /** cited document block index, when the model supplied a valid one */
-  block?: number
+  block?: number | undefined
   depth: number
   /** top-left of the node box */
   x: number
@@ -451,8 +450,8 @@ function layoutMindMapTopDown(
     const placedKids = isCollapsed ? [] : kids.map((kid, i) => place(kid, `${id}.${i}`, depth + 1))
     let x: number
     if (placedKids.length > 0) {
-      const first = placedKids[0]
-      const last = placedKids[placedKids.length - 1]
+      const first = placedKids[0]!
+      const last = placedKids[placedKids.length - 1]!
       x = (first.x + last.x + MIND_MAP_METRICS.nodeWidth) / 2 - MIND_MAP_METRICS.nodeWidth / 2
     } else {
       x = nextX
@@ -572,7 +571,7 @@ function layoutMindMapLeftRight(
       leafTop.push(y)
     } else {
       const childYs = visibleKids.map((kid, i) => place(kid, `${id}.${i}`, depth + 1, half))
-      y = (childYs[0] + childYs[childYs.length - 1]) / 2
+      y = (childYs[0]! + childYs[childYs.length - 1]!) / 2
     }
     maxDepth[half] = Math.max(maxDepth[half], depth)
     placed.push({ node, id, depth, half, y })

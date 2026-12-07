@@ -116,7 +116,7 @@ export function formatReadUrlResult(result: Omit<ReadUrlPage, 'ok'>): string {
 /** Format `web_search` hits (and optional direct answer) for the model. */
 export function formatWebSearchResult(
   result: WebSearchResponse,
-  options?: { snippetMaxChars?: number; answerMaxChars?: number },
+  options?: { snippetMaxChars?: number | undefined; answerMaxChars?: number | undefined },
 ): string {
   const parts: string[] = []
   if (result.answer) {
