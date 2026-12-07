@@ -65,18 +65,18 @@ export type TextRecoveryWriteResult = 'written' | 'superseded' | 'unchanged' | '
 
 interface ViewState<TContents extends TextRecoveryWebContents> {
   contents: TContents
-  untitled?: RecoveryIdentity
+  untitled?: RecoveryIdentity | undefined
   lastText: string | null
   owns: boolean
   crashed: boolean
   asked: boolean
   resolving: boolean
-  decision?: RecoveryOpenFileRequest['decision']
-  untitledSeed?: RecoveryIdentity
-  title?: string
-  saveAsDefaultPath?: string
-  renamedFrom?: RecoveryIdentity
-  writtenAs?: RecoveryIdentity
+  decision?: RecoveryOpenFileRequest['decision'] | undefined
+  untitledSeed?: RecoveryIdentity | undefined
+  title?: string | undefined
+  saveAsDefaultPath?: string | undefined
+  renamedFrom?: RecoveryIdentity | undefined
+  writtenAs?: RecoveryIdentity | undefined
   flushWaiters: (() => void)[]
 }
 

@@ -49,7 +49,7 @@ const LABEL_STRIP_COMMENT = /[{}<>="'*/]/g
 
 export interface SanitizeLabelOptions {
   /** strip the characters an XML comment cannot carry, for a comment carrier */
-  forComment?: boolean
+  forComment?: boolean | undefined
 }
 
 /** Clean a label for storage and for the model prompt. */
