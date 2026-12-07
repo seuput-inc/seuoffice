@@ -1956,6 +1956,74 @@ impl NativeOwnedEffects {
     }
 }
 
+fn push_docs_stage_owners(
+    captured: &mut Vec<NativeRequestOwner>,
+    view: ViewId,
+    authority: &NativeOwnerAuthority,
+    renderer: &RendererGeneration,
+    candidate: &MediaPermit,
+    prior: Option<&MediaPermit>,
+) -> Result<(), String> {
+    captured.push(make_staging_owner(view, authority, renderer, candidate)?);
+    if let Some(prior) = prior.filter(|p| p.is_active()) {
+        captured.push(make_staging_owner(view, authority, renderer, prior)?);
+    }
+    Ok(())
+}
+
+fn settle_recovery_with(
+    receipt: &RecoverySeedReceipt,
+    result: Result<(), String>,
+    admit: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Option<Result<(), String>>,
+) -> Result<(), String> {
+    let mut deferred = DeferredSettlement(None);
+    let mut result = Some(result);
+    admit(&mut || {
+        let r = result
+            .take()
+            .ok_or("The recovery settlement was already consumed.")?;
+        deferred.0 = Some(receipt.settle_from_admitted(r)?);
+        Ok(())
+    })
+    .ok_or_else(|| "The recovery document is no longer available.".to_owned())?
+}
+
+fn with_same_origin_captured(
+    expected: &NativeRequestOwner,
+    actual: &NativeRequestOwner,
+    participants: &[NativeRequestOwner],
+    expired: &str,
+    run: impl FnOnce(&[NativeRequestOwner]) -> Option<Result<(), String>>,
+) -> Result<(), String> {
+    if !same_owner_origin(expected, actual) {
+        return Err("The native document origin does not match.".into());
+    }
+    let mut captured = Vec::with_capacity(participants.len() + 1);
+    captured.push(actual.clone());
+    captured.extend_from_slice(participants);
+    run(&captured).ok_or_else(|| expired.to_owned())?
+}
+
+fn check_dialog_generation(
+    dialog: &NativeRequestOwner,
+    expected: &RendererGeneration,
+) -> Result<(), String> {
+    if !dialog
+        .context
+        .renderer()
+        .is_some_and(|g| g.same_generation(expected))
+    {
+        return Err("The protected recovery dialog is no longer available.".into());
+    }
+    Ok(())
+}
+
+macro_rules! delegate_forward {
+    ($(fn $name:ident(&$this:ident $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty => $body:expr;)*) => {
+        $(fn $name(&$this $(, $arg: $ty)*) -> $ret { $body })*
+    };
+}
+
 macro_rules! delegate_effect {
     ($(
         $name:ident ($($arg:ident : $ty:ty),*) => $call:expr ; $err:expr ;
@@ -2049,12 +2117,54 @@ macro_rules! delegate_emit_at {
 }
 
 impl OwnedEffects for NativeOwnedEffects {
-    fn capture_owner(
-        &self,
-        view: ViewId,
-        expected: &RendererGeneration,
-    ) -> Result<NativeRequestOwner, String> {
-        capture_owner(&self.cx.views, view, expected)
+    delegate_forward! {
+        fn capture_owner(&self, view: ViewId, expected: &RendererGeneration) -> Result<NativeRequestOwner, String> => capture_owner(&self.cx.views, view, expected);
+        fn docs_document_identity(&self, owner: &NativeRequestOwner) -> Option<(ViewId, u64)> => { let id = proof(owner)?.docs_permit.as_ref()?.owner(); Some((ViewId(id.view), id.generation)) };
+        fn with_native_saved_target_seed(&self, t: &NativeSavedTarget, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], e: &mut dyn FnMut(&NativeSavedInput) -> Result<(), String>) -> Result<(), String>
+            => super::saved_target::with_saved_target_seed_effect(t, p, c, d, a, e);
+        fn with_native_saved_document_input(&self, doc: &NativeSavedDocument, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], e: &mut dyn FnMut(&NativeSavedInput) -> Result<(), String>) -> Result<(), String>
+            => super::saved_target::with_saved_document_input_effect(doc, p, c, d, a, e);
+        fn emit_native_saved_document_input(&self, doc: &NativeSavedDocument, p: &[NativeRequestOwner], t: usize, c: &CancelToken, d: &CancelToken, a: &[&CancelToken], ch: &str, args: Vec<IpcValue>) -> Result<(), String>
+            => self.emit_saved_at(p, t, ch, args, |f| self.with_native_saved_document_input(doc, p, c, d, a, f));
+        fn emit_native_saved_document_same_origin(&self, doc: &NativeSavedDocument, act: &NativeRequestOwner, ac: &CancelToken, p: &[NativeRequestOwner], t: usize, c: &CancelToken, d: &CancelToken, a: &[&CancelToken], ch: &str, args: Vec<IpcValue>) -> Result<(), String>
+            => self.emit_saved_at(p, t, ch, args, |f| self.with_native_saved_document_same_origin(doc, act, ac, p, c, d, a, f));
+        fn with_native_saved_document_same_origin(&self, doc: &NativeSavedDocument, act: &NativeRequestOwner, ac: &CancelToken, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], e: &mut dyn FnMut(&NativeSavedInput) -> Result<(), String>) -> Result<(), String>
+            => super::saved_target::with_native_saved_document_same_origin(doc, act, ac, p, c, d, a, e);
+        fn with_native_saved_document_transition(&self, doc: &NativeSavedDocument, act: &NativeRequestOwner, ac: &CancelToken, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], e: &mut dyn FnMut(&NativeSavedInput, &mut AdmittedDocumentRetirement<'_>) -> Result<(), String>) -> Result<(), String>
+            => super::saved_target::with_native_saved_document_transition(doc, act, ac, p, c, d, a, e);
+        fn with_same_native_origin_effect(&self, exp: &NativeRequestOwner, act: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], e: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>
+            => with_same_origin_captured(exp, act, p, "Renderer document is no longer available.", |cap| with_many_owner_effect_extra(exp, cap, c, d, a, e));
+        fn with_existing_document_same_origin_effect(&self, b: &NativeExistingDocumentBinding, act: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], e: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>
+            => with_same_origin_captured(b.owner(), act, p, "The existing document save is no longer available.", |cap| with_existing_document_save_many_effect(b, cap, c, d, a, e));
+        fn with_native_save_reload_effect(&self, r: &NativeSaveReloadReceipt, e: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>
+            => self.with_native_save_reload_many_effect(r, r.successor(), &[], r.cancel(), r.pending(), e);
+        fn commit_recovery_seed(&self, t: &RecoveryOpenTarget, q: &mut dyn FnMut() -> Result<(), String>) -> Result<RecoverySeedReceipt, String>
+            => commit_recovery_seed(t, q);
+        fn commit_recovery_seed_snapshot(&self, t: &RecoveryOpenTarget, s: &RecoveryAuthoritySnapshot, q: &mut dyn FnMut() -> Result<(), String>) -> Result<RecoverySeedReceipt, String>
+            => commit_recovery_seed_snapshot(t, s, q);
+        fn with_recovery_pdf_revision_transition(&self, r: &RecoverySeedReceipt, recv: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, old: &PdfDocumentLease, succ: &PdfDocumentLease, ren: &mut PreparedRecoveryAuthorityRenewal, bn: &mut dyn FnMut(), e: &mut dyn FnMut(&mut AdmittedPdfRevisionRetirement<'_, '_>, &mut PreparedRecoveryAuthorityRenewal) -> Result<(), String>) -> Result<(), String>
+            => with_recovery_pdf_revision_transition(r, recv, p, c, d, old, succ, ren, bn, e);
+        fn with_native_save_revision_transition(&self, prep: &mut PreparedNativeSaveRevision, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken], bn: &mut dyn FnMut(), e: &mut dyn FnMut(&mut AdmittedPdfRevisionSet<'_, '_>, &mut PreparedNativeSaveRevision) -> Result<(), String>) -> Result<(), String>
+            => with_native_save_revision_transition(prep, p, c, d, a, bn, e);
+        fn settle_recovery_seed(&self, r: &RecoverySeedReceipt, recv: &NativeRequestOwner, c: &CancelToken, res: Result<(), String>) -> Result<(), String>
+            => settle_recovery_with(r, res, |f| with_recovery_open_effect(r, recv, c, f));
+        fn settle_recovery_seed_snapshot(&self, r: &RecoverySeedReceipt, s: &RecoveryAuthoritySnapshot, recv: &NativeRequestOwner, c: &CancelToken, res: Result<(), String>) -> Result<(), String>
+            => settle_recovery_with(r, res, |f| with_recovery_open_service_snapshot(r, s, recv, &[], None, None, c, None, &[], f));
+        fn with_recovery_dialog_snapshot(&self, t: &RecoveryOpenTarget, s: &RecoveryAuthoritySnapshot, dlg: &NativeRequestOwner, g: &RendererGeneration, c: &CancelToken, d: &CancelToken, e: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> => {
+            check_dialog_generation(dlg, g)?;
+            with_recovery_pre_navigation_snapshot(t, s, Some(g), Some(dlg), Some((c, d)), e)
+                .ok_or_else(|| "The protected recovery dialog is no longer available.".to_owned())?
+        };
+        fn emit_recovery_dialog(&self, t: &RecoveryOpenTarget, dlg: &NativeRequestOwner, g: &RendererGeneration, c: &CancelToken, d: &CancelToken, ch: &str, args: Vec<IpcValue>) -> Result<(), String>
+            => self.emit_fenced(dlg.view, g, ch, args, "The protected recovery dialog is no longer available.", |f| with_recovery_dialog_effect(t, dlg, g, c, d, f));
+        fn emit_recovery_dialog_snapshot(&self, t: &RecoveryOpenTarget, s: &RecoveryAuthoritySnapshot, dlg: &NativeRequestOwner, g: &RendererGeneration, c: &CancelToken, d: &CancelToken, ch: &str, args: Vec<IpcValue>) -> Result<(), String> => {
+            check_dialog_generation(dlg, g)?;
+            self.emit_fenced(dlg.view, g, ch, args, "The protected recovery dialog is no longer available.", |f| with_recovery_pre_navigation_snapshot(t, s, Some(g), Some(dlg), Some((c, d)), f))
+        };
+        fn emit_owned(&self, o: &NativeRequestOwner, dst: &NativeRequestOwner, c: &CancelToken, d: &CancelToken, ch: &str, args: Vec<IpcValue>) -> Result<(), String> => {
+            let g = dst.context.renderer().ok_or("Renderer document is no longer available.")?;
+            self.emit_fenced(dst.view, g, ch, args, "Renderer document is no longer available.", |f| with_paired_effect(o, dst, c, d, f))
+        };
     }
 
     fn with_exact_browser_owner_effect(
@@ -2090,72 +2200,6 @@ impl OwnedEffects for NativeOwnedEffects {
             })
         })
         .ok_or_else(|| "The authenticated browser owner expired.".to_owned())?
-    }
-
-    fn docs_document_identity(&self, owner: &NativeRequestOwner) -> Option<(ViewId, u64)> {
-        let identity = proof(owner)?.docs_permit.as_ref()?.owner();
-        Some((ViewId(identity.view), identity.generation))
-    }
-
-    fn with_native_saved_target_seed(
-        &self,
-        target: &NativeSavedTarget,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        effect: &mut dyn FnMut(&NativeSavedInput) -> Result<(), String>,
-    ) -> Result<(), String> {
-        super::saved_target::with_saved_target_seed_effect(
-            target,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effect,
-        )
-    }
-
-    fn with_native_saved_document_input(
-        &self,
-        document: &NativeSavedDocument,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        effect: &mut dyn FnMut(&NativeSavedInput) -> Result<(), String>,
-    ) -> Result<(), String> {
-        super::saved_target::with_saved_document_input_effect(
-            document,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effect,
-        )
-    }
-
-    fn emit_native_saved_document_input(
-        &self,
-        document: &NativeSavedDocument,
-        participants: &[NativeRequestOwner],
-        target: usize,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        channel: &str,
-        args: Vec<IpcValue>,
-    ) -> Result<(), String> {
-        self.emit_saved_at(participants, target, channel, args, |f| {
-            self.with_native_saved_document_input(
-                document,
-                participants,
-                cancel,
-                pending,
-                additional,
-                f,
-            )
-        })
     }
 
     fn post_ui_native_saved_document_input(
@@ -2221,82 +2265,6 @@ impl OwnedEffects for NativeOwnedEffects {
             .and_then(|action| action());
             done(result);
         }));
-    }
-
-    fn emit_native_saved_document_same_origin(
-        &self,
-        document: &NativeSavedDocument,
-        actual: &NativeRequestOwner,
-        actual_cancel: &CancelToken,
-        participants: &[NativeRequestOwner],
-        target: usize,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        channel: &str,
-        args: Vec<IpcValue>,
-    ) -> Result<(), String> {
-        self.emit_saved_at(participants, target, channel, args, |f| {
-            self.with_native_saved_document_same_origin(
-                document,
-                actual,
-                actual_cancel,
-                participants,
-                cancel,
-                pending,
-                additional,
-                f,
-            )
-        })
-    }
-
-    fn with_native_saved_document_same_origin(
-        &self,
-        document: &NativeSavedDocument,
-        actual: &NativeRequestOwner,
-        actual_cancel: &CancelToken,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        effect: &mut dyn FnMut(&NativeSavedInput) -> Result<(), String>,
-    ) -> Result<(), String> {
-        super::saved_target::with_native_saved_document_same_origin(
-            document,
-            actual,
-            actual_cancel,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effect,
-        )
-    }
-
-    fn with_native_saved_document_transition(
-        &self,
-        document: &NativeSavedDocument,
-        actual: &NativeRequestOwner,
-        actual_cancel: &CancelToken,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        effect: &mut dyn FnMut(
-            &NativeSavedInput,
-            &mut AdmittedDocumentRetirement<'_>,
-        ) -> Result<(), String>,
-    ) -> Result<(), String> {
-        super::saved_target::with_native_saved_document_transition(
-            document,
-            actual,
-            actual_cancel,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effect,
-        )
     }
 
     delegate_effect! {
@@ -2387,20 +2355,15 @@ impl OwnedEffects for NativeOwnedEffects {
             .ok_or("The original Docs renderer is unavailable")?;
         let mut captured = Vec::with_capacity(participants.len() + 5);
         captured.extend_from_slice(participants);
-        captured.extend([
-            document.owner().clone(),
-            actual.clone(),
-            original.clone(),
-            make_staging_owner(original.view, authority, renderer, candidate)?,
-        ]);
-        if let Some(prior) = prior.filter(|p| p.is_active()) {
-            captured.push(make_staging_owner(
-                original.view,
-                authority,
-                renderer,
-                prior,
-            )?);
-        }
+        captured.extend([document.owner().clone(), actual.clone(), original.clone()]);
+        push_docs_stage_owners(
+            &mut captured,
+            original.view,
+            authority,
+            renderer,
+            candidate,
+            prior,
+        )?;
         let mut controls = Vec::with_capacity(additional.len() + 1);
         controls.push(actual_cancel);
         controls.extend_from_slice(additional);
@@ -2630,20 +2593,14 @@ impl OwnedEffects for NativeOwnedEffects {
         let mut captured = Vec::with_capacity(participants.len() + 2);
         captured.extend_from_slice(participants);
         captured.extend(extra_owners);
-        captured.push(make_staging_owner(
+        push_docs_stage_owners(
+            &mut captured,
             original.view,
             authority,
             renderer,
             candidate,
-        )?);
-        if let Some(prior) = prior.filter(|p| p.is_active()) {
-            captured.push(make_staging_owner(
-                original.view,
-                authority,
-                renderer,
-                prior,
-            )?);
-        }
+            prior,
+        )?;
         let mut notifications = DeferredMediaLoss::default();
         let result = lease.with_prepared_stage(old, prior, prepared_candidate, |prepared| {
             let retirement_target = prepared.retirement_target().clone();
@@ -2758,56 +2715,6 @@ impl OwnedEffects for NativeOwnedEffects {
         Ok(next_owner)
     }
 
-    fn with_same_native_origin_effect(
-        &self,
-        expected: &NativeRequestOwner,
-        actual: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional_cancellation: &[&CancelToken],
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        if !same_owner_origin(expected, actual) {
-            return Err("The native document origin does not match.".into());
-        }
-        let mut captured = Vec::with_capacity(participants.len() + 1);
-        captured.push(actual.clone());
-        captured.extend_from_slice(participants);
-        with_many_owner_effect_extra(
-            expected,
-            &captured,
-            cancel,
-            pending,
-            additional_cancellation,
-            effect,
-        )
-        .ok_or_else(|| "Renderer document is no longer available.".to_owned())?
-    }
-
-    fn emit_owned(
-        &self,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        channel: &str,
-        args: Vec<IpcValue>,
-    ) -> Result<(), String> {
-        let generation = destination
-            .context
-            .renderer()
-            .ok_or("Renderer document is no longer available.")?;
-        self.emit_fenced(
-            destination.view,
-            generation,
-            channel,
-            args,
-            "Renderer document is no longer available.",
-            |f| with_paired_effect(origin, destination, cancel, pending, f),
-        )
-    }
-
     delegate_emit_at! {
         emit_owned_many(origin: &NativeRequestOwner; destinations;)
             => "Renderer document is no longer available.";
@@ -2907,28 +2814,6 @@ impl OwnedEffects for NativeOwnedEffects {
             Ok(Ok(())) if !admitted => Err("The saved publication plan was not admitted".into()),
             Ok(result) => result,
         }
-    }
-
-    fn with_existing_document_same_origin_effect(
-        &self,
-        binding: &NativeExistingDocumentBinding,
-        actual: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        if !same_owner_origin(binding.owner(), actual) {
-            return Err("The native document origin does not match.".into());
-        }
-        let mut captured = Vec::with_capacity(participants.len() + 1);
-        captured.push(actual.clone());
-        captured.extend_from_slice(participants);
-        with_existing_document_save_many_effect(
-            binding, &captured, cancel, pending, additional, effect,
-        )
-        .ok_or_else(|| "The existing document save is no longer available.".to_owned())?
     }
 
     fn with_saved_reload_acceptance_effect(
@@ -3159,21 +3044,6 @@ impl OwnedEffects for NativeOwnedEffects {
         .ok_or_else(|| "The PDF successor document is unavailable".to_owned())?
     }
 
-    fn with_native_save_reload_effect(
-        &self,
-        receipt: &NativeSaveReloadReceipt,
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.with_native_save_reload_many_effect(
-            receipt,
-            receipt.successor(),
-            &[],
-            receipt.cancel(),
-            receipt.pending(),
-            effect,
-        )
-    }
-
     fn with_native_save_reload_many_effect_extra(
         &self,
         receipt: &NativeSaveReloadReceipt,
@@ -3227,77 +3097,6 @@ impl OwnedEffects for NativeOwnedEffects {
         .ok_or_else(|| "The completed native save reload is no longer available.".to_owned())?
     }
 
-    fn commit_recovery_seed(
-        &self,
-        target: &RecoveryOpenTarget,
-        enqueue: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<RecoverySeedReceipt, String> {
-        commit_recovery_seed(target, enqueue)
-    }
-
-    fn commit_recovery_seed_snapshot(
-        &self,
-        target: &RecoveryOpenTarget,
-        snapshot: &RecoveryAuthoritySnapshot,
-        enqueue: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<RecoverySeedReceipt, String> {
-        commit_recovery_seed_snapshot(target, snapshot, enqueue)
-    }
-
-    fn with_recovery_pdf_revision_transition(
-        &self,
-        receipt: &RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        old: &PdfDocumentLease,
-        successor: &PdfDocumentLease,
-        renewal: &mut PreparedRecoveryAuthorityRenewal,
-        before_notify: &mut dyn FnMut(),
-        effect: &mut dyn FnMut(
-            &mut AdmittedPdfRevisionRetirement<'_, '_>,
-            &mut PreparedRecoveryAuthorityRenewal,
-        ) -> Result<(), String>,
-    ) -> Result<(), String> {
-        with_recovery_pdf_revision_transition(
-            receipt,
-            receiver,
-            participants,
-            cancel,
-            pending,
-            old,
-            successor,
-            renewal,
-            before_notify,
-            effect,
-        )
-    }
-
-    fn with_native_save_revision_transition(
-        &self,
-        prepared: &mut PreparedNativeSaveRevision,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[&CancelToken],
-        before_notify: &mut dyn FnMut(),
-        effect: &mut dyn FnMut(
-            &mut AdmittedPdfRevisionSet<'_, '_>,
-            &mut PreparedNativeSaveRevision,
-        ) -> Result<(), String>,
-    ) -> Result<(), String> {
-        with_native_save_revision_transition(
-            prepared,
-            participants,
-            cancel,
-            pending,
-            additional,
-            before_notify,
-            effect,
-        )
-    }
-
     delegate_post_ui! {
         post_ui_native_save_revision_snapshot(snapshot: NativeSaveRevisionSnapshot, participants: Vec<NativeRequestOwner>, cancel: CancelToken, pending: CancelToken, additional: Vec<CancelToken>)
             => "The native save snapshot was replaced.";
@@ -3322,133 +3121,6 @@ impl OwnedEffects for NativeOwnedEffects {
             => |ui, a| run_accepted_ui_many(ui.as_ref(), &origin, &destinations, &cancel, &pending, a);
         post_ui_owned(origin: NativeRequestOwner, destination: NativeRequestOwner, cancel: CancelToken, pending: CancelToken)
             => |ui, a| run_accepted_ui_pair(ui.as_ref(), &origin, &destination, &cancel, &pending, a);
-    }
-
-    fn settle_recovery_seed(
-        &self,
-        receipt: &RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        cancel: &CancelToken,
-        result: Result<(), String>,
-    ) -> Result<(), String> {
-        let mut deferred = DeferredSettlement(None);
-        with_recovery_open_effect(receipt, receiver, cancel, || {
-            deferred.0 = Some(receipt.settle_from_admitted(result)?);
-            Ok(())
-        })
-        .ok_or_else(|| "The recovery document is no longer available.".to_owned())?
-    }
-
-    fn settle_recovery_seed_snapshot(
-        &self,
-        receipt: &RecoverySeedReceipt,
-        snapshot: &RecoveryAuthoritySnapshot,
-        receiver: &NativeRequestOwner,
-        cancel: &CancelToken,
-        result: Result<(), String>,
-    ) -> Result<(), String> {
-        let mut deferred = DeferredSettlement(None);
-        with_recovery_open_service_snapshot(
-            receipt,
-            snapshot,
-            receiver,
-            &[],
-            None,
-            None,
-            cancel,
-            None,
-            &[],
-            || {
-                deferred.0 = Some(receipt.settle_from_admitted(result)?);
-                Ok(())
-            },
-        )
-        .ok_or_else(|| "The recovery document is no longer available.".to_owned())?
-    }
-
-    fn with_recovery_dialog_snapshot(
-        &self,
-        target: &RecoveryOpenTarget,
-        snapshot: &RecoveryAuthoritySnapshot,
-        dialog: &NativeRequestOwner,
-        dialog_generation: &RendererGeneration,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        if !dialog
-            .context
-            .renderer()
-            .is_some_and(|g| g.same_generation(dialog_generation))
-        {
-            return Err("The protected recovery dialog is no longer available.".into());
-        }
-        with_recovery_pre_navigation_snapshot(
-            target,
-            snapshot,
-            Some(dialog_generation),
-            Some(dialog),
-            Some((cancel, pending)),
-            effect,
-        )
-        .ok_or_else(|| "The protected recovery dialog is no longer available.".to_owned())?
-    }
-
-    fn emit_recovery_dialog(
-        &self,
-        target: &RecoveryOpenTarget,
-        dialog: &NativeRequestOwner,
-        dialog_generation: &RendererGeneration,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        channel: &str,
-        args: Vec<IpcValue>,
-    ) -> Result<(), String> {
-        self.emit_fenced(
-            dialog.view,
-            dialog_generation,
-            channel,
-            args,
-            "The protected recovery dialog is no longer available.",
-            |f| with_recovery_dialog_effect(target, dialog, dialog_generation, cancel, pending, f),
-        )
-    }
-
-    fn emit_recovery_dialog_snapshot(
-        &self,
-        target: &RecoveryOpenTarget,
-        snapshot: &RecoveryAuthoritySnapshot,
-        dialog: &NativeRequestOwner,
-        dialog_generation: &RendererGeneration,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        channel: &str,
-        args: Vec<IpcValue>,
-    ) -> Result<(), String> {
-        if !dialog
-            .context
-            .renderer()
-            .is_some_and(|g| g.same_generation(dialog_generation))
-        {
-            return Err("The protected recovery dialog is no longer available.".into());
-        }
-        self.emit_fenced(
-            dialog.view,
-            dialog_generation,
-            channel,
-            args,
-            "The protected recovery dialog is no longer available.",
-            |f| {
-                with_recovery_pre_navigation_snapshot(
-                    target,
-                    snapshot,
-                    Some(dialog_generation),
-                    Some(dialog),
-                    Some((cancel, pending)),
-                    f,
-                )
-            },
-        )
     }
 }
 

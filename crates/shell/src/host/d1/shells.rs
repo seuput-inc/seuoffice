@@ -97,7 +97,7 @@ pub(crate) fn write_new_document(
     .ok_or_else(|| "Core services are not available".to_owned())?
 }
 
-pub(super) fn file_saved(view: ViewId, path: &str, document_links: bool) {
+pub(crate) fn file_saved(view: ViewId, path: &str, document_links: bool) {
     let path = path.to_owned();
     on_core(move |provided| {
         if let Some(tabs) = provided.all::<TabsState>().into_iter().next()
@@ -133,7 +133,7 @@ pub(super) fn set_title(view: ViewId, title: &str) {
     });
 }
 
-pub(super) fn open_elsewhere(path: &str) -> bool {
+pub(crate) fn open_elsewhere(path: &str) -> bool {
     let path = path.to_owned();
     on_core(move |provided| {
         provided
@@ -146,7 +146,7 @@ pub(super) fn open_elsewhere(path: &str) -> bool {
     .unwrap_or(true)
 }
 
-pub(super) fn take_handoff(
+pub(crate) fn take_handoff(
     consumer: &shell_contract::ipc::NativeRequestOwner,
     cancel: &shell_contract::runtime::CancelToken,
     target: GenerateHandoffTarget,
@@ -159,7 +159,7 @@ pub(super) fn take_handoff(
     .ok_or_else(|| "Core services are not available".to_owned())?
 }
 
-pub(super) fn report_handoff(
+pub(crate) fn report_handoff(
     consumer: &shell_contract::ipc::NativeRequestOwner,
     cancel: &shell_contract::runtime::CancelToken,
     target: GenerateHandoffTarget,
@@ -451,130 +451,57 @@ macro_rules! delegate_shell_methods {
 }
 pub(crate) use delegate_shell_methods;
 
+macro_rules! delegate_fn {
+    ($(fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)* $(,)?) $(-> $ret:ty)? => $body:expr;)*) => {
+        $(fn $name(&$this $(, $arg: $ty)*) $(-> $ret)? { $body })*
+    };
+}
+pub(crate) use delegate_fn;
+
 struct Mindmap;
 
 impl MindmapShell for Mindmap {
-    fn file_saved(&self, view: ViewId, path: &str) {
-        file_saved(view, path, true);
-    }
-    fn file_saved_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        path: std::path::PathBuf,
-        done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>)>,
-    ) {
-        saved::file_saved_many_owned_extra(
-            origin.clone(),
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-            path,
-            true,
-            done,
-        );
-    }
     delegate_shell_methods!(file_saved_existing_document true);
     delegate_shell_methods!(write_new_document_owned);
-    fn make_from_document(&self, cx: shell_contract::ipc::CallContext) {
-        let authority = shell_ipc_a::generate::host::GenerateAuthority::renderer(&cx);
-        let view = cx.sender.view;
-        on_core(move |_| crate::host::menu::make_from_document(view, authority));
-    }
-    fn recovery_title(&self, view: ViewId) -> Option<String> {
-        title(view)
-    }
-    fn provisional_title(&self, view: ViewId, value: &str) {
-        set_title(view, value);
-    }
-    fn reload_view(&self, view: ViewId) {
-        reload_view(view);
-    }
-    fn new_document_dir(&self, view: ViewId) -> Option<String> {
-        new_document_dir(view)
-    }
-    fn has_new_document_writer(&self) -> bool {
-        on_core(|provided| !provided.all::<Projects>().is_empty()).unwrap_or(false)
-    }
-    fn is_path_open_elsewhere(&self, path: &str) -> bool {
-        open_elsewhere(path)
-    }
-    fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) {
-        super::save_guard::check(path, then);
-    }
-    fn take_generate_handoff_owned(
-        &self,
-        consumer: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-    ) -> Result<Option<GenerateHandoff>, String> {
-        take_handoff(consumer, cancel, GenerateHandoffTarget::Mindmap)
-    }
-    fn report_generate_run_started_owned(
-        &self,
-        consumer: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        paths: &[String],
-    ) -> Result<bool, String> {
-        report_handoff(consumer, cancel, GenerateHandoffTarget::Mindmap, paths)
+    delegate_fn! {
+        fn file_saved(&self, view: ViewId, path: &str) => file_saved(view, path, true);
+        fn file_saved_owned(&self, o: &shell_contract::ipc::NativeRequestOwner, d: &shell_contract::ipc::NativeRequestOwner, ps: &[shell_contract::ipc::NativeRequestOwner], c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken, a: &[shell_contract::runtime::CancelToken], e: &shell_contract::hosts::OwnedEffectsHost, path: std::path::PathBuf, done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>)>)
+            => saved::file_saved_many_owned_extra(o.clone(), d.clone(), ps.to_vec(), c.clone(), p.clone(), a.to_vec(), e.clone(), path, true, done);
+        fn make_from_document(&self, cx: shell_contract::ipc::CallContext) => { let a = shell_ipc_a::generate::host::GenerateAuthority::renderer(&cx); let v = cx.sender.view; on_core(move |_| crate::host::menu::make_from_document(v, a)); };
+        fn recovery_title(&self, view: ViewId) -> Option<String> => title(view);
+        fn provisional_title(&self, view: ViewId, value: &str) => set_title(view, value);
+        fn reload_view(&self, view: ViewId) => reload_view(view);
+        fn new_document_dir(&self, view: ViewId) -> Option<String> => new_document_dir(view);
+        fn has_new_document_writer(&self) -> bool => on_core(|p| !p.all::<Projects>().is_empty()).unwrap_or(false);
+        fn is_path_open_elsewhere(&self, path: &str) -> bool => open_elsewhere(path);
+        fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) => super::save_guard::check(path, then);
+        fn take_generate_handoff_owned(&self, consumer: &shell_contract::ipc::NativeRequestOwner, cancel: &shell_contract::runtime::CancelToken) -> Result<Option<GenerateHandoff>, String> => take_handoff(consumer, cancel, GenerateHandoffTarget::Mindmap);
+        fn report_generate_run_started_owned(&self, consumer: &shell_contract::ipc::NativeRequestOwner, cancel: &shell_contract::runtime::CancelToken, paths: &[String]) -> Result<bool, String> => report_handoff(consumer, cancel, GenerateHandoffTarget::Mindmap, paths);
     }
 }
 
 struct Diagram(crate::host::HostContext);
 
 impl DiagramShell for Diagram {
-    fn new_document_dir(&self, view: ViewId) -> Option<String> {
-        new_document_dir(view)
-    }
-    fn has_new_document_writer(&self) -> bool {
-        on_core(|provided| !provided.all::<Projects>().is_empty()).unwrap_or(false)
-    }
-    fn write_new_document(
-        &self,
-        view: ViewId,
-        name: &str,
-        bytes: &[u8],
-    ) -> Option<Result<Option<String>, String>> {
-        Some(write_new_document(view, name, bytes))
-    }
     delegate_shell_methods!(write_new_document_owned);
-    fn file_saved(&self, view: ViewId, path: &str) {
-        file_saved(view, path, false);
-    }
     delegate_shell_methods!(file_saved_owned_utf8 false, "saved Diagram path is not Unicode");
     delegate_shell_methods!(file_saved_existing_document_utf8 false, "saved Diagram path is not Unicode");
-    fn recovery_title(&self, view: ViewId) -> Option<String> {
-        title(view)
-    }
-    fn help_owned(
-        &self,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        _effects: shell_contract::hosts::OwnedEffectsHost,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        run_on_core_tabs(
-            "The core thread is unavailable",
-            done,
-            |done, err| done(Err(err)),
-            move |tabs, done| {
-                tabs.open_help_owned(
-                    Some("diagram".into()),
-                    origin,
-                    cancel,
-                    pending,
-                    Box::new(move |result| done(result.map(|_| ()).map_err(|error| error.0))),
-                );
-            },
-        );
+    delegate_fn! {
+        fn new_document_dir(&self, view: ViewId) -> Option<String> => new_document_dir(view);
+        fn has_new_document_writer(&self) -> bool => on_core(|p| !p.all::<Projects>().is_empty()).unwrap_or(false);
+        fn write_new_document(&self, view: ViewId, name: &str, bytes: &[u8]) -> Option<Result<Option<String>, String>> => Some(write_new_document(view, name, bytes));
+        fn file_saved(&self, view: ViewId, path: &str) => file_saved(view, path, false);
+        fn recovery_title(&self, view: ViewId) -> Option<String> => title(view);
+        fn help_owned(&self, origin: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, _e: shell_contract::hosts::OwnedEffectsHost, done: Box<dyn FnOnce(Result<(), String>)>)
+            => run_on_core_tabs("The core thread is unavailable", done, |d, err| d(Err(err)), move |tabs, d| tabs.open_help_owned(Some("diagram".into()), origin, cancel, pending, Box::new(move |r| d(r.map(|_| ()).map_err(|e| e.0)))));
+        fn provisional_title(&self, view: ViewId, value: &str) => set_title(view, value);
+        fn reload_view(&self, view: ViewId) => reload_view(view);
+        fn is_path_open_elsewhere(&self, path: &str) -> bool => open_elsewhere(path);
+        fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) => super::save_guard::check(path, then);
+        fn is_headless(&self) -> bool => false;
+        fn save_token(&self) -> String => random_hex_token();
+        fn random_uuid(&self) -> String => jscompat::random_uuid();
+        fn render_pdf(&self, pages: &[main_core::diagram::print_document::PrintPage], title: &str) -> Result<Vec<u8>, String> => super::page_renderer::Renderer(self.0.clone()).page_to_pdf(&main_core::diagram::print_document::build_print_html(pages, title));
     }
     fn open_failed(&self, view: ViewId, message: &str) -> bool {
         let exists = on_core(move |provided| {
@@ -606,34 +533,5 @@ impl DiagramShell for Diagram {
             }
         });
         true
-    }
-    fn provisional_title(&self, view: ViewId, value: &str) {
-        set_title(view, value);
-    }
-    fn reload_view(&self, view: ViewId) {
-        reload_view(view);
-    }
-    fn is_path_open_elsewhere(&self, path: &str) -> bool {
-        open_elsewhere(path)
-    }
-    fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) {
-        super::save_guard::check(path, then);
-    }
-    fn is_headless(&self) -> bool {
-        false
-    }
-    fn save_token(&self) -> String {
-        random_hex_token()
-    }
-    fn random_uuid(&self) -> String {
-        jscompat::random_uuid()
-    }
-    fn render_pdf(
-        &self,
-        pages: &[main_core::diagram::print_document::PrintPage],
-        title: &str,
-    ) -> Result<Vec<u8>, String> {
-        let html = main_core::diagram::print_document::build_print_html(pages, title);
-        super::page_renderer::Renderer(self.0.clone()).page_to_pdf(&html)
     }
 }
