@@ -11,53 +11,48 @@ use pptx_engine::deck::{
 };
 use pptx_engine::identity::{element_cnvpr_id, matches_element_ref};
 use pptx_engine::types::{
-    Autofit, ConnectionEnd, ElementType, EmuRect, Insets, Slide, SlideElement, TextAnchor,
+    Autofit, ConnectionEnd, ElementType, EmuRect, Insets, Slide, SlideElement,
 };
 use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::registry::{
-    OpContext, SlideTarget, field, op_name, record, resolve_element, resolve_group,
-    resolve_group_child_id, resolve_slide, string,
+    OpContext, SlideTarget, array_field, bool_field, decode_media_bytes, element_type_name,
+    ensure_op, field, field_clone, has_group, ipc_obj, is_hex_digits, is_true, js_string,
+    nonempty_str, nonnull, num_field, op_name, parse_emu_rect, parse_link_value, parse_text_anchor,
+    present, record, rect_ipc, resolve_element, resolve_element_id, resolve_group,
+    resolve_group_child, resolve_group_child_id, resolve_media_ext, resolve_slide,
+    resolve_slide_index, slide_elements, str_field, text,
 };
 
-fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
-    IpcValue::Object(
-        entries
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect(),
-    )
-}
-
-fn group(ctx: &OpContext<'_>, op: &IpcValue, target: &SlideTarget) -> Result<String, String> {
-    resolve_group(op, target, ctx.slide(target))
-}
-
-fn child_id(
-    ctx: &OpContext<'_>,
-    target: &SlideTarget,
-    group_id: &str,
-    reference: &str,
-) -> Result<String, String> {
-    resolve_group_child_id(ctx.slide(target), group_id, reference)
-}
+const NAMES: &[&str] = &[
+    "setLink",
+    "setImageFill",
+    "setEffects",
+    "setTextBodyProps",
+    "setShapeAdjust",
+    "setShapeCustomGeometry",
+    "groupElements",
+    "ungroupElement",
+    "flipElements",
+    "setConnectorEndpoints",
+    "setTransform",
+    "setPictureSrcRect",
+    "setRedaction",
+    "setPictureOpacity",
+    "reorderElement",
+    "setShapeGeometry",
+    "setTextAnchor",
+    "setElementHidden",
+    "renameElement",
+];
 
 fn direction(op: &IpcValue) -> Option<ReorderDirection> {
-    match field(op, "dir").and_then(string) {
-        Some("front") => Some(ReorderDirection::Front),
-        Some("back") => Some(ReorderDirection::Back),
-        Some("forward") => Some(ReorderDirection::Forward),
-        Some("backward") => Some(ReorderDirection::Backward),
-        _ => None,
-    }
-}
-
-fn anchor(op: &IpcValue) -> Option<TextAnchor> {
-    match field(op, "anchor").and_then(string) {
-        Some("top") => Some(TextAnchor::Top),
-        Some("middle") => Some(TextAnchor::Middle),
-        Some("bottom") => Some(TextAnchor::Bottom),
+    match str_field(op, "dir")? {
+        "front" => Some(ReorderDirection::Front),
+        "back" => Some(ReorderDirection::Back),
+        "forward" => Some(ReorderDirection::Forward),
+        "backward" => Some(ReorderDirection::Backward),
         _ => None,
     }
 }
@@ -65,7 +60,7 @@ fn anchor(op: &IpcValue) -> Option<TextAnchor> {
 fn crop(op: &IpcValue) -> Result<Option<Insets>, String> {
     let rect = match field(op, "srcRect") {
         Some(IpcValue::Null) => return Ok(None),
-        Some(IpcValue::Object(_)) => field(op, "srcRect").expect("present"),
+        Some(v @ IpcValue::Object(_)) => v,
         _ => return Err("op \"setPictureSrcRect\" needs \"srcRect\": fractions {l, t, r, b}, or null to remove the crop.".into()),
     };
     let mut values = [0.0; 4];
@@ -101,75 +96,21 @@ fn crop(op: &IpcValue) -> Result<Option<Insets>, String> {
     }))
 }
 
-fn rect(op: &IpcValue, key: &str) -> Result<EmuRect, String> {
-    let value = field(op, key);
-    let mut v = [0.0; 4];
-    for (i, part) in ["x", "y", "cx", "cy"].iter().enumerate() {
-        let Some(IpcValue::Number(n)) = value.and_then(|b| field(b, part)) else {
-            return Err(format!(
-                "op \"{}\" needs \"{key}\": an EMU rect {{x, y, cx, cy}}.",
-                op_name(op)
-            ));
-        };
-        v[i] = *n;
-    }
-    for (i, part) in ["x", "y", "cx", "cy"].iter().enumerate() {
-        if !v[i].is_finite() {
-            return Err(format!(
-                "op \"{}\": \"{key}.{part}\" must be a finite number.",
-                op_name(op)
-            ));
-        }
-    }
-    if v[2] < 0.0 || v[3] < 0.0 {
-        return Err(format!(
-            "op \"{}\": \"{key}.cx/cy\" must be >= 0 (EMU).",
-            op_name(op)
-        ));
-    }
-    v = v.map(jscompat::math_round);
-    Ok(EmuRect {
-        x: jscompat::JsNum(v[0]),
-        y: jscompat::JsNum(v[1]),
-        cx: jscompat::JsNum(v[2]),
-        cy: jscompat::JsNum(v[3]),
-    })
-}
-
-fn rect_value(rect: EmuRect) -> IpcValue {
-    object(vec![
-        ("x", IpcValue::Number(rect.x.0)),
-        ("y", IpcValue::Number(rect.y.0)),
-        ("cx", IpcValue::Number(rect.cx.0)),
-        ("cy", IpcValue::Number(rect.cy.0)),
-    ])
-}
-
 fn with_rotation(rect: EmuRect, key: &str, rotation: f64) -> IpcValue {
-    let IpcValue::Object(mut fields) = rect_value(rect) else {
+    let IpcValue::Object(mut fields) = rect_ipc(rect) else {
         unreachable!()
     };
     fields.push((key.into(), IpcValue::Number(rotation)));
     IpcValue::Object(fields)
 }
 
-fn has_group(op: &IpcValue) -> bool {
-    match field(op, "group") {
-        None | Some(IpcValue::Undefined | IpcValue::Null | IpcValue::Bool(false)) => false,
-        Some(IpcValue::String(s)) => !s.is_empty(),
-        Some(IpcValue::Number(n)) => *n != 0.0 && !n.is_nan(),
-        _ => true,
-    }
-}
-
 fn point(op: &IpcValue, key: &str) -> Result<(f64, f64), String> {
     let p = field(op, key);
-    match (p.and_then(|v| field(v, "x")), p.and_then(|v| field(v, "y"))) {
-        (Some(IpcValue::Number(x)), Some(IpcValue::Number(y)))
-            if x.is_finite() && y.is_finite() =>
-        {
-            Ok((*x, *y))
-        }
+    match (
+        p.and_then(|v| num_field(v, "x")),
+        p.and_then(|v| num_field(v, "y")),
+    ) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok((x, y)),
         _ => Err(format!(
             "op \"setConnectorEndpoints\" needs \"{key}\": an EMU point {{x, y}}."
         )),
@@ -186,72 +127,45 @@ fn connection_end(
         Some(IpcValue::Null) => return Ok(Some(None)),
         Some(v) => v,
     };
-    let id = field(value, "targetId").and_then(string).unwrap_or("");
+    let id = str_field(value, "targetId").unwrap_or("");
     let mut spid = None;
-    for el in slide.elements.as_ref().into_iter().flatten() {
+    for el in slide_elements(slide) {
         if matches_element_ref(el, id)? {
             spid = element_cnvpr_id(el)?
                 .and_then(|s| s.strip_prefix("e_").and_then(|s| s.parse::<f64>().ok()));
             break;
         }
     }
-    let spid = spid.ok_or_else(|| format!("op \"setConnectorEndpoints\": {side}.targetId \"{id}\" does not resolve on this slide (null detaches explicitly)."))?;
-    let idx = match field(value, "idx") {
-        Some(IpcValue::Number(n)) => *n,
-        _ => f64::NAN,
-    };
+    let spid = spid.ok_or_else(|| {
+        format!("op \"setConnectorEndpoints\": {side}.targetId \"{id}\" does not resolve on this slide (null detaches explicitly).")
+    })?;
     Ok(Some(Some(ConnectionEnd {
         id: jscompat::JsNum(spid),
-        idx: jscompat::JsNum(idx),
+        idx: jscompat::JsNum(num_field(value, "idx").unwrap_or(f64::NAN)),
     })))
 }
 
-fn js_string(value: &IpcValue) -> String {
-    match value {
-        IpcValue::String(s) => s.clone(),
-        IpcValue::Number(n) => jscompat::number_to_string(*n),
-        IpcValue::Bool(b) => b.to_string(),
-        IpcValue::Null => "null".into(),
-        IpcValue::Undefined => "undefined".into(),
-        IpcValue::Object(_) => "[object Object]".into(),
-        IpcValue::Array(values) => values
-            .iter()
-            .map(|v| match v {
-                IpcValue::Null | IpcValue::Undefined => String::new(),
-                _ => js_string(v),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        IpcValue::Bytes(_, bytes) => bytes
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
-        IpcValue::Date(_) => "[object Date]".into(),
-    }
-}
-
 fn ids(op: &IpcValue) -> Vec<String> {
-    match field(op, "els") {
-        Some(IpcValue::Array(v)) => v.iter().map(js_string).collect(),
-        _ => Vec::new(),
-    }
+    array_field(op, "els").map_or_else(Vec::new, |v| v.iter().map(js_string).collect())
 }
 
 fn adjust(op: &IpcValue) -> Result<jscompat::JsObject<f64>, String> {
+    let err = || {
+        "op \"setShapeAdjust\" needs \"adjust\": a non-empty { gdName: number } map of avLst values.".to_owned()
+    };
     let Some(IpcValue::Object(fields)) = field(op, "adjust") else {
-        return Err("op \"setShapeAdjust\" needs \"adjust\": a non-empty { gdName: number } map of avLst values.".into());
+        return Err(err());
     };
     if fields.is_empty() {
-        return Err("op \"setShapeAdjust\" needs \"adjust\": a non-empty { gdName: number } map of avLst values.".into());
+        return Err(err());
     }
     let mut out = jscompat::JsObject::new();
     for (key, value) in fields {
         let IpcValue::Number(n) = value else {
-            return Err("op \"setShapeAdjust\" needs \"adjust\": a non-empty { gdName: number } map of avLst values.".into());
+            return Err(err());
         };
         if !n.is_finite() {
-            return Err("op \"setShapeAdjust\" needs \"adjust\": a non-empty { gdName: number } map of avLst values.".into());
+            return Err(err());
         }
         out.set(key.clone(), *n);
     }
@@ -263,23 +177,17 @@ fn custom_path(op: &IpcValue) -> Result<serde_json::Value, String> {
         "op \"setShapeCustomGeometry\" needs \"path\": { w, h, cmds:[{op:\"M\"|\"L\"|\"C\"|\"Q\"|\"Z\", pts:number[]}] } starting with \"M\" (pts: M/L 2, Q 4, C 6, Z 0).".to_owned()
     };
     let p = field(op, "path").ok_or_else(invalid)?;
-    let num = |key| match field(p, key) {
-        Some(IpcValue::Number(n)) if n.is_finite() && *n > 0.0 => Some(*n),
-        _ => None,
-    };
-    let (w, h) = (num("w").ok_or_else(invalid)?, num("h").ok_or_else(invalid)?);
-    let Some(IpcValue::Array(cmds)) = field(p, "cmds") else {
-        return Err(invalid());
-    };
-    if cmds.is_empty() {
-        return Err(invalid());
-    }
+    let pos = |key| num_field(p, key).filter(|n| n.is_finite() && *n > 0.0);
+    let (w, h) = (pos("w").ok_or_else(invalid)?, pos("h").ok_or_else(invalid)?);
+    let cmds = array_field(p, "cmds")
+        .filter(|c| !c.is_empty())
+        .ok_or_else(invalid)?;
     if matches!(cmds.first(), Some(IpcValue::Null)) {
         return Err("TypeError: Cannot read properties of null (reading 'op')".into());
     }
     let mut normalized = Vec::with_capacity(cmds.len());
     for (i, cmd) in cmds.iter().enumerate() {
-        let name = field(cmd, "op").and_then(string).ok_or_else(invalid)?;
+        let name = str_field(cmd, "op").ok_or_else(invalid)?;
         let count = match name {
             "M" | "L" => 2,
             "C" => 6,
@@ -290,122 +198,99 @@ fn custom_path(op: &IpcValue) -> Result<serde_json::Value, String> {
         if i == 0 && name != "M" {
             return Err(invalid());
         }
-        let Some(IpcValue::Array(pts)) = field(cmd, "pts") else {
-            return Err(invalid());
-        };
-        if pts.len() != count {
-            return Err(invalid());
-        }
+        let pts = array_field(cmd, "pts")
+            .filter(|pts| pts.len() == count)
+            .ok_or_else(invalid)?;
         let mut numbers = Vec::with_capacity(count);
-        for p in pts {
-            match p {
+        for pt in pts {
+            match pt {
                 IpcValue::Number(n) if n.is_finite() => numbers.push(*n),
                 _ => return Err(invalid()),
             }
         }
-        normalized.push(serde_json::json!({"op":name,"pts":numbers}));
+        normalized.push(serde_json::json!({"op": name, "pts": numbers}));
     }
-    Ok(serde_json::json!({"w":w,"h":h,"cmds":normalized}))
-}
-
-fn number(value: &IpcValue, key: &str) -> Option<f64> {
-    match field(value, key) {
-        Some(IpcValue::Number(n)) => Some(*n),
-        _ => None,
-    }
-}
-
-fn boolean(value: &IpcValue, key: &str) -> Option<bool> {
-    match field(value, key) {
-        Some(IpcValue::Bool(v)) => Some(*v),
-        _ => None,
-    }
+    Ok(serde_json::json!({"w": w, "h": h, "cmds": normalized}))
 }
 
 fn effects(op: &IpcValue) -> Result<EffectsPatch, String> {
-    let p = field(op, "effects").ok_or_else(|| "op \"setEffects\" needs \"effects\" with at least one of shadow/glow/reflection/softEdge (null clears).".to_owned())?;
+    let err = "op \"setEffects\" needs \"effects\" with at least one of shadow/glow/reflection/softEdge (null clears).";
+    let p = field(op, "effects").ok_or_else(|| err.to_owned())?;
     if ["shadow", "glow", "reflection", "softEdge"]
         .iter()
-        .all(|key| matches!(field(p, key), None | Some(IpcValue::Undefined)))
+        .all(|k| !present(field(p, k)))
     {
-        return Err("op \"setEffects\" needs \"effects\" with at least one of shadow/glow/reflection/softEdge (null clears).".into());
+        return Err(err.into());
     }
     let color = |v: &IpcValue| -> Result<String, String> {
-        let c = field(v, "color")
-            .and_then(string)
+        let c = str_field(v, "color")
             .ok_or_else(|| "op \"setEffects\": \"color\" must be a hex color.".to_owned())?;
-        let hex = c.strip_prefix('#').unwrap_or(c);
-        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("op \"setEffects\": \"color\" must be a hex color.".into());
+        is_hex_digits(c, true)
+            .then(|| c.to_owned())
+            .ok_or_else(|| "op \"setEffects\": \"color\" must be a hex color.".to_owned())
+    };
+    let req = |v: &IpcValue, k: &str| {
+        num_field(v, k).ok_or_else(|| format!("op \"setEffects\": \"{k}\" must be a number."))
+    };
+    fn opt_patch<T>(
+        p: &IpcValue,
+        key: &str,
+        parse: impl FnOnce(&IpcValue) -> Result<T, String>,
+    ) -> Result<Option<Option<T>>, String> {
+        match field(p, key) {
+            None | Some(IpcValue::Undefined) => Ok(None),
+            Some(IpcValue::Null) => Ok(Some(None)),
+            Some(v) => Ok(Some(Some(parse(v)?))),
         }
-        Ok(c.to_owned())
-    };
-    let required = |v: &IpcValue, k: &str| {
-        number(v, k).ok_or_else(|| format!("op \"setEffects\": \"{k}\" must be a number."))
-    };
-    let shadow = match field(p, "shadow") {
-        None | Some(IpcValue::Undefined) => None,
-        Some(IpcValue::Null) => Some(None),
-        Some(v) => Some(Some(ShadowPatch {
-            color: color(v)?,
-            blur_rad: required(v, "blurRad")?,
-            dist: required(v, "dist")?,
-            dir_deg: required(v, "dirDeg")?,
-            inner: boolean(v, "inner"),
-            sx: number(v, "sx"),
-            sy: number(v, "sy"),
-            kx_deg: number(v, "kxDeg"),
-            ky_deg: number(v, "kyDeg"),
-            algn: field(v, "algn").and_then(string).map(str::to_owned),
-        })),
-    };
-    let glow = match field(p, "glow") {
-        None | Some(IpcValue::Undefined) => None,
-        Some(IpcValue::Null) => Some(None),
-        Some(v) => Some(Some(GlowPatch {
-            color: color(v)?,
-            radius: required(v, "radius")?,
-        })),
-    };
-    let reflection = match field(p, "reflection") {
-        None | Some(IpcValue::Undefined) => None,
-        Some(IpcValue::Null) => Some(None),
-        Some(v) => Some(Some(ReflectionPatch {
-            blur_rad: required(v, "blurRad")?,
-            start_a: required(v, "startA")?,
-            end_pos: required(v, "endPos")?,
-            dist: required(v, "dist")?,
-        })),
-    };
-    let soft_edge = match field(p, "softEdge") {
-        None | Some(IpcValue::Undefined) => None,
-        Some(IpcValue::Null) => Some(None),
-        Some(IpcValue::Number(n)) => Some(Some(*n)),
-        _ => return Err("op \"setEffects\": \"softEdge\" must be a number.".into()),
-    };
+    }
     Ok(EffectsPatch {
-        shadow,
-        glow,
-        reflection,
-        soft_edge,
+        shadow: opt_patch(p, "shadow", |v| {
+            Ok(ShadowPatch {
+                color: color(v)?,
+                blur_rad: req(v, "blurRad")?,
+                dist: req(v, "dist")?,
+                dir_deg: req(v, "dirDeg")?,
+                inner: bool_field(v, "inner"),
+                sx: num_field(v, "sx"),
+                sy: num_field(v, "sy"),
+                kx_deg: num_field(v, "kxDeg"),
+                ky_deg: num_field(v, "kyDeg"),
+                algn: str_field(v, "algn").map(str::to_owned),
+            })
+        })?,
+        glow: opt_patch(p, "glow", |v| {
+            Ok(GlowPatch {
+                color: color(v)?,
+                radius: req(v, "radius")?,
+            })
+        })?,
+        reflection: opt_patch(p, "reflection", |v| {
+            Ok(ReflectionPatch {
+                blur_rad: req(v, "blurRad")?,
+                start_a: req(v, "startA")?,
+                end_pos: req(v, "endPos")?,
+                dist: req(v, "dist")?,
+            })
+        })?,
+        soft_edge: opt_patch(p, "softEdge", |v| match v {
+            IpcValue::Number(n) => Ok(*n),
+            _ => Err("op \"setEffects\": \"softEdge\" must be a number.".into()),
+        })?,
     })
 }
 
 fn text_props(op: &IpcValue) -> Result<TextBodyPropsPatch, String> {
-    let p = field(op, "props").ok_or_else(|| {
-        "op \"setTextBodyProps\" needs \"props\" with at least one of vert/autofit/insets/wrap."
-            .to_owned()
-    })?;
-    if ["vert", "autofit", "insets", "wrap"].iter().all(|k| {
-        matches!(
-            field(p, k),
-            None | Some(IpcValue::Undefined | IpcValue::Null)
-        )
-    }) {
-        return Err("op \"setTextBodyProps\" needs \"props\" with at least one of vert/autofit/insets/wrap.".into());
+    let err =
+        "op \"setTextBodyProps\" needs \"props\" with at least one of vert/autofit/insets/wrap.";
+    let p = field(op, "props").ok_or_else(|| err.to_owned())?;
+    if ["vert", "autofit", "insets", "wrap"]
+        .iter()
+        .all(|k| !nonnull(field(p, k)))
+    {
+        return Err(err.into());
     }
     let vert =
-        match field(p, "vert").and_then(string) {
+        match str_field(p, "vert") {
             None | Some("") => None,
             Some("horz") => Some(VertPatch::Horz),
             Some("eaVert") => Some(VertPatch::EaVert),
@@ -417,7 +302,7 @@ fn text_props(op: &IpcValue) -> Result<TextBodyPropsPatch, String> {
                     .into(),
             ),
         };
-    let autofit = match field(p, "autofit").and_then(string) {
+    let autofit = match str_field(p, "autofit") {
         None | Some("") => None,
         Some("none") => Some(Autofit::None),
         Some("shrink") => Some(Autofit::Shrink),
@@ -425,668 +310,323 @@ fn text_props(op: &IpcValue) -> Result<TextBodyPropsPatch, String> {
         _ => return Err("op \"setTextBodyProps\": \"autofit\" must be none/shrink/resize.".into()),
     };
     let insets = field(p, "insets")
-        .filter(|v| !matches!(v, IpcValue::Undefined | IpcValue::Null))
+        .filter(|v| nonnull(Some(v)))
         .map(|v| InsetsPatch {
-            l: number(v, "l"),
-            t: number(v, "t"),
-            r: number(v, "r"),
-            b: number(v, "b"),
+            l: num_field(v, "l"),
+            t: num_field(v, "t"),
+            r: num_field(v, "r"),
+            b: num_field(v, "b"),
         });
     Ok(TextBodyPropsPatch {
         vert,
         autofit,
         insets,
-        wrap: boolean(p, "wrap"),
+        wrap: bool_field(p, "wrap"),
     })
 }
 
 fn image_source(op: &IpcValue) -> Result<ImageFillSource, String> {
-    use base64::Engine;
-    let source = field(op, "source").ok_or_else(|| "op \"setImageFill\" needs \"source\": {bytes, ext} or {mediaPath} of an already-landed image.".to_owned())?;
-    if let Some(value) =
-        field(source, "bytes").filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined))
-    {
-        let mut inferred = None;
-        let bytes = match value {
-            IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, bytes) if !bytes.is_empty() => bytes.clone(),
-            IpcValue::String(s) if !s.is_empty() => {
-                let encoded = if let Some(data) = s.strip_prefix("data:") {
-                    let split = data.find(',').unwrap_or(data.len());
-                    let head = &data[..split];
-                    let mime = head.split(';').next().unwrap_or("");
-                    inferred = match mime { "image/png" => Some("png"), "image/jpeg" => Some("jpg"), "image/gif" => Some("gif"), "image/bmp" => Some("bmp"), "image/webp" => Some("webp"), "image/tiff" => Some("tif"), "video/mp4" => Some("mp4"), "video/quicktime" => Some("mov"), "video/webm" => Some("webm"), "audio/mpeg" => Some("mp3"), "audio/wav" => Some("wav"), "audio/mp4" => Some("m4a"), _ => None };
-                    data.get(split.saturating_add(1)..).unwrap_or("")
-                } else { s.as_str() };
-                let clean: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
-                let data = clean.trim_end_matches('=');
-                if data.is_empty() || clean.len() - data.len() > 2 || !data.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/') {
-                    return Err("op \"setImageFill\" needs \"source.bytes\": image/media bytes (base64 string, data URL, or Uint8Array).".into());
-                }
-                base64::engine::general_purpose::STANDARD_NO_PAD.decode(data).map_err(|_| "op \"setImageFill\" needs \"source.bytes\": image/media bytes (base64 string, data URL, or Uint8Array).".to_owned())?
-            }
-            _ => return Err("op \"setImageFill\" needs \"source.bytes\": image/media bytes (base64 string, data URL, or Uint8Array).".into()),
-        };
-        if bytes.is_empty() {
-            return Err("op \"setImageFill\" needs \"source.bytes\": image/media bytes (base64 string, data URL, or Uint8Array).".into());
-        }
-        let ext = field(source, "ext")
-            .and_then(string)
-            .filter(|s| !s.is_empty())
-            .or(inferred)
-            .ok_or_else(|| {
-                "op \"setImageFill\" needs \"source.ext\": the image extension.".to_owned()
-            })?;
-        return Ok(ImageFillSource::Bytes {
-            bytes,
-            ext: ext.to_owned(),
-        });
+    let err = || {
+        "op \"setImageFill\" needs \"source\": {bytes, ext} or {mediaPath} of an already-landed image.".to_owned()
+    };
+    let source = field(op, "source").ok_or_else(err)?;
+    if let Some(value) = field(source, "bytes").filter(|v| nonnull(Some(v))) {
+        let bytes = decode_media_bytes(Some(value), "setImageFill", "source.bytes")?;
+        let ext = resolve_media_ext(Some(value), field(source, "ext"), true).ok_or_else(|| {
+            "op \"setImageFill\" needs \"source.ext\": the image extension.".to_owned()
+        })?;
+        return Ok(ImageFillSource::Bytes { bytes, ext });
     }
-    let media_path = field(source, "mediaPath").and_then(string).filter(|s| !s.is_empty())
-        .ok_or_else(|| "op \"setImageFill\" needs \"source\": {bytes, ext} or {mediaPath} of an already-landed image.".to_owned())?;
-    Ok(ImageFillSource::MediaPath {
-        media_path: media_path.to_owned(),
-    })
+    let media_path = nonempty_str(source, "mediaPath")
+        .ok_or_else(err)?
+        .to_owned();
+    Ok(ImageFillSource::MediaPath { media_path })
 }
 
 fn link(op: &IpcValue) -> Result<Option<pptx_engine::hyperlink::LinkTarget>, String> {
-    use pptx_engine::hyperlink::LinkTarget;
-    let usage = || {
+    let v = field(op, "link").ok_or_else(|| {
         "op \"setLink\" \"link\" must be {kind:\"url\",url}, {kind:\"slide\",slideIndex}, {kind:\"action\",action} or null.".to_owned()
-    };
-    let v = field(op, "link").ok_or_else(usage)?;
-    if matches!(v, IpcValue::Null) {
-        return Ok(None);
-    }
-    let tooltip = field(v, "tooltip").and_then(string).map(str::to_owned);
-    Ok(Some(match field(v, "kind").and_then(string) {
-        Some("url") => LinkTarget::Url {
-            url: field(v, "url")
-                .and_then(string)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(usage)?
-                .to_owned(),
-            tooltip,
-        },
-        Some("slide") => {
-            let n = number(v, "slideIndex")
-                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
-                .ok_or_else(usage)?;
-            LinkTarget::Slide {
-                slide_index: jscompat::JsNum(n),
-                tooltip,
-            }
-        }
-        Some("action") => {
-            let action = field(v, "action").and_then(string).unwrap_or("");
-            if !pptx_engine::named_action::NAMED_ACTIONS.contains(&action) {
-                let got = field(v, "action")
-                    .and_then(string)
-                    .map(|s| format!("\"{s}\""))
-                    .unwrap_or_else(|| "undefined".to_owned());
-                return Err(format!(
-                    "op \"setLink\" \"link.action\" must be one of {} (got {got}).",
-                    pptx_engine::named_action::NAMED_ACTIONS.join(", ")
-                ));
-            }
-            LinkTarget::Action {
-                action: action.to_owned(),
-                tooltip,
-            }
-        }
-        _ => return Err(usage()),
-    }))
+    })?;
+    parse_link_value(v, "setLink", "link")
 }
 
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     let name = op_name(op);
-    if !matches!(
-        name,
-        "setLink"
-            | "setImageFill"
-            | "setEffects"
-            | "setTextBodyProps"
-            | "setShapeAdjust"
-            | "setShapeCustomGeometry"
-            | "groupElements"
-            | "ungroupElement"
-            | "flipElements"
-            | "setConnectorEndpoints"
-            | "setTransform"
-            | "setPictureSrcRect"
-            | "setRedaction"
-            | "setPictureOpacity"
-            | "reorderElement"
-            | "setShapeGeometry"
-            | "setTextAnchor"
-            | "setElementHidden"
-            | "renameElement"
-    ) {
-        return None;
-    }
-    Some((|| {
-        if name == "setLink" {
-            link(op)?;
-        }
-        if name == "setImageFill" {
-            image_source(op)?;
-        }
-        if name == "setShapeAdjust" {
-            adjust(op)?;
-        }
-        if name == "setShapeCustomGeometry" {
-            custom_path(op)?;
-        }
-        if matches!(name, "groupElements" | "flipElements") {
-            resolve_slide(ctx, op, false)?;
-            let len = match field(op, "els") {
-                Some(IpcValue::Array(v)) => v.len(),
-                _ => 0,
-            };
-            if name == "groupElements" && len < 2 {
-                return Err("op \"groupElements\" needs \"els\": at least two element ids.".into());
-            }
-            if name == "flipElements" {
-                if len == 0 {
-                    return Err(
-                        "op \"flipElements\" needs \"els\": a non-empty element id array.".into(),
-                    );
-                }
-                if !matches!(field(op, "axis").and_then(string), Some("h" | "v")) {
-                    return Err("op \"flipElements\" needs \"axis\": \"h\" or \"v\".".into());
-                }
-            }
-            return Ok(());
-        }
-        if name == "setTransform" {
-            let key = if has_group(op)
-                && field(op, "absBox").is_some_and(|v| !matches!(v, IpcValue::Undefined))
-            {
-                "absBox"
-            } else {
-                "box"
-            };
-            rect(op, key)?;
-        }
+    NAMES.contains(&name).then(|| {
         match name {
-            "setShapeGeometry"
-                if field(op, "prst")
-                    .and_then(string)
-                    .filter(|v| !v.is_empty())
-                    .is_none() =>
-            {
-                return Err(
-                    "op \"setShapeGeometry\" needs \"prst\": an OOXML preset geometry name.".into(),
-                );
+            "setLink" => { link(op)?; }
+            "setImageFill" => { image_source(op)?; }
+            "setShapeAdjust" => { adjust(op)?; }
+            "setShapeCustomGeometry" => { custom_path(op)?; }
+            "groupElements" | "flipElements" => {
+                resolve_slide(ctx, op, false)?;
+                let len = array_field(op, "els").map_or(0, <[IpcValue]>::len);
+                if name == "groupElements" && len < 2 {
+                    return Err("op \"groupElements\" needs \"els\": at least two element ids.".into());
+                }
+                if name == "flipElements" {
+                    if len == 0 {
+                        return Err("op \"flipElements\" needs \"els\": a non-empty element id array.".into());
+                    }
+                    if !matches!(str_field(op, "axis"), Some("h" | "v")) {
+                        return Err("op \"flipElements\" needs \"axis\": \"h\" or \"v\".".into());
+                    }
+                }
+                return Ok(());
             }
-            "setElementHidden" if !matches!(field(op, "hidden"), Some(IpcValue::Bool(_))) => {
-                return Err(
-                    "op \"setElementHidden\" needs \"hidden\": true to hide, false to show.".into(),
-                );
+            "setTransform" => {
+                let key = if has_group(op) && present(field(op, "absBox")) { "absBox" } else { "box" };
+                parse_emu_rect(op, key, true)?;
             }
-            "renameElement"
-                if !field(op, "name")
-                    .and_then(string)
-                    .is_some_and(|v| !v.trim().is_empty() && v.encode_utf16().count() <= 255) =>
-            {
-                return Err(
-                    "op \"renameElement\" needs \"name\": a non-empty string up to 255 characters."
-                        .into(),
-                );
+            "setShapeGeometry" if nonempty_str(op, "prst").is_none() => {
+                return Err("op \"setShapeGeometry\" needs \"prst\": an OOXML preset geometry name.".into());
+            }
+            "setElementHidden" if bool_field(op, "hidden").is_none() => {
+                return Err("op \"setElementHidden\" needs \"hidden\": true to hide, false to show.".into());
+            }
+            "renameElement" if !str_field(op, "name").is_some_and(|v| !v.trim().is_empty() && v.encode_utf16().count() <= 255) => {
+                return Err("op \"renameElement\" needs \"name\": a non-empty string up to 255 characters.".into());
             }
             _ => {}
         }
         if matches!(
             name,
-            "setTransform"
-                | "setShapeGeometry"
-                | "setShapeAdjust"
-                | "setShapeCustomGeometry"
-                | "setImageFill"
+            "setTransform" | "setShapeGeometry" | "setShapeAdjust" | "setShapeCustomGeometry" | "setImageFill"
         ) && has_group(op)
         {
             let target = resolve_slide(ctx, op, false)?;
-            group(ctx, op, &target)?;
+            resolve_group(op, &target, ctx.slide(&target))?;
             return Ok(());
         }
         let (target, index) = resolve_element(ctx, op, name == "setTransform")?;
-        let kind = ctx
-            .slide(&target)
-            .elements
-            .as_ref()
-            .expect("resolved element")[index]
-            .element_type();
-        if name == "setShapeCustomGeometry"
-            && !matches!(kind, Some(ElementType::Text | ElementType::Shape))
-        {
-            let kind = kind.map_or("undefined".to_owned(), |v| {
-                format!("{v:?}").to_ascii_lowercase()
-            });
+        let el = &slide_elements(ctx.slide(&target))[index];
+        let kind = el.element_type();
+        if name == "setShapeCustomGeometry" && !matches!(kind, Some(ElementType::Text | ElementType::Shape)) {
             return Err(format!(
-                "op \"setShapeCustomGeometry\" targets a {kind} element — it only works on text/shape elements."
+                "op \"setShapeCustomGeometry\" targets a {} element — it only works on text/shape elements.",
+                element_type_name(kind)
             ));
         }
         if name == "ungroupElement" && kind != Some(ElementType::Group) {
-            let kind = kind.map_or("undefined".to_owned(), |v| {
-                format!("{v:?}").to_ascii_lowercase()
-            });
             return Err(format!(
-                "op \"ungroupElement\" targets a {kind} element — it only works on group elements."
+                "op \"ungroupElement\" targets a {} element — it only works on group elements.",
+                element_type_name(kind)
             ));
         }
-        if name == "setConnectorEndpoints" {
-            let el = &ctx
-                .slide(&target)
-                .elements
-                .as_ref()
-                .expect("resolved element")[index];
-            let xml = pptx_engine::with_element!(el, e => e.anchor.as_ref().map_or("", |a| &*a.original_xml));
-            if !pptx_engine::generate::is_connector_xml(xml) {
-                return Err(format!(
-                    "op \"setConnectorEndpoints\": element \"{}\" is not a connector.",
-                    el.id()
-                ));
-            }
-            point(op, "p1")?;
-            point(op, "p2")?;
-        }
-        if name == "setPictureSrcRect" {
-            crop(op)?;
-            if field(op, "box").is_some_and(|v| !matches!(v, IpcValue::Undefined)) {
-                rect(op, "box")?;
-            }
-        }
-        if name == "setEffects" {
-            effects(op)?;
-        }
-        if name == "setTextBodyProps" {
-            text_props(op)?;
-        }
         match name {
-            "setRedaction" if !matches!(field(op, "label"), None | Some(IpcValue::Undefined | IpcValue::Null | IpcValue::String(_))) => Err("op \"setRedaction\" needs \"label\": a non-empty string, or null to stop withholding.".into()),
-            "setPictureOpacity" if !matches!(field(op, "opacity"), Some(IpcValue::Number(n)) if n.is_finite()) => Err("op \"setPictureOpacity\": \"opacity\" must be a finite number.".into()),
-            "reorderElement" if direction(op).is_none() => Err("op \"reorderElement\" needs \"dir\": front/back/forward/backward.".into()),
-            "setTextAnchor" if anchor(op).is_none() => Err("op \"setTextAnchor\" needs \"anchor\": top/middle/bottom.".into()),
-            _ => Ok(()),
+            "setConnectorEndpoints" => {
+                let xml = pptx_engine::with_element!(el, e => e.anchor.as_ref().map_or("", |a| &*a.original_xml));
+                if !pptx_engine::generate::is_connector_xml(xml) {
+                    return Err(format!("op \"setConnectorEndpoints\": element \"{}\" is not a connector.", el.id()));
+                }
+                point(op, "p1")?;
+                point(op, "p2")?;
+            }
+            "setPictureSrcRect" => {
+                crop(op)?;
+                if present(field(op, "box")) { parse_emu_rect(op, "box", true)?; }
+            }
+            "setEffects" => { effects(op)?; }
+            "setTextBodyProps" => { text_props(op)?; }
+            "setRedaction" if !matches!(field(op, "label"), None | Some(IpcValue::Undefined | IpcValue::Null | IpcValue::String(_))) => {
+                return Err("op \"setRedaction\" needs \"label\": a non-empty string, or null to stop withholding.".into());
+            }
+            "setPictureOpacity" if !num_field(op, "opacity").is_some_and(f64::is_finite) => {
+                return Err("op \"setPictureOpacity\": \"opacity\" must be a finite number.".into());
+            }
+            "reorderElement" if direction(op).is_none() => {
+                return Err("op \"reorderElement\" needs \"dir\": front/back/forward/backward.".into());
+            }
+            "setTextAnchor" if parse_text_anchor(op).is_none() => {
+                return Err("op \"setTextAnchor\" needs \"anchor\": top/middle/bottom.".into());
+            }
+            _ => {}
         }
-    })())
+        Ok(())
+    })
 }
 
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
     let name = op_name(op);
-    if !matches!(
-        name,
-        "setLink"
-            | "setImageFill"
-            | "setEffects"
-            | "setTextBodyProps"
-            | "setShapeAdjust"
-            | "setShapeCustomGeometry"
-            | "groupElements"
-            | "ungroupElement"
-            | "flipElements"
-            | "setConnectorEndpoints"
-            | "setTransform"
-            | "setPictureSrcRect"
-            | "setRedaction"
-            | "setPictureOpacity"
-            | "reorderElement"
-            | "setShapeGeometry"
-            | "setTextAnchor"
-            | "setElementHidden"
-            | "renameElement"
-    ) {
-        return None;
-    }
-    Some((|| {
-        if name == "setImageFill" {
-            let target = resolve_slide(ctx, op, false)?;
-            let SlideTarget::Slide(index) = &target else {
-                unreachable!()
-            };
-            let index = *index;
-            let group_id = if has_group(op) {
-                Some(group(ctx, op, &target)?)
-            } else {
-                None
-            };
-            let raw = field(op, "target")
-                .and_then(|v| field(v, "el"))
-                .and_then(string)
-                .unwrap_or("");
-            let id = if let Some(group_id) = &group_id {
-                child_id(ctx, &target, group_id, raw)?
-            } else {
-                let (_, i) = resolve_element(ctx, op, false)?;
-                ctx.slide(&target)
-                    .elements
-                    .as_ref()
-                    .expect("resolved element")[i]
-                    .id()
-                    .to_owned()
-            };
-            let opts = ImageFillOpts {
-                group_id,
-                tile: Some(matches!(field(op, "tile"), Some(IpcValue::Bool(true)))),
-            };
-            let used = set_element_image_fill(ctx.opened, index, &id, &image_source(op)?, &opts)?
-                .ok_or_else(|| {
-                format!("op \"setImageFill\": element \"{id}\" does not support a picture fill.")
-            })?;
-            let mut result = record(op);
-            result.after = object(vec![("mediaPath", IpcValue::String(used))]);
-            return Ok(result);
-        }
-        if name == "setLink" {
-            let (target, index) = resolve_element(ctx, op, false)?;
-            let id = ctx
-                .slide(&target)
-                .elements
-                .as_ref()
-                .expect("resolved element")[index]
-                .id()
-                .to_owned();
-            let SlideTarget::Slide(index) = target else {
-                unreachable!()
-            };
-            if !pptx_engine::hyperlink::set_element_link(
-                ctx.opened,
-                index,
-                &id,
-                link(op)?.as_ref(),
-            )? {
-                return Err(format!(
+    NAMES.contains(&name).then(|| {
+        let mut result = record(op);
+        match name {
+            "setImageFill" => {
+                let (target, group_id, id) = if has_group(op) {
+                    let (t, g, c) = resolve_group_child(ctx, op)?;
+                    (t, Some(g), c)
+                } else {
+                    let (t, _, id) = resolve_element_id(ctx, op, false)?;
+                    (t, None, id)
+                };
+                let SlideTarget::Slide(index) = target else { unreachable!() };
+                let opts = ImageFillOpts { group_id, tile: Some(is_true(op, "tile")) };
+                let used = set_element_image_fill(ctx.opened, index, &id, &image_source(op)?, &opts)?
+                    .ok_or_else(|| format!("op \"setImageFill\": element \"{id}\" does not support a picture fill."))?;
+                result.after = ipc_obj! { "mediaPath" => text(used) };
+                return Ok(result);
+            }
+            "setLink" => {
+                let (target, _, id) = resolve_element_id(ctx, op, false)?;
+                let SlideTarget::Slide(index) = target else { unreachable!() };
+                ensure_op!(
+                    pptx_engine::hyperlink::set_element_link(ctx.opened, index, &id, link(op)?.as_ref())?,
                     "op \"setLink\": element \"{id}\" does not accept links."
-                ));
+                );
+                result.after = field_clone(op, "link");
+                return Ok(result);
             }
-            let mut result = record(op);
-            result.after = field(op, "link").cloned().unwrap_or(IpcValue::Undefined);
-            return Ok(result);
-        }
-        if matches!(name, "setShapeAdjust" | "setShapeCustomGeometry") && has_group(op) {
-            let target = resolve_slide(ctx, op, false)?;
-            let group_id = group(ctx, op, &target)?;
-            let raw = field(op, "target")
-                .and_then(|v| field(v, "el"))
-                .and_then(string)
-                .unwrap_or("");
-            let id = child_id(ctx, &target, &group_id, raw)?;
-            let success = if name == "setShapeAdjust" {
-                let values = adjust(op)?;
-                let mut typed = jscompat::JsObject::new();
-                for (key, value) in values.entries() {
-                    typed.set(key, jscompat::JsNum(*value));
-                }
-                set_group_child_shape_adjust_values(ctx.slide_mut(&target), &group_id, &id, &typed)?
-            } else {
-                set_group_child_shape_custom_geometry(
-                    ctx.slide_mut(&target),
-                    &group_id,
-                    &id,
-                    &custom_path(op)?,
-                )?
-            };
-            if !success {
-                return Err(if name == "setShapeAdjust" {
-                    format!(
-                        "op \"setShapeAdjust\": no child \"{id}\" in group \"{group_id}\", or it has no preset geometry."
-                    )
-                } else {
-                    format!(
-                        "op \"setShapeCustomGeometry\": no shape child \"{id}\" in group \"{group_id}\"."
-                    )
-                });
-            }
-            let mut result = record(op);
-            result.after = field(
-                op,
-                if name == "setShapeAdjust" {
-                    "adjust"
-                } else {
-                    "path"
-                },
-            )
-            .cloned()
-            .unwrap_or(IpcValue::Undefined);
-            return Ok(result);
-        }
-        if name == "groupElements" {
-            let SlideTarget::Slide(index) = resolve_slide(ctx, op, false)? else {
-                unreachable!()
-            };
-            let id = group_elements(ctx.opened, index, &ids(op))?.ok_or_else(|| "op \"groupElements\": the elements could not be grouped (check the ids exist and are groupable).".to_owned())?;
-            let mut result = record(op);
-            result.created = Some(vec![IpcValue::String(id)]);
-            return Ok(result);
-        }
-        if name == "ungroupElement" {
-            let (target, index) = resolve_element(ctx, op, false)?;
-            let id = ctx
-                .slide(&target)
-                .elements
-                .as_ref()
-                .expect("resolved element")[index]
-                .id()
-                .to_owned();
-            let SlideTarget::Slide(slide) = target else {
-                unreachable!()
-            };
-            if !ungroup_element(ctx.opened, slide, &id)? {
-                return Err(format!(
-                    "op \"ungroupElement\": group \"{id}\" could not be dissolved."
-                ));
-            }
-            let mut result = record(op);
-            result.before = object(vec![("group", IpcValue::String(id))]);
-            return Ok(result);
-        }
-        if name == "flipElements" {
-            let target = resolve_slide(ctx, op, false)?;
-            let requested = ids(op);
-            let group_id = if has_group(op) {
-                Some(group(ctx, op, &target)?)
-            } else {
-                None
-            };
-            let mut positions = Vec::new();
-            for raw in &requested {
-                if let Some(group_id) = &group_id {
-                    let child = child_id(ctx, &target, group_id, raw)?;
-                    if let Some((g, c)) = find_group_child(ctx.slide(&target), group_id, &child) {
-                        positions.push((g, Some(c)));
+            "setShapeAdjust" | "setShapeCustomGeometry" | "setShapeGeometry" if has_group(op) => {
+                let (target, group_id, id) = resolve_group_child(ctx, op)?;
+                match name {
+                    "setShapeAdjust" => {
+                        let values = adjust(op)?;
+                        let mut typed = jscompat::JsObject::new();
+                        for (key, value) in values.entries() { typed.set(key, jscompat::JsNum(*value)); }
+                        ensure_op!(
+                            set_group_child_shape_adjust_values(ctx.slide_mut(&target), &group_id, &id, &typed)?,
+                            "op \"setShapeAdjust\": no child \"{id}\" in group \"{group_id}\", or it has no preset geometry."
+                        );
+                        result.after = field_clone(op, "adjust");
                     }
-                } else {
-                    for (i, el) in ctx
-                        .slide(&target)
-                        .elements
-                        .as_ref()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                    {
-                        if matches_element_ref(el, raw)? {
-                            positions.push((i, None));
-                            break;
+                    "setShapeCustomGeometry" => {
+                        ensure_op!(
+                            set_group_child_shape_custom_geometry(ctx.slide_mut(&target), &group_id, &id, &custom_path(op)?)?,
+                            "op \"setShapeCustomGeometry\": no shape child \"{id}\" in group \"{group_id}\"."
+                        );
+                        result.after = field_clone(op, "path");
+                    }
+                    _ => {
+                        let prst = str_field(op, "prst").ok_or_else(|| "invalid geometry".to_owned())?;
+                        ensure_op!(
+                            set_group_child_shape_preset_geometry(ctx.slide_mut(&target), &group_id, &id, prst)?,
+                            "op \"setShapeGeometry\": no child \"{id}\" in group \"{group_id}\", or it has no preset geometry."
+                        );
+                        result.after = text(prst);
+                    }
+                }
+                return Ok(result);
+            }
+            "groupElements" => {
+                let index = resolve_slide_index(ctx, op)?;
+                let id = group_elements(ctx.opened, index, &ids(op))?
+                    .ok_or_else(|| "op \"groupElements\": the elements could not be grouped (check the ids exist and are groupable).".to_owned())?;
+                result.created = Some(vec![text(id)]);
+                return Ok(result);
+            }
+            "ungroupElement" => {
+                let (target, _, id) = resolve_element_id(ctx, op, false)?;
+                let SlideTarget::Slide(slide) = target else { unreachable!() };
+                ensure_op!(
+                    ungroup_element(ctx.opened, slide, &id)?,
+                    "op \"ungroupElement\": group \"{id}\" could not be dissolved."
+                );
+                result.before = ipc_obj! { "group" => text(id) };
+                return Ok(result);
+            }
+            "flipElements" => {
+                let target = resolve_slide(ctx, op, false)?;
+                let SlideTarget::Slide(slide_idx) = target else { unreachable!() };
+                let requested = ids(op);
+                let group_id = if has_group(op) { Some(resolve_group(op, &target, ctx.slide(&target))?) } else { None };
+                let mut positions = Vec::new();
+                for raw in &requested {
+                    if let Some(group_id) = &group_id {
+                        let child = resolve_group_child_id(ctx.slide(&target), group_id, raw)?;
+                        if let Some((g, c)) = find_group_child(ctx.slide(&target), group_id, &child) {
+                            positions.push((g, Some(c)));
+                        }
+                    } else {
+                        for (i, el) in slide_elements(ctx.slide(&target)).iter().enumerate() {
+                            if matches_element_ref(el, raw)? {
+                                positions.push((i, None));
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if positions.is_empty() {
-                let index = match target {
-                    SlideTarget::Slide(i) => i,
-                    SlideTarget::Part(_) => unreachable!(),
-                };
-                return Err(format!(
-                    "op \"flipElements\": none of [{}] are flippable on slide {index}.",
-                    requested.join(", ")
-                ));
-            }
-            let horizontal = field(op, "axis").and_then(string) == Some("h");
-            let slide = ctx.slide_mut(&target);
-            let mut moved = Vec::new();
-            for (i, child) in positions {
-                let el = &mut slide.elements.as_mut().expect("resolved elements")[i];
-                let el = if let Some(c) = child {
-                    let SlideElement::Group(g) = el else {
-                        unreachable!()
+                let not_flippable = || format!("op \"flipElements\": none of [{}] are flippable on slide {slide_idx}.", requested.join(", "));
+                if positions.is_empty() { return Err(not_flippable()); }
+                let horizontal = str_field(op, "axis") == Some("h");
+                let slide = ctx.slide_mut(&target);
+                let mut moved = Vec::new();
+                for (i, child) in positions {
+                    let el = &mut slide.elements.as_mut().expect("resolved elements")[i];
+                    let el = if let Some(c) = child {
+                        let SlideElement::Group(g) = el else { unreachable!() };
+                        &mut g.children.as_mut().expect("resolved group")[c]
+                    } else {
+                        el
                     };
-                    &mut g.children.as_mut().expect("resolved group")[c]
+                    if pptx_engine::with_element!(&*el, e => e.transform.as_ref().is_some()) {
+                        moved.push(el.id().to_owned());
+                        pptx_engine::with_element!(el, e => {
+                            if let Some(t) = e.transform.as_mut() {
+                                if horizontal { t.flip_h = !t.flip_h; } else { t.flip_v = !t.flip_v; }
+                            }
+                            e.dirty_transform.set(true);
+                        });
+                    }
+                }
+                if moved.is_empty() { return Err(not_flippable()); }
+                update_connectors_for_moved(slide, &moved);
+                result.after = ipc_obj! { "flipped" => IpcValue::Number(moved.len() as f64) };
+                return Ok(result);
+            }
+            "setTransform" if has_group(op) => {
+                let (target, group_id, id) = resolve_group_child(ctx, op)?;
+                let rotation = num_field(op, "rotDeg").unwrap_or(0.0);
+                let bounds = if present(field(op, "absBox")) {
+                    let abs = parse_emu_rect(op, "absBox", true)?;
+                    let slide = ctx.slide(&target);
+                    let (gi, _) = find_group_child(slide, &group_id, &id)
+                        .ok_or_else(|| format!("op \"setTransform\": no child \"{id}\" in group \"{group_id}\"."))?;
+                    let SlideElement::Group(g) = &slide_elements(slide)[gi] else { unreachable!() };
+                    let ext = g.transform.as_ref().ok_or_else(|| "group has no transform".to_owned())?.offset;
+                    let child = g.child_offset.as_ref();
+                    let (cx, cy) = (child.map_or(ext.x.0, |r| r.x.0), child.map_or(ext.y.0, |r| r.y.0));
+                    let sx = child.filter(|r| r.cx.0 != 0.0).map_or(1.0, |r| ext.cx.0 / r.cx.0);
+                    let sy = child.filter(|r| r.cy.0 != 0.0).map_or(1.0, |r| ext.cy.0 / r.cy.0);
+                    EmuRect {
+                        x: jscompat::JsNum(jscompat::math_round((abs.x.0 - ext.x.0) / sx) + cx),
+                        y: jscompat::JsNum(jscompat::math_round((abs.y.0 - ext.y.0) / sy) + cy),
+                        cx: jscompat::JsNum(jscompat::math_round(abs.cx.0 / sx)),
+                        cy: jscompat::JsNum(jscompat::math_round(abs.cy.0 / sy)),
+                    }
                 } else {
-                    el
+                    parse_emu_rect(op, "box", true)?
                 };
-                if pptx_engine::with_element!(&*el, e => e.transform.as_ref().is_some()) {
-                    moved.push(el.id().to_owned());
-                    pptx_engine::with_element!(el, e => {
-                        if let Some(t) = e.transform.as_mut() { if horizontal { t.flip_h = !t.flip_h; } else { t.flip_v = !t.flip_v; } }
-                        e.dirty_transform.set(true);
-                    });
+                if !edit_group_child_transform(ctx.slide_mut(&target), &group_id, &id, bounds, rotation)? {
+                    return Err(format!("op \"setTransform\": the child slice for \"{id}\" could not be located inside group \"{group_id}\"."));
                 }
+                result.after = with_rotation(bounds, "rotDeg", rotation);
+                return Ok(result);
             }
-            if moved.is_empty() {
-                let index = match target {
-                    SlideTarget::Slide(i) => i,
-                    SlideTarget::Part(_) => unreachable!(),
-                };
-                return Err(format!(
-                    "op \"flipElements\": none of [{}] are flippable on slide {index}.",
-                    requested.join(", ")
-                ));
-            }
-            update_connectors_for_moved(slide, &moved);
-            let mut result = record(op);
-            result.after = object(vec![("flipped", IpcValue::Number(moved.len() as f64))]);
-            return Ok(result);
+            _ => {}
         }
-        if name == "setShapeGeometry" && has_group(op) {
-            let target = resolve_slide(ctx, op, false)?;
-            let group_id = group(ctx, op, &target)?;
-            let raw_id = field(op, "target")
-                .and_then(|v| field(v, "el"))
-                .and_then(string)
-                .unwrap_or("");
-            let id = child_id(ctx, &target, &group_id, raw_id)?;
-            let prst = field(op, "prst")
-                .and_then(string)
-                .ok_or_else(|| "invalid geometry".to_owned())?;
-            if !set_group_child_shape_preset_geometry(ctx.slide_mut(&target), &group_id, &id, prst)?
-            {
-                return Err(format!(
-                    "op \"setShapeGeometry\": no child \"{id}\" in group \"{group_id}\", or it has no preset geometry."
-                ));
-            }
-            let mut result = record(op);
-            result.after = IpcValue::String(prst.to_owned());
-            return Ok(result);
-        }
-        if name == "setTransform" && has_group(op) {
-            let target = resolve_slide(ctx, op, false)?;
-            let group_id = group(ctx, op, &target)?;
-            let raw = field(op, "target")
-                .and_then(|v| field(v, "el"))
-                .and_then(string)
-                .unwrap_or("");
-            let id = child_id(ctx, &target, &group_id, raw)?;
-            let rotation = match field(op, "rotDeg") {
-                Some(IpcValue::Number(n)) => *n,
-                _ => 0.0,
-            };
-            let bounds = if field(op, "absBox").is_some_and(|v| !matches!(v, IpcValue::Undefined)) {
-                let abs = rect(op, "absBox")?;
-                let slide = ctx.slide(&target);
-                let (gi, _) = find_group_child(slide, &group_id, &id).ok_or_else(|| {
-                    format!("op \"setTransform\": no child \"{id}\" in group \"{group_id}\".")
-                })?;
-                let SlideElement::Group(g) = &slide.elements.as_ref().expect("resolved group")[gi]
-                else {
-                    unreachable!()
-                };
-                let ext = g
-                    .transform
-                    .as_ref()
-                    .ok_or_else(|| "group has no transform".to_owned())?
-                    .offset;
-                let child = g.child_offset.as_ref();
-                let cx = child.map_or(ext.x.0, |r| r.x.0);
-                let cy = child.map_or(ext.y.0, |r| r.y.0);
-                let sx = child
-                    .filter(|r| r.cx.0 != 0.0)
-                    .map_or(1.0, |r| ext.cx.0 / r.cx.0);
-                let sy = child
-                    .filter(|r| r.cy.0 != 0.0)
-                    .map_or(1.0, |r| ext.cy.0 / r.cy.0);
-                EmuRect {
-                    x: jscompat::JsNum(jscompat::math_round((abs.x.0 - ext.x.0) / sx) + cx),
-                    y: jscompat::JsNum(jscompat::math_round((abs.y.0 - ext.y.0) / sy) + cy),
-                    cx: jscompat::JsNum(jscompat::math_round(abs.cx.0 / sx)),
-                    cy: jscompat::JsNum(jscompat::math_round(abs.cy.0 / sy)),
-                }
-            } else {
-                rect(op, "box")?
-            };
-            if !edit_group_child_transform(
-                ctx.slide_mut(&target),
-                &group_id,
-                &id,
-                bounds,
-                rotation,
-            )? {
-                return Err(format!(
-                    "op \"setTransform\": the child slice for \"{id}\" could not be located inside group \"{group_id}\"."
-                ));
-            }
-            let mut result = record(op);
-            result.after = with_rotation(bounds, "rotDeg", rotation);
-            return Ok(result);
-        }
-        let (target, index) = resolve_element(ctx, op, name == "setTransform")?;
-        let el = &ctx
-            .slide(&target)
-            .elements
-            .as_ref()
-            .expect("resolved element")[index];
-        let id = el.id().to_owned();
-        let old_name = if name == "renameElement" {
-            pptx_engine::with_element!(el, e => (*e.name).clone())
-        } else {
-            None
-        };
-        let mut result = record(op);
+        let (target, index, id) = resolve_element_id(ctx, op, name == "setTransform")?;
+        let old_name = (name == "renameElement")
+            .then(|| pptx_engine::with_element!(&slide_elements(ctx.slide(&target))[index], e => (*e.name).clone()))
+            .flatten();
         let after = match name {
             "setEffects" => {
-                if !set_element_effects(ctx.slide_mut(&target), &id, &effects(op)?)? {
-                    return Err(format!(
-                        "op \"setEffects\": element \"{id}\" does not support effects."
-                    ));
-                }
-                field(op, "effects").cloned().unwrap_or(IpcValue::Undefined)
+                ensure_op!(set_element_effects(ctx.slide_mut(&target), &id, &effects(op)?)?, "op \"setEffects\": element \"{id}\" does not support effects.");
+                field_clone(op, "effects")
             }
             "setTextBodyProps" => {
-                if !set_element_text_body_props(ctx.slide_mut(&target), &id, &text_props(op)?) {
-                    return Err(format!(
-                        "op \"setTextBodyProps\": element \"{id}\" has no text body."
-                    ));
-                }
-                field(op, "props").cloned().unwrap_or(IpcValue::Undefined)
+                ensure_op!(set_element_text_body_props(ctx.slide_mut(&target), &id, &text_props(op)?), "op \"setTextBodyProps\": element \"{id}\" has no text body.");
+                field_clone(op, "props")
             }
             "setShapeAdjust" => {
-                if !set_shape_adjust_values(ctx.slide_mut(&target), &id, &adjust(op)?) {
-                    return Err(format!(
-                        "op \"setShapeAdjust\": element \"{id}\" has no preset geometry."
-                    ));
-                }
-                field(op, "adjust").cloned().unwrap_or(IpcValue::Undefined)
+                ensure_op!(set_shape_adjust_values(ctx.slide_mut(&target), &id, &adjust(op)?), "op \"setShapeAdjust\": element \"{id}\" has no preset geometry.");
+                field_clone(op, "adjust")
             }
             "setShapeCustomGeometry" => {
-                if !set_shape_custom_geometry(ctx.slide_mut(&target), &id, Some(&custom_path(op)?))?
-                {
-                    return Err(format!(
-                        "op \"setShapeCustomGeometry\": element \"{id}\" has no geometry."
-                    ));
-                }
-                field(op, "path").cloned().unwrap_or(IpcValue::Undefined)
+                ensure_op!(set_shape_custom_geometry(ctx.slide_mut(&target), &id, Some(&custom_path(op)?))?, "op \"setShapeCustomGeometry\": element \"{id}\" has no geometry.");
+                field_clone(op, "path")
             }
             "setConnectorEndpoints" => {
-                let (x1, y1) = point(op, "p1")?;
-                let (x2, y2) = point(op, "p2")?;
+                let ((x1, y1), (x2, y2)) = (point(op, "p1")?, point(op, "p2")?);
                 let patch = ConnectionPatch {
                     start: connection_end(ctx.slide(&target), op, "start")?,
                     end: connection_end(ctx.slide(&target), op, "end")?,
@@ -1095,11 +635,13 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 let el = &mut slide.elements.as_mut().expect("resolved element")[index];
                 let before = pptx_engine::with_element!(&*el, e => *e.transform)
                     .ok_or_else(|| "connector has no transform".to_owned())?;
-                result.before = rect_value(before.offset);
+                result.before = rect_ipc(before.offset);
                 pptx_engine::with_element!(el, e => {
                     if let Some(t) = e.transform.as_mut() {
-                        t.offset = EmuRect { x: jscompat::JsNum(x1.min(x2)), y: jscompat::JsNum(y1.min(y2)),
-                            cx: jscompat::JsNum((x2-x1).abs()), cy: jscompat::JsNum((y2-y1).abs()) };
+                        t.offset = EmuRect {
+                            x: jscompat::JsNum(x1.min(x2)), y: jscompat::JsNum(y1.min(y2)),
+                            cx: jscompat::JsNum((x2 - x1).abs()), cy: jscompat::JsNum((y2 - y1).abs()),
+                        };
                         t.rot = jscompat::JsNum(0.0);
                         t.flip_h = x1 > x2;
                         t.flip_v = y1 > y2;
@@ -1107,35 +649,18 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     e.dirty_transform.set(true);
                 });
                 set_element_connection(slide, &id, &patch);
-                object(vec![
-                    (
-                        "p1",
-                        field(op, "p1").cloned().unwrap_or(IpcValue::Undefined),
-                    ),
-                    (
-                        "p2",
-                        field(op, "p2").cloned().unwrap_or(IpcValue::Undefined),
-                    ),
-                ])
+                ipc_obj! { "p1" => field_clone(op, "p1"), "p2" => field_clone(op, "p2") }
             }
             "setTransform" => {
-                let bounds = rect(op, "box")?;
-                let rotation = match field(op, "rotDeg") {
-                    Some(IpcValue::Number(n)) => *n,
-                    _ => 0.0,
-                };
+                let bounds = parse_emu_rect(op, "box", true)?;
+                let rotation = num_field(op, "rotDeg").unwrap_or(0.0);
                 let slide = ctx.slide_mut(&target);
-                let before_transform = pptx_engine::with_element!(&slide.elements.as_ref().expect("resolved element")[index], e => *e.transform)
+                let before_transform = pptx_engine::with_element!(&slide_elements(slide)[index], e => *e.transform)
                     .ok_or_else(|| "element has no transform".to_owned())?;
-                result.before =
-                    with_rotation(before_transform.offset, "rot", before_transform.rot.0);
-                let is_table = slide.elements.as_ref().expect("resolved element")[index]
-                    .element_type()
-                    == Some(ElementType::Table)
-                    && matches!(field(op, "resizeTableGrid"), Some(IpcValue::Bool(true)));
-                if is_table {
-                    resize_table(slide, &id, bounds.cx.0, bounds.cy.0);
-                }
+                result.before = with_rotation(before_transform.offset, "rot", before_transform.rot.0);
+                let is_table = slide_elements(slide)[index].element_type() == Some(ElementType::Table)
+                    && is_true(op, "resizeTableGrid");
+                if is_table { resize_table(slide, &id, bounds.cx.0, bounds.cy.0); }
                 let el = &mut slide.elements.as_mut().expect("resolved element")[index];
                 pptx_engine::with_element!(el, e => {
                     if let Some(t) = e.transform.as_mut() {
@@ -1150,16 +675,9 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
             }
             "setPictureSrcRect" => {
                 let src = crop(op)?;
-                let box_value =
-                    if field(op, "box").is_some_and(|v| !matches!(v, IpcValue::Undefined)) {
-                        Some(rect(op, "box")?)
-                    } else {
-                        None
-                    };
+                let box_value = present(field(op, "box")).then(|| parse_emu_rect(op, "box", true)).transpose()?;
                 if !edit_picture_src_rect(ctx.slide_mut(&target), &id, src) {
-                    return Err(format!(
-                        "op \"setPictureSrcRect\": element \"{id}\" is not a croppable picture."
-                    ));
+                    return Err(format!("op \"setPictureSrcRect\": element \"{id}\" is not a croppable picture."));
                 }
                 if let Some(bounds) = box_value {
                     let slide = ctx.slide_mut(&target);
@@ -1170,103 +688,94 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     });
                     update_connectors_for_moved(slide, std::slice::from_ref(&id));
                 }
-                field(op, "srcRect").cloned().unwrap_or(IpcValue::Undefined)
+                field_clone(op, "srcRect")
             }
             "setRedaction" => {
-                let label = field(op, "label").and_then(string);
-                if !set_element_redaction(ctx.slide_mut(&target), &id, label)? {
-                    return Err(format!(
-                        "op \"setRedaction\": element \"{id}\" is not a picture, or it already has that state. Text is withheld through the text-editing surface, which marks runs rather than the element."
-                    ));
-                }
-                label.map_or(IpcValue::Null, |s| IpcValue::String(s.to_owned()))
+                let label = str_field(op, "label");
+                ensure_op!(
+                    set_element_redaction(ctx.slide_mut(&target), &id, label)?,
+                    "op \"setRedaction\": element \"{id}\" is not a picture, or it already has that state. Text is withheld through the text-editing surface, which marks runs rather than the element."
+                );
+                label.map_or(IpcValue::Null, text)
             }
             "setPictureOpacity" => {
-                let Some(IpcValue::Number(n)) = field(op, "opacity") else {
-                    return Err("invalid opacity".into());
-                };
-                if !set_picture_opacity(ctx.slide_mut(&target), &id, *n) {
-                    return Err(format!(
-                        "op \"setPictureOpacity\": element \"{id}\" is not a picture."
-                    ));
-                }
-                IpcValue::Number(*n)
+                let n = num_field(op, "opacity").ok_or_else(|| "invalid opacity".to_owned())?;
+                ensure_op!(set_picture_opacity(ctx.slide_mut(&target), &id, n), "op \"setPictureOpacity\": element \"{id}\" is not a picture.");
+                IpcValue::Number(n)
             }
             "reorderElement" => {
                 let dir = direction(op).ok_or_else(|| "invalid direction".to_owned())?;
-                if !reorder_element(ctx.slide_mut(&target), &id, dir) {
-                    return Err(format!(
-                        "op \"reorderElement\": element \"{id}\" is already at that extreme."
-                    ));
-                }
-                field(op, "dir").cloned().unwrap_or(IpcValue::Undefined)
+                ensure_op!(reorder_element(ctx.slide_mut(&target), &id, dir), "op \"reorderElement\": element \"{id}\" is already at that extreme.");
+                field_clone(op, "dir")
             }
             "setShapeGeometry" => {
-                let prst = field(op, "prst")
-                    .and_then(string)
-                    .ok_or_else(|| "invalid geometry".to_owned())?;
-                if !set_shape_preset_geometry(ctx.slide_mut(&target), &id, prst) {
-                    return Err(format!(
-                        "op \"setShapeGeometry\": element \"{id}\" has no preset geometry."
-                    ));
-                }
-                IpcValue::String(prst.to_owned())
+                let prst = str_field(op, "prst").ok_or_else(|| "invalid geometry".to_owned())?;
+                ensure_op!(set_shape_preset_geometry(ctx.slide_mut(&target), &id, prst), "op \"setShapeGeometry\": element \"{id}\" has no preset geometry.");
+                text(prst)
             }
             "setTextAnchor" => {
-                let value = anchor(op).ok_or_else(|| "invalid anchor".to_owned())?;
-                if !set_element_text_anchor(ctx.slide_mut(&target), &id, value) {
-                    return Err(format!(
-                        "op \"setTextAnchor\": element \"{id}\" has no text body."
-                    ));
-                }
-                field(op, "anchor").cloned().unwrap_or(IpcValue::Undefined)
+                let value = parse_text_anchor(op).ok_or_else(|| "invalid anchor".to_owned())?;
+                ensure_op!(set_element_text_anchor(ctx.slide_mut(&target), &id, value), "op \"setTextAnchor\": element \"{id}\" has no text body.");
+                field_clone(op, "anchor")
             }
             "setElementHidden" => {
-                let hidden = matches!(field(op, "hidden"), Some(IpcValue::Bool(true)));
-                if !set_element_hidden(ctx.slide_mut(&target), &id, hidden)? {
-                    return Err(format!(
-                        "op \"setElementHidden\": element \"{id}\" has no shape properties."
-                    ));
-                }
-                if let SlideTarget::Slide(i) = target {
-                    materialize_slide(ctx.opened, i)?;
-                }
-                object(vec![("hidden", IpcValue::Bool(hidden))])
+                let hidden = is_true(op, "hidden");
+                ensure_op!(set_element_hidden(ctx.slide_mut(&target), &id, hidden)?, "op \"setElementHidden\": element \"{id}\" has no shape properties.");
+                if let SlideTarget::Slide(i) = target { materialize_slide(ctx.opened, i)?; }
+                ipc_obj! { "hidden" => IpcValue::Bool(hidden) }
             }
             "renameElement" => {
-                let value = field(op, "name")
-                    .and_then(string)
-                    .ok_or_else(|| "invalid name".to_owned())?;
-                if !set_element_name(ctx.slide_mut(&target), &id, value)? {
-                    return Err(format!(
-                        "op \"renameElement\": element \"{id}\" has no shape properties."
-                    ));
-                }
-                result.before = object(vec![(
-                    "name",
-                    old_name.map_or(IpcValue::Undefined, IpcValue::String),
-                )]);
-                object(vec![("name", IpcValue::String(value.to_owned()))])
+                let value = str_field(op, "name").ok_or_else(|| "invalid name".to_owned())?;
+                ensure_op!(set_element_name(ctx.slide_mut(&target), &id, value)?, "op \"renameElement\": element \"{id}\" has no shape properties.");
+                result.before = ipc_obj! { "name" => old_name.map_or(IpcValue::Undefined, IpcValue::String) };
+                ipc_obj! { "name" => text(value) }
             }
             _ => unreachable!(),
         };
         result.after = after;
         Ok(result)
-    })())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_ipc_d1::slides::engine::{TxnRequest, TxnResult};
+    use std::collections::HashMap;
+
+    fn target(id: &str) -> IpcValue {
+        ipc_obj! { "slide" => IpcValue::Number(0.0), "el" => text(id) }
+    }
+    fn run(opened: &mut pptx_engine::deck::OpenedPptx, ops: Vec<IpcValue>) -> TxnResult {
+        super::super::run_txn(opened, &mut HashMap::new(), &TxnRequest::atomic(ops))
+    }
+    fn add_box(x: f64, cx: f64, label: &str) -> IpcValue {
+        ipc_obj! {
+            "op" => text("addElement"),
+            "target" => ipc_obj! { "slide" => IpcValue::Number(0.0) },
+            "kind" => text("textbox"),
+            "offset" => ipc_obj! { "x" => IpcValue::Number(x), "y" => IpcValue::Number(0.0), "cx" => IpcValue::Number(cx), "cy" => IpcValue::Number(1000000.0) },
+            "paragraphs" => IpcValue::Array(vec![ipc_obj! { "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text(label) }]) }]),
+        }
+    }
+    fn created_id(result: TxnResult) -> String {
+        assert!(result.applied, "{:?}", result.failures);
+        let IpcValue::String(id) = result.records.unwrap()[0].created.as_ref().unwrap()[0].clone()
+        else {
+            panic!("expected element id");
+        };
+        id
+    }
+    fn fixture() -> (pptx_engine::deck::OpenedPptx, String) {
+        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
+        let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        let id = created_id(run(&mut opened, vec![add_box(0.0, 2000000.0, "Test")]));
+        (opened, id)
+    }
 
     #[test]
     fn crop_rejects_nonfinite_and_overlapping_edges() {
-        let make = |l, r| {
-            object(vec![(
-                "srcRect",
-                object(vec![("l", IpcValue::Number(l)), ("r", IpcValue::Number(r))]),
-            )])
-        };
+        let make = |l, r| ipc_obj! { "srcRect" => ipc_obj! { "l" => IpcValue::Number(l), "r" => IpcValue::Number(r) } };
         assert!(crop(&make(f64::NAN, 0.0)).unwrap_err().contains("finite"));
         assert!(crop(&make(0.5, 0.5)).unwrap_err().contains("visible strip"));
         assert_eq!(crop(&make(0.25, 0.5)).unwrap().unwrap().l.0, 0.25);
@@ -1275,109 +784,40 @@ mod tests {
     #[test]
     fn geometry_rejects_nonfinite_and_negative_dimensions() {
         let make = |x, cx| {
-            object(vec![
-                ("op", IpcValue::String("setTransform".into())),
-                (
-                    "box",
-                    object(vec![
-                        ("x", IpcValue::Number(x)),
-                        ("y", IpcValue::Number(0.0)),
-                        ("cx", IpcValue::Number(cx)),
-                        ("cy", IpcValue::Number(5.0)),
-                    ]),
-                ),
-            ])
+            ipc_obj! {
+                "op" => text("setTransform"),
+                "box" => ipc_obj! { "x" => IpcValue::Number(x), "y" => IpcValue::Number(0.0), "cx" => IpcValue::Number(cx), "cy" => IpcValue::Number(5.0) },
+            }
         };
         assert!(
-            rect(&make(f64::INFINITY, 1.0), "box")
+            parse_emu_rect(&make(f64::INFINITY, 1.0), "box", true)
                 .unwrap_err()
                 .contains("finite")
         );
-        assert!(rect(&make(0.0, -1.0), "box").unwrap_err().contains(">= 0"));
-        assert_eq!(rect(&make(-1.5, 2.5), "box").unwrap().x.0, -1.0);
-    }
-
-    fn text(s: &str) -> IpcValue {
-        IpcValue::String(s.into())
-    }
-    fn target(id: &str) -> IpcValue {
-        object(vec![("slide", IpcValue::Number(0.0)), ("el", text(id))])
-    }
-    fn fixture() -> (pptx_engine::deck::OpenedPptx, String) {
-        use shell_ipc_d1::slides::engine::TxnRequest;
-        use std::collections::HashMap;
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        let add = object(vec![
-            ("op", text("addElement")),
-            ("target", object(vec![("slide", IpcValue::Number(0.0))])),
-            ("kind", text("textbox")),
-            (
-                "offset",
-                object(vec![
-                    ("x", IpcValue::Number(0.0)),
-                    ("y", IpcValue::Number(0.0)),
-                    ("cx", IpcValue::Number(2000000.0)),
-                    ("cy", IpcValue::Number(1000000.0)),
-                ]),
-            ),
-            (
-                "paragraphs",
-                IpcValue::Array(vec![object(vec![(
-                    "runs",
-                    IpcValue::Array(vec![object(vec![("text", text("Test"))])]),
-                )])]),
-            ),
-        ]);
-        let result = super::super::run_txn(
-            &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![add]),
+        assert!(
+            parse_emu_rect(&make(0.0, -1.0), "box", true)
+                .unwrap_err()
+                .contains(">= 0")
         );
-        assert!(result.applied, "{:?}", result.failures);
-        let IpcValue::String(id) = result.records.unwrap()[0].created.as_ref().unwrap()[0].clone()
-        else {
-            panic!("expected element id")
-        };
-        (opened, id)
+        assert_eq!(
+            parse_emu_rect(&make(-1.5, 2.5), "box", true).unwrap().x.0,
+            -1.0
+        );
     }
 
     #[test]
     fn edits_transform_and_effect_and_records_result() {
-        use shell_ipc_d1::slides::engine::TxnRequest;
-        use std::collections::HashMap;
         let (mut opened, id) = fixture();
-        let bounds = object(vec![
-            ("x", IpcValue::Number(20.0)),
-            ("y", IpcValue::Number(30.0)),
-            ("cx", IpcValue::Number(500000.0)),
-            ("cy", IpcValue::Number(600000.0)),
-        ]);
-        let transform = object(vec![
-            ("op", text("setTransform")),
-            ("target", target(&id)),
-            ("box", bounds.clone()),
-            ("rotDeg", IpcValue::Number(10.0)),
-        ]);
-        let effect = object(vec![
-            ("op", text("setEffects")),
-            ("target", target(&id)),
-            (
-                "effects",
-                object(vec![(
-                    "glow",
-                    object(vec![
-                        ("color", text("#FF0000")),
-                        ("radius", IpcValue::Number(1000.0)),
-                    ]),
-                )]),
-            ),
-        ]);
-        let result = super::super::run_txn(
-            &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![transform, effect]),
-        );
+        let transform = ipc_obj! {
+            "op" => text("setTransform"), "target" => target(&id),
+            "box" => ipc_obj! { "x" => IpcValue::Number(20.0), "y" => IpcValue::Number(30.0), "cx" => IpcValue::Number(500000.0), "cy" => IpcValue::Number(600000.0) },
+            "rotDeg" => IpcValue::Number(10.0),
+        };
+        let effect = ipc_obj! {
+            "op" => text("setEffects"), "target" => target(&id),
+            "effects" => ipc_obj! { "glow" => ipc_obj! { "color" => text("#FF0000"), "radius" => IpcValue::Number(1000.0) } },
+        };
+        let result = run(&mut opened, vec![transform, effect]);
         assert!(result.applied, "{:?}", result.failures);
         let records = result.records.unwrap();
         assert_eq!(field(&records[0].after, "x"), Some(&IpcValue::Number(20.0)));
@@ -1385,10 +825,7 @@ mod tests {
             field(&records[0].after, "rotDeg"),
             Some(&IpcValue::Number(10.0))
         );
-        let el = opened.deck.slides[0]
-            .elements
-            .as_ref()
-            .unwrap()
+        let el = slide_elements(&opened.deck.slides[0])
             .iter()
             .find(|e| e.id() == id)
             .unwrap();
@@ -1401,38 +838,14 @@ mod tests {
 
     #[test]
     fn missing_element_group_and_bad_color_are_rejected() {
-        use shell_ipc_d1::slides::engine::TxnRequest;
-        use std::collections::HashMap;
         let (mut opened, id) = fixture();
-        let effects_op = object(vec![
-            ("op", text("setEffects")),
-            ("target", target(&id)),
-            (
-                "effects",
-                object(vec![(
-                    "glow",
-                    object(vec![
-                        ("color", text("#BAD")),
-                        ("radius", IpcValue::Number(1.0)),
-                    ]),
-                )]),
-            ),
-        ]);
-        let missing = object(vec![
-            ("op", text("renameElement")),
-            ("target", target("no-such-element")),
-            ("name", text("x")),
-        ]);
-        let group = object(vec![
-            ("op", text("setShapeGeometry")),
-            ("target", target(&id)),
-            ("group", text("missing-group")),
-            ("prst", text("rect")),
-        ]);
-        let result = super::super::run_txn(
+        let result = run(
             &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![effects_op, missing, group]),
+            vec![
+                ipc_obj! { "op" => text("setEffects"), "target" => target(&id), "effects" => ipc_obj! { "glow" => ipc_obj! { "color" => text("#BAD"), "radius" => IpcValue::Number(1.0) } } },
+                ipc_obj! { "op" => text("renameElement"), "target" => target("no-such-element"), "name" => text("x") },
+                ipc_obj! { "op" => text("setShapeGeometry"), "target" => target(&id), "group" => text("missing-group"), "prst" => text("rect") },
+            ],
         );
         assert!(!result.applied);
         let failures = result.failures.unwrap();
@@ -1444,103 +857,50 @@ mod tests {
 
     #[test]
     fn group_child_transform_is_applied_and_recorded() {
-        use shell_ipc_d1::slides::engine::TxnRequest;
-        use std::collections::HashMap;
         let (mut opened, first) = fixture();
-        let add = object(vec![
-            ("op", text("addElement")),
-            ("target", object(vec![("slide", IpcValue::Number(0.0))])),
-            ("kind", text("textbox")),
-            (
-                "offset",
-                object(vec![
-                    ("x", IpcValue::Number(3000000.0)),
-                    ("y", IpcValue::Number(0.0)),
-                    ("cx", IpcValue::Number(1000000.0)),
-                    ("cy", IpcValue::Number(1000000.0)),
-                ]),
-            ),
-            (
-                "paragraphs",
-                IpcValue::Array(vec![object(vec![(
-                    "runs",
-                    IpcValue::Array(vec![object(vec![("text", text("Second"))])]),
-                )])]),
-            ),
-        ]);
-        let added = super::super::run_txn(
+        let second = created_id(run(
             &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![add]),
-        );
-        assert!(added.applied, "{:?}", added.failures);
-        let IpcValue::String(second) =
-            added.records.unwrap()[0].created.as_ref().unwrap()[0].clone()
-        else {
-            panic!("expected element id")
-        };
-        let group = object(vec![
-            ("op", text("groupElements")),
-            ("target", object(vec![("slide", IpcValue::Number(0.0))])),
-            ("els", IpcValue::Array(vec![text(&first), text(&second)])),
-        ]);
-        let grouped = super::super::run_txn(
+            vec![add_box(3000000.0, 1000000.0, "Second")],
+        ));
+        let group_id = created_id(run(
             &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![group]),
-        );
-        assert!(grouped.applied, "{:?}", grouped.failures);
-        let IpcValue::String(group_id) =
-            grouped.records.unwrap()[0].created.as_ref().unwrap()[0].clone()
-        else {
-            panic!("expected group id")
-        };
-        let group = opened.deck.slides[0]
-            .elements
-            .as_ref()
-            .unwrap()
+            vec![ipc_obj! {
+                "op" => text("groupElements"),
+                "target" => ipc_obj! { "slide" => IpcValue::Number(0.0) },
+                "els" => IpcValue::Array(vec![text(&first), text(&second)]),
+            }],
+        ));
+        let SlideElement::Group(group) = slide_elements(&opened.deck.slides[0])
             .iter()
             .find(|e| e.id() == group_id)
-            .unwrap();
-        let SlideElement::Group(group) = group else {
-            panic!("expected group")
+            .unwrap()
+        else {
+            panic!("expected group");
         };
         let child_id = group.children.as_ref().unwrap()[0].id().to_owned();
-        let bounds = object(vec![
-            ("x", IpcValue::Number(123.0)),
-            ("y", IpcValue::Number(456.0)),
-            ("cx", IpcValue::Number(10000.0)),
-            ("cy", IpcValue::Number(20000.0)),
-        ]);
-        let op = object(vec![
-            ("op", text("setTransform")),
-            ("target", target(&child_id)),
-            ("group", text(&group_id)),
-            ("box", bounds),
-            ("rotDeg", IpcValue::Number(5.0)),
-        ]);
-        let changed = super::super::run_txn(
+        let changed = run(
             &mut opened,
-            &mut HashMap::new(),
-            &TxnRequest::atomic(vec![op]),
+            vec![ipc_obj! {
+                "op" => text("setTransform"), "target" => target(&child_id), "group" => text(&group_id),
+                "box" => ipc_obj! { "x" => IpcValue::Number(123.0), "y" => IpcValue::Number(456.0), "cx" => IpcValue::Number(10000.0), "cy" => IpcValue::Number(20000.0) },
+                "rotDeg" => IpcValue::Number(5.0),
+            }],
         );
         assert!(changed.applied, "{:?}", changed.failures);
         assert_eq!(
             field(&changed.records.unwrap()[0].after, "x"),
             Some(&IpcValue::Number(123.0))
         );
-        let group = opened.deck.slides[0]
-            .elements
-            .as_ref()
-            .unwrap()
+        let SlideElement::Group(group) = slide_elements(&opened.deck.slides[0])
             .iter()
             .find(|e| e.id() == group_id)
-            .unwrap();
-        let SlideElement::Group(group) = group else {
-            panic!("expected group")
+            .unwrap()
+        else {
+            panic!("expected group");
         };
-        let child = &group.children.as_ref().unwrap()[0];
-        let transform = pptx_engine::with_element!(child, e => *e.transform).unwrap();
+        let transform =
+            pptx_engine::with_element!(&group.children.as_ref().unwrap()[0], e => *e.transform)
+                .unwrap();
         assert_eq!(transform.offset.x.0, 123.0);
         assert_eq!(transform.rot.0, 300000.0);
     }

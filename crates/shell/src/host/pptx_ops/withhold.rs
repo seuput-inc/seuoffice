@@ -4,7 +4,9 @@ use pptx_engine::redaction_xml::has_redact_ext_in;
 use pptx_engine::types::{SlideElement, TextBody};
 use shell_contract::IpcValue;
 
-use super::registry::{OpContext, field, op_name, resolve_slide, string};
+use super::registry::{
+    OpContext, field, nonempty_str, op_name, resolve_slide, slide_elements, str_field,
+};
 
 fn text_label(body: &TextBody) -> Option<&str> {
     body.paragraphs
@@ -64,37 +66,25 @@ pub(super) fn guard(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String
     let mut label = None;
     let mut what = String::new();
     if content {
-        if let Some(id) = field(op, "target")
-            .and_then(|t| field(t, "el"))
-            .and_then(string)
-        {
-            let elements = if let Some(group) = field(op, "group")
-                .and_then(string)
-                .filter(|s| !s.is_empty())
-            {
-                let mut found = None;
-                for element in slide.elements.as_ref().into_iter().flatten() {
+        if let Some(id) = field(op, "target").and_then(|t| str_field(t, "el")) {
+            if let Some(group) = nonempty_str(op, "group") {
+                for element in slide_elements(slide) {
                     if let SlideElement::Group(g) = element
                         && matches_element_ref(element, group)?
                     {
-                        for child in g.children.as_ref().into_iter().flatten() {
+                        for child in g.children.as_deref().unwrap_or(&[]) {
                             if matches_element_ref(child, id)?
                                 || group_child_durable_id(element, child)?.as_deref() == Some(id)
                             {
-                                found = element_label(child);
+                                label = element_label(child);
                                 break;
                             }
                         }
                         break;
                     }
                 }
-                label = found;
-                None
             } else {
-                slide.elements.as_ref()
-            };
-            if let Some(elements) = elements {
-                for element in elements {
+                for element in slide_elements(slide) {
                     if matches_element_ref(element, id)? {
                         label = element_label(element);
                         break;
@@ -104,12 +94,7 @@ pub(super) fn guard(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String
         }
         what = format!("{name} edit");
     } else if name == "deleteSlide" {
-        label = slide
-            .elements
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .find_map(element_label);
+        label = slide_elements(slide).iter().find_map(element_label);
         what = "page delete".to_owned();
     }
     if let Some(label) = label {

@@ -1,42 +1,25 @@
 use jscompat::JsNum;
 use pptx_engine::deck::ParagraphFormatPatch;
 use pptx_engine::generate::tag_hangul_run;
-use pptx_engine::types::{PPrExplicit, Paragraph, TextAlign, TextRun};
+use pptx_engine::types::{PPrExplicit, Paragraph, TextRun};
 use shell_contract::IpcValue;
 
-use super::registry::{field, string};
+use super::registry::{
+    array_field, bool_field, field, nonempty_str, nonneg_int, nonnull, num, num_field,
+    parse_text_align, present, str_field, string,
+};
 
-fn number(v: Option<&IpcValue>) -> Option<f64> {
-    match v {
-        Some(IpcValue::Number(n)) => Some(*n),
-        _ => None,
-    }
-}
-fn boolean(v: Option<&IpcValue>) -> Option<bool> {
-    match v {
-        Some(IpcValue::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-fn present(v: Option<&IpcValue>) -> bool {
-    !matches!(v, None | Some(IpcValue::Undefined))
-}
-fn index(v: Option<&IpcValue>) -> Option<usize> {
-    let n = number(v)?;
-    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < usize::MAX as f64).then_some(n as usize)
-}
 fn runs(p: &IpcValue) -> &[IpcValue] {
-    match field(p, "runs") {
-        Some(IpcValue::Array(runs)) => runs,
-        _ => &[],
-    }
+    array_field(p, "runs").unwrap_or(&[])
 }
+
 fn template<'a>(old: &'a [Paragraph], p: &IpcValue, pos: usize) -> Option<&'a Paragraph> {
-    if present(field(p, "srcPara")) && !matches!(field(p, "srcPara"), Some(IpcValue::Null)) {
-        return index(field(p, "srcPara")).and_then(|i| old.get(i));
+    if nonnull(field(p, "srcPara")) {
+        return nonneg_int(field(p, "srcPara")).and_then(|i| old.get(i));
     }
     old.get(pos).or_else(|| old.last())
 }
+
 fn hex6(s: Option<&str>) -> Option<String> {
     s.map(|s| {
         s.strip_prefix('#')
@@ -47,6 +30,7 @@ fn hex6(s: Option<&str>) -> Option<String> {
             .to_uppercase()
     })
 }
+
 fn font_key(s: Option<&str>) -> Option<String> {
     s.filter(|s| !s.is_empty()).map(|s| match s {
         "微软雅黑" => "microsoft yahei".into(),
@@ -59,6 +43,7 @@ fn font_key(s: Option<&str>) -> Option<String> {
         _ => s.to_lowercase(),
     })
 }
+
 fn source_run<'a>(
     para: Option<&'a Paragraph>,
     p: &IpcValue,
@@ -66,44 +51,47 @@ fn source_run<'a>(
     ri: usize,
 ) -> Option<&'a TextRun> {
     let old = para?.runs.as_ref()?;
-    if present(field(r, "srcRun")) && !matches!(field(r, "srcRun"), Some(IpcValue::Null)) {
-        return index(field(r, "srcRun")).and_then(|i| old.get(i));
+    if nonnull(field(r, "srcRun")) {
+        return nonneg_int(field(r, "srcRun")).and_then(|i| old.get(i));
     }
     if runs(p).len() == 1 && old.len() > 1 {
-        let mut dominant: Option<&TextRun> = None;
-        for run in old.iter().filter(|r| {
-            r.field.is_none()
-                && r.hyperlink.is_none()
-                && r.hyperlink_r_id.is_none()
-                && r.hyperlink_action.is_none()
-        }) {
-            let len = run.text.as_deref().unwrap_or("").encode_utf16().count();
-            if dominant
-                .is_none_or(|best| len > best.text.as_deref().unwrap_or("").encode_utf16().count())
-            {
-                dominant = Some(run);
-            }
-        }
+        let dominant = old
+            .iter()
+            .filter(|r| {
+                r.field.is_none()
+                    && r.hyperlink.is_none()
+                    && r.hyperlink_r_id.is_none()
+                    && r.hyperlink_action.is_none()
+            })
+            .fold(None::<&TextRun>, |best, run| {
+                let len = run.text.as_deref().unwrap_or("").encode_utf16().count();
+                if best.is_none_or(|b| len > b.text.as_deref().unwrap_or("").encode_utf16().count())
+                {
+                    Some(run)
+                } else {
+                    best
+                }
+            });
         if dominant.is_some() {
             return dominant;
         }
     }
     old.get(ri).or_else(|| old.first())
 }
+
 fn link_value(link: &IpcValue) -> Option<String> {
-    match field(link, "kind").and_then(string)? {
-        "url" => field(link, "url").and_then(string).map(str::to_owned),
-        "slide" => number(field(link, "slideIndex"))
+    match str_field(link, "kind")? {
+        "url" => str_field(link, "url").map(str::to_owned),
+        "slide" => num_field(link, "slideIndex")
             .map(|n| format!("slide:{}", jscompat::number_to_string(n))),
-        "action" => field(link, "action")
-            .and_then(string)
-            .map(|s| format!("action:{s}")),
+        "action" => str_field(link, "action").map(|s| format!("action:{s}")),
         _ => None,
     }
 }
+
 fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
     let mut out = old.cloned().unwrap_or_default();
-    let text = field(edit, "text").and_then(string).unwrap_or("");
+    let text = str_field(edit, "text").unwrap_or("");
     let changed_text = old.and_then(|r| r.text.as_deref()) != Some(text);
     out.text.set(text.to_owned());
     for (key, dst) in [
@@ -112,37 +100,29 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
         ("underline", &mut out.underline),
         ("strike", &mut out.strike),
     ] {
-        if let Some(v) = boolean(field(edit, key)) {
+        if let Some(v) = bool_field(edit, key) {
             dst.set(v);
         }
     }
-    if let Some(v) = number(field(edit, "fontSize")) {
+    if let Some(v) = num_field(edit, "fontSize") {
         out.font_size.set(JsNum(v));
     }
-    if let Some(v) = field(edit, "fontFamily").and_then(string) {
+    if let Some(v) = str_field(edit, "fontFamily") {
         out.font_family.set(v.to_owned());
     }
-    if let Some(v) = field(edit, "color").and_then(string) {
+    if let Some(v) = str_field(edit, "color") {
         out.color.set(v.to_owned());
     }
     if present(field(edit, "redact")) {
-        match field(edit, "redact")
-            .and_then(string)
-            .filter(|s| !s.is_empty())
-        {
+        match nonempty_str(edit, "redact") {
             Some(v) => out.redact.set(v.to_owned()),
             None => out.redact.delete(),
         }
     }
-    if let Some(v) = number(field(edit, "baseline")) {
+    if let Some(v) = num_field(edit, "baseline") {
         let previous = old.and_then(|r| r.baseline.as_ref()).map_or(0.0, |n| n.0);
-        if (if v == 0.0 { 0.0 } else { v.signum() })
-            != (if previous == 0.0 {
-                0.0
-            } else {
-                previous.signum()
-            })
-        {
+        let sign = |x: f64| if x == 0.0 { 0.0 } else { x.signum() };
+        if sign(v) != sign(previous) {
             if v == 0.0 {
                 out.baseline.delete();
             } else {
@@ -156,14 +136,14 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
     if changed_text {
         out.raw_xml.delete();
     }
-    if let Some(c) = field(edit, "color").and_then(string)
+    if let Some(c) = str_field(edit, "color")
         && hex6(Some(c)) != hex6(old.and_then(|r| r.color.as_deref()))
     {
         out.color_follows_theme.delete();
         out.color_inherited.delete();
         out.color_node_xml.delete();
     }
-    if let Some(f) = field(edit, "fontFamily").and_then(string)
+    if let Some(f) = str_field(edit, "fontFamily")
         && font_key(Some(f)) != font_key(old.and_then(|r| r.font_family.as_deref()))
     {
         out.latin_font.delete();
@@ -173,7 +153,7 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
     if out.underline.as_ref() == Some(&false) {
         out.underline_style.delete();
     }
-    let underline = boolean(field(edit, "underline"));
+    let underline = bool_field(edit, "underline");
     if underline.is_some() && underline != old.and_then(|r| *r.underline) {
         out.underline_implicit.delete();
     }
@@ -193,7 +173,7 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
             out.underline_explicit_none.set(true);
         }
     }
-    if let Some(v) = boolean(field(edit, "strike"))
+    if let Some(v) = bool_field(edit, "strike")
         && v != old.and_then(|r| *r.strike).unwrap_or(false)
     {
         if v {
@@ -221,17 +201,17 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
             out.hyperlink_tooltip.delete();
         }
     }
-    if let Some(v) = number(field(edit, "fontSize"))
+    if let Some(v) = num_field(edit, "fontSize")
         && Some(v) != old.and_then(|r| r.font_size.as_ref()).map(|n| n.0)
     {
         out.font_size_implicit.delete();
     }
-    if let Some(v) = boolean(field(edit, "bold"))
+    if let Some(v) = bool_field(edit, "bold")
         && v != old.and_then(|r| *r.bold).unwrap_or(false)
     {
         out.bold_implicit.delete();
     }
-    if let Some(v) = boolean(field(edit, "italic"))
+    if let Some(v) = bool_field(edit, "italic")
         && v != old.and_then(|r| *r.italic).unwrap_or(false)
     {
         out.italic_implicit.delete();
@@ -240,16 +220,15 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
     if present(highlight)
         && hex6(highlight.and_then(string)) != hex6(old.and_then(|r| r.highlight.as_deref()))
     {
-        if let Some(v) = highlight.and_then(string).filter(|s| !s.is_empty()) {
-            out.highlight.set(v.to_owned());
-        } else {
-            out.highlight.delete();
+        match highlight.and_then(string).filter(|s| !s.is_empty()) {
+            Some(v) => out.highlight.set(v.to_owned()),
+            None => out.highlight.delete(),
         }
         out.highlight_edited.set(true);
     }
     let spacing = field(edit, "letterSpacing");
     if present(spacing) {
-        let n = number(spacing).unwrap_or(0.0);
+        let n = num(spacing).unwrap_or(0.0);
         let previous = old
             .and_then(|r| r.letter_spacing.as_ref())
             .map_or(0.0, |n| n.0);
@@ -284,13 +263,7 @@ pub(super) fn apply_edit_paragraphs(old: &[Paragraph], edited: &[IpcValue]) -> V
                     .map(|(ri, r)| edit_run(source_run(source, p, r, ri), r))
                     .collect(),
             );
-            if let Some(align) = field(p, "align").and_then(string).and_then(|s| match s {
-                "left" => Some(TextAlign::Left),
-                "center" => Some(TextAlign::Center),
-                "right" => Some(TextAlign::Right),
-                "justify" => Some(TextAlign::Justify),
-                _ => None,
-            }) {
+            if let Some(align) = parse_text_align(p) {
                 if source.is_some_and(|p| p.align.as_ref() != Some(&align)) {
                     let mut explicit = source
                         .and_then(|p| p.p_pr_explicit.as_ref())
@@ -301,7 +274,7 @@ pub(super) fn apply_edit_paragraphs(old: &[Paragraph], edited: &[IpcValue]) -> V
                 }
                 out.align.set(align);
             }
-            if let Some(level) = number(field(p, "level")) {
+            if let Some(level) = num_field(p, "level") {
                 let old_level = source.and_then(|p| p.level.as_ref()).map_or(0.0, |n| n.0);
                 if level != old_level {
                     if level == 0.0 {
@@ -326,7 +299,7 @@ pub(super) fn apply_edit_paragraphs(old: &[Paragraph], edited: &[IpcValue]) -> V
 
 pub(super) fn levels_changed(old: &[Paragraph], edited: &[IpcValue]) -> bool {
     edited.iter().enumerate().any(|(i, p)| {
-        number(field(p, "level")).is_some_and(|level| {
+        num_field(p, "level").is_some_and(|level| {
             level
                 != template(old, p, i)
                     .and_then(|p| p.level.as_ref())
@@ -337,11 +310,11 @@ pub(super) fn levels_changed(old: &[Paragraph], edited: &[IpcValue]) -> bool {
 
 pub(super) fn text_moved(edited: &[IpcValue]) -> bool {
     edited.iter().enumerate().any(|(pi, p)| {
-        number(field(p, "srcPara")).is_some_and(|i| i != pi as f64)
+        num_field(p, "srcPara").is_some_and(|i| i != pi as f64)
             || runs(p)
                 .iter()
                 .enumerate()
-                .any(|(ri, r)| number(field(r, "srcRun")).is_some_and(|i| i != ri as f64))
+                .any(|(ri, r)| num_field(r, "srcRun").is_some_and(|i| i != ri as f64))
     })
 }
 
@@ -350,11 +323,10 @@ pub(super) fn font_size_drift(
     edited: &[IpcValue],
     new: &[Paragraph],
 ) -> Option<String> {
-    if !edited.iter().any(|p| {
-        runs(p)
-            .iter()
-            .any(|r| number(field(r, "fontSize")).is_some())
-    }) {
+    if !edited
+        .iter()
+        .any(|p| runs(p).iter().any(|r| num_field(r, "fontSize").is_some()))
+    {
         return None;
     }
     fn sizes(paras: &[Paragraph]) -> Vec<f64> {
@@ -368,12 +340,11 @@ pub(super) fn font_size_drift(
         values.dedup_by(|a, b| *a == *b || (a.is_nan() && b.is_nan()));
         values
     }
-    let before = sizes(old);
-    let after = sizes(new);
+    let (before, after) = (sizes(old), sizes(new));
     if before.is_empty() || before == after {
         return None;
     }
-    let format = |v: &[f64]| {
+    let fmt = |v: &[f64]| {
         v.iter()
             .map(|n| format!("{}pt", jscompat::number_to_string(*n)))
             .collect::<Vec<_>>()
@@ -381,8 +352,8 @@ pub(super) fn font_size_drift(
     };
     Some(format!(
         "font size changed {} → {}; if the user did not ask to resize the text, resend setText with runs that carry only \"text\" so the original size is kept",
-        format(&before),
-        format(&after)
+        fmt(&before),
+        fmt(&after)
     ))
 }
 
@@ -396,43 +367,35 @@ pub(super) fn collect_paragraph_format_patches(
 ) -> Vec<(usize, EditParagraphFormatPatch)> {
     let mut patches = Vec::new();
     for (index, p) in edited.iter().enumerate() {
-        let bullet = field(p, "bullet")
-            .and_then(string)
-            .filter(|s| !s.is_empty());
+        let bullet = nonempty_str(p, "bullet");
         let mut patch = ParagraphFormatPatch {
             bullet: bullet.map(str::to_owned),
             ..ParagraphFormatPatch::default()
         };
         if bullet == Some("char") {
-            patch.bullet_char = field(p, "bulletChar")
-                .and_then(string)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            patch.bullet_char = nonempty_str(p, "bulletChar").map(str::to_owned);
             if patch.bullet_char.is_some() {
-                patch.bullet_font = field(p, "bulletFont")
-                    .and_then(string)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                patch.bullet_font = nonempty_str(p, "bulletFont").map(str::to_owned);
             }
         }
-        let bullet_image = if bullet == Some("blip") {
-            field(p, "bulletImage").and_then(|image| {
-                Some((
-                    field(image, "base64").and_then(string)?.to_owned(),
-                    field(image, "ext").and_then(string)?.to_owned(),
-                ))
+        let bullet_image = (bullet == Some("blip"))
+            .then(|| {
+                field(p, "bulletImage").and_then(|image| {
+                    Some((
+                        str_field(image, "base64")?.to_owned(),
+                        str_field(image, "ext")?.to_owned(),
+                    ))
+                })
             })
-        } else {
-            None
-        };
+            .flatten();
         if bullet != Some("char") && bullet != Some("blip") {
-            patch.num_type = field(p, "numType").and_then(string).map(str::to_owned);
-            patch.start_at = number(field(p, "startAt"));
+            patch.num_type = str_field(p, "numType").map(str::to_owned);
+            patch.start_at = num_field(p, "startAt");
         }
-        patch.line_spacing_pct = number(field(p, "lineSpacingPct"));
-        patch.space_before_pt = number(field(p, "spaceBeforePt"));
-        patch.space_after_pt = number(field(p, "spaceAfterPt"));
-        patch.rtl = boolean(field(p, "rtl"));
+        patch.line_spacing_pct = num_field(p, "lineSpacingPct");
+        patch.space_before_pt = num_field(p, "spaceBeforePt");
+        patch.space_after_pt = num_field(p, "spaceAfterPt");
+        patch.rtl = bool_field(p, "rtl");
         if patch.bullet.is_some()
             || patch.num_type.is_some()
             || patch.start_at.is_some()
@@ -455,14 +418,12 @@ pub(super) fn collect_paragraph_format_patches(
 
 #[cfg(test)]
 mod tests {
+    use super::super::registry::{ipc_obj, text};
     use super::*;
 
-    fn object(fields: Vec<(&str, IpcValue)>) -> IpcValue {
-        IpcValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-    }
-    fn run(text: &str, size: f64, bold: bool) -> TextRun {
+    fn run(label: &str, size: f64, bold: bool) -> TextRun {
         let mut r = TextRun::default();
-        r.text.set(text.into());
+        r.text.set(label.into());
         r.font_size.set(JsNum(size));
         r.bold.set(bold);
         r
@@ -472,11 +433,8 @@ mod tests {
         p.runs.set(runs);
         p
     }
-    fn edit(text: &str) -> IpcValue {
-        object(vec![(
-            "runs",
-            IpcValue::Array(vec![object(vec![("text", IpcValue::String(text.into()))])]),
-        )])
+    fn edit(label: &str) -> IpcValue {
+        ipc_obj! { "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text(label) }]) }
     }
 
     #[test]
@@ -500,18 +458,12 @@ mod tests {
             run("first", 12.0, true),
             run("second", 14.0, false),
         ])];
-        let input = object(vec![
-            ("srcPara", IpcValue::Number(0.0)),
-            (
-                "runs",
-                IpcValue::Array(vec![object(vec![
-                    ("text", IpcValue::String("새".into())),
-                    ("srcRun", IpcValue::Number(1.0)),
-                    ("fontSize", IpcValue::Number(16.0)),
-                ])]),
-            ),
-        ]);
-        let edited = vec![input];
+        let edited = vec![ipc_obj! {
+            "srcPara" => IpcValue::Number(0.0),
+            "runs" => IpcValue::Array(vec![ipc_obj! {
+                "text" => text("새"), "srcRun" => IpcValue::Number(1.0), "fontSize" => IpcValue::Number(16.0),
+            }]),
+        }];
         let result = apply_edit_paragraphs(&old, &edited);
         let r = &result[0].runs.as_ref().unwrap()[0];
         assert_eq!(*r.bold, Some(false));
@@ -528,12 +480,12 @@ mod tests {
     fn format_patches_keep_selection_indices_and_clear_states() {
         let edits = vec![
             edit("a"),
-            object(vec![
-                ("runs", IpcValue::Array(vec![])),
-                ("bullet", IpcValue::String("char".into())),
-                ("bulletChar", IpcValue::String("•".into())),
-                ("rtl", IpcValue::Bool(false)),
-            ]),
+            ipc_obj! {
+                "runs" => IpcValue::Array(vec![]),
+                "bullet" => text("char"),
+                "bulletChar" => text("•"),
+                "rtl" => IpcValue::Bool(false),
+            },
         ];
         let patches = collect_paragraph_format_patches(&edits);
         assert_eq!(patches.len(), 1);
@@ -552,15 +504,14 @@ mod tests {
         original.redact.set("secret".into());
         original.underline.set(true);
         original.underline_implicit.set(true);
-        let old = vec![paragraph(vec![original])];
-        let r = object(vec![
-            ("text", IpcValue::String("linked".into())),
-            ("color", IpcValue::String("#aabbcc".into())),
-            ("link", IpcValue::Null),
-            ("redact", IpcValue::Null),
-        ]);
-        let result =
-            apply_edit_paragraphs(&old, &[object(vec![("runs", IpcValue::Array(vec![r]))])]);
+        let r = ipc_obj! {
+            "text" => text("linked"), "color" => text("#aabbcc"),
+            "link" => IpcValue::Null, "redact" => IpcValue::Null,
+        };
+        let result = apply_edit_paragraphs(
+            &[paragraph(vec![original])],
+            &[ipc_obj! { "runs" => IpcValue::Array(vec![r]) }],
+        );
         let edited = &result[0].runs.as_ref().unwrap()[0];
         assert_eq!(*edited.color_follows_theme, Some(true));
         assert!(edited.hyperlink.is_none());
@@ -577,16 +528,10 @@ mod tests {
         let mut explicit = PPrExplicit::default();
         explicit.mar_l.set(true);
         old.p_pr_explicit.set(explicit);
-        let input = object(vec![
-            (
-                "runs",
-                IpcValue::Array(vec![object(vec![(
-                    "text",
-                    IpcValue::String("item".into()),
-                )])]),
-            ),
-            ("level", IpcValue::Number(2.0)),
-        ]);
+        let input = ipc_obj! {
+            "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text("item") }]),
+            "level" => IpcValue::Number(2.0),
+        };
         assert!(levels_changed(&[old.clone()], std::slice::from_ref(&input)));
         let result = apply_edit_paragraphs(&[old], &[input]);
         assert_eq!(result[0].level.as_ref().unwrap().0, 2.0);

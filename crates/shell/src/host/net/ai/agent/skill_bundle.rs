@@ -38,6 +38,8 @@ use main_core::shell::agent::agent_skills::AgentSkillEntry;
 use sha2::{Digest, Sha256};
 use shell_ipc_a::agent::Fault;
 
+use crate::host::net::lock_mutex;
+
 const MANIFEST_FILE: &str = ".ieum-skills.json";
 /// The longest name in the copy
 const MAX_AGENT_SKILL_NAME: usize = 64;
@@ -82,15 +84,16 @@ impl Input {
     }
 }
 
+fn format_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn sha256_hex(parts: &[&str]) -> String {
     let mut hash = Sha256::new();
     for part in parts {
         hash.update(part.as_bytes());
     }
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format_hex(&hash.finalize())
 }
 
 fn short_hash(id: &str) -> String {
@@ -185,11 +188,7 @@ fn folder_facts(dir: &str) -> Option<FolderFacts> {
     }
     Some(FolderFacts {
         files: listed.files,
-        signature: hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        signature: format_hex(&hash.finalize()),
         too_large: listed.too_large,
     })
 }
@@ -388,11 +387,8 @@ pub fn build_agent_skill_bundle(
     bundle_dir: &str,
 ) -> Result<AgentSkillBundle, Fault> {
     let key = host::resolve(&[bundle_dir]).to_lowercase();
-    let lock = {
-        let mut building = BUILDING.lock().unwrap_or_else(|error| error.into_inner());
-        building.entry(key).or_default().clone()
-    };
-    let _turn = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let lock = lock_mutex(&BUILDING).entry(key).or_default().clone();
+    let _turn = lock_mutex(&lock);
     build_now(skills.iter().map(Input::of).collect(), bundle_dir)
         .map_err(|error| Fault::new(error.to_string()))
 }

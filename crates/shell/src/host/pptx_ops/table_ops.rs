@@ -1,41 +1,20 @@
-use pptx_engine::deck::tables::{self, TableMergeOp, TableStructureOp};
 mod chart_edit;
 mod style_edit;
-use super::registry::{OpContext, SlideTarget, field, op_name, record, resolve_element, string};
-use pptx_engine::types::{ElementType, TextAnchor};
+
+use pptx_engine::deck::tables::{self, TableMergeOp, TableStructureOp};
+use pptx_engine::types::ElementType;
 use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
-fn number(op: &IpcValue, key: &str) -> Option<f64> {
-    match field(op, key) {
-        Some(IpcValue::Number(n)) => Some(*n),
-        _ => None,
-    }
-}
+use super::registry::{
+    OpContext, SlideTarget, array_field, ipc_obj, is_true, nonneg_int, num_field, op_name,
+    parse_text_anchor, record, resolve_typed_element, slide_elements, str_field, text,
+};
+
 fn resolve(ctx: &mut OpContext<'_>, op: &IpcValue) -> Result<(SlideTarget, String), String> {
-    let (target, index) = resolve_element(ctx, op, false)?;
-    let el = &ctx
-        .slide(&target)
-        .elements
-        .as_ref()
-        .expect("resolved elements")[index];
-    if el.element_type() != Some(ElementType::Table) {
-        let kind = match el.element_type() {
-            Some(ElementType::Text) => "text",
-            Some(ElementType::Shape) => "shape",
-            Some(ElementType::Picture) => "picture",
-            Some(ElementType::Group) => "group",
-            Some(ElementType::Chart) => "chart",
-            Some(ElementType::Passthrough) => "passthrough",
-            _ => "undefined",
-        };
-        return Err(format!(
-            "op \"{}\" targets a {kind} element — it only works on table elements.",
-            op_name(op)
-        ));
-    }
-    Ok((target, el.id().to_owned()))
+    resolve_typed_element(ctx, op, ElementType::Table, "table")
 }
+
 fn known(name: &str) -> bool {
     matches!(
         name,
@@ -47,48 +26,37 @@ fn known(name: &str) -> bool {
             | "setTableCellAnchor"
     )
 }
+
 fn validate_fields(op: &IpcValue) -> Result<(), String> {
-    let name = op_name(op);
-    match name {
+    let has_num = |k| num_field(op, k).is_some();
+    match op_name(op) {
         "setTableCell"
-            if number(op, "row").is_none()
-                || number(op, "col").is_none()
-                || !matches!(field(op, "paragraphs"), Some(IpcValue::Array(_))) =>
+            if !has_num("row") || !has_num("col") || array_field(op, "paragraphs").is_none() =>
         {
             Err("op \"setTableCell\" needs \"row\", \"col\" and \"paragraphs\".".into())
         }
-        "tableMerge"
-            if field(op, "kind").and_then(string).is_none()
-                || number(op, "row").is_none()
-                || number(op, "col").is_none() =>
-        {
+        "tableMerge" if str_field(op, "kind").is_none() || !has_num("row") || !has_num("col") => {
             Err("op \"tableMerge\" needs \"kind\", \"row\" and \"col\".".into())
         }
-        "tableStructure"
-            if field(op, "kind").and_then(string).is_none() || number(op, "index").is_none() =>
-        {
+        "tableStructure" if str_field(op, "kind").is_none() || !has_num("index") => {
             Err("op \"tableStructure\" needs \"kind\" and \"index\".".into())
         }
-        "setTableRowHeight" if number(op, "row").is_none() || number(op, "hEmu").is_none() => {
+        "setTableRowHeight" if !has_num("row") || !has_num("hEmu") => {
             Err("op \"setTableRowHeight\" needs \"row\" and \"hEmu\".".into())
         }
-        "setTableColWidth" if number(op, "col").is_none() || number(op, "wEmu").is_none() => {
+        "setTableColWidth" if !has_num("col") || !has_num("wEmu") => {
             Err("op \"setTableColWidth\" needs \"col\" and \"wEmu\".".into())
         }
-        "setTableCellAnchor" if number(op, "row").is_none() || number(op, "col").is_none() => {
+        "setTableCellAnchor" if !has_num("row") || !has_num("col") => {
             Err("op \"setTableCellAnchor\" needs \"row\" and \"col\".".into())
         }
-        "setTableCellAnchor"
-            if !matches!(
-                field(op, "anchor").and_then(string),
-                Some("top" | "middle" | "bottom")
-            ) =>
-        {
+        "setTableCellAnchor" if parse_text_anchor(op).is_none() => {
             Err("op \"setTableCellAnchor\" needs \"anchor\": top/middle/bottom.".into())
         }
         _ => Ok(()),
     }
 }
+
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     if !known(op_name(op)) {
         return chart_edit::validate(op, ctx).or_else(|| style_edit::validate(op, ctx));
@@ -98,6 +66,7 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
         validate_fields(op)
     })())
 }
+
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
     if !known(op_name(op)) {
         return chart_edit::apply(op, ctx).or_else(|| style_edit::apply(op, ctx));
@@ -106,7 +75,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
         let (target, id) = resolve(ctx, op)?;
         validate_fields(op)?;
         let mut result = record(op);
-        let n = |key| number(op, key).unwrap_or(f64::NAN);
+        let n = |key| num_field(op, key).unwrap_or(f64::NAN);
         match op_name(op) {
             "setTableRowHeight" => {
                 if !tables::set_table_row_height(ctx.slide_mut(&target), &id, n("row"), n("hEmu")) {
@@ -125,28 +94,18 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 }
             }
             "setTableCell" => {
-                let edited = match field(op, "paragraphs") {
-                    Some(IpcValue::Array(v)) => v.as_slice(),
-                    _ => &[],
-                };
-                let index = |n: f64| {
-                    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < usize::MAX as f64 {
-                        Some(n as usize)
-                    } else {
-                        None
-                    }
-                };
-                let old = ctx
-                    .slide(&target)
-                    .elements
-                    .as_ref()
-                    .and_then(|elements| elements.iter().find(|el| el.id() == id))
+                let edited = array_field(op, "paragraphs").unwrap_or(&[]);
+                let old = slide_elements(ctx.slide(&target))
+                    .iter()
+                    .find(|el| el.id() == id)
                     .and_then(|el| match el {
                         pptx_engine::types::SlideElement::Table(table) => table
                             .rows
                             .as_ref()
-                            .and_then(|rows| rows.get(index(n("row"))?))
-                            .and_then(|row| row.get(index(n("col"))?))
+                            .and_then(|rows| {
+                                rows.get(nonneg_int(Some(&IpcValue::Number(n("row"))))?)
+                            })
+                            .and_then(|row| row.get(nonneg_int(Some(&IpcValue::Number(n("col"))))?))
                             .and_then(|cell| cell.text.as_ref())
                             .and_then(|text| text.paragraphs.as_ref()),
                         _ => None,
@@ -176,11 +135,8 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 }
             }
             "setTableCellAnchor" => {
-                let anchor = match field(op, "anchor").and_then(string) {
-                    Some("top") => TextAnchor::Top,
-                    Some("middle") => TextAnchor::Middle,
-                    _ => TextAnchor::Bottom,
-                };
+                let anchor =
+                    parse_text_anchor(op).unwrap_or(pptx_engine::types::TextAnchor::Bottom);
                 if !tables::set_table_cell_anchor(
                     ctx.slide_mut(&target),
                     &id,
@@ -196,9 +152,8 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 }
             }
             "tableMerge" => {
-                let kind = field(op, "kind").and_then(string).unwrap_or("");
-                let row = n("row");
-                let col = n("col");
+                let kind = str_field(op, "kind").unwrap_or("");
+                let (row, col) = (n("row"), n("col"));
                 let operation = match kind {
                     "merge-right" => Some(TableMergeOp::MergeRight { row, col }),
                     "merge-down" => Some(TableMergeOp::MergeDown { row, col }),
@@ -208,20 +163,17 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 let SlideTarget::Slide(index) = target else {
                     unreachable!()
                 };
-                let changed = if let Some(operation) = operation {
-                    tables::merge_table_cells(ctx.opened, index, &id, &operation)?
-                } else {
-                    None
-                };
-                let changed = changed.ok_or_else(|| format!("op \"tableMerge\": {kind} is not possible at ({row}, {col}) — check merge boundaries."))?;
-                result.after =
-                    IpcValue::Object(vec![("elementId".into(), IpcValue::String(changed))]);
+                let changed = match operation {
+                    Some(operation) => tables::merge_table_cells(ctx.opened, index, &id, &operation)?,
+                    None => None,
+                }
+                .ok_or_else(|| format!("op \"tableMerge\": {kind} is not possible at ({row}, {col}) — check merge boundaries."))?;
+                result.after = ipc_obj! { "elementId" => text(changed) };
             }
             "tableStructure" => {
-                let kind = field(op, "kind").and_then(string).unwrap_or("");
+                let kind = str_field(op, "kind").unwrap_or("");
                 let ix = n("index");
-                let before =
-                    matches!(field(op, "before"), Some(IpcValue::Bool(true))).then_some(true);
+                let before = is_true(op, "before").then_some(true);
                 let operation = match kind {
                     "insert-row" => Some(TableStructureOp::InsertRow { index: ix, before }),
                     "delete-row" => Some(TableStructureOp::DeleteRow { index: ix }),
@@ -232,14 +184,12 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 let SlideTarget::Slide(index) = target else {
                     unreachable!()
                 };
-                let changed = if let Some(operation) = operation {
-                    tables::edit_table_structure(ctx.opened, index, &id, &operation)?
-                } else {
-                    None
-                };
-                let changed = changed.ok_or_else(|| format!("op \"tableStructure\": {kind} at index {ix} failed (merges crossing the boundary?)."))?;
-                result.after =
-                    IpcValue::Object(vec![("elementId".into(), IpcValue::String(changed))]);
+                let changed = match operation {
+                    Some(operation) => tables::edit_table_structure(ctx.opened, index, &id, &operation)?,
+                    None => None,
+                }
+                .ok_or_else(|| format!("op \"tableStructure\": {kind} at index {ix} failed (merges crossing the boundary?)."))?;
+                result.after = ipc_obj! { "elementId" => text(changed) };
             }
             _ => unreachable!(),
         }
@@ -250,21 +200,15 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn merge_and_dimension_validation_keep_original_errors() {
-        let merge = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("tableMerge".into())),
-            ("kind".into(), IpcValue::String("merge-right".into())),
-            ("row".into(), IpcValue::Number(0.0)),
-        ]);
+        let merge = ipc_obj! { "op" => text("tableMerge"), "kind" => text("merge-right"), "row" => IpcValue::Number(0.0) };
         assert_eq!(
             validate_fields(&merge).unwrap_err(),
             "op \"tableMerge\" needs \"kind\", \"row\" and \"col\"."
         );
-        let height = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("setTableRowHeight".into())),
-            ("row".into(), IpcValue::Number(1.0)),
-        ]);
+        let height = ipc_obj! { "op" => text("setTableRowHeight"), "row" => IpcValue::Number(1.0) };
         assert_eq!(
             validate_fields(&height).unwrap_err(),
             "op \"setTableRowHeight\" needs \"row\" and \"hEmu\"."

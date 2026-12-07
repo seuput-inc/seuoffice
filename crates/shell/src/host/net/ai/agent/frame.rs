@@ -15,12 +15,13 @@
 //! (`window_open::policy_of`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use shell_contract::{Surface, ViewId, WindowId};
 use shell_ipc_a::agent::AgentWindowFrame;
 
+use crate::host::net::lock_mutex;
 use crate::host::window::{Bridge, ViewSpec, WindowOptions, WindowSpec, windows};
 use crate::native::{NativeEvent, NativeEventKind};
 
@@ -33,10 +34,6 @@ type Open = Option<(WindowId, ViewId)>;
 #[derive(Default)]
 pub(super) struct Frame {
     open: Arc<Mutex<Open>>,
-}
-
-fn lock(open: &Mutex<Open>) -> std::sync::MutexGuard<'_, Open> {
-    open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn number(options: &Value, key: &str) -> Option<f64> {
@@ -55,14 +52,14 @@ fn title_in(lang: &str) -> &'static str {
 impl Frame {
     /// The window of the open page
     fn window(&self) -> Option<tauri::Window> {
-        let (_, view) = (*lock(&self.open))?;
+        let (_, view) = (*lock_mutex(&self.open))?;
         windows()?.webview(view).map(|webview| webview.window())
     }
 }
 
 impl AgentWindowFrame for Frame {
     fn view(&self) -> Option<ViewId> {
-        lock(&self.open).map(|(_, view)| view)
+        lock_mutex(&self.open).map(|(_, view)| view)
     }
 
     fn is_minimized(&self) -> bool {
@@ -180,7 +177,7 @@ impl AgentWindowFrame for Frame {
                 .unwrap_or(true),
             on_frame: Some(on_frame),
             on_closed: Some(Box::new(move |window| {
-                let mut open = lock(&open);
+                let mut open = lock_mutex(&open);
                 if open.is_some_and(|(current, _)| current == window) {
                     *open = None;
                 }
@@ -188,7 +185,7 @@ impl AgentWindowFrame for Frame {
             ..WindowOptions::default()
         };
         let (window, view) = windows.open_window_with_options(spec, extras)?;
-        *lock(&self.open) = Some((window, view));
+        *lock_mutex(&self.open) = Some((window, view));
         Ok(view)
     }
 }

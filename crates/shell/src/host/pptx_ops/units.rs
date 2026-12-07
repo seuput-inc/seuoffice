@@ -67,41 +67,9 @@ pub(super) fn normalize_media(op: &mut IpcValue) -> Result<(), String> {
         let IpcValue::String(encoded) = &fields[bytes_at].1 else {
             return Ok(());
         };
-        let ext = encoded.strip_prefix("data:").and_then(|data| {
-            let mime = data.split([';', ',']).next()?;
-            Some(match mime {
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/bmp" => "bmp",
-                "image/webp" => "webp",
-                "image/tiff" => "tif",
-                "video/mp4" => "mp4",
-                "video/quicktime" => "mov",
-                "video/webm" => "webm",
-                "audio/mpeg" => "mp3",
-                "audio/wav" => "wav",
-                "audio/mp4" => "m4a",
-                _ => return None,
-            })
-        });
-        let base64 = if encoded.starts_with("data:") {
-            encoded
-                .split_once(',')
-                .map_or(encoded.as_str(), |(_, data)| data)
-        } else {
-            encoded.as_str()
-        };
-        let base64: String = base64.chars().filter(|c| !c.is_whitespace()).collect();
-        let alphabet = base64.trim_end_matches('=');
-        if alphabet.is_empty()
-            || base64.len() - alphabet.len() > 2
-            || !alphabet
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-        {
-            return Err("invalid base64 media bytes".to_owned());
-        }
+        let ext = super::registry::infer_data_url_ext(encoded, true);
+        let (base64, _) = super::registry::strip_base64_payload(encoded)
+            .ok_or_else(|| "invalid base64 media bytes".to_owned())?;
         let decoded = jscompat::buffer_from_base64(&base64);
         if decoded.is_empty() {
             return Err("invalid base64 media bytes".to_owned());

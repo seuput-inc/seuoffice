@@ -38,6 +38,8 @@ use main_core::packages::ai_provider::task::{
 use shell_ipc_a::runtime::{Net, Sink};
 use tokio::sync::oneshot;
 
+use super::lock_mutex;
+
 /// Starts a future on the host's async runtime
 pub type Spawn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>;
 
@@ -166,17 +168,30 @@ impl HttpNet {
     }
 }
 
-impl Inner {
-    fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
-        state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn send_answer(sink: &Sink, id: Id, answer: Result<Answer, JsError>) {
+    match answer {
+        Ok(answer) => sink.done(id, answer),
+        Err(error) => sink.failed(id, error),
     }
+}
 
+fn headers_to_vec(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(n, v)| {
+            (
+                n.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+impl Inner {
     /// Runs `work` until it ends or `cancel(id)` stops it; a stopped one answers nothing
     fn run_op(self: &Arc<Self>, id: Id, work: impl Future<Output = ()> + Send + 'static) {
         let (stop, stopped) = oneshot::channel();
-        Self::lock(&self.state).ops.insert(id, stop);
+        lock_mutex(&self.state).ops.insert(id, stop);
         let inner = self.clone();
         (self.spawn)(Box::pin(async move {
             let stopped = async {
@@ -188,13 +203,13 @@ impl Inner {
                 () = stopped => {}
                 () = work => {}
             }
-            Self::lock(&inner.state).ops.remove(&id);
+            lock_mutex(&inner.state).ops.remove(&id);
         }));
     }
 
     /// Reads the next chunk of `source_id` and hands it to every read waiting for it
     fn pull(self: &Arc<Self>, source_id: Id) {
-        let mut st = Self::lock(&self.state);
+        let mut st = lock_mutex(&self.state);
         let Some(source) = st.sources.get_mut(&source_id) else {
             return;
         };
@@ -216,7 +231,7 @@ impl Inner {
                 Ok(()) = stopped => return,
                 pulled = response.chunk() => pulled,
             };
-            let mut st = Inner::lock(&inner.state);
+            let mut st = lock_mutex(&inner.state);
             let Some(source) = st.sources.get_mut(&source_id) else {
                 // cancelled meanwhile: the response goes with this task
                 return;
@@ -259,10 +274,7 @@ impl Inner {
             // posted under the lock: a read taken after these cannot be
             // answered before them (posting only queues for the core thread)
             for (sink, read, answer) in answers {
-                match answer {
-                    Ok(answer) => sink.done(read, answer),
-                    Err(error) => sink.failed(read, error),
-                }
+                send_answer(&sink, read, answer);
             }
             drop(st);
             inner.pull(source_id);
@@ -474,23 +486,14 @@ impl Net for HttpNet {
             let head = ResponseHead {
                 status: f64::from(status.as_u16()),
                 status_text: status.canonical_reason().unwrap_or("").to_owned(),
-                headers: response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_owned(),
-                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                        )
-                    })
-                    .collect(),
+                headers: headers_to_vec(response.headers()),
                 url: response.url().to_string(),
                 redirected: response.url().as_str() != url,
                 kind: "basic".into(),
                 has_body: has_body(&method, status.as_u16()),
             };
             if head.has_body {
-                let mut st = Inner::lock(&inner.state);
+                let mut st = lock_mutex(&inner.state);
                 st.sources.insert(
                     id,
                     Source {
@@ -512,22 +515,18 @@ impl Net for HttpNet {
     }
 
     fn read(&self, id: Id, body: Id, sink: Sink) {
-        let mut st = Inner::lock(&self.0.state);
+        let mut st = lock_mutex(&self.0.state);
         match take_next(&mut st, body) {
             Some(answer) => {
                 if matches!(answer, Ok(Answer::Chunk(_))) {
-                    let source = st.bodies.get(&body).map(|b| b.source);
-                    if let Some(source) = source {
+                    if let Some(source) = st.bodies.get(&body).map(|b| b.source) {
                         trim(&mut st, source);
                     }
                 } else {
                     reclaim(&mut st, body);
                 }
                 // under the lock, as `pull` answers: in the order taken
-                match answer {
-                    Ok(answer) => sink.done(id, answer),
-                    Err(error) => sink.failed(id, error),
-                }
+                send_answer(&sink, id, answer);
                 drop(st);
             }
             None => {
@@ -548,7 +547,7 @@ impl Net for HttpNet {
     }
 
     fn clone_body(&self, from: Id, to: Id) {
-        let mut st = Inner::lock(&self.0.state);
+        let mut st = lock_mutex(&self.0.state);
         if let Some(branch) = st.bodies.get(&from) {
             let clone = Body {
                 source: branch.source,
@@ -559,7 +558,7 @@ impl Net for HttpNet {
     }
 
     fn cancel(&self, id: Id) {
-        let mut st = Inner::lock(&self.0.state);
+        let mut st = lock_mutex(&self.0.state);
         if let Some(stop) = st.ops.remove(&id) {
             let _ = stop.send(());
         }
@@ -568,17 +567,14 @@ impl Net for HttpNet {
     }
 
     fn release(&self, body: Id, stop: Option<Id>) {
-        let mut st = Inner::lock(&self.0.state);
+        let mut st = lock_mutex(&self.0.state);
         let source = st.bodies.remove(&body).map(|b| b.source);
         if let Some(source) = stop {
             stop_source(&mut st, source);
         } else if let Some(source) = source {
             if st.bodies.values().any(|b| b.source == source) {
-                // the chunks only this branch had still to read go with it
                 trim(&mut st, source);
             } else {
-                // the last branch of a stream that ended (the runtime stops
-                // one that has not): nothing reads it any more
                 stop_source(&mut st, source);
             }
         }
@@ -586,7 +582,7 @@ impl Net for HttpNet {
 
     fn listen(&self, id: Id, host: String, port: f64, sink: Sink) {
         let (stop, stopped) = oneshot::channel::<()>();
-        Inner::lock(&self.0.state).servers.insert(id, stop);
+        lock_mutex(&self.0.state).servers.insert(id, stop);
         let inner = self.0.clone();
         (self.0.spawn)(Box::pin(async move {
             let address = format!("{host}:{}", port as u16);
@@ -629,7 +625,7 @@ impl Net for HttpNet {
                             async move {
                                 let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
                                 let (reply, replied) = oneshot::channel();
-                                Inner::lock(&inner.state).pending.insert(request_id, reply);
+                                lock_mutex(&inner.state).pending.insert(request_id, reply);
                                 let seen = HttpRequest {
                                     id: request_id,
                                     method: request.method().as_str().to_owned(),
@@ -637,16 +633,7 @@ impl Net for HttpNet {
                                         .uri()
                                         .path_and_query()
                                         .map_or("/".into(), |p| p.as_str().to_owned()),
-                                    headers: request
-                                        .headers()
-                                        .iter()
-                                        .map(|(n, v)| {
-                                            (
-                                                n.as_str().to_owned(),
-                                                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                                            )
-                                        })
-                                        .collect(),
+                                    headers: headers_to_vec(request.headers()),
                                 };
                                 // the body of a sign-in redirect is not read
                                 let _ = request.into_body().collect().await;
@@ -673,13 +660,13 @@ impl Net for HttpNet {
     }
 
     fn respond(&self, request: Id, status: f64, headers: Vec<(String, String)>, body: Vec<u8>) {
-        if let Some(reply) = Inner::lock(&self.0.state).pending.remove(&request) {
+        if let Some(reply) = lock_mutex(&self.0.state).pending.remove(&request) {
             let _ = reply.send((status, headers, body));
         }
     }
 
     fn close_server(&self, server: Id) {
-        if let Some(stop) = Inner::lock(&self.0.state).servers.remove(&server) {
+        if let Some(stop) = lock_mutex(&self.0.state).servers.remove(&server) {
             let _ = stop.send(());
         }
     }
@@ -751,6 +738,14 @@ mod tests {
         )
     }
 
+    fn read_http_head(stream: &mut std::net::TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+    }
+
     /// A raw HTTP/1.1 server writing `answer` to every request, then closing
     /// the connection after `linger` (or when the client goes)
     fn serve(answer: &'static [u8], linger: Duration) -> String {
@@ -761,11 +756,7 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 std::thread::spawn(move || {
-                    let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
-                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                        head.push(byte[0]);
-                    }
+                    read_http_head(&mut stream);
                     let _ = stream.write_all(answer);
                     std::thread::sleep(linger);
                 });
@@ -775,7 +766,7 @@ mod tests {
     }
 
     fn held(net: &HttpNet) -> (usize, usize, usize) {
-        let st = Inner::lock(&net.0.state);
+        let st = lock_mutex(&net.0.state);
         (st.sources.len(), st.bodies.len(), st.ops.len())
     }
 
@@ -879,6 +870,23 @@ mod tests {
             }
             held(&self.net)
         }
+
+        fn assert_drained(&self) {
+            assert_eq!(
+                self.held_after_settling((0, 0, 0)),
+                (0, 0, 0),
+                "(sources, bodies, ops) the host still holds"
+            );
+        }
+    }
+
+    async fn fetch_node(
+        rt: &main_core::packages::ai_provider::task::Rt,
+        url: &str,
+    ) -> main_core::packages::ai_provider::task::Response {
+        rt.fetch(Fetcher::Node, url, Request::default(), None)
+            .await
+            .unwrap()
     }
 
     impl Drop for World {
@@ -897,34 +905,20 @@ mod tests {
         let texts = w.run(move |rt| async move {
             let mut texts = Vec::new();
             for _ in 0..3 {
-                let response = rt
-                    .fetch(Fetcher::Node, &url, Request::default(), None)
-                    .await
-                    .unwrap();
-                texts.push(response.text().await.unwrap());
+                texts.push(fetch_node(&rt, &url).await.text().await.unwrap());
             }
-            let response = rt
-                .fetch(Fetcher::Node, &url, Request::default(), None)
-                .await
-                .unwrap();
+            let response = fetch_node(&rt, &url).await;
             let clone = response.clone_response();
             texts.push(response.text().await.unwrap());
             texts.push(clone.text().await.unwrap());
-            let response = rt
-                .fetch(Fetcher::Node, &url, Request::default(), None)
-                .await
-                .unwrap();
+            let response = fetch_node(&rt, &url).await;
             let clone = response.clone_response();
             texts.push(clone.text().await.unwrap());
             texts.push(response.text().await.unwrap());
             texts
         });
         assert_eq!(texts, vec!["hello world"; 7]);
-        assert_eq!(
-            w.held_after_settling((0, 0, 0)),
-            (0, 0, 0),
-            "(sources, bodies, ops) the host still holds"
-        );
+        w.assert_drained();
     }
 
     /// The original read to its end and its clone left unread: the stream
@@ -935,10 +929,7 @@ mod tests {
         let w = World::new();
         let url = server();
         let text = w.run(move |rt| async move {
-            let response = rt
-                .fetch(Fetcher::Node, &url, Request::default(), None)
-                .await
-                .unwrap();
+            let response = fetch_node(&rt, &url).await;
             let clone = response.clone_response();
             let text = response.text().await.unwrap();
             drop(clone);
@@ -947,11 +938,7 @@ mod tests {
             text
         });
         assert_eq!(text, "hello world");
-        assert_eq!(
-            w.held_after_settling((0, 0, 0)),
-            (0, 0, 0),
-            "(sources, bodies, ops) the host still holds"
-        );
+        w.assert_drained();
     }
 
     /// what a `reader.read()` came to, its failure as its message
@@ -1119,11 +1106,7 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut head = Vec::new();
-                let mut byte = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                    head.push(byte[0]);
-                }
+                read_http_head(&mut stream);
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\
                       transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
@@ -1149,16 +1132,10 @@ mod tests {
         );
         let statuses = w.run(move |rt| async move {
             let mut statuses = Vec::new();
-            let response = rt
-                .fetch(Fetcher::Node, &url, Request::default(), None)
-                .await
-                .unwrap();
+            let response = fetch_node(&rt, &url).await;
             statuses.push(response.status());
             drop(response);
-            let response = rt
-                .fetch(Fetcher::Node, &url, Request::default(), None)
-                .await
-                .unwrap();
+            let response = fetch_node(&rt, &url).await;
             let clone = response.clone_response();
             statuses.push(clone.status());
             drop(clone);
@@ -1167,10 +1144,6 @@ mod tests {
             statuses
         });
         assert_eq!(statuses, vec![200.0, 200.0]);
-        assert_eq!(
-            w.held_after_settling((0, 0, 0)),
-            (0, 0, 0),
-            "(sources, bodies, ops) the host still holds"
-        );
+        w.assert_drained();
     }
 }

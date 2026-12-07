@@ -4,11 +4,13 @@
 //! archive last opened.
 
 use std::io::{Cursor, Read};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use main_core::shell::agent::agent_skills::DeckEntry;
 use pptx_engine::zip::PPTX_ZIP_LIMITS;
 use zip::ZipArchive;
+
+use crate::host::net::lock_mutex;
 
 /// The archive of the deck last opened
 #[derive(Default)]
@@ -21,7 +23,7 @@ impl Deck {
     /// (`Object.values(zip.files)`). A deck the zip gate refuses is not read: JSZip does not
     /// return from some of them.
     pub fn open(&self, bytes: &[u8]) -> Result<Vec<DeckEntry>, String> {
-        let mut slot = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = lock_mutex(&self.archive);
         *slot = None;
         ooxml_pkg::assert_zip_inflates_within_limits(bytes, &PPTX_ZIP_LIMITS)?;
         let mut archive =
@@ -45,7 +47,7 @@ impl Deck {
 
     /// `entry.async('string')` of the entry at `index`: its bytes as UTF-8 text
     pub fn text(&self, index: usize) -> Result<String, String> {
-        let mut slot = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = lock_mutex(&self.archive);
         let archive = slot.as_mut().ok_or("no deck is open")?;
         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
         let mut bytes = Vec::new();

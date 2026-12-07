@@ -237,15 +237,13 @@ pub(super) fn html_to_text(html: &str, base: &reqwest::Url) -> HtmlText {
             stack.push(Frame::Open(child));
         }
     }
-    let text = tidy_lines(&out);
-    let title = if !title.is_empty() {
-        Some(title)
-    } else if !first_h1.is_empty() {
-        Some(first_h1)
-    } else {
-        None
-    };
-    HtmlText { title, text }
+    let title = (!title.is_empty())
+        .then_some(title)
+        .or_else(|| (!first_h1.is_empty()).then_some(first_h1));
+    HtmlText {
+        title,
+        text: tidy_lines(&out),
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use shell_contract::ipc::Target;
 use shell_ipc_a::runtime::Driver;
 
 use super::codec;
+use crate::host::net::provided_first;
 
 /// What `sanitizeAiSettings` checks a path against: the home folder and the files on disk
 struct FsGuard(String);
@@ -138,10 +139,7 @@ fn refresh_key_models(file: SettingsFile) {
         let Some((driver, refresher)) = REFRESHER.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_none() {
-                let driver = provided
-                    .all::<Driver>()
-                    .first()
-                    .map(|driver| driver.as_ref().clone())?;
+                let driver = provided_first::<Driver>(provided)?.as_ref().clone();
                 let read = file.clone();
                 let refresher = create_key_model_refresher(
                     &driver.rt(),

@@ -16,6 +16,7 @@ use shell_ipc_a::generate::{BoundGenerateWindowEvents, GenerateWindowEvents};
 use tauri::Manager;
 
 use super::generate_caption;
+use crate::host::net::lock_mutex;
 use crate::host::window::{Bridge, ViewSpec, WindowOptions, WindowSpec};
 use crate::host::{HostContext, on_ui};
 use crate::ipc::native_owner::{self, NativeOwnerAuthority};
@@ -84,11 +85,7 @@ impl Entry {
     }
 
     fn bound(&self) -> Result<NativeRequestOwner, String> {
-        match &*self
-            .binding
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-        {
+        match &*lock_mutex(&self.binding) {
             Binding::Bound { owner, .. } => Ok(owner.clone()),
             Binding::Waiting => Err("The generate renderer is not authenticated yet.".into()),
             Binding::Revoked => Err(LOST.into()),
@@ -96,11 +93,7 @@ impl Entry {
     }
 
     fn bound_events(&self) -> Option<BoundGenerateWindowEvents> {
-        match &*self
-            .binding
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-        {
+        match &*lock_mutex(&self.binding) {
             Binding::Bound { events, .. } if !self.identity.pending.is_cancelled() => {
                 Some((**events).clone())
             }
@@ -109,10 +102,7 @@ impl Entry {
     }
 
     fn revoke(&self) {
-        *self
-            .binding
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Binding::Revoked;
+        *lock_mutex(&self.binding) = Binding::Revoked;
         self.identity.pending.cancel();
         if let Some(created) = self.identity.created.get() {
             created.generation.revoke();
@@ -129,6 +119,10 @@ fn proof_matches(context: &NativeContext, window: WindowId, entry: &Entry) -> bo
     context.downcast_ref::<WindowProof>().is_some_and(|proof| {
         proof.window == window && Arc::ptr_eq(&proof.identity, &entry.identity)
     })
+}
+
+fn owner_origin(owner: &NativeRequestOwner) -> Option<&NativeOwnerAuthority> {
+    owner.context.authority_ref::<NativeOwnerAuthority>()
 }
 
 fn same_origin(left: &NativeContext, right: &NativeContext) -> bool {
@@ -225,10 +219,14 @@ impl GenerateWindows {
             .ok_or_else(|| "The generating origin is not authenticated.".into())
     }
 
-    fn entry(&self, window: WindowId) -> Result<Entry, String> {
+    fn lock_entries(&self) -> Result<std::sync::MutexGuard<'_, HashMap<WindowId, Entry>>, String> {
         self.entries
             .lock()
-            .map_err(|_| "The generate window registry is unavailable.")?
+            .map_err(|_| "The generate window registry is unavailable.".into())
+    }
+
+    fn entry(&self, window: WindowId) -> Result<Entry, String> {
+        self.lock_entries()?
             .get(&window)
             .cloned()
             .ok_or_else(|| "The generate window is gone.".into())
@@ -241,9 +239,7 @@ impl GenerateWindows {
     ) -> Result<NativeRequestOwner, String> {
         let source = self.source(authority)?;
         let entry = self
-            .entries
-            .lock()
-            .map_err(|_| "The generate window registry is unavailable.")?
+            .lock_entries()?
             .values()
             .find(|entry| {
                 entry
@@ -420,10 +416,7 @@ impl GenerateWindows {
                                     else {
                                         return;
                                     };
-                                    let mut binding = frame_entry
-                                        .binding
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner());
+                                    let mut binding = lock_mutex(&frame_entry.binding);
                                     match &*binding {
                                         Binding::Waiting => {
                                             let proof = WindowProof {
@@ -462,9 +455,7 @@ impl GenerateWindows {
                                             }
                                         }
                                         Binding::Bound { owner, .. }
-                                            if owner
-                                                .context
-                                                .authority_ref::<NativeOwnerAuthority>()
+                                            if owner_origin(owner)
                                                 .is_some_and(|proof| proof.origin == *context) => {}
                                         Binding::Bound { .. } => {
                                             drop(binding);
@@ -474,15 +465,11 @@ impl GenerateWindows {
                                     }
                                 }
                                 NativeEventKind::DocumentRevoked { document, .. } => {
-                                    let matches = frame_entry.bound().ok().is_some_and(|owner| {
-                                        owner
-                                            .context
-                                            .authority_ref::<NativeOwnerAuthority>()
-                                            .is_some_and(|proof| {
-                                                proof.origin.identity() == document
-                                            })
-                                    });
-                                    if matches {
+                                    if frame_entry.bound().ok().is_some_and(|owner| {
+                                        owner_origin(&owner).is_some_and(|proof| {
+                                            proof.origin.identity() == document
+                                        })
+                                    }) {
                                         frame_entry.revoke();
                                     }
                                 }
@@ -490,15 +477,9 @@ impl GenerateWindows {
                                     frame_entry.revoke()
                                 }
                                 NativeEventKind::DocumentReady { context } => {
-                                    let binding = frame_entry
-                                        .binding
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner())
-                                        .clone();
+                                    let binding = lock_mutex(&frame_entry.binding).clone();
                                     if let Binding::Bound { owner, events } = binding
-                                        && owner
-                                            .context
-                                            .authority_ref::<NativeOwnerAuthority>()
+                                        && owner_origin(&owner)
                                             .is_some_and(|proof| proof.origin == *context)
                                         && !frame_entry.identity.pending.is_cancelled()
                                         && !frame_entry.identity.ready.swap(true, Ordering::AcqRel)
@@ -521,19 +502,12 @@ impl GenerateWindows {
                             if created.view != view || open_entry.identity.pending.is_cancelled() {
                                 return;
                             }
-                            let binding = open_entry
-                                .binding
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .clone();
-                            let Binding::Bound { owner, events } = binding else {
+                            let Binding::Bound { owner, events } =
+                                lock_mutex(&open_entry.binding).clone()
+                            else {
                                 return;
                             };
-                            if !owner
-                                .context
-                                .authority_ref::<NativeOwnerAuthority>()
-                                .is_some_and(|proof| proof.origin == *origin)
-                            {
+                            if !owner_origin(&owner).is_some_and(|proof| proof.origin == *origin) {
                                 return;
                             }
                             if let Some(target) = crate::host::window_open::external_target(
@@ -550,9 +524,7 @@ impl GenerateWindows {
                             let bound = closed_entry.first_events.get().cloned();
                             closed_entry.revoke();
                             {
-                                let mut entries = closed_entries
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
+                                let mut entries = lock_mutex(&closed_entries);
                                 if entries.get(&window).is_some_and(|entry| {
                                     Arc::ptr_eq(&entry.identity, &closed_entry.identity)
                                 }) {
@@ -729,34 +701,44 @@ impl GenerateWindows {
         })
     }
 
+    fn query_or_closed<T: Send + 'static>(
+        &self,
+        authority: &GenerateAuthority,
+        window: WindowId,
+        on_closed: impl FnOnce(&WindowProof) -> T,
+        on_live: impl FnOnce(&Self, Entry) -> Result<T, String>,
+        on_gone: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        if authority.is_closed_event() {
+            let proof = self.closed_proof(authority)?;
+            if proof.window != window {
+                return Err("The closed window does not match.".into());
+            }
+            return Ok(on_closed(proof));
+        }
+        let source = self.source(authority)?;
+        match self.lock_entries()?.get(&window).cloned() {
+            Some(entry) => on_live(self, entry),
+            None => native_owner::with_owner_effect(&source, &authority.cancel, on_gone)
+                .ok_or_else(|| LOST.into()),
+        }
+    }
+
     pub(super) fn view(
         &self,
         authority: &GenerateAuthority,
         window: WindowId,
     ) -> Result<Option<ViewId>, String> {
-        if authority.is_closed_event() {
-            return self.closed_proof(authority).and_then(|proof| {
-                if proof.window != window {
-                    return Err("The closed window does not match.".into());
-                }
-                Ok(proof.identity.created.get().map(|created| created.view))
-            });
-        }
-        let source = self.source(authority)?;
-        let entry = self
-            .entries
-            .lock()
-            .map_err(|_| "The generate window registry is unavailable.")?
-            .get(&window)
-            .cloned();
-        match entry {
-            Some(entry) => {
+        self.query_or_closed(
+            authority,
+            window,
+            |proof| proof.identity.created.get().map(|c| c.view),
+            |this, entry| {
                 let view = entry.created()?.view;
-                self.with_entry(authority, entry, move |_, _| Ok(Some(view)))
-            }
-            None => native_owner::with_owner_effect(&source, &authority.cancel, || None)
-                .ok_or_else(|| LOST.into()),
-        }
+                this.with_entry(authority, entry, move |_, _| Ok(Some(view)))
+            },
+            || None,
+        )
     }
 
     pub(super) fn is_destroyed(
@@ -764,86 +746,49 @@ impl GenerateWindows {
         authority: &GenerateAuthority,
         window: WindowId,
     ) -> Result<bool, String> {
-        if authority.is_closed_event() {
-            return self.closed_proof(authority).and_then(|proof| {
-                if proof.window == window {
-                    Ok(true)
-                } else {
-                    Err("The closed window does not match.".into())
-                }
-            });
-        }
-        let source = self.source(authority)?;
-        let entry = self
-            .entries
-            .lock()
-            .map_err(|_| "The generate window registry is unavailable.")?
-            .get(&window)
-            .cloned();
-        match entry {
-            Some(entry) => self.with_entry(authority, entry, |cx, window| {
-                Ok(cx.views.label_of_window(window).is_none())
-            }),
-            None => native_owner::with_owner_effect(&source, &authority.cancel, || true)
-                .ok_or_else(|| LOST.into()),
-        }
+        self.query_or_closed(
+            authority,
+            window,
+            |_| true,
+            |this, entry| {
+                this.with_entry(authority, entry, |cx, window| {
+                    Ok(cx.views.label_of_window(window).is_none())
+                })
+            },
+            || true,
+        )
     }
 
     pub(super) fn is_minimized(
         &self,
-        authority: &GenerateAuthority,
+        auth: &GenerateAuthority,
         window: WindowId,
     ) -> Result<bool, String> {
-        self.with_window(authority, window, |native| {
-            native.is_minimized().map_err(|error| error.to_string())
+        self.with_window(auth, window, |n| {
+            n.is_minimized().map_err(|e| e.to_string())
         })
     }
-    pub(super) fn restore(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.with_window(authority, window, |native| {
-            native.unminimize().map_err(|error| error.to_string())
-        })
+    pub(super) fn restore(&self, auth: &GenerateAuthority, window: WindowId) -> Result<(), String> {
+        self.with_window(auth, window, |n| n.unminimize().map_err(|e| e.to_string()))
     }
-    pub(super) fn show(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.with_entry(authority, self.entry(window)?, |cx, window| {
-            cx.windows.show(window, true)
-        })
+    pub(super) fn show(&self, auth: &GenerateAuthority, window: WindowId) -> Result<(), String> {
+        self.with_entry(auth, self.entry(window)?, |cx, w| cx.windows.show(w, true))
     }
-    pub(super) fn focus(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.with_window(authority, window, |native| {
-            native.set_focus().map_err(|error| error.to_string())
-        })
+    pub(super) fn focus(&self, auth: &GenerateAuthority, window: WindowId) -> Result<(), String> {
+        self.with_window(auth, window, |n| n.set_focus().map_err(|e| e.to_string()))
     }
-    pub(super) fn close(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.with_entry(authority, self.entry(window)?, |cx, window| {
-            cx.windows.close_window(window)
+    pub(super) fn close(&self, auth: &GenerateAuthority, window: WindowId) -> Result<(), String> {
+        self.with_entry(auth, self.entry(window)?, |cx, w| {
+            cx.windows.close_window(w)
         })
     }
     pub(super) fn remove_menu(
         &self,
-        authority: &GenerateAuthority,
+        auth: &GenerateAuthority,
         window: WindowId,
     ) -> Result<(), String> {
-        self.with_window(authority, window, |native| {
-            native
-                .remove_menu()
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+        self.with_window(auth, window, |n| {
+            n.remove_menu().map(|_| ()).map_err(|e| e.to_string())
         })
     }
     pub(super) fn update_caption(

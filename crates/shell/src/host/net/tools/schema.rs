@@ -31,6 +31,8 @@ use jsonschema::{Draft, Validator};
 use main_core::packages::mcp_sdk::client::OutputCheck;
 use serde_json::Value;
 
+use crate::host::net::lock_mutex;
+
 /// The compiled validators, by the number `compile` gave
 #[derive(Default)]
 pub(super) struct OutputSchemas {
@@ -60,10 +62,7 @@ impl OutputSchemas {
             options.with_draft(Draft::Draft7)
         };
         let validator = options.build(&schema).map_err(|error| error.to_string())?;
-        let mut compiled = self
-            .validators
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut compiled = lock_mutex(&self.validators);
         compiled.next += 1;
         let number = compiled.next;
         compiled.by_number.insert(number, validator);
@@ -72,10 +71,7 @@ impl OutputSchemas {
 
     /// `validator(structuredContent)`
     pub(super) fn check(&self, number: u64, content: &JsonValue) -> OutputCheck {
-        let compiled = self
-            .validators
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let compiled = lock_mutex(&self.validators);
         let Some(validator) = compiled.by_number.get(&number) else {
             return OutputCheck::Threw(format!("no validator {number}"));
         };

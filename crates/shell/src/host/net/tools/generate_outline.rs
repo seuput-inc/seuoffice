@@ -58,28 +58,25 @@ fn leading_blanks(line: &str) -> usize {
         .count()
 }
 
+fn next_column(column: usize, byte: u8) -> usize {
+    if byte == b'\t' {
+        column + 4 - column % 4
+    } else {
+        column + 1
+    }
+}
+
 fn column_at(line: &str, count: usize) -> usize {
-    line.bytes().take(count).fold(0, |column, byte| {
-        if byte == b'\t' {
-            column + 4 - column % 4
-        } else {
-            column + 1
-        }
-    })
+    line.bytes().take(count).fold(0, next_column)
 }
 
 fn without_indent(line: &str, columns: usize) -> &str {
-    let mut at = 0;
-    let mut column = 0;
+    let (mut at, mut column) = (0, 0);
     for byte in line.bytes() {
         if column >= columns || !matches!(byte, b' ' | b'\t') {
             break;
         }
-        column = if byte == b'\t' {
-            column + 4 - column % 4
-        } else {
-            column + 1
-        };
+        column = next_column(column, byte);
         at += 1;
     }
     &line[at..]
@@ -559,41 +556,15 @@ fn note_of(draft: &Draft, above: &[String], after: &[String]) -> Option<String> 
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
-fn new_id() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    ))
-}
-
 fn sheets(outline: &str, untitled: &str) -> Result<Vec<Value>, String> {
     let mut parsed = Outline::read(outline);
     let roots = parsed.roots(untitled);
     let mut sheets = Vec::with_capacity(roots.len());
     let mut topics: Vec<Option<Value>> = (0..parsed.drafts.len()).map(|_| None).collect();
     for (title, root) in roots {
-        let sheet_id = new_id()?;
-        let root_id = new_id()?;
-        let theme = default_theme()?;
+        let sheet_id = jscompat::random_uuid();
+        let root_id = jscompat::random_uuid();
+        let theme = default_theme();
         let mut pending = vec![(root, root_id, false)];
         while let Some((at, id, visited)) = pending.pop() {
             let draft = &parsed.drafts[at];
@@ -614,12 +585,12 @@ fn sheets(outline: &str, untitled: &str) -> Result<Vec<Value>, String> {
                 }
                 topics[at] = Some(topic);
                 pending.push((at, String::new(), true));
-                let children = draft
-                    .children
-                    .iter()
-                    .map(|child| Ok((*child, new_id()?, false)))
-                    .collect::<Result<Vec<_>, String>>()?;
-                pending.extend(children);
+                pending.extend(
+                    draft
+                        .children
+                        .iter()
+                        .map(|child| (*child, jscompat::random_uuid(), false)),
+                );
             } else if !draft.children.is_empty() {
                 let children = draft
                     .children
@@ -661,7 +632,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
 /// The default loaded by the package index (`pill/paper/light`). These are
 /// writtenThemeProperties plus the new sheet's default line settings; ids
 /// remain fresh for every level, as themeTable writes them.
-fn default_theme() -> Result<Value, String> {
+fn default_theme() -> Value {
     let properties = [
         (
             "map",
@@ -684,10 +655,13 @@ fn default_theme() -> Result<Value, String> {
     for (name, properties) in properties {
         table.insert(
             name.to_owned(),
-            object([("id", Value::String(new_id()?)), ("properties", properties)]),
+            object([
+                ("id", Value::String(jscompat::random_uuid())),
+                ("properties", properties),
+            ]),
         );
     }
-    Ok(Value::Object(table))
+    Value::Object(table)
 }
 
 /// Mirrors JSON.stringify for this generated string-only model without
@@ -742,6 +716,14 @@ fn serialize(sheets: &[Value]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn attached_children(topic: &Value) -> Option<&[Value]> {
+    topic
+        .get("children")
+        .and_then(|children| children.get("attached"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+}
+
 fn check_structure(sheets: &[Value]) -> Result<(), String> {
     if sheets.is_empty() {
         return Err("the file has no sheet".into());
@@ -760,11 +742,7 @@ fn check_structure(sheets: &[Value]) -> Result<(), String> {
                     "sheet {index}: topic id {id} is used more than once"
                 ));
             }
-            if let Some(children) = topic
-                .get("children")
-                .and_then(|children| children.get("attached"))
-                .and_then(Value::as_array)
-            {
+            if let Some(children) = attached_children(topic) {
                 if !children.is_empty() && depth >= MAX_TOPIC_DEPTH {
                     return Err(format!(
                         "sheet {index}: topics are nested deeper than {MAX_TOPIC_DEPTH} levels"
@@ -788,10 +766,7 @@ pub(super) fn first_sheet_root(outline: &str, untitled: &str) -> Result<XmindTop
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            attached: topic
-                .get("children")
-                .and_then(|children| children.get("attached"))
-                .and_then(Value::as_array)
+            attached: attached_children(topic)
                 .map(|children| children.iter().map(project).collect())
                 .unwrap_or_default(),
         }
@@ -863,11 +838,7 @@ mod tests {
                 out[key] = value.clone();
             }
         }
-        if let Some(children) = topic
-            .get("children")
-            .and_then(|children| children.get("attached"))
-            .and_then(Value::as_array)
-        {
+        if let Some(children) = attached_children(topic) {
             out["children"] = Value::Array(children.iter().map(shape).collect());
         }
         out

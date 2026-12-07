@@ -7,6 +7,7 @@
 use main_core::packages::i18n::{Lang, install_lang};
 use main_core::shell::app_settings::read_app_settings;
 use shell_contract::Hosts;
+use shell_ipc_w::editor_files::ParsedKind;
 
 use super::super::HostContext;
 use crate::paths::ShellPaths;
@@ -42,11 +43,12 @@ fn system_locale() -> Option<String> {
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
-/// `Date.now()`
-fn now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+pub(super) fn parsed_kind_str(kind: ParsedKind) -> &'static str {
+    match kind {
+        ParsedKind::Text => "text",
+        ParsedKind::Image => "image",
+        ParsedKind::Unsupported => "unsupported",
+    }
 }
 
 pub fn install(hosts: &mut Hosts, cx: &HostContext) {

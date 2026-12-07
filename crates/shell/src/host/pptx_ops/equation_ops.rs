@@ -1,18 +1,28 @@
 mod omml_linear;
 
-use super::registry::{OpContext, field, op_name, record, resolve_element, resolve_slide, string};
 use jscompat::JsNum;
 use pptx_engine::insert::{NewElementOptions, add_element};
 use pptx_engine::types::{EmuRect, Paragraph, SlideElement, TextAlign, TextBody, TextRun};
 use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
+use super::registry::{
+    OpContext, ensure_op, ensure_text_element, field, ipc_obj, now_ms, num_field, op_name, present,
+    record, resolve_element, resolve_slide, slide_elements, str_field, text,
+};
+
 const M_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 
 fn latex(op: &IpcValue) -> Result<&str, String> {
     let name = op_name(op);
-    let latex = field(op, "latex").and_then(string).filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("op \"{name}\" needs \"latex\": the formula, e.g. \"E = mc^2\" or \"\\\\frac{{a}}{{b}}\"."))?;
-    omml::latex_to_omml(latex).map_err(|e| format!("op \"{name}\": \"latex\" uses syntax the converter does not cover ({e}). Supported: \\\\frac, \\\\sqrt, ^, _, \\\\sum/\\\\int with limits, \\\\left( \\\\right), matrices, Greek letters, \\\\text{{}}."))?;
+    let latex = str_field(op, "latex")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            format!("op \"{name}\" needs \"latex\": the formula, e.g. \"E = mc^2\" or \"\\\\frac{{a}}{{b}}\".")
+        })?;
+    omml::latex_to_omml(latex).map_err(|e| {
+        format!("op \"{name}\": \"latex\" uses syntax the converter does not cover ({e}). Supported: \\\\frac, \\\\sqrt, ^, _, \\\\sum/\\\\int with limits, \\\\left( \\\\right), matrices, Greek letters, \\\\text{{}}.")
+    })?;
     Ok(latex)
 }
 
@@ -27,18 +37,16 @@ fn position(op: &IpcValue) -> Result<bool, String> {
         )),
     }
 }
+
 fn optional_box(op: &IpcValue) -> Result<Option<EmuRect>, String> {
-    let Some(value) = field(op, "box").filter(|v| !matches!(v, IpcValue::Undefined)) else {
+    let Some(value) = field(op, "box").filter(|v| present(Some(v))) else {
         return Ok(None);
     };
-    let number = |key| match field(value, key) {
-        Some(IpcValue::Number(n)) if n.is_finite() => Some(*n),
-        _ => None,
-    };
-    let rect = number("x")
-        .zip(number("y"))
-        .zip(number("cx").or_else(|| number("w")))
-        .zip(number("cy").or_else(|| number("h")));
+    let finite = |key| num_field(value, key).filter(|n| n.is_finite());
+    let rect = finite("x")
+        .zip(finite("y"))
+        .zip(finite("cx").or_else(|| finite("w")))
+        .zip(finite("cy").or_else(|| finite("h")));
     match rect {
         Some((((x, y), cx), cy)) if cx > 0.0 && cy > 0.0 => Ok(Some(EmuRect {
             x: JsNum(x),
@@ -52,16 +60,17 @@ fn optional_box(op: &IpcValue) -> Result<Option<EmuRect>, String> {
         )),
     }
 }
+
 fn equation_run(latex: &str) -> Result<TextRun, String> {
     let inner = omml::latex_to_omml(latex).map_err(|e| e.to_string())?;
     let math = format!("<m:oMath xmlns:m=\"{M_NS}\">{inner}</m:oMath>");
     let linear = omml_linear::omml_to_text(&math);
-    let text = if linear.is_empty() {
+    let label = if linear.is_empty() {
         latex.trim().to_owned()
     } else {
         linear
     };
-    let escaped = text
+    let escaped = label
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
@@ -69,63 +78,45 @@ fn equation_run(latex: &str) -> Result<TextRun, String> {
         "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\"><a14:m><m:oMathPara xmlns:m=\"{M_NS}\"><m:oMathParaPr><m:jc m:val=\"centerGroup\"/></m:oMathParaPr>{math}</m:oMathPara></a14:m></mc:Choice><mc:Fallback><a:r><a:rPr lang=\"en-US\" dirty=\"0\"/><a:t>{escaped}</a:t></a:r></mc:Fallback></mc:AlternateContent>"
     );
     let mut run = TextRun::default();
-    run.text.set(text);
+    run.text.set(label);
     run.raw_xml.set(raw);
     Ok(run)
 }
+
 fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> {
     latex(op)?;
     position(op)?;
+    let has_el = present(field(op, "target").and_then(|v| field(v, "el")));
     if optional_box(op)?.is_some() {
         resolve_slide(ctx, op, false)?;
-        if field(op, "target")
-            .and_then(|v| field(v, "el"))
-            .is_some_and(|v| !matches!(v, IpcValue::Undefined))
-        {
-            return Err(format!(
-                "op \"{}\": give either target.el (existing text) or \"box\" (new text box), not both.",
-                op_name(op)
-            ));
-        }
+        ensure_op!(
+            !has_el,
+            "op \"{}\": give either target.el (existing text) or \"box\" (new text box), not both.",
+            op_name(op)
+        );
     } else {
-        if field(op, "target")
-            .and_then(|v| field(v, "el"))
-            .is_none_or(|v| matches!(v, IpcValue::Undefined))
-        {
-            return Err(format!(
-                "op \"{}\" needs target.el (a text or shape element) or \"box\": {{x, y, cx, cy}} to create a text box for the formula.",
-                op_name(op)
-            ));
-        }
+        ensure_op!(
+            has_el,
+            "op \"{}\" needs target.el (a text or shape element) or \"box\": {{x, y, cx, cy}} to create a text box for the formula.",
+            op_name(op)
+        );
         let (target, i) = resolve_element(ctx, op, false)?;
-        let element = &ctx.slide(&target).elements.as_deref().unwrap_or(&[])[i];
-        let kind = match element {
-            SlideElement::Text(_) => None,
-            SlideElement::Picture(_) => Some("picture"),
-            SlideElement::Group(_) => Some("group"),
-            SlideElement::Table(_) => Some("table"),
-            SlideElement::Chart(_) => Some("chart"),
-            SlideElement::Passthrough(_) => Some("passthrough"),
-        };
-        if let Some(kind) = kind {
-            return Err(format!(
-                "op \"{}\" targets a {kind} element — it only works on text/shape elements.",
-                op_name(op)
-            ));
-        }
+        ensure_text_element(op, &slide_elements(ctx.slide(&target))[i])?;
     }
     Ok(())
 }
+
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     (op_name(op) == "insertEquation").then(|| validate_inner(op, ctx))
 }
+
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
     if op_name(op) != "insertEquation" {
         return None;
     }
     Some((|| {
         let run = equation_run(latex(op)?)?;
-        let text = run.text.as_deref().unwrap_or_default().to_owned();
+        let label = run.text.as_deref().unwrap_or_default().to_owned();
         let start = position(op)?;
         let mut para = Paragraph::default();
         para.runs.set(vec![run]);
@@ -144,16 +135,14 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 flip_h: None,
                 flip_v: None,
             };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis() as f64;
-            let element =
-                add_element(ctx.slide_mut(&target), &opts, &jscompat::random_uuid(), now)?;
-            result.created = Some(vec![IpcValue::String(
-                element.id.as_deref().unwrap_or_default().to_owned(),
-            )]);
-            result.after = IpcValue::Object(vec![("text".into(), IpcValue::String(text))]);
+            let element = add_element(
+                ctx.slide_mut(&target),
+                &opts,
+                &jscompat::random_uuid(),
+                now_ms()?,
+            )?;
+            result.created = Some(vec![text(element.id.as_deref().unwrap_or_default())]);
+            result.after = ipc_obj! { "text" => text(label) };
         } else {
             let (target, i) = resolve_element(ctx, op, false)?;
             let SlideElement::Text(element) = &mut ctx
@@ -194,10 +183,8 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
             }
             let count = paragraphs.len();
             element.dirty.set(true);
-            result.after = IpcValue::Object(vec![
-                ("text".into(), IpcValue::String(text)),
-                ("paragraphs".into(), IpcValue::Number(count as f64)),
-            ]);
+            result.after =
+                ipc_obj! { "text" => text(label), "paragraphs" => IpcValue::Number(count as f64) };
         }
         Ok(result)
     })())
@@ -206,6 +193,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn equation_has_typeset_math_and_readable_fallback() {
         let run = equation_run(r"\frac{a+b}{c}").unwrap();
@@ -215,67 +203,44 @@ mod tests {
         assert!(xml.contains("<m:f>"));
         assert!(xml.contains("<a:t>(a+b)/c</a:t>"));
     }
+
     #[test]
     fn validates_box_and_position() {
-        let op = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("insertEquation".into())),
-            (
-                "box".into(),
-                IpcValue::Object(vec![
-                    ("x".into(), IpcValue::Number(0.0)),
-                    ("y".into(), IpcValue::Number(1.0)),
-                    ("w".into(), IpcValue::Number(2.0)),
-                    ("h".into(), IpcValue::Number(3.0)),
-                ]),
-            ),
-        ]);
+        let op = ipc_obj! {
+            "op" => text("insertEquation"),
+            "box" => ipc_obj! {
+                "x" => IpcValue::Number(0.0), "y" => IpcValue::Number(1.0),
+                "w" => IpcValue::Number(2.0), "h" => IpcValue::Number(3.0),
+            },
+        };
         assert_eq!(optional_box(&op).unwrap().unwrap().cx.0, 2.0);
         assert!(!position(&op).unwrap());
-        let invalid = IpcValue::Object(vec![("box".into(), IpcValue::Null)]);
-        assert!(optional_box(&invalid).is_err());
+        assert!(optional_box(&ipc_obj! { "box" => IpcValue::Null }).is_err());
     }
+
     #[test]
     fn inserts_math_into_new_textbox_and_existing_text() {
         let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
         let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        let mut ctx = OpContext {
-            opened: &mut opened,
-            parts: Default::default(),
-            touched_parts: Default::default(),
-            withhold: false,
+        let mut ctx = OpContext::new(&mut opened);
+        let box_op = ipc_obj! {
+            "op" => text("insertEquation"),
+            "latex" => text(r"\frac{a}{b}"),
+            "target" => ipc_obj! { "slide" => IpcValue::Number(0.0) },
+            "box" => ipc_obj! {
+                "x" => IpcValue::Number(0.0), "y" => IpcValue::Number(0.0),
+                "cx" => IpcValue::Number(10000.0), "cy" => IpcValue::Number(10000.0),
+            },
         };
-        let box_op = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("insertEquation".into())),
-            ("latex".into(), IpcValue::String(r"\frac{a}{b}".into())),
-            (
-                "target".into(),
-                IpcValue::Object(vec![("slide".into(), IpcValue::Number(0.0))]),
-            ),
-            (
-                "box".into(),
-                IpcValue::Object(vec![
-                    ("x".into(), IpcValue::Number(0.0)),
-                    ("y".into(), IpcValue::Number(0.0)),
-                    ("cx".into(), IpcValue::Number(10000.0)),
-                    ("cy".into(), IpcValue::Number(10000.0)),
-                ]),
-            ),
-        ]);
         validate(&box_op, &mut ctx).unwrap().unwrap();
         let created = apply(&box_op, &mut ctx).unwrap().unwrap();
-        assert_eq!(field(&created.after, "text").and_then(string), Some("a/b"));
+        assert_eq!(str_field(&created.after, "text"), Some("a/b"));
         let id = created.created.unwrap().remove(0);
-        let append = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("insertEquation".into())),
-            ("latex".into(), IpcValue::String("x^2".into())),
-            (
-                "target".into(),
-                IpcValue::Object(vec![
-                    ("slide".into(), IpcValue::Number(0.0)),
-                    ("el".into(), id),
-                ]),
-            ),
-        ]);
+        let append = ipc_obj! {
+            "op" => text("insertEquation"),
+            "latex" => text("x^2"),
+            "target" => ipc_obj! { "slide" => IpcValue::Number(0.0), "el" => id },
+        };
         validate(&append, &mut ctx).unwrap().unwrap();
         let edited = apply(&append, &mut ctx).unwrap().unwrap();
         assert_eq!(

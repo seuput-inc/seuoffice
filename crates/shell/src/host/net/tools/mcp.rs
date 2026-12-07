@@ -18,6 +18,7 @@ use super::super::http;
 use super::current_lang;
 use super::schema::OutputSchemas;
 use crate::host::HostContext;
+use crate::host::net::{on_core_local_cb, on_core_provided, provided_first};
 use crate::host::w::on_core;
 use shell_ipc_d2::docs::editors::DocsEditors;
 use shell_ipc_w::tabs::TabsState;
@@ -174,21 +175,27 @@ impl McpShell for ShellMcpShell {
 
 struct ShellMcpTabs;
 
-impl McpTabs for ShellMcpTabs {
-    fn open_blank_docs_tab(&self, done: Box<dyn FnOnce(Result<ViewId, String>)>) {
-        let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let pending = done.clone();
-        let ran = crate::host::w::on_core_local(move |provided| {
-            let Some(done) = pending.borrow_mut().take() else {
-                return;
-            };
-            let Some(tabs) = provided.all::<TabsState>().into_iter().next() else {
+#[allow(clippy::type_complexity)]
+fn open_blank_tab(
+    surface: shell_contract::Surface,
+    open: fn(
+        &TabsState,
+        shell_contract::ipc::NativeInvocationOperation,
+        Box<dyn FnOnce(Result<ViewId, String>)>,
+    ),
+    done: Box<dyn FnOnce(Result<ViewId, String>)>,
+) {
+    on_core_local_cb(
+        done,
+        || Err("SeuOffice is not ready".into()),
+        |provided, done| {
+            let Some(tabs) = provided_first::<TabsState>(provided) else {
                 return done(Err("SeuOffice is not ready".into()));
             };
             let cancel = shell_contract::runtime::CancelToken::default();
             let operation = match crate::host::native_commands::issue(
                 shell_contract::ipc::NativeEditorCommand::NewDocument {
-                    surface: shell_contract::Surface::Docs,
+                    surface,
                     directory: None,
                 },
                 cancel.clone(),
@@ -196,68 +203,44 @@ impl McpTabs for ShellMcpTabs {
                 Ok(operation) => operation,
                 Err(error) => return done(Err(error)),
             };
-            tabs.open_mcp_blank_docs_native(
+            open(
+                &tabs,
                 operation,
                 Box::new(move |result| {
                     drop(cancel);
                     done(result);
                 }),
             );
-        });
-        if !ran && let Some(done) = done.borrow_mut().take() {
-            done(Err("SeuOffice is not ready".into()));
-        }
+        },
+    );
+}
+
+impl McpTabs for ShellMcpTabs {
+    fn open_blank_docs_tab(&self, done: Box<dyn FnOnce(Result<ViewId, String>)>) {
+        open_blank_tab(
+            shell_contract::Surface::Docs,
+            TabsState::open_mcp_blank_docs_native,
+            done,
+        );
     }
 
     fn authorize_docs_save(&self, view: ViewId, path: &str) {
         let path = path.to_owned();
-        on_core(move |provided| {
-            if let Some(editor) = provided.all::<DocsEditors>().into_iter().next() {
-                editor.authorize_mcp_doc_write(view, &path);
-            }
+        on_core_provided::<DocsEditors, _>(move |editor| {
+            editor.authorize_mcp_doc_write(view, &path);
         });
     }
 
     fn abandon_blank_docs_tab(&self, view: ViewId) {
-        on_core(move |provided| {
-            if let Some(tabs) = provided.all::<TabsState>().into_iter().next() {
-                tabs.abandon_mcp_blank_docs(view);
-            }
-        });
+        on_core_provided::<TabsState, _>(move |tabs| tabs.abandon_mcp_blank_docs(view));
     }
 
     fn open_blank_sheets_tab(&self, done: Box<dyn FnOnce(Result<ViewId, String>)>) {
-        let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let pending = done.clone();
-        let ran = crate::host::w::on_core_local(move |provided| {
-            let Some(done) = pending.borrow_mut().take() else {
-                return;
-            };
-            let Some(tabs) = provided.all::<TabsState>().into_iter().next() else {
-                return done(Err("SeuOffice is not ready".into()));
-            };
-            let cancel = shell_contract::runtime::CancelToken::default();
-            let operation = match crate::host::native_commands::issue(
-                shell_contract::ipc::NativeEditorCommand::NewDocument {
-                    surface: shell_contract::Surface::Sheets,
-                    directory: None,
-                },
-                cancel.clone(),
-            ) {
-                Ok(operation) => operation,
-                Err(error) => return done(Err(error)),
-            };
-            tabs.open_mcp_blank_sheets_native(
-                operation,
-                Box::new(move |result| {
-                    drop(cancel);
-                    done(result);
-                }),
-            );
-        });
-        if !ran && let Some(done) = done.borrow_mut().take() {
-            done(Err("SeuOffice is not ready".into()));
-        }
+        open_blank_tab(
+            shell_contract::Surface::Sheets,
+            TabsState::open_mcp_blank_sheets_native,
+            done,
+        );
     }
 
     fn authorize_sheets_save(&self, view: ViewId, path: &str) {
@@ -270,10 +253,6 @@ impl McpTabs for ShellMcpTabs {
     }
 
     fn abandon_blank_sheets_tab(&self, view: ViewId) {
-        on_core(move |provided| {
-            if let Some(tabs) = provided.all::<TabsState>().into_iter().next() {
-                tabs.abandon_mcp_blank_sheets(view);
-            }
-        });
+        on_core_provided::<TabsState, _>(move |tabs| tabs.abandon_mcp_blank_sheets(view));
     }
 }

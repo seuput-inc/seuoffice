@@ -9,7 +9,7 @@ use std::time::Duration;
 use jscompat::{JsonValue, json_parse, json_stringify};
 use main_core::packages::ai_provider::jsval::{as_str, number, object, prop, text};
 
-use crate::host::net::http;
+use crate::host::net::{header_str, http};
 
 const ENDPOINT: &str = "https://search.parallel.ai/mcp";
 /// `LATEST_PROTOCOL_VERSION` of the MCP SDK the TypeScript runs on
@@ -73,12 +73,8 @@ impl Session {
             builder = builder.header("mcp-protocol-version", version);
         }
         let mut response = builder.send().await.map_err(|e| e.to_string())?;
-        if let Some(id) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            self.id = Some(id.to_owned());
+        if let Some(id) = header_str(response.headers(), "mcp-session-id") {
+            self.id = Some(id);
         }
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status().as_u16()));
@@ -86,10 +82,7 @@ impl Session {
         let Some(id) = expect else {
             return Ok(None);
         };
-        let stream = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
+        let stream = header_str(response.headers(), "content-type")
             .is_some_and(|kind| kind.starts_with("text/event-stream"));
         let message = if stream {
             let mut buffer = Vec::<u8>::new();
