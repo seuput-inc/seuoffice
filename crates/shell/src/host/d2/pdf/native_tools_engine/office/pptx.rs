@@ -150,12 +150,7 @@ fn add_text(slide: &mut Slide, block: &TextBlock, map: &Mapper) -> Result<(), St
         let b = block.bounds;
         let rect = if border.side == "left" {
             let x1 = b.x0 - border.space_pt;
-            Rect {
-                x0: x1 - border.width_pt,
-                x1,
-                y0: b.y0,
-                y1: b.y1,
-            }
+            Rect::new(x1 - border.width_pt, b.y0, x1, b.y1)
         } else {
             let x0 = b.x0 + border.indent_left_pt.unwrap_or(0.0);
             let x1 = (b.x1 - border.indent_right_pt.unwrap_or(0.0)).max(x0 + 1.0);
@@ -164,12 +159,7 @@ fn add_text(slide: &mut Slide, block: &TextBlock, map: &Mapper) -> Result<(), St
             } else {
                 b.y0 - border.space_pt
             };
-            Rect {
-                x0,
-                x1,
-                y0: y - border.width_pt / 2.0,
-                y1: y + border.width_pt / 2.0,
-            }
+            Rect::new(x0, y - border.width_pt / 2.0, x1, y + border.width_pt / 2.0)
         };
         let mut opts = options("rect", map.rect(rect));
         opts.fill_color = Some(format!("#{}", border.color));
@@ -483,12 +473,7 @@ mod tests {
             ..Default::default()
         };
         let mapper = Mapper::new(&second, 720.0, 540.0);
-        let rect = mapper.rect(Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 360.0,
-            y1: 540.0,
-        });
+        let rect = mapper.rect(Rect::new(0.0, 0.0, 360.0, 540.0));
         assert_eq!(rect.x.0, 180.0 * EMU);
         let bytes = rebuild(&[first, second]).unwrap();
         let deck = open_pptx(&bytes).unwrap();
@@ -499,36 +484,19 @@ mod tests {
     #[test]
     fn vertical_and_horizontal_merges_keep_grid_shape() {
         let cell = |y0, y1, merge| TableCell {
-            bounds: Rect {
-                x0: 0.0,
-                y0,
-                x1: 100.0,
-                y1,
-            },
+            bounds: Rect::new(0.0, y0, 100.0, y1),
             grid_span: 2,
             v_merge: merge,
-            fill: None,
-            v_align: None,
-            soft_edges: None,
-            blocks: Vec::new(),
+            ..Default::default()
         };
         let table = TableBlock {
-            bounds: Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 100.0,
-                y1: 40.0,
-            },
+            bounds: Rect::new(0.0, 0.0, 100.0, 40.0),
             col_widths_pt: vec![50.0, 50.0],
             rows: vec![
                 vec![cell(20.0, 40.0, Some("restart".into()))],
                 vec![cell(0.0, 20.0, Some("continue".into()))],
             ],
-            confidence: None,
-            border_color: None,
-            form: false,
-            separator_rule: None,
-            spacing_before_pt: None,
+            ..Default::default()
         };
         let page = IrPage {
             width_pt: 100.0,

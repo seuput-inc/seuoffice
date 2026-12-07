@@ -1,11 +1,15 @@
 //! The JPEG/PNG header test used by the PDF tools picker.
 
-/// Matches `readImageInfo`'s JPEG/PNG orientation test, including malformed
-/// EXIF entries and multiple APP1 segments before the start-of-frame.
-pub(super) fn unrotated_image(bytes: &[u8]) -> bool {
-    if bytes.len() >= 24 && bytes[..8] == [0x89, b'P', b'N', b'G', 13, 10, 26, 10] {
-        return is_image(bytes);
-    }
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.len() >= 24
+        && bytes[..8] == PNG_MAGIC
+        && u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) > 0
+        && u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) > 0
+}
+
+fn check_jpeg(bytes: &[u8], require_unrotated: bool) -> bool {
     if bytes.len() < 4 || bytes[..2] != [0xff, 0xd8] {
         return false;
     }
@@ -30,14 +34,18 @@ pub(super) fn unrotated_image(bytes: &[u8]) -> bool {
         }
         let body = at + 4;
         let end = at + 2 + length;
-        if marker == 0xe1 && end - body > 6 && &bytes[body..body + 4] == b"Exif" {
+        if require_unrotated
+            && marker == 0xe1
+            && end - body > 6
+            && &bytes[body..body + 4] == b"Exif"
+        {
             orientation = exif_orientation(bytes, body + 6, end);
         }
         if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             if end - body < 5 {
                 return false;
             }
-            return orientation == 1
+            return (!require_unrotated || orientation == 1)
                 && bytes[body + 1..body + 3] != [0, 0]
                 && bytes[body + 3..body + 5] != [0, 0];
         }
@@ -47,6 +55,12 @@ pub(super) fn unrotated_image(bytes: &[u8]) -> bool {
         at = end;
     }
     false
+}
+
+/// Matches `readImageInfo`'s JPEG/PNG orientation test, including malformed
+/// EXIF entries and multiple APP1 segments before the start-of-frame.
+pub(super) fn unrotated_image(bytes: &[u8]) -> bool {
+    is_png(bytes) || check_jpeg(bytes, true)
 }
 
 fn exif_orientation(bytes: &[u8], tiff: usize, end: usize) -> u16 {
@@ -99,48 +113,7 @@ fn exif_orientation(bytes: &[u8], tiff: usize, end: usize) -> u16 {
 }
 
 pub(super) fn is_image(bytes: &[u8]) -> bool {
-    if bytes.len() >= 4 && bytes[..2] == [0xff, 0xd8] {
-        let mut at = 2;
-        while at + 4 <= bytes.len() {
-            if bytes[at] != 0xff {
-                return false;
-            }
-            let marker = bytes[at + 1];
-            if marker == 0xff {
-                at += 1;
-                continue;
-            }
-            if marker == 0xd8 || (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
-                at += 2;
-                continue;
-            }
-            let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
-            if length < 2 || at + 2 + length > bytes.len() {
-                return false;
-            }
-            let body = at + 4;
-            let end = at + 2 + length;
-            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                if end - body < 5 {
-                    return false;
-                }
-                let height = u16::from_be_bytes([bytes[body + 1], bytes[body + 2]]);
-                let width = u16::from_be_bytes([bytes[body + 3], bytes[body + 4]]);
-                return width > 0 && height > 0;
-            }
-            if marker == 0xda {
-                return false;
-            }
-            at = end;
-        }
-        return false;
-    }
-    if bytes.len() >= 24 && bytes[..8] == [0x89, b'P', b'N', b'G', 13, 10, 26, 10] {
-        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return width > 0 && height > 0;
-    }
-    false
+    check_jpeg(bytes, false) || is_png(bytes)
 }
 
 #[cfg(test)]

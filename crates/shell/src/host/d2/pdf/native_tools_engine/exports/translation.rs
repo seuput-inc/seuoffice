@@ -1,4 +1,5 @@
 //! Translation derivation and stored AI readings for PDF structure trees.
+use crate::host::d2::pdf::job_source::{ipc_array as a, ipc_field_or as field, ipc_str_or as s};
 use main_core::packages::pdf_structure::{
     keys::{KeyUnit, translation_block_keys},
     tree_inline::InlineRun,
@@ -9,27 +10,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 mod readings;
-fn field<'a>(v: &'a V, key: &str) -> &'a V {
-    if let V::Object(o) = v {
-        o.iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .unwrap_or(&V::Undefined)
-    } else {
-        &V::Undefined
-    }
-}
 fn text(v: &V) -> &str {
     if let V::String(s) = v { s } else { "" }
 }
-fn s<'a>(v: &'a V, key: &str) -> &'a str {
-    text(field(v, key))
-}
 fn arr(v: &V) -> &[V] {
     if let V::Array(v) = v { v } else { &[] }
-}
-fn a<'a>(v: &'a V, key: &str) -> &'a [V] {
-    arr(field(v, key))
 }
 fn set(v: &mut V, key: &str, value: V) {
     if let V::Object(fields) = v {
@@ -209,22 +194,7 @@ fn native_runs(value: &V) -> Vec<InlineRun> {
         })
         .collect()
 }
-fn units(tree: &V) -> Vec<Unit> {
-    let mut out = Vec::new();
-    let mut add = |key: String, r: &V, b: &V| {
-        let runs = native_runs(r);
-        if runs.iter().any(
-            |r| matches!(r,InlineRun::Text{text} if jscompat::js_regex!(r"\p{L}","u").test(text)),
-        ) {
-            out.push(Unit {
-                key,
-                block: s(b, "id").into(),
-                page: field(b, "page").clone(),
-                fingerprint: s(b, "pageFingerprint").into(),
-                runs,
-            });
-        }
-    };
+fn visit_units(tree: &V, mut add: impl FnMut(String, &V, &V)) {
     for b in a(tree, "blocks") {
         let kind = s(b, "kind");
         if matches!(kind, "heading" | "paragraph" | "listItem") {
@@ -249,6 +219,23 @@ fn units(tree: &V) -> Vec<Unit> {
             add(s(p, "id").into(), field(p, "runs"), p)
         }
     }
+}
+fn units(tree: &V) -> Vec<Unit> {
+    let mut out = Vec::new();
+    visit_units(tree, |key, r, b| {
+        let runs = native_runs(r);
+        if runs.iter().any(
+            |r| matches!(r, InlineRun::Text { text } if jscompat::js_regex!(r"\p{L}", "u").test(text)),
+        ) {
+            out.push(Unit {
+                key,
+                block: s(b, "id").into(),
+                page: field(b, "page").clone(),
+                fingerprint: s(b, "pageFingerprint").into(),
+                runs,
+            });
+        }
+    });
     out
 }
 
@@ -261,38 +248,14 @@ pub(super) struct WritebackUnit {
 
 pub(super) fn writeback_units(tree: &V) -> Vec<WritebackUnit> {
     let mut out = Vec::new();
-    let mut add = |key: String, runs: &V, b: &V| {
+    visit_units(tree, |key, runs, b| {
         out.push(WritebackUnit {
             key,
             block_id: s(b, "id").into(),
             page: field(b, "page").clone(),
             runs: runs.clone(),
         })
-    };
-    for b in a(tree, "blocks") {
-        let kind = s(b, "kind");
-        if matches!(kind, "heading" | "paragraph" | "listItem") {
-            add(s(b, "id").into(), field(b, "runs"), b)
-        }
-        if matches!(kind, "image" | "table") {
-            let c = field(b, "caption");
-            if !matches!(c, V::Undefined | V::Null) {
-                add(s(c, "id").into(), field(c, "runs"), c)
-            }
-        }
-        if kind == "table" {
-            for c in a(field(b, "table"), "cells") {
-                for (k, p) in a(c, "paragraphs").iter().enumerate() {
-                    add(cell_key(s(b, "id"), c, k), p, b)
-                }
-            }
-        }
-    }
-    for n in a(tree, "footnotes") {
-        for p in a(n, "blocks") {
-            add(s(p, "id").into(), field(p, "runs"), p)
-        }
-    }
+    });
     out
 }
 

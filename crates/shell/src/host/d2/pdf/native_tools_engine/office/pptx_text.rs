@@ -152,49 +152,23 @@ mod tests {
     fn span(text: &str, script: Script) -> Span {
         Span {
             text: text.into(),
-            bounds: Rect::default(),
             font_size: 12.0,
             font_family: "Arial".into(),
-            bold: false,
-            italic: false,
             color: "000000".into(),
-            direction: Direction::Ltr,
             script,
-            highlight: None,
-            underline: false,
-            strike: false,
-            char_scale: None,
-            char_spacing_pt: None,
-            note_ref: None,
-            invisible: false,
-            href: None,
+            ..Default::default()
         }
     }
     fn block(a: Span, b: Span, hyphen: bool) -> TextBlock {
         let line = |span, ends| Line {
             spans: vec![span],
-            bounds: Rect::default(),
-            baseline: 0.0,
             ends_with_hyphen: ends,
-            hard_break_before: false,
+            ..Default::default()
         };
         TextBlock {
             lines: vec![line(a, hyphen), line(b, false)],
-            bounds: Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 40.0,
-                y1: 20.0,
-            },
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            bounds: Rect::new(0.0, 0.0, 40.0, 20.0),
+            ..Default::default()
         }
     }
     #[test]

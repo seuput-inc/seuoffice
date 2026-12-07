@@ -159,10 +159,7 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
                         bounds: p.cell.bounds,
                         grid_span: span,
                         v_merge: Some("continue".into()),
-                        fill: None,
-                        v_align: None,
-                        soft_edges: None,
-                        blocks: vec![],
+                        ..Default::default()
                     });
                 }
                 c = p.c1;
@@ -172,23 +169,15 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
                     end += 1;
                 }
                 row.push(TableCell {
-                    bounds: Rect {
-                        x0: xs[c],
-                        x1: xs[end],
-                        y0: ys[r + 1],
-                        y1: ys[r],
-                    },
+                    bounds: Rect::new(xs[c], ys[r + 1], xs[end], ys[r]),
                     grid_span: end - c,
-                    v_merge: None,
-                    fill: None,
-                    v_align: None,
                     soft_edges: Some(SoftEdges {
                         left: true,
                         right: true,
                         top: true,
                         bottom: true,
                     }),
-                    blocks: vec![],
+                    ..Default::default()
                 });
                 c = end;
             }
@@ -202,11 +191,8 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
         bounds: group.iter().map(|t| t.bounds).reduce(Rect::union)?,
         col_widths_pt: xs.windows(2).map(|v| v[1] - v[0]).collect(),
         rows,
-        confidence: None,
         border_color: group.iter().find_map(|t| t.border_color.clone()),
-        form: false,
-        separator_rule: None,
-        spacing_before_pt: None,
+        ..Default::default()
     })
 }
 pub(super) fn merge_side_by_side_panels(tables: Vec<TableBlock>) -> (Vec<TableBlock>, Vec<String>) {

@@ -1,34 +1,11 @@
 //! Native policy for PDF drawings, note threads and raster stamps.
 use super::session::Session;
+use super::{field, list, number, text};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use shell_contract::IpcValue;
 use std::collections::HashMap;
 
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-fn list(value: Option<&IpcValue>) -> &[IpcValue] {
-    match value {
-        Some(IpcValue::Array(v)) => v,
-        _ => &[],
-    }
-}
-fn text(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(v)) => Some(v),
-        _ => None,
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(v)) => Some(*v),
-        _ => None,
-    }
-}
 fn numbers<const N: usize>(value: Option<&IpcValue>) -> Result<[f64; N], String> {
     let values = list(value);
     if values.len() != N {
@@ -57,10 +34,7 @@ fn raw(value: f64) -> String {
     jscompat::number_to_string(value)
 }
 fn handle(session: &mut Session, command: Value) -> Result<u64, String> {
-    session
-        .exchange(command)?
-        .as_u64()
-        .ok_or_else(|| "invalid PDF object handle".into())
+    session.handle(command)
 }
 fn read(
     session: &mut Session,
@@ -68,30 +42,13 @@ fn read(
     key: &str,
     resolve: bool,
 ) -> Result<Option<u64>, String> {
-    let value =
-        session.exchange(json!({"op":"read","target":target,"key":key,"resolve":resolve}))?;
-    if value.is_null() {
-        Ok(None)
-    } else {
-        value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| "invalid PDF object handle".into())
-    }
+    session.read(target, key, resolve)
 }
 fn optional(session: &mut Session, command: Value) -> Result<Option<u64>, String> {
-    let value = session.exchange(command)?;
-    if value.is_null() {
-        Ok(None)
-    } else {
-        value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| "invalid PDF object handle".into())
-    }
+    session.optional(command)
 }
 fn inspect(session: &mut Session, target: u64) -> Result<Value, String> {
-    session.exchange(json!({"op":"inspect","target":target}))
+    session.inspect(target)
 }
 fn stream_bytes(stream: &str) -> Vec<u8> {
     stream.encode_utf16().map(|unit| unit as u8).collect()

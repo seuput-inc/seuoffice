@@ -1,12 +1,6 @@
 //! Markup validation and subject rules, before constructing PDF annotations.
+use super::field;
 use shell_contract::IpcValue;
-
-fn field<'a>(v: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match v {
-        IpcValue::Object(entries) => entries.iter().find(|(k, _)| k == name).map(|(_, v)| v),
-        _ => None,
-    }
-}
 fn finite(v: &IpcValue) -> bool {
     matches!(v,IpcValue::Number(n) if n.is_finite())
 }

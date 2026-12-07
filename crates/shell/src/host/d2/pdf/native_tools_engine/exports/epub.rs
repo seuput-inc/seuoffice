@@ -1,39 +1,15 @@
 //! EPUB 3 package generation from structured PDF trees.
 mod language;
 mod render;
-use super::super::super::job_source::Source;
+use super::super::super::job_source::{
+    Source, ipc_array as array, ipc_field as field, ipc_flag as flag, ipc_num_or as number,
+    ipc_str_or as string,
+};
 use sha2::{Digest, Sha256};
 use shell_contract::{IpcValue, runtime::CancelToken};
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
-fn field<'a>(v: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match v {
-        IpcValue::Object(f) => f.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-fn string<'a>(v: &'a IpcValue, key: &str) -> &'a str {
-    match field(v, key) {
-        Some(IpcValue::String(s)) => s,
-        _ => "",
-    }
-}
-fn number(v: &IpcValue, key: &str) -> f64 {
-    match field(v, key) {
-        Some(IpcValue::Number(n)) => *n,
-        _ => 0.,
-    }
-}
-fn flag(v: &IpcValue, key: &str) -> bool {
-    matches!(field(v, key), Some(IpcValue::Bool(true)))
-}
-fn array<'a>(v: &'a IpcValue, key: &str) -> &'a [IpcValue] {
-    match field(v, key) {
-        Some(IpcValue::Array(a)) => a,
-        _ => &[],
-    }
-}
 fn fail(s: &str) -> JobFailure {
     JobFailure::new("failed", Some(s))
 }

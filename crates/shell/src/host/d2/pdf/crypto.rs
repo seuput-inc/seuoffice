@@ -31,6 +31,51 @@ fn certificate(input: &[u8]) -> Result<X509, String> {
         .map_err(|e| e.to_string())
 }
 
+pub(super) fn sign_rsa_sha256(
+    key: &openssl::pkey::PKey<openssl::pkey::Private>,
+    digest: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let mut ctx = openssl::pkey_ctx::PkeyCtx::new(key).map_err(|e| e.to_string())?;
+    ctx.sign_init().map_err(|e| e.to_string())?;
+    ctx.set_rsa_padding(Padding::PKCS1)
+        .map_err(|e| e.to_string())?;
+    ctx.set_signature_md(openssl::md::Md::sha256())
+        .map_err(|e| e.to_string())?;
+    let mut signature = Vec::new();
+    ctx.sign_to_vec(digest, &mut signature)
+        .map_err(|e| e.to_string())?;
+    Ok(signature)
+}
+
+#[cfg(test)]
+pub(super) fn test_identity(
+    label: &str,
+    serial: u32,
+) -> (openssl::pkey::PKey<openssl::pkey::Private>, X509) {
+    let key = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+    let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
+    subject.append_entry_by_text("CN", label).unwrap();
+    let subject = subject.build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    let serial = openssl::bn::BigNum::from_u32(serial)
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
+    builder.set_serial_number(&serial).unwrap();
+    builder.set_subject_name(&subject).unwrap();
+    builder.set_issuer_name(&subject).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::from_unix(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
+        .unwrap();
+    builder.sign(&key, MessageDigest::sha256()).unwrap();
+    (key, builder.build())
+}
+
 fn name(name: &X509NameRef) -> Result<String, String> {
     name.entries()
         .map(|entry| {
@@ -370,11 +415,7 @@ pub(super) fn signing_revision_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openssl::bn::BigNum;
-    use openssl::pkey::PKey;
-    use openssl::rsa::Rsa;
     use openssl::sign::Signer;
-    use openssl::x509::X509NameBuilder;
 
     #[test]
     fn signing_denies_unbound_or_cancelled_owner_before_loading_key() {
@@ -391,27 +432,8 @@ mod tests {
 
     #[test]
     fn verifies_synthetic_certificate_and_rejects_changed_message() {
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut subject = X509NameBuilder::new().unwrap();
-        subject
-            .append_entry_by_text("CN", "Synthetic signer")
-            .unwrap();
-        let subject = subject.build();
-        let mut builder = X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
-        builder.set_serial_number(&serial).unwrap();
-        builder.set_subject_name(&subject).unwrap();
-        builder.set_issuer_name(&subject).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder
-            .set_not_before(&Asn1Time::from_unix(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
-            .unwrap();
-        builder.sign(&key, MessageDigest::sha256()).unwrap();
-        let der = builder.build().to_der().unwrap();
+        let (key, cert) = test_identity("Synthetic signer", 1);
+        let der = cert.to_der().unwrap();
         let summary = describe_certificate(&der).unwrap();
         assert_eq!(summary.common_name, "Synthetic signer");
         assert!(summary.is_rsa);

@@ -1,12 +1,8 @@
 //! Apply matched edits in stable page-object order.
-use super::super::super::pdfium_session::wire_number;
+use super::super::super::pdfium_session::{PdfiumError, f32_le, fpdf, ptr, wire_number};
 use super::super::form_draw_tree::{FormDrawTree, lift};
-use super::{
-    ID, PdfiumSession, TextObject, buffer, call, field, floats, handle, integer, matrix, number,
-    offset, page_index, reference, text, walk,
-};
-use super::{inserts, matching, rebuild};
-use serde_json::json;
+use super::{ID, PdfiumSession, TextObject, field, number, page_index, text, walk};
+use super::{matching, rebuild};
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 use std::collections::{HashMap, HashSet};
 fn skip(edit: &V, reason: impl Into<String>) -> V {
@@ -64,22 +60,14 @@ fn reusable(
 }
 fn font_is_bold(session: &mut PdfiumSession, font: Option<u64>) -> Result<bool, String> {
     let Some(font) = font else { return Ok(false) };
-    let n = usize::try_from(integer(call(
-        session,
-        "FPDFFont_GetBaseFontName",
-        &[reference(font), json!(0), json!(0)],
-    )?)?)
-    .map_err(|_| "invalid font name length")?;
+    let n = usize::try_from(fpdf!(i64 session, "FPDFFont_GetBaseFontName", ptr(font), 0, 0)?)
+        .map_err(|_| "invalid font name length")?;
     if n == 0 {
         return Ok(false);
     }
-    let name = buffer(session, n, |s, b| {
-        call(
-            s,
-            "FPDFFont_GetBaseFontName",
-            &[reference(font), reference(b), json!(n)],
-        )?;
-        s.read(b, 0, n).map_err(|e| e.to_string())
+    let name = session.with_buffer(n, |s, b| {
+        fpdf!(s, "FPDFFont_GetBaseFontName", ptr(font), ptr(b), n)?;
+        s.read(b, 0, n)
     })?;
     let name = String::from_utf8_lossy(&name).to_lowercase();
     Ok([
@@ -95,94 +83,51 @@ fn font_is_bold(session: &mut PdfiumSession, font: Option<u64>) -> Result<bool, 
     .any(|s| name.contains(s)))
 }
 fn bold(session: &mut PdfiumSession, object: u64) -> Result<(), String> {
-    let mode = integer(call(
-        session,
-        "FPDFTextObj_GetTextRenderMode",
-        &[reference(object)],
-    )?)?;
+    let mode = fpdf!(i64 session, "FPDFTextObj_GetTextRenderMode", ptr(object))?;
     if mode == 2 || mode == 6 {
         return Ok(());
     }
-    let color = buffer(session, 16, |s, b| {
-        if integer(call(
-            s,
-            "FPDFPageObj_GetFillColor",
-            &[
-                reference(object),
-                reference(b),
-                offset(b, 4),
-                offset(b, 8),
-                offset(b, 12),
-            ],
-        )?)? == 0
-        {
-            return Ok([0, 0, 0, 255]);
-        }
-        let v = s.read(b, 0, 16).map_err(|e| e.to_string())?;
-        let alpha = if v[12] == 0 { 255 } else { v[12] };
-        Ok([v[0], v[4], v[8], alpha])
-    })?;
-    let size = buffer(session, 4, |s, b| {
-        if integer(call(
-            s,
-            "FPDFTextObj_GetFontSize",
-            &[reference(object), reference(b)],
-        )?)? == 0
-        {
+    let color = session
+        .obj_rgba("FPDFPageObj_GetFillColor", object)?
+        .map(|c| {
+            let alpha = if c[3] == 0 { 255 } else { c[3] as u8 };
+            [c[0] as u8, c[1] as u8, c[2] as u8, alpha]
+        })
+        .unwrap_or([0, 0, 0, 255]);
+    let size = session.with_buffer(4, |s, b| -> Result<f64, PdfiumError> {
+        if !fpdf!(bool s, "FPDFTextObj_GetFontSize", ptr(object), ptr(b))? {
             Ok(1.0)
         } else {
-            Ok(floats(s, b, 1)?[0])
+            f32_le(&s.read(b, 0, 4)?, 0)
         }
     })?;
-    let m = matrix(session, object)?;
+    let m = session.obj_matrix(object)?;
     let width = size * m[0].hypot(m[1]) * 0.035;
-    call(
-        session,
-        "FPDFTextObj_SetTextRenderMode",
-        &[reference(object), json!(2)],
-    )?;
-    call(
+    fpdf!(session, "FPDFTextObj_SetTextRenderMode", ptr(object), 2)?;
+    fpdf!(
         session,
         "FPDFPageObj_SetStrokeColor",
-        &[
-            reference(object),
-            json!(color[0]),
-            json!(color[1]),
-            json!(color[2]),
-            json!(color[3]),
-        ],
+        ptr(object),
+        color[0],
+        color[1],
+        color[2],
+        color[3]
     )?;
-    call(
+    fpdf!(
         session,
         "FPDFPageObj_SetStrokeWidth",
-        &[reference(object), wire_number(width)],
+        ptr(object),
+        wire_number(width)
     )?;
-    call(
-        session,
-        "FPDFPageObj_SetLineJoin",
-        &[reference(object), json!(1)],
-    )?;
+    fpdf!(session, "FPDFPageObj_SetLineJoin", ptr(object), 1)?;
     Ok(())
 }
 fn set_text(session: &mut PdfiumSession, object: u64, value: &str) -> Result<(), String> {
-    let bytes = value
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>();
-    buffer(session, bytes.len(), |s, b| {
-        s.write(b, 0, &bytes).map_err(|e| e.to_string())?;
-        if integer(call(
-            s,
-            "FPDFText_SetText",
-            &[reference(object), reference(b)],
-        )?)? == 0
-        {
-            Err("FPDFText_SetText failed".into())
-        } else {
-            Ok(())
-        }
-    })
+    if !session.set_text(object, value)? {
+        Err("FPDFText_SetText failed".into())
+    } else {
+        Ok(())
+    }
 }
 struct Plan<'a> {
     edit: &'a V,
@@ -293,14 +238,10 @@ fn apply_page(
             }
         })
     }
-    let count = integer(call(session, "FPDFPage_CountObjects", &[reference(page)])?)?;
+    let count = fpdf!(i64 session, "FPDFPage_CountObjects", ptr(page))?;
     let mut indices = HashMap::new();
     for i in 0..count {
-        if let Some(obj) = handle(call(
-            session,
-            "FPDFPage_GetObject",
-            &[reference(page), json!(i)],
-        )?)? {
+        if let Some(obj) = fpdf!(handle session, "FPDFPage_GetObject", ptr(page), i)? {
             indices.insert(
                 obj,
                 usize::try_from(i).map_err(|_| "invalid page object index")?,
@@ -334,18 +275,16 @@ fn apply_page(
             let dx = number(v.first()).ok_or("invalid text translation")?;
             let dy = number(v.get(1)).ok_or("invalid text translation")?;
             for i in &plan.indices {
-                call(
+                fpdf!(
                     session,
                     "FPDFPageObj_Transform",
-                    &[
-                        reference(objects[*i].handle),
-                        json!(1),
-                        json!(0),
-                        json!(0),
-                        json!(1),
-                        wire_number(dx),
-                        wire_number(dy),
-                    ],
+                    ptr(objects[*i].handle),
+                    1,
+                    0,
+                    0,
+                    1,
+                    wire_number(dx),
+                    wire_number(dy)
                 )?;
             }
             applied += 1;
@@ -354,12 +293,8 @@ fn apply_page(
         if plan.replacement.trim().is_empty() {
             for i in &plan.indices {
                 let obj = objects[*i].handle;
-                call(
-                    session,
-                    "FPDFPage_RemoveObject",
-                    &[reference(page), reference(obj)],
-                )?;
-                call(session, "FPDFPageObj_Destroy", &[reference(obj)])?;
+                fpdf!(session, "FPDFPage_RemoveObject", ptr(page), ptr(obj))?;
+                fpdf!(session, "FPDFPageObj_Destroy", ptr(obj))?;
             }
             applied += 1;
             continue;
@@ -435,7 +370,7 @@ pub(super) fn erase(
         fields.push(("__previewProbe".into(), V::String(i.to_string())));
         edits.push(V::Object(fields));
     }
-    let text_page = handle(call(session, "FPDFText_LoadPage", &[reference(page)])?)?
+    let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
         .ok_or("could not load PDF text page")?;
     let result: Result<Vec<bool>, String> = (|| {
         let refs = edits.iter().collect::<Vec<_>>();
@@ -454,7 +389,7 @@ pub(super) fn erase(
             cancel,
         )?;
         if applied > 0 {
-            call(session, "FPDFPage_GenerateContent", &[reference(page)])?;
+            fpdf!(session, "FPDFPage_GenerateContent", ptr(page))?;
         }
         let mut ok = vec![true; edits.len()];
         for failure in failures {
@@ -467,7 +402,7 @@ pub(super) fn erase(
         }
         Ok(ok)
     })();
-    let closed = call(session, "FPDFText_ClosePage", &[reference(text_page)]);
+    let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
     let result = result?;
     closed?;
     Ok(result)
@@ -484,10 +419,9 @@ where
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let mut session =
-        PdfiumSession::open_with_cancel(bytes, None, cancel.clone()).map_err(|e| e.to_string())?;
+    let mut session = PdfiumSession::open_with_cancel(bytes, None, cancel.clone())?;
     let doc = session.document();
-    let count = integer(call(&mut session, "FPDF_GetPageCount", &[reference(doc)])?)?;
+    let count = fpdf!(i64 session, "FPDF_GetPageCount", ptr(doc))?;
     let mut tree = None;
     let mut skipped = Vec::new();
     let mut groups: Vec<(usize, Vec<&V>)> = Vec::new();
@@ -510,14 +444,10 @@ where
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        let page = handle(call(
-            &mut session,
-            "FPDF_LoadPage",
-            &[reference(doc), json!(index)],
-        )?)?
-        .ok_or_else(|| format!("could not load page {}", index + 1))?;
+        let page = fpdf!(handle session, "FPDF_LoadPage", ptr(doc), index)?
+            .ok_or_else(|| format!("could not load page {}", index + 1))?;
         let result = (|| {
-            let text_page = handle(call(&mut session, "FPDFText_LoadPage", &[reference(page)])?)?
+            let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
                 .ok_or("could not load PDF text page")?;
             let result = apply_page(
                 &mut session,
@@ -531,30 +461,24 @@ where
                 &mut skipped,
                 cancel,
             );
-            let closed = call(&mut session, "FPDFText_ClosePage", &[reference(text_page)]);
+            let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
             let (done, embedded) = result?;
             closed?;
-            if done > 0
-                && integer(call(
-                    &mut session,
-                    "FPDFPage_GenerateContent",
-                    &[reference(page)],
-                )?)? == 0
-            {
+            if done > 0 && !fpdf!(bool session, "FPDFPage_GenerateContent", ptr(page))? {
                 return Err(format!("could not regenerate page {}", index + 1));
             }
             applied += done;
             cff |= embedded;
             Ok(())
         })();
-        let closed = call(&mut session, "FPDF_ClosePage", &[reference(page)]);
+        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page));
         result?;
         closed?;
     }
     if applied == 0 {
         return Ok((bytes.to_vec(), skipped));
     }
-    let saved = inserts::save(&mut session)?;
+    let saved = session.save_as_copy()?;
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }

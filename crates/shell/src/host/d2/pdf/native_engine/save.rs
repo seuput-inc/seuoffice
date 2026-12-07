@@ -1,33 +1,12 @@
 //! Ordered PDF edit, validation, protection and atomic save orchestration.
 
+use super::super::job_source::{ipc_as_array as list, ipc_as_str as text, ipc_field as field};
 use super::{
     annotation_choice, annotation_delete, blank_pages, decrypt, document_edits, image_edits,
     redaction, save_policy, save_verify, text_edits,
 };
 use shell_contract::{IpcValue, runtime::CancelToken};
 use shell_ipc_d2::pdf::editor::hosts::{DecryptError, SaveSkips};
-
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-fn list(value: Option<&IpcValue>) -> &[IpcValue] {
-    match value {
-        Some(IpcValue::Array(values)) => values,
-        _ => &[],
-    }
-}
-fn text(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(value)) => Some(value),
-        _ => None,
-    }
-}
 fn cancelled(cancel: &CancelToken) -> Result<(), String> {
     if cancel.is_cancelled() {
         Err("PDF save cancelled".into())

@@ -1,61 +1,25 @@
 //! Rebase the editor's cached static form fills after page edits.
 
+use super::super::job_source::{
+    ipc_array, ipc_as_array, ipc_as_num, ipc_as_rect, ipc_field, ipc_num,
+};
+use super::super::pdfium_session::rects_intersect;
 use shell_contract::IpcValue;
 
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-fn array(value: Option<&IpcValue>) -> &[IpcValue] {
-    match value {
-        Some(IpcValue::Array(values)) => values,
-        _ => &[],
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(value)) => Some(*value),
-        _ => None,
-    }
-}
-fn rectangle(value: Option<&IpcValue>) -> Option<[f64; 4]> {
-    let values = array(value);
-    if values.len() != 4 {
-        return None;
-    }
-    Some([
-        number(values.first())?,
-        number(values.get(1))?,
-        number(values.get(2))?,
-        number(values.get(3))?,
-    ])
-}
-fn intersects(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0].min(a[2]) < b[0].max(b[2])
-        && a[0].max(a[2]) > b[0].min(b[2])
-        && a[1].min(a[3]) < b[1].max(b[3])
-        && a[1].max(a[3]) > b[1].min(b[3])
-}
-
 pub(super) fn resulting_fills(request: &IpcValue, page_count: usize) -> Option<IpcValue> {
-    let fills = field(request, "staticFormFills")?;
+    let fills = ipc_field(request, "staticFormFills")?;
     if matches!(fills, IpcValue::Undefined) {
         return None;
     }
-    let deleted: Vec<f64> = array(field(request, "deletedPages"))
+    let deleted: Vec<f64> = ipc_array(request, "deletedPages")
         .iter()
-        .filter_map(|value| number(Some(value)))
+        .filter_map(|value| ipc_as_num(Some(value)))
         .collect();
     let keep = |page: &f64| !deleted.contains(page);
-    let remaining: Vec<f64> = match field(request, "pageOrder") {
+    let remaining: Vec<f64> = match ipc_field(request, "pageOrder") {
         Some(IpcValue::Array(order)) => order
             .iter()
-            .filter_map(|value| number(Some(value)))
+            .filter_map(|value| ipc_as_num(Some(value)))
             .filter(keep)
             .collect(),
         _ => (0..page_count)
@@ -64,15 +28,15 @@ pub(super) fn resulting_fills(request: &IpcValue, page_count: usize) -> Option<I
             .collect(),
     };
     let mut output = Vec::new();
-    for fill in array(Some(fills)) {
-        let Some(page) = number(field(fill, "pageIndex")) else {
+    for fill in ipc_as_array(Some(fills)) {
+        let Some(page) = ipc_num(fill, "pageIndex") else {
             continue;
         };
-        let covered = array(field(request, "redactions")).iter().any(|redaction| {
-            number(field(redaction, "pageIndex")) == Some(page)
-                && rectangle(field(redaction, "rect"))
-                    .zip(rectangle(field(fill, "rect")))
-                    .is_some_and(|(a, b)| intersects(a, b))
+        let covered = ipc_array(request, "redactions").iter().any(|redaction| {
+            ipc_num(redaction, "pageIndex") == Some(page)
+                && ipc_as_rect(ipc_field(redaction, "rect"))
+                    .zip(ipc_as_rect(ipc_field(fill, "rect")))
+                    .is_some_and(|(a, b)| rects_intersect(a, b))
         });
         if covered {
             continue;

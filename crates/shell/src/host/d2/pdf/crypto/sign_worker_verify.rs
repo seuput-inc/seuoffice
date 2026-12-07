@@ -1,9 +1,9 @@
 //! Verification of a completed signing operation in a separate owned worker.
 //! All request inputs except `candidate` come from the native request owner.
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Utc};
 use shell_contract::pdf_sign_options::SignOptions;
 
-use super::{cms, pdf_lib, signing_revision_digest};
+use super::{cms, pdf_lib, session::signing_times, signing_revision_digest};
 
 fn element<'a>(input: &mut &'a [u8], tag: u8) -> Result<&'a [u8], String> {
     if input.first() != Some(&tag) {
@@ -86,21 +86,6 @@ fn der_from_hex(hex: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn times(time: DateTime<Utc>) -> Result<(String, Vec<u8>), String> {
-    let pdf = time.format("D:%Y%m%d%H%M%SZ").to_string();
-    let (tag, value) = if (1950..2050).contains(&time.year()) {
-        (0x17, time.format("%y%m%d%H%M%SZ").to_string())
-    } else {
-        (0x18, time.format("%Y%m%d%H%M%SZ").to_string())
-    };
-    let mut der = vec![
-        tag,
-        u8::try_from(value.len()).map_err(|_| "invalid signing time")?,
-    ];
-    der.extend_from_slice(value.as_bytes());
-    Ok((pdf, der))
-}
-
 /// Rebuild the entire authorized revision, then check the only permitted
 /// change (the CMS placeholder) and authenticate it against the captured chain.
 pub(super) fn verify_signed_document(
@@ -113,7 +98,7 @@ pub(super) fn verify_signed_document(
     if chain.is_empty() {
         return Err("missing signer certificate".into());
     }
-    let (pdf_time, der_time) = times(signing_time)?;
+    let (pdf_time, der_time) = signing_times(signing_time)?;
     let first = pdf_lib::assemble(original, options, &pdf_time, 16 * 1024)?;
     let (expected, attempt) = if first.file.len() == candidate.len() {
         (first, 1)
@@ -159,66 +144,34 @@ pub(super) fn verify_signed_document(
 
 #[cfg(test)]
 mod tests {
-    use super::super::session::Session;
+    use super::super::{session::Session, sign_rsa_sha256, test_identity};
     use super::*;
-    use openssl::{
-        asn1::Asn1Time,
-        bn::BigNum,
-        hash::MessageDigest,
-        pkey::PKey,
-        rsa::Rsa,
-        x509::{X509, X509NameBuilder},
-    };
 
     #[test]
     fn completed_document_is_bound_to_input_options_time_chain_and_bytes() {
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "Synthetic verifier")
-            .unwrap();
-        let name = name.build();
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        cert.set_serial_number(&BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(&name).unwrap();
-        cert.set_pubkey(&key).unwrap();
-        cert.set_not_before(&Asn1Time::from_unix(0).unwrap())
-            .unwrap();
-        cert.set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
-            .unwrap();
-        cert.sign(&key, MessageDigest::sha256()).unwrap();
-        let chain = vec![cert.build().to_der().unwrap()];
+        let (key, cert) = test_identity("Synthetic verifier", 7);
+        let chain = vec![cert.to_der().unwrap()];
         let retry_key = key.clone();
-        let signer = Box::new(move |digest: &[u8; 32]| {
-            let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&key).map_err(|e| e.to_string())?;
-            ctx.sign_init().map_err(|e| e.to_string())?;
-            ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1)
-                .map_err(|e| e.to_string())?;
-            ctx.set_signature_md(openssl::md::Md::sha256())
-                .map_err(|e| e.to_string())?;
-            let mut signature = Vec::new();
-            ctx.sign_to_vec(digest, &mut signature)
-                .map_err(|e| e.to_string())?;
-            Ok(signature)
-        });
+        let signer = Box::new(move |digest: &[u8; 32]| sign_rsa_sha256(&key, digest));
         let original = pdf_lib::synthetic_classic_pdf();
         let options = SignOptions::default();
         let time = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let candidate = Session::new(
-            original.clone(),
-            options.clone(),
-            time,
-            chain.clone(),
-            None,
-            Box::new(|| Ok(())),
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap()
-        .sign()
-        .unwrap();
+        let sign_with = |chain: Vec<Vec<u8>>, signer| {
+            Session::new(
+                original.clone(),
+                options.clone(),
+                time,
+                chain,
+                None,
+                Box::new(|| Ok(())),
+                Box::new(|_| Ok(())),
+                signer,
+            )
+            .unwrap()
+            .sign()
+            .unwrap()
+        };
+        let candidate = sign_with(chain.clone(), signer);
         assert!(verify_signed_document(&original, &options, time, &chain, &candidate).is_ok());
         let mut changed = candidate.clone();
         changed[0] ^= 1;
@@ -232,31 +185,8 @@ mod tests {
         changed[index] = if changed[index] == b'0' { b'1' } else { b'0' };
         assert!(verify_signed_document(&original, &options, time, &chain, &changed).is_err());
         let retry_chain = vec![chain[0].clone(); 32];
-        let signer = Box::new(move |digest: &[u8; 32]| {
-            let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&retry_key).map_err(|e| e.to_string())?;
-            ctx.sign_init().map_err(|e| e.to_string())?;
-            ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1)
-                .map_err(|e| e.to_string())?;
-            ctx.set_signature_md(openssl::md::Md::sha256())
-                .map_err(|e| e.to_string())?;
-            let mut signature = Vec::new();
-            ctx.sign_to_vec(digest, &mut signature)
-                .map_err(|e| e.to_string())?;
-            Ok(signature)
-        });
-        let retry = Session::new(
-            original.clone(),
-            options.clone(),
-            time,
-            retry_chain.clone(),
-            None,
-            Box::new(|| Ok(())),
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap()
-        .sign()
-        .unwrap();
+        let signer = Box::new(move |digest: &[u8; 32]| sign_rsa_sha256(&retry_key, digest));
+        let retry = sign_with(retry_chain.clone(), signer);
         assert!(verify_signed_document(&original, &options, time, &retry_chain, &retry).is_ok());
         assert!(verify_signed_document(&original, &options, time, &chain, &retry).is_err());
         assert!(

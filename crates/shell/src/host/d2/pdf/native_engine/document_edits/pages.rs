@@ -1,26 +1,8 @@
 //! Page and metadata decisions for a single document-edit session.
 use super::session::Session;
+use super::{field, list, number};
 use serde_json::{Value, json};
 use shell_contract::IpcValue;
-
-fn field<'a>(v: &'a IpcValue, k: &str) -> Option<&'a IpcValue> {
-    match v {
-        IpcValue::Object(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v),
-        _ => None,
-    }
-}
-fn list(v: Option<&IpcValue>) -> &[IpcValue] {
-    match v {
-        Some(IpcValue::Array(a)) => a,
-        _ => &[],
-    }
-}
-fn number(v: Option<&IpcValue>) -> Option<f64> {
-    match v {
-        Some(IpcValue::Number(n)) => Some(*n),
-        _ => None,
-    }
-}
 fn index(v: Option<&IpcValue>, count: usize) -> Option<usize> {
     number(v)
         .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0 && *v < count as f64)

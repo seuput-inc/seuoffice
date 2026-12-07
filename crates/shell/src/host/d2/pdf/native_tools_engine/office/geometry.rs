@@ -18,6 +18,9 @@ pub(super) fn approx_eq(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() <= tolerance
 }
 impl Rect {
+    pub const fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
     pub fn width(self) -> f64 {
         self.x1 - self.x0
     }

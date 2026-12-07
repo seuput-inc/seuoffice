@@ -1,7 +1,6 @@
 //! PDFium bitmap extraction and image-coordinate transformations.
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, read_number};
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Rgba {
@@ -9,29 +8,16 @@ pub(super) struct Rgba {
     pub width: usize,
     pub height: usize,
 }
-fn scalar(s: &mut PdfiumSession, name: &str, bitmap: u64) -> Result<f64, PdfiumError> {
-    let v = s.call(name, &[json!({"ref":bitmap})])?;
-    read_number(&v).ok_or_else(|| PdfiumError::from(format!("invalid {name} result")))
-}
-fn pointer(v: &Value) -> Result<Option<u64>, PdfiumError> {
-    if v.as_u64() == Some(0) {
-        Ok(None)
-    } else {
-        v.get("ref")
-            .and_then(Value::as_u64)
-            .map(Some)
-            .ok_or_else(|| PdfiumError::from("invalid bitmap buffer reference".to_owned()))
-    }
-}
 pub(super) fn bitmap_to_rgba(
     s: &mut PdfiumSession,
     bitmap: u64,
 ) -> Result<Option<Rgba>, PdfiumError> {
-    let w = scalar(s, "FPDFBitmap_GetWidth", bitmap)?;
-    let h = scalar(s, "FPDFBitmap_GetHeight", bitmap)?;
-    let stride = scalar(s, "FPDFBitmap_GetStride", bitmap)?;
-    let format = scalar(s, "FPDFBitmap_GetFormat", bitmap)?;
-    let buffer = pointer(&s.call("FPDFBitmap_GetBuffer", &[json!({"ref":bitmap})])?)?;
+    let w = fpdf!(f64 s, "FPDFBitmap_GetWidth", ptr(bitmap))?;
+    let h = fpdf!(f64 s, "FPDFBitmap_GetHeight", ptr(bitmap))?;
+    let stride = fpdf!(f64 s, "FPDFBitmap_GetStride", ptr(bitmap))?;
+    let format = fpdf!(f64 s, "FPDFBitmap_GetFormat", ptr(bitmap))?;
+    let buffer = fpdf!(handle s, "FPDFBitmap_GetBuffer", ptr(bitmap))
+        .map_err(|_| PdfiumError::from("invalid bitmap buffer reference".to_owned()))?;
     if w <= 0.0 || h <= 0.0 || buffer.is_none() {
         return Ok(None);
     }

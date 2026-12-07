@@ -1,11 +1,9 @@
 //! Dry-run matching and ink inspection for pending text edits.
+use super::super::super::job_source::ipc_as_rect;
+use super::super::super::pdfium_session::{fpdf, ptr};
 use super::super::form_draw_tree::FormDrawTree;
-use super::{
-    ID, PdfiumSession, TextObject, buffer, call, field, handle, integer, norm, offset, ordered,
-    page_index, reference, text, walk,
-};
+use super::{ID, PdfiumSession, TextObject, field, norm, ordered, page_index, text, walk};
 use super::{font, matching, rebuild};
-use serde_json::json;
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 
 fn object(fields: Vec<(&str, V)>) -> V {
@@ -35,16 +33,6 @@ fn matched_bounds(objects: &[TextObject]) -> [f64; 4] {
     }
     bounds
 }
-fn rect(edit: &V) -> Option<[f64; 4]> {
-    let V::Array(values) = field(edit, "rect")? else {
-        return None;
-    };
-    let n = |i: usize| match values.get(i) {
-        Some(V::Number(n)) => Some(*n),
-        _ => None,
-    };
-    Some([n(0)?, n(1)?, n(2)?, n(3)?])
-}
 fn base_color(
     session: &mut PdfiumSession,
     objects: &[TextObject],
@@ -52,24 +40,9 @@ fn base_color(
     let Some(first) = ordered(objects).first().copied() else {
         return Ok(None);
     };
-    buffer(session, 16, |session, b| {
-        if integer(call(
-            session,
-            "FPDFPageObj_GetFillColor",
-            &[
-                reference(first.handle),
-                reference(b),
-                offset(b, 4),
-                offset(b, 8),
-                offset(b, 12),
-            ],
-        )?)? == 0
-        {
-            return Ok(None);
-        }
-        let raw = session.read(b, 0, 16).map_err(|e| e.to_string())?;
-        Ok(Some([raw[0], raw[4], raw[8]]))
-    })
+    Ok(session
+        .obj_rgba("FPDFPageObj_GetFillColor", first.handle)?
+        .map(|c| [c[0] as u8, c[1] as u8, c[2] as u8]))
 }
 fn details(session: &mut PdfiumSession, edit: &V, objects: &[TextObject]) -> Result<V, String> {
     let mut bounds = matched_bounds(objects);
@@ -77,7 +50,7 @@ fn details(session: &mut PdfiumSession, edit: &V, objects: &[TextObject]) -> Res
     let joined = objects.iter().map(|o| o.text.as_str()).collect::<String>();
     let whole = norm(&joined) == norm(old);
     if !whole {
-        let r = rect(edit).ok_or("invalid edited text rectangle")?;
+        let r = ipc_as_rect(field(edit, "rect")).ok_or("invalid edited text rectangle")?;
         bounds[0] = r[0];
         bounds[2] = r[2]
     }
@@ -123,10 +96,9 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let mut session =
-        PdfiumSession::open_with_cancel(bytes, None, cancel.clone()).map_err(|e| e.to_string())?;
+    let mut session = PdfiumSession::open_with_cancel(bytes, None, cancel.clone())?;
     let doc = session.document();
-    let count = integer(call(&mut session, "FPDF_GetPageCount", &[reference(doc)])?)?;
+    let count = fpdf!(i64 session, "FPDF_GetPageCount", ptr(doc))?;
     let mut results = vec![object(vec![("reason", V::Null)]); edits.len()];
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
@@ -147,19 +119,14 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        let Some(page) = handle(call(
-            &mut session,
-            "FPDF_LoadPage",
-            &[reference(doc), json!(index)],
-        )?)?
-        else {
+        let Some(page) = fpdf!(handle session, "FPDF_LoadPage", ptr(doc), index)? else {
             for i in indices {
                 results[i] = reason(&format!("could not load page {}", index + 1))
             }
             continue;
         };
         let result = (|| {
-            let text_page = handle(call(&mut session, "FPDFText_LoadPage", &[reference(page)])?)?
+            let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
                 .ok_or("could not load PDF text page")?;
             let result: Result<(), String> = (|| {
                 let mut objects = Vec::new();
@@ -214,12 +181,12 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
                 }
                 Ok(())
             })();
-            let closed = call(&mut session, "FPDFText_ClosePage", &[reference(text_page)]);
+            let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
             result?;
             closed?;
             Ok::<(), String>(())
         })();
-        let closed = call(&mut session, "FPDF_ClosePage", &[reference(page)]);
+        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page));
         result?;
         closed?;
     }

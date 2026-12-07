@@ -303,12 +303,7 @@ pub(super) fn solve_page_grids(shapes: &PageShapes) -> Vec<TableGrid> {
         }
         for y in [fill.bounds.y0, fill.bounds.y1] {
             edges.push(Stroke {
-                bounds: Rect {
-                    x0: fill.bounds.x0,
-                    x1: fill.bounds.x1,
-                    y0: y - 0.25,
-                    y1: y + 0.25,
-                },
+                bounds: Rect::new(fill.bounds.x0, y - 0.25, fill.bounds.x1, y + 0.25),
                 orientation: "h".into(),
                 width_pt: 0.5,
                 color: fill.color.clone(),
@@ -317,12 +312,7 @@ pub(super) fn solve_page_grids(shapes: &PageShapes) -> Vec<TableGrid> {
         }
         for x in [fill.bounds.x0, fill.bounds.x1] {
             edges.push(Stroke {
-                bounds: Rect {
-                    x0: x - 0.25,
-                    x1: x + 0.25,
-                    y0: fill.bounds.y0,
-                    y1: fill.bounds.y1,
-                },
+                bounds: Rect::new(x - 0.25, fill.bounds.y0, x + 0.25, fill.bounds.y1),
                 orientation: "v".into(),
                 width_pt: 0.5,
                 color: fill.color.clone(),
@@ -840,20 +830,16 @@ pub(super) fn detect_tables(
                     continue;
                 }
                 let (cols, height) = layout.span_of[&anchor];
-                let bounds = Rect {
-                    x0: grid.xs[c],
-                    x1: grid.xs[c + cols],
-                    y0: grid.ys[anchor.0 + height],
-                    y1: grid.ys[anchor.0],
-                };
+                let bounds = Rect::new(
+                    grid.xs[c],
+                    grid.ys[anchor.0 + height],
+                    grid.xs[c + cols],
+                    grid.ys[anchor.0],
+                );
                 let mut cell = TableCell {
                     bounds,
                     grid_span: cols,
-                    v_merge: None,
-                    fill: None,
-                    v_align: None,
-                    soft_edges: None,
-                    blocks: Vec::new(),
+                    ..Default::default()
                 };
                 if anchor.0 == r {
                     if height > 1 {
@@ -866,12 +852,8 @@ pub(super) fn detect_tables(
                         && let Some(parts) = split_run(&grid.xs, c, cols, content)
                     {
                         for (k, part) in parts.iter().enumerate() {
-                            let part_bounds = Rect {
-                                x0: grid.xs[c + k],
-                                x1: grid.xs[c + k + 1],
-                                y0: bounds.y0,
-                                y1: bounds.y1,
-                            };
+                            let part_bounds =
+                                Rect::new(grid.xs[c + k], bounds.y0, grid.xs[c + k + 1], bounds.y1);
                             row.push(TableCell {
                                 bounds: part_bounds,
                                 grid_span: 1,
@@ -881,8 +863,7 @@ pub(super) fn detect_tables(
                                 soft_edges: Some(SoftEdges {
                                     left: k > 0,
                                     right: k + 1 < cols,
-                                    top: false,
-                                    bottom: false,
+                                    ..Default::default()
                                 }),
                                 blocks: if part.is_empty() {
                                     Vec::new()
@@ -909,11 +890,8 @@ pub(super) fn detect_tables(
             bounds: grid.bounds,
             col_widths_pt: grid.xs.windows(2).map(|pair| pair[1] - pair[0]).collect(),
             rows,
-            confidence: None,
             border_color: border_color(grid.bounds, &shapes.strokes),
-            form: false,
-            separator_rule: None,
-            spacing_before_pt: None,
+            ..Default::default()
         });
     }
     tables.sort_by(|a, b| b.bounds.y1.total_cmp(&a.bounds.y1));
@@ -929,7 +907,7 @@ mod tests {
 
     fn stroke(x0: f64, y0: f64, x1: f64, y1: f64, orientation: &str) -> Stroke {
         Stroke {
-            bounds: Rect { x0, y0, x1, y1 },
+            bounds: Rect::new(x0, y0, x1, y1),
             orientation: orientation.into(),
             width_pt: 0.5,
             color: "000000".into(),
@@ -957,9 +935,7 @@ mod tests {
         assert_eq!(cells.span_of.len(), 4);
         let shapes = PageShapes {
             strokes,
-            fills: Vec::new(),
-            ignored_paths: 0,
-            curved_fills: Vec::new(),
+            ..Default::default()
         };
         let detected =
             detect_tables(&shapes, &[], Some(800.0), Some(600.0), &|_| Ok(Vec::new())).unwrap();

@@ -1,5 +1,5 @@
 //! Native orchestration for PDF structure exports.
-use super::super::job_source::Source;
+use super::super::job_source::{Source, ipc_field as field, ipc_str};
 use super::structure;
 use shell_contract::{IpcValue, runtime::CancelToken};
 use shell_ipc_d2::pdf::tools::{JobFailure, JobOutcome};
@@ -13,20 +13,8 @@ mod structured_text;
 mod translation;
 mod writeback;
 
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
 fn text<'a>(value: &'a IpcValue, name: &str) -> Result<&'a str, JobFailure> {
-    match field(value, name) {
-        Some(IpcValue::String(value)) => Ok(value),
-        _ => Err(JobFailure::new("failed", Some("invalid PDF export job"))),
-    }
+    ipc_str(value, name).ok_or_else(|| JobFailure::new("failed", Some("invalid PDF export job")))
 }
 fn active(cancel: &CancelToken) -> Result<(), JobFailure> {
     if cancel.is_cancelled() {

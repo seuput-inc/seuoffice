@@ -156,13 +156,14 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
     )
 }
 
-pub(super) fn verification_frames(
+fn document_frames(
+    op: &str,
     document: &[u8],
     candidate: &[u8],
     options: &SignOptions,
     time: chrono::DateTime<chrono::Utc>,
     chain: &[Vec<u8>],
-    retry: bool,
+    nonce: Option<[u8; 32]>,
 ) -> Result<NonceFrames, String> {
     let visible = options.visible.as_ref().map(|v| {
         serde_json::json!({
@@ -170,10 +171,11 @@ pub(super) fn verification_frames(
         })
     });
     let metadata = serde_json::to_vec(&serde_json::json!({
-        "op": if retry { "verify-retry" } else { "verify" }, "time": time.timestamp_millis(), "reason": options.reason,
+        "op": op, "time": time.timestamp_millis(), "reason": options.reason,
         "location": options.location, "contact": options.contact_info,
         "certify": options.certify_level, "visible": visible,
-    })).map_err(|_| "invalid signing metadata")?;
+    }))
+    .map_err(|_| "invalid signing metadata")?;
     let mut packed = Vec::new();
     for certificate in chain {
         append(&mut packed, certificate)?;
@@ -191,6 +193,25 @@ pub(super) fn verification_frames(
             Zeroizing::new(png),
             Zeroizing::new(packed),
         ],
+        nonce,
+    )
+}
+
+pub(super) fn verification_frames(
+    document: &[u8],
+    candidate: &[u8],
+    options: &SignOptions,
+    time: chrono::DateTime<chrono::Utc>,
+    chain: &[Vec<u8>],
+    retry: bool,
+) -> Result<NonceFrames, String> {
+    document_frames(
+        if retry { "verify-retry" } else { "verify" },
+        document,
+        candidate,
+        options,
+        time,
+        chain,
         None,
     )
 }
@@ -202,37 +223,7 @@ pub(super) fn sign_frames(
     chain: &[Vec<u8>],
     nonce: [u8; 32],
 ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
-    let visible = options.visible.as_ref().map(|v| {
-        serde_json::json!({
-            "page": v.page_index, "position": v.position, "width": v.width, "height": v.height,
-        })
-    });
-    let metadata = serde_json::to_vec(&serde_json::json!({
-        "op": "sign", "time": time.timestamp_millis(), "reason": options.reason,
-        "location": options.location, "contact": options.contact_info,
-        "certify": options.certify_level, "visible": visible,
-    }))
-    .map_err(|_| "invalid signing metadata")?;
-    let mut packed = Vec::new();
-    for certificate in chain {
-        append(&mut packed, certificate)?;
-    }
-    let png = options
-        .visible
-        .as_ref()
-        .map_or_else(Vec::new, |visible| visible.png.clone());
-    let (_, frames) = build_frames(
-        [
-            Zeroizing::new(metadata),
-            Zeroizing::new(document.to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(png),
-            Zeroizing::new(packed),
-        ],
-        Some(nonce),
-    )?;
-    Ok(frames)
+    Ok(document_frames("sign", document, &[], options, time, chain, Some(nonce))?.1)
 }
 
 fn build_frames(
@@ -523,6 +514,22 @@ impl Identity {
     }
 }
 
+fn lock_channel(channel: &Mutex<Channel>) -> Result<std::sync::MutexGuard<'_, Channel>, String> {
+    channel
+        .lock()
+        .map_err(|_| "signing channel unavailable".to_owned())
+}
+
+fn parse_signing_time(metadata: &Value) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::from_timestamp_millis(
+        metadata
+            .get("time")
+            .and_then(Value::as_i64)
+            .ok_or("invalid signing time")?,
+    )
+    .ok_or_else(|| "invalid signing time".to_owned())
+}
+
 /// Called only by the private pre-CEF worker dispatcher. Input is the inherited pipe.
 pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     let mut input = std::io::stdin();
@@ -539,19 +546,10 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
         nonce,
     }));
     if operation == "verify" || operation == "verify-retry" {
-        let time = chrono::DateTime::from_timestamp_millis(
-            metadata
-                .get("time")
-                .and_then(Value::as_i64)
-                .ok_or("invalid signing time")?,
-        )
-        .ok_or("invalid signing time")?;
+        let time = parse_signing_time(&metadata)?;
         let options = decode_options(&metadata, std::mem::take(&mut *fields[4]))?;
         let document = std::mem::take(&mut *fields[1]);
-        channel
-            .lock()
-            .map_err(|_| "signing channel unavailable")?
-            .query(Kind::Guard, &[])?;
+        lock_channel(&channel)?.query(Kind::Guard, &[])?;
         let chain = chain_from_bytes(&fields[5])?;
         let verified = if operation == "verify-retry" {
             decode_retry(&fields[2]).and_then(|evidence| {
@@ -562,7 +560,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                 &document, &options, time, &chain, &fields[2],
             )
         };
-        let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
+        let mut channel = lock_channel(&channel)?;
         channel.query(Kind::Guard, &[])?;
         return match verified {
             Ok(()) => channel.send(Kind::Verified, &[]),
@@ -572,10 +570,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     if operation != "open" {
         return Err("invalid signing operation".into());
     }
-    channel
-        .lock()
-        .map_err(|_| "signing channel unavailable")?
-        .query(Kind::Guard, &[])?;
+    lock_channel(&channel)?.query(Kind::Guard, &[])?;
     let opened = (|| -> Result<Identity, OpenFailure> {
         match metadata.get("kind").and_then(Value::as_str) {
             Some("p12") => {
@@ -590,10 +585,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                     run_command,
                 };
                 let thumbprint = string(&metadata, "thumbprint").ok_or("cert-invalid")?;
-                channel
-                    .lock()
-                    .map_err(|_| "signing channel unavailable")?
-                    .query(Kind::AdmitFirst, &[])?;
+                lock_channel(&channel)?.query(Kind::AdmitFirst, &[])?;
                 let reader = Reader;
                 let now = || chrono::Utc::now().timestamp_millis() as f64;
                 let env = SystemStoreEnv {
@@ -619,10 +611,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                 let dir = string(&metadata, "dir").ok_or("cert-invalid")?;
                 let nickname = string(&metadata, "nickname").ok_or("cert-invalid")?;
                 let password = std::str::from_utf8(&fields[3]).map_err(|_| "cert-invalid")?;
-                channel
-                    .lock()
-                    .map_err(|_| "signing channel unavailable")?
-                    .query(Kind::AdmitFirst, &[])?;
+                lock_channel(&channel)?.query(Kind::AdmitFirst, &[])?;
                 let bundle = nss_bundle::resolve_nss_bundle()?;
                 let child = bundle.spawn_helper()?;
                 let (p12, export_password) = nss_bridge::export(
@@ -630,7 +619,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                     &dir,
                     &nickname,
                     password,
-                    &mut *channel.lock().map_err(|_| "signing channel unavailable")?,
+                    &mut *lock_channel(&channel)?,
                 )?;
                 Ok(Identity::P12(super::pkcs12::open(
                     &p12,
@@ -646,22 +635,14 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     drop(fields);
     let identity = match opened {
         Ok(identity) => identity,
-        Err(error) => {
-            return send_open_failure(
-                &mut *channel.lock().map_err(|_| "signing channel unavailable")?,
-                error,
-            );
-        }
+        Err(error) => return send_open_failure(&mut *lock_channel(&channel)?, error),
     };
     {
-        let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
+        let mut channel = lock_channel(&channel)?;
         channel.query(Kind::Guard, &[])?;
         channel.send(Kind::Opened, &pack_opened(identity.chain())?)?;
     }
-    let (_, mut fields) = {
-        let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
-        read_bundle(&mut channel.input, Some(nonce))?
-    };
+    let (_, mut fields) = read_bundle(&mut lock_channel(&channel)?.input, Some(nonce))?;
     let metadata: Value =
         serde_json::from_slice(&fields[0]).map_err(|_| "invalid signing request metadata")?;
     if metadata.get("op").and_then(Value::as_str) != Some("sign")
@@ -670,13 +651,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     {
         return Err("invalid retained signing request".into());
     }
-    let time = chrono::DateTime::from_timestamp_millis(
-        metadata
-            .get("time")
-            .and_then(Value::as_i64)
-            .ok_or("invalid signing time")?,
-    )
-    .ok_or("invalid signing time")?;
+    let time = parse_signing_time(&metadata)?;
     let options = decode_options(&metadata, std::mem::take(&mut *fields[4]))?;
     let document = std::mem::take(&mut *fields[1]);
     let expected = chain_from_bytes(&fields[5])?;
@@ -686,22 +661,14 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     let chain = identity.chain().to_vec();
     drop(fields);
     let guard_channel = channel.clone();
-    let guard = Box::new(move || {
-        guard_channel
-            .lock()
-            .map_err(|_| "signing channel unavailable".to_owned())?
-            .query(Kind::Guard, &[])
-    });
+    let guard = Box::new(move || lock_channel(&guard_channel)?.query(Kind::Guard, &[]));
     let admit_channel = channel.clone();
     let admit = Box::new(move |event: Admission<'_>| {
         let (kind, evidence) = match event {
             Admission::First => (Kind::AdmitFirst, Vec::new()),
             Admission::Retry(evidence) => (Kind::AdmitRetry, encode_retry(evidence)?),
         };
-        admit_channel
-            .lock()
-            .map_err(|_| "signing channel unavailable".to_owned())?
-            .query(kind, &evidence)
+        lock_channel(&admit_channel)?.query(kind, &evidence)
     });
     let result = Session::new(
         document,
@@ -714,7 +681,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
         Box::new(move |digest| identity.sign(digest)),
     )
     .and_then(Session::sign);
-    let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
+    let mut channel = lock_channel(&channel)?;
     match result {
         Ok(bytes) => channel.send(Kind::Signed, &bytes),
         Err(error) => channel.send(Kind::Error, sign_failure(&error).as_bytes()),

@@ -436,12 +436,7 @@ pub(super) fn group_into_blocks(
                 align,
                 first_line_indent_pt: if i == 0 { indent } else { 0. },
                 direction,
-                list: None,
-                stitched_from_line: None,
-                toc_entry: None,
-                spacing_before_pt: None,
-                border: None,
-                card_id: None,
+                ..Default::default()
             })
         }
     }
@@ -449,39 +444,22 @@ pub(super) fn group_into_blocks(
 }
 #[cfg(test)]
 mod tests {
-    use super::super::super::{ir::Span, script::Script};
+    use super::super::super::ir::Span;
     use super::*;
     fn line(label: &str, y: f64, font: f64) -> Line {
-        let bounds = Rect {
-            x0: 0.,
-            y0: y,
-            x1: 100.,
-            y1: y + 10.,
-        };
+        let bounds = Rect::new(0., y, 100., y + 10.);
         Line {
             spans: vec![Span {
                 text: label.into(),
                 bounds,
                 font_size: font,
                 font_family: "A".into(),
-                bold: false,
-                italic: false,
                 color: "000000".into(),
-                direction: Direction::Ltr,
-                script: Script::Latin,
-                highlight: None,
-                underline: false,
-                strike: false,
-                char_scale: None,
-                char_spacing_pt: None,
-                note_ref: None,
-                invisible: false,
-                href: None,
+                ..Default::default()
             }],
             bounds,
             baseline: y,
-            ends_with_hyphen: false,
-            hard_break_before: false,
+            ..Default::default()
         }
     }
     #[test]

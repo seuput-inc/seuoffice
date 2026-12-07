@@ -3,58 +3,13 @@ use super::fontname::{self, Weight};
 use super::geometry::Rect;
 use super::ir::PdfChar;
 use super::script::script_of;
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::{Value, json};
+use crate::host::d2::pdf::pdfium_session::{
+    PdfiumError, PdfiumSession, f32_le_at as f32_at, f64_le, fpdf, parse_f64 as number,
+    parse_handle as pointer, ptr, ptr_at as reference, u32_le_at as u32_at,
+};
+use serde_json::json;
 use std::collections::HashMap;
 
-fn reference(id: u64, offset: usize) -> Value {
-    json!({"ref":id,"offset":offset})
-}
-fn number(value: &Value) -> Result<f64, PdfiumError> {
-    crate::host::d2::pdf::pdfium_session::read_number(value)
-        .ok_or_else(|| PdfiumError::from("PDFium returned a non-numeric scalar".to_owned()))
-}
-fn pointer(value: &Value) -> Result<Option<u64>, PdfiumError> {
-    if value.as_u64() == Some(0) {
-        Ok(None)
-    } else {
-        value
-            .get("ref")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .map(Some)
-            .ok_or_else(|| {
-                PdfiumError::from("PDFium returned an invalid object reference".to_owned())
-            })
-    }
-}
-fn scalar(s: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<f64, PdfiumError> {
-    number(&s.call(name, args)?)
-}
-fn deref(s: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<Option<u64>, PdfiumError> {
-    pointer(&s.call(name, args)?)
-}
-fn f32_at(bytes: &[u8], pos: usize) -> f64 {
-    f32::from_le_bytes(
-        bytes[pos..pos + 4]
-            .try_into()
-            .expect("fixed PDFium float buffer"),
-    ) as f64
-}
-fn f64_at(bytes: &[u8], pos: usize) -> f64 {
-    f64::from_le_bytes(
-        bytes[pos..pos + 8]
-            .try_into()
-            .expect("fixed PDFium double buffer"),
-    )
-}
-fn u32_at(bytes: &[u8], pos: usize) -> u32 {
-    u32::from_le_bytes(
-        bytes[pos..pos + 4]
-            .try_into()
-            .expect("fixed PDFium integer buffer"),
-    )
-}
 #[derive(Clone, Default)]
 struct FontInfo {
     family: String,
@@ -62,26 +17,14 @@ struct FontInfo {
     weight: Option<Weight>,
 }
 fn text_name(s: &mut PdfiumSession, method: &str, handle: u64) -> Result<String, PdfiumError> {
-    let size = scalar(s, method, &[reference(handle, 0), json!(0), json!(0)])? as usize;
+    let size = fpdf!(f64 s, method, ptr(handle), 0, 0)? as usize;
     if size <= 1 {
         return Ok(String::new());
     }
-    let buf = s.alloc(size)?;
-    let result = (|| {
-        scalar(
-            s,
-            method,
-            &[reference(handle, 0), reference(buf, 0), json!(size)],
-        )?;
-        let data = s.read(buf, 0, size - 1)?;
-        Ok(String::from_utf8_lossy(&data).into_owned())
-    })();
-    let release = s.free(buf);
-    match (result, release) {
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    s.with_buffer(size, |s, buf| {
+        fpdf!(f64 s, method, ptr(handle), ptr(buf), size)?;
+        Ok(String::from_utf8_lossy(&s.read(buf, 0, size - 1)?).into_owned())
+    })
 }
 fn font_info(
     s: &mut PdfiumSession,
@@ -89,48 +32,20 @@ fn font_info(
     index: usize,
     object: Option<u64>,
 ) -> Result<Option<FontInfo>, PdfiumError> {
-    let flags = s.alloc(4)?;
-    let result = (|| {
-        let size = scalar(
-            s,
-            "FPDFText_GetFontInfo",
-            &[
-                reference(text_page, 0),
-                json!(index),
-                json!(0),
-                json!(0),
-                reference(flags, 0),
-            ],
-        )? as usize;
+    s.with_buffer(4, |s, flags| {
+        let size =
+            fpdf!(f64 s, "FPDFText_GetFontInfo", ptr(text_page), index, 0, 0, ptr(flags))? as usize;
         if size == 0 {
             return Ok(None);
         }
-        let buf = s.alloc(size)?;
-        let name_result = (|| {
-            scalar(
-                s,
-                "FPDFText_GetFontInfo",
-                &[
-                    reference(text_page, 0),
-                    json!(index),
-                    reference(buf, 0),
-                    json!(size),
-                    reference(flags, 0),
-                ],
-            )?;
-            let bytes = s.read(buf, 0, size.saturating_sub(1))?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        })();
-        let release = s.free(buf);
-        let ps = match (name_result, release) {
-            (Err(e), _) => return Err(e),
-            (Ok(_), Err(e)) => return Err(e),
-            (Ok(v), Ok(())) => v,
-        };
+        let ps = s.with_buffer(size, |s, buf| {
+            fpdf!(f64 s, "FPDFText_GetFontInfo", ptr(text_page), index, ptr(buf), size, ptr(flags))?;
+            Ok(String::from_utf8_lossy(&s.read(buf, 0, size.saturating_sub(1))?).into_owned())
+        })?;
         let flag = u32_at(&s.read(flags, 0, 4)?, 0);
         let mut family = String::new();
         if let Some(obj) = object
-            && let Some(font) = deref(s, "FPDFTextObj_GetFont", &[reference(obj, 0)])?
+            && let Some(font) = fpdf!(handle s, "FPDFTextObj_GetFont", ptr(obj))?
         {
             family = text_name(s, "FPDFFont_GetFamilyName", font)?;
         }
@@ -144,20 +59,14 @@ fn font_info(
                 || fontname::is_italic(&ps),
             weight: fontname::weight(&ps),
         }))
-    })();
-    let release = s.free(flags);
-    match (result, release) {
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 
 pub(super) fn read_chars(
     s: &mut PdfiumSession,
     text_page: u64,
 ) -> Result<Vec<PdfChar>, PdfiumError> {
-    let count = scalar(s, "FPDFText_CountChars", &[reference(text_page, 0)])?;
+    let count = fpdf!(f64 s, "FPDFText_CountChars", ptr(text_page))?;
     if count <= 0.0 {
         return Ok(Vec::new());
     }
@@ -235,26 +144,21 @@ pub(super) fn read_chars(
                 continue;
             }
             let b = s.read(d4, 0, 32)?;
-            let bounds = Rect {
-                x0: f64_at(&b, 0),
-                x1: f64_at(&b, 8),
-                y0: f64_at(&b, 16),
-                y1: f64_at(&b, 24),
-            };
+            let bounds = Rect::new(
+                f64_le(&b, 0)?,
+                f64_le(&b, 16)?,
+                f64_le(&b, 8)?,
+                f64_le(&b, 24)?,
+            );
             let loose = if number(&values[2])? != 0.0 {
                 let b = s.read(f4, 0, 16)?;
-                Rect {
-                    x0: f32_at(&b, 0),
-                    y1: f32_at(&b, 4),
-                    x1: f32_at(&b, 8),
-                    y0: f32_at(&b, 12),
-                }
+                Rect::new(f32_at(&b, 0), f32_at(&b, 12), f32_at(&b, 8), f32_at(&b, 4))
             } else {
                 bounds
             };
             let (x, y) = if number(&values[3])? != 0.0 {
                 let b = s.read(d2, 0, 16)?;
-                (f64_at(&b, 0), f64_at(&b, 8))
+                (f64_le(&b, 0)?, f64_le(&b, 8)?)
             } else {
                 (bounds.x0, bounds.y0)
             };
@@ -277,7 +181,7 @@ pub(super) fn read_chars(
                 *mode
             } else {
                 let value = if let Some(obj) = object {
-                    scalar(s, "FPDFTextObj_GetTextRenderMode", &[reference(obj, 0)])?
+                    fpdf!(f64 s, "FPDFTextObj_GetTextRenderMode", ptr(obj))?
                 } else {
                     -1.0
                 };
@@ -346,11 +250,7 @@ pub(super) fn read_chars(
                 text_object_id: Some(serial),
                 is_hyphen: number(&values[11])? == 1.0,
                 script: script_of(code),
-                highlight: None,
-                underline: false,
-                strike: false,
-                note_ref: None,
-                href: None,
+                ..Default::default()
             });
         }
         Ok(chars)

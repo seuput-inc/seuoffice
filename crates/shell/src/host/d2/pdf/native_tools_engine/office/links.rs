@@ -1,9 +1,10 @@
 //! Read supported URI and in-document links and attach them to source glyphs.
 use super::geometry::Rect;
 use super::ir::PdfChar;
-use super::paths::{number, object, ptr};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use crate::host::d2::pdf::pdfium_session::{
+    PdfiumError, PdfiumSession, f32_le_at as n, fpdf, ptr, ptr_at, u32_le_at,
+};
+
 struct Link {
     rect: Rect,
     href: String,
@@ -21,29 +22,15 @@ fn safe_uri(uri: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 fn uri(s: &mut PdfiumSession, doc: u64, action: u64) -> Result<String, PdfiumError> {
-    let n = number(
-        s,
-        "FPDFAction_GetURIPath",
-        &[ptr(doc, 0), ptr(action, 0), json!(0), json!(0)],
-    )? as usize;
-    if n <= 1 || n > 8192 {
+    let len = fpdf!(f64 s, "FPDFAction_GetURIPath", ptr(doc), ptr(action), 0, 0)? as usize;
+    if len <= 1 || len > 8192 {
         return Ok(String::new());
     }
-    let b = s.alloc(n)?;
-    let value = (|| {
-        number(
-            s,
-            "FPDFAction_GetURIPath",
-            &[ptr(doc, 0), ptr(action, 0), ptr(b, 0), json!(n)],
-        )?;
-        let data = s.read(b, 0, n - 1)?;
+    s.with_buffer(len, |s, b| {
+        fpdf!(f64 s, "FPDFAction_GetURIPath", ptr(doc), ptr(action), ptr(b), len)?;
+        let data = s.read(b, 0, len - 1)?;
         Ok(jscompat::trim(&String::from_utf8_lossy(&data)).to_owned())
-    })();
-    let free = s.free(b);
-    match (value, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 pub(super) fn tag(
     s: &mut PdfiumSession,
@@ -65,57 +52,39 @@ pub(super) fn tag(
             return Ok(());
         }
     }
-    let scratch = s.alloc(24)?;
-    let result = (|| {
+    s.with_buffer(24, |s, scratch| {
         s.write(scratch, 0, &[0, 0, 0, 0])?;
         let mut links = Vec::new();
         while links.len() < 2000
-            && number(
-                s,
-                "FPDFLink_Enumerate",
-                &[ptr(page, 0), ptr(scratch, 0), ptr(scratch, 4)],
-            )? != 0.0
+            && fpdf!(bool s, "FPDFLink_Enumerate", ptr(page), ptr_at(scratch, 0), ptr_at(scratch, 4))?
         {
-            let bytes = s.read(scratch, 4, 4)?;
-            let link = u32::from_le_bytes(bytes[..4].try_into().expect("link handle")) as u64;
-            if link == 0
-                || number(s, "FPDFLink_GetAnnotRect", &[ptr(link, 0), ptr(scratch, 8)])? == 0.0
-            {
+            let link = u32_le_at(&s.read(scratch, 4, 4)?, 0) as u64;
+            if link == 0 || !fpdf!(bool s, "FPDFLink_GetAnnotRect", ptr(link), ptr_at(scratch, 8))? {
                 continue;
             }
             let bytes = s.read(scratch, 8, 16)?;
-            let n = |i: usize| {
-                f32::from_le_bytes(bytes[i..i + 4].try_into().expect("link rectangle")) as f64
-            };
-            let rect = Rect {
-                x0: n(0).min(n(8)),
-                x1: n(0).max(n(8)),
-                y0: n(4).min(n(12)),
-                y1: n(4).max(n(12)),
-            };
+            let rect = Rect::new(n(&bytes, 0).min(n(&bytes, 8)), n(&bytes, 4).min(n(&bytes, 12)), n(&bytes, 0).max(n(&bytes, 8)), n(&bytes, 4).max(n(&bytes, 12)));
             if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
                 continue;
             }
-            let action = object(s, "FPDFLink_GetAction", &[ptr(link, 0)])?;
+            let action = fpdf!(handle s, "FPDFLink_GetAction", ptr(link))?;
             let mut href = String::new();
             let dest = if let Some(action) = action {
-                let kind = number(s, "FPDFAction_GetType", &[ptr(action, 0)])? as i32;
-                if kind == 3 {
-                    href = uri(s, doc, action)?;
-                    None
-                } else if kind == 1 {
-                    object(s, "FPDFAction_GetDest", &[ptr(doc, 0), ptr(action, 0)])?
-                } else {
-                    None
+                match fpdf!(f64 s, "FPDFAction_GetType", ptr(action))? as i32 {
+                    3 => {
+                        href = uri(s, doc, action)?;
+                        None
+                    }
+                    1 => fpdf!(handle s, "FPDFAction_GetDest", ptr(doc), ptr(action))?,
+                    _ => None,
                 }
             } else {
-                object(s, "FPDFLink_GetDest", &[ptr(doc, 0), ptr(link, 0)])?
+                fpdf!(handle s, "FPDFLink_GetDest", ptr(doc), ptr(link))?
             };
             if href.is_empty()
                 && let Some(dest) = dest
             {
-                let index =
-                    number(s, "FPDFDest_GetDestPageIndex", &[ptr(doc, 0), ptr(dest, 0)])? as i32;
+                let index = fpdf!(f64 s, "FPDFDest_GetDestPageIndex", ptr(doc), ptr(dest))? as i32;
                 if index >= 0 {
                     href = format!("#_pdfpage{}", index + 1);
                 }
@@ -135,12 +104,7 @@ pub(super) fn tag(
             }
         }
         Ok(())
-    })();
-    let free = s.free(scratch);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 #[cfg(test)]
 mod tests {

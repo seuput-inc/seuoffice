@@ -100,13 +100,6 @@ pub(super) fn surplus(block: &PageBlock) -> f64 {
         - b.bounds.height())
     .max(0.0)
 }
-pub(super) fn bounds(block: &PageBlock) -> super::super::geometry::Rect {
-    match block {
-        PageBlock::Text(b) => b.bounds,
-        PageBlock::Table(b) => b.bounds,
-        PageBlock::Image(b) => b.bounds,
-    }
-}
 pub(super) fn spacing(block: &PageBlock) -> f64 {
     match block {
         PageBlock::Text(b) => b.spacing_before_pt,

@@ -88,42 +88,10 @@ mod tests {
     #[test]
     fn frame_is_consumed_but_grid_frame_is_preserved() {
         let original = vec![
-            line(
-                Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 60.0,
-                    y1: 1.0,
-                },
-                "h",
-            ),
-            line(
-                Rect {
-                    x0: 0.0,
-                    y0: 29.0,
-                    x1: 60.0,
-                    y1: 30.0,
-                },
-                "h",
-            ),
-            line(
-                Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 1.0,
-                    y1: 30.0,
-                },
-                "v",
-            ),
-            line(
-                Rect {
-                    x0: 59.0,
-                    y0: 0.0,
-                    x1: 60.0,
-                    y1: 30.0,
-                },
-                "v",
-            ),
+            line(Rect::new(0.0, 0.0, 60.0, 1.0), "h"),
+            line(Rect::new(0.0, 29.0, 60.0, 30.0), "h"),
+            line(Rect::new(0.0, 0.0, 1.0, 30.0), "v"),
+            line(Rect::new(59.0, 0.0, 60.0, 30.0), "v"),
         ];
         let mut strokes = original.clone();
         let frames = extract_empty_frames(&mut strokes, &[], &[]);
@@ -132,17 +100,8 @@ mod tests {
         assert!(strokes.is_empty());
         let mut strokes = original;
         assert!(
-            extract_empty_frames(
-                &mut strokes,
-                &[],
-                &[Rect {
-                    x0: -1.0,
-                    y0: -1.0,
-                    x1: 61.0,
-                    y1: 31.0
-                }]
-            )
-            .is_empty()
+            extract_empty_frames(&mut strokes, &[], &[Rect::new(-1.0, -1.0, 61.0, 31.0)])
+                .is_empty()
         );
         assert_eq!(strokes.len(), 4);
     }

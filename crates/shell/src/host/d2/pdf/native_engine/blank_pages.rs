@@ -1,24 +1,9 @@
 //! Append newly created pages before applying content edits.
 
+use super::super::job_source::{ipc_as_num as number, ipc_field as field};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use shell_contract::{IpcValue, runtime::CancelToken};
-
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(value)) => Some(*value),
-        _ => None,
-    }
-}
 
 pub(super) fn append(
     source: &[u8],

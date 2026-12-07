@@ -332,15 +332,10 @@ pub(super) fn detect_footnotes(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{geometry::Rect, ir::Stroke, script::Script};
+    use super::super::super::{geometry::Rect, ir::Stroke};
     use super::*;
     fn ch(s: &str, x: f64, y: f64, size: f64) -> PdfChar {
-        let bounds = Rect {
-            x0: x,
-            y0: y,
-            x1: x + 4.,
-            y1: y + size,
-        };
+        let bounds = Rect::new(x, y, x + 4., y + size);
         PdfChar {
             code: s.chars().next().unwrap() as u32,
             text: s.into(),
@@ -352,20 +347,8 @@ mod tests {
             font_size: size,
             font_weight: 400.,
             font_family: "A".into(),
-            italic: false,
             color: "000000".into(),
-            hscale: None,
-            invisible: false,
-            is_generated: false,
-            pdf_char_index: None,
-            text_object_id: None,
-            is_hyphen: false,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            note_ref: None,
-            href: None,
+            ..Default::default()
         }
     }
     #[test]
@@ -378,20 +361,13 @@ mod tests {
         ];
         let mut shapes = PageShapes {
             strokes: vec![Stroke {
-                bounds: Rect {
-                    x0: 10.,
-                    y0: 100.,
-                    x1: 60.,
-                    y1: 100.,
-                },
+                bounds: Rect::new(10., 100., 60., 100.),
                 orientation: "h".into(),
                 width_pt: 1.,
                 color: "000000".into(),
                 from_form: false,
             }],
-            fills: vec![],
-            ignored_paths: 0,
-            curved_fills: vec![],
+            ..Default::default()
         };
         let result = detect_footnotes(&chars, &mut shapes, 0, 400., 600.).unwrap();
         assert_eq!(result.footnotes.len(), 1);
@@ -409,20 +385,13 @@ mod tests {
         let chars = vec![ch("A", 10., 500., 12.), ch("N", 10., 90., 10.)];
         let mut shapes = PageShapes {
             strokes: vec![Stroke {
-                bounds: Rect {
-                    x0: 10.,
-                    y0: 100.,
-                    x1: 60.,
-                    y1: 100.,
-                },
+                bounds: Rect::new(10., 100., 60., 100.),
                 orientation: "h".into(),
                 width_pt: 1.,
                 color: "000000".into(),
                 from_form: false,
             }],
-            fills: vec![],
-            ignored_paths: 0,
-            curved_fills: vec![],
+            ..Default::default()
         };
         let result = detect_footnotes(&chars, &mut shapes, 0, 400., 600.).unwrap();
         assert!(result.footnotes.is_empty());

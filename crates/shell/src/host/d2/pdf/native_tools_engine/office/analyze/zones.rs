@@ -1,7 +1,7 @@
 //! Rule-separated, side-by-side text zones and exact stack cells.
 use super::super::chars::analyze_chars;
 use super::super::geometry::Rect;
-use super::super::ir::{Alignment, Direction, PageShapes, TableBlock, TableCell, TextBlock};
+use super::super::ir::{PageShapes, TableBlock, TableCell, TextBlock};
 use super::units::LineUnit;
 use std::collections::HashSet;
 
@@ -106,15 +106,7 @@ pub(super) fn build_stack_cell(
         .map(|line| TextBlock {
             bounds: line.bounds,
             lines: vec![line],
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            ..Default::default()
         })
         .collect();
     let min_y = units
@@ -147,11 +139,9 @@ pub(super) fn build_stack_cell(
     TableCell {
         bounds,
         grid_span: 1,
-        v_merge: None,
-        fill: None,
         v_align: centered.then(|| "center".to_owned()),
-        soft_edges: None,
         blocks,
+        ..Default::default()
     }
 }
 
@@ -259,18 +249,8 @@ pub(super) fn detect_rule_separated_zones(
         {
             continue;
         }
-        let left_box = Rect {
-            x0: zone.x0,
-            x1: center,
-            y0: zone.y0,
-            y1: zone.y1,
-        };
-        let right_box = Rect {
-            x0: center,
-            x1: zone.x1,
-            y0: zone.y0,
-            y1: zone.y1,
-        };
+        let left_box = Rect::new(zone.x0, zone.y0, center, zone.y1);
+        let right_box = Rect::new(center, zone.y0, zone.x1, zone.y1);
         out.tables.push(TableBlock {
             bounds: zone,
             col_widths_pt: vec![center - zone.x0, zone.x1 - center],
@@ -279,10 +259,8 @@ pub(super) fn detect_rule_separated_zones(
                 build_stack_cell(&right, right_box, zone.height(), true),
             ]],
             confidence: Some(0.9),
-            border_color: None,
-            form: false,
             separator_rule: Some(if band.double { "double" } else { "single" }.to_owned()),
-            spacing_before_pt: None,
+            ..Default::default()
         });
         out.consumed_strokes.extend(band.strokes);
         out.remaining_units
@@ -298,12 +276,7 @@ mod tests {
     use super::*;
 
     fn unit(id: usize, x: f64, y: f64) -> LineUnit {
-        let bounds = Rect {
-            x0: x,
-            x1: x + 10.0,
-            y0: y,
-            y1: y + 10.0,
-        };
+        let bounds = Rect::new(x, y, x + 10.0, y + 10.0);
         let char_ = PdfChar {
             code: 65,
             text: "A".into(),
@@ -311,24 +284,12 @@ mod tests {
             loose_box: bounds,
             origin_x: x,
             origin_y: y,
-            angle: 0.0,
             font_size: 10.0,
             font_weight: 400.0,
             font_family: "Example".into(),
-            italic: false,
             color: "000000".into(),
-            hscale: None,
-            invisible: false,
-            is_generated: false,
-            pdf_char_index: None,
-            text_object_id: None,
-            is_hyphen: false,
             script: script_of(65),
-            highlight: None,
-            underline: false,
-            strike: false,
-            note_ref: None,
-            href: None,
+            ..Default::default()
         };
         LineUnit {
             id,
@@ -344,20 +305,13 @@ mod tests {
     fn separator_claims_only_its_two_text_stacks() {
         let shapes = PageShapes {
             strokes: vec![Stroke {
-                bounds: Rect {
-                    x0: 299.5,
-                    x1: 300.5,
-                    y0: 600.0,
-                    y1: 700.0,
-                },
+                bounds: Rect::new(299.5, 600.0, 300.5, 700.0),
                 orientation: "v".into(),
                 width_pt: 1.0,
                 color: "000000".into(),
                 from_form: false,
             }],
-            fills: Vec::new(),
-            curved_fills: Vec::new(),
-            ignored_paths: 0,
+            ..Default::default()
         };
         let units = vec![
             unit(1, 100.0, 620.0),

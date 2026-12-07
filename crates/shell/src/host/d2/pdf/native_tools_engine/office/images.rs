@@ -3,29 +3,12 @@ use super::geometry::Rect;
 use super::image_payload::{self, Crop};
 use super::ir::ImageBlock;
 use super::matrix::{Matrix, intersection};
-use super::paths::{clip_box, matrix, number, object, ptr};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use super::paths::{clip_box, matrix, rect_in};
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
 
 fn alpha(s: &mut PdfiumSession, obj: u64, scratch: u64) -> Result<Option<u32>, PdfiumError> {
-    if number(
-        s,
-        "FPDFPageObj_GetFillColor",
-        &[
-            ptr(obj, 0),
-            ptr(scratch, 0),
-            ptr(scratch, 4),
-            ptr(scratch, 8),
-            ptr(scratch, 12),
-        ],
-    )? == 0.0
-    {
-        return Ok(None);
-    }
-    let bytes = s.read(scratch, 12, 4)?;
-    Ok(Some(u32::from_le_bytes(
-        bytes[..4].try_into().expect("fill alpha"),
-    )))
+    Ok(s.obj_rgba_in("FPDFPageObj_GetFillColor", obj, scratch)?
+        .map(|c| c[3]))
 }
 #[allow(clippy::too_many_arguments)]
 fn visit(
@@ -46,7 +29,7 @@ fn visit(
     skip: &dyn Fn(Rect) -> bool,
     out: &mut Vec<ImageBlock>,
 ) -> Result<(), PdfiumError> {
-    let kind = number(s, "FPDFPageObj_GetType", &[ptr(obj, 0)])? as i32;
+    let kind = fpdf!(f64 s, "FPDFPageObj_GetType", ptr(obj))? as i32;
     if let Some(own) = if clips { clip_box(s, obj, f)? } else { None } {
         let mapped = parent.unwrap_or(Matrix::IDENTITY).rect(own);
         clip = Some(if let Some(old) = clip {
@@ -66,9 +49,9 @@ fn visit(
             .unwrap_or(Matrix::IDENTITY)
             .compose(matrix(s, obj, f)?);
         let a = alpha(s, obj, u)?.unwrap_or(inherited);
-        let count = number(s, "FPDFFormObj_CountObjects", &[ptr(obj, 0)])? as i32;
+        let count = fpdf!(f64 s, "FPDFFormObj_CountObjects", ptr(obj))? as i32;
         for i in 0..count {
-            if let Some(child) = object(s, "FPDFFormObj_GetObject", &[ptr(obj, 0), json!(i)])? {
+            if let Some(child) = fpdf!(handle s, "FPDFFormObj_GetObject", ptr(obj), i)? {
                 visit(
                     s,
                     doc,
@@ -98,30 +81,12 @@ fn visit(
     let composed = parent.map_or(own, |p| p.compose(own));
     let mirror = parent.map_or((false, false), |_| own.mirror_between(composed));
     let bounds = if parent.is_none() {
-        if number(
-            s,
-            "FPDFPageObj_GetBounds",
-            &[ptr(obj, 0), ptr(f, 0), ptr(f, 4), ptr(f, 8), ptr(f, 12)],
-        )? == 0.0
-        {
+        let Some(bounds) = rect_in(s, obj, f)? else {
             return Ok(());
-        }
-        let b = s.read(f, 0, 16)?;
-        let n =
-            |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().expect("object bounds")) as f64;
-        Rect {
-            x0: n(0),
-            y0: n(4),
-            x1: n(8),
-            y1: n(12),
-        }
+        };
+        bounds
     } else {
-        composed.rect(Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 1.0,
-            y1: 1.0,
-        })
+        composed.rect(Rect::new(0.0, 0.0, 1.0, 1.0))
     };
     if bounds.x1 <= bounds.x0 || bounds.y1 <= bounds.y0 {
         return Ok(());
@@ -172,37 +137,25 @@ pub(super) fn read_images(
     rotation: i32,
     skip: &dyn Fn(Rect) -> bool,
 ) -> Result<Vec<ImageBlock>, PdfiumError> {
-    let f = s.alloc(24)?;
-    let u = match s.alloc(16) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = s.free(f);
-            return Err(e);
-        }
-    };
-    let result = (|| {
-        let clips = s.supports("FPDFPageObj_GetClipPath")?
-            && s.supports("FPDFClipPath_CountPaths")?
-            && s.supports("FPDFClipPath_CountPathSegments")?
-            && s.supports("FPDFClipPath_GetPathSegment")?;
-        let forms =
-            s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
-        let count = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as usize;
-        let mut out = Vec::new();
-        for i in skip_below..count {
-            if let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])? {
-                visit(
-                    s, doc, page, obj, None, 0, i, None, 255, rotation, f, u, clips, forms, skip,
-                    &mut out,
-                )?;
+    s.with_buffer(24, |s, f| {
+        s.with_buffer(16, |s, u| {
+            let clips = s.supports("FPDFPageObj_GetClipPath")?
+                && s.supports("FPDFClipPath_CountPaths")?
+                && s.supports("FPDFClipPath_CountPathSegments")?
+                && s.supports("FPDFClipPath_GetPathSegment")?;
+            let forms =
+                s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
+            let count = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as usize;
+            let mut out = Vec::new();
+            for i in skip_below..count {
+                if let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", ptr(page), i)? {
+                    visit(
+                        s, doc, page, obj, None, 0, i, None, 255, rotation, f, u, clips, forms,
+                        skip, &mut out,
+                    )?;
+                }
             }
-        }
-        Ok(out)
-    })();
-    let free_f = s.free(f);
-    let free_u = s.free(u);
-    match (result, free_f, free_u) {
-        (Err(e), _, _) | (Ok(_), Err(e), _) | (Ok(_), Ok(()), Err(e)) => Err(e),
-        (Ok(v), Ok(()), Ok(())) => Ok(v),
-    }
+            Ok(out)
+        })
+    })
 }

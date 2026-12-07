@@ -2,12 +2,10 @@
 
 use crate::host::w::{on_core, on_core_local};
 use main_core::shell::tab_manager::{TabKind as CoreKind, canonical_path};
-use shell_contract::ViewId;
+use shell_contract::{ViewId, provided::Provided};
 use shell_ipc_d2::pdf::editor::editors::PdfEditors;
 use shell_ipc_d2::pdf::tools::{HwpImportReady, PdfTab, TabKind};
 use shell_ipc_w::tabs::TabsState;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 pub(super) fn active_pdf_tab() -> Option<PdfTab> {
     on_core(|provided| {
@@ -103,6 +101,22 @@ pub(super) fn open_for_editing(path: &str) {
     open_document_path(path, Box::new(|_| {}));
 }
 
+fn run_core_done<R>(
+    done: Box<dyn FnOnce(R)>,
+    fallback: R,
+    f: impl FnOnce(&Provided, Box<dyn FnOnce(R)>),
+) {
+    let mut done = Some(done);
+    let started = on_core_local(|provided| {
+        if let Some(done) = done.take() {
+            f(provided, done);
+        }
+    });
+    if !started && let Some(done) = done.take() {
+        done(fallback);
+    }
+}
+
 /// Opens (and, with `text`, appends to) a note tab; `done` runs once on the core thread:
 /// `Ok(false)` when the path is no note or the tab or editor is missing.
 pub(super) fn note(path: &str, text: Option<&str>, done: Box<dyn FnOnce(Result<bool, String>)>) {
@@ -111,52 +125,48 @@ pub(super) fn note(path: &str, text: Option<&str>, done: Box<dyn FnOnce(Result<b
     {
         return done(Ok(false));
     }
-    let pending = Rc::new(RefCell::new(Some(done)));
-    let local = pending.clone();
     let path = path.to_owned();
     let text = text.map(str::to_owned);
-    let started = on_core_local(move |provided| {
-        let Some(done) = local.borrow_mut().take() else {
-            return;
-        };
-        let Some(tabs) = provided.all::<TabsState>().into_iter().next() else {
-            return done(Ok(false));
-        };
-        let editor = provided
-            .all::<shell_ipc_d2::markdown::MarkdownEditors>()
-            .into_iter()
-            .next();
-        let opened = tabs.clone();
-        let shown = path.clone();
-        tabs.open_document_path(
-            &shown,
-            Box::new(move |result| match result {
-                Ok(true) => {
-                    let shown_path = path.clone();
-                    opened.view_of_file(
-                        &shown_path,
-                        Box::new(move |view| {
-                            done(match view {
-                                None => Ok(false),
-                                Some(view) => match (text, editor) {
-                                    (Some(text), Some(editor)) => {
-                                        editor.queue_note_append(view, &path, &text);
-                                        Ok(true)
-                                    }
-                                    (Some(_), None) => Ok(false),
-                                    (None, _) => Ok(true),
-                                },
-                            });
-                        }),
-                    );
-                }
-                other => done(other),
-            }),
-        );
-    });
-    if !started && let Some(done) = pending.borrow_mut().take() {
-        done(Err("Core services are not available".to_owned()));
-    }
+    run_core_done(
+        done,
+        Err("Core services are not available".to_owned()),
+        move |provided, done| {
+            let Some(tabs) = provided.all::<TabsState>().into_iter().next() else {
+                return done(Ok(false));
+            };
+            let editor = provided
+                .all::<shell_ipc_d2::markdown::MarkdownEditors>()
+                .into_iter()
+                .next();
+            let opened = tabs.clone();
+            let shown = path.clone();
+            tabs.open_document_path(
+                &shown,
+                Box::new(move |result| match result {
+                    Ok(true) => {
+                        let shown_path = path.clone();
+                        opened.view_of_file(
+                            &shown_path,
+                            Box::new(move |view| {
+                                done(match view {
+                                    None => Ok(false),
+                                    Some(view) => match (text, editor) {
+                                        (Some(text), Some(editor)) => {
+                                            editor.queue_note_append(view, &path, &text);
+                                            Ok(true)
+                                        }
+                                        (Some(_), None) => Ok(false),
+                                        (None, _) => Ok(true),
+                                    },
+                                });
+                            }),
+                        );
+                    }
+                    other => done(other),
+                }),
+            );
+        },
+    );
 }
 
 pub(super) fn open_tools(path: &str, tool: &str) -> Option<bool> {
@@ -243,84 +253,61 @@ pub(super) fn open_hwp_copy(
     title: &str,
     done: Box<dyn FnOnce(Result<Option<HwpImportReady>, String>)>,
 ) {
-    let pending = Rc::new(RefCell::new(Some(done)));
-    let local = pending.clone();
     let copy = copy.to_owned();
     let title = title.to_owned();
-    let started = on_core_local(move |provided| {
-        let Some(done) = local.borrow_mut().take() else {
-            return;
-        };
-        let Some(tabs) = provided.all::<TabsState>().into_iter().next() else {
-            return done(Err("The tab manager is not available".to_owned()));
-        };
-        let cancel = shell_contract::runtime::CancelToken::default();
-        let command = shell_contract::ipc::NativeEditorCommand::HwpCopy {
-            path: std::path::PathBuf::from(&copy),
-            title: title.clone(),
-        };
-        let operation = match crate::host::native_commands::issue(command, cancel.clone()) {
-            Ok(operation) => operation,
-            Err(error) => return done(Err(error)),
-        };
-        tabs.open_hwp_copy_native(
-            copy,
-            title,
-            operation,
-            Box::new(move |result| {
-                drop(cancel);
-                done(result);
-            }),
-        );
-    });
-    if !started && let Some(done) = pending.borrow_mut().take() {
-        done(Err("Core services are not available".to_owned()));
-    }
+    run_core_done(
+        done,
+        Err("Core services are not available".to_owned()),
+        move |provided, done| {
+            let Some(tabs) = provided.all::<TabsState>().into_iter().next() else {
+                return done(Err("The tab manager is not available".to_owned()));
+            };
+            let cancel = shell_contract::runtime::CancelToken::default();
+            let command = shell_contract::ipc::NativeEditorCommand::HwpCopy {
+                path: std::path::PathBuf::from(&copy),
+                title: title.clone(),
+            };
+            let operation = match crate::host::native_commands::issue(command, cancel.clone()) {
+                Ok(operation) => operation,
+                Err(error) => return done(Err(error)),
+            };
+            tabs.open_hwp_copy_native(
+                copy,
+                title,
+                operation,
+                Box::new(move |result| {
+                    drop(cancel);
+                    done(result);
+                }),
+            );
+        },
+    );
 }
 
 pub(super) fn close_tab(id: &str, done: Box<dyn FnOnce(Result<(), String>)>) {
-    let pending = Rc::new(RefCell::new(Some(done)));
-    let local = pending.clone();
     let id = id.to_owned();
-    let started = on_core_local(move |provided| {
-        let Some(done) = local.borrow_mut().take() else {
-            return;
-        };
-        match provided.all::<TabsState>().into_iter().next() {
+    run_core_done(
+        done,
+        Err("Core services are not available".to_owned()),
+        move |provided, done| match provided.all::<TabsState>().into_iter().next() {
             Some(tabs) => tabs.close_tab(&id, done),
             None => done(Err("The tab manager is not available".to_owned())),
-        }
-    });
-    if !started && let Some(done) = pending.borrow_mut().take() {
-        done(Err("Core services are not available".to_owned()));
-    }
+        },
+    );
 }
 
 pub(super) fn flush_pdf_save(view: ViewId, done: Box<dyn FnOnce(bool)>) {
-    let pending = Rc::new(RefCell::new(Some(done)));
-    let local = pending.clone();
-    let started = on_core_local(move |provided| {
-        let Some(done) = local.borrow_mut().take() else {
-            return;
-        };
+    run_core_done(done, false, move |provided, done| {
         match provided.all::<PdfEditors>().into_iter().next() {
             Some(editors) => editors.flush_save(view, true, done),
             None => done(false),
         }
     });
-    if !started && let Some(done) = pending.borrow_mut().take() {
-        done(false);
-    }
 }
 
 pub(super) fn file_has_unsaved_changes(path: &str, done: Box<dyn FnOnce(bool)>) {
-    let pending = Rc::new(RefCell::new(Some(done)));
-    let local = pending.clone();
     let path = path.to_owned();
-    let started = on_core_local(move |provided| {
-        let Some(done) = local.borrow_mut().take() else {
-            return;
-        };
+    run_core_done(done, true, move |provided, done| {
         match provided.all::<TabsState>().into_iter().next() {
             Some(tabs) => tabs.open_documents(Box::new(move |result| {
                 let dirty = result
@@ -338,7 +325,4 @@ pub(super) fn file_has_unsaved_changes(path: &str, done: Box<dyn FnOnce(bool)>) 
             None => done(true),
         }
     });
-    if !started && let Some(done) = pending.borrow_mut().take() {
-        done(true);
-    }
 }

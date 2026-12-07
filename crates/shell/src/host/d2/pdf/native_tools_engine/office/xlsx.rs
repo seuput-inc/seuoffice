@@ -602,19 +602,9 @@ mod tests {
     use super::*;
     fn table(x: f64) -> TableBlock {
         TableBlock {
-            bounds: Rect {
-                x0: x,
-                y0: 0.0,
-                x1: x + 100.0,
-                y1: 20.0,
-            },
+            bounds: Rect::new(x, 0.0, x + 100.0, 20.0),
             col_widths_pt: vec![50.0, 50.0],
-            rows: Vec::new(),
-            confidence: None,
-            border_color: None,
-            form: false,
-            separator_rule: None,
-            spacing_before_pt: None,
+            ..Default::default()
         }
     }
     #[test]

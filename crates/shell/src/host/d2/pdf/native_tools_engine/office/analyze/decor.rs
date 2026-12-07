@@ -1,20 +1,13 @@
 //! Assign decorative rules to paragraph borders without disturbing table strokes.
 use super::super::{
     geometry::Rect,
-    ir::{Alignment, DecorBorder, Direction, PageBlock, PageSection, Stroke, TextBlock},
+    ir::{DecorBorder, PageBlock, PageSection, Stroke, TextBlock},
 };
 use std::collections::HashSet;
 
 pub(super) struct DecorResult {
     pub ignored_vertical: usize,
     pub dropped_bars: usize,
-}
-fn bounds(b: &PageBlock) -> Rect {
-    match b {
-        PageBlock::Text(t) => t.bounds,
-        PageBlock::Image(i) => i.bounds,
-        PageBlock::Table(t) => t.bounds,
-    }
 }
 fn floating(b: &PageBlock) -> bool {
     matches!(b,PageBlock::Image(i) if i.float.is_some())
@@ -195,7 +188,7 @@ pub(super) fn apply_decor_borders(
         if col
             .blocks
             .iter()
-            .any(|v| !floating(v) && bounds(v).y0 < b.y1 + 1.0 && bounds(v).y1 > b.y0 - 1.0)
+            .any(|v| !floating(v) && v.bounds().y0 < b.y1 + 1.0 && v.bounds().y1 > b.y0 - 1.0)
         {
             continue;
         }
@@ -203,21 +196,13 @@ pub(super) fn apply_decor_borders(
             && !col
                 .blocks
                 .iter()
-                .any(|v| !floating(v) && bounds(v).y1 >= b.y1)
+                .any(|v| !floating(v) && v.bounds().y1 >= b.y1)
         {
             continue;
         }
         placed += 1;
         let t = TextBlock {
-            lines: Vec::new(),
             bounds: b,
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
             border: Some(border(
                 s,
                 "top",
@@ -225,12 +210,12 @@ pub(super) fn apply_decor_borders(
                 Some((b.x0 - col.bounds.x0).max(0.0)),
                 Some((col.bounds.x1 - b.x1).max(0.0)),
             )),
-            card_id: None,
+            ..Default::default()
         };
         let at = col
             .blocks
             .iter()
-            .position(|v| bounds(v).y1 < b.y1)
+            .position(|v| v.bounds().y1 < b.y1)
             .unwrap_or(col.blocks.len());
         col.blocks.insert(at, PageBlock::Text(Box::new(t)));
         col.bounds = col.bounds.union(b);
@@ -247,12 +232,7 @@ mod tests {
     #[test]
     fn excluded_and_consumed_rules_do_not_count() {
         let s = Stroke {
-            bounds: Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 1.0,
-                y1: 50.0,
-            },
+            bounds: Rect::new(0.0, 0.0, 1.0, 50.0),
             orientation: "v".into(),
             width_pt: 1.0,
             color: "000000".into(),
