@@ -678,6 +678,7 @@ pub(super) struct FrameWatchSpec {
     pub(super) process_failed: Option<&'static str>,
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) fn document_frame_watcher<T: Send + 'static>(
     spec: FrameWatchSpec,
     core: Arc<dyn shell_contract::runtime::Thread>,

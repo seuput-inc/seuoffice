@@ -1143,6 +1143,16 @@ impl Windows {
         })
     }
 
+    fn native_window(&self, window: WindowId) -> Result<tauri::Window, String> {
+        let label = self
+            .views
+            .label_of_window(window)
+            .ok_or_else(|| format!("no window {}", window.0))?;
+        self.app
+            .get_window(&label)
+            .ok_or_else(|| format!("window {label} is gone"))
+    }
+
     pub(crate) fn open_reserved_deferred_window(
         &self,
         mut spec: WindowSpec,
@@ -1204,14 +1214,7 @@ impl Windows {
     /// Shows a window, taking the focus or not (Electron's `show` and `showInactive`)
     #[allow(dead_code)] // U's update window and the WindowsHost that replaces its stub
     pub fn show(&self, window: WindowId, focus: bool) -> Result<(), String> {
-        let label = self
-            .views
-            .label_of_window(window)
-            .ok_or_else(|| format!("no window {}", window.0))?;
-        let window = self
-            .app
-            .get_window(&label)
-            .ok_or_else(|| format!("window {label} is gone"))?;
+        let window = self.native_window(window)?;
         window.show().map_err(|e| e.to_string())?;
         if focus {
             window.set_focus().map_err(|e| e.to_string())?;
@@ -1220,15 +1223,9 @@ impl Windows {
     }
 
     pub fn close_window(&self, window: WindowId) -> Result<(), String> {
-        let label = self
-            .views
-            .label_of_window(window)
-            .ok_or_else(|| format!("no window {}", window.0))?;
-        let window = self
-            .app
-            .get_window(&label)
-            .ok_or_else(|| format!("window {label} is gone"))?;
-        window.close().map_err(|e| e.to_string())
+        self.native_window(window)?
+            .close()
+            .map_err(|e| e.to_string())
     }
 }
 

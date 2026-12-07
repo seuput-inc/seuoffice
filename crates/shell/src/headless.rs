@@ -259,6 +259,34 @@ pub(crate) fn start(
     }));
 }
 
+pub(crate) fn matches_export_selection(
+    operation: &shell_contract::ipc::NativeInvocationOperation,
+    expected_surface: shell_contract::Surface,
+    input: &str,
+    out: &str,
+    format: &str,
+    request: &main_core::packages::electron_utils::headless_export::HeadlessExportRequest,
+) -> bool {
+    matches!(
+        operation.selection(),
+        shell_contract::ipc::NativeInvocationSelection::HeadlessExport {
+            surface,
+            input: selected_input,
+            output,
+            format: selected_format,
+            page,
+            ops,
+            batch,
+        } if *surface == expected_surface
+            && selected_input == std::path::Path::new(input)
+            && output == std::path::Path::new(out)
+            && selected_format == format
+            && *page == request.page
+            && *ops == request.ops
+            && batch.as_deref() == request.batch
+    )
+}
+
 fn placeholders(
     app: &AppHandle,
     input: &str,

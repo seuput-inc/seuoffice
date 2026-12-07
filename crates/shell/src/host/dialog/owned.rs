@@ -313,6 +313,7 @@ impl Session {
 
 /// Runs a two-phase admitted native dialog session on the UI thread:
 /// 1) admit before showing, 2) prepare & run dialog, 3) re-admit & convert result.
+#[allow(clippy::too_many_arguments)]
 fn run_session<T, U>(
     ui: Arc<dyn Thread>,
     session: Result<Arc<Session>, String>,

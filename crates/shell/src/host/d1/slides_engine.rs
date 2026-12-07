@@ -230,40 +230,8 @@ struct BoundView {
 fn deck_sections(
     opened: &OpenedPptx,
 ) -> Result<Vec<pptx_engine::sections::SectionInfo>, EngineError> {
-    let mut random_error = None;
-    let mut uuid = || {
-        let mut bytes = [0u8; 16];
-        if let Err(error) = getrandom::fill(&mut bytes) {
-            random_error = Some(error.to_string());
-            return String::new();
-        }
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            bytes[3],
-            bytes[4],
-            bytes[5],
-            bytes[6],
-            bytes[7],
-            bytes[8],
-            bytes[9],
-            bytes[10],
-            bytes[11],
-            bytes[12],
-            bytes[13],
-            bytes[14],
-            bytes[15]
-        )
-    };
-    let sections = pptx_engine::sections::get_sections(opened, &mut uuid).map_err(EngineError)?;
-    if let Some(error) = random_error {
-        return Err(EngineError(error));
-    }
-    Ok(sections)
+    let mut uuid = jscompat::random_uuid;
+    pptx_engine::sections::get_sections(opened, &mut uuid).map_err(EngineError)
 }
 
 struct DeckState {
@@ -387,6 +355,39 @@ pub(crate) struct NativeSlidesEngine {
     font_renderer: FontRendererFactory,
 }
 
+fn to_ipc_value(value: &serde_json::Value) -> shell_contract::IpcValue {
+    shell_ipc_d1::value::from_json(&jscompat::json_value_from_serde(value))
+}
+
+macro_rules! to_json_val {
+    ($v:expr) => {
+        serde_json::to_value($v).map_err(|error| EngineError(error.to_string()))
+    };
+}
+
+fn find_picture<'a>(
+    opened: &'a OpenedPptx,
+    slide: usize,
+    source_id: &str,
+) -> Option<&'a pptx_engine::types::PictureElement> {
+    match opened
+        .deck
+        .slides
+        .get(slide)
+        .and_then(|slide| slide.elements.as_ref())
+        .and_then(|elements| elements.iter().find(|element| element.id() == source_id))
+    {
+        Some(pptx_engine::types::SlideElement::Picture(picture)) => Some(picture),
+        _ => None,
+    }
+}
+
+macro_rules! engine_methods {
+    ($(pub(crate) fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty => $body:expr;)*) => {
+        $(pub(crate) fn $name(&$this $(, $arg: $ty)*) -> $ret { $body })*
+    };
+}
+
 impl NativeSlidesEngine {
     pub(crate) fn new(
         ui: Arc<dyn shell_contract::runtime::Thread>,
@@ -423,27 +424,12 @@ impl NativeSlidesEngine {
         pptx_engine::blank::create_blank_pptx(now).map_err(EngineError)
     }
 
-    pub(crate) fn is_encrypted_ooxml(&self, bytes: &[u8]) -> Result<bool, EngineError> {
-        Ok(main_core::packages::office_encryption::is_encrypted_ooxml(
-            bytes,
-        ))
-    }
-
-    pub(crate) fn encrypt_ooxml(
-        &self,
-        bytes: &[u8],
-        password: &str,
-    ) -> Result<Vec<u8>, EngineError> {
-        main_core::packages::office_encryption::encrypt_ooxml(bytes, password).map_err(EngineError)
-    }
-
-    pub(crate) fn decrypt_office_file(
-        &self,
-        bytes: &[u8],
-        password: &str,
-    ) -> Result<Vec<u8>, EngineError> {
-        main_core::packages::office_encryption::decrypt_office_file(bytes, password)
-            .map_err(|error| EngineError(error.message))
+    engine_methods! {
+        pub(crate) fn is_encrypted_ooxml(&self, bytes: &[u8]) -> Result<bool, EngineError> => Ok(main_core::packages::office_encryption::is_encrypted_ooxml(bytes));
+        pub(crate) fn encrypt_ooxml(&self, bytes: &[u8], password: &str) -> Result<Vec<u8>, EngineError> => main_core::packages::office_encryption::encrypt_ooxml(bytes, password).map_err(EngineError);
+        pub(crate) fn decrypt_office_file(&self, bytes: &[u8], password: &str) -> Result<Vec<u8>, EngineError> => main_core::packages::office_encryption::decrypt_office_file(bytes, password).map_err(|e| EngineError(e.message));
+        pub(crate) fn font_file_families(&self, path: &str) -> Result<Vec<String>, EngineError> => Ok(std::fs::read(path).map(|b| super::slides_fonts::font_file_families(&b)).unwrap_or_default());
+        pub(crate) fn reset_font_metrics(&self) -> Result<(), EngineError> => super::slides_fonts::reset_font_metrics().map_err(EngineError);
     }
 
     pub(crate) fn parse_file_text(&self, path: &str) -> Result<String, String> {
@@ -457,17 +443,6 @@ impl NativeSlidesEngine {
                 .error
                 .unwrap_or_else(|| "file parsing failed".to_owned()))
         }
-    }
-
-    pub(crate) fn font_file_families(&self, path: &str) -> Result<Vec<String>, EngineError> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(super::slides_fonts::font_file_families(&bytes)),
-            Err(_) => Ok(Vec::new()),
-        }
-    }
-
-    pub(crate) fn reset_font_metrics(&self) -> Result<(), EngineError> {
-        super::slides_fonts::reset_font_metrics().map_err(EngineError)
     }
 
     pub(crate) fn private_font_faces(
@@ -1266,39 +1241,37 @@ impl NativeSlidesEngine {
         })
     }
 
-    pub(crate) fn deck_model(&self, deck: DeckId) -> Result<jscompat::JsonValue, EngineError> {
-        let model = self.call(move |state| {
-            serde_json::to_value(&state.deck(deck)?.opened.deck)
-                .map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(jscompat::json_value_from_serde(&model))
-    }
-
-    pub(crate) fn map_script_ops(
-        &self,
-        deck: DeckId,
-        request: &shell_contract::IpcValue,
-    ) -> Result<Vec<shell_contract::IpcValue>, EngineError> {
-        let request = request.clone();
-        self.call(move |state| script_map::map(&request, state.deck(deck)?.opened.deck.size.cx.0))
-    }
-
-    pub(crate) fn set_slide_size(&self, deck: DeckId, cx: f64, cy: f64) -> Result<(), EngineError> {
-        self.call(move |state| {
-            pptx_engine::deck::set_slide_size(&mut state.write_deck(deck)?.opened, cx, cy)
-                .map_err(EngineError)?;
-            Ok(())
-        })
-    }
-
-    pub(crate) fn size(&self, deck: DeckId) -> Result<DeckSize, EngineError> {
-        self.call(move |state| {
-            let size = state.deck(deck)?.opened.deck.size;
-            Ok(DeckSize {
-                cx: size.cx.0,
-                cy: size.cy.0,
-            })
-        })
+    engine_methods! {
+        pub(crate) fn deck_model(&self, deck: DeckId) -> Result<jscompat::JsonValue, EngineError> => Ok(jscompat::json_value_from_serde(&self.call(move |state| to_json_val!(&state.deck(deck)?.opened.deck))?));
+        pub(crate) fn map_script_ops(&self, deck: DeckId, request: &shell_contract::IpcValue) -> Result<Vec<shell_contract::IpcValue>, EngineError> => { let r = request.clone(); self.call(move |state| script_map::map(&r, state.deck(deck)?.opened.deck.size.cx.0)) };
+        pub(crate) fn set_slide_size(&self, deck: DeckId, cx: f64, cy: f64) -> Result<(), EngineError> => self.call(move |state| { pptx_engine::deck::set_slide_size(&mut state.write_deck(deck)?.opened, cx, cy).map_err(EngineError)?; Ok(()) });
+        pub(crate) fn size(&self, deck: DeckId) -> Result<DeckSize, EngineError> => self.call(move |state| { let s = state.deck(deck)?.opened.deck.size; Ok(DeckSize { cx: s.cx.0, cy: s.cy.0 }) });
+        pub(crate) fn slide_paths(&self, deck: DeckId) -> Result<Vec<String>, EngineError> => self.call(move |state| Ok(state.deck(deck)?.opened.deck.slides.iter().map(|s| s.path.as_deref().unwrap_or_default().to_owned()).collect()));
+        pub(crate) fn slide_index_of_id(&self, deck: DeckId, id: &str) -> Result<Option<usize>, EngineError> => { let id = id.to_owned(); self.call(move |state| Ok(state.deck(deck)?.opened.deck.slides.iter().position(|s| pptx_engine::identity::slide_durable_id(s) == id))) };
+        pub(crate) fn is_imported_chart(&self, deck: DeckId, index: usize, source_id: &str) -> Result<bool, EngineError> => { let s = source_id.to_owned(); self.call(move |state| Ok(matches!(state.deck(deck)?.opened.deck.slides.get(index).and_then(|sl| sl.elements.as_ref()).and_then(|els| els.iter().find(|e| e.id() == s)), Some(pptx_engine::types::SlideElement::Chart(c)) if c.descr.as_deref() != Some("aislides-chart")))) };
+        pub(crate) fn chart_data(&self, deck: DeckId, index: usize, source_id: &str) -> Result<shell_contract::IpcValue, EngineError> => { let s = source_id.to_owned(); self.slide_projection(deck, index, move |slide| to_json_val!(pptx_engine::deck::get_chart_element_data(slide, &s))) };
+        pub(crate) fn element_id_at(&self, deck: DeckId, slide: usize, index: usize) -> Result<Option<String>, EngineError> => self.call(move |state| Ok(state.deck(deck)?.opened.deck.slides.get(slide).and_then(|s| s.elements.as_ref()).and_then(|els| els.get(index)).map(|e| e.id().to_owned())));
+        pub(crate) fn model3d_target(&self, deck: DeckId, slide: usize, source_id: &str) -> Result<Option<String>, EngineError> => { let s = source_id.to_owned(); self.call(move |state| Ok(find_picture(&state.deck(deck)?.opened, slide, &s).and_then(|p| p.model3d.as_ref()).and_then(|m| m.target.clone()))) };
+        pub(crate) fn background_image(&self, deck: DeckId, slide: usize) -> Result<Option<String>, EngineError> => self.call(move |state| Ok(state.deck(deck)?.opened.deck.slides.get(slide).and_then(|s| match s.background.as_ref() { Some(pptx_engine::types::Fill::Image(img)) => Some(img.media_ref.clone()), _ => None })));
+        pub(crate) fn sections(&self, deck: DeckId) -> Result<shell_contract::IpcValue, EngineError> => self.call_ipc(move |state| to_json_val!(deck_sections(&state.deck(deck)?.opened)?));
+        pub(crate) fn read_part(&self, deck: DeckId, path: &str) -> Result<Option<Vec<u8>>, EngineError> => { let p = path.to_owned(); self.call(move |state| Ok(state.deck(deck)?.opened.archive.read_bytes(&p).map(<[u8]>::to_vec))) };
+        pub(crate) fn copy_slide(&self, deck: DeckId, index: usize) -> Result<Option<shell_contract::IpcValue>, EngineError> => Ok(self.call(move |state| pptx_engine::deck::copy_slide(&mut state.write_deck(deck)?.opened, index as f64).map_err(EngineError)?.map(|s| to_json_val!(s)).transpose())?.map(|v| to_ipc_value(&v)));
+        pub(crate) fn slide_links(&self, deck: DeckId, slide: &shell_contract::IpcValue) -> Result<shell_contract::IpcValue, EngineError> => self.slide_links_with(deck, slide, |opened, idx| to_json_val!(pptx_engine::hyperlink::get_slide_links(opened, idx).map_err(EngineError)?));
+        pub(crate) fn run_links(&self, deck: DeckId, slide: &shell_contract::IpcValue) -> Result<shell_contract::IpcValue, EngineError> => self.slide_links_with(deck, slide, |opened, idx| to_json_val!(pptx_engine::hyperlink::get_run_links(opened, idx).map_err(EngineError)?));
+        pub(crate) fn render_slide(&self, deck: DeckId, owner: &RenderOwner, index: usize, fit: f64, reparse: bool) -> Result<Option<shell_contract::IpcValue>, EngineError> => self.render(deck, owner, fit, Some(index), reparse, None);
+        pub(crate) fn master_parse(&self, deck: DeckId, owner: &RenderOwner, path: &str, fit: f64) -> Result<Option<shell_contract::IpcValue>, EngineError> => self.render(deck, owner, fit, None, false, Some((path.to_owned(), true)));
+        pub(crate) fn master_render(&self, deck: DeckId, owner: &RenderOwner, path: &str, fit: f64) -> Result<Option<shell_contract::IpcValue>, EngineError> => self.render(deck, owner, fit, None, false, Some((path.to_owned(), false)));
+        pub(crate) fn materialize_slide(&self, deck: DeckId, index: usize) -> Result<(), EngineError> => self.call(move |state| { pptx_engine::deck::materialize_slide(&mut state.write_deck(deck)?.opened, index).map_err(EngineError)?; Ok(()) });
+        pub(crate) fn slide_notes(&self, deck: DeckId, index: usize) -> Result<String, EngineError> => self.slide_part_with(deck, index, |archive, path| pptx_engine::notes::get_slide_notes(archive, path).map_err(EngineError));
+        pub(crate) fn slide_comments(&self, deck: DeckId, index: usize) -> Result<shell_contract::IpcValue, EngineError> => Ok(to_ipc_value(&self.slide_part_with(deck, index, |archive, path| to_json_val!(pptx_engine::comments::get_slide_comments(archive, path).map_err(EngineError)?))?));
+        pub(crate) fn header_footer(&self, deck: DeckId, index: usize) -> Result<shell_contract::IpcValue, EngineError> => self.slide_projection(deck, index, |slide| to_json_val!(pptx_engine::headerfooter::read_header_footer(slide)));
+        pub(crate) fn slide_transition(&self, deck: DeckId, index: usize) -> Result<shell_contract::IpcValue, EngineError> => self.slide_projection(deck, index, |slide| to_json_val!(pptx_engine::deck::get_slide_transition(slide)));
+        pub(crate) fn has_narration(&self, deck: DeckId, index: usize) -> Result<bool, EngineError> => self.call(move |state| Ok(!pptx_engine::narration::narration_spids(state.deck(deck)?.opened.deck.slides.get(index).ok_or_else(|| EngineError(format!("unknown slide {index}")))?).is_empty()));
+        pub(crate) fn save_to_file(&self, deck: DeckId, path: &str) -> Result<(), EngineError> => std::fs::write(path, self.save_bytes(deck)?).map_err(|e| EngineError(e.to_string()));
+        pub(crate) fn ensure_builtin_layout(&self, deck: DeckId, key: &str) -> Result<Option<String>, EngineError> => { let k = key.to_owned(); self.call(move |state| { let o = &mut state.write_deck(deck)?.opened; pptx_engine::builtin_layouts::ensure_builtin_layout(&mut o.archive, &o.deck.size, &k).map_err(EngineError) }) };
+        pub(crate) fn save_bytes(&self, deck: DeckId) -> Result<Vec<u8>, EngineError> => self.call(move |state| save_pptx(&mut state.write_deck(deck)?.opened).map_err(EngineError));
+        pub(crate) fn commit_saved(&self, deck: DeckId) -> Result<(), EngineError> => self.call(move |state| { commit_saved(&mut state.write_deck(deck)?.opened); Ok(()) });
+        pub(crate) fn reparse_deck(&self, deck: DeckId) -> Result<(), EngineError> => self.call(move |state| { let d = state.write_deck(deck)?; reparse_deck(&mut d.opened).map_err(EngineError)?; d.masters.clear(); Ok(()) });
     }
 
     pub(crate) fn default_font(&self, deck: DeckId) -> Result<Option<String>, EngineError> {
@@ -1314,19 +1287,6 @@ impl NativeSlidesEngine {
                 theme.minor_font.as_ref().cloned()
             })();
             Ok(font)
-        })
-    }
-
-    pub(crate) fn slide_paths(&self, deck: DeckId) -> Result<Vec<String>, EngineError> {
-        self.call(move |state| {
-            Ok(state
-                .deck(deck)?
-                .opened
-                .deck
-                .slides
-                .iter()
-                .map(|slide| slide.path.as_deref().unwrap_or_default().to_owned())
-                .collect())
         })
     }
 
@@ -1380,23 +1340,6 @@ impl NativeSlidesEngine {
         })
     }
 
-    pub(crate) fn slide_index_of_id(
-        &self,
-        deck: DeckId,
-        id: &str,
-    ) -> Result<Option<usize>, EngineError> {
-        let id = id.to_owned();
-        self.call(move |state| {
-            Ok(state
-                .deck(deck)?
-                .opened
-                .deck
-                .slides
-                .iter()
-                .position(|slide| pptx_engine::identity::slide_durable_id(slide) == id))
-        })
-    }
-
     pub(crate) fn theme_accents(&self, deck: DeckId) -> Result<Option<Vec<String>>, EngineError> {
         self.call(move |state| {
             let opened = &state.deck(deck)?.opened;
@@ -1417,34 +1360,6 @@ impl NativeSlidesEngine {
                 (accents.len() >= 3).then_some(accents)
             })();
             Ok(accents)
-        })
-    }
-
-    pub(crate) fn is_imported_chart(
-        &self,
-        deck: DeckId,
-        index: usize,
-        source_id: &str,
-    ) -> Result<bool, EngineError> {
-        let source_id = source_id.to_owned();
-        self.call(move |state| {
-            let chart = state.deck(deck)?.opened.deck.slides.get(index)
-                .and_then(|slide| slide.elements.as_ref())
-                .and_then(|elements| elements.iter().find(|element| element.id() == source_id));
-            Ok(matches!(chart, Some(pptx_engine::types::SlideElement::Chart(chart)) if chart.descr.as_deref() != Some("aislides-chart")))
-        })
-    }
-
-    pub(crate) fn chart_data(
-        &self,
-        deck: DeckId,
-        index: usize,
-        source_id: &str,
-    ) -> Result<shell_contract::IpcValue, EngineError> {
-        let source_id = source_id.to_owned();
-        self.slide_projection(deck, index, move |slide| {
-            serde_json::to_value(pptx_engine::deck::get_chart_element_data(slide, &source_id))
-                .map_err(|error| EngineError(error.to_string()))
         })
     }
 
@@ -1516,25 +1431,6 @@ impl NativeSlidesEngine {
         })
     }
 
-    pub(crate) fn element_id_at(
-        &self,
-        deck: DeckId,
-        slide: usize,
-        index: usize,
-    ) -> Result<Option<String>, EngineError> {
-        self.call(move |state| {
-            Ok(state
-                .deck(deck)?
-                .opened
-                .deck
-                .slides
-                .get(slide)
-                .and_then(|slide| slide.elements.as_ref())
-                .and_then(|elements| elements.get(index))
-                .map(|element| element.id().to_owned()))
-        })
-    }
-
     pub(crate) fn group_child_frame(
         &self,
         deck: DeckId,
@@ -1599,6 +1495,53 @@ impl NativeSlidesEngine {
         })
     }
 
+    fn call_ipc(
+        &self,
+        f: impl FnOnce(&mut ActorState) -> Result<serde_json::Value, EngineError> + Send + 'static,
+    ) -> Result<shell_contract::IpcValue, EngineError> {
+        Ok(to_ipc_value(&self.call(f)?))
+    }
+
+    fn slide_links_with(
+        &self,
+        deck: DeckId,
+        slide: &shell_contract::IpcValue,
+        get: fn(&OpenedPptx, usize) -> Result<serde_json::Value, EngineError>,
+    ) -> Result<shell_contract::IpcValue, EngineError> {
+        let slide = slide.clone();
+        self.call_ipc(move |state| {
+            let opened = &state.deck(deck)?.opened;
+            let index =
+                shell_ipc_d1::slides::session::slide_index(&slide, opened.deck.slides.len())
+                    .unwrap_or(usize::MAX);
+            get(opened, index)
+        })
+    }
+
+    fn slide_part_with<T: Send + 'static>(
+        &self,
+        deck: DeckId,
+        index: usize,
+        f: impl FnOnce(&pptx_engine::zip::PackageArchive, &str) -> Result<T, EngineError>
+        + Send
+        + 'static,
+    ) -> Result<T, EngineError> {
+        self.call(move |state| {
+            let deck = state.deck(deck)?;
+            let slide = deck
+                .opened
+                .deck
+                .slides
+                .get(index)
+                .ok_or_else(|| EngineError(format!("unknown slide {index}")))?;
+            let path = slide
+                .path
+                .as_deref()
+                .ok_or_else(|| EngineError("slide has no part path".into()))?;
+            f(&deck.opened.archive, path)
+        })
+    }
+
     pub(crate) fn picture_media(
         &self,
         deck: DeckId,
@@ -1607,17 +1550,9 @@ impl NativeSlidesEngine {
     ) -> Result<Option<shell_ipc_d1::slides::engine::PictureMedia>, EngineError> {
         let source_id = source_id.to_owned();
         self.call(move |state| {
-            let opened = &state.deck(deck)?.opened;
-            let picture = opened
-                .deck
-                .slides
-                .get(slide)
-                .and_then(|slide| slide.elements.as_ref())
-                .and_then(|elements| elements.iter().find(|element| element.id() == source_id));
-            let Some(pptx_engine::types::SlideElement::Picture(picture)) = picture else {
-                return Ok(None);
-            };
-            let Some(media) = picture.media.as_ref() else {
+            let Some(media) = find_picture(&state.deck(deck)?.opened, slide, &source_id)
+                .and_then(|p| p.media.as_ref())
+            else {
                 return Ok(None);
             };
             let Some(target) = media.target.clone() else {
@@ -1631,45 +1566,6 @@ impl NativeSlidesEngine {
                 kind: kind.to_owned(),
                 target,
                 external: media.external.unwrap_or(false),
-            }))
-        })
-    }
-
-    pub(crate) fn model3d_target(
-        &self,
-        deck: DeckId,
-        slide: usize,
-        source_id: &str,
-    ) -> Result<Option<String>, EngineError> {
-        let source_id = source_id.to_owned();
-        self.call(move |state| {
-            let opened = &state.deck(deck)?.opened;
-            let picture = opened
-                .deck
-                .slides
-                .get(slide)
-                .and_then(|slide| slide.elements.as_ref())
-                .and_then(|elements| elements.iter().find(|element| element.id() == source_id));
-            let Some(pptx_engine::types::SlideElement::Picture(picture)) = picture else {
-                return Ok(None);
-            };
-            Ok(picture
-                .model3d
-                .as_ref()
-                .and_then(|model| model.target.clone()))
-        })
-    }
-
-    pub(crate) fn background_image(
-        &self,
-        deck: DeckId,
-        slide: usize,
-    ) -> Result<Option<String>, EngineError> {
-        self.call(move |state| {
-            let slide = state.deck(deck)?.opened.deck.slides.get(slide);
-            Ok(slide.and_then(|slide| match slide.background.as_ref() {
-                Some(pptx_engine::types::Fill::Image(image)) => Some(image.media_ref.clone()),
-                _ => None,
             }))
         })
     }
@@ -1740,16 +1636,6 @@ impl NativeSlidesEngine {
         })
     }
 
-    pub(crate) fn sections(&self, deck: DeckId) -> Result<shell_contract::IpcValue, EngineError> {
-        let sections = self.call(move |state| {
-            let sections = deck_sections(&state.deck(deck)?.opened)?;
-            serde_json::to_value(sections).map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&sections),
-        ))
-    }
-
     pub(crate) fn section_slide_indices(
         &self,
         deck: DeckId,
@@ -1773,40 +1659,6 @@ impl NativeSlidesEngine {
                 _ => Ok(None),
             }
         })
-    }
-
-    pub(crate) fn read_part(
-        &self,
-        deck: DeckId,
-        path: &str,
-    ) -> Result<Option<Vec<u8>>, EngineError> {
-        let path = path.to_owned();
-        self.call(move |state| {
-            Ok(state
-                .deck(deck)?
-                .opened
-                .archive
-                .read_bytes(&path)
-                .map(<[u8]>::to_vec))
-        })
-    }
-
-    pub(crate) fn copy_slide(
-        &self,
-        deck: DeckId,
-        index: usize,
-    ) -> Result<Option<shell_contract::IpcValue>, EngineError> {
-        let bundle = self.call(move |state| {
-            let opened = &mut state.write_deck(deck)?.opened;
-            let bundle =
-                pptx_engine::deck::copy_slide(opened, index as f64).map_err(EngineError)?;
-            bundle
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(bundle
-            .map(|value| shell_ipc_d1::value::from_json(&jscompat::json_value_from_serde(&value))))
     }
 
     pub(crate) fn copy_elements(
@@ -1857,7 +1709,7 @@ impl NativeSlidesEngine {
     ) -> Result<shell_contract::IpcValue, EngineError> {
         let slide = slide.clone();
         let source_id = source_id.clone();
-        let link = self.call(move |state| {
+        self.call_ipc(move |state| {
             let opened = &state.deck(deck)?.opened;
             let index =
                 shell_ipc_d1::slides::session::slide_index(&slide, opened.deck.slides.len())
@@ -1865,53 +1717,11 @@ impl NativeSlidesEngine {
             let shell_contract::IpcValue::String(source_id) = source_id else {
                 return Ok(serde_json::Value::Null);
             };
-            let link = pptx_engine::hyperlink::get_element_link(opened, index, &source_id)
-                .map_err(EngineError)?;
-            serde_json::to_value(link).map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&link),
-        ))
-    }
-
-    pub(crate) fn slide_links(
-        &self,
-        deck: DeckId,
-        slide: &shell_contract::IpcValue,
-    ) -> Result<shell_contract::IpcValue, EngineError> {
-        let slide = slide.clone();
-        let links = self.call(move |state| {
-            let opened = &state.deck(deck)?.opened;
-            let index =
-                shell_ipc_d1::slides::session::slide_index(&slide, opened.deck.slides.len())
-                    .unwrap_or(usize::MAX);
-            let links =
-                pptx_engine::hyperlink::get_slide_links(opened, index).map_err(EngineError)?;
-            serde_json::to_value(links).map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&links),
-        ))
-    }
-
-    pub(crate) fn run_links(
-        &self,
-        deck: DeckId,
-        slide: &shell_contract::IpcValue,
-    ) -> Result<shell_contract::IpcValue, EngineError> {
-        let slide = slide.clone();
-        let links = self.call(move |state| {
-            let opened = &state.deck(deck)?.opened;
-            let index =
-                shell_ipc_d1::slides::session::slide_index(&slide, opened.deck.slides.len())
-                    .unwrap_or(usize::MAX);
-            let links =
-                pptx_engine::hyperlink::get_run_links(opened, index).map_err(EngineError)?;
-            serde_json::to_value(links).map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&links),
-        ))
+            to_json_val!(
+                pptx_engine::hyperlink::get_element_link(opened, index, &source_id)
+                    .map_err(EngineError)?
+            )
+        })
     }
 
     pub(crate) fn master_parts(&self, deck: DeckId) -> Result<Vec<MasterPart>, EngineError> {
@@ -2067,17 +1877,6 @@ impl NativeSlidesEngine {
         }
     }
 
-    pub(crate) fn render_slide(
-        &self,
-        deck: DeckId,
-        owner: &RenderOwner,
-        index: usize,
-        fit: f64,
-        reparse: bool,
-    ) -> Result<Option<shell_contract::IpcValue>, EngineError> {
-        self.render(deck, owner, fit, Some(index), reparse, None)
-    }
-
     pub(crate) fn autofit_resize(
         &self,
         deck: DeckId,
@@ -2188,91 +1987,13 @@ impl NativeSlidesEngine {
         }
     }
 
-    pub(crate) fn master_parse(
-        &self,
-        deck: DeckId,
-        owner: &RenderOwner,
-        path: &str,
-        fit: f64,
-    ) -> Result<Option<shell_contract::IpcValue>, EngineError> {
-        self.render(deck, owner, fit, None, false, Some((path.to_owned(), true)))
-    }
-
-    pub(crate) fn master_render(
-        &self,
-        deck: DeckId,
-        owner: &RenderOwner,
-        path: &str,
-        fit: f64,
-    ) -> Result<Option<shell_contract::IpcValue>, EngineError> {
-        self.render(
-            deck,
-            owner,
-            fit,
-            None,
-            false,
-            Some((path.to_owned(), false)),
-        )
-    }
-
-    pub(crate) fn materialize_slide(&self, deck: DeckId, index: usize) -> Result<(), EngineError> {
-        self.call(move |state| {
-            pptx_engine::deck::materialize_slide(&mut state.write_deck(deck)?.opened, index)
-                .map_err(EngineError)?;
-            Ok(())
-        })
-    }
-
-    pub(crate) fn slide_notes(&self, deck: DeckId, index: usize) -> Result<String, EngineError> {
-        self.call(move |state| {
-            let deck = state.deck(deck)?;
-            let slide = deck
-                .opened
-                .deck
-                .slides
-                .get(index)
-                .ok_or_else(|| EngineError(format!("unknown slide {index}")))?;
-            let path = slide
-                .path
-                .as_deref()
-                .ok_or_else(|| EngineError("slide has no part path".into()))?;
-            pptx_engine::notes::get_slide_notes(&deck.opened.archive, path).map_err(EngineError)
-        })
-    }
-
-    pub(crate) fn slide_comments(
-        &self,
-        deck: DeckId,
-        index: usize,
-    ) -> Result<shell_contract::IpcValue, EngineError> {
-        let comments = self.call(move |state| {
-            let deck = state.deck(deck)?;
-            let slide = deck
-                .opened
-                .deck
-                .slides
-                .get(index)
-                .ok_or_else(|| EngineError(format!("unknown slide {index}")))?;
-            let path = slide
-                .path
-                .as_deref()
-                .ok_or_else(|| EngineError("slide has no part path".into()))?;
-            let comments = pptx_engine::comments::get_slide_comments(&deck.opened.archive, path)
-                .map_err(EngineError)?;
-            serde_json::to_value(comments).map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&comments),
-        ))
-    }
-
     fn slide_projection(
         &self,
         deck: DeckId,
         index: usize,
         project: impl FnOnce(&Slide) -> Result<serde_json::Value, EngineError> + Send + 'static,
     ) -> Result<shell_contract::IpcValue, EngineError> {
-        let result = self.call(move |state| {
+        self.call_ipc(move |state| {
             let slide = state
                 .deck(deck)?
                 .opened
@@ -2281,31 +2002,6 @@ impl NativeSlidesEngine {
                 .get(index)
                 .ok_or_else(|| EngineError(format!("unknown slide {index}")))?;
             project(slide)
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&result),
-        ))
-    }
-
-    pub(crate) fn header_footer(
-        &self,
-        deck: DeckId,
-        index: usize,
-    ) -> Result<shell_contract::IpcValue, EngineError> {
-        self.slide_projection(deck, index, |slide| {
-            serde_json::to_value(pptx_engine::headerfooter::read_header_footer(slide))
-                .map_err(|error| EngineError(error.to_string()))
-        })
-    }
-
-    pub(crate) fn slide_transition(
-        &self,
-        deck: DeckId,
-        index: usize,
-    ) -> Result<shell_contract::IpcValue, EngineError> {
-        self.slide_projection(deck, index, |slide| {
-            serde_json::to_value(pptx_engine::deck::get_slide_transition(slide))
-                .map_err(|error| EngineError(error.to_string()))
         })
     }
 
@@ -2331,19 +2027,6 @@ impl NativeSlidesEngine {
                 "advanceMs": pptx_engine::deck::get_slide_advance_time(slide),
                 "narrationIds": ids,
             }))
-        })
-    }
-
-    pub(crate) fn has_narration(&self, deck: DeckId, index: usize) -> Result<bool, EngineError> {
-        self.call(move |state| {
-            let slide = state
-                .deck(deck)?
-                .opened
-                .deck
-                .slides
-                .get(index)
-                .ok_or_else(|| EngineError(format!("unknown slide {index}")))?;
-            Ok(!pptx_engine::narration::narration_spids(slide).is_empty())
         })
     }
 
@@ -2408,13 +2091,8 @@ impl NativeSlidesEngine {
         })
     }
 
-    pub(crate) fn save_to_file(&self, deck: DeckId, path: &str) -> Result<(), EngineError> {
-        let bytes = self.save_bytes(deck)?;
-        std::fs::write(path, bytes).map_err(|error| EngineError(error.to_string()))
-    }
-
     pub(crate) fn layouts(&self, deck: DeckId) -> Result<shell_contract::IpcValue, EngineError> {
-        let layouts = self.call(move |state| {
+        self.call_ipc(move |state| {
             let opened = &state.deck(deck)?.opened;
             let mut layouts = pptx_engine::layout::list_slide_layouts(&opened.archive);
             if pptx_engine::builtin_layouts::should_offer_builtin_layouts(&layouts) {
@@ -2424,27 +2102,7 @@ impl NativeSlidesEngine {
                     &names,
                 ));
             }
-            serde_json::to_value(layouts).map_err(|error| EngineError(error.to_string()))
-        })?;
-        Ok(shell_ipc_d1::value::from_json(
-            &jscompat::json_value_from_serde(&layouts),
-        ))
-    }
-
-    pub(crate) fn ensure_builtin_layout(
-        &self,
-        deck: DeckId,
-        key: &str,
-    ) -> Result<Option<String>, EngineError> {
-        let key = key.to_owned();
-        self.call(move |state| {
-            let opened = &mut state.write_deck(deck)?.opened;
-            pptx_engine::builtin_layouts::ensure_builtin_layout(
-                &mut opened.archive,
-                &opened.deck.size,
-                &key,
-            )
-            .map_err(EngineError)
+            to_json_val!(layouts)
         })
     }
 
@@ -2465,17 +2123,6 @@ impl NativeSlidesEngine {
                 &mut deck.masters,
                 &request,
             ))
-        })
-    }
-
-    pub(crate) fn save_bytes(&self, deck: DeckId) -> Result<Vec<u8>, EngineError> {
-        self.call(move |state| save_pptx(&mut state.write_deck(deck)?.opened).map_err(EngineError))
-    }
-
-    pub(crate) fn commit_saved(&self, deck: DeckId) -> Result<(), EngineError> {
-        self.call(move |state| {
-            commit_saved(&mut state.write_deck(deck)?.opened);
-            Ok(())
         })
     }
 
@@ -2572,15 +2219,6 @@ impl NativeSlidesEngine {
                     },
                 )
                 .map_err(EngineError)
-        })
-    }
-
-    pub(crate) fn reparse_deck(&self, deck: DeckId) -> Result<(), EngineError> {
-        self.call(move |state| {
-            let deck = state.write_deck(deck)?;
-            reparse_deck(&mut deck.opened).map_err(EngineError)?;
-            deck.masters.clear();
-            Ok(())
         })
     }
 

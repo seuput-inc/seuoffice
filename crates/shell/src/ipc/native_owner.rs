@@ -5,7 +5,8 @@ mod saved_target;
 pub(crate) use effects::register_startup_command_target;
 pub(crate) use effects::with_command_preparation_service_effect;
 pub(crate) use effects::with_command_recovery_preparation_effect;
-pub(crate) use effects::with_command_recovery_target_effect;
+#[cfg(test)]
+use effects::with_command_recovery_target_effect;
 pub(crate) use effects::with_existing_document_print_effect;
 pub(crate) use effects::with_existing_document_save_many_effect;
 pub(crate) use effects::with_existing_document_service_effect;

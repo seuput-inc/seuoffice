@@ -200,6 +200,7 @@ impl SlidesViewLease {
     pub fn loss_token(&self) -> shell_contract::runtime::CancelToken {
         self.0.loss_token()
     }
+    #[cfg(test)]
     pub fn with_lease_active_pair<T>(
         leases: [Option<&Self>; 2],
         action: impl FnOnce() -> T,
@@ -1377,6 +1378,57 @@ impl ViewTable {
         Ok(())
     }
 
+    fn bind_browser_slot(
+        slot: &mut Option<(BrowserId, BrowserState)>,
+        browser_id: BrowserId,
+        browser: BrowserState,
+        changed_err: &str,
+    ) -> Result<(), String> {
+        if let Some((old_id, old_browser)) = slot {
+            if *old_id != browser_id || !old_browser.is_same_browser(&browser) {
+                return Err(changed_err.to_owned());
+            }
+        } else {
+            *slot = Some((browser_id, browser));
+        }
+        Ok(())
+    }
+
+    fn authorize_media<T>(
+        &self,
+        label: &str,
+        context: &SchemeRequestContext,
+        surface: Surface,
+        slot: fn(&Record) -> &Option<(BrowserId, BrowserState)>,
+        build: impl FnOnce(&Record, ViewId, BrowserId, BrowserState, DocumentIdentity) -> Option<T>,
+    ) -> Option<T> {
+        let (browser_id, browser, document) = (
+            context.browser_id()?,
+            context.browser_state()?,
+            context.document()?,
+        );
+        let inner = self.inner.lock().ok()?;
+        let view = *inner.by_label.get(label)?;
+        let record = inner.views.get(&view)?;
+        if record.sender.surface != surface || record.label != label {
+            return None;
+        }
+        let (expected_id, expected_browser) = slot(record).as_ref()?;
+        if *expected_id != browser_id
+            || !expected_browser.is_same_browser(browser)
+            || expected_browser.document().as_ref() != Some(document)
+        {
+            return None;
+        }
+        build(
+            record,
+            view,
+            browser_id,
+            expected_browser.clone(),
+            document.clone(),
+        )
+    }
+
     pub fn bind_docs_media_browser(
         &self,
         view: ViewId,
@@ -1401,14 +1453,12 @@ impl ViewTable {
         {
             return Err("The document media lease is no longer current.".to_owned());
         }
-        if let Some((old_id, old_browser)) = &record.docs_browser {
-            if *old_id != browser_id || !old_browser.is_same_browser(&browser) {
-                return Err("The document browser lifetime has changed.".to_owned());
-            }
-        } else {
-            record.docs_browser = Some((browser_id, browser));
-        }
-        Ok(())
+        Self::bind_browser_slot(
+            &mut record.docs_browser,
+            browser_id,
+            browser,
+            "The document browser lifetime has changed.",
+        )
     }
 
     pub fn prepare_slides_media(&self, view: ViewId) -> Result<SlidesViewLease, String> {
@@ -1481,14 +1531,12 @@ impl ViewTable {
         }) {
             return Err("The native context belongs to a different browser.".to_owned());
         }
-        if let Some((old_id, old_browser)) = &record.asset_browser {
-            if *old_id != browser_id || !old_browser.is_same_browser(&browser) {
-                return Err("The asset browser lifetime has changed.".to_owned());
-            }
-        } else {
-            record.asset_browser = Some((browser_id, browser));
-        }
-        Ok(())
+        Self::bind_browser_slot(
+            &mut record.asset_browser,
+            browser_id,
+            browser,
+            "The asset browser lifetime has changed.",
+        )
     }
 
     /// Only the fresh native registration callback may map a document to a
@@ -1975,14 +2023,12 @@ impl ViewTable {
         {
             return Err("The presentation media lease is no longer current.".to_owned());
         }
-        if let Some((old_id, old_browser)) = &record.slides_browser {
-            if *old_id != browser_id || !old_browser.is_same_browser(&browser) {
-                return Err("The presentation browser lifetime has changed.".to_owned());
-            }
-        } else {
-            record.slides_browser = Some((browser_id, browser));
-        }
-        Ok(())
+        Self::bind_browser_slot(
+            &mut record.slides_browser,
+            browser_id,
+            browser,
+            "The presentation browser lifetime has changed.",
+        )
     }
 
     pub fn authorize_slides_media(
@@ -1990,33 +2036,22 @@ impl ViewTable {
         label: &str,
         context: &SchemeRequestContext,
     ) -> Option<SlidesMediaAuthorization> {
-        let browser_id = context.browser_id()?;
-        let browser = context.browser_state()?;
-        let document = context.document()?;
-        let inner = self.inner.lock().ok()?;
-        let view = *inner.by_label.get(label)?;
-        let record = inner.views.get(&view)?;
-        if record.sender.surface != Surface::Slides || record.label != label {
-            return None;
-        }
-        let (expected_id, expected_browser) = record.slides_browser.as_ref()?;
-        if *expected_id != browser_id
-            || !expected_browser.is_same_browser(browser)
-            || expected_browser.document().as_ref() != Some(document)
-        {
-            return None;
-        }
-        let lease = record.slides_media.as_ref()?.clone();
-        if !lease.is_active() {
-            return None;
-        }
-        Some(SlidesMediaAuthorization {
-            view,
-            lease,
-            browser_id,
-            browser: expected_browser.clone(),
-            document: document.clone(),
-        })
+        self.authorize_media(
+            label,
+            context,
+            Surface::Slides,
+            |r| &r.slides_browser,
+            |record, view, browser_id, browser, document| {
+                let lease = record.slides_media.as_ref()?.clone();
+                lease.is_active().then_some(SlidesMediaAuthorization {
+                    view,
+                    lease,
+                    browser_id,
+                    browser,
+                    document,
+                })
+            },
+        )
     }
 
     pub fn authorize_docs_media(
@@ -2024,29 +2059,20 @@ impl ViewTable {
         label: &str,
         context: &SchemeRequestContext,
     ) -> Option<DocsMediaAuthorization> {
-        let browser_id = context.browser_id()?;
-        let browser = context.browser_state()?;
-        let document = context.document()?;
-        let inner = self.inner.lock().ok()?;
-        let view = *inner.by_label.get(label)?;
-        let record = inner.views.get(&view)?;
-        if record.sender.surface != Surface::Docs || record.label != label {
-            return None;
-        }
-        let (expected_id, expected_browser) = record.docs_browser.as_ref()?;
-        if *expected_id != browser_id
-            || !expected_browser.is_same_browser(browser)
-            || expected_browser.document().as_ref() != Some(document)
-        {
-            return None;
-        }
-        let permit = record.docs_media.as_ref()?.current()?;
-        Some(DocsMediaAuthorization {
-            view,
-            permit,
-            browser: expected_browser.clone(),
-            document: document.clone(),
-        })
+        self.authorize_media(
+            label,
+            context,
+            Surface::Docs,
+            |r| &r.docs_browser,
+            |record, view, _, browser, document| {
+                Some(DocsMediaAuthorization {
+                    view,
+                    permit: record.docs_media.as_ref()?.current()?,
+                    browser,
+                    document,
+                })
+            },
+        )
     }
 
     pub fn label_of_view(&self, view: ViewId) -> Option<String> {

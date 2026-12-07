@@ -171,6 +171,10 @@ enum CloseWork {
     Wait,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 impl NativeClose {
     pub(super) fn new(
         cx: HostContext,
@@ -190,10 +194,7 @@ impl NativeClose {
     }
     fn fail(&self, error: String) {
         let waiters = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock(&self.state);
             state.running = false;
             std::mem::take(&mut state.waiters)
         };
@@ -214,10 +215,7 @@ impl NativeClose {
             return false;
         }
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock(&self.state);
             if state.retirement.is_none() {
                 state.retirement = Some(shell_contract::ipc::NativeBrowserRetirement::Closed(
                     receipt,
@@ -230,10 +228,7 @@ impl NativeClose {
 
     pub(super) fn start(self: &Arc<Self>, done: CloseDone) {
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock(&self.state);
             state.waiters.push(done);
             if state.running {
                 return;
@@ -244,10 +239,7 @@ impl NativeClose {
     }
 
     fn completed(&self) -> Option<shell_contract::ipc::NativeBrowserRetirement> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let state = lock(&self.state);
         if state.drained
             && (state.detached
                 || matches!(
@@ -263,10 +255,7 @@ impl NativeClose {
 
     fn drive(self: &Arc<Self>) {
         let work = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock(&self.state);
             if !state.running {
                 return;
             }
@@ -326,10 +315,7 @@ impl NativeClose {
         };
         match work {
             CloseWork::Watch => {
-                let guard = RecoveryWatchGuard {
-                    close: self.clone(),
-                    pending: true,
-                };
+                let guard = RecoveryGuard::new(self, GuardKind::Watch);
                 let close = self.clone();
                 if self
                     .proof
@@ -350,10 +336,7 @@ impl NativeClose {
                     .proof
                     .reservation()
                     .claim_close(self.proof.owner(), |_| Ok(()));
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut state = lock(&self.state);
                 state.claiming = false;
                 match claim {
                     Ok(shell_contract::ipc::NativeBrowserCloseClaim::Won { permit, .. }) => {
@@ -376,18 +359,12 @@ impl NativeClose {
                 self.drive();
             }
             CloseWork::Dispatch => {
-                let guard = RecoveryDispatchGuard {
-                    close: self.clone(),
-                    pending: true,
-                };
+                let guard = RecoveryGuard::new(self, GuardKind::Dispatch);
                 let close = self.clone();
                 self.cx.ui.post(Box::new(move || {
                     let mut guard = guard;
                     let permit = {
-                        let mut state = close
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
+                        let mut state = lock(&close.state);
                         if state.retirement.is_some() {
                             state.dispatching = false;
                             guard.pending = false;
@@ -399,18 +376,11 @@ impl NativeClose {
                     };
                     let Some(permit) = permit else {
                         guard.pending = false;
-                        close
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .dispatching = false;
+                        lock(&close.state).dispatching = false;
                         return close.fail("The recovery close permit is unavailable".into());
                     };
                     let result = close.proof.dispatch_close(permit);
-                    let mut state = close
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
+                    let mut state = lock(&close.state);
                     state.dispatching = false;
                     let error = match result {
                         Ok(permit) => {
@@ -444,12 +414,9 @@ impl NativeClose {
                     self.proof.owner(),
                     &receipt,
                 );
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut state = lock(&self.state);
                 state.detaching = false;
-                match result {
+                let delivery = match result {
                     Ok(crate::views::TerminalViewRemoval::Removed(delivery)) => {
                         if !self
                             .proof
@@ -461,36 +428,33 @@ impl NativeClose {
                                 "The terminal view teardown belongs to another registration".into(),
                             );
                         }
-                        state.delivery = Some(delivery);
-                        drop(state);
-                        self.drive();
+                        delivery
                     }
                     Ok(crate::views::TerminalViewRemoval::Absent) => {
                         let Some(delivery) = self.proof.teardown() else {
                             drop(state);
                             return self.fail("The native view has no captured teardown".into());
                         };
-                        state.delivery = Some(delivery);
-                        drop(state);
-                        self.drive();
+                        delivery
                     }
                     Ok(crate::views::TerminalViewRemoval::Replaced) => {
                         drop(state);
-                        self.fail("The terminal view belongs to another browser owner".into());
+                        return self
+                            .fail("The terminal view belongs to another browser owner".into());
                     }
                     Err(error) => {
                         drop(state);
-                        self.fail(error);
+                        return self.fail(error);
                     }
-                }
+                };
+                state.delivery = Some(delivery);
+                drop(state);
+                self.drive();
             }
             CloseWork::Notify(delivery) => {
                 let close = self.clone();
                 delivery.start(Box::new(move |result| {
-                    let mut state = close
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
+                    let mut state = lock(&close.state);
                     state.notifying = false;
                     if result.is_ok() {
                         state.detached = true;
@@ -503,17 +467,11 @@ impl NativeClose {
                 }));
             }
             CloseWork::Drain => {
-                let mut guard = RecoveryDrainGuard {
-                    close: self.clone(),
-                    pending: true,
-                };
+                let mut guard = RecoveryGuard::new(self, GuardKind::Drain);
                 let close = self.clone();
                 let Some((target, core)) = &self.drain else {
                     guard.pending = false;
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .draining = false;
+                    lock(&self.state).draining = false;
                     return self.fail("The recovery work drain is unavailable".into());
                 };
                 let _ = target.drain_work(
@@ -521,10 +479,7 @@ impl NativeClose {
                     Box::new(move || {
                         let mut guard = guard;
                         guard.pending = false;
-                        let mut state = close
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
+                        let mut state = lock(&close.state);
                         state.draining = false;
                         state.drained = true;
                         drop(state);
@@ -543,60 +498,55 @@ impl NativeClose {
     }
 }
 
-struct RecoveryWatchGuard {
+#[derive(Clone, Copy)]
+enum GuardKind {
+    Watch,
+    Dispatch,
+    Drain,
+}
+
+struct RecoveryGuard {
     close: Arc<NativeClose>,
     pending: bool,
+    kind: GuardKind,
 }
-impl Drop for RecoveryWatchGuard {
+
+impl RecoveryGuard {
+    fn new(close: &Arc<NativeClose>, kind: GuardKind) -> Self {
+        Self {
+            close: close.clone(),
+            pending: true,
+            kind,
+        }
+    }
+}
+
+impl Drop for RecoveryGuard {
     fn drop(&mut self) {
-        if self.pending {
-            let terminal = {
-                let mut state = self
-                    .close
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+        if !self.pending {
+            return;
+        }
+        let mut state = lock(&self.close.state);
+        let (skip, msg) = match self.kind {
+            GuardKind::Watch => {
                 state.watching = false;
-                state.retirement.is_some()
-            };
-            if !terminal {
-                self.close
-                    .fail("The recovery close watcher discarded its completion".into());
+                (
+                    state.retirement.is_some(),
+                    "The recovery close watcher discarded its completion",
+                )
             }
-        }
-    }
-}
-struct RecoveryDispatchGuard {
-    close: Arc<NativeClose>,
-    pending: bool,
-}
-impl Drop for RecoveryDispatchGuard {
-    fn drop(&mut self) {
-        if self.pending {
-            self.close
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .dispatching = false;
-            self.close
-                .fail("The recovery close task was discarded".into());
-        }
-    }
-}
-struct RecoveryDrainGuard {
-    close: Arc<NativeClose>,
-    pending: bool,
-}
-impl Drop for RecoveryDrainGuard {
-    fn drop(&mut self) {
-        if self.pending {
-            self.close
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .draining = false;
-            self.close
-                .fail("The recovery work drain was discarded".into());
+            GuardKind::Dispatch => {
+                state.dispatching = false;
+                (false, "The recovery close task was discarded")
+            }
+            GuardKind::Drain => {
+                state.draining = false;
+                (false, "The recovery work drain was discarded")
+            }
+        };
+        drop(state);
+        if !skip {
+            self.close.fail(msg.into());
         }
     }
 }
@@ -635,6 +585,24 @@ impl Opening {
         }
         let snapshot = self.target.authority_snapshot()?;
         let mut losses = vec![(self.target.created().loss_token(), false)];
+        let push_owners = |losses: &mut Vec<(shell_contract::runtime::CancelToken, bool)>,
+                           owners: &[shell_contract::ipc::NativeRequestOwner],
+                           precommit: bool,
+                           err: &str|
+         -> Result<(), String> {
+            for owner in owners {
+                losses.push((owner.loss_token().ok_or(err)?, precommit));
+            }
+            Ok(())
+        };
+        let push_op = |losses: &mut Vec<(shell_contract::runtime::CancelToken, bool)>,
+                       op: &shell_contract::ipc::NativeInvocationOperation| {
+            losses.extend([
+                (op.loss_token(), false),
+                (op.cancel().clone(), false),
+                (op.shutdown().clone(), false),
+            ]);
+        };
         match &snapshot.context {
             RecoveryOpenContext::Renderer {
                 source,
@@ -648,21 +616,15 @@ impl Opening {
                         .ok_or("The recovery source lifetime is unavailable")?,
                     true,
                 ));
-                for owner in participants {
-                    losses.push((
-                        owner
-                            .loss_token()
-                            .ok_or("A recovery participant lifetime is unavailable")?,
-                        true,
-                    ));
-                }
+                push_owners(
+                    &mut losses,
+                    participants,
+                    true,
+                    "A recovery participant lifetime is unavailable",
+                )?;
                 losses.extend([(cancel.clone(), true), (pending.clone(), true)]);
             }
-            RecoveryOpenContext::NativeStartup(operation) => losses.extend([
-                (operation.loss_token(), false),
-                (operation.cancel().clone(), false),
-                (operation.shutdown().clone(), false),
-            ]),
+            RecoveryOpenContext::NativeStartup(operation) => push_op(&mut losses, operation),
         }
         if let Some(request) = &snapshot.request {
             losses.push((
@@ -672,14 +634,12 @@ impl Opening {
                     .ok_or("The recovery request source lifetime is unavailable")?,
                 true,
             ));
-            for owner in &request.participants {
-                losses.push((
-                    owner
-                        .loss_token()
-                        .ok_or("A recovery request participant lifetime is unavailable")?,
-                    true,
-                ));
-            }
+            push_owners(
+                &mut losses,
+                &request.participants,
+                true,
+                "A recovery request participant lifetime is unavailable",
+            )?;
             losses.extend([
                 (request.cancel.clone(), true),
                 (request.pending.clone(), true),
@@ -693,35 +653,27 @@ impl Opening {
                     .ok_or("The startup Shell lifetime is unavailable")?,
                 false,
             ));
-            for owner in &startup.participants {
-                losses.push((
-                    owner
-                        .loss_token()
-                        .ok_or("A startup participant lifetime is unavailable")?,
-                    false,
-                ));
-            }
+            push_owners(
+                &mut losses,
+                &startup.participants,
+                false,
+                "A startup participant lifetime is unavailable",
+            )?;
+            push_op(&mut losses, &startup.startup);
             losses.extend([
-                (startup.startup.loss_token(), false),
-                (startup.startup.cancel().clone(), false),
-                (startup.startup.shutdown().clone(), false),
                 (startup.cancel.clone(), false),
                 (startup.pending.clone(), false),
             ]);
         }
         if let Some(command) = &snapshot.command {
-            for owner in &command.participants {
-                losses.push((
-                    owner
-                        .loss_token()
-                        .ok_or("A command participant lifetime is unavailable")?,
-                    false,
-                ));
-            }
+            push_owners(
+                &mut losses,
+                &command.participants,
+                false,
+                "A command participant lifetime is unavailable",
+            )?;
+            push_op(&mut losses, &command.command);
             losses.extend([
-                (command.command.loss_token(), false),
-                (command.command.cancel().clone(), false),
-                (command.command.shutdown().clone(), false),
                 (command.cancel.clone(), false),
                 (command.pending.clone(), false),
             ]);
@@ -753,10 +705,7 @@ impl Opening {
             }));
         }
         if !self.settled.load(Ordering::Acquire) {
-            self.losses
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .extend(subscriptions);
+            lock(&self.losses).extend(subscriptions);
         }
         Ok(())
     }
@@ -768,16 +717,18 @@ impl Opening {
         self.fail_claimed(error);
     }
 
+    fn fail_unconstructed(self: &Arc<Self>, error: String) {
+        self.constructed.store(true, Ordering::Release);
+        self.fail(error);
+    }
+
     fn fail_claimed(self: &Arc<Self>, error: String) {
         if let Some(receipt) = self.target.committed_seed()
             && let Ok(notification) = receipt.fail_after_loss(error.clone())
         {
             notification.notify();
         }
-        *self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Err(RecoveryFailure {
+        *lock(&self.result) = Some(Err(RecoveryFailure {
             message: error,
             cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState::Complete,
             target: self.target.clone(),
@@ -791,16 +742,12 @@ impl Opening {
         }
         let opening = self.clone();
         self.close.start(Box::new(move |result| {
-            if let Err(error) = result {
-                let mut current = opening
-                    .result
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                if let Some(Err(first)) = current.as_mut() {
-                    first
-                        .message
-                        .push_str(&format!("; recovery browser cleanup failed: {error}"));
-                }
+            if let Err(error) = result
+                && let Some(Err(first)) = lock(&opening.result).as_mut()
+            {
+                first
+                    .message
+                    .push_str(&format!("; recovery browser cleanup failed: {error}"));
             }
             opening.complete();
         }));
@@ -878,10 +825,7 @@ impl Opening {
                 {
                     return false;
                 }
-                *self
-                    .result
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(Ok(ready));
+                *lock(&self.result) = Some(Ok(ready));
                 true
             },
         );
@@ -927,13 +871,7 @@ impl Opening {
             }
             return;
         }
-        let has_ready = matches!(
-            self.result
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_ref(),
-            Some(Ok(_))
-        );
+        let has_ready = matches!(lock(&self.result).as_ref(), Some(Ok(_)));
         if has_ready {
             let snapshot = match self.target.authority_snapshot() {
                 Ok(snapshot) => snapshot,
@@ -964,11 +902,7 @@ impl Opening {
             };
             let delivered = exact_origin
                 && native_owner::redeliver_recovery_owner(&receipt, &snapshot, &owner, |owner| {
-                    let mut result = self
-                        .result
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    match result.as_mut() {
+                    match lock(&self.result).as_mut() {
                         Some(Ok(ready)) => Some(std::mem::replace(&mut ready.owner, owner)),
                         _ => None,
                     }
@@ -978,11 +912,7 @@ impl Opening {
                 return;
             }
         }
-        let mut result = self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        let mut result = lock(&self.result).take();
         if let Some(Err(error)) = result.as_mut() {
             error.cleanup = if let Some(retirement) = self.close.completed() {
                 shell_ipc_w::tabs::host::ViewCreationCleanupState::Acknowledged(retirement)
@@ -993,27 +923,10 @@ impl Opening {
                 }))
             };
         }
-        let subscription = self
-            .subscription
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        let losses = std::mem::take(
-            &mut *self
-                .losses
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
+        let subscription = lock(&self.subscription).take();
+        let losses = std::mem::take(&mut *lock(&self.losses));
         drop((subscription, losses));
-        let Some(result) = result else {
-            return;
-        };
-        let done = self
-            .done
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(done) = done {
+        if let (Some(result), Some(done)) = (result, lock(&self.done).take()) {
             done(result);
         }
     }
@@ -1082,29 +995,15 @@ impl Opening {
     }
 }
 
-struct Preparation(Option<Arc<Opening>>);
-impl Drop for Preparation {
+struct OpeningGuard(Option<Arc<Opening>>, &'static str);
+impl Drop for OpeningGuard {
     fn drop(&mut self) {
         if let Some(opening) = self.0.take() {
             opening.constructed.store(true, Ordering::Release);
             if opening.settled.load(Ordering::Acquire) {
                 opening.close_created();
             } else {
-                opening.fail("The recovery preparation completion was discarded".into());
-            }
-        }
-    }
-}
-
-struct Construction(Option<Arc<Opening>>);
-impl Drop for Construction {
-    fn drop(&mut self) {
-        if let Some(opening) = self.0.take() {
-            opening.constructed.store(true, Ordering::Release);
-            if opening.settled.load(Ordering::Acquire) {
-                opening.close_created();
-            } else {
-                opening.fail("The recovery constructor task was discarded".into());
+                opening.fail(self.1.into());
             }
         }
     }
@@ -1311,15 +1210,9 @@ pub(crate) fn create_recovery_view_owned(
             observe_close.fail("The native terminal belongs to another browser owner".into());
         }
     }) {
-        Ok(subscription) => {
-            *opening
-                .subscription
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(subscription)
-        }
+        Ok(subscription) => *lock(&opening.subscription) = Some(subscription),
         Err(error) => {
-            opening.constructed.store(true, Ordering::Release);
-            opening.fail(error);
+            opening.fail_unconstructed(error);
             return Ok(());
         }
     }
@@ -1330,8 +1223,7 @@ pub(crate) fn create_recovery_view_owned(
     ) {
         Ok(owner) => owner,
         Err(error) => {
-            opening.constructed.store(true, Ordering::Release);
-            opening.fail(error);
+            opening.fail_unconstructed(error);
             return Ok(());
         }
     };
@@ -1395,8 +1287,7 @@ pub(crate) fn create_recovery_view_owned(
         Ok(())
     })();
     if let Err(error) = registered {
-        opening.constructed.store(true, Ordering::Release);
-        opening.fail(error);
+        opening.fail_unconstructed(error);
         return Ok(());
     }
     let observed = opening.clone();
@@ -1429,8 +1320,7 @@ pub(crate) fn create_recovery_view_owned(
         }));
     }));
     if let Err(error) = opening.arm_authority() {
-        opening.constructed.store(true, Ordering::Release);
-        opening.fail(error);
+        opening.fail_unconstructed(error);
         return Ok(());
     }
     if opening.settled.load(Ordering::Acquire) {
@@ -1438,20 +1328,20 @@ pub(crate) fn create_recovery_view_owned(
         opening.close_created();
         return Ok(());
     }
-    let preparation = Preparation(Some(opening.clone()));
+    let preparation = OpeningGuard(
+        Some(opening.clone()),
+        "The recovery preparation completion was discarded",
+    );
     let prepared_opening = opening.clone();
     let prepare_done: RecoveryOpenDone = Box::new(move |result| {
         let mut preparation = preparation;
         drop(preparation.0.take());
         if let Err(error) = result {
-            prepared_opening.constructed.store(true, Ordering::Release);
-            prepared_opening.fail(error.0);
-            return;
+            return prepared_opening.fail_unconstructed(error.0);
         }
         let Some(receipt) = prepared_opening.target.committed_seed() else {
-            prepared_opening.constructed.store(true, Ordering::Release);
-            prepared_opening.fail("The recovery preparation did not commit its seed".into());
-            return;
+            return prepared_opening
+                .fail_unconstructed("The recovery preparation did not commit its seed".into());
         };
         let initialized = Arc::downgrade(&prepared_opening);
         let settlement = receipt.on_settled(move |result| {
@@ -1465,18 +1355,17 @@ pub(crate) fn create_recovery_view_owned(
                 }
             }
         });
-        prepared_opening
-            .losses
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(settlement);
+        lock(&prepared_opening.losses).push(settlement);
         if prepared_opening.settled.load(Ordering::Acquire) {
             prepared_opening.constructed.store(true, Ordering::Release);
             prepared_opening.close_created();
             return;
         }
         let ui = prepared_opening.cx.ui.clone();
-        let construction = Construction(Some(prepared_opening.clone()));
+        let construction = OpeningGuard(
+            Some(prepared_opening.clone()),
+            "The recovery constructor task was discarded",
+        );
         ui.post(Box::new(move || {
             let result = native_owner::run_recovery_seeded_ui(
                 prepared_opening.cx.ui.as_ref(),
@@ -1493,8 +1382,7 @@ pub(crate) fn create_recovery_view_owned(
             match result {
                 Err(error) => {
                     drop(error.close);
-                    prepared_opening.constructed.store(true, Ordering::Release);
-                    prepared_opening.fail(error.error.0);
+                    prepared_opening.fail_unconstructed(error.error.0);
                     drop(construction);
                 }
                 Ok(child) => {
