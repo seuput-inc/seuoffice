@@ -300,6 +300,7 @@ impl AssetViewLease {
         self.0.loss.cancel();
     }
 
+    #[cfg(test)]
     fn with_live_pair<T>(&self, other: &Self, action: impl FnOnce() -> T) -> Option<T> {
         if Arc::ptr_eq(&self.0, &other.0) {
             let live = self.0.live.lock().ok()?;
@@ -428,24 +429,6 @@ impl NativeAssetAuthorization {
                 Some(action())
             })
             .flatten()
-    }
-
-    /// Caller holds the exact matching native-context fence. Never reacquires it.
-    pub fn with_lease_live_fenced<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
-        let live = self.lease.0.live.lock().ok()?;
-        if !*live {
-            return None;
-        }
-        Some(action())
-    }
-
-    /// Both matching native origins are already fenced by the caller.
-    pub fn with_lease_live_pair_fenced<T>(
-        &self,
-        other: &Self,
-        action: impl FnOnce() -> T,
-    ) -> Option<T> {
-        self.lease.with_live_pair(&other.lease, action)
     }
 
     /// Compares the captured request origin, not the browser's current frame.
