@@ -42,12 +42,9 @@ use super::protocols_shared::{
 };
 use super::task::{FormPart, FormValue, Id, JsError, Request, RequestBody, Response, Rt, Signal};
 
-/// `MediaBlob`
-#[derive(Debug, Clone, PartialEq)]
-pub struct MediaBlob {
-    pub bytes: Vec<u8>,
-    pub mime: String,
-    pub name: Option<String>,
+dto! {
+    /// `MediaBlob`
+    #[derive(Debug, Clone, PartialEq)] pub struct MediaBlob { pub bytes: Vec<u8>, pub mime: String, pub name: Option<String> }
 }
 
 /// `GenerateImageInput`
@@ -62,11 +59,9 @@ pub struct GenerateImageInput {
     pub transparent: Option<bool>,
 }
 
-/// `AnalyzeMediaInput`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnalyzeMediaInput {
-    pub media: Vec<MediaBlob>,
-    pub requirements: String,
+dto! {
+    /// `AnalyzeMediaInput`
+    #[derive(Debug, Clone, PartialEq)] pub struct AnalyzeMediaInput { pub media: Vec<MediaBlob>, pub requirements: String }
 }
 
 /// `AiMediaProviderConfig`
@@ -80,11 +75,9 @@ pub struct AiMediaProviderConfig {
     pub analysis_model: String,
 }
 
-/// The answer of `testMediaProvider`: `{ ok, error? }`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MediaTestResult {
-    pub ok: bool,
-    pub error: Option<String>,
+dto! {
+    /// The answer of `testMediaProvider`: `{ ok, error? }`.
+    #[derive(Debug, Clone, PartialEq)] pub struct MediaTestResult { pub ok: bool, pub error: Option<String> }
 }
 
 /// `getDomain(hostname, { allowPrivateDomains: true })` of `tldts`: the
@@ -745,23 +738,7 @@ async fn generate_image_dashscope(
     if let Some(size) = size.as_ref().and_then(Size::json) {
         parameters.push(("size", size));
     }
-    let body = object(vec![
-        ("model", text(model)),
-        (
-            "input",
-            object(vec![(
-                "messages",
-                JsonValue::Array(vec![object(vec![
-                    ("role", text("user")),
-                    (
-                        "content",
-                        JsonValue::Array(vec![object(vec![("text", text(input.prompt.as_str()))])]),
-                    ),
-                ])]),
-            )]),
-        ),
-        ("parameters", object(parameters)),
-    ]);
+    let body = jobj! { "model" => text(model), "input" => jobj! { "messages" => JsonValue::Array(vec![jobj! { "role" => "user", "content" => JsonValue::Array(vec![jobj! { "text" => text(input.prompt.as_str()) }]) }]) }, "parameters" => object(parameters) };
     let resp = send(rt, fx, &url, post_json(json_bearer(config), &body), signal).await?;
     if !resp.ok() {
         return fail_from("Image generation failed:", &resp).await;
@@ -875,21 +852,12 @@ async fn analyze_media_open_ai(
     signal: &Signal,
 ) -> Result<String, JsError> {
     let meta = meta_of(provider)?;
-    let mut parts = vec![object(vec![
-        ("type", text("text")),
-        ("text", text(input.requirements.as_str())),
-    ])];
+    let mut parts = vec![jobj! { "type" => "text", "text" => text(input.requirements.as_str()) }];
     for m in &input.media {
         if m.mime.starts_with("image/") {
-            parts.push(object(vec![
-                ("type", text("image_url")),
-                ("image_url", object(vec![("url", text(data_url(m)))])),
-            ]));
+            parts.push(jobj! { "type" => "image_url", "image_url" => jobj! { "url" => text(data_url(m)) } });
         } else if m.mime.starts_with("video/") && meta.video_analysis {
-            parts.push(object(vec![
-                ("type", text("video_url")),
-                ("video_url", object(vec![("url", text(data_url(m)))])),
-            ]));
+            parts.push(jobj! { "type" => "video_url", "video_url" => jobj! { "url" => text(data_url(m)) } });
         } else {
             return Err(JsError::error(format!(
                 "{} cannot analyze {} ({}) here; {} analysis needs Gemini.",
@@ -905,16 +873,7 @@ async fn analyze_media_open_ai(
         }
     }
     let url = endpoint_url(&open_ai_base(provider, config)?, "/chat/completions", None)?;
-    let body = object(vec![
-        ("model", text(model)),
-        (
-            "messages",
-            JsonValue::Array(vec![object(vec![
-                ("role", text("user")),
-                ("content", JsonValue::Array(parts)),
-            ])]),
-        ),
-    ]);
+    let body = jobj! { "model" => text(model), "messages" => JsonValue::Array(vec![jobj! { "role" => "user", "content" => JsonValue::Array(parts) }]) };
     let resp = send(rt, fx, &url, post_json(json_bearer(config), &body), signal).await?;
     if !resp.ok() {
         return fail_from("Media analysis failed:", &resp).await;
@@ -993,13 +952,7 @@ async fn generate_image_gemini(
         if let Some(ratio) = aspect_ratio {
             parameters.push(("aspectRatio", text(ratio)));
         }
-        let body = object(vec![
-            (
-                "instances",
-                JsonValue::Array(vec![object(vec![("prompt", text(input.prompt.as_str()))])]),
-            ),
-            ("parameters", object(parameters)),
-        ]);
+        let body = jobj! { "instances" => JsonValue::Array(vec![jobj! { "prompt" => text(input.prompt.as_str()) }]), "parameters" => object(parameters) };
         let resp = send(
             rt,
             fx,
@@ -1023,33 +976,18 @@ async fn generate_image_gemini(
         return Ok(from_base64(b64, get(entry, "mimeType")));
     }
     let url = endpoint_url(&base, &format!("/models/{model}:generateContent"), None)?;
-    let mut parts = vec![object(vec![("text", text(input.prompt.as_str()))])];
+    let mut parts = vec![jobj! { "text" => text(input.prompt.as_str()) }];
     for reference in input.references.as_deref().unwrap_or_default() {
-        parts.push(object(vec![(
-            "inline_data",
-            object(vec![
-                ("mime_type", text(reference.mime.as_str())),
-                ("data", text(bytes_to_base64(&reference.bytes))),
-            ]),
-        )]));
+        parts.push(jobj! { "inline_data" => jobj! { "mime_type" => text(reference.mime.as_str()), "data" => text(bytes_to_base64(&reference.bytes)) } });
     }
     let mut generation_config = vec![(
         "responseModalities",
         JsonValue::Array(vec![text("TEXT"), text("IMAGE")]),
     )];
     if let Some(ratio) = aspect_ratio {
-        generation_config.push(("imageConfig", object(vec![("aspectRatio", text(ratio))])));
+        generation_config.push(("imageConfig", jobj! { "aspectRatio" => text(ratio) }));
     }
-    let body = object(vec![
-        (
-            "contents",
-            JsonValue::Array(vec![object(vec![
-                ("role", text("user")),
-                ("parts", JsonValue::Array(parts)),
-            ])]),
-        ),
-        ("generationConfig", object(generation_config)),
-    ]);
+    let body = jobj! { "contents" => JsonValue::Array(vec![jobj! { "role" => "user", "parts" => JsonValue::Array(parts) }]), "generationConfig" => object(generation_config) };
     let resp = send(
         rt,
         fx,
@@ -1139,13 +1077,7 @@ async fn gemini_upload_file(
     headers.push(pair("X-Goog-Upload-Command", "start"));
     headers.push(pair("X-Goog-Upload-Header-Content-Length", &length));
     headers.push(pair("X-Goog-Upload-Header-Content-Type", &blob.mime));
-    let body = object(vec![(
-        "file",
-        object(vec![(
-            "display_name",
-            text(blob.name.as_deref().unwrap_or("media")),
-        )]),
-    )]);
+    let body = jobj! { "file" => jobj! { "display_name" => text(blob.name.as_deref().unwrap_or("media")) } };
     let start = send(rt, fx, &start_url, post_json(headers, &body), signal).await?;
     if !start.ok() {
         return fail_from("Media upload failed:", &start).await;
@@ -1222,13 +1154,9 @@ async fn gemini_upload_file(
         None => blob.mime.clone(),
         Some(mime) => js_string_or_empty(Some(mime)),
     };
-    Ok(object(vec![(
-        "file_data",
-        object(vec![
-            ("mime_type", text(mime)),
-            ("file_uri", text(uri.unwrap_or_default())),
-        ]),
-    )]))
+    Ok(
+        jobj! { "file_data" => jobj! { "mime_type" => text(mime), "file_uri" => text(uri.unwrap_or_default()) } },
+    )
 }
 
 /// `analyzeMediaGemini(config, model, input, signal)`
@@ -1245,30 +1173,18 @@ async fn analyze_media_gemini(
     let mut parts: Vec<JsonValue> = Vec::new();
     for blob in &input.media {
         parts.push(if inline {
-            object(vec![(
-                "inline_data",
-                object(vec![
-                    ("mime_type", text(blob.mime.as_str())),
-                    ("data", text(bytes_to_base64(&blob.bytes))),
-                ]),
-            )])
+            jobj! { "inline_data" => jobj! { "mime_type" => text(blob.mime.as_str()), "data" => text(bytes_to_base64(&blob.bytes)) } }
         } else {
             gemini_upload_file(rt, fx, config, blob, signal).await?
         });
     }
-    parts.push(object(vec![("text", text(input.requirements.as_str()))]));
+    parts.push(jobj! { "text" => text(input.requirements.as_str()) });
     let url = endpoint_url(
         &gemini_base(config),
         &format!("/models/{model}:generateContent"),
         None,
     )?;
-    let body = object(vec![(
-        "contents",
-        JsonValue::Array(vec![object(vec![
-            ("role", text("user")),
-            ("parts", JsonValue::Array(parts)),
-        ])]),
-    )]);
+    let body = jobj! { "contents" => JsonValue::Array(vec![jobj! { "role" => "user", "parts" => JsonValue::Array(parts) }]) };
     let resp = send(
         rt,
         fx,

@@ -7,17 +7,10 @@ use super::{
 use jscompat::node_path::host::{basename, dirname, join, resolve};
 use std::io::{Seek, SeekFrom};
 
-#[derive(Debug)]
-struct OutputParent {
-    directory: native::Directory,
-    original_path: String,
-}
-
-/// Capture once at export approval. Numbered siblings retain this same parent.
-#[derive(Debug, Clone)]
-pub struct CapturedAssetOutput {
-    parent: Arc<OutputParent>,
-    name: String,
+dto! {
+    #[derive(Debug)] struct OutputParent { directory: native::Directory, original_path: String }
+    /// Capture once at export approval. Numbered siblings retain this same parent.
+    #[derive(Debug, Clone)] pub struct CapturedAssetOutput { parent: Arc<OutputParent>, name: String }
 }
 
 impl CapturedAssetOutput {
@@ -78,14 +71,11 @@ impl CapturedAssetOutput {
     }
 }
 
-/// Native handles are Send. Drop this value outside authority/state gates:
-/// cancellation cleanup never reacquires the request's authority or reopens a
-/// parent path. It cannot remove a final output after successful publication.
-#[must_use]
-pub struct PrivateAssetPayload {
-    stage: Stage,
-    diagnostics: Vec<String>,
-    cleaned: bool,
+dto! {
+    /// Native handles are Send. Drop this value outside authority/state gates:
+    /// cancellation cleanup never reacquires the request's authority or reopens a
+    /// parent path. It cannot remove a final output after successful publication.
+    #[must_use] pub struct PrivateAssetPayload { stage: Stage, diagnostics: Vec<String>, cleaned: bool }
 }
 
 impl PrivateAssetPayload {

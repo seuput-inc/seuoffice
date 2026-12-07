@@ -144,12 +144,7 @@ fn sanitize_message(record: &mut Value, message: &Value) {
     }
 }
 
-pub struct NativeProjectStore {
-    base: PathBuf,
-    sequences: HashMap<(String, String), f64>,
-    pending: HashMap<(String, String), Vec<Value>>,
-    revision: Arc<AtomicU64>,
-}
+dto! { pub struct NativeProjectStore { base: PathBuf, sequences: HashMap<(String, String), f64>, pending: HashMap<(String, String), Vec<Value>>, revision: Arc<AtomicU64> } }
 
 impl NativeProjectStore {
     pub fn new(user_data: impl AsRef<Path>) -> Self {

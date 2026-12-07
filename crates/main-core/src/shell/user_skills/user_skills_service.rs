@@ -16,6 +16,7 @@
 //! result that is `{ ok: false, reason }` returns `Err(Failure::Fail(..))`; an
 //! `{ ok: true, ... }` result returns its parts in `Ok`.
 
+use crate::common::JsonExt;
 use std::fs;
 use std::io::Read;
 
@@ -86,22 +87,14 @@ fn folder_limits() -> SkillFolderLimits {
 
 // ---- results ----
 
-/// `UserSkillsFail`: `{ ok: false, reason, problem? }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UserSkillsFail {
-    pub reason: String,
-    pub problem: Option<String>,
+dto! {
+    /// `UserSkillsFail`: `{ ok: false, reason, problem? }`
+    #[derive(Debug, Clone, PartialEq)] pub struct UserSkillsFail { pub reason: String, pub problem: Option<String> }
 }
 
 impl UserSkillsFail {
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("ok", JsonValue::Bool(false));
-        object.set("reason", text(&self.reason));
-        if let Some(problem) = &self.problem {
-            object.set("problem", text(problem));
-        }
-        JsonValue::Object(object)
+        jobj! { "ok" => false, "reason" => text(&self.reason), ?"problem" => &self.problem }
     }
 }
 
@@ -147,35 +140,15 @@ impl Failure {
     }
 }
 
-impl From<UserSkillsFail> for Failure {
-    fn from(value: UserSkillsFail) -> Self {
-        Failure::Fail(value)
-    }
-}
+impl_from_err!(UserSkillsFail => Failure : |value| Failure::Fail(value));
 
-impl From<Thrown> for Failure {
-    fn from(value: Thrown) -> Self {
-        Failure::Thrown(value)
-    }
-}
+impl_from_err!(Thrown => Failure : |value| Failure::Thrown(value));
 
-impl From<NodeError> for Failure {
-    fn from(value: NodeError) -> Self {
-        Failure::Thrown(Thrown::Node(value))
-    }
-}
+impl_from_err!(NodeError => Failure : |value| Failure::Thrown(Thrown::Node(value)));
 
-impl From<SkillMdError> for Failure {
-    fn from(value: SkillMdError) -> Self {
-        Failure::Thrown(Thrown::Range(value))
-    }
-}
+impl_from_err!(SkillMdError => Failure : |value| Failure::Thrown(Thrown::Range(value)));
 
-impl From<SkillImportError> for Failure {
-    fn from(value: SkillImportError) -> Self {
-        Failure::Thrown(Thrown::Import(value))
-    }
-}
+impl_from_err!(SkillImportError => Failure : |value| Failure::Thrown(Thrown::Import(value)));
 
 pub type Svc<T> = Result<T, Failure>;
 
@@ -207,35 +180,15 @@ pub type Aborted<'a> = &'a dyn Fn() -> bool;
 /// How a replaced folder goes away: the shell's trash
 pub type Discard<'a> = DiscardReplaced<'a>;
 
-/// the `prepareSkillImport` environment, less the fetch and the signal
-#[derive(Debug, Clone, PartialEq)]
-pub struct PrepareEnv {
-    pub app_skills_dir: String,
-    pub home_dir: String,
-    pub temp_dir: String,
-}
-
-/// the `installImportedSkills` options, less `discardReplaced`
-#[derive(Debug, Clone, PartialEq)]
-pub struct InstallOptions {
-    pub app_skills_dir: String,
-    pub selected: Vec<String>,
-    pub on_collision: CollisionChoices,
-}
-
-/// the `checkGitHubSkillUpdate` options, less the fetch and the signal
-#[derive(Debug, Clone, PartialEq)]
-pub struct CheckUpdateOptions {
-    pub skill_dir: String,
-    pub app_skills_dir: String,
-    pub temp_dir: String,
-}
-
-/// the `applyGitHubSkillUpdate` options, less `discardReplaced`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ApplyUpdateOptions {
-    pub app_skills_dir: String,
-    pub skill_dir: String,
+dto! {
+    /// the `prepareSkillImport` environment, less the fetch and the signal
+    #[derive(Debug, Clone, PartialEq)] pub struct PrepareEnv { pub app_skills_dir: String, pub home_dir: String, pub temp_dir: String }
+    /// the `installImportedSkills` options, less `discardReplaced`
+    #[derive(Debug, Clone, PartialEq)] pub struct InstallOptions { pub app_skills_dir: String, pub selected: Vec<String>, pub on_collision: CollisionChoices }
+    /// the `checkGitHubSkillUpdate` options, less the fetch and the signal
+    #[derive(Debug, Clone, PartialEq)] pub struct CheckUpdateOptions { pub skill_dir: String, pub app_skills_dir: String, pub temp_dir: String }
+    /// the `applyGitHubSkillUpdate` options, less `discardReplaced`
+    #[derive(Debug, Clone, PartialEq)] pub struct ApplyUpdateOptions { pub app_skills_dir: String, pub skill_dir: String }
 }
 
 /// What `@seuoffice/ai-provider` does with archives, GitHub and zip writing.
@@ -299,14 +252,8 @@ impl UserSkillStatePatch {
             return UserSkillStatePatch::default();
         };
         UserSkillStatePatch {
-            enabled: match object.get("enabled") {
-                Some(JsonValue::Bool(flag)) => Some(*flag),
-                _ => None,
-            },
-            invoke: match object.get("invoke") {
-                Some(JsonValue::String(invoke)) => Some(invoke.clone()),
-                _ => None,
-            },
+            enabled: object.bool_field("enabled"),
+            invoke: object.str_field("invoke").map(str::to_owned),
             editors: object.get("editors").cloned(),
         }
     }
@@ -323,16 +270,9 @@ fn flag_of(object: &JsObject<JsonValue>, key: &str) -> bool {
     object.get(key) == Some(&JsonValue::Bool(true))
 }
 
-/// `UserSkillSaveInput`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UserSkillSaveInput {
-    pub id: Option<String>,
-    pub title: String,
-    pub name: Option<String>,
-    pub description: String,
-    pub body: String,
-    pub editors: Option<JsonValue>,
-    pub turn_off_same_name: bool,
+dto! {
+    /// `UserSkillSaveInput`
+    #[derive(Debug, Clone, PartialEq)] pub struct UserSkillSaveInput { pub id: Option<String>, pub title: String, pub name: Option<String>, pub description: String, pub body: String, pub editors: Option<JsonValue>, pub turn_off_same_name: bool }
 }
 
 impl UserSkillSaveInput {
@@ -353,26 +293,11 @@ impl UserSkillSaveInput {
     }
 }
 
-/// `UserSkillTemplateInput`: `bytes` is `None` for a value that is no `Uint8Array`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UserSkillTemplateInput {
-    pub bytes: Option<Vec<u8>>,
-    pub file_name: String,
-}
-
-/// `UserSkillCardSaveInput`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UserSkillCardSaveInput {
-    pub title: String,
-    pub name: String,
-    pub description: String,
-    pub body: String,
-    pub invoke: String,
-    pub template: Option<UserSkillTemplateInput>,
-    pub target_id: Option<String>,
-    pub overwrite: bool,
-    pub editors: Option<JsonValue>,
-    pub turn_off_same_name: bool,
+dto! {
+    /// `UserSkillTemplateInput`: `bytes` is `None` for a value that is no `Uint8Array`
+    #[derive(Debug, Clone, PartialEq)] pub struct UserSkillTemplateInput { pub bytes: Option<Vec<u8>>, pub file_name: String }
+    /// `UserSkillCardSaveInput`
+    #[derive(Debug, Clone, PartialEq)] pub struct UserSkillCardSaveInput { pub title: String, pub name: String, pub description: String, pub body: String, pub invoke: String, pub template: Option<UserSkillTemplateInput>, pub target_id: Option<String>, pub overwrite: bool, pub editors: Option<JsonValue>, pub turn_off_same_name: bool }
 }
 
 impl UserSkillCardSaveInput {
@@ -422,12 +347,9 @@ pub struct AgentEnabledSkill {
     pub agent_only: bool,
 }
 
-/// The template file `templateFile` finds
-#[derive(Debug, Clone, PartialEq)]
-pub struct TemplateFile {
-    pub path: String,
-    pub file_name: String,
-    pub title: String,
+dto! {
+    /// The template file `templateFile` finds
+    #[derive(Debug, Clone, PartialEq)] pub struct TemplateFile { pub path: String, pub file_name: String, pub title: String }
 }
 
 /// What `install` answers: `{ ok: true, installed: [{ key, id }], skipped }`
@@ -484,41 +406,22 @@ fn view_of(
 ) -> JsonValue {
     let other = skill.source == "user" || skill.source == "plugin" || skill.source == "codex";
     let mut view = JsObject::new();
-    view.set("id", text(&skill.id));
-    view.set("source", text(&skill.source));
+    jset!(view, "id" => text(&skill.id), "source" => text(&skill.source));
     put(&mut view, "plugin", skill.plugin.as_deref().map(text));
-    view.set("name", text(&skill.name));
-    view.set("title", text(&skill.title));
-    view.set("description", text(&skill.description));
-    view.set("enabled", JsonValue::Bool(skill.enabled));
-    view.set("invoke", text(&skill.invoke));
-    view.set("hidden", JsonValue::Bool(skill.hidden));
-    view.set("hasScripts", JsonValue::Bool(skill.has_scripts));
-    view.set("mcpServers", strings(&skill.mcp_servers));
+    jset!(view, "name" => text(&skill.name), "title" => text(&skill.title), "description" => text(&skill.description), "enabled" => skill.enabled, "invoke" => text(&skill.invoke), "hidden" => skill.hidden, "hasScripts" => skill.has_scripts, "mcpServers" => strings(&skill.mcp_servers));
     put(&mut view, "template", skill.template.as_deref().map(text));
-    view.set("templateExists", JsonValue::Bool(skill.template_exists));
-    view.set("agentOnly", JsonValue::Bool(skill.agent_only));
+    jset!(view, "templateExists" => skill.template_exists, "agentOnly" => skill.agent_only);
     put(
         &mut view,
         "editors",
         skill.editors.as_deref().map(editor_ids),
     );
     put(&mut view, "unreadable", skill.unreadable.map(text));
-    view.set("files", num(skill.files as f64));
-    view.set("bytes", num(skill.bytes as f64));
+    jset!(view, "files" => num(skill.files as f64), "bytes" => num(skill.bytes as f64));
     put(&mut view, "github", github);
     view.set("owned", JsonValue::Bool(owned));
     let mut can = JsObject::new();
-    can.set("edit", JsonValue::Bool(owned));
-    can.set(
-        "copyToMine",
-        JsonValue::Bool(skill.source == "builtin" || other),
-    );
-    can.set("export", JsonValue::Bool(owned));
-    can.set("checkUpdate", JsonValue::Bool(owned && skill.github));
-    can.set("openFolder", JsonValue::Bool(owned || other));
-    can.set("remove", JsonValue::Bool(owned));
-    can.set("hide", JsonValue::Bool(skill.source == "builtin"));
+    jset!(can, "edit" => owned, "copyToMine" => skill.source == "builtin" || other, "export" => owned, "checkUpdate" => owned && skill.github, "openFolder" => owned || other, "remove" => owned, "hide" => skill.source == "builtin");
     view.set("can", JsonValue::Object(can));
     put(&mut view, "shadowedBy", shadowed_by.map(text));
     JsonValue::Object(view)
@@ -527,34 +430,16 @@ fn view_of(
 /// `candidateView(candidate)`
 fn candidate_view(candidate: &SkillImportCandidate) -> JsonValue {
     let mut view = JsObject::new();
-    view.set("key", text(&candidate.key));
-    view.set("rel", text(&candidate.rel));
-    view.set("name", text(&candidate.name));
-    view.set("title", text(&candidate.title));
-    view.set("description", text(&candidate.description));
-    view.set("files", num(candidate.files as f64));
-    view.set("bytes", num(candidate.bytes as f64));
-    view.set("hasScripts", JsonValue::Bool(candidate.has_scripts));
-    view.set("hasTemplate", JsonValue::Bool(candidate.has_template));
-    view.set("urls", strings(&candidate.urls));
-    view.set("urlCount", num(candidate.url_count as f64));
+    jset!(view, "key" => text(&candidate.key), "rel" => text(&candidate.rel), "name" => text(&candidate.name), "title" => text(&candidate.title), "description" => text(&candidate.description), "files" => num(candidate.files as f64), "bytes" => num(candidate.bytes as f64), "hasScripts" => candidate.has_scripts, "hasTemplate" => candidate.has_template, "urls" => strings(&candidate.urls), "urlCount" => num(candidate.url_count as f64));
     put(&mut view, "license", candidate.license.as_deref().map(text));
     let warnings = candidate
         .warnings
         .iter()
         .map(|warning| {
-            let mut entry = JsObject::new();
-            entry.set("messageKey", text(&warning.message_key));
-            entry.set("file", text(&warning.file));
-            entry.set("line", num(warning.line));
-            entry.set("excerpt", text(&warning.excerpt));
-            JsonValue::Object(entry)
+            jobj! { "messageKey" => text(&warning.message_key), "file" => text(&warning.file), "line" => num(warning.line), "excerpt" => text(&warning.excerpt) }
         })
         .collect();
-    view.set("warnings", JsonValue::Array(warnings));
-    view.set("warningCount", num(candidate.warning_count as f64));
-    view.set("collision", JsonValue::Bool(candidate.collision));
-    view.set("emptyBody", JsonValue::Bool(candidate.empty_body));
+    jset!(view, "warnings" => JsonValue::Array(warnings), "warningCount" => num(candidate.warning_count as f64), "collision" => candidate.collision, "emptyBody" => candidate.empty_body);
     put(&mut view, "problem", candidate.problem.map(text));
     JsonValue::Object(view)
 }
@@ -569,11 +454,7 @@ pub fn import_preview_of(imported: &SkillImport, token: &str) -> JsonValue {
             commit,
             path,
         } => {
-            origin.set("kind", text("github"));
-            origin.set("repo", text(repo));
-            origin.set("ref", text(ref_));
-            origin.set("commit", text(commit));
-            origin.set("path", text(path));
+            jset!(origin, "kind" => "github", "repo" => text(repo), "ref" => text(ref_), "commit" => text(commit), "path" => text(path));
         }
         SkillImportOrigin::Folder { .. } => origin.set("kind", text("folder")),
         SkillImportOrigin::Zip { .. } => origin.set("kind", text("zip")),
@@ -581,12 +462,7 @@ pub fn import_preview_of(imported: &SkillImport, token: &str) -> JsonValue {
         SkillImportOrigin::Text => origin.set("kind", text("text")),
     }
     let mut preview = JsObject::new();
-    preview.set("token", text(token));
-    preview.set("origin", JsonValue::Object(origin));
-    preview.set(
-        "candidates",
-        JsonValue::Array(imported.candidates.iter().map(candidate_view).collect()),
-    );
+    jset!(preview, "token" => text(token), "origin" => JsonValue::Object(origin), "candidates" => JsonValue::Array(imported.candidates.iter().map(candidate_view).collect()));
     put(
         &mut preview,
         "rootLicense",
@@ -704,10 +580,7 @@ fn cut_for_preview(body: &str, more: bool) -> (String, bool) {
 }
 
 fn text_of_cut(cut: (String, bool)) -> JsonValue {
-    let mut object = JsObject::new();
-    object.set("text", JsonValue::String(cut.0));
-    object.set("truncated", JsonValue::Bool(cut.1));
-    JsonValue::Object(object)
+    jobj! { "text" => cut.0, "truncated" => cut.1 }
 }
 
 /// `readFileHead(path)`: the start of a text file, as much as a preview shows
@@ -940,11 +813,9 @@ fn turn_off(settings: &mut UserSkillSettings, skill: &ResolvedUserSkill) {
 
 // ---- the service ----
 
-/// `createUserSkillsService(deps)`
-pub struct UserSkillsService<H: UserSkillsHost, L: SkillLibrary> {
-    pub host: H,
-    pub library: L,
-    ai_file_max: u64,
+dto! {
+    /// `createUserSkillsService(deps)`
+    pub struct UserSkillsService<H: UserSkillsHost, L: SkillLibrary> { pub host: H, pub library: L, ai_file_max: u64 }
 }
 
 impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsService<H, L> {
@@ -1458,10 +1329,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsService<H, L> {
                 && let Some(record) = read_ieum_source_record(&skill.dir)
             {
                 let mut object = JsObject::new();
-                object.set("repo", text(&record.repo));
-                object.set("ref", text(&record.ref_));
-                object.set("path", text(&record.path));
-                object.set("commit", text(&record.commit));
+                jset!(object, "repo" => text(&record.repo), "ref" => text(&record.ref_), "path" => text(&record.path), "commit" => text(&record.commit));
                 github = Some(JsonValue::Object(object));
             }
             let owned = skill.source == "app" && self.owned_dir(skill).is_some();
@@ -1492,18 +1360,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsService<H, L> {
             None => None,
         };
         let mut content = JsObject::new();
-        content.set("id", text(&skill.id));
-        content.set("name", text(&skill.name));
-        content.set("title", text(&skill.title));
-        content.set("description", text(&skill.description));
-        content.set(
-            "body",
-            text(match (&parsed, &body) {
-                (Some(parsed), _) => parsed.body.as_str(),
-                (None, Some(body)) => body.as_str(),
-                (None, None) => "",
-            }),
-        );
+        jset!(content, "id" => text(&skill.id), "name" => text(&skill.name), "title" => text(&skill.title), "description" => text(&skill.description), "body" => text(match (&parsed, &body) { (Some(parsed), _) => parsed.body.as_str(), (None, Some(body)) => body.as_str(), (None, None) => "", }));
         put(
             &mut content,
             "template",
@@ -1519,10 +1376,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsService<H, L> {
             .iter()
             .filter(|file| file.rel != IEUM_SOURCE_FILE)
             .map(|file| {
-                let mut entry = JsObject::new();
-                entry.set("rel", text(&file.rel));
-                entry.set("size", num(file.size as f64));
-                JsonValue::Object(entry)
+                jobj! { "rel" => text(&file.rel), "size" => num(file.size as f64) }
             })
             .collect();
         content.set("files", JsonValue::Array(files));
@@ -1874,16 +1728,12 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsService<H, L> {
             .iter()
             .filter(|file| is_other_text_file(&file.rel) && !same_name(&file.rel, "SKILL.md"))
             .map(|file| {
-                let mut entry = JsObject::new();
-                entry.set("rel", text(&file.rel));
-                entry.set("size", num(file.size as f64));
-                JsonValue::Object(entry)
+                jobj! { "rel" => text(&file.rel), "size" => num(file.size as f64) }
             })
             .collect();
-        let mut content = JsObject::new();
-        content.set("body", text_of_cut(cut_for_preview(shown, false)));
-        content.set("files", JsonValue::Array(files));
-        Ok(JsonValue::Object(content))
+        Ok(
+            jobj! { "body" => text_of_cut(cut_for_preview(shown, false)), "files" => JsonValue::Array(files) },
+        )
     }
 
     /// `readImportedFile(imported, key, rel)`: one text file of a previewed
@@ -2066,11 +1916,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsService<H, L> {
             .filter(|rel| is_other_text_file(rel))
             .collect();
         let mut result = JsObject::new();
-        result.set("id", text(&skill.id));
-        result.set("name", text(&skill.name));
-        result.set("title", text(&skill.title));
-        result.set("body", text(&parsed.body));
-        result.set("files", strings(&files));
+        jset!(result, "id" => text(&skill.id), "name" => text(&skill.name), "title" => text(&skill.title), "body" => text(&parsed.body), "files" => strings(&files));
         put(
             &mut result,
             "template",

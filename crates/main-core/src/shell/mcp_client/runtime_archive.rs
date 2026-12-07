@@ -38,29 +38,13 @@ use sha2::{Digest, Sha256};
 use super::runtime_pins::{ArchiveFormat, PinnedArchive};
 use crate::node_fs::{NodeError, namespaced, node_error, node_error_fd, node_error2};
 
+str_enum!(
 /// `RuntimeArchiveFailure`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeArchiveFailure {
-    Offline,
-    HashMismatch,
-    ExtractFailed,
-}
+    pub enum RuntimeArchiveFailure (as_str) { Offline => "offline", HashMismatch => "hash-mismatch", ExtractFailed => "extract-failed" });
 
-impl RuntimeArchiveFailure {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RuntimeArchiveFailure::Offline => "offline",
-            RuntimeArchiveFailure::HashMismatch => "hash-mismatch",
-            RuntimeArchiveFailure::ExtractFailed => "extract-failed",
-        }
-    }
-}
-
-/// `RuntimeArchiveError`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeArchiveError {
-    pub kind: RuntimeArchiveFailure,
-    pub message: String,
+dto! {
+    /// `RuntimeArchiveError`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct RuntimeArchiveError { pub kind: RuntimeArchiveFailure, pub message: String }
 }
 
 impl RuntimeArchiveError {
@@ -76,11 +60,7 @@ impl RuntimeArchiveError {
     }
 }
 
-impl std::fmt::Display for RuntimeArchiveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RuntimeArchiveError: {}", self.message)
-    }
-}
+impl_display!(RuntimeArchiveError : |s, f| write!(f, "RuntimeArchiveError: {}", s.message));
 
 /// What `downloadVerifiedArchive` rejects with
 #[derive(Debug, Clone, PartialEq)]
@@ -177,24 +157,15 @@ pub fn download_verified_archive(
     Ok(())
 }
 
-/// A failure inside the unpack: the TypeScript's own error, or another one
-/// whose message `extractRuntimeArchive` wraps
-enum Fail {
-    Archive(RuntimeArchiveError),
-    Other(String),
+dto! {
+    /// A failure inside the unpack: the TypeScript's own error, or another one
+    /// whose message `extractRuntimeArchive` wraps
+    enum Fail { Archive(RuntimeArchiveError), Other(String), }
 }
 
-impl From<RuntimeArchiveError> for Fail {
-    fn from(error: RuntimeArchiveError) -> Self {
-        Fail::Archive(error)
-    }
-}
+impl_from_err!(RuntimeArchiveError => Fail : |error| Fail::Archive(error));
 
-impl From<NodeError> for Fail {
-    fn from(error: NodeError) -> Self {
-        Fail::Other(error.message)
-    }
-}
+impl_from_err!(NodeError => Fail : |error| Fail::Other(error.message));
 
 type Step<T = ()> = Result<T, Fail>;
 
@@ -369,9 +340,9 @@ fn gzip_error(e: &io::Error) -> Fail {
     Fail::Other(message)
 }
 
-/// `ChunkReader`: exact byte counts from the inflated stream
-struct ChunkReader<R: Read> {
-    source: R,
+dto! {
+    /// `ChunkReader`: exact byte counts from the inflated stream
+    struct ChunkReader<R: Read> { source: R }
 }
 
 impl<R: Read> ChunkReader<R> {

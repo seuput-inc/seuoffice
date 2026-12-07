@@ -17,11 +17,9 @@ use crate::packages::project_store::{
 };
 use crate::shell::app_settings::{ProjectListEntry as ListEntry, StoredProjectsSettings};
 
-/// The `reason` of a refused `FolderClassification`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FolderRefusal {
-    DifferentProject,
+plain_enum! {
+    /// The `reason` of a refused `FolderClassification`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")] pub enum FolderRefusal { DifferentProject, }
 }
 
 /// `FolderClassification`

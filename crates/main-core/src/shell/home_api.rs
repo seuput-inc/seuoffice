@@ -7,22 +7,9 @@
 use jscompat::{JsObject, JsonValue};
 use serde_json::{Map, Value, json};
 
-/// The decision-model routes, each as its wire id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionEndpoint {
-    Openrouter,
-    Direct,
-    Perplexity,
-    PerplexityV12,
-    PerplexityFlash,
-    Liquid,
-    LiquidUltra,
-    Openai,
-    Cloudflare,
-    CloudflareFlash,
-    Kev,
-    Rizzo,
-    Custom,
+plain_enum! {
+    /// The decision-model routes, each as its wire id.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DecisionEndpoint { Openrouter, Direct, Perplexity, PerplexityV12, PerplexityFlash, Liquid, LiquidUltra, Openai, Cloudflare, CloudflareFlash, Kev, Rizzo, Custom, }
 }
 
 impl DecisionEndpoint {
@@ -81,11 +68,10 @@ pub fn is_cloudflare_endpoint(endpoint: DecisionEndpoint) -> bool {
     endpoint == DecisionEndpoint::Cloudflare || endpoint == DecisionEndpoint::CloudflareFlash
 }
 
-/// `Record<DecisionEndpoint, string>`: one key per route, written in the order
-/// of [`DecisionEndpoint::ALL`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct EndpointKeys {
-    keys: Vec<String>,
+dto! {
+    /// `Record<DecisionEndpoint, string>`: one key per route, written in the order
+    /// of [`DecisionEndpoint::ALL`].
+    #[derive(Debug, Clone, PartialEq)] pub struct EndpointKeys { keys: Vec<String> }
 }
 
 impl EndpointKeys {
@@ -113,16 +99,9 @@ impl EndpointKeys {
     }
 }
 
-/// `FileSearchSettings`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FileSearchSettings {
-    pub rerank: bool,
-    pub endpoint: DecisionEndpoint,
-    pub keys: EndpointKeys,
-    pub custom_base_url: String,
-    pub custom_model: String,
-    pub cloudflare_account_id: String,
-    pub cloudflare_model: String,
+dto! {
+    /// `FileSearchSettings`.
+    #[derive(Debug, Clone, PartialEq)] pub struct FileSearchSettings { pub rerank: bool, pub endpoint: DecisionEndpoint, pub keys: EndpointKeys, pub custom_base_url: String, pub custom_model: String, pub cloudflare_account_id: String, pub cloudflare_model: String }
 }
 
 impl FileSearchSettings {
@@ -155,12 +134,6 @@ impl FileSearchRerank {
             scores.set(path, JsonValue::Number(*score));
         }
         let order = self.order.iter().map(|path| Value::from(path.as_str()));
-        let mut out = Map::new();
-        out.insert("order".into(), Value::Array(order.collect()));
-        out.insert(
-            "scores".into(),
-            jscompat::json_value_to_serde(&JsonValue::Object(scores)),
-        );
-        Value::Object(out)
+        sobj! { "order" => Value::Array(order.collect()), "scores" => jscompat::json_value_to_serde(&JsonValue::Object(scores)) }
     }
 }

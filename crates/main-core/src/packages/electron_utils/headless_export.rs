@@ -72,25 +72,15 @@ pub const HEADLESS_EXIT_BAD_ARGS: u8 = 1;
 pub const HEADLESS_EXIT_INPUT_ERROR: u8 = 2;
 pub const HEADLESS_EXIT_CONVERSION_FAILURE: u8 = 3;
 
-/// `HeadlessExportRequest`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadlessExportRequest {
-    pub input: String,
-    pub target_format: &'static str,
-    pub out_path: String,
-    pub json: bool,
-    pub page: Option<f64>,
-    pub ops: Option<String>,
-    pub batch: Option<&'static str>,
+dto! {
+    /// `HeadlessExportRequest`
+    #[derive(Debug, Clone, PartialEq)] pub struct HeadlessExportRequest { pub input: String, pub target_format: &'static str, pub out_path: String, pub json: bool, pub page: Option<f64>, pub ops: Option<String>, pub batch: Option<&'static str> }
 }
 
 impl HeadlessExportRequest {
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
-        map.insert("input".into(), Value::from(self.input.as_str()));
-        map.insert("targetFormat".into(), Value::from(self.target_format));
-        map.insert("outPath".into(), Value::from(self.out_path.as_str()));
-        map.insert("json".into(), Value::Bool(self.json));
+        sset!(map, "input" => Value::from(self.input.as_str()), "targetFormat" => self.target_format, "outPath" => Value::from(self.out_path.as_str()), "json" => self.json);
         if let Some(page) = self.page {
             map.insert(
                 "page".into(),
@@ -107,12 +97,9 @@ impl HeadlessExportRequest {
     }
 }
 
-/// `HeadlessArgvParse`
-#[derive(Debug, Clone, PartialEq)]
-pub enum HeadlessArgvParse {
-    None,
-    Ok(HeadlessExportRequest),
-    Error { json: bool, message: String },
+dto! {
+    /// `HeadlessArgvParse`
+    #[derive(Debug, Clone, PartialEq)] pub enum HeadlessArgvParse { None, Ok(HeadlessExportRequest), Error { json: bool, message: String }, }
 }
 
 impl HeadlessArgvParse {
@@ -127,9 +114,7 @@ impl HeadlessArgvParse {
                 map.insert("request".into(), request.to_value());
             }
             HeadlessArgvParse::Error { json, message } => {
-                map.insert("kind".into(), Value::from("error"));
-                map.insert("json".into(), Value::Bool(*json));
-                map.insert("message".into(), Value::from(message.as_str()));
+                sset!(map, "kind" => "error", "json" => *json, "message" => Value::from(message.as_str()));
             }
         }
         Value::Object(map)
@@ -376,9 +361,7 @@ pub fn format_headless_envelope(outcome: &HeadlessExportOutcome, json: bool) -> 
             detail,
             ..
         } => {
-            object.set("status", JsonValue::String("ok".to_owned()));
-            object.set("summary", JsonValue::String(summary));
-            object.set("output_path", JsonValue::String(out_path.clone()));
+            jset!(object, "status" => "ok", "summary" => summary, "output_path" => &out_path);
             if let Some(paths) = out_paths {
                 object.set(
                     "output_paths",
@@ -390,12 +373,7 @@ pub fn format_headless_envelope(outcome: &HeadlessExportOutcome, json: bool) -> 
             }
         }
         HeadlessExportOutcome::Failed { message, .. } => {
-            object.set("status", JsonValue::String("error".to_owned()));
-            object.set("summary", JsonValue::String(summary));
-            object.set(
-                "error",
-                JsonValue::String(line_breaks().replace_all(message, |_| " ".to_owned())),
-            );
+            jset!(object, "status" => "error", "summary" => summary, "error" => JsonValue::String(line_breaks().replace_all(message, |_| " ".to_owned())));
         }
     }
     json_stringify(&JsonValue::Object(object))
@@ -411,11 +389,9 @@ pub fn headless_exit_code(outcome: &HeadlessExportOutcome) -> f64 {
 
 // ---- renderer side ----
 
-/// What a hidden renderer sends back when its export settles.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadlessExportReport {
-    pub ok: bool,
-    pub error: Option<String>,
+dto! {
+    /// What a hidden renderer sends back when its export settles.
+    #[derive(Debug, Clone, PartialEq)] pub struct HeadlessExportReport { pub ok: bool, pub error: Option<String> }
 }
 
 impl HeadlessExportReport {

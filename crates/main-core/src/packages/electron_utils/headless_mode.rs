@@ -7,9 +7,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Debug, Default)]
-pub struct HeadlessMode {
-    headless: AtomicBool,
+dto! {
+    #[derive(Debug, Default)] pub struct HeadlessMode { headless: AtomicBool }
 }
 
 impl HeadlessMode {

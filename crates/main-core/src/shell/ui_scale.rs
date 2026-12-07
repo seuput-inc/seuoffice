@@ -86,10 +86,9 @@ pub fn apply_ui_scale_to_all(all: &dyn Fn() -> Vec<Rc<dyn StyleTarget>>, scale: 
     }
 }
 
-/// `const changeListeners = new Set<(scale: number) => void>()`
-#[derive(Default)]
-pub struct UiScale {
-    change_listeners: Vec<Box<dyn FnMut(f64)>>,
+dto! {
+    /// `const changeListeners = new Set<(scale: number) => void>()`
+    #[derive(Default)] pub struct UiScale { change_listeners: Vec<Box<dyn FnMut(f64)>> }
 }
 
 impl UiScale {

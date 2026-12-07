@@ -63,42 +63,25 @@ fn normalize_media(media: &JsonValue) -> JsonValue {
             _ => text(default),
         }
     };
-    object(vec![
-        (
-            "imageProvider",
-            pick(
-                "imageProvider",
-                &["codex", "none"],
-                Some(MediaCapability::Image),
-                DEFAULT_AI_IMAGE_PROVIDER,
-            ),
-        ),
-        (
-            "analysisProvider",
-            pick(
-                "analysisProvider",
-                &["chat"],
-                Some(MediaCapability::Analysis),
-                DEFAULT_AI_ANALYSIS_PROVIDER,
-            ),
-        ),
-        (
-            "videoAnalysisProvider",
-            pick(
-                "videoAnalysisProvider",
-                &["none"],
-                Some(MediaCapability::Video),
-                DEFAULT_AI_VIDEO_ANALYSIS_PROVIDER,
-            ),
-        ),
-        (
-            "providers",
-            JsonValue::Object(known_entries(
-                prop(media, "providers"),
-                &media_provider_ids(),
-            )),
-        ),
-    ])
+    jobj! { "imageProvider" => pick(
+        "imageProvider",
+        &["codex", "none"],
+        Some(MediaCapability::Image),
+        DEFAULT_AI_IMAGE_PROVIDER,
+    ), "analysisProvider" => pick(
+        "analysisProvider",
+        &["chat"],
+        Some(MediaCapability::Analysis),
+        DEFAULT_AI_ANALYSIS_PROVIDER,
+    ), "videoAnalysisProvider" => pick(
+        "videoAnalysisProvider",
+        &["none"],
+        Some(MediaCapability::Video),
+        DEFAULT_AI_VIDEO_ANALYSIS_PROVIDER,
+    ), "providers" => JsonValue::Object(known_entries(
+        prop(media, "providers"),
+        &media_provider_ids(),
+    )) }
 }
 
 fn normalize_search(search: &JsonValue) -> JsonValue {
@@ -157,45 +140,7 @@ pub fn normalize_ai_settings(
     let media = super::jsval::coalesce(prop(&resolved, "media"), prop(&fallback, "media"));
     let search = super::jsval::coalesce(prop(&resolved, "search"), prop(&fallback, "search"));
     let mut out = spread(Some(&resolved));
-    if let Some(r) = read_url {
-        out.set("readUrl", r);
-    }
-    out.set("provider", selection);
-    out.set("providers", JsonValue::Object(providers));
-    out.set("media", normalize_media(media.unwrap_or(&null)));
-    out.set("search", normalize_search(search.unwrap_or(&null)));
-    out.set(
-        "meteredAccepted",
-        sanitize_metered_accepted(prop(&resolved, "meteredAccepted")),
-    );
-    out.set(
-        "headlessSubscriptionEnabled",
-        JsonValue::Bool(headless_subscription_on(
-            prop(&resolved, "headlessSubscriptionEnabled"),
-            prop(&resolved, "headlessSubscriptionConsentVersion"),
-        )),
-    );
-    out.set(
-        "headlessSubscriptionConsentVersion",
-        number(headless_consent_version_of(prop(
-            &resolved,
-            "headlessSubscriptionConsentVersion",
-        ))),
-    );
-    out.set(
-        "subscriptionNoticeSeen",
-        JsonValue::Bool(matches!(
-            prop(&resolved, "subscriptionNoticeSeen"),
-            Some(JsonValue::Bool(true))
-        )),
-    );
-    out.set(
-        "subscriptionNoticeVersion",
-        number(subscription_notice_version_of(
-            prop(&resolved, "subscriptionNoticeVersion"),
-            prop(&resolved, "subscriptionNoticeSeen"),
-        )),
-    );
+    jset!(out, ?"readUrl" => read_url, "provider" => selection, "providers" => JsonValue::Object(providers), "media" => normalize_media(media.unwrap_or(&null)), "search" => normalize_search(search.unwrap_or(&null)), "meteredAccepted" => sanitize_metered_accepted(prop(&resolved, "meteredAccepted")), "headlessSubscriptionEnabled" => JsonValue::Bool(headless_subscription_on( prop(&resolved, "headlessSubscriptionEnabled"), prop(&resolved, "headlessSubscriptionConsentVersion"), )), "headlessSubscriptionConsentVersion" => number(headless_consent_version_of(prop( &resolved, "headlessSubscriptionConsentVersion", ))), "subscriptionNoticeSeen" => JsonValue::Bool(matches!( prop(&resolved, "subscriptionNoticeSeen"), Some(JsonValue::Bool(true)) )), "subscriptionNoticeVersion" => number(subscription_notice_version_of( prop(&resolved, "subscriptionNoticeVersion"), prop(&resolved, "subscriptionNoticeSeen"), )));
     let pdf = match prop(&resolved, "pdfSendNoticeSeen") {
         Some(JsonValue::Number(x)) if x.is_finite() && x.trunc() == *x && *x > 0.0 => *x,
         _ => 0.0,

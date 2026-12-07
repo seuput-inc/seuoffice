@@ -17,7 +17,7 @@ use std::rc::Rc;
 use jscompat::{JsMap, JsonValue, js_regex, json_stringify, trim};
 
 use super::fetch::AiFetch;
-use super::jsval::{as_record, length16, number, object, prop, text};
+use super::jsval::{as_record, length16, prop, text};
 use super::local_models::{
     AiLocalDiscoveryErrorCode, AiLocalDiscoveryRequest, AiLocalDiscoveryResult, AiLocalFailure,
     AiLocalInspectionRequest, AiLocalInspectionResult, AiLocalServerKind, inspect_local_model,
@@ -53,16 +53,7 @@ impl AiLocalTestIpcInput {
     /// `test` of `{ testId, ...test } = parsed`: the payload without the
     /// `testId`, as `testLocalModel` takes it.
     fn test_payload(&self) -> JsonValue {
-        let mut entries = vec![("baseUrl", text(self.base_url.clone()))];
-        if let Some(key) = &self.api_key {
-            entries.push(("apiKey", text(key.clone())));
-        }
-        entries.push(("model", text(self.model.clone())));
-        if self.typed {
-            entries.push(("typed", JsonValue::Bool(true)));
-        }
-        entries.push(("timeoutMs", number(self.timeout_ms)));
-        object(entries)
+        jobj! { "baseUrl" => text(self.base_url.clone()), ?"apiKey" => self.api_key.as_deref(), "model" => text(self.model.clone()), if self.typed => "typed" => true, "timeoutMs" => self.timeout_ms }
     }
 }
 
@@ -230,11 +221,10 @@ pub struct AiLocalTestIpcOptions {
     pub signal: Option<Signal>,
 }
 
-/// The module state of `local-ipc.ts`: the tests in flight in this process,
-/// by owner and test id (`runningTests`).
-#[derive(Default)]
-pub struct LocalIpcState {
-    running_tests: JsMap<Signal>,
+dto! {
+    /// The module state of `local-ipc.ts`: the tests in flight in this process,
+    /// by owner and test id (`runningTests`).
+    #[derive(Default)] pub struct LocalIpcState { running_tests: JsMap<Signal> }
 }
 
 /// `testKeyOf(owner, testId)`

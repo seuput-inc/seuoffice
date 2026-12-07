@@ -9,7 +9,7 @@
 
 use jscompat::{JsObject, JsonValue};
 
-use super::jsval::{Obj, object, text};
+use super::jsval::{Obj, text};
 use super::task::{JsError, LocalBoxFuture};
 
 pub use super::agent_session_policy::{
@@ -65,23 +65,9 @@ pub fn agent_action_kind_name(kind: AgentActionKind) -> &'static str {
     }
 }
 
+str_enum!(
 /// `AgentCodexWebSearch`: Codex's own web search for an agent session
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentCodexWebSearch {
-    Cached,
-    Live,
-    Disabled,
-}
-
-impl AgentCodexWebSearch {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentCodexWebSearch::Cached => "cached",
-            AgentCodexWebSearch::Live => "live",
-            AgentCodexWebSearch::Disabled => "disabled",
-        }
-    }
-}
+    pub enum AgentCodexWebSearch (as_str) { Cached => "cached", Live => "live", Disabled => "disabled" });
 
 /// `AGENT_CODEX_WEB_SEARCH`
 pub const AGENT_CODEX_WEB_SEARCH: [&str; 3] = ["cached", "live", "disabled"];
@@ -113,8 +99,7 @@ pub fn agent_action_to_json(action: &AgentAction) -> JsonValue {
 
 fn agent_action_object(action: &AgentAction) -> Obj {
     let mut out = Obj::new();
-    out.set("kind", text(agent_action_kind_name(action.kind)));
-    out.set("tool", text(&action.tool));
+    jset!(out, "kind" => text(agent_action_kind_name(action.kind)), "tool" => text(&action.tool));
     let mut optional = |key: &str, value: &Option<String>| {
         if let Some(value) = value {
             out.set(key, text(value));
@@ -139,21 +124,17 @@ fn agent_action_object(action: &AgentAction) -> Obj {
     out
 }
 
-/// `AgentPermissionRequest`: an action shown to the person; `id` is answered
-/// with an [`AgentPermissionAnswer`]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentPermissionRequest {
-    pub action: AgentAction,
-    pub id: String,
-    pub provider: String,
+dto! {
+    /// `AgentPermissionRequest`: an action shown to the person; `id` is answered
+    /// with an [`AgentPermissionAnswer`]
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct AgentPermissionRequest { pub action: AgentAction, pub id: String, pub provider: String }
 }
 
 impl AgentPermissionRequest {
     /// `{ ...action, id, provider }`
     pub fn to_json(&self) -> JsonValue {
         let mut out = agent_action_object(&self.action);
-        out.set("id", text(&self.id));
-        out.set("provider", text(&self.provider));
+        jset!(out, "id" => text(&self.id), "provider" => text(&self.provider));
         JsonValue::Object(out)
     }
 }
@@ -217,45 +198,25 @@ impl AgentSessionEvent {
                 model,
                 skills,
             } => {
-                let mut entries = vec![("type", text("started")), ("provider", text(provider))];
-                if let Some(model) = model {
-                    entries.push(("model", text(model)));
-                }
-                entries.push((
-                    "skills",
-                    JsonValue::Array(skills.iter().map(text).collect()),
-                ));
-                object(entries)
+                jobj! { "type" => "started", "provider" => text(provider), ?"model" => model, "skills" => JsonValue::Array(skills.iter().map(text).collect()) }
             }
             AgentSessionEvent::Text { text: value } => {
-                object(vec![("type", text("text")), ("text", text(value))])
+                jobj! { "type" => "text", "text" => text(value) }
             }
-            AgentSessionEvent::Tool { action, status } => object(vec![
-                ("type", text("tool")),
-                ("action", agent_action_to_json(action)),
-                ("status", text(*status)),
-            ]),
-            AgentSessionEvent::Permission { request } => object(vec![
-                ("type", text("permission")),
-                ("request", request.to_json()),
-            ]),
-            AgentSessionEvent::TurnDone { ok } => object(vec![
-                ("type", text("turn-done")),
-                ("ok", JsonValue::Bool(*ok)),
-            ]),
-            AgentSessionEvent::DocumentsUnprotected { paths } => object(vec![
-                ("type", text("documents-unprotected")),
-                ("paths", JsonValue::Array(paths.iter().map(text).collect())),
-            ]),
+            AgentSessionEvent::Tool { action, status } => {
+                jobj! { "type" => "tool", "action" => agent_action_to_json(action), "status" => text(*status) }
+            }
+            AgentSessionEvent::Permission { request } => {
+                jobj! { "type" => "permission", "request" => request.to_json() }
+            }
+            AgentSessionEvent::TurnDone { ok } => jobj! { "type" => "turn-done", "ok" => *ok },
+            AgentSessionEvent::DocumentsUnprotected { paths } => {
+                jobj! { "type" => "documents-unprotected", "paths" => JsonValue::Array(paths.iter().map(text).collect()) }
+            }
             AgentSessionEvent::Error { kind, message } => {
-                let mut entries = vec![("type", text("error"))];
-                if let Some(kind) = kind {
-                    entries.push(("kind", text(kind)));
-                }
-                entries.push(("message", text(message)));
-                object(entries)
+                jobj! { "type" => "error", ?"kind" => kind, "message" => text(message) }
             }
-            AgentSessionEvent::Ended => object(vec![("type", text("ended"))]),
+            AgentSessionEvent::Ended => jobj! { "type" => "ended" },
         }
     }
 }
@@ -271,11 +232,9 @@ pub struct AgentMcpRelay {
     pub tools: Vec<String>,
 }
 
-/// `AgentSessionOptions['appMcp']`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentAppMcp {
-    pub url: String,
-    pub token: String,
+dto! {
+    /// `AgentSessionOptions['appMcp']`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct AgentAppMcp { pub url: String, pub token: String }
 }
 
 /// `AgentSessionOptions`

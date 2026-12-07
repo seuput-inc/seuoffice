@@ -186,12 +186,7 @@ impl JsError {
         if !self.is_error() {
             return self.props.get("value").cloned().unwrap_or(JsonValue::Null);
         }
-        let mut out = Obj::new();
-        out.set("$class", JsonValue::String(self.class.clone()));
-        if self.name != self.class {
-            out.set("name", JsonValue::String(self.name.clone()));
-        }
-        out.set("message", JsonValue::String(self.message.clone()));
+        let mut out = jobj! { #obj "$class" => self.class.clone(), if self.name != self.class => "name" => self.name.clone(), "message" => self.message.clone() };
         for (key, value) in self.props.entries() {
             out.set(key, value.clone());
         }
@@ -224,11 +219,7 @@ pub enum RequestBody {
     Form(Vec<FormPart>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct FormPart {
-    pub name: String,
-    pub value: FormValue,
-}
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct FormPart { pub name: String, pub value: FormValue } }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FormValue {
@@ -268,12 +259,9 @@ pub struct ResponseHead {
     pub has_body: bool,
 }
 
-/// `stdio` of a child, per stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stdio {
-    Pipe,
-    Ignore,
-    Inherit,
+dto! {
+    /// `stdio` of a child, per stream.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Stdio { Pipe, Ignore, Inherit, }
 }
 
 /// The arguments of `spawn(command, args, options)`.
@@ -358,20 +346,9 @@ pub enum FsOp {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileKind {
-    File,
-    Dir,
-    Symlink,
-    Other,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FileStat {
-    pub kind: FileKind,
-    pub size: f64,
-    pub mtime_ms: f64,
-    pub mode: f64,
+dto! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum FileKind { File, Dir, Symlink, Other, }
+    #[derive(Debug, Clone, PartialEq)] pub struct FileStat { pub kind: FileKind, pub size: f64, pub mtime_ms: f64, pub mode: f64 }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -381,14 +358,7 @@ pub struct DirEntry {
     pub kind: Option<FileKind>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum FsAnswer {
-    Unit,
-    Bytes(Vec<u8>),
-    Path(String),
-    Entries(Vec<DirEntry>),
-    Stat(FileStat),
-}
+plain_enum! { #[derive(Debug, Clone, PartialEq)] pub enum FsAnswer { Unit, Bytes(Vec<u8>), Path(String), Entries(Vec<DirEntry>), Stat(FileStat), } }
 
 /// What the runtime asks of the host.
 #[derive(Debug, Clone, PartialEq)]
@@ -572,10 +542,7 @@ type AbortListener = (Id, Box<dyn FnOnce(&JsError)>);
 type Handler = Rc<RefCell<dyn FnMut(HttpRequest)>>;
 type LocalFuture = Pin<Box<dyn Future<Output = ()>>>;
 
-enum Timer {
-    Callback(Box<dyn FnOnce()>),
-    Sleep(Id),
-}
+plain_enum! { enum Timer { Callback(Box<dyn FnOnce()>), Sleep(Id), } }
 
 #[derive(Default)]
 struct SignalState {
@@ -1426,10 +1393,9 @@ impl Rt {
     }
 }
 
-/// An operation in flight; its output is the host's answer.
-pub struct Op {
-    rt: Rt,
-    id: Id,
+dto! {
+    /// An operation in flight; its output is the host's answer.
+    pub struct Op { rt: Rt, id: Id }
 }
 
 impl Future for Op {
@@ -1460,11 +1426,9 @@ impl Drop for Op {
     }
 }
 
-/// An `AbortSignal`.
-#[derive(Clone)]
-pub struct Signal {
-    rt: Rt,
-    id: Id,
+dto! {
+    /// An `AbortSignal`.
+    #[derive(Clone)] pub struct Signal { rt: Rt, id: Id }
 }
 
 impl Signal {
@@ -1513,12 +1477,9 @@ impl Signal {
     }
 }
 
-/// A `Response`.
-pub struct Response {
-    rt: Rt,
-    pub head: ResponseHead,
-    body: Option<Id>,
-    signal: Option<Signal>,
+dto! {
+    /// A `Response`.
+    pub struct Response { rt: Rt, pub head: ResponseHead, body: Option<Id>, signal: Option<Signal> }
 }
 
 impl Drop for Response {
@@ -1607,12 +1568,9 @@ impl Response {
     }
 }
 
-/// A child process.
-#[derive(Clone)]
-pub struct Child {
-    rt: Rt,
-    id: Id,
-    pid: Option<f64>,
+dto! {
+    /// A child process.
+    #[derive(Clone)] pub struct Child { rt: Rt, id: Id, pid: Option<f64> }
 }
 
 impl Child {
@@ -1675,10 +1633,9 @@ impl Child {
     }
 }
 
-/// An HTTP server of [`Rt::listen`].
-pub struct Server {
-    rt: Rt,
-    id: Id,
+dto! {
+    /// An HTTP server of [`Rt::listen`].
+    pub struct Server { rt: Rt, id: Id }
 }
 
 impl Server {
@@ -1694,10 +1651,9 @@ impl Server {
     }
 }
 
-/// The `resolve` of a promise; settling twice keeps the first value.
-pub struct Settle<T> {
-    rt: Rt,
-    cell: Rc<RefCell<Option<T>>>,
+dto! {
+    /// The `resolve` of a promise; settling twice keeps the first value.
+    pub struct Settle<T> { rt: Rt, cell: Rc<RefCell<Option<T>>> }
 }
 
 impl<T> Clone for Settle<T> {
@@ -1724,9 +1680,9 @@ impl<T> Settle<T> {
     }
 }
 
-/// The awaited side of a promise.
-pub struct Wait<T> {
-    cell: Rc<RefCell<Option<T>>>,
+dto! {
+    /// The awaited side of a promise.
+    pub struct Wait<T> { cell: Rc<RefCell<Option<T>>> }
 }
 
 impl<T> Clone for Wait<T> {
@@ -1758,14 +1714,13 @@ impl<T: Clone> Future for Wait<T> {
 /// A future a combinator takes.
 pub type LocalBoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
-/// What `Promise.all` and `Promise.race` hold: each input runs as a task of
-/// its own from the call on, as a JavaScript promise does, so an input the
-/// combinator stops waiting for (the losers of a race, the rest after a
-/// rejection) still runs to its end, cleanup included. The values land here
-/// with the order the inputs settled in.
-struct Settled<T> {
-    values: Vec<Option<T>>,
-    order: Vec<usize>,
+dto! {
+    /// What `Promise.all` and `Promise.race` hold: each input runs as a task of
+    /// its own from the call on, as a JavaScript promise does, so an input the
+    /// combinator stops waiting for (the losers of a race, the rest after a
+    /// rejection) still runs to its end, cleanup included. The values land here
+    /// with the order the inputs settled in.
+    struct Settled<T> { values: Vec<Option<T>>, order: Vec<usize> }
 }
 
 impl Rt {
@@ -1856,12 +1811,12 @@ impl Rt {
     }
 }
 
-/// `new StringDecoder('utf8')` of `node:string_decoder`: UTF-8 across
-/// chunks, a sequence cut between chunks finished by the next one, each
-/// ill-formed sequence U+FFFD. Unlike `TextDecoder` it keeps a byte order
-/// mark at the start.
-pub struct StringDecoder {
-    decoder: encoding_rs::Decoder,
+dto! {
+    /// `new StringDecoder('utf8')` of `node:string_decoder`: UTF-8 across
+    /// chunks, a sequence cut between chunks finished by the next one, each
+    /// ill-formed sequence U+FFFD. Unlike `TextDecoder` it keeps a byte order
+    /// mark at the start.
+    pub struct StringDecoder { decoder: encoding_rs::Decoder }
 }
 
 impl Default for StringDecoder {
@@ -1902,9 +1857,9 @@ impl StringDecoder {
     }
 }
 
-/// The result of a started task.
-pub struct Call<T> {
-    cell: Rc<RefCell<Option<T>>>,
+dto! {
+    /// The result of a started task.
+    pub struct Call<T> { cell: Rc<RefCell<Option<T>>> }
 }
 
 impl<T> Call<T> {
@@ -1919,10 +1874,9 @@ impl<T> Call<T> {
     }
 }
 
-/// The loop the caller owns.
-pub struct Runtime {
-    rt: Rt,
-    tasks: Vec<LocalFuture>,
+dto! {
+    /// The loop the caller owns.
+    pub struct Runtime { rt: Rt, tasks: Vec<LocalFuture> }
 }
 
 impl Runtime {

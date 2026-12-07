@@ -56,13 +56,7 @@ pub fn local_timeout_ms_of(raw: Option<&JsonValue>) -> Option<f64> {
 /// dropped; `None` when nothing survives.
 pub fn local_model_profile_of(raw: &JsonValue) -> Option<JsonValue> {
     let raw = as_record(raw)?;
-    let mut profile = Obj::new();
-    if let Some(x) = local_context_tokens_of(raw.get("contextLength")) {
-        profile.set("contextLength", number(x));
-    }
-    if let Some(x) = local_context_tokens_of(raw.get("maxContextLength")) {
-        profile.set("maxContextLength", number(x));
-    }
+    let mut profile = jobj! { #obj ?"contextLength" => local_context_tokens_of(raw.get("contextLength")), ?"maxContextLength" => local_context_tokens_of(raw.get("maxContextLength")) };
     if let Some(JsonValue::Bool(b)) = raw.get("tools") {
         profile.set("tools", JsonValue::Bool(*b));
     }
@@ -158,12 +152,7 @@ pub fn local_endpoint_fields_of(raw: &JsonValue) -> Obj {
     if as_str(raw.get("kind")) == Some("local") {
         out.set("kind", text("local"));
     }
-    if let Some(profiles) = local_model_profiles_of(raw.get("modelProfiles")) {
-        out.set("modelProfiles", profiles);
-    }
-    if let Some(ms) = local_timeout_ms_of(raw.get("timeoutMs")) {
-        out.set("timeoutMs", number(ms));
-    }
+    jset!(out, ?"modelProfiles" => local_model_profiles_of(raw.get("modelProfiles")), ?"timeoutMs" => local_timeout_ms_of(raw.get("timeoutMs")));
     out
 }
 

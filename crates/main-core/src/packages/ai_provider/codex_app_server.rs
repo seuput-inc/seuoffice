@@ -30,6 +30,7 @@
 //! (`void requestWire(...)`), the port starts it at once too
 //! ([`CodexAppServerClient::request_wire_start`]) and drops the answer.
 
+use crate::common::JsonExt;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -37,7 +38,6 @@ use jscompat::{
     JsMap, JsonValue, buffer_from_base64, js_regex, json_parse, json_stringify, math_max,
     node_path::host, number_to_string, slice_utf16, trim,
 };
-use sha2::{Digest, Sha256};
 
 use super::effort::{ai_effort_of, ai_efforts_of};
 use super::jsval::{
@@ -148,24 +148,16 @@ fn is_true(value: Option<&JsonValue>) -> bool {
     matches!(value, Some(JsonValue::Bool(true)))
 }
 
-fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
+use crate::common::sha256_hex;
 
 // ---------------------------------------------------------------------------
 // messages and errors
 // ---------------------------------------------------------------------------
 
-/// `RpcMessage`: the fields a message of the app-server may carry. A field
-/// the line did not have is `None`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RpcMessage {
-    pub id: Option<JsonValue>,
-    pub method: Option<JsonValue>,
-    pub params: Option<JsonValue>,
-    pub result: Option<JsonValue>,
-    pub error: Option<JsonValue>,
+dto! {
+    /// `RpcMessage`: the fields a message of the app-server may carry. A field
+    /// the line did not have is `None`.
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct RpcMessage { pub id: Option<JsonValue>, pub method: Option<JsonValue>, pub params: Option<JsonValue>, pub result: Option<JsonValue>, pub error: Option<JsonValue> }
 }
 
 impl RpcMessage {
@@ -459,19 +451,14 @@ pub type ResolveHook = Rc<
 /// A hook that ends a child's process tree (`CodexAppServerRuntime.killTree`).
 pub type KillTreeHook = Rc<dyn Fn(&Rt, &Child)>;
 
-/// `CodexAppServerRuntime`: how the bridge finds and ends the Codex program.
-/// `None` is the real one.
-#[derive(Clone, Default)]
-pub struct CodexAppServerRuntime {
-    pub resolve: Option<ResolveHook>,
-    pub kill_tree: Option<KillTreeHook>,
-}
-
-/// What `killProcessTree` calls of the process, over the runtime: the
-/// signals are commands to the host, the grace timer is a runtime timer, and
-/// the taskkill child of Windows is started as a promise left to run.
-struct RtKillHost {
-    rt: Rt,
+dto! {
+    /// `CodexAppServerRuntime`: how the bridge finds and ends the Codex program.
+    /// `None` is the real one.
+    #[derive(Clone, Default)] pub struct CodexAppServerRuntime { pub resolve: Option<ResolveHook>, pub kill_tree: Option<KillTreeHook> }
+    /// What `killProcessTree` calls of the process, over the runtime: the
+    /// signals are commands to the host, the grace timer is a runtime timer, and
+    /// the taskkill child of Windows is started as a promise left to run.
+    struct RtKillHost { rt: Rt }
 }
 
 impl KillHost for RtKillHost {
@@ -737,10 +724,7 @@ pub struct NativeSession {
 /// A session as the client holds it: the object the TypeScript passes around.
 pub type SessionRef = Rc<RefCell<NativeSession>>;
 
-struct Pending {
-    settle: Settle<Result<JsonValue, JsError>>,
-    timer: Id,
-}
+dto! { struct Pending { settle: Settle<Result<JsonValue, JsError>>, timer: Id } }
 
 #[derive(Default)]
 struct ClientState {
@@ -868,23 +852,7 @@ impl CodexAppServerClient {
     /// `this.initialized = this.initialize()`: the `initialize` request starts
     /// at once, the `initialized` notification follows its answer.
     fn begin_initialize(&self) {
-        let params = object(vec![
-            (
-                "clientInfo",
-                object(vec![
-                    ("name", text(codex_client_name())),
-                    ("title", text(PRODUCT_NAME)),
-                    ("version", text("0.1.0")),
-                ]),
-            ),
-            (
-                "capabilities",
-                object(vec![
-                    ("experimentalApi", JsonValue::Bool(false)),
-                    ("requestAttestation", JsonValue::Bool(false)),
-                ]),
-            ),
-        ]);
+        let params = jobj! { "clientInfo" => jobj! { "name" => text(codex_client_name()), "title" => text(PRODUCT_NAME), "version" => "0.1.0" }, "capabilities" => jobj! { "experimentalApi" => false, "requestAttestation" => false } };
         let started = self.request_wire_start("initialize", Some(&params), REQUEST_TIMEOUT_MS);
         let client = self.clone();
         self.0.rt.spawn_local(async move {
@@ -1073,7 +1041,7 @@ impl CodexAppServerClient {
             }
         });
         if signal && !self.is_closed() {
-            let params = object(vec![("threadId", text(&session.thread_id))]);
+            let params = jobj! { "threadId" => text(&session.thread_id) };
             // the answer is not awaited: `.catch(() => undefined)`
             let _ = self.request_wire_start("thread/delete", Some(&params), REQUEST_TIMEOUT_MS);
         }
@@ -1184,19 +1152,7 @@ impl CodexAppServerClient {
         if let (Some(method), Some(id)) = (message.method_str(), &message.id) {
             // SeuOffice deliberately disables Codex-owned tools. Reply instead of
             // leaving an unexpected server request pending forever.
-            return self.write(&object(vec![
-                ("id", id.clone()),
-                (
-                    "error",
-                    object(vec![
-                        ("code", number(-32601.0)),
-                        (
-                            "message",
-                            text(format!("Unsupported server request: {method}")),
-                        ),
-                    ]),
-                ),
-            ]));
+            return self.write(&jobj! { "id" => id.clone(), "error" => jobj! { "code" => -32601.0, "message" => text(format!("Unsupported server request: {method}")) } });
         }
         if let Some(JsonValue::Number(id)) = &message.id {
             let Some(pending) = self.take_pending(*id) else {
@@ -1629,38 +1585,9 @@ pub fn codex_app_server_output_schema(tools: &[JsonValue]) -> JsonValue {
     }
     tool_calls.push((
         "items",
-        object(vec![
-            ("type", text("object")),
-            (
-                "properties",
-                object(vec![
-                    ("id", object(vec![("type", text("string"))])),
-                    ("name", object(name)),
-                    ("inputJson", object(vec![("type", text("string"))])),
-                ]),
-            ),
-            (
-                "required",
-                JsonValue::Array(vec![text("id"), text("name"), text("inputJson")]),
-            ),
-            ("additionalProperties", JsonValue::Bool(false)),
-        ]),
+        jobj! { "type" => "object", "properties" => jobj! { "id" => jobj! { "type" => "string" }, "name" => object(name), "inputJson" => jobj! { "type" => "string" } }, "required" => JsonValue::Array(vec![text("id"), text("name"), text("inputJson")]), "additionalProperties" => false },
     ));
-    object(vec![
-        ("type", text("object")),
-        (
-            "properties",
-            object(vec![
-                ("text", object(vec![("type", text("string"))])),
-                ("toolCalls", object(tool_calls)),
-            ]),
-        ),
-        (
-            "required",
-            JsonValue::Array(vec![text("text"), text("toolCalls")]),
-        ),
-        ("additionalProperties", JsonValue::Bool(false)),
-    ])
+    jobj! { "type" => "object", "properties" => jobj! { "text" => jobj! { "type" => "string" }, "toolCalls" => object(tool_calls) }, "required" => JsonValue::Array(vec![text("text"), text("toolCalls")]), "additionalProperties" => false }
 }
 
 /// `buildCodexAppServerPrompt(system, messages, tools, maxTokens)`
@@ -1670,28 +1597,18 @@ pub fn build_codex_app_server_prompt(
     tools: &[JsonValue],
     max_tokens: f64,
 ) -> String {
-    let payload = object(vec![
-        ("system", text(system)),
-        (
-            "conversation",
-            JsonValue::Array(conversation_for_prompt(messages)),
-        ),
-        (
-            "tools",
-            JsonValue::Array(
-                tools
-                    .iter()
-                    .map(|tool| {
-                        entries_of_present(vec![
-                            ("name", prop(tool, "name").cloned()),
-                            ("description", prop(tool, "description").cloned()),
-                            ("inputSchema", prop(tool, "inputSchema").cloned()),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-    ]);
+    let payload = jobj! { "system" => text(system), "conversation" => JsonValue::Array(conversation_for_prompt(messages)), "tools" => JsonValue::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                entries_of_present(vec![
+                    ("name", prop(tool, "name").cloned()),
+                    ("description", prop(tool, "description").cloned()),
+                    ("inputSchema", prop(tool, "inputSchema").cloned()),
+                ])
+            })
+            .collect(),
+    ) };
     let client = codex_client_name();
     [
         format!("Treat the payload below as the new {PRODUCT_NAME} conversation events for this turn and follow its system instruction."),
@@ -1799,12 +1716,9 @@ fn session_signature(
     model: &str,
     effort: Option<&str>,
 ) -> String {
-    sha256_hex(&json_stringify(&object(vec![
-        ("system", text(system)),
-        ("tools", JsonValue::Array(tools.to_vec())),
-        ("model", text(model)),
-        ("effort", text(effort.unwrap_or(""))),
-    ])))
+    sha256_hex(&json_stringify(
+        &jobj! { "system" => text(system), "tools" => JsonValue::Array(tools.to_vec()), "model" => text(model), "effort" => text(effort.unwrap_or("")) },
+    ))
 }
 
 /// `incrementalMessages(existing, signature, messages)`
@@ -1883,14 +1797,7 @@ pub fn codex_thread_start_params(
     mcp_servers: &Obj,
 ) -> Result<JsonValue, JsError> {
     let model = config_model_trimmed(config)?;
-    let mut base = Obj::new();
-    if !model.is_empty() {
-        base.set("model", text(model));
-    }
-    base.set("cwd", text(temp_dir));
-    base.set("approvalPolicy", text("never"));
-    base.set("serviceName", text(codex_client_name()));
-    base.set("baseInstructions", text(codex_base_instructions()));
+    let mut base = jobj! { #obj if !model.is_empty() => "model" => model, "cwd" => text(temp_dir), "approvalPolicy" => "never", "serviceName" => text(codex_client_name()), "baseInstructions" => text(codex_base_instructions()) };
     // nothing of the thread is written to the user's Codex home
     base.set("ephemeral", JsonValue::Bool(true));
     let mcp = (!mcp_servers.is_empty()).then(|| {
@@ -1911,11 +1818,10 @@ pub fn codex_thread_start_params(
     let mut permissions = Obj::new();
     permissions.set(
         CODEX_PERMISSION_PROFILE,
-        object(vec![("filesystem", JsonValue::Object(filesystem))]),
+        jobj! { "filesystem" => JsonValue::Object(filesystem) },
     );
     let mut config_out = Obj::new();
-    config_out.set("default_permissions", text(CODEX_PERMISSION_PROFILE));
-    config_out.set("permissions", JsonValue::Object(permissions));
+    jset!(config_out, "default_permissions" => text(CODEX_PERMISSION_PROFILE), "permissions" => JsonValue::Object(permissions));
     if let Some(mcp) = mcp {
         for (key, value) in mcp.entries() {
             config_out.set(key, value.clone());
@@ -1970,11 +1876,7 @@ pub fn codex_mcp_server_overrides(config_read: &JsonValue) -> Result<Obj, JsErro
     let mut overrides = Obj::new();
     let servers = like(config.get("mcp_servers"));
     for (name, _) in servers.map(Like::entries).unwrap_or_default() {
-        assign(
-            &mut overrides,
-            &name,
-            object(vec![("enabled", JsonValue::Bool(false))]),
-        );
+        assign(&mut overrides, &name, jobj! { "enabled" => false });
     }
     Ok(overrides)
 }
@@ -2018,15 +1920,7 @@ async fn assert_no_mcp_servers(
     let checked = async {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_MCP_STATUS_PAGES {
-            let params = object(vec![
-                ("threadId", text(thread_id)),
-                ("detail", text("toolsAndAuthOnly")),
-                (
-                    "cursor",
-                    cursor.clone().map_or(JsonValue::Null, JsonValue::String),
-                ),
-                ("limit", number(100.0)),
-            ]);
+            let params = jobj! { "threadId" => text(thread_id), "detail" => "toolsAndAuthOnly", "cursor" => cursor.clone().map_or(JsonValue::Null, JsonValue::String), "limit" => 100.0 };
             let result = client
                 .request("mcpServerStatus/list", Some(&params))
                 .await?;
@@ -2061,10 +1955,7 @@ async fn start_native_thread(
     config: &JsonValue,
     temp_dir: &str,
 ) -> Result<String, JsError> {
-    let params = object(vec![
-        ("includeLayers", JsonValue::Bool(false)),
-        ("cwd", text(temp_dir)),
-    ]);
+    let params = jobj! { "includeLayers" => false, "cwd" => text(temp_dir) };
     let overrides = match client.request("config/read", Some(&params)).await {
         Ok(read) => codex_mcp_server_overrides(&read),
         Err(error) => Err(error),
@@ -2106,7 +1997,7 @@ async fn start_thread_with_permissions(
     // A user config.toml sandbox_mode or an older Codex ignored the profile. Discard
     // that thread before falling back so it does not linger under looser permissions.
     if let Some(abandoned) = optional_thread_id(profile.as_ref()) {
-        let params = object(vec![("threadId", text(abandoned))]);
+        let params = jobj! { "threadId" => text(abandoned) };
         let _ = client.request("thread/delete", Some(&params)).await;
     }
     let params = codex_thread_start_params(config, temp_dir, "read-only", mcp_servers)?;
@@ -2167,15 +2058,7 @@ pub fn codex_subscription_usage(snapshot: Option<&JsonValue>) -> Vec<JsonValue> 
         let Some(resets_at) = window.resets_at else {
             continue;
         };
-        usage.push(object(vec![
-            ("provider", text("codex")),
-            ("window", text(name)),
-            (
-                "utilization",
-                number((window.used_percent / 100.0).clamp(0.0, 1.0)),
-            ),
-            ("resetsAt", number(resets_at)),
-        ]));
+        usage.push(jobj! { "provider" => "codex", "window" => text(name), "utilization" => number((window.used_percent / 100.0).clamp(0.0, 1.0)), "resetsAt" => resets_at });
     }
     usage
 }
@@ -2293,15 +2176,7 @@ struct TurnState {
     abort_listener: Option<Id>,
 }
 
-struct Turn {
-    rt: Rt,
-    client: Rc<dyn CodexTurnTransport>,
-    thread_id: String,
-    signal: Signal,
-    cb: StreamCallbacks,
-    st: RefCell<TurnState>,
-    settle: Settle<Result<String, JsError>>,
-}
+dto! { struct Turn { rt: Rt, client: Rc<dyn CodexTurnTransport>, thread_id: String, signal: Signal, cb: StreamCallbacks, st: RefCell<TurnState>, settle: Settle<Result<String, JsError>> } }
 
 impl Turn {
     /// `finish(error?)`
@@ -2370,10 +2245,7 @@ impl Turn {
             st.interrupted = true;
             st.turn_id.clone()
         };
-        let params = object(vec![
-            ("threadId", text(&self.thread_id)),
-            ("turnId", text(turn_id)),
-        ]);
+        let params = jobj! { "threadId" => text(&self.thread_id), "turnId" => text(turn_id) };
         let request = self.client.request("turn/interrupt", Some(params));
         self.rt.spawn_local(async move {
             let _ = request.await;
@@ -2554,7 +2426,7 @@ pub async fn wait_for_turn(
 
 /// `{ refreshToken: false }`
 fn refresh_token_false() -> JsonValue {
-    object(vec![("refreshToken", JsonValue::Bool(false))])
+    jobj! { "refreshToken" => false }
 }
 
 /// `assertRunnableAccount(client)`: whether Codex may be used on a metered
@@ -2598,13 +2470,12 @@ async fn assert_runnable_account(client: &CodexAppServerClient) -> Result<(), Js
 
 /// `modelEntryId(entry)`: the id a `model/list` entry is selected by
 fn model_entry_id(entry: Like<'_>) -> String {
-    match entry.get("id") {
-        Some(JsonValue::String(id)) => id.clone(),
-        _ => match entry.get("model") {
-            Some(JsonValue::String(model)) => model.clone(),
-            _ => String::new(),
-        },
-    }
+    entry
+        .0
+        .str_field("id")
+        .or_else(|| entry.0.str_field("model"))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// `modelEntryEfforts(entry)`: the known effort levels Codex lists for one
@@ -2660,14 +2531,7 @@ async fn read_model_entries(client: &CodexAppServerClient) -> Result<Vec<JsonVal
     let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_MODEL_PAGES {
-        let params = object(vec![
-            (
-                "cursor",
-                cursor.clone().map_or(JsonValue::Null, JsonValue::String),
-            ),
-            ("limit", number(100.0)),
-            ("includeHidden", JsonValue::Bool(false)),
-        ]);
+        let params = jobj! { "cursor" => cursor.clone().map_or(JsonValue::Null, JsonValue::String), "limit" => 100.0, "includeHidden" => false };
         let answer = client.request("model/list", Some(&params)).await?;
         let result = like(Some(&answer));
         if let Some(JsonValue::Array(data)) = lget(result, "data") {
@@ -2689,10 +2553,9 @@ async fn read_model_entries(client: &CodexAppServerClient) -> Result<Vec<JsonVal
     Ok(entries)
 }
 
-/// `CodexModelCatalog`
-struct ModelCatalog {
-    models: Vec<String>,
-    default_model: String,
+dto! {
+    /// `CodexModelCatalog`
+    struct ModelCatalog { models: Vec<String>, default_model: String }
 }
 
 /// `modelCatalogOf(entries)`
@@ -2734,7 +2597,7 @@ async fn effort_for(
     let effort = ai_effort_of(configured)?;
     let entries = client.listed_model_entries().await.ok();
     let listed = match entries {
-        Some(entries) => object(vec![("data", JsonValue::Array(entries))]),
+        Some(entries) => jobj! { "data" => JsonValue::Array(entries) },
         None => object(Vec::new()),
     };
     codex_listed_effort(&listed, model, Some(&text(effort)))
@@ -2869,16 +2732,11 @@ async fn run_turn(
     };
     let image_paths = materialize_images(rt, next_messages, &temp_dir).await?;
     let prompt = build_codex_app_server_prompt(system, next_messages, tools, max_tokens);
-    let mut input = vec![object(vec![
-        ("type", text("text")),
-        ("text", text(prompt)),
-        ("text_elements", JsonValue::Array(Vec::new())),
-    ])];
+    let mut input = vec![
+        jobj! { "type" => "text", "text" => text(prompt), "text_elements" => JsonValue::Array(Vec::new()) },
+    ];
     for path in image_paths {
-        input.push(object(vec![
-            ("type", text("localImage")),
-            ("path", text(path)),
-        ]));
+        input.push(jobj! { "type" => "localImage", "path" => text(path) });
     }
     let mut params = vec![
         ("threadId", text(&thread_id)),
@@ -2971,7 +2829,7 @@ pub async fn chat_codex_app_server(
         session_id: None,
         signal: signal.clone(),
     };
-    let user_message = object(vec![("role", text("user")), ("text", text(user))]);
+    let user_message = jobj! { "role" => "user", "text" => text(user) };
     run_codex_app_server(rt, app, config, system, &[user_message], &[], 1024.0, &cb).await?;
     let content = content.borrow().clone();
     Ok(if content.is_empty() {
@@ -3072,13 +2930,7 @@ pub async fn list_codex_models(
             return Err(signed_out_error());
         }
         let catalog = model_catalog_of(&read_model_entries(&client).await?);
-        Ok(object(vec![
-            (
-                "models",
-                JsonValue::Array(catalog.models.iter().map(text).collect()),
-            ),
-            ("defaultModel", text(catalog.default_model)),
-        ]))
+        Ok(jobj! { "models" => JsonValue::Array(catalog.models.iter().map(text).collect()), "defaultModel" => text(catalog.default_model) })
     })
     .await
 }

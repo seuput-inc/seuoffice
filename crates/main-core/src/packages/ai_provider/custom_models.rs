@@ -7,10 +7,11 @@
 //! simply not running must neither retry nor warn. The user agent is still
 //! set.
 
+use crate::common::JsonExt;
 use jscompat::{JsMap, JsonValue, js_regex, json_parse, trim};
 
 use super::fetch::{AiFetch, Init, KeyedFetchBase, keyed_fetch, with_user_agent};
-use super::jsval::{as_record, object, prop, text};
+use super::jsval::{as_record, prop, text};
 use super::protocols_shared::{CappedReadOptions, endpoint_url, read_capped_response_text};
 use super::task::{Fetcher, JsError, Request, Rt};
 use super::watchdog::create_stream_watchdog;
@@ -24,22 +25,14 @@ const MAX_MODELS: usize = 2000;
 /// `MAX_BODY_BYTES`: past this the endpoint is not what it claims
 const MAX_BODY_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
 
-/// `CodexModelCatalog`: the models and the default one (`''`: no default)
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct CodexModelCatalog {
-    pub models: Vec<String>,
-    pub default_model: String,
+dto! {
+    /// `CodexModelCatalog`: the models and the default one (`''`: no default)
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct CodexModelCatalog { pub models: Vec<String>, pub default_model: String }
 }
 
 impl CodexModelCatalog {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            (
-                "models",
-                JsonValue::Array(self.models.iter().map(|m| text(m.clone())).collect()),
-            ),
-            ("defaultModel", text(self.default_model.clone())),
-        ])
+        jobj! { "models" => JsonValue::Array(self.models.iter().map(|m| text(m.clone())).collect()), "defaultModel" => text(self.default_model.clone()) }
     }
 }
 
@@ -148,13 +141,7 @@ pub async fn list_custom_models_for_ipc(
     input: &JsonValue,
 ) -> CodexModelCatalog {
     // `(input ?? {})`
-    let base_url = match prop(input, "baseUrl") {
-        Some(JsonValue::String(url)) => url.as_str(),
-        _ => "",
-    };
-    let api_key = match prop(input, "apiKey") {
-        Some(JsonValue::String(key)) => Some(key.as_str()),
-        _ => None,
-    };
+    let base_url = input.str_field("baseUrl").unwrap_or("");
+    let api_key = input.str_field("apiKey");
     list_custom_models(rt, fx, base_url, api_key).await
 }

@@ -3,8 +3,8 @@
 
 use std::fs;
 
+use jscompat::JsonValue;
 use jscompat::node_path::host::{basename, is_absolute, resolve};
-use jscompat::{JsObject, JsonValue};
 
 use super::app_settings::Settings;
 
@@ -57,25 +57,14 @@ pub fn without_extra_root(extras: &[String], path: &str) -> Vec<String> {
         .collect()
 }
 
-/// `FolderRoot`
-#[derive(Debug, Clone, PartialEq)]
-pub struct FolderRoot {
-    pub path: String,
-    pub name: String,
-    pub usable: bool,
-    pub readable: bool,
-    pub removable: bool,
+dto! {
+    /// `FolderRoot`
+    #[derive(Debug, Clone, PartialEq)] pub struct FolderRoot { pub path: String, pub name: String, pub usable: bool, pub readable: bool, pub removable: bool }
 }
 
 impl FolderRoot {
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("path", JsonValue::String(self.path.clone()));
-        object.set("name", JsonValue::String(self.name.clone()));
-        object.set("usable", JsonValue::Bool(self.usable));
-        object.set("readable", JsonValue::Bool(self.readable));
-        object.set("removable", JsonValue::Bool(self.removable));
-        JsonValue::Object(object)
+        jobj! { "path" => &self.path, "name" => &self.name, "usable" => self.usable, "readable" => self.readable, "removable" => self.removable }
     }
 }
 

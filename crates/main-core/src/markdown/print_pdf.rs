@@ -23,15 +23,7 @@ pub fn pdf_options(options: &MarkdownPrintOptions) -> Value {
     for side in ["top", "bottom", "left", "right"] {
         margins.insert(side.into(), number(margin));
     }
-    let mut map = Map::new();
-    map.insert("pageSize".into(), Value::from(options.page_size.as_str()));
-    map.insert(
-        "printBackground".into(),
-        Value::Bool(options.print_background),
-    );
-    map.insert("landscape".into(), Value::Bool(options.landscape));
-    map.insert("margins".into(), Value::Object(margins));
-    Value::Object(map)
+    sobj! { "pageSize" => Value::from(options.page_size.as_str()), "printBackground" => options.print_background, "landscape" => options.landscape, "margins" => Value::Object(margins) }
 }
 
 /// `printMarkdownPdf(html, options)` up to its first await; its

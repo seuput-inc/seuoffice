@@ -22,46 +22,11 @@ pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 /// responses beyond this are not JSON these hosts produce
 const MAX_RESPONSE_BYTES: f64 = 1024.0 * 1024.0;
 
-/// `ImageHostConfig`: the keys a kind carries, in the order the TypeScript sets them.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ImageHostConfig {
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bucket: Option<String>,
-    #[serde(rename = "accessKeyId", skip_serializing_if = "Option::is_none")]
-    pub access_key_id: Option<String>,
-    #[serde(rename = "secretAccessKey", skip_serializing_if = "Option::is_none")]
-    pub secret_access_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(rename = "publicBase", skip_serializing_if = "Option::is_none")]
-    pub public_base: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dir: Option<String>,
-    #[serde(rename = "urlPrefix", skip_serializing_if = "Option::is_none")]
-    pub url_prefix: Option<String>,
-}
-
-/// `ImageUploadResult`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ImageUploadResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+dto! {
+    /// `ImageHostConfig`: the keys a kind carries, in the order the TypeScript sets them.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct ImageHostConfig { pub kind: String, #[serde(skip_serializing_if = "Option::is_none")] pub endpoint: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub region: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub bucket: Option<String>, #[serde(rename = "accessKeyId", skip_serializing_if = "Option::is_none")] pub access_key_id: Option<String>, #[serde(rename = "secretAccessKey", skip_serializing_if = "Option::is_none")] pub secret_access_key: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub prefix: Option<String>, #[serde(rename = "publicBase", skip_serializing_if = "Option::is_none")] pub public_base: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub token: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub owner: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub repo: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub branch: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub dir: Option<String>, #[serde(rename = "urlPrefix", skip_serializing_if = "Option::is_none")] pub url_prefix: Option<String> }
+    /// `ImageUploadResult`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct ImageUploadResult { pub ok: bool, #[serde(skip_serializing_if = "Option::is_none")] pub url: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String> }
 }
 
 fn failed(error: impl Into<String>) -> ImageUploadResult {
@@ -241,12 +206,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// the `creds` of `sigV4`
-pub struct SigV4Credentials<'a> {
-    pub access_key_id: &'a str,
-    pub secret_access_key: &'a str,
-    pub region: &'a str,
-    pub service: &'a str,
+dto! {
+    /// the `creds` of `sigV4`
+    pub struct SigV4Credentials<'a> { pub access_key_id: &'a str, pub secret_access_key: &'a str, pub region: &'a str, pub service: &'a str }
 }
 
 fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -403,11 +365,9 @@ pub struct FetchResponse {
     pub text: Option<Result<String, String>>,
 }
 
-/// what the injected `fetch` rejects with
-#[derive(Debug, Clone, PartialEq)]
-pub enum FetchFailure {
-    Error(String),
-    NonError,
+dto! {
+    /// what the injected `fetch` rejects with
+    #[derive(Debug, Clone, PartialEq)] pub enum FetchFailure { Error(String), NonError, }
 }
 
 /// the injected `fetch`

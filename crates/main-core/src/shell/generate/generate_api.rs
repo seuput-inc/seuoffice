@@ -71,21 +71,11 @@ pub fn convert_target(kind: ConvertKind) -> GenerateConvertTarget {
     }
 }
 
-/// `GenerateMode`: `ai` is an editor's AI writing the new document, `convert` is no AI (8.6)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum GenerateMode {
-    #[serde(rename = "ai")]
-    Ai,
-    #[serde(rename = "convert")]
-    Convert,
-}
-
-/// the `kind` of a [`GenerateRequest`]: an AI target or a conversion
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum RequestKind {
-    Ai(AiTargetKind),
-    Convert(ConvertKind),
+dto! {
+    /// `GenerateMode`: `ai` is an editor's AI writing the new document, `convert` is no AI (8.6)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum GenerateMode { #[serde(rename = "ai")] Ai, #[serde(rename = "convert")] Convert, }
+    /// the `kind` of a [`GenerateRequest`]: an AI target or a conversion
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(untagged)] pub enum RequestKind { Ai(AiTargetKind), Convert(ConvertKind), }
 }
 
 /// 8.1: the one shape every entry point builds
@@ -99,54 +89,15 @@ pub struct GenerateRequest {
     pub text: String,
 }
 
-/// Why a conversion did not happen (nothing opens).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum ConvertProblem {
-    #[serde(rename = "unreadable")]
-    Unreadable,
-    #[serde(rename = "redaction")]
-    Redaction,
-    #[serde(rename = "too-many-slides")]
-    TooManySlides,
-    #[serde(rename = "failed")]
-    Failed,
-}
-
-/// why a file was left out of the materials
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum MaterialProblem {
-    #[serde(rename = "missing")]
-    Missing,
-    #[serde(rename = "unsupported")]
-    Unsupported,
-    #[serde(rename = "too-large")]
-    TooLarge,
-    #[serde(rename = "unreadable")]
-    Unreadable,
-    #[serde(rename = "untitled")]
-    Untitled,
-}
-
-/// `MaterialView.state`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum MaterialState {
-    #[serde(rename = "ready")]
-    Ready,
-    #[serde(rename = "unsaved")]
-    Unsaved,
-    #[serde(rename = "excluded")]
-    Excluded,
-    #[serde(rename = "checking")]
-    Checking,
-}
-
-/// how the window helps with an unsaved or untitled row
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum SaveAction {
-    #[serde(rename = "save")]
-    Save,
-    #[serde(rename = "show")]
-    Show,
+dto! {
+    /// Why a conversion did not happen (nothing opens).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum ConvertProblem { #[serde(rename = "unreadable")] Unreadable, #[serde(rename = "redaction")] Redaction, #[serde(rename = "too-many-slides")] TooManySlides, #[serde(rename = "failed")] Failed, }
+    /// why a file was left out of the materials
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum MaterialProblem { #[serde(rename = "missing")] Missing, #[serde(rename = "unsupported")] Unsupported, #[serde(rename = "too-large")] TooLarge, #[serde(rename = "unreadable")] Unreadable, #[serde(rename = "untitled")] Untitled, }
+    /// `MaterialView.state`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum MaterialState { #[serde(rename = "ready")] Ready, #[serde(rename = "unsaved")] Unsaved, #[serde(rename = "excluded")] Excluded, #[serde(rename = "checking")] Checking, }
+    /// how the window helps with an unsaved or untitled row
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum SaveAction { #[serde(rename = "save")] Save, #[serde(rename = "show")] Show, }
 }
 
 /// one row of the window's material list
@@ -168,23 +119,11 @@ pub struct MaterialView {
     pub save_action: Option<SaveAction>,
 }
 
-/// 8.7: neither blocks "make"
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Notices {
-    pub usage: bool,
-    #[serde(rename = "longMaterial")]
-    pub long_material: bool,
-}
-
-/// `GenerateWindowState.failure`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum Failed {
-    #[serde(rename = "make")]
-    Make,
-    #[serde(rename = "save")]
-    Save,
-    #[serde(rename = "convert")]
-    Convert,
+dto! {
+    /// 8.7: neither blocks "make"
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub struct Notices { pub usage: bool, #[serde(rename = "longMaterial")] pub long_material: bool }
+    /// `GenerateWindowState.failure`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum Failed { #[serde(rename = "make")] Make, #[serde(rename = "save")] Save, #[serde(rename = "convert")] Convert, }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

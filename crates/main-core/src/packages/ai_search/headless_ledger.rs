@@ -13,21 +13,9 @@ const WINDOW_MS: f64 = 3_600_000.0;
 const LOCK: &str = "headless-subscription.lock";
 const LEDGER: &str = "headless-subscription-ledger.json";
 
-#[derive(Debug)]
-pub enum AcquireError {
-    Cancelled,
-    Timeout,
-    Io(String),
-}
-
-pub struct Options {
-    pub window_ms: f64,
-    pub now: Arc<dyn Fn() -> f64 + Send + Sync>,
-    pub is_process_alive: Arc<dyn Fn(u32) -> bool + Send + Sync>,
-    pub stale: Duration,
-    pub heartbeat: Duration,
-    pub poll: Duration,
-    pub queue_timeout: Duration,
+dto! {
+    #[derive(Debug)] pub enum AcquireError { Cancelled, Timeout, Io(String), }
+    pub struct Options { pub window_ms: f64, pub now: Arc<dyn Fn() -> f64 + Send + Sync>, pub is_process_alive: Arc<dyn Fn(u32) -> bool + Send + Sync>, pub stale: Duration, pub heartbeat: Duration, pub poll: Duration, pub queue_timeout: Duration }
 }
 
 impl Default for Options {
@@ -117,12 +105,7 @@ pub fn usage(dir: &Path) -> usize {
     runs(dir, now(), WINDOW_MS).len()
 }
 
-pub struct Turn {
-    path: PathBuf,
-    content: String,
-    stop: Option<mpsc::Sender<()>>,
-    heartbeat: Option<std::thread::JoinHandle<()>>,
-}
+dto! { pub struct Turn { path: PathBuf, content: String, stop: Option<mpsc::Sender<()>>, heartbeat: Option<std::thread::JoinHandle<()>> } }
 impl Drop for Turn {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {

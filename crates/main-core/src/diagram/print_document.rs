@@ -136,10 +136,9 @@ pub fn is_print_cancel(failure_reason: Option<&JsonValue>) -> bool {
     matches!(failure_reason, Some(JsonValue::String(reason)) if js_regex!(r"cancel", "i").test(reason))
 }
 
-/// Documents waiting to be shown once, by token.
-#[derive(Debug, Default)]
-pub struct PrintDocuments {
-    documents: HashMap<String, String>,
+dto! {
+    /// Documents waiting to be shown once, by token.
+    #[derive(Debug, Default)] pub struct PrintDocuments { documents: HashMap<String, String> }
 }
 
 impl PrintDocuments {

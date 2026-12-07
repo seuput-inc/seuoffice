@@ -59,10 +59,9 @@ fn is_vsdx(file_path: &str) -> bool {
     js_regex!(r"\.vsdx$", "i").test(file_path)
 }
 
-/// The `.vsdx` files being checked now, by path.
-#[derive(Debug, Default)]
-pub struct DiagramOpenGate {
-    checking: HashSet<String>,
+dto! {
+    /// The `.vsdx` files being checked now, by path.
+    #[derive(Debug, Default)] pub struct DiagramOpenGate { checking: HashSet<String> }
 }
 
 impl DiagramOpenGate {

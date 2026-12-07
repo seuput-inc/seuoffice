@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use super::fetch::{AiFetch, AiFetchWatch, Init, KeyedFetchBase, call_base, keyed_fetch};
 use super::free_connect::{FreeConnectPage, base64url, free_connect_page_html};
-use super::jsval::{Obj, as_record, as_str, object, prop, text};
+use super::jsval::{Obj, as_record, as_str, prop, text};
 use super::subscription_contract::subscription_login_error_code_test;
 use super::task::{HttpRequest, JsError, Request, RequestBody, Response, Rt, Settle, Signal};
 
@@ -67,27 +67,9 @@ const REQUEST_TIMEOUT_MS: f64 = 20_000.0;
 /// an ID token is accepted this long past its expiry, for a PC clock that runs a little behind
 const CLOCK_SKEW_SECONDS: f64 = 300.0;
 
+str_enum!(
 /// `ChatGptSignInFailure`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatGptSignInFailure {
-    Cancelled,
-    Timeout,
-    Denied,
-    NoPlan,
-    Network,
-}
-
-impl ChatGptSignInFailure {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ChatGptSignInFailure::Cancelled => "cancelled",
-            ChatGptSignInFailure::Timeout => "timeout",
-            ChatGptSignInFailure::Denied => "denied",
-            ChatGptSignInFailure::NoPlan => "no-plan",
-            ChatGptSignInFailure::Network => "network",
-        }
-    }
-}
+    pub enum ChatGptSignInFailure (as_str) { Cancelled => "cancelled", Timeout => "timeout", Denied => "denied", NoPlan => "no-plan", Network => "network" });
 
 /// `ChatGptSignInFailed`: why, the step it failed at (one of
 /// `AI_SUBSCRIPTION_LOGIN_FAILURE_STEPS`), and the token endpoint's answer
@@ -115,14 +97,7 @@ impl ChatGptSignInFailed {
     /// `{ ok: false, reason, step?, httpStatus?, oauthError? }`
     pub fn to_json(&self) -> JsonValue {
         let mut out = Obj::new();
-        out.set("ok", JsonValue::Bool(false));
-        out.set("reason", text(self.reason.as_str()));
-        if let Some(step) = self.step {
-            out.set("step", text(step));
-        }
-        if let Some(status) = self.http_status {
-            out.set("httpStatus", JsonValue::Number(status));
-        }
+        jset!(out, "ok" => false, "reason" => text(self.reason.as_str()), ?"step" => self.step, ?"httpStatus" => self.http_status);
         if let Some(error) = &self.oauth_error {
             out.set("oauthError", text(error.clone()));
         }
@@ -147,17 +122,7 @@ pub struct ChatGptTokenSet {
 impl ChatGptTokenSet {
     /// the object `tokenSetOf` builds: `idToken` after `scopeMissing`
     pub fn to_json(&self) -> JsonValue {
-        let mut out = Obj::new();
-        out.set("accessToken", text(self.access_token.clone()));
-        out.set("refreshToken", text(self.refresh_token.clone()));
-        out.set("expiresAt", JsonValue::Number(self.expires_at));
-        out.set(
-            "scopes",
-            JsonValue::Array(self.scopes.iter().map(|s| text(s.clone())).collect()),
-        );
-        if self.scope_missing {
-            out.set("scopeMissing", JsonValue::Bool(true));
-        }
+        let mut out = jobj! { #obj "accessToken" => text(self.access_token.clone()), "refreshToken" => text(self.refresh_token.clone()), "expiresAt" => self.expires_at, "scopes" => JsonValue::Array(self.scopes.iter().map(|s| text(s.clone())).collect()), if self.scope_missing => "scopeMissing" => true };
         if let Some(id_token) = &self.id_token {
             out.set("idToken", text(id_token.clone()));
         }
@@ -275,15 +240,9 @@ fn js_truthy(value: &JsonValue) -> bool {
     }
 }
 
-/// `ChatGptCallback`
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChatGptCallback {
-    Ok {
-        code: String,
-        client_id: String,
-        port: f64,
-    },
-    Failed(ChatGptSignInFailed),
+dto! {
+    /// `ChatGptCallback`
+    #[derive(Debug, Clone, PartialEq)] pub enum ChatGptCallback { Ok { code: String, client_id: String, port: f64, }, Failed(ChatGptSignInFailed), }
 }
 
 impl ChatGptCallback {
@@ -293,22 +252,17 @@ impl ChatGptCallback {
                 code,
                 client_id,
                 port,
-            } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("code", text(code.clone())),
-                ("clientId", text(client_id.clone())),
-                ("port", JsonValue::Number(*port)),
-            ]),
+            } => {
+                jobj! { "ok" => true, "code" => text(code.clone()), "clientId" => text(client_id.clone()), "port" => *port }
+            }
             ChatGptCallback::Failed(failed) => failed.to_json(),
         }
     }
 }
 
-/// what the browser shows after the sign-in, by outcome
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChatGptPages {
-    pub done: FreeConnectPage,
-    pub failed: FreeConnectPage,
+dto! {
+    /// what the browser shows after the sign-in, by outcome
+    #[derive(Debug, Clone, PartialEq)] pub struct ChatGptPages { pub done: FreeConnectPage, pub failed: FreeConnectPage }
 }
 
 /// `ChatGptCallbackOptions`. `openBrowser` is [`OPEN_BROWSER_CALL`].
@@ -554,20 +508,15 @@ pub struct ChatGptCodeRequest {
     pub callback_path: Option<String>,
 }
 
-/// `{ ok: true; tokens } | ChatGptSignInFailed`
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChatGptExchange {
-    Ok(ChatGptTokenSet),
-    Failed(ChatGptSignInFailed),
+dto! {
+    /// `{ ok: true; tokens } | ChatGptSignInFailed`
+    #[derive(Debug, Clone, PartialEq)] pub enum ChatGptExchange { Ok(ChatGptTokenSet), Failed(ChatGptSignInFailed), }
 }
 
 impl ChatGptExchange {
     pub fn to_json(&self) -> JsonValue {
         match self {
-            ChatGptExchange::Ok(tokens) => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("tokens", tokens.to_json()),
-            ]),
+            ChatGptExchange::Ok(tokens) => jobj! { "ok" => true, "tokens" => tokens.to_json() },
             ChatGptExchange::Failed(failed) => failed.to_json(),
         }
     }
@@ -682,31 +631,21 @@ const UNUSABLE_GRANT_ERRORS: [&str; 6] = [
     "refresh_token_reused",
 ];
 
-/// `ChatGptRefreshResult`: ok: new tokens (store them all at once, the
-/// refresh token included); signed-out: the session is gone and the user must
-/// sign in again; failed: a passing failure: keep the tokens and try later.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChatGptRefreshResult {
-    Ok(ChatGptTokenSet),
-    SignedOut,
-    Failed,
+plain_enum! {
+    /// `ChatGptRefreshResult`: ok: new tokens (store them all at once, the
+    /// refresh token included); signed-out: the session is gone and the user must
+    /// sign in again; failed: a passing failure: keep the tokens and try later.
+    #[derive(Debug, Clone, PartialEq)] pub enum ChatGptRefreshResult { Ok(ChatGptTokenSet), SignedOut, Failed, }
 }
 
 impl ChatGptRefreshResult {
     pub fn to_json(&self) -> JsonValue {
         match self {
-            ChatGptRefreshResult::Ok(tokens) => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("tokens", tokens.to_json()),
-            ]),
-            ChatGptRefreshResult::SignedOut => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("reason", text("signed-out")),
-            ]),
-            ChatGptRefreshResult::Failed => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("reason", text("failed")),
-            ]),
+            ChatGptRefreshResult::Ok(tokens) => {
+                jobj! { "ok" => true, "tokens" => tokens.to_json() }
+            }
+            ChatGptRefreshResult::SignedOut => jobj! { "ok" => false, "reason" => "signed-out" },
+            ChatGptRefreshResult::Failed => jobj! { "ok" => false, "reason" => "failed" },
         }
     }
 }
@@ -894,11 +833,9 @@ fn decode_segment(segment: &str) -> Result<JsonValue, JsError> {
         .map_err(|e| JsError::new("SyntaxError", e.message()))
 }
 
-/// the `expected` of `verifyChatGptIdToken`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChatGptExpectedToken {
-    pub client_id: String,
-    pub nonce: Option<String>,
+dto! {
+    /// the `expected` of `verifyChatGptIdToken`
+    #[derive(Debug, Clone, PartialEq)] pub struct ChatGptExpectedToken { pub client_id: String, pub nonce: Option<String> }
 }
 
 fn verify_id_token(

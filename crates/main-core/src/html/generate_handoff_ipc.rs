@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::packages::electron_utils::generate_handoff::{GenerateHandoffTarget, HandoffStore};
 
@@ -26,10 +26,9 @@ pub const HTML_HANDOFF_TAKE: &str = "html:handoff-take";
 /// handed-over material attached
 pub const HTML_HANDOFF_RUN_STARTED: &str = "html:handoff-run-started";
 
-/// `HandoffEvent`: `{ sender: { id } }`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HandoffEvent {
-    pub sender_id: f64,
+dto! {
+    /// `HandoffEvent`: `{ sender: { id } }`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct HandoffEvent { pub sender_id: f64 }
 }
 
 /// What a handler answers: a value, or the message of what it throws.
@@ -67,25 +66,7 @@ pub fn register_html_handoff_ipc(
             let Some(handoff) = handoff else {
                 return Ok(Value::Null);
             };
-            let mut out = Map::new();
-            out.insert("id".into(), Value::String(handoff.id));
-            out.insert("text".into(), Value::String(handoff.text));
-            out.insert(
-                "materials".into(),
-                Value::Array(
-                    handoff
-                        .materials
-                        .into_iter()
-                        .map(|material| {
-                            let mut item = Map::new();
-                            item.insert("path".into(), Value::String(material.path));
-                            item.insert("name".into(), Value::String(material.name));
-                            Value::Object(item)
-                        })
-                        .collect(),
-                ),
-            );
-            Ok(Value::Object(out))
+            Ok(sobj! { "id" => handoff.id, "text" => handoff.text, "materials" => Value::Array( handoff .materials .into_iter() .map(|material| { sobj! { "path" => material.path, "name" => material.name } }) .collect(), ) })
         }),
     );
 

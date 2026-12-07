@@ -9,7 +9,7 @@
 //!
 //! Engine-waiting: the search backends ([`SearchBackend`]).
 
-use crate::packages::ai_provider::jsval::{object, string_list, text, thrown_to_string, value_key};
+use crate::packages::ai_provider::jsval::{string_list, text, thrown_to_string, value_key};
 use crate::packages::ai_search::search_tools::{SearchBackend, image_search_tool, web_search_tool};
 use jscompat::{JsTypeError, JsonValue};
 
@@ -25,10 +25,9 @@ pub trait HtmlAiSearchHost: SearchBackend {
     fn settings_file(&mut self) -> Option<String>;
 }
 
-/// `let searchIpcRegistered = false`
-#[derive(Debug, Default)]
-pub struct HtmlAiSearchIpc {
-    registered: bool,
+dto! {
+    /// `let searchIpcRegistered = false`
+    #[derive(Debug, Default)] pub struct HtmlAiSearchIpc { registered: bool }
 }
 
 /// `typeof maxResults === 'number' ? maxResults : fallback`
@@ -73,11 +72,9 @@ pub fn web_search(
         env,
     ) {
         Ok(answer) => Ok(answer),
-        Err(thrown) => Ok(object(vec![
-            ("results", string_list(&[])),
-            ("method", text("error")),
-            ("error", text(thrown_to_string(&thrown)?)),
-        ])),
+        Err(thrown) => Ok(
+            jobj! { "results" => string_list(&[]), "method" => "error", "error" => text(thrown_to_string(&thrown)?) },
+        ),
     }
 }
 
@@ -98,10 +95,8 @@ pub fn image_search(
         env,
     ) {
         Ok(answer) => Ok(answer),
-        Err(thrown) => Ok(object(vec![
-            ("images", string_list(&[])),
-            ("method", text("error")),
-            ("error", text(thrown_to_string(&thrown)?)),
-        ])),
+        Err(thrown) => Ok(
+            jobj! { "images" => string_list(&[]), "method" => "error", "error" => text(thrown_to_string(&thrown)?) },
+        ),
     }
 }

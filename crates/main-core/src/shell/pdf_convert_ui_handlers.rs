@@ -33,11 +33,9 @@ pub enum ReleaseStep {
     Done(Result<bool, String>),
 }
 
-/// `releaseTarget` while its tab is being closed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReleaseRun {
-    view_id: f64,
-    path: String,
+dto! {
+    /// `releaseTarget` while its tab is being closed.
+    #[derive(Debug, Clone, PartialEq)] pub struct ReleaseRun { view_id: f64, path: String }
 }
 
 /// `PdfConvertUiDeps`
@@ -59,9 +57,9 @@ fn is_revealable(path: &str) -> bool {
     js_regex!(r"\.(md|epub|png|pdf)$", "i").test(path)
 }
 
-/// The object `createPdfConvertUiHandlers(deps)` returns.
-pub struct PdfConvertUiHandlers<D: PdfConvertUiDeps> {
-    deps: D,
+dto! {
+    /// The object `createPdfConvertUiHandlers(deps)` returns.
+    pub struct PdfConvertUiHandlers<D: PdfConvertUiDeps> { deps: D }
 }
 
 /// `createPdfConvertUiHandlers(deps)`

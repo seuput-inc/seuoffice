@@ -1,12 +1,9 @@
 //! `packages/google-drive/src/oauth.ts`: the page the browser shows once the
 //! Google sign-in is back on this PC. Only the pure part is here: the HTML.
 
-/// `SignInPage`: the page the browser shows once it is back on this PC.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignInPage {
-    pub lang: String,
-    pub title: String,
-    pub body: String,
+dto! {
+    /// `SignInPage`: the page the browser shows once it is back on this PC.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct SignInPage { pub lang: String, pub title: String, pub body: String }
 }
 
 /// `escapeHtml(text)`: each of `& < > " '` as its decimal character
@@ -84,35 +81,14 @@ pub fn clock_now(rt: &Rt, now: Option<&Clock>) -> f64 {
     }
 }
 
-/// `GoogleClient`: the OAuth client the app was built with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoogleClient {
-    pub client_id: String,
-    pub client_secret: String,
+dto! {
+    /// `GoogleClient`: the OAuth client the app was built with.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct GoogleClient { pub client_id: String, pub client_secret: String }
 }
 
+str_enum!(
 /// `GoogleSignInFailure`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GoogleSignInFailure {
-    Cancelled,
-    Timeout,
-    Denied,
-    Scope,
-    Network,
-}
-
-impl GoogleSignInFailure {
-    /// the reason as the TypeScript spells it
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GoogleSignInFailure::Cancelled => "cancelled",
-            GoogleSignInFailure::Timeout => "timeout",
-            GoogleSignInFailure::Denied => "denied",
-            GoogleSignInFailure::Scope => "scope",
-            GoogleSignInFailure::Network => "network",
-        }
-    }
-}
+    pub enum GoogleSignInFailure (as_str) { Cancelled => "cancelled", Timeout => "timeout", Denied => "denied", Scope => "scope", Network => "network" });
 
 /// `GoogleTokens`
 #[derive(Debug, Clone, PartialEq)]
@@ -126,42 +102,24 @@ pub struct GoogleTokens {
 /// `GoogleSignInResult`
 pub type GoogleSignInResult = Result<GoogleTokens, GoogleSignInFailure>;
 
-/// `PickRequest`: Google's file picker on the consent page; `multiple` lets
-/// the person choose more than one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PickRequest {
-    pub multiple: bool,
-}
-
-/// A sign-in that showed the picker: the tokens and the ids of the chosen
-/// files (`GooglePickResult`'s `ok` side).
-#[derive(Debug, Clone, PartialEq)]
-pub struct GooglePicked {
-    pub tokens: GoogleTokens,
-    pub picked: Vec<String>,
+dto! {
+    /// `PickRequest`: Google's file picker on the consent page; `multiple` lets
+    /// the person choose more than one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct PickRequest { pub multiple: bool }
+    /// A sign-in that showed the picker: the tokens and the ids of the chosen
+    /// files (`GooglePickResult`'s `ok` side).
+    #[derive(Debug, Clone, PartialEq)] pub struct GooglePicked { pub tokens: GoogleTokens, pub picked: Vec<String> }
 }
 
 /// `GooglePickResult`
 pub type GooglePickResult = Result<GooglePicked, GoogleSignInFailure>;
 
-/// `GoogleSignInOptions['pages']`: what the browser shows after the sign-in,
-/// by outcome.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignInPages {
-    pub done: SignInPage,
-    pub failed: SignInPage,
-}
-
-/// `GoogleSignInOptions`; `openBrowser` is `Rt::call("openBrowser", [url])`.
-#[derive(Clone)]
-pub struct GoogleSignInOptions {
-    pub client: GoogleClient,
-    pub pages: SignInPages,
-    pub signal: Option<Signal>,
-    pub fetch: Option<Fetcher>,
-    pub timeout_ms: Option<f64>,
-    pub now: Option<Clock>,
-    pub pick: Option<PickRequest>,
+dto! {
+    /// `GoogleSignInOptions['pages']`: what the browser shows after the sign-in,
+    /// by outcome.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct SignInPages { pub done: SignInPage, pub failed: SignInPage }
+    /// `GoogleSignInOptions`; `openBrowser` is `Rt::call("openBrowser", [url])`.
+    #[derive(Clone)] pub struct GoogleSignInOptions { pub client: GoogleClient, pub pages: SignInPages, pub signal: Option<Signal>, pub fetch: Option<Fetcher>, pub timeout_ms: Option<f64>, pub now: Option<Clock>, pub pick: Option<PickRequest> }
 }
 
 /// `base64url(bytes)`
@@ -281,15 +239,9 @@ fn same_text(a: &str, b: &str) -> bool {
             == 0
 }
 
-/// The result of `waitForCode`.
-#[derive(Debug, Clone, PartialEq)]
-enum CodeOutcome {
-    Code {
-        code: String,
-        port: f64,
-        picked: Vec<String>,
-    },
-    Failed(GoogleSignInFailure),
+dto! {
+    /// The result of `waitForCode`.
+    #[derive(Debug, Clone, PartialEq)] enum CodeOutcome { Code { code: String, port: f64, picked: Vec<String>, }, Failed(GoogleSignInFailure), }
 }
 
 /// `url.searchParams.get(name)`
@@ -299,16 +251,10 @@ fn query_get(url: &url::Url, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-/// The handler of the loopback server (`handle` of `waitForCode`): it answers
-/// one `/callback` request whose `state` matches.
-struct Callback {
-    rt: Rt,
-    pages: SignInPages,
-    pick: bool,
-    state: String,
-    port: Rc<Cell<f64>>,
-    answered: Rc<Cell<bool>>,
-    settle: Settle<CodeOutcome>,
+dto! {
+    /// The handler of the loopback server (`handle` of `waitForCode`): it answers
+    /// one `/callback` request whose `state` matches.
+    struct Callback { rt: Rt, pages: SignInPages, pick: bool, state: String, port: Rc<Cell<f64>>, answered: Rc<Cell<bool>>, settle: Settle<CodeOutcome> }
 }
 
 impl Callback {
@@ -472,11 +418,9 @@ async fn wait_for_code(
     outcome
 }
 
-/// `tokensFrom(body, now)`
-struct AnswerTokens {
-    access_token: String,
-    expires_at: f64,
-    refresh_token: Option<String>,
+dto! {
+    /// `tokensFrom(body, now)`
+    struct AnswerTokens { access_token: String, expires_at: f64, refresh_token: Option<String> }
 }
 
 fn tokens_from(body: &JsonValue, now: f64) -> Result<Option<AnswerTokens>, JsError> {
@@ -576,30 +520,16 @@ pub async fn exchange_google_code(
     }
 }
 
+str_enum!(
 /// `RefreshResult`'s failure: `Revoked`: Google no longer honours the
 /// refresh token (the user removed the app's access, changed the password,
 /// or a test-mode token aged out); the connection is over. `Network`: try
 /// again later; the token may still be good.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefreshFailure {
-    Revoked,
-    Network,
-}
+    pub enum RefreshFailure (as_str) { Revoked => "revoked", Network => "network" });
 
-impl RefreshFailure {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RefreshFailure::Revoked => "revoked",
-            RefreshFailure::Network => "network",
-        }
-    }
-}
-
-/// `RefreshResult`'s `ok` side.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Refreshed {
-    pub access_token: String,
-    pub expires_at: f64,
+dto! {
+    /// `RefreshResult`'s `ok` side.
+    #[derive(Debug, Clone, PartialEq)] pub struct Refreshed { pub access_token: String, pub expires_at: f64 }
 }
 
 /// `RefreshResult`

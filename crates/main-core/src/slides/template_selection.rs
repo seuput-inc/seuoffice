@@ -8,21 +8,9 @@ pub const TEMPLATE_KEY_MAX_CHARS: usize = 128;
 /// Total length of the added requests; beyond it the oldest are dropped (tunable default)
 pub const TEMPLATE_ADJUSTMENTS_MAX_CHARS: usize = 600;
 
+str_enum!(
 /// `TemplateSelectionKind`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemplateSelectionKind {
-    Builtin,
-    Saved,
-}
-
-impl TemplateSelectionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Saved => "saved",
-        }
-    }
-}
+    pub enum TemplateSelectionKind (as_str) { Builtin => "builtin", Saved => "saved" });
 
 /// `TemplateSelection`
 #[derive(Debug, Clone, PartialEq)]

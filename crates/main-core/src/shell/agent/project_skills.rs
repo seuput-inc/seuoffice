@@ -20,15 +20,9 @@ use super::agent_api::{AgentProjectSkillView, AgentProjectSkillsView};
 use crate::node_fs::{NodeError, namespaced};
 use crate::shell::app_settings::{read_app_settings, write_app_setting};
 
-/// `ProjectSkillLike`: a project skill as the skills service lists it
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectSkillLike {
-    pub id: String,
-    pub name: String,
-    pub title: String,
-    pub description: String,
-    pub dir: String,
-    pub source: String,
+dto! {
+    /// `ProjectSkillLike`: a project skill as the skills service lists it
+    #[derive(Debug, Clone, PartialEq)] pub struct ProjectSkillLike { pub id: String, pub name: String, pub title: String, pub description: String, pub dir: String, pub source: String }
 }
 
 pub const PROJECT_SKILLS_KEY: &str = "agentProjectSkills";

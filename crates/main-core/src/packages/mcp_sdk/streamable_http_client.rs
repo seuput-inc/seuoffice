@@ -39,26 +39,12 @@ pub fn streamable_http_error(code: f64, message: &str) -> ClientError {
     }
 }
 
-/// An event of an SSE stream as `eventsource-parser` gives it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SseEvent {
-    pub id: Option<String>,
-    pub event: Option<String>,
-    pub data: String,
-}
-
-/// `createParser({ onEvent, onRetry })` of `eventsource-parser` 3.1.1: feed
-/// it text, take the events and `retry` values it found.
-#[derive(Debug)]
-pub struct EventParser {
-    pending: Vec<String>,
-    first_chunk: bool,
-    id: Option<String>,
-    data: String,
-    data_lines: usize,
-    event_type: Option<String>,
-    events: Vec<SseEvent>,
-    retries: Vec<f64>,
+dto! {
+    /// An event of an SSE stream as `eventsource-parser` gives it.
+    #[derive(Debug, Clone, PartialEq)] pub struct SseEvent { pub id: Option<String>, pub event: Option<String>, pub data: String }
+    /// `createParser({ onEvent, onRetry })` of `eventsource-parser` 3.1.1: feed
+    /// it text, take the events and `retry` values it found.
+    #[derive(Debug)] pub struct EventParser { pending: Vec<String>, first_chunk: bool, id: Option<String>, data: String, data_lines: usize, event_type: Option<String>, events: Vec<SseEvent>, retries: Vec<f64> }
 }
 
 impl Default for EventParser {
@@ -251,11 +237,11 @@ impl EventParser {
     }
 }
 
-/// `TextDecoderStream` / `new TextDecoder().decode(chunk, { stream })`: UTF-8,
-/// a byte order mark at the start dropped, a sequence cut between chunks
-/// finished by the next one
-pub struct Utf8Stream {
-    decoder: encoding_rs::Decoder,
+dto! {
+    /// `TextDecoderStream` / `new TextDecoder().decode(chunk, { stream })`: UTF-8,
+    /// a byte order mark at the start dropped, a sequence cut between chunks
+    /// finished by the next one
+    pub struct Utf8Stream { decoder: encoding_rs::Decoder }
 }
 
 impl Default for Utf8Stream {
@@ -287,11 +273,9 @@ impl Utf8Stream {
     }
 }
 
-/// what `_handleSseStream` and `_startOrAuthSse` carry from one stream to its reconnection
-#[derive(Debug, Clone, Default, PartialEq)]
-struct SseOptions {
-    resumption_token: Option<String>,
-    replay_message_id: Option<JsonValue>,
+dto! {
+    /// what `_handleSseStream` and `_startOrAuthSse` carry from one stream to its reconnection
+    #[derive(Debug, Clone, Default, PartialEq)] struct SseOptions { resumption_token: Option<String>, replay_message_id: Option<JsonValue> }
 }
 
 struct Stream {
@@ -307,11 +291,7 @@ struct Stream {
     over: bool,
 }
 
-struct Reconnection {
-    timer: u64,
-    options: SseOptions,
-    attempt: u32,
-}
+dto! { struct Reconnection { timer: u64, options: SseOptions, attempt: u32 } }
 
 const INITIAL_RECONNECTION_DELAY: f64 = 1000.0;
 const MAX_RECONNECTION_DELAY: f64 = 30000.0;

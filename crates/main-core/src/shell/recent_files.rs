@@ -39,11 +39,9 @@ fn is_present(missing: &bool) -> bool {
     !*missing
 }
 
-/// `{ mtimeMs, size }` of a Node `Stats`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StatInfo {
-    pub mtime_ms: f64,
-    pub size: u64,
+dto! {
+    /// `{ mtimeMs, size }` of a Node `Stats`.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct StatInfo { pub mtime_ms: f64, pub size: u64 }
 }
 
 impl StatInfo {
@@ -124,13 +122,9 @@ pub fn cap_stat_paths(paths: &[String]) -> Vec<String> {
     paths.iter().take(STAT_PATHS_MAX).cloned().collect()
 }
 
-/// What `normalizeRecentQuery` answers: `{ offset, limit, ext }`, `ext` left out when undefined.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RecentQueryNormal {
-    pub offset: f64,
-    pub limit: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ext: Option<String>,
+dto! {
+    /// What `normalizeRecentQuery` answers: `{ offset, limit, ext }`, `ext` left out when undefined.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct RecentQueryNormal { pub offset: f64, pub limit: f64, #[serde(skip_serializing_if = "Option::is_none")] pub ext: Option<String> }
 }
 
 /// `Number(query.field)` for `query = raw ?? {}`: a field of what is not an
@@ -236,13 +230,9 @@ pub fn matches_ext_family(entry_ext: &str, filter_ext: &str) -> Result<bool, JsT
     )
 }
 
-/// `RecentPage`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RecentPage {
-    pub entries: Vec<RecentEntry>,
-    pub total: usize,
-    #[serde(rename = "totalAll")]
-    pub total_all: usize,
+dto! {
+    /// `RecentPage`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct RecentPage { pub entries: Vec<RecentEntry>, pub total: usize, #[serde(rename = "totalAll")] pub total_all: usize }
 }
 
 /// Page over the recents paths, preserving the source's newest-first order (unavailable paths stay, flagged missing).

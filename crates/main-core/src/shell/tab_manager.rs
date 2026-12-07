@@ -65,71 +65,15 @@ pub fn is_settled_rect(rect: &Rect) -> bool {
         && rect.height > 0.0
 }
 
+str_enum!(
 /// `TabKind`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TabKind {
-    Home,
-    Docs,
-    Sheets,
-    Slides,
-    Pdf,
-    Markdown,
-    Html,
-    Mindmap,
-    Hwp,
-    Epub,
-    Diagram,
-    Help,
-}
-
-impl TabKind {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TabKind::Home => "home",
-            TabKind::Docs => "docs",
-            TabKind::Sheets => "sheets",
-            TabKind::Slides => "slides",
-            TabKind::Pdf => "pdf",
-            TabKind::Markdown => "markdown",
-            TabKind::Html => "html",
-            TabKind::Mindmap => "mindmap",
-            TabKind::Hwp => "hwp",
-            TabKind::Epub => "epub",
-            TabKind::Diagram => "diagram",
-            TabKind::Help => "help",
-        }
-    }
-
-    /// the kind a string names, `None` for anything else
-    pub fn parse(text: &str) -> Option<TabKind> {
-        Some(match text {
-            "home" => TabKind::Home,
-            "docs" => TabKind::Docs,
-            "sheets" => TabKind::Sheets,
-            "slides" => TabKind::Slides,
-            "pdf" => TabKind::Pdf,
-            "markdown" => TabKind::Markdown,
-            "html" => TabKind::Html,
-            "mindmap" => TabKind::Mindmap,
-            "hwp" => TabKind::Hwp,
-            "epub" => TabKind::Epub,
-            "diagram" => TabKind::Diagram,
-            "help" => TabKind::Help,
-            _ => return None,
-        })
-    }
-}
+    pub enum TabKind (both) { Home => "home", Docs => "docs", Sheets => "sheets", Slides => "slides", Pdf => "pdf", Markdown => "markdown", Html => "html", Mindmap => "mindmap", Hwp => "hwp", Epub => "epub", Diagram => "diagram", Help => "help" });
 
 /// The `Error` the TypeScript throws, by its message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabError(pub String);
 
-impl From<RendererUrlError> for TabError {
-    fn from(error: RendererUrlError) -> TabError {
-        TabError(error.0)
-    }
-}
+impl_from_err!(RendererUrlError => TabError : |error| TabError(error.0));
 
 pub type TabResult<T> = Result<T, TabError>;
 
@@ -138,34 +82,21 @@ pub type ViewCreationCleanup<R> =
 pub type ViewClosureWatch<R> =
     std::sync::Arc<dyn Fn(Box<dyn FnOnce(R) + Send>) -> Result<(), String> + Send + Sync>;
 
-pub enum ViewCreationCleanupState<R> {
-    Complete,
-    Acknowledged(R),
-    Pending(ViewCreationCleanup<R>),
-}
-
-pub struct ViewCreationFailure<R> {
-    pub error: TabError,
-    pub cleanup: ViewCreationCleanupState<R>,
-}
-
-pub struct ViewCreationReady<V, R, B> {
-    pub view: V,
-    pub cleanup: ViewCreationCleanup<R>,
-    pub closure: ViewClosureWatch<R>,
-    pub reservation: B,
+dto! {
+    pub enum ViewCreationCleanupState<R> { Complete, Acknowledged(R), Pending(ViewCreationCleanup<R>), }
+    pub struct ViewCreationFailure<R> { pub error: TabError, pub cleanup: ViewCreationCleanupState<R> }
+    pub struct ViewCreationReady<V, R, B> { pub view: V, pub cleanup: ViewCreationCleanup<R>, pub closure: ViewClosureWatch<R>, pub reservation: B }
 }
 
 pub type ViewCreationResult<V, R, B> = Result<ViewCreationReady<V, R, B>, ViewCreationFailure<R>>;
 
 type ExistingHelp<V> = (String, Option<V>, Option<String>);
 
-/// The manual's open, reserved before its view exists. The URL is resolved after the view is
-/// made (`PendingHelpOpen::resolve`), as `openHelpTab` makes the view first and only then asks
-/// `helpViewUrl`, which throws for an invalid dev URL.
-pub struct PendingHelpOpen {
-    topic: Option<String>,
-    dev_url: Option<String>,
+dto! {
+    /// The manual's open, reserved before its view exists. The URL is resolved after the view is
+    /// made (`PendingHelpOpen::resolve`), as `openHelpTab` makes the view first and only then asks
+    /// `helpViewUrl`, which throws for an invalid dev URL.
+    pub struct PendingHelpOpen { topic: Option<String>, dev_url: Option<String> }
 }
 
 impl PendingHelpOpen {
@@ -178,10 +109,7 @@ impl PendingHelpOpen {
     }
 }
 
-pub struct PreparedHelpOpen {
-    topic: Option<String>,
-    url: String,
-}
+dto! { pub struct PreparedHelpOpen { topic: Option<String>, url: String } }
 
 impl PreparedHelpOpen {
     pub fn url(&self) -> &str {
@@ -189,28 +117,10 @@ impl PreparedHelpOpen {
     }
 }
 
-pub enum HelpOpenCommit<V> {
-    Existing {
-        id: String,
-        view: Option<V>,
-        unused: V,
-        navigate: Option<String>,
-    },
-    Created {
-        id: String,
-        view: V,
-        url: String,
-    },
-}
-
-/// `SplitViewState`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SplitViewState {
-    pub a_tab_id: String,
-    pub b_tab_id: String,
-    pub orientation: SplitOrientation,
-    pub ratio: f64,
-    pub focus: Pane,
+dto! {
+    pub enum HelpOpenCommit<V> { Existing { id: String, view: Option<V>, unused: V, navigate: Option<String>, }, Created { id: String, view: V, url: String, }, }
+    /// `SplitViewState`
+    #[derive(Debug, Clone, PartialEq)] pub struct SplitViewState { pub a_tab_id: String, pub b_tab_id: String, pub orientation: SplitOrientation, pub ratio: f64, pub focus: Pane }
 }
 
 fn num(x: f64) -> Value {
@@ -220,52 +130,24 @@ fn num(x: f64) -> Value {
 impl SplitViewState {
     /// `{ aTabId, bTabId, orientation, ratio, focus }`
     pub fn to_value(&self) -> Value {
-        let mut map = Map::new();
-        map.insert("aTabId".into(), Value::from(self.a_tab_id.as_str()));
-        map.insert("bTabId".into(), Value::from(self.b_tab_id.as_str()));
-        map.insert("orientation".into(), Value::from(self.orientation.as_str()));
-        map.insert("ratio".into(), num(self.ratio));
-        map.insert("focus".into(), Value::from(self.focus.as_str()));
-        Value::Object(map)
+        sobj! { "aTabId" => Value::from(self.a_tab_id.as_str()), "bTabId" => Value::from(self.b_tab_id.as_str()), "orientation" => Value::from(self.orientation.as_str()), "ratio" => num(self.ratio), "focus" => Value::from(self.focus.as_str()) }
     }
 }
 
+str_enum!(
 /// `SplitPaneRole`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitPaneRole {
-    Focus,
-    Secondary,
-}
+    pub enum SplitPaneRole (as_str) { Focus => "focus", Secondary => "secondary" });
 
-impl SplitPaneRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SplitPaneRole::Focus => "focus",
-            SplitPaneRole::Secondary => "secondary",
-        }
-    }
-}
-
-/// `TabSummary`
-#[derive(Debug, Clone, PartialEq)]
-pub struct TabSummary {
-    pub id: String,
-    pub kind: TabKind,
-    pub title: String,
-    pub closable: bool,
-    pub active: bool,
-    pub file_path: Option<String>,
+dto! {
+    /// `TabSummary`
+    #[derive(Debug, Clone, PartialEq)] pub struct TabSummary { pub id: String, pub kind: TabKind, pub title: String, pub closable: bool, pub active: bool, pub file_path: Option<String> }
 }
 
 impl TabSummary {
     /// `{ id, kind, title, closable, active, filePath? }`
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
-        map.insert("id".into(), Value::from(self.id.as_str()));
-        map.insert("kind".into(), Value::from(self.kind.as_str()));
-        map.insert("title".into(), Value::from(self.title.as_str()));
-        map.insert("closable".into(), Value::Bool(self.closable));
-        map.insert("active".into(), Value::Bool(self.active));
+        sset!(map, "id" => Value::from(self.id.as_str()), "kind" => Value::from(self.kind.as_str()), "title" => Value::from(self.title.as_str()), "closable" => self.closable, "active" => self.active);
         if let Some(path) = &self.file_path {
             map.insert("filePath".into(), Value::from(path.as_str()));
         }
@@ -273,24 +155,16 @@ impl TabSummary {
     }
 }
 
-/// `OpenDocumentTab`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenDocumentTab {
-    pub id: String,
-    pub kind: TabKind,
-    pub title: String,
-    pub file_path: Option<String>,
-    pub active: bool,
-    pub dirty: bool,
+dto! {
+    /// `OpenDocumentTab`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenDocumentTab { pub id: String, pub kind: TabKind, pub title: String, pub file_path: Option<String>, pub active: bool, pub dirty: bool }
 }
 
 impl OpenDocumentTab {
     /// `{ id, kind, title, filePath?, active, dirty }`
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
-        map.insert("id".into(), Value::from(self.id.as_str()));
-        map.insert("kind".into(), Value::from(self.kind.as_str()));
-        map.insert("title".into(), Value::from(self.title.as_str()));
+        sset!(map, "id" => Value::from(self.id.as_str()), "kind" => Value::from(self.kind.as_str()), "title" => Value::from(self.title.as_str()));
         if let Some(path) = &self.file_path {
             map.insert("filePath".into(), Value::from(path.as_str()));
         }
@@ -300,21 +174,11 @@ impl OpenDocumentTab {
     }
 }
 
-/// One tab of `SessionStripState.tabs`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionStripTab {
-    pub id: String,
-    pub kind: TabKind,
-    pub title: String,
-    pub file_path: Option<String>,
-}
-
-/// `SessionStripState`: `TabManager.sessionTabs()`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionStripState {
-    pub tabs: Vec<SessionStripTab>,
-    pub active_id: String,
-    pub split: Option<SplitViewState>,
+dto! {
+    /// One tab of `SessionStripState.tabs`
+    #[derive(Debug, Clone, PartialEq)] pub struct SessionStripTab { pub id: String, pub kind: TabKind, pub title: String, pub file_path: Option<String> }
+    /// `SessionStripState`: `TabManager.sessionTabs()`
+    #[derive(Debug, Clone, PartialEq)] pub struct SessionStripState { pub tabs: Vec<SessionStripTab>, pub active_id: String, pub split: Option<SplitViewState> }
 }
 
 impl SessionStripState {
@@ -325,62 +189,30 @@ impl SessionStripState {
             .iter()
             .map(|t| {
                 let mut map = Map::new();
-                map.insert("id".into(), Value::from(t.id.as_str()));
-                map.insert("kind".into(), Value::from(t.kind.as_str()));
-                map.insert("title".into(), Value::from(t.title.as_str()));
+                sset!(map, "id" => Value::from(t.id.as_str()), "kind" => Value::from(t.kind.as_str()), "title" => Value::from(t.title.as_str()));
                 if let Some(path) = &t.file_path {
                     map.insert("filePath".into(), Value::from(path.as_str()));
                 }
                 Value::Object(map)
             })
             .collect();
-        let mut map = Map::new();
-        map.insert("tabs".into(), Value::Array(tabs));
-        map.insert("activeId".into(), Value::from(self.active_id.as_str()));
-        map.insert(
-            "split".into(),
-            self.split.as_ref().map_or(Value::Null, |s| s.to_value()),
-        );
-        Value::Object(map)
+        sobj! { "tabs" => Value::Array(tabs), "activeId" => Value::from(self.active_id.as_str()), "split" => self.split.as_ref().map_or(Value::Null, |s| s.to_value()) }
     }
 }
 
-/// `DetachedTab`: a tab lifted out of the strip with its live view
-#[derive(Debug, Clone, PartialEq)]
-pub struct DetachedTab<V, B> {
-    pub view: V,
-    pub binding: B,
-    pub kind: TabKind,
-    pub title: String,
-    pub file_path: Option<String>,
-}
-
-/// What `openDuplicatePaneTab` opens: a second view of one tab's document.
-/// `file_path` is the document's own file, `None` for an untitled one.
-#[derive(Debug)]
-pub struct DuplicatePane {
-    pub kind: TabKind,
-    pub file_path: Option<String>,
-    pub request: EditorOpen,
-}
-
-/// A tab with a live view as the lookups hand it out: the TypeScript's
-/// `{ id, kind, webContents, filePath? }` with the view in place of its
-/// `webContents`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveTab<V> {
-    pub id: String,
-    pub kind: TabKind,
-    pub view: V,
-    pub file_path: Option<String>,
-}
-
-/// `UnloadedTabOpener`, as the caller knows it: the host runs `open` and
-/// `needsUser` (`has_needs_user` says the TypeScript's opener has one).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Opener {
-    pub id: u64,
-    pub has_needs_user: bool,
+dto! {
+    /// `DetachedTab`: a tab lifted out of the strip with its live view
+    #[derive(Debug, Clone, PartialEq)] pub struct DetachedTab<V, B> { pub view: V, pub binding: B, pub kind: TabKind, pub title: String, pub file_path: Option<String> }
+    /// What `openDuplicatePaneTab` opens: a second view of one tab's document.
+    /// `file_path` is the document's own file, `None` for an untitled one.
+    #[derive(Debug)] pub struct DuplicatePane { pub kind: TabKind, pub file_path: Option<String>, pub request: EditorOpen }
+    /// A tab with a live view as the lookups hand it out: the TypeScript's
+    /// `{ id, kind, webContents, filePath? }` with the view in place of its
+    /// `webContents`.
+    #[derive(Debug, Clone, PartialEq)] pub struct LiveTab<V> { pub id: String, pub kind: TabKind, pub view: V, pub file_path: Option<String> }
+    /// `UnloadedTabOpener`, as the caller knows it: the host runs `open` and
+    /// `needsUser` (`has_needs_user` says the TypeScript's opener has one).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct Opener { pub id: u64, pub has_needs_user: bool }
 }
 
 /// What settles when a document is ready (`LoadedTabView.ready`, or the page
@@ -388,22 +220,16 @@ pub struct Opener {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ready(pub u64);
 
-/// `UnloadedTabOpenContext`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UnloadedTabOpenContext {
-    pub tab_id: String,
-    pub kind: TabKind,
-    pub title: String,
-    pub file_path: Option<String>,
+dto! {
+    /// `UnloadedTabOpenContext`
+    #[derive(Debug, Clone, PartialEq)] pub struct UnloadedTabOpenContext { pub tab_id: String, pub kind: TabKind, pub title: String, pub file_path: Option<String> }
 }
 
 impl UnloadedTabOpenContext {
     /// `{ tabId, kind, title, filePath? }`
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
-        map.insert("tabId".into(), Value::from(self.tab_id.as_str()));
-        map.insert("kind".into(), Value::from(self.kind.as_str()));
-        map.insert("title".into(), Value::from(self.title.as_str()));
+        sset!(map, "tabId" => Value::from(self.tab_id.as_str()), "kind" => Value::from(self.kind.as_str()), "title" => Value::from(self.title.as_str()));
         if let Some(path) = &self.file_path {
             map.insert("filePath".into(), Value::from(path.as_str()));
         }
@@ -411,64 +237,22 @@ impl UnloadedTabOpenContext {
     }
 }
 
-/// `LoadedTabView`: `ready` is `None` where the opener gave none (the page
-/// load of the view counts then)
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoadedTabView<V> {
-    pub view: V,
-    pub ready: Option<Ready>,
-}
-
-/// `UnloadedTabSpec`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UnloadedTabSpec {
-    pub kind: TabKind,
-    pub title: Option<String>,
-    pub file_path: Option<String>,
-    pub opener: Opener,
-}
-
-/// `RestoredSession.split`; the indices are JavaScript numbers
-#[derive(Debug, Clone, PartialEq)]
-pub struct RestoredSplit {
-    pub a: f64,
-    pub b: f64,
-    pub orientation: SplitOrientation,
-    pub ratio: f64,
-    pub focus: Pane,
-}
-
-/// `RestoredSession`
-#[derive(Debug, Clone, PartialEq)]
-pub struct RestoredSession {
-    pub tabs: Vec<UnloadedTabSpec>,
-    pub active: Option<f64>,
-    pub split: Option<RestoredSplit>,
-}
-
-/// The pair of panes a restored session splits, with the focus its front tab picked
-#[derive(Debug, Clone, PartialEq)]
-pub struct RestoredPair {
-    pub a_tab_id: String,
-    pub b_tab_id: String,
-    pub orientation: SplitOrientation,
-    pub ratio: f64,
-    pub focus: Pane,
-}
-
-/// What `hydrateSession` shows: the split pair, else the active tab
-#[derive(Debug, Clone, PartialEq)]
-pub struct RestoredFront {
-    pub split: Option<RestoredPair>,
-    pub active: Option<String>,
-}
-
-/// `TabLoadResult`
-#[derive(Debug, Clone, PartialEq)]
-pub enum TabLoadResult<V> {
-    Ready(V),
-    NeedsUser,
-    Missing,
+dto! {
+    /// `LoadedTabView`: `ready` is `None` where the opener gave none (the page
+    /// load of the view counts then)
+    #[derive(Debug, Clone, PartialEq)] pub struct LoadedTabView<V> { pub view: V, pub ready: Option<Ready> }
+    /// `UnloadedTabSpec`
+    #[derive(Debug, Clone, PartialEq)] pub struct UnloadedTabSpec { pub kind: TabKind, pub title: Option<String>, pub file_path: Option<String>, pub opener: Opener }
+    /// `RestoredSession.split`; the indices are JavaScript numbers
+    #[derive(Debug, Clone, PartialEq)] pub struct RestoredSplit { pub a: f64, pub b: f64, pub orientation: SplitOrientation, pub ratio: f64, pub focus: Pane }
+    /// `RestoredSession`
+    #[derive(Debug, Clone, PartialEq)] pub struct RestoredSession { pub tabs: Vec<UnloadedTabSpec>, pub active: Option<f64>, pub split: Option<RestoredSplit> }
+    /// The pair of panes a restored session splits, with the focus its front tab picked
+    #[derive(Debug, Clone, PartialEq)] pub struct RestoredPair { pub a_tab_id: String, pub b_tab_id: String, pub orientation: SplitOrientation, pub ratio: f64, pub focus: Pane }
+    /// What `hydrateSession` shows: the split pair, else the active tab
+    #[derive(Debug, Clone, PartialEq)] pub struct RestoredFront { pub split: Option<RestoredPair>, pub active: Option<String> }
+    /// `TabLoadResult`
+    #[derive(Debug, Clone, PartialEq)] pub enum TabLoadResult<V> { Ready(V), NeedsUser, Missing, }
 }
 
 /// `DiagramTabIdentity` as `openDiagramTab` and `findDiagramTabByPath` read it
@@ -531,11 +315,9 @@ pub enum ViewSpec<'a> {
     },
 }
 
-/// A step the TypeScript defers with `setImmediate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Deferred {
-    Layout,
-    ReconcileAfterWindowRestore,
+dto! {
+    /// A step the TypeScript defers with `setImmediate`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Deferred { Layout, ReconcileAfterWindowRestore, }
 }
 
 /// What the shell and the detached windows both call on a view, its
@@ -702,12 +484,9 @@ struct TabRecord<V, B> {
     lazy: Option<LazyLoadState>,
 }
 
-/// a tab loaded through its opener, until its document reports ready
-#[derive(Clone)]
-struct LazyLoadState {
-    ready: Ready,
-    settled: bool,
-    needs_user: Option<Opener>,
+dto! {
+    /// a tab loaded through its opener, until its document reports ready
+    #[derive(Clone)] struct LazyLoadState { ready: Ready, settled: bool, needs_user: Option<Opener> }
 }
 
 /// What a suspended `closeTab` waits for.
@@ -740,10 +519,9 @@ pub enum TabCloseStep<V> {
     Rejected(String),
 }
 
-/// `openDocuments`' run: the tabs of the list with their dirty state so far.
-pub struct OpenDocumentsRun<V> {
-    entries: Vec<(OpenDocumentTab, TabKind, Option<V>)>,
-    at: usize,
+dto! {
+    /// `openDocuments`' run: the tabs of the list with their dirty state so far.
+    pub struct OpenDocumentsRun<V> { entries: Vec<(OpenDocumentTab, TabKind, Option<V>)>, at: usize }
 }
 
 /// What the caller does next for a run that reads the dirty state of several
@@ -841,57 +619,12 @@ enum NeedsStage<V> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnsureAfterNeedsUser<V>(NeedsStage<V>);
 
-/// Where `ensureTabLoaded` goes on after `lazy.ready` settled: the tab's view
-/// as it was when the wait began.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EnsureAfterReady<V> {
-    view: Option<V>,
-}
-
-/// Owned inputs for the original editor-open algorithm across native construction.
-#[derive(Debug)]
-pub enum EditorOpen {
-    Docs {
-        path: Option<String>,
-        options: Option<OpenDocsOptions>,
-    },
-    Sheets {
-        path: Option<String>,
-        new_blank: bool,
-    },
-    Slides {
-        path: Option<String>,
-    },
-    Pdf {
-        path: String,
-    },
-    Markdown {
-        path: Option<String>,
-    },
-    Html {
-        path: Option<String>,
-    },
-    Mindmap {
-        path: Option<String>,
-    },
-    Epub {
-        path: String,
-    },
-    Diagram {
-        path: Option<String>,
-    },
-    Hwp {
-        path: Option<String>,
-        copy: Option<HwpCopy>,
-    },
-    Generate {
-        target: GenerateHandoffTarget,
-        handoff: Value,
-    },
-    Conversion {
-        target: GenerateConvertTarget,
-        document: Value,
-    },
+dto! {
+    /// Where `ensureTabLoaded` goes on after `lazy.ready` settled: the tab's view
+    /// as it was when the wait began.
+    #[derive(Debug, Clone, PartialEq)] pub struct EnsureAfterReady<V> { view: Option<V> }
+    /// Owned inputs for the original editor-open algorithm across native construction.
+    #[derive(Debug)] pub enum EditorOpen { Docs { path: Option<String>, options: Option<OpenDocsOptions>, }, Sheets { path: Option<String>, new_blank: bool, }, Slides { path: Option<String>, }, Pdf { path: String, }, Markdown { path: Option<String>, }, Html { path: Option<String>, }, Mindmap { path: Option<String>, }, Epub { path: String, }, Diagram { path: Option<String>, }, Hwp { path: Option<String>, copy: Option<HwpCopy>, }, Generate { target: GenerateHandoffTarget, handoff: Value, }, Conversion { target: GenerateConvertTarget, document: Value, }, }
 }
 
 impl EditorOpen {
@@ -943,20 +676,10 @@ impl EditorOpen {
     }
 }
 
-pub enum EditorSeed {
-    Generate(Value),
-    Conversion(Value),
-    DocsAi {
-        new_blank: bool,
-        content: Option<Value>,
-    },
-}
-
-/// A single-use open reservation. The caller must resume or cancel it.
-pub struct PreparedTabOpen<V, B> {
-    request: EditorOpen,
-    spare: Option<(V, B)>,
-    seed: Option<EditorSeed>,
+dto! {
+    pub enum EditorSeed { Generate(Value), Conversion(Value), DocsAi { new_blank: bool, content: Option<Value>, }, }
+    /// A single-use open reservation. The caller must resume or cancel it.
+    pub struct PreparedTabOpen<V, B> { request: EditorOpen, spare: Option<(V, B)>, seed: Option<EditorSeed> }
 }
 
 /// Metadata captured before admitting a new editor into the tab strip.
@@ -973,13 +696,7 @@ pub struct PreparedEditorAdoption<V, B> {
     diagram_identity: bool,
 }
 
-pub struct PreparedEditorAdoptionCommit<V> {
-    expected_id: u64,
-    id: String,
-    result_id: String,
-    full_screen: Option<V>,
-    pane_focus: Option<V>,
-}
+dto! { pub struct PreparedEditorAdoptionCommit<V> { expected_id: u64, id: String, result_id: String, full_screen: Option<V>, pane_focus: Option<V> } }
 impl<V> PreparedEditorAdoptionCommit<V> {
     pub fn tab_id(&self) -> &str {
         &self.result_id
@@ -1047,10 +764,7 @@ impl<V, B> PreparedTabOpen<V, B> {
     }
 }
 
-pub struct PreparedTabLoad {
-    opener: Opener,
-    context: UnloadedTabOpenContext,
-}
+dto! { pub struct PreparedTabLoad { opener: Opener, context: UnloadedTabOpenContext } }
 
 impl PreparedTabLoad {
     pub fn opener(&self) -> &Opener {
@@ -1083,28 +797,13 @@ pub struct TabManager<V, B> {
     loading_ids: Vec<String>,
 }
 
-/// `openDocsTab`'s `options`
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct OpenDocsOptions {
-    pub new_blank: bool,
-    pub ai_content: Option<Value>,
-}
-
-/// `openHwpTab`'s `options.untitledCopy`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HwpCopy {
-    pub title: String,
-    pub imported_pdf: bool,
-}
-
-/// `openTemplateCopy`'s argument
-#[derive(Debug, Clone, PartialEq)]
-pub struct TemplateCopy {
-    pub editor: String,
-    pub path: String,
-    pub bytes: Vec<u8>,
-    pub file_name: String,
-    pub title: String,
+dto! {
+    /// `openDocsTab`'s `options`
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct OpenDocsOptions { pub new_blank: bool, pub ai_content: Option<Value> }
+    /// `openHwpTab`'s `options.untitledCopy`
+    #[derive(Debug, Clone, PartialEq)] pub struct HwpCopy { pub title: String, pub imported_pdf: bool }
+    /// `openTemplateCopy`'s argument
+    #[derive(Debug, Clone, PartialEq)] pub struct TemplateCopy { pub editor: String, pub path: String, pub bytes: Vec<u8>, pub file_name: String, pub title: String }
 }
 
 fn truthy_opt(text: &Option<String>) -> bool {

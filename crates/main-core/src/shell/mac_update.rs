@@ -43,23 +43,9 @@ pub fn mac_previous_dir(bundle: &str) -> String {
     ])
 }
 
+str_enum!(
 /// `MacSelfUpdateBlock`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MacSelfUpdateBlock {
-    NotAnAppBundle,
-    Translocated,
-    ReadOnly,
-}
-
-impl MacSelfUpdateBlock {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotAnAppBundle => "not-an-app-bundle",
-            Self::Translocated => "translocated",
-            Self::ReadOnly => "read-only",
-        }
-    }
-}
+    pub enum MacSelfUpdateBlock (as_str) { NotAnAppBundle => "not-an-app-bundle", Translocated => "translocated", ReadOnly => "read-only" });
 
 /// `macSelfUpdateBlock`; `pid` is `process.pid`, `writable` defaults to
 /// [`install_dir_writable`] in the TypeScript (pass that function for it).
@@ -330,13 +316,9 @@ pub trait SwapChild {
     fn has_pid(&self) -> bool;
 }
 
-/// `startMacSwap`'s options; `opener` `None` is `undefined`.
-pub struct StartMacSwap<'a> {
-    pub pid: f64,
-    pub bundle: &'a str,
-    pub staged: &'a str,
-    pub log_file: &'a str,
-    pub opener: Option<&'a str>,
+dto! {
+    /// `startMacSwap`'s options; `opener` `None` is `undefined`.
+    pub struct StartMacSwap<'a> { pub pid: f64, pub bundle: &'a str, pub staged: &'a str, pub log_file: &'a str, pub opener: Option<&'a str> }
 }
 
 /// `spawnProgram`: starts the swap child, `Err` is a throw.

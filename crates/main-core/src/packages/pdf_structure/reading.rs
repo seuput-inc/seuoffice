@@ -90,30 +90,14 @@ pub(crate) fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
 
 /// `{ pageFingerprint, textHash, occurrence }`
 pub(crate) fn key_value(key: &TranslationBlockKey) -> JsonValue {
-    object(vec![
-        ("pageFingerprint", string_value(&key.page_fingerprint)),
-        ("textHash", string_value(&key.text_hash)),
-        ("occurrence", number_value(key.occurrence)),
-    ])
+    jobj! { "pageFingerprint" => string_value(&key.page_fingerprint), "textHash" => string_value(&key.text_hash), "occurrence" => number_value(key.occurrence) }
 }
 
 // ---- entry types ----
 
+str_enum!(
 /// `PassageCard['kind']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassageKind {
-    Explain,
-    Translate,
-}
-
-impl PassageKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PassageKind::Explain => "explain",
-            PassageKind::Translate => "translate",
-        }
-    }
-}
+    pub enum PassageKind (as_str) { Explain => "explain", Translate => "translate" });
 
 /// `PassageCard`: an AI explanation or translation of a selected passage,
 /// kept beside the page
@@ -146,56 +130,20 @@ pub struct PassageCard {
 impl PassageCard {
     /// the card as `asPassageCard` builds it
     pub fn to_value(&self) -> JsonValue {
-        let mut entries = vec![
-            ("id", string_value(&self.id)),
-            ("kind", string_value(self.kind.as_str())),
-            ("page", number_value(self.page)),
-            ("pageFingerprint", string_value(&self.page_fingerprint)),
-            (
-                "quads",
-                JsonValue::Array(
-                    self.quads
-                        .iter()
-                        .map(|q| JsonValue::Array(q.iter().map(|x| number_value(*x)).collect()))
-                        .collect(),
-                ),
-            ),
-            ("excerpt", string_value(&self.excerpt)),
-            ("passageHash", string_value(&self.passage_hash)),
-            ("text", string_value(&self.text)),
-            ("provider", string_value(&self.provider)),
-            ("model", string_value(&self.model)),
-            ("createdAt", number_value(self.created_at)),
-            ("savedAt", number_value(self.saved_at)),
-        ];
-        if let Some(lang) = &self.lang {
-            entries.push(("lang", string_value(lang)));
-        }
-        if self.saved_as_note {
-            entries.push(("savedAsNote", JsonValue::Bool(true)));
-        }
-        object(entries)
+        jobj! { "id" => string_value(&self.id), "kind" => string_value(self.kind.as_str()), "page" => number_value(self.page), "pageFingerprint" => string_value(&self.page_fingerprint), "quads" => JsonValue::Array(
+            self.quads
+                .iter()
+                .map(|q| JsonValue::Array(q.iter().map(|x| number_value(*x)).collect()))
+                .collect(),
+        ), "excerpt" => string_value(&self.excerpt), "passageHash" => string_value(&self.passage_hash), "text" => string_value(&self.text), "provider" => string_value(&self.provider), "model" => string_value(&self.model), "createdAt" => number_value(self.created_at), "savedAt" => number_value(self.saved_at), ?"lang" => self.lang.as_deref(), if self.saved_as_note => "savedAsNote" => true }
     }
 }
 
-/// `PassageCardInput`: what a caller writes; the store stamps `savedAt`.
-/// `saved_as_note` is `Some(flag)` where the caller wrote the field (only
-/// `true` is a card).
-#[derive(Debug, Clone, PartialEq)]
-pub struct PassageCardInput {
-    pub id: String,
-    pub kind: PassageKind,
-    pub page: f64,
-    pub page_fingerprint: String,
-    pub quads: Vec<Vec<f64>>,
-    pub excerpt: String,
-    pub passage_hash: String,
-    pub lang: Option<String>,
-    pub text: String,
-    pub provider: String,
-    pub model: String,
-    pub created_at: f64,
-    pub saved_as_note: Option<bool>,
+dto! {
+    /// `PassageCardInput`: what a caller writes; the store stamps `savedAt`.
+    /// `saved_as_note` is `Some(flag)` where the caller wrote the field (only
+    /// `true` is a card).
+    #[derive(Debug, Clone, PartialEq)] pub struct PassageCardInput { pub id: String, pub kind: PassageKind, pub page: f64, pub page_fingerprint: String, pub quads: Vec<Vec<f64>>, pub excerpt: String, pub passage_hash: String, pub lang: Option<String>, pub text: String, pub provider: String, pub model: String, pub created_at: f64, pub saved_as_note: Option<bool> }
 }
 
 impl PassageCardInput {
@@ -268,157 +216,66 @@ pub struct HighlightRun {
 impl HighlightRun {
     /// the run as `asHighlightRun` builds it
     pub fn to_value(&self) -> JsonValue {
-        object(vec![
-            ("runId", string_value(&self.run_id)),
-            ("presetId", string_value(&self.preset_id)),
-            (
-                "labels",
-                JsonValue::Array(
-                    self.labels
-                        .iter()
-                        .map(|l| {
-                            object(vec![
-                                ("id", string_value(&l.id)),
-                                ("name", string_value(&l.name)),
-                                (
-                                    "color",
-                                    JsonValue::Array(
-                                        l.color.iter().map(|x| number_value(*x)).collect(),
-                                    ),
-                                ),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            (
-                "pages",
-                JsonValue::Array(self.pages.iter().map(|x| number_value(*x)).collect()),
-            ),
-            ("provider", string_value(&self.provider)),
-            ("model", string_value(&self.model)),
-            ("createdAt", number_value(self.created_at)),
-        ])
+        jobj! { "runId" => string_value(&self.run_id), "presetId" => string_value(&self.preset_id), "labels" => JsonValue::Array(
+            self.labels
+                .iter()
+                .map(|l| {
+                    jobj! { "id" => string_value(&l.id), "name" => string_value(&l.name), "color" => JsonValue::Array(
+                                l.color.iter().map(|x| number_value(*x)).collect(),
+                            ) }
+                })
+                .collect(),
+        ), "pages" => JsonValue::Array(self.pages.iter().map(|x| number_value(*x)).collect()), "provider" => string_value(&self.provider), "model" => string_value(&self.model), "createdAt" => number_value(self.created_at) }
     }
 }
 
+str_enum!(
 /// `HighlightSuggestionState`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HighlightSuggestionState {
-    Pending,
-    Accepted,
-    Dismissed,
-}
+    pub enum HighlightSuggestionState (both) { Pending => "pending", Accepted => "accepted", Dismissed => "dismissed" });
 
-impl HighlightSuggestionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HighlightSuggestionState::Pending => "pending",
-            HighlightSuggestionState::Accepted => "accepted",
-            HighlightSuggestionState::Dismissed => "dismissed",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "pending" => Some(HighlightSuggestionState::Pending),
-            "accepted" => Some(HighlightSuggestionState::Accepted),
-            "dismissed" => Some(HighlightSuggestionState::Dismissed),
-            _ => None,
-        }
-    }
-}
-
-/// `HighlightSuggestion`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HighlightSuggestion {
-    pub id: String,
-    pub label_id: String,
-    pub quote: String,
-    pub state: HighlightSuggestionState,
+dto! {
+    /// `HighlightSuggestion`
+    #[derive(Debug, Clone, PartialEq)] pub struct HighlightSuggestion { pub id: String, pub label_id: String, pub quote: String, pub state: HighlightSuggestionState }
 }
 
 impl HighlightSuggestion {
     fn to_value(&self) -> JsonValue {
-        object(vec![
-            ("id", string_value(&self.id)),
-            ("labelId", string_value(&self.label_id)),
-            ("quote", string_value(&self.quote)),
-            ("state", string_value(self.state.as_str())),
-        ])
+        jobj! { "id" => string_value(&self.id), "labelId" => string_value(&self.label_id), "quote" => string_value(&self.quote), "state" => string_value(self.state.as_str()) }
     }
 }
 
+str_enum!(
 /// `HighlightBlockEntry['status']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HighlightBlockStatus {
-    Done,
-    Failed,
-}
+    pub enum HighlightBlockStatus (as_str) { Done => "done", Failed => "failed" });
 
-impl HighlightBlockStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HighlightBlockStatus::Done => "done",
-            HighlightBlockStatus::Failed => "failed",
-        }
-    }
-}
-
-/// `HighlightBlockEntry`: the suggestions for one text block; keyed like a
-/// translation block
-#[derive(Debug, Clone, PartialEq)]
-pub struct HighlightBlockEntry {
-    pub key: TranslationBlockKey,
-    pub status: HighlightBlockStatus,
-    pub suggestions: Vec<HighlightSuggestion>,
-    pub saved_at: f64,
+dto! {
+    /// `HighlightBlockEntry`: the suggestions for one text block; keyed like a
+    /// translation block
+    #[derive(Debug, Clone, PartialEq)] pub struct HighlightBlockEntry { pub key: TranslationBlockKey, pub status: HighlightBlockStatus, pub suggestions: Vec<HighlightSuggestion>, pub saved_at: f64 }
 }
 
 impl HighlightBlockEntry {
     /// the entry as `asHighlightBlock` builds it
     pub fn to_value(&self) -> JsonValue {
-        object(vec![
-            ("key", key_value(&self.key)),
-            ("status", string_value(self.status.as_str())),
-            (
-                "suggestions",
-                JsonValue::Array(self.suggestions.iter().map(|s| s.to_value()).collect()),
-            ),
-            ("savedAt", number_value(self.saved_at)),
-        ])
+        jobj! { "key" => key_value(&self.key), "status" => string_value(self.status.as_str()), "suggestions" => JsonValue::Array(self.suggestions.iter().map(|s| s.to_value()).collect()), "savedAt" => number_value(self.saved_at) }
     }
 }
 
-/// `HighlightBlockInput`: what a caller writes; the store stamps `savedAt`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HighlightBlockInput {
-    pub key: TranslationBlockKey,
-    pub status: HighlightBlockStatus,
-    pub suggestions: Vec<HighlightSuggestion>,
+dto! {
+    /// `HighlightBlockInput`: what a caller writes; the store stamps `savedAt`
+    #[derive(Debug, Clone, PartialEq)] pub struct HighlightBlockInput { pub key: TranslationBlockKey, pub status: HighlightBlockStatus, pub suggestions: Vec<HighlightSuggestion> }
 }
 
 impl HighlightBlockInput {
     /// `{ ...block, savedAt }`
     pub(crate) fn with_saved_at(&self, saved_at: f64) -> JsonValue {
-        object(vec![
-            ("key", key_value(&self.key)),
-            ("status", string_value(self.status.as_str())),
-            (
-                "suggestions",
-                JsonValue::Array(self.suggestions.iter().map(|s| s.to_value()).collect()),
-            ),
-            ("savedAt", number_value(saved_at)),
-        ])
+        jobj! { "key" => key_value(&self.key), "status" => string_value(self.status.as_str()), "suggestions" => JsonValue::Array(self.suggestions.iter().map(|s| s.to_value()).collect()), "savedAt" => number_value(saved_at) }
     }
 }
 
-/// a term of an insights entry
-#[derive(Debug, Clone, PartialEq)]
-pub struct InsightsTerm {
-    pub term: String,
-    pub meaning: String,
-    pub page: f64,
+dto! {
+    /// a term of an insights entry
+    #[derive(Debug, Clone, PartialEq)] pub struct InsightsTerm { pub term: String, pub meaning: String, pub page: f64 }
 }
 
 /// `InsightsEntry`: the document overview in one language
@@ -438,41 +295,19 @@ pub struct InsightsEntry {
 impl InsightsEntry {
     /// the entry as `asInsights` builds it
     pub fn to_value(&self) -> JsonValue {
-        object(vec![
-            ("lang", string_value(&self.lang)),
-            (
-                "summary3",
-                JsonValue::Array(self.summary3.iter().map(|s| string_value(s)).collect()),
-            ),
-            ("summary", string_value(&self.summary)),
-            (
-                "terms",
-                JsonValue::Array(
-                    self.terms
-                        .iter()
-                        .map(|t| {
-                            object(vec![
-                                ("term", string_value(&t.term)),
-                                ("meaning", string_value(&t.meaning)),
-                                ("page", number_value(t.page)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            ("provider", string_value(&self.provider)),
-            ("model", string_value(&self.model)),
-            ("createdAt", number_value(self.created_at)),
-            (
-                "pageFingerprints",
-                JsonValue::Array(
-                    self.page_fingerprints
-                        .iter()
-                        .map(|s| string_value(s))
-                        .collect(),
-                ),
-            ),
-        ])
+        jobj! { "lang" => string_value(&self.lang), "summary3" => JsonValue::Array(self.summary3.iter().map(|s| string_value(s)).collect()), "summary" => string_value(&self.summary), "terms" => JsonValue::Array(
+            self.terms
+                .iter()
+                .map(|t| {
+                    jobj! { "term" => string_value(&t.term), "meaning" => string_value(&t.meaning), "page" => number_value(t.page) }
+                })
+                .collect(),
+        ), "provider" => string_value(&self.provider), "model" => string_value(&self.model), "createdAt" => number_value(self.created_at), "pageFingerprints" => JsonValue::Array(
+            self.page_fingerprints
+                .iter()
+                .map(|s| string_value(s))
+                .collect(),
+        ) }
     }
 }
 

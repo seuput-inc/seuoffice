@@ -103,14 +103,10 @@ fn rest_then_name(sheet_name: Value, item: &Value) -> Value {
     Value::Object(map)
 }
 
-struct Added {
-    name: Option<Value>,
-}
-
-/// The ids of the session and of the sheets this save adds, to file names.
-struct Sheets {
-    names: JsMap<String>,
-    added: JsMap<Added>,
+dto! {
+    struct Added { name: Option<Value> }
+    /// The ids of the session and of the sheets this save adds, to file names.
+    struct Sheets { names: JsMap<String>, added: JsMap<Added> }
 }
 
 impl Sheets {
@@ -133,10 +129,10 @@ impl Sheets {
     }
 }
 
-/// Sheet ops and cell edits grouped by the sheet they belong to, the sheets in
-/// the order they first appear.
-struct ByName<T> {
-    groups: JsMap<(Value, Vec<T>)>,
+dto! {
+    /// Sheet ops and cell edits grouped by the sheet they belong to, the sheets in
+    /// the order they first appear.
+    struct ByName<T> { groups: JsMap<(Value, Vec<T>)> }
 }
 
 impl<T> ByName<T> {
@@ -160,10 +156,7 @@ impl<T> ByName<T> {
             self.groups
                 .into_iter()
                 .map(|(_, (sheet_name, items))| {
-                    let mut map = Map::new();
-                    map.insert("sheetName".to_owned(), sheet_name);
-                    map.insert(field.to_owned(), wrap(items));
-                    Value::Object(map)
+                    sobj! { "sheetName" => sheet_name, field.to_owned() => wrap(items) }
                 })
                 .collect(),
         )

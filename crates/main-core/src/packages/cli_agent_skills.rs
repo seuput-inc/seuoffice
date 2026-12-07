@@ -15,6 +15,7 @@
 //! deflate stream is its own and its folder entry carries the date of the
 //! file (JSZip stamps a folder it makes on its own with the clock).
 
+use crate::common::JsonExt;
 use std::fs;
 use std::io::Write;
 
@@ -101,61 +102,30 @@ enum AgentRole {
     Reader,
 }
 
-/// `AgentDef`
-struct AgentDef {
-    id: &'static str,
-    label: &'static str,
-    role: AgentRole,
+dto! {
+    /// `AgentDef`
+    struct AgentDef { id: &'static str, label: &'static str, role: AgentRole }
 }
 
 /// `AGENTS`: table order is pane order
-static AGENTS: [AgentDef; 9] = [
-    AgentDef {
-        id: "claude-code",
-        label: "Claude Code",
-        role: AgentRole::Own,
-    },
-    AgentDef {
-        id: "agents",
-        label: "Shared folder (~/.agents): Codex, Cursor, Gemini CLI, Copilot, OpenCode",
-        role: AgentRole::Shared,
-    },
-    AgentDef {
-        id: "codex",
-        label: "Codex",
-        role: AgentRole::Reader,
-    },
-    AgentDef {
-        id: "cursor",
-        label: "Cursor",
-        role: AgentRole::Reader,
-    },
-    AgentDef {
-        id: "gemini",
-        label: "Gemini CLI",
-        role: AgentRole::Reader,
-    },
-    AgentDef {
-        id: "copilot",
-        label: "GitHub Copilot",
-        role: AgentRole::Reader,
-    },
-    AgentDef {
-        id: "opencode",
-        label: "OpenCode",
-        role: AgentRole::Reader,
-    },
-    AgentDef {
-        id: "dsh",
-        label: "DeepSeek Harness (dsh)",
-        role: AgentRole::Reader,
-    },
-    AgentDef {
-        id: "windsurf",
-        label: "Windsurf",
-        role: AgentRole::Own,
-    },
-];
+static AGENTS: [AgentDef; 9] = {
+    macro_rules! rows {
+        ($($id:literal, $label:literal, $role:ident;)*) => {
+            [$(AgentDef { id: $id, label: $label, role: AgentRole::$role }),*]
+        };
+    }
+    rows! {
+        "claude-code", "Claude Code", Own;
+        "agents", "Shared folder (~/.agents): Codex, Cursor, Gemini CLI, Copilot, OpenCode", Shared;
+        "codex", "Codex", Reader;
+        "cursor", "Cursor", Reader;
+        "gemini", "Gemini CLI", Reader;
+        "copilot", "GitHub Copilot", Reader;
+        "opencode", "OpenCode", Reader;
+        "dsh", "DeepSeek Harness (dsh)", Reader;
+        "windsurf", "Windsurf", Own;
+    }
+};
 
 /// `env.NAME || fallback`
 fn env_or(env: Env, name: &str, fallback: impl FnOnce() -> String) -> String {
@@ -328,11 +298,9 @@ fn target_of(agent: &AgentDef, env: Env, home: &str) -> AgentTarget {
     }
 }
 
-/// `SkillFrontmatter`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SkillFrontmatter {
-    pub name: String,
-    pub version: String,
+dto! {
+    /// `SkillFrontmatter`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct SkillFrontmatter { pub name: String, pub version: String }
 }
 
 /// `parseSkillFrontmatter`: `name` and `metadata.version` from the YAML front
@@ -405,10 +373,7 @@ fn ledger_has(ledger: &SkillLedger, file: &str) -> bool {
 /// `ledger[file]?.sha256` where it is a string
 fn recorded_sha256<'a>(ledger: &'a SkillLedger, file: &str) -> Option<&'a str> {
     match ledger.get(file) {
-        Some(JsonValue::Object(entry)) => match entry.get("sha256") {
-            Some(JsonValue::String(hash)) => Some(hash),
-            _ => None,
-        },
+        Some(JsonValue::Object(entry)) => entry.str_field("sha256"),
         _ => None,
     }
 }
@@ -424,13 +389,9 @@ fn ledger_delete(ledger: &mut SkillLedger, file: &str) {
     *ledger = kept;
 }
 
-/// `BundledSkill`
-#[derive(Debug, Clone, PartialEq)]
-pub struct BundledSkill {
-    pub bytes: Vec<u8>,
-    pub text: String,
-    pub version: String,
-    pub sha256: String,
+dto! {
+    /// `BundledSkill`
+    #[derive(Debug, Clone, PartialEq)] pub struct BundledSkill { pub bytes: Vec<u8>, pub text: String, pub version: String, pub sha256: String }
 }
 
 /// `bundledSkillFrom`
@@ -592,13 +553,7 @@ pub fn install_skill(
     fs::create_dir_all(namespaced(&folder)).map_err(|e| node_error(&e, "mkdir", &folder))?;
     write_file_sync(&path, &bundled.bytes)?;
     let mut entry = JsObject::new();
-    entry.set("version", JsonValue::String(bundled.version.clone()));
-    entry.set("sha256", JsonValue::String(bundled.sha256.clone()));
-    entry.set(
-        "at",
-        JsonValue::String(to_iso_string(now_ms).expect("the clock is a valid date")),
-    );
-    entry.set("channel", JsonValue::String(channel.to_owned()));
+    jset!(entry, "version" => &bundled.version, "sha256" => &bundled.sha256, "at" => JsonValue::String(to_iso_string(now_ms).expect("the clock is a valid date")), "channel" => JsonValue::String(channel.to_owned()));
     ledger.set(path.clone(), JsonValue::Object(entry));
     for old in skill_files_written(skills_dir, ledger) {
         if old != path && unchanged_since(&old, ledger) {

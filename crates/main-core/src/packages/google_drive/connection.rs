@@ -57,12 +57,10 @@ pub struct DriveConnectionOptions {
     pub now: Option<Clock>,
 }
 
-/// What `connect` and `pick` answer where they fail: `Google` is the
-/// sign-in's own reason, `Unavailable` a build without a Google client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectFailure {
-    Google(GoogleSignInFailure),
-    Unavailable,
+dto! {
+    /// What `connect` and `pick` answer where they fail: `Google` is the
+    /// sign-in's own reason, `Unavailable` a build without a Google client.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ConnectFailure { Google(GoogleSignInFailure), Unavailable, }
 }
 
 impl ConnectFailure {
@@ -79,11 +77,10 @@ impl ConnectFailure {
 /// registration, as the `Set` of the TypeScript holds a function once.
 pub type ChangeListener = Rc<dyn Fn(&DriveConnectionState)>;
 
-/// What `onChange` answers: the function that removes the listener. Every
-/// handle of the same listener removes that one registration.
-#[derive(Clone)]
-pub struct ListenerHandle {
-    listener: ChangeListener,
+dto! {
+    /// What `onChange` answers: the function that removes the listener. Every
+    /// handle of the same listener removes that one registration.
+    #[derive(Clone)] pub struct ListenerHandle { listener: ChangeListener }
 }
 
 /// `a === b` of two listeners
@@ -110,10 +107,7 @@ struct ConnState {
     listeners: Vec<Option<Listener>>,
 }
 
-struct Core {
-    options: DriveConnectionOptions,
-    st: RefCell<ConnState>,
-}
+dto! { struct Core { options: DriveConnectionOptions, st: RefCell<ConnState> } }
 
 /// `vault.load().catch(() => null)`: the kept token. Any truthy value is a
 /// token; what goes to Google is `String(token)`.

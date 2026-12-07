@@ -12,7 +12,7 @@
 //! Engine-waiting: the HTTP client and the loopback servers themselves.
 
 use super::free_ai_browser::{GEMINI_FREE_MODEL, OPENROUTER_FREE_MODELS};
-use super::jsval::{as_str, number, object, prop, text};
+use super::jsval::{as_str, prop, text};
 use jscompat::{JsonValue, base64, js_regex, json_stringify, sort_by_number, to_primitive, trim};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -29,58 +29,32 @@ pub const OPENROUTER_SIGN_IN_TIMEOUT_MS: f64 = 10.0 * 60.0 * 1000.0;
 /// the timeout the host puts on each request (`withTimeout`)
 pub const REQUEST_TIMEOUT_MS: f64 = 20_000.0;
 
+str_enum!(
 /// `FreeConnectFailure`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FreeConnectFailure {
-    Cancelled,
-    Timeout,
-    Denied,
-    Invalid,
-    Network,
-}
+    pub enum FreeConnectFailure (as_str) { Cancelled => "cancelled", Timeout => "timeout", Denied => "denied", Invalid => "invalid", Network => "network" });
 
-impl FreeConnectFailure {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FreeConnectFailure::Cancelled => "cancelled",
-            FreeConnectFailure::Timeout => "timeout",
-            FreeConnectFailure::Denied => "denied",
-            FreeConnectFailure::Invalid => "invalid",
-            FreeConnectFailure::Network => "network",
-        }
-    }
-}
-
-/// `FreeConnectResult`
-#[derive(Debug, Clone, PartialEq)]
-pub enum FreeConnectResult {
-    Ok { api_key: String, model: String },
-    Failed(FreeConnectFailure),
+plain_enum! {
+    /// `FreeConnectResult`
+    #[derive(Debug, Clone, PartialEq)] pub enum FreeConnectResult { Ok { api_key: String, model: String }, Failed(FreeConnectFailure), }
 }
 
 impl FreeConnectResult {
     /// The object the TypeScript builds, its keys in the order it writes them.
     pub fn to_json(&self) -> JsonValue {
         match self {
-            FreeConnectResult::Ok { api_key, model } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("apiKey", text(api_key.as_str())),
-                ("model", text(model.as_str())),
-            ]),
-            FreeConnectResult::Failed(reason) => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("reason", text(reason.as_str())),
-            ]),
+            FreeConnectResult::Ok { api_key, model } => {
+                jobj! { "ok" => true, "apiKey" => text(api_key.as_str()), "model" => text(model.as_str()) }
+            }
+            FreeConnectResult::Failed(reason) => {
+                jobj! { "ok" => false, "reason" => text(reason.as_str()) }
+            }
         }
     }
 }
 
-/// `FreeConnectPage`: the page the browser shows once it is back on this PC
-#[derive(Debug, Clone, PartialEq)]
-pub struct FreeConnectPage {
-    pub lang: String,
-    pub title: String,
-    pub body: String,
+dto! {
+    /// `FreeConnectPage`: the page the browser shows once it is back on this PC
+    #[derive(Debug, Clone, PartialEq)] pub struct FreeConnectPage { pub lang: String, pub title: String, pub body: String }
 }
 
 /// the `RequestInit` fields the module sets, in the order it writes them
@@ -233,23 +207,14 @@ pub enum CallbackReply {
     },
 }
 
-/// What `waitForCode` settles with.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CodeResult {
-    Code(String),
-    Failed(FreeConnectFailure),
-}
-
-/// The state of one wait for the browser: `answered` and the promise of
-/// `waitForCode`. The host's servers call [`CodeWait::handle`] for each
-/// request; its timer, [`CodeWait::timeout`]; the abort listener,
-/// [`CodeWait::abort`].
-#[derive(Debug)]
-pub struct CodeWait {
-    pages_done: FreeConnectPage,
-    pages_failed: FreeConnectPage,
-    answered: bool,
-    outcome: Option<CodeResult>,
+dto! {
+    /// What `waitForCode` settles with.
+    #[derive(Debug, Clone, PartialEq)] pub enum CodeResult { Code(String), Failed(FreeConnectFailure), }
+    /// The state of one wait for the browser: `answered` and the promise of
+    /// `waitForCode`. The host's servers call [`CodeWait::handle`] for each
+    /// request; its timer, [`CodeWait::timeout`]; the abort listener,
+    /// [`CodeWait::abort`].
+    #[derive(Debug)] pub struct CodeWait { pages_done: FreeConnectPage, pages_failed: FreeConnectPage, answered: bool, outcome: Option<CodeResult> }
 }
 
 impl CodeWait {
@@ -408,11 +373,9 @@ pub fn exchange_open_router_code(
     verifier: &str,
 ) -> Result<String, FreeConnectFailure> {
     let attempt = (|| -> Result<Result<String, FreeConnectFailure>, String> {
-        let body = json_stringify(&object(vec![
-            ("code", text(code)),
-            ("code_verifier", text(verifier)),
-            ("code_challenge_method", text("S256")),
-        ]));
+        let body = json_stringify(
+            &jobj! { "code" => text(code), "code_verifier" => text(verifier), "code_challenge_method" => "S256" },
+        );
         let response = keyed_fetch(
             net,
             FetchRequest {
@@ -615,9 +578,5 @@ pub fn open_router_free_quota(net: &mut dyn FreeConnectNet, api_key: &str) -> Op
     let used = count(daily.and_then(|d| prop(d, "used")))?;
     let limit = count(daily.and_then(|d| prop(d, "limit")))?;
     let remaining = count(daily.and_then(|d| prop(d, "remaining")))?;
-    Some(object(vec![
-        ("used", number(used)),
-        ("limit", number(limit)),
-        ("remaining", number(remaining)),
-    ]))
+    Some(jobj! { "used" => used, "limit" => limit, "remaining" => remaining })
 }

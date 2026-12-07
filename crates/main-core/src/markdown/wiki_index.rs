@@ -36,9 +36,9 @@ pub trait VaultFs: WikiFs {
     fn mtime_ms(&mut self, path: &str) -> f64;
 }
 
-/// `nodeVaultFs()`
-pub struct NodeVaultFs<'a> {
-    fs: NodeWikiFs<'a>,
+dto! {
+    /// `nodeVaultFs()`
+    pub struct NodeVaultFs<'a> { fs: NodeWikiFs<'a> }
 }
 
 pub fn node_vault_fs(now_ms: &dyn Fn() -> f64) -> NodeVaultFs<'_> {
@@ -72,10 +72,9 @@ fn is_note_ext(ext: &str) -> bool {
     matches!(ext, ".md" | ".markdown" | ".txt")
 }
 
-/// The fence a line opens or closes, as the TypeScript's `inFence` walk keeps it.
-struct FenceWalk {
-    in_fence: bool,
-    fence: String,
+dto! {
+    /// The fence a line opens or closes, as the TypeScript's `inFence` walk keeps it.
+    struct FenceWalk { in_fence: bool, fence: String }
 }
 
 impl FenceWalk {
@@ -163,15 +162,9 @@ struct VaultFileEntry {
     tags: Vec<String>,
 }
 
-#[derive(Clone)]
-struct Edge {
-    target: String,
-    path: String,
-}
-
-struct EdgeMemo {
-    mtime_ms: f64,
-    to: Vec<Edge>,
+dto! {
+    #[derive(Clone)] struct Edge { target: String, path: String }
+    struct EdgeMemo { mtime_ms: f64, to: Vec<Edge> }
 }
 
 #[derive(Default)]
@@ -181,10 +174,9 @@ struct IndexState {
     edges: JsMap<EdgeMemo>,
 }
 
-/// The module-level `indexes` map of the TypeScript, per root.
-#[derive(Default)]
-pub struct WikiIndex {
-    indexes: HashMap<String, IndexState>,
+dto! {
+    /// The module-level `indexes` map of the TypeScript, per root.
+    #[derive(Default)] pub struct WikiIndex { indexes: HashMap<String, IndexState> }
 }
 
 /// `WikiBacklink`
@@ -215,11 +207,9 @@ pub struct WikiGraphNode {
     pub rel_path: String,
 }
 
-/// `WikiGraphEdge`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct WikiGraphEdge {
-    pub from: String,
-    pub to: String,
+dto! {
+    /// `WikiGraphEdge`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct WikiGraphEdge { pub from: String, pub to: String }
 }
 
 /// `WikiGraph`

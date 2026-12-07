@@ -293,9 +293,7 @@ fn node_json(schema: &ZodType) -> Obj {
     let mut json = Obj::new();
     match &schema.kind {
         Kind::Optional(inner) => {
-            if let Some(description) = &schema.description {
-                json.set("description", text(description));
-            }
+            jset!(json, ?"description" => &schema.description);
             let wrapped = node_json(inner);
             for (key, value) in wrapped.entries() {
                 if json.get(key).is_none() {
@@ -320,13 +318,7 @@ fn node_json(schema: &ZodType) -> Obj {
                     Check::Max(value) => narrow_max(&mut maximum, *value),
                 }
             }
-            json.set("type", text(if is_int { "integer" } else { "number" }));
-            if let Some(minimum) = minimum {
-                json.set("minimum", JsonValue::Number(minimum));
-            }
-            if let Some(maximum) = maximum {
-                json.set("maximum", JsonValue::Number(maximum));
-            }
+            jset!(json, "type" => text(if is_int { "integer" } else { "number" }), ?"minimum" => minimum, ?"maximum" => maximum);
         }
         Kind::Boolean => json.set("type", text("boolean")),
         Kind::Null => json.set("type", text("null")),
@@ -335,11 +327,7 @@ fn node_json(schema: &ZodType) -> Obj {
             if values.is_empty() {
                 json.set("not", JsonValue::Object(Obj::new()));
             } else {
-                json.set("type", text("string"));
-                json.set(
-                    "enum",
-                    JsonValue::Array(values.iter().map(|value| text(value)).collect()),
-                );
+                jset!(json, "type" => "string", "enum" => JsonValue::Array(values.iter().map(|value| text(value)).collect()));
             }
         }
         Kind::Array { element, checks } => {
@@ -352,14 +340,7 @@ fn node_json(schema: &ZodType) -> Obj {
                     Check::Max(value) => narrow_max(&mut maximum, *value),
                 }
             }
-            if let Some(minimum) = minimum {
-                json.set("minItems", JsonValue::Number(minimum));
-            }
-            if let Some(maximum) = maximum {
-                json.set("maxItems", JsonValue::Number(maximum));
-            }
-            json.set("type", text("array"));
-            json.set("items", JsonValue::Object(node_json(element)));
+            jset!(json, ?"minItems" => minimum, ?"maxItems" => maximum, "type" => "array", "items" => JsonValue::Object(node_json(element)));
         }
         Kind::Object { shape, loose } => json = object_json(shape, *loose),
         Kind::Record { key, value } => {
@@ -368,8 +349,7 @@ fn node_json(schema: &ZodType) -> Obj {
             if let Some(rewritten) = stringify_key_names(&names) {
                 names = rewritten;
             }
-            json.set("propertyNames", JsonValue::Object(names));
-            json.set("additionalProperties", JsonValue::Object(node_json(value)));
+            jset!(json, "propertyNames" => JsonValue::Object(names), "additionalProperties" => JsonValue::Object(node_json(value)));
             if !optional_in(value)
                 && let Some(keys) = values_of(key)
                 && !keys.is_empty()
@@ -392,9 +372,7 @@ fn node_json(schema: &ZodType) -> Obj {
             );
         }
     }
-    if let Some(description) = &schema.description {
-        json.set("description", text(description));
-    }
+    jset!(json, ?"description" => &schema.description);
     compact_type_union(&mut json);
     json
 }
@@ -536,8 +514,7 @@ fn stringify_key_names(json: &Obj) -> Option<Obj> {
         }
         rest.set(key, value.clone());
     }
-    rest.set("type", text("string"));
-    rest.set("pattern", text(pattern));
+    jset!(rest, "type" => "string", "pattern" => text(pattern));
     Some(rest)
 }
 
@@ -565,10 +542,9 @@ struct Issue {
     cont: Option<bool>,
 }
 
-/// a payload: the value (`None` is `undefined`) and the issues so far
-struct Parsed {
-    value: Option<JsonValue>,
-    issues: Vec<Issue>,
+dto! {
+    /// a payload: the value (`None` is `undefined`) and the issues so far
+    struct Parsed { value: Option<JsonValue>, issues: Vec<Issue> }
 }
 
 /// one issue of a failed parse

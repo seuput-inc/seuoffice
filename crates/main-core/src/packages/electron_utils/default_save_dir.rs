@@ -31,18 +31,11 @@ pub trait PathProvider {
     fn get_path(&self, name: &str) -> Result<String, Thrown>;
 }
 
-/// `SaveDirState.fallback`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SaveDirFallback {
-    pub blocked: String,
-    pub using: String,
-}
-
-/// `SaveDirState`
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct SaveDirState {
-    unusable_until: HashMap<String, f64>,
-    fallback: Option<SaveDirFallback>,
+dto! {
+    /// `SaveDirState.fallback`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct SaveDirFallback { pub blocked: String, pub using: String }
+    /// `SaveDirState`
+    #[derive(Debug, Default, Clone, PartialEq)] pub struct SaveDirState { unusable_until: HashMap<String, f64>, fallback: Option<SaveDirFallback> }
 }
 
 impl SaveDirState {
@@ -116,10 +109,9 @@ fn create_levels_authorized(
             Some(Ok(())) => {}
             Some(Err(error)) => return Ok(Err(error)),
             None => {
-                return Err(NodeError {
-                    code: None,
-                    message: "Directory admission did not execute mkdir".into(),
-                });
+                return Err(NodeError::plain(
+                    "Directory admission did not execute mkdir",
+                ));
             }
         }
     }
@@ -425,10 +417,7 @@ mod authorized_tests {
         }
     }
     fn expired() -> NodeError {
-        NodeError {
-            code: None,
-            message: "owner expired".into(),
-        }
+        NodeError::plain("owner expired")
     }
 
     #[test]

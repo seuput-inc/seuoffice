@@ -52,12 +52,9 @@ use crate::shell::renderer_disposal::Failure;
 
 // ---- small decisions ------------------------------------------------------
 
-/// what a Codex session gets from the folder's remembered choices
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodexStartChoices {
-    pub web_search: String,
-    pub network: bool,
+dto! {
+    /// what a Codex session gets from the folder's remembered choices
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct CodexStartChoices { pub web_search: String, pub network: bool }
 }
 
 /// `agentCodexStartChoices(provider, prefs)`: its web search and whether
@@ -202,12 +199,10 @@ pub fn agent_event_view(event: &JsonValue) -> Value {
     Value::Object(view)
 }
 
-/// one program's entry of `statuses` (`AiSubscriptionStatus`): its `state`
-/// and whether it says `meteredAccepted: true`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SubscriptionStatus {
-    pub state: String,
-    pub metered_accepted: bool,
+dto! {
+    /// one program's entry of `statuses` (`AiSubscriptionStatus`): its `state`
+    /// and whether it says `meteredAccepted: true`
+    #[derive(Debug, Clone, PartialEq)] pub struct SubscriptionStatus { pub state: String, pub metered_accepted: bool }
 }
 
 /// `agentConnections(statuses, meteredAccepted, blocked)`: whether each program
@@ -255,29 +250,19 @@ fn connections_json(connections: &[(&'static str, &'static str)]) -> Value {
 
 // ---- the window and its services ---------------------------------------
 
-/// a window as the handlers read it: `isDestroyed()` and its page's id
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowState {
-    pub destroyed: bool,
-    pub contents_id: i64,
-}
-
-/// A card shown in the window: its session and the template candidates it offered
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShownProposal {
-    pub owner_id: i64,
-    pub session_id: String,
-    pub proposal: SkillProposal,
-    pub candidates: Vec<AgentTemplateCandidate>,
+dto! {
+    /// a window as the handlers read it: `isDestroyed()` and its page's id
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct WindowState { pub destroyed: bool, pub contents_id: i64 }
+    /// A card shown in the window: its session and the template candidates it offered
+    #[derive(Debug, Clone, PartialEq)] pub struct ShownProposal { pub owner_id: i64, pub session_id: String, pub proposal: SkillProposal, pub candidates: Vec<AgentTemplateCandidate> }
 }
 
 /// Cards kept for their template buttons; the oldest go first
 const MAX_SHOWN_PROPOSALS: usize = 20;
 
-/// `shownProposals`
-#[derive(Debug, Default)]
-pub struct AgentWindowShown {
-    cards: JsMap<ShownProposal>,
+dto! {
+    /// `shownProposals`
+    #[derive(Debug, Default)] pub struct AgentWindowShown { cards: JsMap<ShownProposal> }
 }
 
 impl AgentWindowShown {
@@ -310,24 +295,11 @@ impl AgentWindowShown {
     }
 }
 
-/// `AgentTemplatePreviewOpener`'s input
-#[derive(Debug, Clone, PartialEq)]
-pub struct TemplatePreviewInput {
-    pub bytes: Vec<u8>,
-    pub file_name: String,
-    pub title: String,
-    pub tab_title: String,
-    pub text: String,
-    pub original_redacted: bool,
-    pub proposal: SkillProposal,
-    pub draft: Option<JsonValue>,
-}
-
-/// `UserSkillsResult<{ tabId, previewId }>`
-#[derive(Debug, Clone, PartialEq)]
-pub enum TemplatePreviewOutcome {
-    Opened { tab_id: String, preview_id: String },
-    Refused { reason: String },
+dto! {
+    /// `AgentTemplatePreviewOpener`'s input
+    #[derive(Debug, Clone, PartialEq)] pub struct TemplatePreviewInput { pub bytes: Vec<u8>, pub file_name: String, pub title: String, pub tab_title: String, pub text: String, pub original_redacted: bool, pub proposal: SkillProposal, pub draft: Option<JsonValue> }
+    /// `UserSkillsResult<{ tabId, previewId }>`
+    #[derive(Debug, Clone, PartialEq)] pub enum TemplatePreviewOutcome { Opened { tab_id: String, preview_id: String }, Refused { reason: String }, }
 }
 
 /// The window's services, as the handlers call them (the `deps` of the TypeScript and the
@@ -465,14 +437,9 @@ fn open_in_tab(host: &dyn AgentWindowHost, candidate: &AgentTemplateCandidate) -
         .any(|path| path.to_lowercase() == key)
 }
 
-/// what `readCandidate` answers
-#[derive(Debug, Clone, PartialEq)]
-pub enum CandidateRead {
-    Read {
-        bytes: Vec<u8>,
-        redaction: TemplateRedaction,
-    },
-    Refused(TemplateReadRefusal),
+dto! {
+    /// what `readCandidate` answers
+    #[derive(Debug, Clone, PartialEq)] pub enum CandidateRead { Read { bytes: Vec<u8>, redaction: TemplateRedaction, }, Refused(TemplateReadRefusal), }
 }
 
 /// `readCandidate(candidate)`: read a candidate and tell whether it can hold a redaction mark
@@ -507,11 +474,9 @@ pub fn agent_read_candidate(
 
 // ---- the skill tools ----------------------------------------------------
 
-/// `AgentMcpSession`: the window and the session a session's tools answer to
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgentMcpSession<'a> {
-    pub owner_id: i64,
-    pub session_id: &'a str,
+dto! {
+    /// `AgentMcpSession`: the window and the session a session's tools answer to
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct AgentMcpSession<'a> { pub owner_id: i64, pub session_id: &'a str }
 }
 
 /// `AgentSkillToolsDeps`: what the skill tools read of the window and the
@@ -586,16 +551,7 @@ impl AgentSkillTools<'_> {
             candidates: candidates.clone(),
         });
         let mut payload = serde_json::Map::new();
-        payload.insert("sessionId".into(), json!(self.session.session_id));
-        payload.insert(
-            "proposal".into(),
-            serde_json::to_value(&proposal).expect("a proposal prints"),
-        );
-        payload.insert(
-            "candidates".into(),
-            serde_json::to_value(candidates.iter().map(candidate_view).collect::<Vec<_>>())
-                .expect("candidates print"),
-        );
+        sset!(payload, "sessionId" => json!(self.session.session_id), "proposal" => serde_json::to_value(&proposal).expect("a proposal prints"), "candidates" => serde_json::to_value(candidates.iter().map(candidate_view).collect::<Vec<_>>()) .expect("candidates print"));
         if let Some(selected) = selected {
             payload.insert("selected".into(), json!(selected));
         }
@@ -792,12 +748,7 @@ impl AgentWindowStartPlan {
         next.mode = mode;
         host.write_prefs(&with_recent_folder(&next, &folder));
         let mut response = serde_json::Map::new();
-        response.insert("ok".into(), json!(true));
-        response.insert("sessionId".into(), json!(session_id));
-        response.insert(
-            "skills".into(),
-            serde_json::to_value(&skills).expect("skills print"),
-        );
+        sset!(response, "ok" => json!(true), "sessionId" => json!(session_id), "skills" => serde_json::to_value(&skills).expect("skills print"));
         // an empty list is still a list: the TypeScript tests the array, not its length
         if let Some(inside) = mcp_keep_inside {
             response.insert("mcpKeepInside".into(), json!(inside));
@@ -820,16 +771,13 @@ pub enum AgentWindowStartStep {
     Done(Value),
 }
 
-/// A start of the window that waits on the manager's [`AgentStartCall`]. Between the two the
-/// caller runs the other handlers (`stop`, `answer`, `send`, a closed window, a session event).
-pub struct AgentWindowStartJob {
-    state: Box<WindowStartState>,
+dto! {
+    /// A start of the window that waits on the manager's [`AgentStartCall`]. Between the two the
+    /// caller runs the other handlers (`stop`, `answer`, `send`, a closed window, a session event).
+    pub struct AgentWindowStartJob { state: Box<WindowStartState> }
 }
 
-struct WindowStartState {
-    plan: AgentWindowStartPlan,
-    job: AgentStartJob,
-}
+dto! { struct WindowStartState { plan: AgentWindowStartPlan, job: AgentStartJob } }
 
 fn window_start_step(
     host: &mut dyn AgentWindowHost,
@@ -938,11 +886,7 @@ pub fn agent_home_may_open(host: &dyn AgentWindowHost, sender: i64) -> bool {
 /// the `pickFolder` handler: the folder the person picked, `None` for null
 pub fn agent_pick_folder(host: &mut dyn AgentWindowHost, sender: i64) -> Option<String> {
     agent_owner_of(host, sender)?;
-    let mut options: JsObject<JsonValue> = JsObject::new();
-    options.set(
-        "properties",
-        JsonValue::Array(vec![JsonValue::String("openDirectory".to_owned())]),
-    );
+    let options = jobj! { #obj "properties" => JsonValue::Array(vec![JsonValue::String("openDirectory".to_owned())]) };
     let picked = host.show_open_dialog(&options);
     let canceled = picked.get("canceled").is_some_and(|c| c.truthy());
     let first = picked.get("filePaths").and_then(|paths| {
@@ -1187,11 +1131,9 @@ fn refusal_of(refusal: TemplateReadRefusal) -> TemplateRefusal {
     }
 }
 
-/// `AgentTemplateCheck`
-#[derive(Debug, Clone, PartialEq)]
-pub enum TemplateCheck {
-    Ok { redaction: TemplateRedaction },
-    Refused(TemplateRefusal),
+dto! {
+    /// `AgentTemplateCheck`
+    #[derive(Debug, Clone, PartialEq)] pub enum TemplateCheck { Ok { redaction: TemplateRedaction }, Refused(TemplateRefusal), }
 }
 
 /// the `templateCheck` handler
@@ -1213,11 +1155,9 @@ pub fn agent_template_check(
     }
 }
 
-/// `AgentTemplateAsIs`
-#[derive(Debug, Clone, PartialEq)]
-pub enum TemplateAsIs {
-    Ok { bytes: Vec<u8>, file_name: String },
-    Refused(TemplateRefusal),
+dto! {
+    /// `AgentTemplateAsIs`
+    #[derive(Debug, Clone, PartialEq)] pub enum TemplateAsIs { Ok { bytes: Vec<u8>, file_name: String }, Refused(TemplateRefusal), }
 }
 
 /// the `templateAsIs` handler: "save the
@@ -1250,11 +1190,9 @@ pub fn agent_template_as_is(
     }
 }
 
-/// `AgentTemplateBlank`
-#[derive(Debug, Clone, PartialEq)]
-pub enum TemplateBlank {
-    Ok { tab_id: String, preview_id: String },
-    Refused(TemplateRefusal),
+dto! {
+    /// `AgentTemplateBlank`
+    #[derive(Debug, Clone, PartialEq)] pub enum TemplateBlank { Ok { tab_id: String, preview_id: String }, Refused(TemplateRefusal), }
 }
 
 /// the `templateBlank` handler, first half: "make a blank template": the copy opens in a

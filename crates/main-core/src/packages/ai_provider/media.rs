@@ -40,254 +40,31 @@ pub const DEEPSEEK_MEDIA_BASE_URL: &str = "https://api.deepseek.com/v1";
 
 /// `AI_MEDIA_PROVIDERS` (the comments of the TypeScript catalog are in
 /// `packages/ai-provider/src/media.ts`)
-pub const AI_MEDIA_PROVIDERS: &[AiMediaProviderMeta] = &[
-    AiMediaProviderMeta {
-        id: "openai",
-        label: "OpenAI",
-        description: "GPT Image for generation and editing; GPT chat models for image analysis",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        default_base_url: "https://api.openai.com/v1",
-        image_protocol: Some("openai-images"),
-        image_models: &[
-            "gpt-image-2.5-sunburst",
-            "gpt-image-2.5-flare",
-            "gpt-image-2",
-            "gpt-image-1.5",
-            "gpt-image-1",
-            "gpt-image-1-mini",
-        ],
-        default_image_model: "gpt-image-2",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &[
-            "gpt-6.1-terra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-5.5",
-            "gpt-5.4-mini",
-        ],
-        default_analysis_model: "gpt-5.6-luna",
-        video_analysis: false,
-    },
-    AiMediaProviderMeta {
-        id: "gemini",
-        label: "Gemini",
-        description: "Gemini native image output (the Nano Banana family); Gemini reads images, video and audio",
-        key_placeholder: "AIza...",
-        needs_base_url: false,
-        default_base_url: "https://generativelanguage.googleapis.com/v1beta",
-        image_protocol: Some("gemini"),
-        image_models: &[
-            "gemini-nano-banana-2.1",
-            "gemini-3.1-flash-image",
-            "gemini-3-pro-image",
-            "gemini-3.1-flash-lite-image",
-            "gemini-2.5-flash-image",
-        ],
-        default_image_model: "gemini-nano-banana-2.1",
-        analysis_protocol: Some("gemini"),
-        analysis_models: &[
-            "gemini-4-argon",
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.1-pro-preview",
-            "gemini-3.6-flash",
-        ],
-        default_analysis_model: "gemini-3.8-flash",
-        video_analysis: true,
-    },
-    AiMediaProviderMeta {
-        id: "doubao",
-        label: "Doubao (Volcengine Ark)",
-        description: "Seedream image generation and editing; Doubao Seed reads images and video",
-        key_placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-        needs_base_url: false,
-        default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
-        image_protocol: Some("openai-images"),
-        image_models: &[
-            "doubao-seedream-5-0-pro-260628",
-            "doubao-seedream-5-0-flash-260915",
-            "doubao-seedream-5-0-260128",
-        ],
-        default_image_model: "doubao-seedream-5-0-pro-260628",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &[
-            "doubao-seed-2-1-pro-260915",
-            "doubao-seed-2-1-pro-260628",
-            "doubao-seed-2-1-turbo-260628",
-        ],
-        default_analysis_model: "doubao-seed-2-1-pro-260915",
-        video_analysis: true,
-    },
-    AiMediaProviderMeta {
-        id: "glm",
-        label: "GLM (Zhipu)",
-        description: "CogView image generation; GLM-V reads images and video",
-        key_placeholder: "xxxxxxxx.xxxxxxxx",
-        needs_base_url: false,
-        default_base_url: "https://open.bigmodel.cn/api/paas/v4",
-        image_protocol: Some("openai-images"),
-        image_models: &["glm-image", "cogview-4-250304", "cogview-3-flash"],
-        default_image_model: "glm-image",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &["glm-4.6v", "glm-4.6v-flash"],
-        default_analysis_model: "glm-4.6v",
-        video_analysis: true,
-    },
-    AiMediaProviderMeta {
-        id: "xai",
-        label: "Grok (xAI)",
-        description: "Grok Imagine image generation; Grok reads images",
-        key_placeholder: "xai-...",
-        needs_base_url: false,
-        default_base_url: "https://api.x.ai/v1",
-        image_protocol: Some("openai-images"),
-        image_models: &["grok-imagine-image-2.0", "grok-2-image-1212"],
-        default_image_model: "grok-imagine-image-2.0",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &["grok-4.6", "grok-4.5"],
-        default_analysis_model: "grok-4.6",
-        video_analysis: false,
-    },
-    AiMediaProviderMeta {
-        id: "qwen",
-        label: "Qwen (Alibaba Cloud)",
-        description: "Qwen-Image generation; Qwen-VL reads images and video (DashScope)",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        default_base_url: "https://dashscope.aliyuncs.com",
-        image_protocol: Some("dashscope"),
-        image_models: &[
-            "qwen-image-3.0-pro",
-            "qwen-image-3.0",
-            "qwen-image-2.0-pro",
-            "qwen-image-2.0",
-            "qwen-image-plus",
-            "qwen-image",
-        ],
-        default_image_model: "qwen-image-3.0-pro",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &[
-            "qwen3-vl-plus",
-            "qwen3-vl-flash",
-            "qwen3.8-max",
-            "qwen3.7-plus",
-        ],
-        default_analysis_model: "qwen3-vl-plus",
-        video_analysis: true,
-    },
-    AiMediaProviderMeta {
-        id: "minimax",
-        label: "MiniMax",
-        description: "Image generation; MiniMax-M3 reads images and video (use api.minimaxi.com/v1 for CN)",
-        key_placeholder: "eyJ...",
-        needs_base_url: false,
-        default_base_url: "https://api.minimax.io/v1",
-        image_protocol: Some("minimax"),
-        image_models: &["image-01"],
-        default_image_model: "image-01",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &["MiniMax-M3"],
-        default_analysis_model: "MiniMax-M3",
-        video_analysis: true,
-    },
-    AiMediaProviderMeta {
-        id: "stability",
-        label: "Stability AI",
-        description: "Stable Image Ultra/Core and Stable Diffusion 3.5 through the Stability REST API",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        default_base_url: "https://api.stability.ai",
-        image_protocol: Some("stability"),
-        image_models: &[
-            "stable-image-ultra",
-            "stable-image-core",
-            "sd3.5-large",
-            "sd3.5-medium",
-        ],
-        default_image_model: "stable-image-ultra",
-        analysis_protocol: None,
-        analysis_models: &[],
-        default_analysis_model: "",
-        video_analysis: false,
-    },
-    AiMediaProviderMeta {
-        id: "bfl",
-        label: "FLUX (Black Forest Labs)",
-        description: "FLUX image generation through the Black Forest Labs API",
-        key_placeholder: "API key",
-        needs_base_url: false,
-        default_base_url: "https://api.bfl.ai",
-        image_protocol: Some("bfl"),
-        image_models: &["flux-2-pro", "flux-3-image", "flux-pro-1.1"],
-        default_image_model: "flux-2-pro",
-        analysis_protocol: None,
-        analysis_models: &[],
-        default_analysis_model: "",
-        video_analysis: false,
-    },
-    AiMediaProviderMeta {
-        id: "microsoft",
-        label: "Microsoft (MAI-Image)",
-        description: "MAI-Image generation and editing through Microsoft Foundry; base URL is your resource endpoint (https://<resource>.services.ai.azure.com)",
-        key_placeholder: "API key",
-        needs_base_url: true,
-        default_base_url: "",
-        image_protocol: Some("mai"),
-        image_models: &[
-            "MAI-Image-2.6",
-            "MAI-Image-2.6-Flash",
-            "MAI-Image-2.5-Pro",
-            "MAI-Image-2.5-Flash",
-            "MAI-Image-2.5",
-        ],
-        default_image_model: "MAI-Image-2.6",
-        analysis_protocol: None,
-        analysis_models: &[],
-        default_analysis_model: "",
-        video_analysis: false,
-    },
-    AiMediaProviderMeta {
-        id: "deepseek",
-        label: "DeepSeek",
-        description: "DeepSeek V4.1 Flash reads images (native multimodal); no image generation",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        default_base_url: "https://api.deepseek.com/v1",
-        image_protocol: None,
-        image_models: &[],
-        default_image_model: "",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &["deepseek-flash"],
-        default_analysis_model: "deepseek-flash",
-        video_analysis: false,
-    },
-    AiMediaProviderMeta {
-        id: "custom",
-        label: "Custom",
-        description: "Any OpenAI-compatible endpoint: /images/generations and /chat/completions",
-        key_placeholder: "API Key",
-        needs_base_url: true,
-        default_base_url: "",
-        image_protocol: Some("openai-images"),
-        image_models: &[],
-        default_image_model: "",
-        analysis_protocol: Some("openai-chat"),
-        analysis_models: &[],
-        default_analysis_model: "",
-        video_analysis: false,
-    },
-];
+pub const AI_MEDIA_PROVIDERS: &[AiMediaProviderMeta] = {
+    macro_rules! rows {
+        ($($id:literal, $label:literal, $desc:literal, $ph:literal, $nbu:literal, $url:literal, $ip:expr, [$($im:literal),*], $dim:literal, $ap:expr, [$($am:literal),*], $dam:literal, $va:literal;)*) => {
+            &[$(AiMediaProviderMeta { id: $id, label: $label, description: $desc, key_placeholder: $ph, needs_base_url: $nbu, default_base_url: $url, image_protocol: $ip, image_models: &[$($im),*], default_image_model: $dim, analysis_protocol: $ap, analysis_models: &[$($am),*], default_analysis_model: $dam, video_analysis: $va }),*]
+        };
+    }
+    rows! {
+        "openai", "OpenAI", "GPT Image for generation and editing; GPT chat models for image analysis", "sk-...", false, "https://api.openai.com/v1", Some("openai-images"), ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2", "gpt-image-1.5", "gpt-image-1", "gpt-image-1-mini"], "gpt-image-2", Some("openai-chat"), ["gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4-mini"], "gpt-5.6-luna", false;
+        "gemini", "Gemini", "Gemini native image output (the Nano Banana family); Gemini reads images, video and audio", "AIza...", false, "https://generativelanguage.googleapis.com/v1beta", Some("gemini"), ["gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-3-pro-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"], "gemini-nano-banana-2.1", Some("gemini"), ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3.6-flash"], "gemini-3.8-flash", true;
+        "doubao", "Doubao (Volcengine Ark)", "Seedream image generation and editing; Doubao Seed reads images and video", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", false, "https://ark.cn-beijing.volces.com/api/v3", Some("openai-images"), ["doubao-seedream-5-0-pro-260628", "doubao-seedream-5-0-flash-260915", "doubao-seedream-5-0-260128"], "doubao-seedream-5-0-pro-260628", Some("openai-chat"), ["doubao-seed-2-1-pro-260915", "doubao-seed-2-1-pro-260628", "doubao-seed-2-1-turbo-260628"], "doubao-seed-2-1-pro-260915", true;
+        "glm", "GLM (Zhipu)", "CogView image generation; GLM-V reads images and video", "xxxxxxxx.xxxxxxxx", false, "https://open.bigmodel.cn/api/paas/v4", Some("openai-images"), ["glm-image", "cogview-4-250304", "cogview-3-flash"], "glm-image", Some("openai-chat"), ["glm-4.6v", "glm-4.6v-flash"], "glm-4.6v", true;
+        "xai", "Grok (xAI)", "Grok Imagine image generation; Grok reads images", "xai-...", false, "https://api.x.ai/v1", Some("openai-images"), ["grok-imagine-image-2.0", "grok-2-image-1212"], "grok-imagine-image-2.0", Some("openai-chat"), ["grok-4.6", "grok-4.5"], "grok-4.6", false;
+        "qwen", "Qwen (Alibaba Cloud)", "Qwen-Image generation; Qwen-VL reads images and video (DashScope)", "sk-...", false, "https://dashscope.aliyuncs.com", Some("dashscope"), ["qwen-image-3.0-pro", "qwen-image-3.0", "qwen-image-2.0-pro", "qwen-image-2.0", "qwen-image-plus", "qwen-image"], "qwen-image-3.0-pro", Some("openai-chat"), ["qwen3-vl-plus", "qwen3-vl-flash", "qwen3.8-max", "qwen3.7-plus"], "qwen3-vl-plus", true;
+        "minimax", "MiniMax", "Image generation; MiniMax-M3 reads images and video (use api.minimaxi.com/v1 for CN)", "eyJ...", false, "https://api.minimax.io/v1", Some("minimax"), ["image-01"], "image-01", Some("openai-chat"), ["MiniMax-M3"], "MiniMax-M3", true;
+        "stability", "Stability AI", "Stable Image Ultra/Core and Stable Diffusion 3.5 through the Stability REST API", "sk-...", false, "https://api.stability.ai", Some("stability"), ["stable-image-ultra", "stable-image-core", "sd3.5-large", "sd3.5-medium"], "stable-image-ultra", None, [], "", false;
+        "bfl", "FLUX (Black Forest Labs)", "FLUX image generation through the Black Forest Labs API", "API key", false, "https://api.bfl.ai", Some("bfl"), ["flux-2-pro", "flux-3-image", "flux-pro-1.1"], "flux-2-pro", None, [], "", false;
+        "microsoft", "Microsoft (MAI-Image)", "MAI-Image generation and editing through Microsoft Foundry; base URL is your resource endpoint (https://<resource>.services.ai.azure.com)", "API key", true, "", Some("mai"), ["MAI-Image-2.6", "MAI-Image-2.6-Flash", "MAI-Image-2.5-Pro", "MAI-Image-2.5-Flash", "MAI-Image-2.5"], "MAI-Image-2.6", None, [], "", false;
+        "deepseek", "DeepSeek", "DeepSeek V4.1 Flash reads images (native multimodal); no image generation", "sk-...", false, "https://api.deepseek.com/v1", None, [], "", Some("openai-chat"), ["deepseek-flash"], "deepseek-flash", false;
+        "custom", "Custom", "Any OpenAI-compatible endpoint: /images/generations and /chat/completions", "API Key", true, "", Some("openai-images"), [], "", Some("openai-chat"), [], "", false;
+    }
+};
 
-/// `MediaCapability`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaCapability {
-    Image,
-    Analysis,
-    Video,
+plain_enum! {
+    /// `MediaCapability`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum MediaCapability { Image, Analysis, Video, }
 }
 
 /// `getMediaProviderMeta(id)`: `None` for the selection values that name no
@@ -320,12 +97,7 @@ pub fn default_ai_media_settings() -> JsonValue {
         }
         providers.set(meta.id, object(entries));
     }
-    object(vec![
-        ("imageProvider", text("codex")),
-        ("analysisProvider", text("chat")),
-        ("videoAnalysisProvider", text("none")),
-        ("providers", JsonValue::Object(providers)),
-    ])
+    jobj! { "imageProvider" => "codex", "analysisProvider" => "chat", "videoAnalysisProvider" => "none", "providers" => JsonValue::Object(providers) }
 }
 
 /// `str(v, fallback)` of `resolveAiMediaSettings`
@@ -409,12 +181,7 @@ pub fn resolve_ai_media_settings(stored: Option<&JsonValue>) -> JsonValue {
     let video = coalesce(prop(stored, "videoAnalysisProvider"), Some(&video_fallback))
         .cloned()
         .unwrap_or(JsonValue::Null);
-    object(vec![
-        ("imageProvider", image_provider),
-        ("analysisProvider", analysis_provider),
-        ("videoAnalysisProvider", video),
-        ("providers", JsonValue::Object(providers)),
-    ])
+    jobj! { "imageProvider" => image_provider, "analysisProvider" => analysis_provider, "videoAnalysisProvider" => video, "providers" => JsonValue::Object(providers) }
 }
 
 /// The ids of `AI_MEDIA_PROVIDERS`, in catalog order.

@@ -156,19 +156,13 @@ fn publish(
     let publish_target = target.to_owned();
     let result = admitted(authorize, move || {
         if !stage_handle_matches(&publish_parent, &publish_dir)? {
-            return Err(NodeError {
-                code: None,
-                message: "project document folder changed".into(),
-            });
+            return Err(NodeError::plain("project document folder changed"));
         }
         let mut plan = effect_plan
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(prepared) = plan.take() else {
-            return Err(NodeError {
-                code: None,
-                message: "project publication already used".into(),
-            });
+            return Err(NodeError::plain("project publication already used"));
         };
         match prepared.publish() {
             Ok(receipt) => Ok(receipt),
@@ -224,10 +218,7 @@ fn publish(
     )?;
     admitted(authorize, move || {
         if !staging_windows::handle_matches_path(&parent, &dir)? {
-            return Err(NodeError {
-                code: None,
-                message: "project document folder changed".into(),
-            });
+            return Err(NodeError::plain("project document folder changed"));
         }
         staging_windows::publish_project_data_exclusive_receipt(&mut staged, plan)
     })?
@@ -270,12 +261,7 @@ mod tests {
             folder.text(),
             &target,
             b"draft",
-            std::sync::Arc::new(|_| {
-                Err(NodeError {
-                    code: None,
-                    message: "owner released".into(),
-                })
-            }),
+            std::sync::Arc::new(|_| Err(NodeError::plain("owner released"))),
         );
         assert!(result.is_err());
         assert!(!std::path::Path::new(&target).exists());
@@ -373,13 +359,7 @@ mod tests {
         let cleanup = ProjectCleanup::pending(pending);
         let copy = cleanup.clone();
         let error = WriteGuardError::Cleanup {
-            original: Box::new(
-                NodeError {
-                    code: Some("EACCES"),
-                    message: "original failure".into(),
-                }
-                .into(),
-            ),
+            original: Box::new(NodeError::with_code("EACCES", "original failure").into()),
             cleanup: cleanup.clone(),
         };
         assert_eq!(error.code(), Some("EACCES"));

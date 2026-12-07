@@ -6,20 +6,7 @@
 use super::pdfium::{Pdfium, subarray};
 use jscompat::{math_max, math_min, math_round};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlankReason {
-    Empty,
-    NearlyWhite,
-}
-
-impl BlankReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BlankReason::Empty => "empty",
-            BlankReason::NearlyWhite => "nearly-white",
-        }
-    }
-}
+str_enum!(pub enum BlankReason (as_str) { Empty => "empty", NearlyWhite => "nearly-white" });
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageThumb {
@@ -38,11 +25,7 @@ pub struct BlankPageCandidate {
     pub thumb: Option<PageThumb>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct BlankPagesResult {
-    pub page_count: i32,
-    pub candidates: Vec<BlankPageCandidate>,
-}
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct BlankPagesResult { pub page_count: i32, pub candidates: Vec<BlankPageCandidate> } }
 
 /// pixels on the long side of the page render the judgement looks at
 pub const RENDER_LONG_SIDE: f64 = 600.0;

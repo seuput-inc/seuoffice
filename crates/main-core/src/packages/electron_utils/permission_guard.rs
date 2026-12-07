@@ -220,18 +220,9 @@ pub fn permission_allowed(policy: &PermissionPolicy, ask: &PermissionAsk) -> boo
     media.iter().all(|kind| kind == "audio") && (policy.microphone_open)(web_contents_id)
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct RequestDetails {
-    pub is_main_frame: bool,
-    pub requesting_url: Option<String>,
-    pub media_types: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct CheckDetails {
-    pub is_main_frame: bool,
-    pub requesting_url: Option<String>,
-    pub media_type: Option<String>,
+dto! {
+    #[derive(Debug, Clone, Default)] pub struct RequestDetails { pub is_main_frame: bool, pub requesting_url: Option<String>, pub media_types: Option<Vec<String>> }
+    #[derive(Debug, Clone, Default)] pub struct CheckDetails { pub is_main_frame: bool, pub requesting_url: Option<String>, pub media_type: Option<String> }
 }
 
 /// The session's answer to a page asking for a permission: `callback` is

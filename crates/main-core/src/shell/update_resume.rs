@@ -24,13 +24,9 @@ pub const RESPONSE_TIMEOUT_MS: f64 = 30_000.0;
 
 const RESUME_DIR_NAME: &str = "resume";
 
-/// What `onProgress` is handed
-#[derive(Debug, Clone, PartialEq)]
-pub struct Progress {
-    pub total: f64,
-    pub delta: f64,
-    pub transferred: f64,
-    pub percent: f64,
+dto! {
+    /// What `onProgress` is handed
+    #[derive(Debug, Clone, PartialEq)] pub struct Progress { pub total: f64, pub delta: f64, pub transferred: f64, pub percent: f64 }
 }
 
 /// One read of a response body (`for await (const chunk of streamIn)`).
@@ -84,12 +80,9 @@ pub fn install_resume_download(executor_has_download_function: bool) -> bool {
     executor_has_download_function
 }
 
-/// `resumePaths`
-struct PartPaths {
-    dir: String,
-    part_path: String,
-    meta_path: String,
-    base: String,
+dto! {
+    /// `resumePaths`
+    struct PartPaths { dir: String, part_path: String, meta_path: String, base: String }
 }
 
 fn resume_paths(destination: &str) -> PartPaths {
@@ -104,11 +97,9 @@ fn resume_paths(destination: &str) -> PartPaths {
     }
 }
 
-/// `PartMeta`
-#[derive(Default)]
-struct PartMeta {
-    if_range: Option<String>,
-    sha512: Option<String>,
+dto! {
+    /// `PartMeta`
+    #[derive(Default)] struct PartMeta { if_range: Option<String>, sha512: Option<String> }
 }
 
 /// `readPart`: anything unproven restarts from byte 0
@@ -214,10 +205,7 @@ fn sha512_of(file: &str, hex: bool) -> Result<String, NodeError> {
 
 /// `DownloadAbortedError`
 fn aborted(reason: &str) -> NodeError {
-    NodeError {
-        code: None,
-        message: format!("resumable download aborted: {reason}"),
-    }
+    NodeError::plain(format!("resumable download aborted: {reason}"))
 }
 
 fn plain(message: String) -> NodeError {
@@ -286,11 +274,10 @@ fn delete_header(headers: &mut Vec<(String, String)>, key: &str) {
     headers.retain(|h| h.0 != key);
 }
 
-/// The options of `download`: `sha512` (`None` when absent or null) and
-/// `headers` as `Object.entries` lists them (`None` for a non-string value).
-pub struct DownloadOptions<'a> {
-    pub sha512: Option<&'a str>,
-    pub headers: &'a [(String, Option<String>)],
+dto! {
+    /// The options of `download`: `sha512` (`None` when absent or null) and
+    /// `headers` as `Object.entries` lists them (`None` for a non-string value).
+    pub struct DownloadOptions<'a> { pub sha512: Option<&'a str>, pub headers: &'a [(String, Option<String>)] }
 }
 
 /// `resumeDownload`: `Err` is what the promise rejects with.

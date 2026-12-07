@@ -44,13 +44,9 @@ const ENTRY_CHILD: u64 = 76;
 const ENTRY_START: u64 = 116;
 const ENTRY_SIZE: u64 = 120;
 
-/// `Ole2FailureCode`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ole2FailureCode {
-    NotCfb,
-    Truncated,
-    LimitsExceeded,
-    Corrupt,
+plain_enum! {
+    /// `Ole2FailureCode`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Ole2FailureCode { NotCfb, Truncated, LimitsExceeded, Corrupt, }
 }
 
 /// Why `assertCompoundFile` threw.

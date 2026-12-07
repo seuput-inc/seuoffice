@@ -33,12 +33,13 @@ pub mod pair_queue;
 #[cfg(any(unix, windows))]
 pub mod strict_marker;
 
+use crate::common::JsonExt;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use jscompat::node_path::host::{basename, dirname, extname, is_absolute, join, relative, resolve};
-use jscompat::{JsObject, JsonValue, js_regex, json_parse, random_uuid, sha1_hex};
+use jscompat::{JsonValue, js_regex, json_parse, random_uuid, sha1_hex};
 
 use super::atomic_write::{
     atomic_move_file, atomic_write_file, temp_path_beside, write_json_atomic,
@@ -68,30 +69,11 @@ pub enum RecoveryCopyState {
     RestoreChosen,
 }
 
-impl RecoveryCopyState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RecoveryCopyState::Undecided => "undecided",
-            RecoveryCopyState::Later => "later",
-            RecoveryCopyState::RestoreChosen => "restoreChosen",
-        }
-    }
+impl_str_enum!(both RecoveryCopyState { Undecided => "undecided", Later => "later", RestoreChosen => "restoreChosen" });
 
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "undecided" => Some(RecoveryCopyState::Undecided),
-            "later" => Some(RecoveryCopyState::Later),
-            "restoreChosen" => Some(RecoveryCopyState::RestoreChosen),
-            _ => None,
-        }
-    }
-}
-
-/// a document with a file on disk
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveryFileIdentity {
-    pub kind: RecoveryEditorKind,
-    pub file_path: String,
+dto! {
+    /// a document with a file on disk
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveryFileIdentity { pub kind: RecoveryEditorKind, pub file_path: String }
 }
 
 /// a document that was never saved; `ext` is the format its copy is written in
@@ -103,11 +85,9 @@ pub struct RecoveryUntitledIdentity {
     pub ext: String,
 }
 
-/// `RecoveryIdentity`
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecoveryIdentity {
-    File(RecoveryFileIdentity),
-    Untitled(RecoveryUntitledIdentity),
+dto! {
+    /// `RecoveryIdentity`
+    #[derive(Debug, Clone, PartialEq)] pub enum RecoveryIdentity { File(RecoveryFileIdentity), Untitled(RecoveryUntitledIdentity), }
 }
 
 impl RecoveryIdentity {
@@ -119,45 +99,13 @@ impl RecoveryIdentity {
     }
 }
 
+str_enum!(
 /// `RecoveryDeleteReason`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryDeleteReason {
-    Saved,
-    DontSave,
-    Discarded,
-    ClosedClean,
-}
+    pub enum RecoveryDeleteReason (parse) { Saved => "saved", DontSave => "dontSave", Discarded => "discarded", ClosedClean => "closedClean" });
 
-impl RecoveryDeleteReason {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "saved" => Some(RecoveryDeleteReason::Saved),
-            "dontSave" => Some(RecoveryDeleteReason::DontSave),
-            "discarded" => Some(RecoveryDeleteReason::Discarded),
-            "closedClean" => Some(RecoveryDeleteReason::ClosedClean),
-            _ => None,
-        }
-    }
-}
-
+str_enum!(
 /// `RecoveryLaunchDecision`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryLaunchDecision {
-    Restore,
-    Discard,
-    Later,
-}
-
-impl RecoveryLaunchDecision {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "restore" => Some(RecoveryLaunchDecision::Restore),
-            "discard" => Some(RecoveryLaunchDecision::Discard),
-            "later" => Some(RecoveryLaunchDecision::Later),
-            _ => None,
-        }
-    }
-}
+    pub enum RecoveryLaunchDecision (parse) { Restore => "restore", Discard => "discard", Later => "later" });
 
 /// `RecoveryCopyInfo`
 #[derive(Debug, Clone, PartialEq)]
@@ -188,38 +136,16 @@ pub struct RecoveryCopyInfo {
     pub formulas_dropped: Option<f64>,
 }
 
-/// `RecoveryOpenPlan`
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecoveryOpenPlan {
-    None,
-    Restore(RecoveryCopyInfo),
-    Ask(RecoveryCopyInfo),
-}
-
-/// `RecoveryWriteTicket`: a snapshot of a document's delete epoch.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveryWriteTicket {
-    pub key: String,
-    pub epoch: u64,
-}
-
-/// `RecoveryWriteResult`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryWriteResult {
-    Written,
-    Superseded,
-}
-
-/// `deleteCopy`'s answer
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryDeleteResult {
-    Deleted,
-    Refused,
-}
-
-pub struct RecoveryDeletePlan {
-    copy: String,
-    meta: String,
+dto! {
+    /// `RecoveryOpenPlan`
+    #[derive(Debug, Clone, PartialEq)] pub enum RecoveryOpenPlan { None, Restore(RecoveryCopyInfo), Ask(RecoveryCopyInfo), }
+    /// `RecoveryWriteTicket`: a snapshot of a document's delete epoch.
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveryWriteTicket { pub key: String, pub epoch: u64 }
+    /// `RecoveryWriteResult`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RecoveryWriteResult { Written, Superseded, }
+    /// `deleteCopy`'s answer
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RecoveryDeleteResult { Deleted, Refused, }
+    pub struct RecoveryDeletePlan { copy: String, meta: String }
 }
 
 impl RecoveryDeletePlan {
@@ -261,22 +187,14 @@ impl RecoveryDeletePlan {
     }
 }
 
-pub struct RecoveryWritePlan {
-    copy: String,
-    metadata: JsonValue,
-    ticket: RecoveryWriteTicket,
-}
+dto! { pub struct RecoveryWritePlan { copy: String, metadata: JsonValue, ticket: RecoveryWriteTicket } }
 
 type RecoveryCopyWriter<'a> = dyn FnMut(&str, &[u8]) -> Result<(), NodeError> + 'a;
 
-/// Immutable payload prepared after serialization and before entering the
-/// identity FIFO. It is not a publication or a recovery-generation witness.
-pub struct OwnedPreparedRecoveryWrite {
-    plan: RecoveryWritePlan,
-    bytes: Vec<u8>,
-    metadata_bytes: Vec<u8>,
-    queue: std::sync::Arc<pair_queue::RecoveryPairQueue>,
-    pair_ticket: pair_queue::RecoveryPairTicket,
+dto! {
+    /// Immutable payload prepared after serialization and before entering the
+    /// identity FIFO. It is not a publication or a recovery-generation witness.
+    pub struct OwnedPreparedRecoveryWrite { plan: RecoveryWritePlan, bytes: Vec<u8>, metadata_bytes: Vec<u8>, queue: std::sync::Arc<pair_queue::RecoveryPairQueue>, pair_ticket: pair_queue::RecoveryPairTicket }
 }
 
 impl OwnedPreparedRecoveryWrite {
@@ -476,14 +394,11 @@ impl EntryStamp {
     }
 }
 
-/// The plan rewrites only the metadata entry, so it pins only the copy object:
-/// our own metadata republication (for example `mark_loaded`) of the same copy
-/// must not invalidate it, while a replacement copy must.
-pub struct RecoveryMetadataPlan {
-    path: String,
-    metadata: JsonValue,
-    copy_path: String,
-    expected_copy: Option<EntryStamp>,
+dto! {
+    /// The plan rewrites only the metadata entry, so it pins only the copy object:
+    /// our own metadata republication (for example `mark_loaded`) of the same copy
+    /// must not invalidate it, while a replacement copy must.
+    pub struct RecoveryMetadataPlan { path: String, metadata: JsonValue, copy_path: String, expected_copy: Option<EntryStamp> }
 }
 
 impl RecoveryMetadataPlan {
@@ -549,28 +464,11 @@ pub struct RecoveryCopyFilter {
     pub untitled: Option<bool>,
 }
 
-/// `adoptUntitledCopy`'s options
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveryAdoptOptions {
-    pub title: String,
-    pub ext: String,
-    pub state: Option<RecoveryCopyState>,
-    pub original_path: Option<String>,
-}
-
-pub struct RecoveryAdoptPlan {
-    source: String,
-    target: String,
-    identity: RecoveryUntitledIdentity,
-    metadata: JsonValue,
-}
-
-#[derive(Clone, Copy)]
-enum RecoveryAdoptAction<'a> {
-    MakeDirectory(&'a str),
-    WriteMetadata(&'a str, &'a JsonValue),
-    Rename(&'a str, &'a str),
-    Remove(&'a str),
+dto! {
+    /// `adoptUntitledCopy`'s options
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveryAdoptOptions { pub title: String, pub ext: String, pub state: Option<RecoveryCopyState>, pub original_path: Option<String> }
+    pub struct RecoveryAdoptPlan { source: String, target: String, identity: RecoveryUntitledIdentity, metadata: JsonValue }
+    #[derive(Clone, Copy)] enum RecoveryAdoptAction<'a> { MakeDirectory(&'a str), WriteMetadata(&'a str, &'a JsonValue), Rename(&'a str, &'a str), Remove(&'a str), }
 }
 
 fn create_adoption_directory(
@@ -900,10 +798,7 @@ fn file_copy_ext(kind: &str, file_path: &str) -> String {
 }
 
 fn plain(message: impl Into<String>) -> NodeError {
-    NodeError {
-        code: None,
-        message: message.into(),
-    }
+    NodeError::plain(message)
 }
 
 fn assert_kind(kind: &str) -> Result<(), NodeError> {
@@ -958,37 +853,11 @@ pub fn recovery_copy_path(
     ]))
 }
 
-pub struct RecoveryPinnedRead {
-    identity: RecoveryIdentity,
-    path: String,
-    copy: fs::File,
-    metadata: Option<fs::File>,
-    metadata_error: Option<String>,
-    parent: Option<fs::File>,
-}
-
-pub struct RecoveryPinnedSnapshot {
-    pub bytes: Vec<u8>,
-    pub original_path: Option<String>,
-    pub formulas_dropped: Option<f64>,
-    identity: RecoveryIdentity,
-    path: String,
-    meta: Option<RecoveryCopyMeta>,
-    metadata_bytes: Option<Vec<u8>>,
-    copy_mtime_ms: Option<f64>,
-    copy_handle: fs::File,
-    metadata_handle: Option<fs::File>,
-    metadata_error: Option<String>,
-    parent_handle: Option<fs::File>,
-}
-
-/// Saved-document recovery retains the exact copy read, not merely its path.
-pub enum SavedRecoveryOpenResult {
-    Original,
-    Restore {
-        snapshot: std::sync::Arc<RecoveryPinnedSnapshot>,
-        copy: Box<RecoveryCopyInfo>,
-    },
+dto! {
+    pub struct RecoveryPinnedRead { identity: RecoveryIdentity, path: String, copy: fs::File, metadata: Option<fs::File>, metadata_error: Option<String>, parent: Option<fs::File> }
+    pub struct RecoveryPinnedSnapshot { pub bytes: Vec<u8>, pub original_path: Option<String>, pub formulas_dropped: Option<f64>, identity: RecoveryIdentity, path: String, meta: Option<RecoveryCopyMeta>, metadata_bytes: Option<Vec<u8>>, copy_mtime_ms: Option<f64>, copy_handle: fs::File, metadata_handle: Option<fs::File>, metadata_error: Option<String>, parent_handle: Option<fs::File> }
+    /// Saved-document recovery retains the exact copy read, not merely its path.
+    pub enum SavedRecoveryOpenResult { Original, Restore { snapshot: std::sync::Arc<RecoveryPinnedSnapshot>, copy: Box<RecoveryCopyInfo>, }, }
 }
 
 impl RecoveryPinnedSnapshot {
@@ -1238,39 +1107,16 @@ fn queue_key(copy_path: &str) -> String {
 
 // ---- metadata ----
 
-/// `RecoveryCopyMeta`
-struct RecoveryCopyMeta {
-    kind: RecoveryEditorKind,
-    file_path: Option<String>,
-    untitled_id: Option<String>,
-    title: String,
-    written_at: f64,
-    run_id: String,
-    state: RecoveryCopyState,
-    original_path: Option<String>,
-    formulas_dropped: Option<f64>,
+dto! {
+    /// `RecoveryCopyMeta`
+    struct RecoveryCopyMeta { kind: RecoveryEditorKind, file_path: Option<String>, untitled_id: Option<String>, title: String, written_at: f64, run_id: String, state: RecoveryCopyState, original_path: Option<String>, formulas_dropped: Option<f64> }
 }
 
 impl RecoveryCopyMeta {
     /// the object as `JSON.stringify` writes it: the keys in the order of the literal
     fn to_json(&self) -> JsonValue {
         let text = |s: &Option<String>| s.clone().map_or(JsonValue::Null, JsonValue::String);
-        let mut meta = JsObject::new();
-        meta.set("version", JsonValue::Number(1.0));
-        meta.set("kind", JsonValue::String(self.kind.clone()));
-        meta.set("filePath", text(&self.file_path));
-        meta.set("untitledId", text(&self.untitled_id));
-        meta.set("title", JsonValue::String(self.title.clone()));
-        meta.set("writtenAt", JsonValue::Number(self.written_at));
-        meta.set("runId", JsonValue::String(self.run_id.clone()));
-        meta.set("state", JsonValue::String(self.state.as_str().to_owned()));
-        if let Some(path) = &self.original_path {
-            meta.set("originalPath", JsonValue::String(path.clone()));
-        }
-        if let Some(count) = self.formulas_dropped {
-            meta.set("formulasDropped", JsonValue::Number(count));
-        }
-        JsonValue::Object(meta)
+        jobj! { "version" => 1.0, "kind" => &self.kind, "filePath" => text(&self.file_path), "untitledId" => text(&self.untitled_id), "title" => &self.title, "writtenAt" => self.written_at, "runId" => &self.run_id, "state" => JsonValue::String(self.state.as_str().to_owned()), ?"originalPath" => &self.original_path, ?"formulasDropped" => self.formulas_dropped }
     }
 }
 
@@ -1322,10 +1168,7 @@ fn parse_meta(text: &str, identity: &RecoveryIdentity) -> Option<RecoveryCopyMet
         }
     }
     let original = string("originalPath");
-    let dropped = match meta.get("formulasDropped") {
-        Some(JsonValue::Number(x)) => Some(*x),
-        _ => None,
-    };
+    let dropped = meta.f64_field("formulasDropped");
     Some(RecoveryCopyMeta {
         kind: identity.kind().to_owned(),
         file_path: string("filePath"),
@@ -1449,10 +1292,7 @@ pub fn create_recovery_store<'a>(
     RecoveryStore { options, shared }
 }
 
-pub struct RecoveryStore<'a> {
-    options: RecoveryStoreOptions<'a>,
-    shared: &'a SharedRecoveryState,
-}
+dto! { pub struct RecoveryStore<'a> { options: RecoveryStoreOptions<'a>, shared: &'a SharedRecoveryState } }
 
 type Land<'l> = &'l mut dyn FnMut(
     &str,

@@ -37,52 +37,22 @@ use crate::packages::electron_utils::recovery_store::{
     RecoveryUntitledIdentity, RecoveryWriteOptions, RecoveryWriteResult, new_untitled_recovery_id,
 };
 
-/// how the last close check of a tab ended
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocsCloseOutcome {
-    Clean,
-    Saved,
-    DontSave,
+plain_enum! {
+    /// how the last close check of a tab ended
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DocsCloseOutcome { Clean, Saved, DontSave, }
 }
 
+str_enum!(
 /// the format an untitled document's copy is written in
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocsUntitledExt {
-    Docx,
-    Odt,
-}
+    pub enum DocsUntitledExt (as_str) { Docx => ".docx", Odt => ".odt" });
 
-impl DocsUntitledExt {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DocsUntitledExt::Docx => ".docx",
-            DocsUntitledExt::Odt => ".odt",
-        }
-    }
-}
-
-/// `DocsCopyTarget`: the copy a tab writes, its file's or its untitled document's
-#[derive(Debug, Clone, PartialEq)]
-pub enum DocsCopyTarget {
-    File(String),
-    Untitled(DocsUntitledExt),
-}
-
-/// `DocsOpenRecovery`: what the opening of a file decided
-#[derive(Debug, Clone, PartialEq)]
-pub enum DocsOpenRecovery {
-    Original,
-    Restore {
-        bytes: Vec<u8>,
-        copy: Option<Box<RecoveryCopyInfo>>,
-    },
-}
-
-/// what `writeCopy` answered
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocsWriteResult {
-    Written,
-    Skipped,
+dto! {
+    /// `DocsCopyTarget`: the copy a tab writes, its file's or its untitled document's
+    #[derive(Debug, Clone, PartialEq)] pub enum DocsCopyTarget { File(String), Untitled(DocsUntitledExt), }
+    /// `DocsOpenRecovery`: what the opening of a file decided
+    #[derive(Debug, Clone, PartialEq)] pub enum DocsOpenRecovery { Original, Restore { bytes: Vec<u8>, copy: Option<Box<RecoveryCopyInfo>>, }, }
+    /// what `writeCopy` answered
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DocsWriteResult { Written, Skipped, }
 }
 
 /// `resolveOpen`'s options
@@ -103,11 +73,9 @@ pub struct TakeUntitledOptions<'a> {
     pub accept: &'a dyn Fn(&[u8]) -> bool,
 }
 
-/// what `takeUntitledCopy` answers
-#[derive(Debug, Clone, PartialEq)]
-pub struct TakenCopy {
-    pub bytes: Vec<u8>,
-    pub identity: RecoveryUntitledIdentity,
+dto! {
+    /// what `takeUntitledCopy` answers
+    #[derive(Debug, Clone, PartialEq)] pub struct TakenCopy { pub bytes: Vec<u8>, pub identity: RecoveryUntitledIdentity }
 }
 
 /// `createDocsRecovery(store)`

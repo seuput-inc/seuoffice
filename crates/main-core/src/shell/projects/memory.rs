@@ -141,11 +141,9 @@ pub struct MemoryOpContext {
     pub header: String,
 }
 
-/// `Extract<ProjectMemoryRefusal, 'not-found' | 'invalid'>`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryOpRefusal {
-    NotFound,
-    Invalid,
+dto! {
+    /// `Extract<ProjectMemoryRefusal, 'not-found' | 'invalid'>`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum MemoryOpRefusal { NotFound, Invalid, }
 }
 
 impl From<MemoryOpRefusal> for ProjectMemoryRefusal {

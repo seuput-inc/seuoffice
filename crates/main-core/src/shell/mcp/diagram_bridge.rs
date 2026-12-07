@@ -42,9 +42,9 @@ pub trait DiagramBridgeSync {
     fn warn(&self, message: &str, error: &str);
 }
 
-/// `createDiagramControl(deps)`
-pub struct DiagramBridge<'h> {
-    sync: Rc<dyn DiagramBridgeSync + 'h>,
+dto! {
+    /// `createDiagramControl(deps)`
+    pub struct DiagramBridge<'h> { sync: Rc<dyn DiagramBridgeSync + 'h> }
 }
 
 /// `createDiagramControl(deps)`

@@ -32,7 +32,7 @@ use crate::packages::file_parse::attachable::{
     attachable_max_bytes, is_attachable_ext_exact,
 };
 use crate::packages::file_parse::diagram::diagram_picture_ext_of_name;
-use crate::packages::i18n::{I18n, Lang, create_i18n};
+use crate::packages::i18n::{I18n, Lang};
 use jscompat::node_path::host::{basename, extname, join};
 use jscompat::{
     JsObject, JsonValue, base64, js_regex, math_round, number_to_string, slice_utf16,
@@ -106,13 +106,7 @@ const ATTACH_STRINGS: &[(&str, &str, &str)] = &[
 
 /// `createI18n(ATTACH_STRINGS)`
 fn attach_i18n() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in ATTACH_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(ATTACH_STRINGS)
 }
 
 /// `ATTACHMENT_MAX_BYTES`: the largest file read as an attachment
@@ -129,22 +123,11 @@ pub fn attachment_exts() -> Vec<&'static str> {
     attachable_exts()
 }
 
-/// `statSync(path)`: what the module reads of it
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FileStat {
-    pub size: f64,
-    pub mtime_ms: f64,
-    pub is_file: bool,
-}
-
-/// what `parseFileToText` answered
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedText {
-    pub ok: bool,
-    pub kind: Option<String>,
-    pub text: Option<String>,
-    pub damaged: bool,
-    pub error: Option<String>,
+dto! {
+    /// `statSync(path)`: what the module reads of it
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct FileStat { pub size: f64, pub mtime_ms: f64, pub is_file: bool }
+    /// what `parseFileToText` answered
+    #[derive(Debug, Clone, PartialEq)] pub struct ParsedText { pub ok: bool, pub kind: Option<String>, pub text: Option<String>, pub damaged: bool, pub error: Option<String> }
 }
 
 /// What the module reaches outside itself. A `Result` is `Err` where the
@@ -242,12 +225,9 @@ fn stat_attachment(host: &mut dyn AttachmentsHost, file_path: &str) -> Result<Js
         let reason = tm(host, "errImageTooLarge", None);
         return Err(format!("{name}: {reason}"));
     }
-    Ok(object(vec![
-        ("path", text(file_path)),
-        ("name", text(name)),
-        ("ext", text(ext)),
-        ("sizeBytes", number(stat.size)),
-    ]))
+    Ok(
+        jobj! { "path" => text(file_path), "name" => text(name), "ext" => text(ext), "sizeBytes" => stat.size },
+    )
 }
 
 /// `collectAttachments(paths)`: the files that may be attached, with a reason
@@ -267,18 +247,12 @@ pub fn collect_attachments(host: &mut dyn AttachmentsHost, paths: &[JsonValue]) 
             Err(error) => rejected.push(text(error)),
         }
     }
-    object(vec![
-        ("accepted", JsonValue::Array(accepted)),
-        ("rejected", JsonValue::Array(rejected)),
-    ])
+    jobj! { "accepted" => JsonValue::Array(accepted), "rejected" => JsonValue::Array(rejected) }
 }
 
-/// text already read, by path: `{ stamp, text }`
-#[derive(Debug, Clone, PartialEq)]
-struct CachedText {
-    path: String,
-    stamp: String,
-    text: String,
+dto! {
+    /// text already read, by path: `{ stamp, text }`
+    #[derive(Debug, Clone, PartialEq)] struct CachedText { path: String, stamp: String, text: String }
 }
 
 /// the module-level state: `pastedImageSeq`, `pastedDirPruned`, `textCache`, `aiIpcRegistered` and the hook of the provisional title
@@ -383,18 +357,12 @@ impl AiAttachments {
         Ok(match saved {
             PastedImage::TooLarge => {
                 let reason = tm(host, "errImageTooLarge", None);
-                object(vec![
-                    ("accepted", JsonValue::Array(Vec::new())),
-                    ("rejected", JsonValue::Array(vec![text(reason)])),
-                ])
+                jobj! { "accepted" => JsonValue::Array(Vec::new()), "rejected" => JsonValue::Array(vec![text(reason)]) }
             }
             PastedImage::Path(path) => collect_attachments(host, &[text(path)]),
             PastedImage::Refused => {
                 let reason = tm(host, "errNotImage", None);
-                object(vec![
-                    ("accepted", JsonValue::Array(Vec::new())),
-                    ("rejected", JsonValue::Array(vec![text(reason)])),
-                ])
+                jobj! { "accepted" => JsonValue::Array(Vec::new()), "rejected" => JsonValue::Array(vec![text(reason)]) }
             }
         })
     }
@@ -439,10 +407,7 @@ impl AiAttachments {
                 Some(error) if !parsed.damaged && !error.is_empty() => Some(error.clone()),
                 _ => None,
             };
-            return Err(match own {
-                Some(error) => error,
-                None => tm(host, "errParseFailed", None),
-            });
+            return Err((own).unwrap_or_else(|| tm(host, "errParseFailed", None)));
         };
         match self.text_cache.iter_mut().find(|c| c.path == file_path) {
             Some(entry) => {
@@ -498,16 +463,7 @@ impl AiAttachments {
             Ok(page_text) => {
                 let start = number_or_zero(offset).max(0.0);
                 let size = number_or_one(max_chars).clamp(1.0, ATTACHMENT_READ_MAX_CHARS);
-                object(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    ("name", text(name)),
-                    ("totalChars", number(length16(&page_text) as f64)),
-                    ("offset", number(start)),
-                    (
-                        "text",
-                        text(slice_utf16(&page_text, start, Some(start + size))),
-                    ),
-                ])
+                jobj! { "ok" => true, "name" => text(name), "totalChars" => number(length16(&page_text) as f64), "offset" => start, "text" => text(slice_utf16(&page_text, start, Some(start + size))) }
             }
             Err(error) => failure(error),
         }
@@ -516,7 +472,7 @@ impl AiAttachments {
 
 /// `{ ok: false, error }`
 fn failure(error: String) -> JsonValue {
-    object(vec![("ok", JsonValue::Bool(false)), ("error", text(error))])
+    jobj! { "ok" => false, "error" => text(error) }
 }
 
 /// `Number(value)`
@@ -536,14 +492,11 @@ fn number_or_one(value: Option<&JsonValue>) -> f64 {
     if n.is_nan() || n == 0.0 { 1.0 } else { n }
 }
 
-/// What `ATTACHMENT_IMAGE_MIME[ext]` reads: a picture type, or a property
-/// every object inherits (the extension is lower case, so only `constructor`
-/// and `__proto__` match), or nothing.
-enum Mime {
-    Known(&'static str),
-    InheritedFunction,
-    InheritedObject,
-    Absent,
+dto! {
+    /// What `ATTACHMENT_IMAGE_MIME[ext]` reads: a picture type, or a property
+    /// every object inherits (the extension is lower case, so only `constructor`
+    /// and `__proto__` match), or nothing.
+    enum Mime { Known(&'static str), InheritedFunction, InheritedObject, Absent, }
 }
 
 fn mime_of(ext: &str) -> Mime {
@@ -614,24 +567,7 @@ pub fn pick_attachments<D: Dialog>(
     let all = tm(host, "filterAll", None);
     let extensions: Vec<JsonValue> = attachable_exts().into_iter().map(text).collect();
     let mut options = JsObject::new();
-    options.set("title", text(title));
-    options.set(
-        "filters",
-        JsonValue::Array(vec![
-            object(vec![
-                ("name", text(supported)),
-                ("extensions", JsonValue::Array(extensions)),
-            ]),
-            object(vec![
-                ("name", text(all)),
-                ("extensions", JsonValue::Array(vec![text("*")])),
-            ]),
-        ]),
-    );
-    options.set(
-        "properties",
-        JsonValue::Array(vec![text("openFile"), text("multiSelections")]),
-    );
+    jset!(options, "title" => text(title), "filters" => JsonValue::Array(vec![ jobj! { "name" => text(supported), "extensions" => JsonValue::Array(extensions) }, jobj! { "name" => text(all), "extensions" => JsonValue::Array(vec![text("*")]) }, ]), "properties" => JsonValue::Array(vec![text("openFile"), text("multiSelections")]));
     let picked = show_open_dialog_with_memory(memory, dialog, parent, &options, None);
     let canceled = prop(&picked, "canceled").is_some_and(JsonValue::truthy);
     let paths = match prop(&picked, "filePaths") {

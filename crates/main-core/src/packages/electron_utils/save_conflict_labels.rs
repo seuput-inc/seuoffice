@@ -4,10 +4,9 @@
 //! The string table is `(key, en, ko)`; `en` defines the key set. Non-ASCII
 //! text is written as escapes.
 
-use jscompat::JsObject;
 use serde::Serialize;
 
-use crate::packages::i18n::{I18n, create_i18n, normalize_lang};
+use crate::packages::i18n::{I18n, normalize_lang};
 
 /// `SAVE_CONFLICT_STRINGS` as `(key, en, ko)`.
 pub const SAVE_CONFLICT_STRINGS: &[(&str, &str, &str)] = &[
@@ -27,22 +26,12 @@ pub const SAVE_CONFLICT_STRINGS: &[(&str, &str, &str)] = &[
 
 /// `createI18n(SAVE_CONFLICT_STRINGS)`
 fn translator() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in SAVE_CONFLICT_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(SAVE_CONFLICT_STRINGS)
 }
 
-/// `SaveConflictLabels`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SaveConflictLabels {
-    pub message: String,
-    pub detail: String,
-    pub overwrite: String,
-    pub cancel: String,
+dto! {
+    /// `SaveConflictLabels`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct SaveConflictLabels { pub message: String, pub detail: String, pub overwrite: String, pub cancel: String }
 }
 
 /// The four prompt strings in the given UI language (raw locale tags accepted).

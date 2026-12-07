@@ -54,30 +54,12 @@ pub const PROJECT_EDITORS: [&str; 10] = [
     "docs", "sheets", "slides", "pdf", "markdown", "html", "mindmap", "hwp", "epub", "home",
 ];
 
-/// `ProjectFolderEventMethod`: the subscribe methods of the renderer's bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum ProjectFolderEventMethod {
-    #[serde(rename = "onChatMessageAppended")]
-    OnChatMessageAppended,
-    #[serde(rename = "onOpenChat")]
-    OnOpenChat,
-    #[serde(rename = "onOpenProjectScreen")]
-    OnOpenProjectScreen,
-    #[serde(rename = "onProjectChanged")]
-    OnProjectChanged,
+plain_enum! {
+    /// `ProjectFolderEventMethod`: the subscribe methods of the renderer's bridge.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)] pub enum ProjectFolderEventMethod { #[serde(rename = "onChatMessageAppended")] OnChatMessageAppended, #[serde(rename = "onOpenChat")] OnOpenChat, #[serde(rename = "onOpenProjectScreen")] OnOpenProjectScreen, #[serde(rename = "onProjectChanged")] OnProjectChanged, }
 }
 
-impl ProjectFolderEventMethod {
-    /// the name as the bridge spells it
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OnChatMessageAppended => "onChatMessageAppended",
-            Self::OnOpenChat => "onOpenChat",
-            Self::OnOpenProjectScreen => "onOpenProjectScreen",
-            Self::OnProjectChanged => "onProjectChanged",
-        }
-    }
-}
+impl_str_enum!(as_str ProjectFolderEventMethod { OnChatMessageAppended => "onChatMessageAppended", OnOpenChat => "onOpenChat", OnOpenProjectScreen => "onOpenProjectScreen", OnProjectChanged => "onProjectChanged" });
 
 /// `PROJECT_FOLDER_EVENTS`: event channels keyed by subscribe method.
 pub const PROJECT_FOLDER_EVENTS: [(ProjectFolderEventMethod, &str); 4] = [
@@ -197,84 +179,21 @@ pub fn canonical_path_key(file_path: &str) -> String {
 
 // ---- `packages/project-store/src/types.ts` ----
 
-/// `ToolActivity`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolActivity {
-    pub name: String,
-    pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_error: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
-}
-
-/// `ChatAttachment`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatAttachment {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ext: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub size_bytes: Option<JsNum>,
-}
-
-/// The `'user' | 'assistant'` of a chat message's `role`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChatRole {
-    User,
-    Assistant,
-}
-
-/// `ChatSkillChip`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatSkillChip {
-    pub id: String,
-    pub source: String,
-    pub title: String,
-}
-
-/// `ChatScope`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatScope {
-    pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-/// `ChatMessage`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatMessage {
-    pub seq: JsNum,
-    pub ts: String,
-    pub role: ChatRole,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_ref: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<ToolActivity>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachments: Option<Vec<ChatAttachment>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<ChatScope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Vec<ChatSkillChip>>,
-}
-
-/// `ChatMeta`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatMeta {
-    pub chat_id: String,
-    pub updated_at: String,
-    pub approx_count: JsNum,
+dto! {
+    /// `ToolActivity`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ToolActivity { pub name: String, pub summary: String, #[serde(skip_serializing_if = "Option::is_none")] pub is_error: Option<bool>, #[serde(skip_serializing_if = "Option::is_none")] pub input: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub output: Option<String> }
+    /// `ChatAttachment`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ChatAttachment { pub name: String, #[serde(skip_serializing_if = "Option::is_none")] pub path: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub ext: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub size_bytes: Option<JsNum> }
+    /// The `'user' | 'assistant'` of a chat message's `role`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ChatRole { User, Assistant, }
+    /// `ChatSkillChip`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ChatSkillChip { pub id: String, pub source: String, pub title: String }
+    /// `ChatScope`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ChatScope { pub label: String, #[serde(skip_serializing_if = "Option::is_none")] pub text: Option<String> }
+    /// `ChatMessage`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ChatMessage { pub seq: JsNum, pub ts: String, pub role: ChatRole, pub text: String, #[serde(skip_serializing_if = "Option::is_none")] pub file_ref: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub tools: Option<Vec<ToolActivity>>, #[serde(skip_serializing_if = "Option::is_none")] pub attachments: Option<Vec<ChatAttachment>>, #[serde(skip_serializing_if = "Option::is_none")] pub scope: Option<ChatScope>, #[serde(skip_serializing_if = "Option::is_none")] pub skills: Option<Vec<ChatSkillChip>> }
+    /// `ChatMeta`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ChatMeta { pub chat_id: String, pub updated_at: String, pub approx_count: JsNum }
 }
 
 // ---- `packages/project-store/src/folder-api.ts`: ids, names, editors ----
@@ -282,38 +201,12 @@ pub struct ChatMeta {
 /// `ProjectId`: a project id or a chat id; always matches `PROJECT_ID_PATTERN`.
 pub type ProjectId = String;
 
-/// `ProjectEditor`: one of `PROJECT_EDITORS`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProjectEditor {
-    Docs,
-    Sheets,
-    Slides,
-    Pdf,
-    Markdown,
-    Html,
-    Mindmap,
-    Hwp,
-    Epub,
-    Home,
+plain_enum! {
+    /// `ProjectEditor`: one of `PROJECT_EDITORS`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")] pub enum ProjectEditor { Docs, Sheets, Slides, Pdf, Markdown, Html, Mindmap, Hwp, Epub, Home, }
 }
 
-impl ProjectEditor {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Docs => "docs",
-            Self::Sheets => "sheets",
-            Self::Slides => "slides",
-            Self::Pdf => "pdf",
-            Self::Markdown => "markdown",
-            Self::Html => "html",
-            Self::Mindmap => "mindmap",
-            Self::Hwp => "hwp",
-            Self::Epub => "epub",
-            Self::Home => "home",
-        }
-    }
-}
+impl_str_enum!(as_str ProjectEditor { Docs => "docs", Sheets => "sheets", Slides => "slides", Pdf => "pdf", Markdown => "markdown", Html => "html", Mindmap => "mindmap", Hwp => "hwp", Epub => "epub", Home => "home" });
 
 // ---- on-disk formats inside the folder ----
 
@@ -344,52 +237,26 @@ pub struct ProjectChatInfo {
     pub documents: Vec<String>,
 }
 
-/// `ProjectChatMessage`: one line of `.seuoffice/chats/<chatId>.jsonl`, the
-/// fields of `ChatMessage` and then `editor` and `origin`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectChatMessage {
-    #[serde(flatten)]
-    pub message: ChatMessage,
-    pub editor: ProjectEditor,
-    pub origin: String,
+dto! {
+    /// `ProjectChatMessage`: one line of `.seuoffice/chats/<chatId>.jsonl`, the
+    /// fields of `ChatMessage` and then `editor` and `origin`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectChatMessage { #[serde(flatten)] pub message: ChatMessage, pub editor: ProjectEditor, pub origin: String }
 }
 
 // ---- this PC's records ----
 
-/// `ProjectTrustDecision`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectTrustDecision {
-    Use,
-    Without,
+plain_enum! {
+    /// `ProjectTrustDecision`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectTrustDecision { Use, Without, }
 }
 
-impl ProjectTrustDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Use => "use",
-            Self::Without => "without",
-        }
-    }
-}
+impl_str_enum!(as_str ProjectTrustDecision { Use => "use", Without => "without" });
 
-/// `ProjectTrustState`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectTrustState {
-    Use,
-    Without,
-    Unconfirmed,
-}
-
-/// `ProjectHashedFile`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectHashedFile {
-    Instructions,
-    Memory,
-    Agents,
-    Claude,
+dto! {
+    /// `ProjectTrustState`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectTrustState { Use, Without, Unconfirmed, }
+    /// `ProjectHashedFile`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectHashedFile { Instructions, Memory, Agents, Claude, }
 }
 
 impl ProjectHashedFile {
@@ -411,151 +278,41 @@ impl ProjectHashedFile {
 /// that have a hash, in the order they were set.
 pub type ProjectHashes = JsObject<String>;
 
-/// `ProjectListEntry`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectListEntry {
-    pub id: ProjectId,
-    pub path: String,
-    pub pinned: bool,
-    pub last_used_at: String,
-}
-
-/// `ProjectTrustRecord`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectTrustRecord {
-    pub decision: ProjectTrustDecision,
-    pub hashes: ProjectHashes,
-}
-
-/// `ProjectSettings`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSettings {
-    pub memory_enabled: bool,
-    pub read_agents_files: bool,
+dto! {
+    /// `ProjectListEntry`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectListEntry { pub id: ProjectId, pub path: String, pub pinned: bool, pub last_used_at: String }
+    /// `ProjectTrustRecord`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectTrustRecord { pub decision: ProjectTrustDecision, pub hashes: ProjectHashes }
+    /// `ProjectSettings`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectSettings { pub memory_enabled: bool, pub read_agents_files: bool }
 }
 
 // ---- project list and selection ----
 
-/// `ProjectListItem`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectListItem {
-    pub id: ProjectId,
-    pub name: String,
-    pub path: String,
-    pub pinned: bool,
-    pub last_used_at: String,
-    pub missing: bool,
-    pub unwritable: bool,
-    pub sync_folder: bool,
+dto! {
+    /// `ProjectListItem`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectListItem { pub id: ProjectId, pub name: String, pub path: String, pub pinned: bool, pub last_used_at: String, pub missing: bool, pub unwritable: bool, pub sync_folder: bool }
+    /// `UnregisteredProjectHint`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct UnregisteredProjectHint { pub name: String, pub folder_path: String }
+    /// `ProjectSelection`; `project_id` and `initial_chat_id` are `null` for
+    /// "no project" and for a new chat.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectSelection { pub project_id: Option<ProjectId>, pub initial_chat_id: Option<ProjectId>, #[serde(skip_serializing_if = "Option::is_none")] pub unregistered_project_hint: Option<UnregisteredProjectHint> }
+    /// `FolderRefusalReason`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")] pub enum FolderRefusalReason { DriveRoot, UserHome, Protected, ContainsProtected, NotAFolder, DifferentProject, }
 }
 
-/// `UnregisteredProjectHint`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnregisteredProjectHint {
-    pub name: String,
-    pub folder_path: String,
-}
+impl_str_enum!(as_str FolderRefusalReason { DriveRoot => "drive-root", UserHome => "user-home", Protected => "protected", ContainsProtected => "contains-protected", NotAFolder => "not-a-folder", DifferentProject => "different-project" });
 
-/// `ProjectSelection`; `project_id` and `initial_chat_id` are `null` for
-/// "no project" and for a new chat.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSelection {
-    pub project_id: Option<ProjectId>,
-    pub initial_chat_id: Option<ProjectId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unregistered_project_hint: Option<UnregisteredProjectHint>,
-}
-
-/// `FolderRefusalReason`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FolderRefusalReason {
-    DriveRoot,
-    UserHome,
-    Protected,
-    ContainsProtected,
-    NotAFolder,
-    DifferentProject,
-}
-
-impl FolderRefusalReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::DriveRoot => "drive-root",
-            Self::UserHome => "user-home",
-            Self::Protected => "protected",
-            Self::ContainsProtected => "contains-protected",
-            Self::NotAFolder => "not-a-folder",
-            Self::DifferentProject => "different-project",
-        }
-    }
-}
-
-/// `FolderIdentity`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FolderIdentity {
-    New,
-    Existing,
-    Moved,
-    Copied,
-}
-
-/// The `'dialog' | 'trust'` of a cancelled `AddFolderResult`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AddFolderStage {
-    Dialog,
-    Trust,
-}
-
-/// `AddFolderResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum AddFolderResult {
-    Added {
-        project: ProjectListItem,
-        identity: FolderIdentity,
-        notices: Vec<ProjectNotice>,
-    },
-    Cancelled {
-        stage: AddFolderStage,
-    },
-    Refused {
-        reason: FolderRefusalReason,
-    },
-}
-
-/// `CreateProjectResult`: its own four statuses and the three of
-/// `AddFolderResult`, in one tagged union.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
-pub enum CreateProjectResult {
-    Created {
-        project: ProjectListItem,
-    },
-    #[serde(rename_all = "camelCase")]
-    Exists {
-        folder_path: String,
-    },
-    InvalidName,
-    Unwritable,
-    Added {
-        project: ProjectListItem,
-        identity: FolderIdentity,
-        notices: Vec<ProjectNotice>,
-    },
-    Cancelled {
-        stage: AddFolderStage,
-    },
-    Refused {
-        reason: FolderRefusalReason,
-    },
+dto! {
+    /// `FolderIdentity`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum FolderIdentity { New, Existing, Moved, Copied, }
+    /// The `'dialog' | 'trust'` of a cancelled `AddFolderResult`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum AddFolderStage { Dialog, Trust, }
+    /// `AddFolderResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum AddFolderResult { Added { project: ProjectListItem, identity: FolderIdentity, notices: Vec<ProjectNotice>, }, Cancelled { stage: AddFolderStage, }, Refused { reason: FolderRefusalReason, }, }
+    /// `CreateProjectResult`: its own four statuses and the three of
+    /// `AddFolderResult`, in one tagged union.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "kebab-case")] pub enum CreateProjectResult { Created { project: ProjectListItem, }, #[serde(rename_all = "camelCase")] Exists { folder_path: String, }, InvalidName, Unwritable, Added { project: ProjectListItem, identity: FolderIdentity, notices: Vec<ProjectNotice>, }, Cancelled { stage: AddFolderStage, }, Refused { reason: FolderRefusalReason, }, }
 }
 
 impl From<AddFolderResult> for CreateProjectResult {
@@ -578,55 +335,15 @@ impl From<AddFolderResult> for CreateProjectResult {
 
 // ---- context for one send ----
 
-/// `ProjectFileEntry`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectFileEntry {
-    pub rel_path: String,
-    pub ext: String,
-    pub size_bytes: u64,
-    pub mtime_ms: JsNum,
-    pub cloud_only: bool,
-}
-
-/// `ProjectInstructionsSource`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectInstructionsSource {
-    Instructions,
-    Agents,
-    Claude,
-}
-
-/// The `'onedrive' | 'google-drive'` of a `sync-folder` notice
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SyncFolderService {
-    Onedrive,
-    GoogleDrive,
-}
-
-/// `ProjectNotice`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum ProjectNotice {
-    InstructionsChanged {
-        files: Vec<ProjectInstructionsSource>,
-    },
-    MemoryChanged,
-    MemoryLong {
-        chars: u64,
-        limit: u64,
-    },
-    InstructionsTruncated {
-        chars: u64,
-        limit: u64,
-    },
-    Unwritable,
-    SyncFolder {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        service: Option<SyncFolderService>,
-    },
+dto! {
+    /// `ProjectFileEntry`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectFileEntry { pub rel_path: String, pub ext: String, pub size_bytes: u64, pub mtime_ms: JsNum, pub cloud_only: bool }
+    /// `ProjectInstructionsSource`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectInstructionsSource { Instructions, Agents, Claude, }
+    /// The `'onedrive' | 'google-drive'` of a `sync-folder` notice
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")] pub enum SyncFolderService { Onedrive, GoogleDrive, }
+    /// `ProjectNotice`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "kebab-case")] pub enum ProjectNotice { InstructionsChanged { files: Vec<ProjectInstructionsSource>, }, MemoryChanged, MemoryLong { chars: u64, limit: u64, }, InstructionsTruncated { chars: u64, limit: u64, }, Unwritable, SyncFolder { #[serde(skip_serializing_if = "Option::is_none")] service: Option<SyncFolderService>, }, }
 }
 
 /// The `instructions` object of `ProjectContextBundle`
@@ -640,359 +357,111 @@ pub struct ProjectContextInstructions {
     pub data_dir: Option<String>,
 }
 
-/// The `memory` object of `ProjectContextBundle`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectContextMemory {
-    pub text: String,
-    pub chars: u64,
-}
-
-/// `ProjectContextBundle`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectContextBundle {
-    pub project_id: ProjectId,
-    pub name: String,
-    pub trust: ProjectTrustDecision,
-    pub instructions: Option<ProjectContextInstructions>,
-    pub memory: Option<ProjectContextMemory>,
-    pub files: Vec<ProjectFileEntry>,
-    pub files_omitted: u64,
-    pub can_remember: bool,
-    pub notices: Vec<ProjectNotice>,
-}
-
-/// `ProjectContextResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum ProjectContextResult {
-    Ok { context: Box<ProjectContextBundle> },
-    Missing,
-    Unknown,
+dto! {
+    /// The `memory` object of `ProjectContextBundle`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectContextMemory { pub text: String, pub chars: u64 }
+    /// `ProjectContextBundle`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectContextBundle { pub project_id: ProjectId, pub name: String, pub trust: ProjectTrustDecision, pub instructions: Option<ProjectContextInstructions>, pub memory: Option<ProjectContextMemory>, pub files: Vec<ProjectFileEntry>, pub files_omitted: u64, pub can_remember: bool, pub notices: Vec<ProjectNotice> }
+    /// `ProjectContextResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum ProjectContextResult { Ok { context: Box<ProjectContextBundle> }, Missing, Unknown, }
 }
 
 // ---- tools ----
 
-/// `ProjectListFilesResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectListFilesResult {
-    pub files: Vec<ProjectFileEntry>,
-    pub total: u64,
-}
-
-/// `ProjectSearchHit`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSearchHit {
-    pub rel_path: String,
-    pub name: String,
-    pub ext: String,
-    pub mtime_ms: JsNum,
-    pub cloud_only: bool,
-    pub snippet: String,
-}
-
-/// `ProjectSearchResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectSearchResult {
-    pub hits: Vec<ProjectSearchHit>,
-    pub total: u64,
-}
-
-/// `ProjectReadRefusal`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProjectReadRefusal {
-    Outside,
-    Hidden,
-    Ignored,
-    NotFound,
-    Unsaved,
-    TooLarge,
-    Unreadable,
-}
-
-/// `ProjectReadResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum ProjectReadResult {
-    #[serde(rename_all = "camelCase")]
-    Ok {
-        text: String,
-        total_chars: u64,
-        offset: JsNum,
-    },
-    Declined,
-    Refused {
-        reason: ProjectReadRefusal,
-    },
-}
-
-/// `ProjectMemoryOp`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
-pub enum ProjectMemoryOp {
-    Add { text: String },
-    Replace { old: String, new: String },
-    Remove { text: String },
-}
-
-/// `ProjectMemoryRefusal`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProjectMemoryRefusal {
-    Disabled,
-    Without,
-    Unwritable,
-    NotFound,
-    Invalid,
-}
-
-/// `ProjectMemoryEditResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum ProjectMemoryEditResult {
-    Ok { change: ProjectMemoryOp },
-    Refused { reason: ProjectMemoryRefusal },
+dto! {
+    /// `ProjectListFilesResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectListFilesResult { pub files: Vec<ProjectFileEntry>, pub total: u64 }
+    /// `ProjectSearchHit`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectSearchHit { pub rel_path: String, pub name: String, pub ext: String, pub mtime_ms: JsNum, pub cloud_only: bool, pub snippet: String }
+    /// `ProjectSearchResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectSearchResult { pub hits: Vec<ProjectSearchHit>, pub total: u64 }
+    /// `ProjectReadRefusal`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")] pub enum ProjectReadRefusal { Outside, Hidden, Ignored, NotFound, Unsaved, TooLarge, Unreadable, }
+    /// `ProjectReadResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum ProjectReadResult { #[serde(rename_all = "camelCase")] Ok { text: String, total_chars: u64, offset: JsNum, }, Declined, Refused { reason: ProjectReadRefusal, }, }
+    /// `ProjectMemoryOp`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "op", rename_all = "lowercase")] pub enum ProjectMemoryOp { Add { text: String }, Replace { old: String, new: String }, Remove { text: String }, }
+    /// `ProjectMemoryRefusal`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "kebab-case")] pub enum ProjectMemoryRefusal { Disabled, Without, Unwritable, NotFound, Invalid, }
+    /// `ProjectMemoryEditResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum ProjectMemoryEditResult { Ok { change: ProjectMemoryOp }, Refused { reason: ProjectMemoryRefusal }, }
 }
 
 // ---- memory consolidation ----
 
-/// `ApplyMemoryConsolidationArgs`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplyMemoryConsolidationArgs {
-    pub project_id: ProjectId,
-    pub entries: Vec<String>,
-}
-
-/// `ApplyMemoryConsolidationResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum ApplyMemoryConsolidationResult {
-    #[serde(rename_all = "camelCase")]
-    Ok {
-        before: u64,
-        after: u64,
-        backup_name: String,
-    },
-    Unwritable,
-}
-
-/// `UndoMemoryConsolidationArgs`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UndoMemoryConsolidationArgs {
-    pub project_id: ProjectId,
-    pub backup_name: String,
-}
-
-/// `UndoMemoryConsolidationResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
-pub enum UndoMemoryConsolidationResult {
-    Ok { entries: u64 },
-    NoBackup,
-    Unwritable,
+dto! {
+    /// `ApplyMemoryConsolidationArgs`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ApplyMemoryConsolidationArgs { pub project_id: ProjectId, pub entries: Vec<String> }
+    /// `ApplyMemoryConsolidationResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum ApplyMemoryConsolidationResult { #[serde(rename_all = "camelCase")] Ok { before: u64, after: u64, backup_name: String, }, Unwritable, }
+    /// `UndoMemoryConsolidationArgs`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct UndoMemoryConsolidationArgs { pub project_id: ProjectId, pub backup_name: String }
+    /// `UndoMemoryConsolidationResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "kebab-case")] pub enum UndoMemoryConsolidationResult { Ok { entries: u64 }, NoBackup, Unwritable, }
 }
 
 // ---- trust prompt ----
 
-/// `ProjectForeignChat`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectForeignChat {
-    pub id: ProjectId,
-    pub title: String,
-    pub updated_at: String,
-}
-
-/// `ProjectTrustPrompt`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectTrustPrompt {
-    pub project_id: ProjectId,
-    pub name: String,
-    pub folder_path: String,
-    pub instructions: Option<String>,
-    pub memory: Option<String>,
-    pub agents: Option<String>,
-    pub claude: Option<String>,
-    pub foreign_chats: Vec<ProjectForeignChat>,
+dto! {
+    /// `ProjectForeignChat`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectForeignChat { pub id: ProjectId, pub title: String, pub updated_at: String }
+    /// `ProjectTrustPrompt`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectTrustPrompt { pub project_id: ProjectId, pub name: String, pub folder_path: String, pub instructions: Option<String>, pub memory: Option<String>, pub agents: Option<String>, pub claude: Option<String>, pub foreign_chats: Vec<ProjectForeignChat> }
 }
 
 /// `ProjectTrustAnswer`: `None` when the prompt was closed.
 pub type ProjectTrustAnswer = Option<ProjectTrustDecision>;
 
-/// `DecideTrustResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum DecideTrustResult {
-    Ok { trust: ProjectTrustDecision },
-    Cancelled,
+plain_enum! {
+    /// `DecideTrustResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum DecideTrustResult { Ok { trust: ProjectTrustDecision }, Cancelled, }
 }
 
 // ---- project screen ----
 
-/// `ProjectScreenSection`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectScreenSection {
-    Instructions,
-    Memory,
-}
-
-/// `ProjectDetail`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectDetail {
-    pub project: ProjectListItem,
-    pub trust: ProjectTrustState,
-    pub settings: ProjectSettings,
-    pub instructions: String,
-    pub agents: Option<String>,
-    pub claude: Option<String>,
-    pub memory: String,
-    pub memory_entries: Vec<String>,
-    pub memory_chars: u64,
-    pub memory_conflict_copies: Vec<String>,
-}
-
-/// `ProjectWriteResult`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum ProjectWriteResult {
-    Ok,
-    Unwritable,
+dto! {
+    /// `ProjectScreenSection`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectScreenSection { Instructions, Memory, }
+    /// `ProjectDetail`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectDetail { pub project: ProjectListItem, pub trust: ProjectTrustState, pub settings: ProjectSettings, pub instructions: String, pub agents: Option<String>, pub claude: Option<String>, pub memory: String, pub memory_entries: Vec<String>, pub memory_chars: u64, pub memory_conflict_copies: Vec<String> }
+    /// `ProjectWriteResult`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum ProjectWriteResult { Ok, Unwritable, }
 }
 
 // ---- chats ----
 
-/// `ProjectChatListItem`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectChatListItem {
-    pub id: ProjectId,
-    pub title: String,
-    pub updated_at: String,
-    pub last_editor: ProjectEditor,
-    pub foreign: bool,
-}
-
-/// `LegacyDocumentChat`: the fields of `ChatMeta`, then `projectId`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyDocumentChat {
-    #[serde(flatten)]
-    pub meta: ChatMeta,
-    pub project_id: String,
-}
-
-/// `ProjectChatListResult`; `legacy` is `null` when the window's document has
-/// no earlier chat.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectChatListResult {
-    pub chats: Vec<ProjectChatListItem>,
-    pub legacy: Option<LegacyDocumentChat>,
-}
-
-/// `ProjectChatRef`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectChatRef {
-    pub project_id: ProjectId,
-    pub chat_id: ProjectId,
-}
-
-/// `OpenProjectChatArgs`: a `ProjectChatRef` and `limit`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OpenProjectChatArgs {
-    #[serde(flatten)]
-    pub chat_ref: ProjectChatRef,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<JsNum>,
-}
-
-/// `OpenProjectChatResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
-pub enum OpenProjectChatResult {
-    Ok {
-        info: Box<ProjectChatInfo>,
-        messages: Vec<ProjectChatMessage>,
-        foreign: bool,
-    },
-    NotFound,
-}
-
-/// `AppendProjectChatArgs`: a `ProjectChatRef` and the message to record.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AppendProjectChatArgs {
-    #[serde(flatten)]
-    pub chat_ref: ProjectChatRef,
-    pub role: ChatRole,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<ToolActivity>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachments: Option<Vec<ChatAttachment>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<ChatScope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Vec<ChatSkillChip>>,
-}
-
-/// `AppendProjectChatResult`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum AppendProjectChatResult {
-    Saved { message: ProjectChatMessage },
-    Pending { message: ProjectChatMessage },
-    Unwritable,
-}
-
-/// `RenameProjectChatArgs`: a `ProjectChatRef` and `title`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RenameProjectChatArgs {
-    #[serde(flatten)]
-    pub chat_ref: ProjectChatRef,
-    pub title: String,
-}
-
-/// `ProjectChatAppendedEvent`: a `ProjectChatRef` and `message`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectChatAppendedEvent {
-    #[serde(flatten)]
-    pub chat_ref: ProjectChatRef,
-    pub message: ProjectChatMessage,
+dto! {
+    /// `ProjectChatListItem`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectChatListItem { pub id: ProjectId, pub title: String, pub updated_at: String, pub last_editor: ProjectEditor, pub foreign: bool }
+    /// `LegacyDocumentChat`: the fields of `ChatMeta`, then `projectId`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct LegacyDocumentChat { #[serde(flatten)] pub meta: ChatMeta, pub project_id: String }
+    /// `ProjectChatListResult`; `legacy` is `null` when the window's document has
+    /// no earlier chat.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectChatListResult { pub chats: Vec<ProjectChatListItem>, pub legacy: Option<LegacyDocumentChat> }
+    /// `ProjectChatRef`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectChatRef { pub project_id: ProjectId, pub chat_id: ProjectId }
+    /// `OpenProjectChatArgs`: a `ProjectChatRef` and `limit`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct OpenProjectChatArgs { #[serde(flatten)] pub chat_ref: ProjectChatRef, #[serde(skip_serializing_if = "Option::is_none")] pub limit: Option<JsNum> }
+    /// `OpenProjectChatResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "kebab-case")] pub enum OpenProjectChatResult { Ok { info: Box<ProjectChatInfo>, messages: Vec<ProjectChatMessage>, foreign: bool, }, NotFound, }
+    /// `AppendProjectChatArgs`: a `ProjectChatRef` and the message to record.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct AppendProjectChatArgs { #[serde(flatten)] pub chat_ref: ProjectChatRef, pub role: ChatRole, pub text: String, #[serde(skip_serializing_if = "Option::is_none")] pub tools: Option<Vec<ToolActivity>>, #[serde(skip_serializing_if = "Option::is_none")] pub attachments: Option<Vec<ChatAttachment>>, #[serde(skip_serializing_if = "Option::is_none")] pub scope: Option<ChatScope>, #[serde(skip_serializing_if = "Option::is_none")] pub skills: Option<Vec<ChatSkillChip>> }
+    /// `AppendProjectChatResult`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum AppendProjectChatResult { Saved { message: ProjectChatMessage }, Pending { message: ProjectChatMessage }, Unwritable, }
+    /// `RenameProjectChatArgs`: a `ProjectChatRef` and `title`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct RenameProjectChatArgs { #[serde(flatten)] pub chat_ref: ProjectChatRef, pub title: String }
+    /// `ProjectChatAppendedEvent`: a `ProjectChatRef` and `message`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ProjectChatAppendedEvent { #[serde(flatten)] pub chat_ref: ProjectChatRef, pub message: ProjectChatMessage }
 }
 
 /// `OpenProjectChatEvent`
 pub type OpenProjectChatEvent = ProjectChatRef;
 
-/// `OpenProjectScreenEvent`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenProjectScreenEvent {
-    pub project_id: ProjectId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub section: Option<ProjectScreenSection>,
-}
-
-/// `ProjectChangedPart`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectChangedPart {
-    Memory,
-    Instructions,
-    Settings,
-    Chats,
-}
-
-/// `ProjectChangedEvent`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectChangedEvent {
-    pub project_id: ProjectId,
-    pub part: ProjectChangedPart,
+dto! {
+    /// `OpenProjectScreenEvent`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct OpenProjectScreenEvent { pub project_id: ProjectId, #[serde(skip_serializing_if = "Option::is_none")] pub section: Option<ProjectScreenSection> }
+    /// `ProjectChangedPart`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectChangedPart { Memory, Instructions, Settings, Chats, }
+    /// `ProjectChangedEvent`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectChangedEvent { pub project_id: ProjectId, pub part: ProjectChangedPart }
 }

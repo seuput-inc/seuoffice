@@ -50,6 +50,7 @@ pub use chat_io::{ChatGuideAuthority, ChatGuideSeed, OwnedChatGuide};
 mod new_document;
 pub use new_document::{NewDocumentAuthority, NewDocumentIo};
 
+use crate::common::JsonExt;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -139,17 +140,9 @@ pub enum GuideStep<T, P> {
     },
 }
 
-/// What `adopt` has settled before it asks: the folder and its identity
-#[derive(Debug, Clone, PartialEq)]
-struct Adoption {
-    root: String,
-    id: ProjectId,
-    name: String,
-    identity: FolderIdentity,
-    previous: Option<crate::packages::project_store::ProjectListEntry>,
-    copied_from: Option<ProjectId>,
-    stale_at_path: Option<ProjectId>,
-    expected_trust: Option<StoredTrustRecord>,
+dto! {
+    /// What `adopt` has settled before it asks: the folder and its identity
+    #[derive(Debug, Clone, PartialEq)] struct Adoption { root: String, id: ProjectId, name: String, identity: FolderIdentity, previous: Option<crate::packages::project_store::ProjectListEntry>, copied_from: Option<ProjectId>, stale_at_path: Option<ProjectId>, expected_trust: Option<StoredTrustRecord> }
 }
 impl Adoption {
     fn validate(
@@ -195,56 +188,16 @@ impl Adoption {
     }
 }
 
-pub enum AdoptStart {
-    Done(AddFolderResult),
-    NeedInstallId(AdoptScan),
-    Ask {
-        prompt: Box<ProjectTrustPrompt>,
-        pending: PendingAdopt,
-    },
-    Ready(AdoptPlan),
-}
+plain_enum! { pub enum AdoptStart { Done(AddFolderResult), NeedInstallId(AdoptScan), Ask { prompt: Box<ProjectTrustPrompt>, pending: PendingAdopt, }, Ready(AdoptPlan), } }
 
-pub struct AdoptScan {
-    adoption: Adoption,
-}
-
-pub struct AdoptPlan {
-    adoption: Adoption,
-    trust: Option<StoredTrustRecord>,
-}
-
-pub enum AdoptPreparation {
-    Done(AddFolderResult),
-    Write(Box<AdoptWrite>),
-}
-
-/// Owned post-prompt adoption work for the shared settings queue.
-pub struct AdoptWrite {
-    adoption: Adoption,
-    trust: Option<StoredTrustRecord>,
-    at: String,
-    platform: String,
-    notice: Option<ProjectNotice>,
-    copy_file: Option<String>,
-}
-
-pub struct AdoptAcknowledgement {
-    original_id: String,
-    final_id: String,
-    identity: FolderIdentity,
-    entry: ListEntry,
-    notice: Option<ProjectNotice>,
-    copy_failure: Option<String>,
-    retained_private_dir: Option<String>,
-}
-
-pub struct AdoptionCompletion {
-    original_id: String,
-    final_id: String,
-    copy_failed: bool,
-    result: AddFolderResult,
-    warnings: Vec<(String, String)>,
+dto! {
+    pub struct AdoptScan { adoption: Adoption }
+    pub struct AdoptPlan { adoption: Adoption, trust: Option<StoredTrustRecord> }
+    pub enum AdoptPreparation { Done(AddFolderResult), Write(Box<AdoptWrite>), }
+    /// Owned post-prompt adoption work for the shared settings queue.
+    pub struct AdoptWrite { adoption: Adoption, trust: Option<StoredTrustRecord>, at: String, platform: String, notice: Option<ProjectNotice>, copy_file: Option<String> }
+    pub struct AdoptAcknowledgement { original_id: String, final_id: String, identity: FolderIdentity, entry: ListEntry, notice: Option<ProjectNotice>, copy_failure: Option<String>, retained_private_dir: Option<String> }
+    pub struct AdoptionCompletion { original_id: String, final_id: String, copy_failed: bool, result: AddFolderResult, warnings: Vec<(String, String)> }
 }
 
 impl AdoptWrite {
@@ -396,21 +349,13 @@ pub struct PendingAdopt {
     hashes: JsObject<String>,
 }
 
-/// `adoptFolderHint` waiting for the trust answer:
-/// [`ProjectGuide::resume_adopt_folder_hint`]
-#[derive(Debug, Clone, PartialEq)]
-pub struct PendingAdoptFolderHint {
-    doc_path: String,
-    adopt: PendingAdopt,
-}
-
-/// `decideTrust` waiting for the trust answer:
-/// [`ProjectGuide::resume_decide_trust`]
-#[derive(Debug, Clone, PartialEq)]
-pub struct PendingDecideTrust {
-    id: ProjectId,
-    hashes: JsObject<String>,
-    authority: ContextAuthority,
+dto! {
+    /// `adoptFolderHint` waiting for the trust answer:
+    /// [`ProjectGuide::resume_adopt_folder_hint`]
+    #[derive(Debug, Clone, PartialEq)] pub struct PendingAdoptFolderHint { doc_path: String, adopt: PendingAdopt }
+    /// `decideTrust` waiting for the trust answer:
+    /// [`ProjectGuide::resume_decide_trust`]
+    #[derive(Debug, Clone, PartialEq)] pub struct PendingDecideTrust { id: ProjectId, hashes: JsObject<String>, authority: ContextAuthority }
 }
 
 /// `NewProjectRequest`: "New project" as main decides it (spec 5.1).
@@ -429,43 +374,11 @@ pub struct NewProjectRequest {
     pub use_existing: Option<bool>,
 }
 
-pub enum CreatePreparation {
-    Done(CreateProjectResult),
-    Adopt(Box<AdoptStart>),
-    New {
-        parent: String,
-        name: String,
-        target: String,
-    },
-}
-
-pub enum CreateNew {
-    Done(CreateProjectResult),
-    Write(CreateWrite),
-}
-
-pub struct CreateWrite {
-    id: ProjectId,
-    root: String,
-    parent: String,
-    name: String,
-    project_file: String,
-    at: String,
-    platform: String,
-}
-
-pub enum CreateExecution {
-    Created {
-        entry: ListEntry,
-        retained_private_dir: Option<String>,
-    },
-    Exists {
-        folder_path: String,
-        detail: String,
-    },
-    Unwritable {
-        detail: String,
-    },
+dto! {
+    pub enum CreatePreparation { Done(CreateProjectResult), Adopt(Box<AdoptStart>), New { parent: String, name: String, target: String, }, }
+    pub enum CreateNew { Done(CreateProjectResult), Write(CreateWrite), }
+    pub struct CreateWrite { id: ProjectId, root: String, parent: String, name: String, project_file: String, at: String, platform: String }
+    pub enum CreateExecution { Created { entry: ListEntry, retained_private_dir: Option<String>, }, Exists { folder_path: String, detail: String, }, Unwritable { detail: String, }, }
 }
 
 impl CreateWrite {
@@ -592,19 +505,11 @@ impl ProjectAiVisibility {
     }
 }
 
-/// `ContextFilesRequest`
-#[derive(Debug)]
-pub struct ContextFilesRequest {
-    pub id: ProjectId,
-    pub root: String,
-    pub visibility: ProjectAiVisibility,
-}
-
-/// `ContextFiles`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextFiles {
-    pub files: Vec<ProjectFileEntry>,
-    pub omitted: u64,
+dto! {
+    /// `ContextFilesRequest`
+    #[derive(Debug)] pub struct ContextFilesRequest { pub id: ProjectId, pub root: String, pub visibility: ProjectAiVisibility }
+    /// `ContextFiles`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ContextFiles { pub files: Vec<ProjectFileEntry>, pub omitted: u64 }
 }
 
 /// `ProjectGuideDeps.env`: a read of `process.env`
@@ -661,49 +566,22 @@ pub struct ProjectGuideDeps {
 /// kept in memory meanwhile and flushed at quit.
 pub const PROJECT_TOUCH_WRITE_MS: f64 = 60_000.0;
 
-/// `DataUpdateOutcome`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum DataUpdateOutcome {
-    Ok { written: bool, text: Option<String> },
-    Unwritable,
+plain_enum! {
+    /// `DataUpdateOutcome`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum DataUpdateOutcome { Ok { written: bool, text: Option<String> }, Unwritable, }
 }
 
 /// `MEMORY_BACKUPS_KEPT`: memory backups kept after a consolidation (spec 3)
 pub const MEMORY_BACKUPS_KEPT: usize = 3;
 
-/// `Partial<ProjectSettings>`: what `setSettings` takes; a field that is not
-/// a boolean is left alone
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSettingsPatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_agents_files: Option<bool>,
-}
-/// An owned settings mutation. Execute it only after the shared per-file
-/// queue admits the worker; it reads and updates the latest disk state.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProjectSettingsWrite {
-    Pin {
-        project_id: String,
-        pinned: bool,
-    },
-    Remove {
-        project_id: String,
-    },
-    Switches {
-        project_id: String,
-        patch: ProjectSettingsPatch,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProjectSettingsWriteResult {
-    Pinned,
-    Removed,
-    Switches(ProjectSettings),
+dto! {
+    /// `Partial<ProjectSettings>`: what `setSettings` takes; a field that is not
+    /// a boolean is left alone
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ProjectSettingsPatch { #[serde(default, skip_serializing_if = "Option::is_none")] pub memory_enabled: Option<bool>, #[serde(default, skip_serializing_if = "Option::is_none")] pub read_agents_files: Option<bool> }
+    /// An owned settings mutation. Execute it only after the shared per-file
+    /// queue admits the worker; it reads and updates the latest disk state.
+    #[derive(Debug, Clone, PartialEq)] pub enum ProjectSettingsWrite { Pin { project_id: String, pinned: bool, }, Remove { project_id: String, }, Switches { project_id: String, patch: ProjectSettingsPatch, }, }
+    #[derive(Debug, Clone, PartialEq)] pub enum ProjectSettingsWriteResult { Pinned, Removed, Switches(ProjectSettings), }
 }
 
 impl ProjectSettingsWrite {
@@ -772,14 +650,11 @@ impl ProjectSettingsWrite {
     }
 }
 
-pub enum InstallIdPreparation {
-    Ready(String),
-    Write(InstallIdWrite),
-}
+plain_enum! { pub enum InstallIdPreparation { Ready(String), Write(InstallIdWrite), } }
 
-/// Candidate generated on core; the worker keeps the first installed id.
-pub struct InstallIdWrite {
-    candidate: String,
+dto! {
+    /// Candidate generated on core; the worker keeps the first installed id.
+    pub struct InstallIdWrite { candidate: String }
 }
 
 impl InstallIdWrite {
@@ -807,11 +682,9 @@ impl InstallIdWrite {
     }
 }
 
-/// Owned touch snapshot for a queued worker; newer touches remain on core.
-#[derive(Clone, Debug)]
-pub struct TouchFlush {
-    pending: Vec<(String, String)>,
-    at_ms: f64,
+dto! {
+    /// Owned touch snapshot for a queued worker; newer touches remain on core.
+    #[derive(Clone, Debug)] pub struct TouchFlush { pending: Vec<(String, String)>, at_ms: f64 }
 }
 
 impl TouchFlush {
@@ -831,13 +704,10 @@ impl TouchFlush {
     }
 }
 
-/// The `by` of `editMemory`: `ai` is the `project_remember` tool, `person` a
-/// "[remove]" on a memory line or the screen's per-entry delete
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MemoryEditor {
-    Ai,
-    Person,
+dto! {
+    /// The `by` of `editMemory`: `ai` is the `project_remember` tool, `person` a
+    /// "[remove]" on a memory line or the screen's per-entry delete
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum MemoryEditor { Ai, Person, }
 }
 
 /// What a method of the guide throws: an `Error` with a message, a refusal of
@@ -911,11 +781,7 @@ fn guide_error(error: ChatStoreError) -> GuideError {
     }
 }
 
-impl std::fmt::Display for GuideError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message())
-    }
-}
+impl_display!(GuideError : |s, f| f.write_str(&s.message()));
 
 impl std::error::Error for GuideError {}
 
@@ -930,29 +796,13 @@ impl From<WriteGuardError> for GuideError {
     }
 }
 
-impl From<ProjectWriteRefused> for GuideError {
-    fn from(error: ProjectWriteRefused) -> Self {
-        Self::Refused(error)
-    }
-}
+impl_from_err!(ProjectWriteRefused => GuideError : |error| Self::Refused(error));
 
-impl From<NodeError> for GuideError {
-    fn from(error: NodeError) -> Self {
-        Self::Node(error)
-    }
-}
+impl_from_err!(NodeError => GuideError : |error| Self::Node(error));
 
-impl From<RegexSyntaxError> for GuideError {
-    fn from(error: RegexSyntaxError) -> Self {
-        Self::Syntax(error)
-    }
-}
+impl_from_err!(RegexSyntaxError => GuideError : |error| Self::Syntax(error));
 
-impl From<RegexLimit> for GuideError {
-    fn from(error: RegexLimit) -> Self {
-        Self::Limit(error)
-    }
-}
+impl_from_err!(RegexLimit => GuideError : |error| Self::Limit(error));
 
 /// When `stage_touch` armed its timer and how long it asked to wait: the caller
 /// calls `flush_touches` at `armed_at + delay`
@@ -1074,14 +924,11 @@ fn settings_of(id: &str, settings: &StoredProjectsSettings) -> ProjectSettings {
 fn entry_in(settings: &StoredProjectsSettings, id: &str) -> Option<ListEntry> {
     settings.list.iter().find(|item| item.id == id).cloned()
 }
-/// Authority under which project context was assembled. A queued context
-/// result must still match this snapshot before its contents are exposed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContextAuthority {
-    project_id: String,
-    path: String,
-    trust: Option<StoredTrustRecord>,
-    switches: ProjectSettings,
+
+dto! {
+    /// Authority under which project context was assembled. A queued context
+    /// result must still match this snapshot before its contents are exposed.
+    #[derive(Debug, Clone, PartialEq)] pub struct ContextAuthority { project_id: String, path: String, trust: Option<StoredTrustRecord>, switches: ProjectSettings }
 }
 
 impl ContextAuthority {
@@ -1130,19 +977,11 @@ impl ContextAuthority {
     }
 }
 
-/// Selection is validated on core, then applied to the latest settings on the
-/// queue worker. Due touches travel with that same transaction.
-pub struct SelectionWrite {
-    target: ResolvedSelectionTarget,
-    project_id: Option<String>,
-    platform: String,
-    refusal: RefusalContext,
-    touches: Option<TouchFlush>,
-}
-
-pub struct SelectionAcknowledgement {
-    selection: ProjectSelection,
-    touches: Option<TouchFlush>,
+dto! {
+    /// Selection is validated on core, then applied to the latest settings on the
+    /// queue worker. Due touches travel with that same transaction.
+    pub struct SelectionWrite { target: ResolvedSelectionTarget, project_id: Option<String>, platform: String, refusal: RefusalContext, touches: Option<TouchFlush> }
+    pub struct SelectionAcknowledgement { selection: ProjectSelection, touches: Option<TouchFlush> }
 }
 
 impl SelectionWrite {
@@ -1192,12 +1031,9 @@ impl SelectionWrite {
     }
 }
 
-/// Owned outside-document chat association for a settings queue worker.
-pub struct OutsideChatWrite {
-    doc_key: String,
-    project_id: String,
-    chat_id: String,
-    platform: String,
+dto! {
+    /// Owned outside-document chat association for a settings queue worker.
+    pub struct OutsideChatWrite { doc_key: String, project_id: String, chat_id: String, platform: String }
 }
 
 impl OutsideChatWrite {
@@ -1227,25 +1063,11 @@ impl OutsideChatWrite {
     }
 }
 
-pub enum ContextPreparation {
-    Done(ProjectContextResult),
-    Write(Box<ContextWrite>),
-}
-
-/// Context assembled on core and an owned conditional settings transaction.
-pub struct ContextWrite {
-    authority: ContextAuthority,
-    context: ProjectContextBundle,
-    hash_updates: Vec<(ProjectHashedFile, Option<String>)>,
-    sync_notice: Option<ProjectNotice>,
-    touches: Option<TouchFlush>,
-}
-
-pub struct ContextAcknowledgement {
-    authority: ContextAuthority,
-    settings: StoredProjectsSettings,
-    context: ProjectContextBundle,
-    touches: Option<TouchFlush>,
+dto! {
+    pub enum ContextPreparation { Done(ProjectContextResult), Write(Box<ContextWrite>), }
+    /// Context assembled on core and an owned conditional settings transaction.
+    pub struct ContextWrite { authority: ContextAuthority, context: ProjectContextBundle, hash_updates: Vec<(ProjectHashedFile, Option<String>)>, sync_notice: Option<ProjectNotice>, touches: Option<TouchFlush> }
+    pub struct ContextAcknowledgement { authority: ContextAuthority, settings: StoredProjectsSettings, context: ProjectContextBundle, touches: Option<TouchFlush> }
 }
 
 impl ContextWrite {
@@ -1300,37 +1122,14 @@ impl ContextWrite {
     }
 }
 
-pub enum TrustPreparation {
-    Done(DecideTrustResult),
-    Write(Box<TrustWrite>),
-}
-
-pub enum TrustUsePreparation {
-    NeedInstallId,
-    Done(DecideTrustResult),
-    Ask {
-        prompt: Box<ProjectTrustPrompt>,
-        pending: PendingDecideTrust,
-    },
-    Write(TrustWrite),
-}
-
-/// A trust approval is conditional on the project and trust state seen before
-/// the person was asked; neither a modal nor a network wait holds the queue.
-pub struct TrustWrite {
-    authority: ContextAuthority,
-    change: TrustChange,
-}
-
-enum TrustChange {
-    Approve(JsObject<String>),
-    Without,
-}
-
-pub struct TrustAcknowledgement {
-    authority: ContextAuthority,
-    settings: StoredProjectsSettings,
-    decision: ProjectTrustDecision,
+dto! {
+    pub enum TrustPreparation { Done(DecideTrustResult), Write(Box<TrustWrite>), }
+    pub enum TrustUsePreparation { NeedInstallId, Done(DecideTrustResult), Ask { prompt: Box<ProjectTrustPrompt>, pending: PendingDecideTrust, }, Write(TrustWrite), }
+    /// A trust approval is conditional on the project and trust state seen before
+    /// the person was asked; neither a modal nor a network wait holds the queue.
+    pub struct TrustWrite { authority: ContextAuthority, change: TrustChange }
+    enum TrustChange { Approve(JsObject<String>), Without, }
+    pub struct TrustAcknowledgement { authority: ContextAuthority, settings: StoredProjectsSettings, decision: ProjectTrustDecision }
 }
 
 impl TrustWrite {
@@ -1408,10 +1207,7 @@ impl TrustWrite {
 /// `parseCreatedAt(text)`
 fn parse_created_at(text: &str) -> Option<String> {
     match json_parse(text) {
-        Ok(JsonValue::Object(raw)) => match raw.get("createdAt") {
-            Some(JsonValue::String(created_at)) => Some(created_at.clone()),
-            _ => None,
-        },
+        Ok(JsonValue::Object(raw)) => raw.str_field("createdAt").map(str::to_owned),
         _ => None,
     }
 }
@@ -2490,10 +2286,7 @@ impl ProjectGuide {
     /// folder (the original of the copy). Any other id is left alone.
     fn id_needs_fix(&self, id: &str, root: &str, current: &str) -> bool {
         let file_id = match json_parse(current) {
-            Ok(JsonValue::Object(raw)) => match raw.get("id") {
-                Some(JsonValue::String(file_id)) => Some(file_id.clone()),
-                _ => None,
-            },
+            Ok(JsonValue::Object(raw)) => raw.str_field("id").map(str::to_owned),
             Ok(_) => None,
             Err(_) => return false,
         };
@@ -2709,10 +2502,9 @@ impl ProjectGuide {
         data: &[u8],
     ) -> Result<ProjectWriteResult, WriteGuardError> {
         let Some(entry) = self.entry(id) else {
-            return Err(WriteGuardError::Fs(NodeError {
-                code: None,
-                message: format!("unknown project {id}"),
-            }));
+            return Err(WriteGuardError::Fs(NodeError::plain(format!(
+                "unknown project {id}"
+            ))));
         };
         self.guard.write_new_document(&entry.path, target, data)?;
         Ok(ProjectWriteResult::Ok)
@@ -3876,12 +3668,7 @@ mod context_authority_tests {
         let result = write.execute_authorized(
             path.to_str().unwrap(),
             |effect| effect(),
-            |_, _| {
-                Err(NodeError {
-                    code: None,
-                    message: "settings denied".into(),
-                })
-            },
+            |_, _| Err(NodeError::plain("settings denied")),
         );
         assert!(result.is_err());
         assert_eq!(
@@ -4103,10 +3890,7 @@ mod context_authority_tests {
             candidate: "candidate".into(),
         };
         let result = write.execute_guarded(path.to_str().unwrap(), |_, _| {
-            Err(NodeError {
-                code: None,
-                message: "owner revoked".into(),
-            })
+            Err(NodeError::plain("owner revoked"))
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);

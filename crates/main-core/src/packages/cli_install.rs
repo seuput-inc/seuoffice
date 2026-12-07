@@ -48,11 +48,9 @@ pub fn launcher_file_name(platform: &str) -> String {
     }
 }
 
-/// `{ ok, stdout }` of the `runPowerShell` seam
-#[derive(Debug, Clone, PartialEq)]
-pub struct PowerShellRun {
-    pub ok: bool,
-    pub stdout: String,
+dto! {
+    /// `{ ok, stdout }` of the `runPowerShell` seam
+    #[derive(Debug, Clone, PartialEq)] pub struct PowerShellRun { pub ok: bool, pub stdout: String }
 }
 
 /// `runPowerShell`: runs a script, answers whether it succeeded and what it
@@ -72,16 +70,9 @@ pub struct InstallOptions<'a> {
     pub run_power_shell: PowerShell<'a>,
 }
 
-/// `InstallStatus`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InstallStatus {
-    Linked,
-    Present,
-    Missing,
-    Unwritable,
-    Occupied,
-    Unsupported,
+dto! {
+    /// `InstallStatus`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum InstallStatus { Linked, Present, Missing, Unwritable, Occupied, Unsupported, }
 }
 
 /// `InstallOutcome`
@@ -339,14 +330,7 @@ fn manual_command(launcher: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkState {
-    Missing,
-    Ours,
-    Dangling,
-    File,
-    Foreign,
-}
+plain_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum LinkState { Missing, Ours, Dangling, File, Foreign, } }
 
 /// `readlinkSync(path)`: the text of the link, ill-formed bytes as U+FFFD
 fn read_link(path: &str) -> Result<String, NodeError> {

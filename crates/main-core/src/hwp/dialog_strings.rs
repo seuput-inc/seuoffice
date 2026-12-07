@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use jscompat::{JsObject, JsonValue};
 
-use crate::packages::i18n::{I18n, Lang, create_i18n};
+use crate::packages::i18n::{I18n, Lang};
 
 /// The dictionaries of `createI18n({ en, ko })`, as `(key, en, ko)`.
 pub const DLG_STRINGS: &[(&str, &str, &str)] = &[
@@ -133,15 +133,7 @@ pub const DLG_STRINGS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-static TRANSLATOR: LazyLock<I18n> = LazyLock::new(|| {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in DLG_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
-});
+static TRANSLATOR: LazyLock<I18n> = LazyLock::new(|| crate::common::i18n_from_triples(DLG_STRINGS));
 
 /// `tm(key, vars)` with the UI language `lang` (`getUiLang()` there). A key
 /// that is in no dictionary comes back as itself, as `createI18n` returns it.

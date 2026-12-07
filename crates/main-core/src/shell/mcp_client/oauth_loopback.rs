@@ -32,45 +32,18 @@ use url::Url;
 
 use crate::packages::google_drive::oauth::{SignInPage, sign_in_page_html};
 
+str_enum!(
 /// `LoopbackFailure`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopbackFailure {
-    Cancelled,
-    Timeout,
-    Denied,
-}
+    pub enum LoopbackFailure (as_str) { Cancelled => "cancelled", Timeout => "timeout", Denied => "denied" });
 
-impl LoopbackFailure {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LoopbackFailure::Cancelled => "cancelled",
-            LoopbackFailure::Timeout => "timeout",
-            LoopbackFailure::Denied => "denied",
-        }
-    }
-}
-
-/// `LoopbackOutcome`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoopbackOutcome {
-    Code(String),
-    Failed(LoopbackFailure),
-}
-
-/// `LoopbackPages`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoopbackPages {
-    pub done: SignInPage,
-    pub failed: SignInPage,
-}
-
-/// What `res.writeHead(status, headers)` and `res.end(body)` write; `body`
-/// is `None` for `res.end()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoopbackResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+dto! {
+    /// `LoopbackOutcome`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum LoopbackOutcome { Code(String), Failed(LoopbackFailure), }
+    /// `LoopbackPages`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct LoopbackPages { pub done: SignInPage, pub failed: SignInPage }
+    /// What `res.writeHead(status, headers)` and `res.end(body)` write; `body`
+    /// is `None` for `res.end()`.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct LoopbackResponse { pub status: u16, pub headers: Vec<(String, String)>, pub body: Option<String> }
 }
 
 /// The server and the timer, as plain calls. `port` names the server of one

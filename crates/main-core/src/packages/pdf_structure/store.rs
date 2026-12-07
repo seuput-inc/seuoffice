@@ -77,11 +77,7 @@ impl StoreError {
     }
 }
 
-impl From<StoreWriteError> for StoreError {
-    fn from(error: StoreWriteError) -> Self {
-        StoreError::Write(error)
-    }
-}
+impl_from_err!(StoreWriteError => StoreError : |error| StoreError::Write(error));
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -106,36 +102,15 @@ pub struct AiReadPageEntry {
 impl AiReadPageEntry {
     /// the entry as `asAiRead` builds it
     pub fn to_value(&self) -> JsonValue {
-        let mut entries = vec![
-            (
-                "pageFingerprint",
-                JsonValue::String(self.page_fingerprint.clone()),
-            ),
-            ("payload", self.payload.clone()),
-            ("savedAt", JsonValue::Number(self.saved_at)),
-        ];
-        if let Some(provider) = &self.provider {
-            entries.push(("provider", JsonValue::String(provider.clone())));
-        }
-        if let Some(model) = &self.model {
-            entries.push(("model", JsonValue::String(model.clone())));
-        }
-        object(entries)
+        jobj! { "pageFingerprint" => &self.page_fingerprint, "payload" => self.payload.clone(), "savedAt" => self.saved_at, ?"provider" => &self.provider, ?"model" => &self.model }
     }
 }
 
-/// the `meta` of `writeAiReadPage`
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct AiReadMeta {
-    pub provider: Option<String>,
-    pub model: Option<String>,
-}
-
-/// `TranslationMetaInput`: who translates this document into the language
-#[derive(Debug, Clone, PartialEq)]
-pub struct TranslationMetaInput {
-    pub provider: String,
-    pub model: String,
+dto! {
+    /// the `meta` of `writeAiReadPage`
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct AiReadMeta { pub provider: Option<String>, pub model: Option<String> }
+    /// `TranslationMetaInput`: who translates this document into the language
+    #[derive(Debug, Clone, PartialEq)] pub struct TranslationMetaInput { pub provider: String, pub model: String }
 }
 
 /// `TranslationBlockStatus`
@@ -147,14 +122,7 @@ pub enum TranslationBlockStatus {
     Failed,
 }
 
-impl TranslationBlockStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TranslationBlockStatus::Translated => "translated",
-            TranslationBlockStatus::Failed => "failed",
-        }
-    }
-}
+impl_str_enum!(as_str TranslationBlockStatus { Translated => "translated", Failed => "failed" });
 
 /// `TranslationBlockInput`
 #[derive(Debug, Clone, PartialEq)]
@@ -176,17 +144,9 @@ pub struct TranslationBlockInput {
     pub sentence_ends: Option<JsonValue>,
 }
 
-/// `TranslationBlockEntry`: a block as it is read
-#[derive(Debug, Clone, PartialEq)]
-pub struct TranslationBlockEntry {
-    pub key: TranslationBlockKey,
-    pub status: TranslationBlockStatus,
-    pub text: Option<String>,
-    pub runs: Option<JsonValue>,
-    pub reason: Option<String>,
-    pub edited: bool,
-    pub sentence_ends: Option<SentenceEnds>,
-    pub saved_at: f64,
+dto! {
+    /// `TranslationBlockEntry`: a block as it is read
+    #[derive(Debug, Clone, PartialEq)] pub struct TranslationBlockEntry { pub key: TranslationBlockKey, pub status: TranslationBlockStatus, pub text: Option<String>, pub runs: Option<JsonValue>, pub reason: Option<String>, pub edited: bool, pub sentence_ends: Option<SentenceEnds>, pub saved_at: f64 }
 }
 
 fn numbers_value(items: &[f64]) -> JsonValue {
@@ -235,39 +195,18 @@ pub struct StoredTranslation {
     pub blocks: JsMap<TranslationBlockEntry>,
 }
 
+str_enum!(
 /// `JobState`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobState {
-    Idle,
-    Running,
-    Stopped,
-    Complete,
-}
+    pub enum JobState (as_str) { Idle => "idle", Running => "running", Stopped => "stopped", Complete => "complete" });
 
-impl JobState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            JobState::Idle => "idle",
-            JobState::Running => "running",
-            JobState::Stopped => "stopped",
-            JobState::Complete => "complete",
-        }
-    }
-}
-
-/// `JobProgress`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct JobProgress {
-    pub done: f64,
-    pub total: f64,
+dto! {
+    /// `JobProgress`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct JobProgress { pub done: f64, pub total: f64 }
 }
 
 impl JobProgress {
     fn to_value(self) -> JsonValue {
-        object(vec![
-            ("done", JsonValue::Number(self.done)),
-            ("total", JsonValue::Number(self.total)),
-        ])
+        jobj! { "done" => self.done, "total" => self.total }
     }
 }
 
@@ -312,41 +251,12 @@ pub struct JobStatus {
 impl JobStatus {
     /// the status as `resolveJob` and `readJob` build it
     pub fn to_value(&self) -> JsonValue {
-        let mut entries = vec![
-            ("kind", JsonValue::String(self.kind.as_str().to_owned())),
-            ("state", JsonValue::String(self.state.as_str().to_owned())),
-            (
-                "outputs",
-                JsonValue::Array(
-                    self.outputs
-                        .iter()
-                        .map(|o| JsonValue::String(o.clone()))
-                        .collect(),
-                ),
-            ),
-        ];
-        if let Some(updated_at) = self.updated_at {
-            entries.push(("updatedAt", JsonValue::Number(updated_at)));
-        }
-        if let Some(lang) = &self.lang {
-            entries.push(("lang", JsonValue::String(lang.clone())));
-        }
-        if let Some(run_id) = &self.run_id {
-            entries.push(("runId", JsonValue::String(run_id.clone())));
-        }
-        if self.mode_easy {
-            entries.push(("mode", JsonValue::String("easy".to_owned())));
-        }
-        if let Some(last_error) = &self.last_error {
-            entries.push(("last_error", JsonValue::String(last_error.clone())));
-        }
-        if let Some(resets_at) = self.resets_at {
-            entries.push(("resetsAt", JsonValue::Number(resets_at)));
-        }
-        if let Some(progress) = self.progress {
-            entries.push(("progress", progress.to_value()));
-        }
-        object(entries)
+        jobj! { "kind" => JsonValue::String(self.kind.as_str().to_owned()), "state" => JsonValue::String(self.state.as_str().to_owned()), "outputs" => JsonValue::Array(
+            self.outputs
+                .iter()
+                .map(|o| JsonValue::String(o.clone()))
+                .collect(),
+        ), ?"updatedAt" => self.updated_at, ?"lang" => &self.lang, ?"runId" => &self.run_id, if self.mode_easy => "mode" => "easy", ?"last_error" => &self.last_error, ?"resetsAt" => self.resets_at, ?"progress" => (self.progress).map(|progress| progress.to_value()) }
     }
 }
 
@@ -385,30 +295,7 @@ impl MigrateResult {
         let strings = |items: &[String]| {
             JsonValue::Array(items.iter().map(|s| JsonValue::String(s.clone())).collect())
         };
-        let mut entries = vec![
-            ("aiReadPages", JsonValue::Number(self.ai_read_pages)),
-            (
-                "translationBlocks",
-                JsonValue::Number(self.translation_blocks),
-            ),
-            ("languages", strings(&self.languages)),
-        ];
-        if let Some(n) = self.easy_blocks {
-            entries.push(("easyBlocks", JsonValue::Number(n)));
-        }
-        if let Some(languages) = &self.easy_languages {
-            entries.push(("easyLanguages", strings(languages)));
-        }
-        if let Some(n) = self.passages {
-            entries.push(("passages", JsonValue::Number(n)));
-        }
-        if let Some(n) = self.highlight_blocks {
-            entries.push(("highlightBlocks", JsonValue::Number(n)));
-        }
-        if let Some(n) = self.insights {
-            entries.push(("insights", JsonValue::Number(n)));
-        }
-        object(entries)
+        jobj! { "aiReadPages" => self.ai_read_pages, "translationBlocks" => self.translation_blocks, "languages" => strings(&self.languages), ?"easyBlocks" => self.easy_blocks, ?"easyLanguages" => self.easy_languages.as_ref(), ?"passages" => self.passages, ?"highlightBlocks" => self.highlight_blocks, ?"insights" => self.insights }
     }
 }
 
@@ -506,11 +393,9 @@ fn as_ai_read(raw: Option<&JsonValue>, page_fp: &str) -> Option<AiReadPageEntry>
     })
 }
 
-/// the translation's own record, as `asMeta` reads it
-struct StoredMeta {
-    provider: String,
-    model: String,
-    saved_at: f64,
+dto! {
+    /// the translation's own record, as `asMeta` reads it
+    struct StoredMeta { provider: String, model: String, saved_at: f64 }
 }
 
 fn as_meta(raw: Option<&JsonValue>, lang: &str) -> Option<StoredMeta> {
@@ -603,18 +488,9 @@ fn as_block(
     })
 }
 
-/// `StoredJob`: a job record as it is read
-struct StoredJob {
-    kind: JobKind,
-    lang: Option<String>,
-    run_id: Option<String>,
-    easy: bool,
-    state: JobState,
-    last_error: Option<String>,
-    resets_at: Option<f64>,
-    outputs: Vec<String>,
-    progress: Option<JobProgress>,
-    updated_at: f64,
+dto! {
+    /// `StoredJob`: a job record as it is read
+    struct StoredJob { kind: JobKind, lang: Option<String>, run_id: Option<String>, easy: bool, state: JobState, last_error: Option<String>, resets_at: Option<f64>, outputs: Vec<String>, progress: Option<JobProgress>, updated_at: f64 }
 }
 
 /// `field === 'x' ? raw.x !== key : raw.x !== undefined` negated: the record's
@@ -708,18 +584,10 @@ fn as_job(
     })
 }
 
-/// a block as `putBlock` writes it: the entry's fields, the sentence ends
-/// still as the caller gave them
-struct BlockWrite<'a> {
-    key: &'a TranslationBlockKey,
-    status: TranslationBlockStatus,
-    text: Option<&'a str>,
-    runs: Option<&'a JsonValue>,
-    reason: Option<&'a str>,
-    edited: Option<bool>,
-    source_sentence_ends: Option<JsonValue>,
-    sentence_ends: Option<JsonValue>,
-    saved_at: f64,
+dto! {
+    /// a block as `putBlock` writes it: the entry's fields, the sentence ends
+    /// still as the caller gave them
+    struct BlockWrite<'a> { key: &'a TranslationBlockKey, status: TranslationBlockStatus, text: Option<&'a str>, runs: Option<&'a JsonValue>, reason: Option<&'a str>, edited: Option<bool>, source_sentence_ends: Option<JsonValue>, sentence_ends: Option<JsonValue>, saved_at: f64 }
 }
 
 /// `BLOCK_FILE`: `<textHash>.<occurrence>.json`; the key of a block file
@@ -1319,11 +1187,7 @@ impl ResultStore {
     ) -> StoreResult<()> {
         let path = self.translation_meta_path(doc_hash, lang, mode)?;
         let mut entry = JsObject::new();
-        entry.set("format", JsonValue::Number(1.0));
-        entry.set("lang", JsonValue::String(lang.to_owned()));
-        entry.set("provider", JsonValue::String(provider.to_owned()));
-        entry.set("model", JsonValue::String(model.to_owned()));
-        entry.set("savedAt", JsonValue::Number(saved_at));
+        jset!(entry, "format" => 1.0, "lang" => JsonValue::String(lang.to_owned()), "provider" => JsonValue::String(provider.to_owned()), "model" => JsonValue::String(model.to_owned()), "savedAt" => saved_at);
         self.write_admitted(&path, entry, admit)
     }
 
@@ -1348,23 +1212,7 @@ impl ResultStore {
     ) -> StoreResult<()> {
         let path = self.translation_block_path(doc_hash, lang, b.key, mode)?;
         let edited = b.edited == Some(true);
-        let mut entry = JsObject::new();
-        entry.set("format", JsonValue::Number(1.0));
-        entry.set("key", key_value(b.key));
-        entry.set("status", JsonValue::String(b.status.as_str().to_owned()));
-        entry.set("savedAt", JsonValue::Number(b.saved_at));
-        if let Some(text) = b.text {
-            entry.set("text", JsonValue::String(text.to_owned()));
-        }
-        if let Some(runs) = b.runs.filter(|_| !edited) {
-            entry.set("runs", runs.clone());
-        }
-        if let Some(reason) = b.reason {
-            entry.set("reason", JsonValue::String(reason.to_owned()));
-        }
-        if edited {
-            entry.set("edited", JsonValue::Bool(true));
-        }
+        let mut entry = jobj! { #obj "format" => 1.0, "key" => key_value(b.key), "status" => JsonValue::String(b.status.as_str().to_owned()), "savedAt" => b.saved_at, ?"text" => b.text, ?"runs" => b.runs.filter(|_| !edited), ?"reason" => b.reason, if edited => "edited" => true };
         // written only as a valid pair on a translated, unedited block; else dropped
         if let Some(ends) = block_sentence_ends(
             b.status,
@@ -1467,20 +1315,7 @@ impl ResultStore {
             Some(KeyField::RunId) => job.run_id.as_deref(),
         };
         let mut record = JsObject::new();
-        record.set("format", JsonValue::Number(1.0));
-        record.set("kind", JsonValue::String(job.kind.as_str().to_owned()));
-        record.set("state", JsonValue::String(job.state.as_str().to_owned()));
-        record.set(
-            "outputs",
-            JsonValue::Array(
-                job.outputs
-                    .iter()
-                    .flatten()
-                    .map(|o| JsonValue::String(o.clone()))
-                    .collect(),
-            ),
-        );
-        record.set("updatedAt", JsonValue::Number(self.now()));
+        jset!(record, "format" => 1.0, "kind" => JsonValue::String(job.kind.as_str().to_owned()), "state" => JsonValue::String(job.state.as_str().to_owned()), "outputs" => JsonValue::Array( job.outputs .iter() .flatten() .map(|o| JsonValue::String(o.clone())) .collect(), ), "updatedAt" => JsonValue::Number(self.now()));
         if let (Some(field), Some(key)) = (field, key) {
             record.set(field.as_str(), JsonValue::String(key.to_owned()));
         }
@@ -1488,12 +1323,7 @@ impl ResultStore {
         if mode == TranslationMode::Easy {
             record.set("mode", JsonValue::String("easy".to_owned()));
         }
-        if let Some(last_error) = &job.last_error {
-            record.set("last_error", JsonValue::String(last_error.clone()));
-        }
-        if let Some(resets_at) = job.resets_at {
-            record.set("resetsAt", JsonValue::Number(resets_at));
-        }
+        jset!(record, ?"last_error" => &job.last_error, ?"resetsAt" => job.resets_at);
         if let Some(progress) = job.progress {
             record.set("progress", progress.to_value());
         }

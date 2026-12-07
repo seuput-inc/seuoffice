@@ -8,30 +8,13 @@ use file_commit::{
     FileCommitReceipt, OwnedPreparedCommit, OwnedStage, PrivateDirectory, PublicationMode,
 };
 
-/// The stage and its private directory remain owned on every error.
-pub struct StrictMarkerStage {
-    pub parent: File,
-    pub path: PathBuf,
-    pub name: String,
-    pub stage: OwnedStage,
-}
-
-pub struct StrictMarkerPrepared {
-    parent: File,
-    directory: PrivateDirectory,
-    commit: OwnedPreparedCommit,
-}
-
-/// Publication succeeded. The receipt remains available even if directory sync fails.
-pub struct StrictMarkerPublished {
-    parent: File,
-    directory: PrivateDirectory,
-    receipt: FileCommitReceipt,
-}
-
-pub struct StrictMarkerDurable {
-    directory: PrivateDirectory,
-    receipt: FileCommitReceipt,
+dto! {
+    /// The stage and its private directory remain owned on every error.
+    pub struct StrictMarkerStage { pub parent: File, pub path: PathBuf, pub name: String, pub stage: OwnedStage }
+    pub struct StrictMarkerPrepared { parent: File, directory: PrivateDirectory, commit: OwnedPreparedCommit }
+    /// Publication succeeded. The receipt remains available even if directory sync fails.
+    pub struct StrictMarkerPublished { parent: File, directory: PrivateDirectory, receipt: FileCommitReceipt }
+    pub struct StrictMarkerDurable { directory: PrivateDirectory, receipt: FileCommitReceipt }
 }
 
 impl StrictMarkerDurable {

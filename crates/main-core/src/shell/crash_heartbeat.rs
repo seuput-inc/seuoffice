@@ -15,34 +15,17 @@ use crate::packages::electron_utils::atomic_write::write_json_atomic;
 pub const HEARTBEAT_FILE: &str = "crash-heartbeat.json";
 pub const HEARTBEAT_MS: f64 = 30_000.0;
 
-/// how the run ended on purpose: the quit path, or the OS ending the session
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HeartbeatEnd {
-    Quit,
-    Os,
+plain_enum! {
+    /// how the run ended on purpose: the quit path, or the OS ending the session
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum HeartbeatEnd { Quit, Os, }
 }
 
-impl HeartbeatEnd {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HeartbeatEnd::Quit => "quit",
-            HeartbeatEnd::Os => "os",
-        }
-    }
-}
+impl_str_enum!(as_str HeartbeatEnd { Quit => "quit", Os => "os" });
 
-/// `Heartbeat`: `version` is always 1 and written first. The keys are in the
-/// order `parseHeartbeat` builds them: `ended` comes after `memory`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Heartbeat {
-    pub version: u32,
-    #[serde(rename = "startedAt")]
-    pub started_at: f64,
-    pub at: f64,
-    pub memory: JsObject<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended: Option<HeartbeatEnd>,
+dto! {
+    /// `Heartbeat`: `version` is always 1 and written first. The keys are in the
+    /// order `parseHeartbeat` builds them: `ended` comes after `memory`.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct Heartbeat { pub version: u32, #[serde(rename = "startedAt")] pub started_at: f64, pub at: f64, pub memory: JsObject<f64>, #[serde(skip_serializing_if = "Option::is_none")] pub ended: Option<HeartbeatEnd> }
 }
 
 pub fn heartbeat_path(user_data_dir: &str) -> String {
@@ -169,12 +152,7 @@ fn system_now() -> f64 {
     }
 }
 
-pub struct HeartbeatHandle<'a> {
-    file_path: String,
-    started_at: f64,
-    ended: bool,
-    options: HeartbeatOptions<'a>,
-}
+dto! { pub struct HeartbeatHandle<'a> { file_path: String, started_at: f64, ended: bool, options: HeartbeatOptions<'a> } }
 
 /// Report the previous run if it died, then beat once for this one. Never fails:
 /// a diagnostic must not make anything worse.
@@ -210,10 +188,7 @@ impl HeartbeatHandle<'_> {
             .as_ref()
             .map_or_else(system_now, |now| now());
         let mut value: JsObject<JsonValue> = JsObject::new();
-        value.set("version", JsonValue::Number(1.0));
-        value.set("startedAt", JsonValue::Number(self.started_at));
-        value.set("at", JsonValue::Number(at));
-        value.set("memory", memory);
+        jset!(value, "version" => 1.0, "startedAt" => self.started_at, "at" => at, "memory" => memory);
         if let Some(end) = end {
             value.set("ended", JsonValue::String(end.as_str().to_owned()));
         }

@@ -149,11 +149,9 @@ impl ControlSession {
             Ok(reply) => self.finish(Some(&reply)),
             Err(message) => {
                 let mut error = JsObject::new();
-                error.set("reason", JsonValue::String("app_unavailable".to_string()));
-                error.set("message", JsonValue::String(message));
+                jset!(error, "reason" => "app_unavailable", "message" => message);
                 let mut reply = JsObject::new();
-                reply.set("ok", JsonValue::Bool(false));
-                reply.set("error", JsonValue::Object(error));
+                jset!(reply, "ok" => false, "error" => JsonValue::Object(error));
                 self.finish(Some(&JsonValue::Object(reply)))
             }
         }
@@ -184,12 +182,9 @@ pub enum ControlStartError {
     WriteFile(NodeError),
 }
 
-/// `ControlServer`
-pub struct ControlServer<'a, L: ControlListener> {
-    pub endpoint: ControlEndpoint,
-    listener: &'a mut L,
-    file: String,
-    win32: bool,
+dto! {
+    /// `ControlServer`
+    pub struct ControlServer<'a, L: ControlListener> { pub endpoint: ControlEndpoint, listener: &'a mut L, file: String, win32: bool }
 }
 
 /// `startControlServer(userData, handler)`: `token` is `randomBytes(24)` as
@@ -235,10 +230,7 @@ pub fn start_control_server<'a, L: ControlListener>(
 /// `writeFileSync(file, JSON.stringify(info), { mode: 0o600 })`
 fn write_control_file(file: &str, info: &ControlEndpoint) -> Result<(), NodeError> {
     let mut object = JsObject::new();
-    object.set("protocol", JsonValue::Number(f64::from(info.protocol)));
-    object.set("pid", JsonValue::Number(f64::from(info.pid)));
-    object.set("endpoint", JsonValue::String(info.endpoint.clone()));
-    object.set("token", JsonValue::String(info.token.clone()));
+    jset!(object, "protocol" => JsonValue::Number(f64::from(info.protocol)), "pid" => JsonValue::Number(f64::from(info.pid)), "endpoint" => &info.endpoint, "token" => &info.token);
     let text = json_stringify(&JsonValue::Object(object));
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);

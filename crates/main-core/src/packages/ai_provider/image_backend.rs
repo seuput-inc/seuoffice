@@ -5,7 +5,7 @@
 //! caller owns an [`ImageBackendState`]. Where a function defaults a
 //! parameter to `codexImageGenerationAvailable()`, it takes the state.
 
-use super::jsval::{object, prop, prop2, str_trim, text};
+use super::jsval::{prop, prop2, str_trim, text};
 use super::legacy_settings::DEFAULT_AI_IMAGE_PROVIDER;
 use super::media::{
     AI_MEDIA_PROVIDERS, AiMediaProviderMeta, MediaCapability, get_media_provider_meta,
@@ -14,10 +14,9 @@ use super::media::{
 use super::media_active::media_config_usable;
 use jscompat::JsonValue;
 
-/// `let codexImageAvailable = false`
-#[derive(Debug, Default)]
-pub struct ImageBackendState {
-    codex_image_available: bool,
+dto! {
+    /// `let codexImageAvailable = false`
+    #[derive(Debug, Default)] pub struct ImageBackendState { codex_image_available: bool }
 }
 
 impl ImageBackendState {
@@ -54,13 +53,11 @@ impl AiImageBackend {
     /// The object the TypeScript builds, its keys in the order it writes them.
     pub fn to_json(&self) -> JsonValue {
         match self {
-            AiImageBackend::Codex => object(vec![("kind", text("codex"))]),
-            AiImageBackend::Key { provider, config } => object(vec![
-                ("kind", text("key")),
-                ("provider", text(*provider)),
-                ("config", config.clone()),
-            ]),
-            AiImageBackend::None => object(vec![("kind", text("none"))]),
+            AiImageBackend::Codex => jobj! { "kind" => "codex" },
+            AiImageBackend::Key { provider, config } => {
+                jobj! { "kind" => "key", "provider" => text(*provider), "config" => config.clone() }
+            }
+            AiImageBackend::None => jobj! { "kind" => "none" },
         }
     }
 }

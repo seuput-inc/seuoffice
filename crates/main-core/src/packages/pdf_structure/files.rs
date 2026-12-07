@@ -413,10 +413,7 @@ fn replace_entry_guarded(
                 let _ = rename(&aside, path);
             }
             // `throw error`: `error` is set on every path that gets here
-            return Err(error.unwrap_or(NodeError {
-                code: None,
-                message: String::new(),
-            }));
+            return Err(error.unwrap_or(NodeError::plain(String::new())));
         }
         backoff(env, attempt);
         attempt += 1;
@@ -615,11 +612,9 @@ pub fn read_json(env: &mut dyn StoreEnv, path: &str) -> Option<JsonValue> {
     }
 }
 
-/// which entries `listNames` lists
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryKind {
-    File,
-    Dir,
+dto! {
+    /// which entries `listNames` lists
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum EntryKind { File, Dir, }
 }
 
 /// `listNames(dir, kind)`: entry names of a folder in the order the system
@@ -768,16 +763,10 @@ mod guarded_tests {
             let mut admit = |effect: &mut dyn FnMut() -> Result<(), NodeError>| {
                 calls += 1;
                 if retry && calls == 4 {
-                    return Err(NodeError {
-                        code: Some("EBUSY"),
-                        message: "synthetic busy publication".into(),
-                    });
+                    return Err(NodeError::with_code("EBUSY", "synthetic busy publication"));
                 }
                 if calls == if retry { 6 } else { 4 } {
-                    return Err(NodeError {
-                        code: Some("ECANCELED"),
-                        message: "synthetic owner loss".into(),
-                    });
+                    return Err(NodeError::with_code("ECANCELED", "synthetic owner loss"));
                 }
                 effect()
             };

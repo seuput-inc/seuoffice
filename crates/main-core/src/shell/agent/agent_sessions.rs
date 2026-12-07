@@ -39,6 +39,7 @@
 //! - a session folder's removal: [`AgentHost::remove_folder`] starts it and the
 //!   caller calls [`AgentManager::folder_removed`] once it succeeded.
 
+use crate::common::JsonExt;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -76,11 +77,9 @@ pub struct AgentStartRequest {
     pub codex: Option<CodexChoices>,
 }
 
-/// the `codex` of `AgentStartRequest`
-#[derive(Debug, Clone, PartialEq)]
-pub struct CodexChoices {
-    pub web_search: String,
-    pub network: bool,
+dto! {
+    /// the `codex` of `AgentStartRequest`
+    #[derive(Debug, Clone, PartialEq)] pub struct CodexChoices { pub web_search: String, pub network: bool }
 }
 
 /// `AgentStartResult`
@@ -118,12 +117,7 @@ impl AgentStartResult {
                 mcp_keep_inside,
                 instructions_truncated,
             } => {
-                object.set("ok", JsonValue::Bool(true));
-                object.set("sessionId", JsonValue::String(session_id.clone()));
-                object.set(
-                    "skills",
-                    json_value_from_serde(&serde_json::to_value(skills).expect("skills print")),
-                );
+                jset!(object, "ok" => true, "sessionId" => &session_id, "skills" => json_value_from_serde(&serde_json::to_value(skills).expect("skills print")));
                 if let Some(servers) = mcp_keep_inside {
                     object.set("mcpKeepInside", strings(servers));
                 }
@@ -132,11 +126,7 @@ impl AgentStartResult {
                 }
             }
             AgentStartResult::Failed { failure, cause } => {
-                object.set("ok", JsonValue::Bool(false));
-                object.set("failure", failure.to_json());
-                if let Some(cause) = cause {
-                    object.set("cause", JsonValue::String(cause.clone()));
-                }
+                jset!(object, "ok" => false, "failure" => failure.to_json(), ?"cause" => cause);
             }
         }
         JsonValue::Object(object)
@@ -176,14 +166,9 @@ pub enum StartError {
     },
 }
 
-/// What a runner throws
-#[derive(Debug, Clone, PartialEq)]
-pub enum RunnerError {
-    Program(AgentProgramError),
-    Other {
-        kind: Option<JsonValue>,
-        thrown: Box<Thrown>,
-    },
+dto! {
+    /// What a runner throws
+    #[derive(Debug, Clone, PartialEq)] pub enum RunnerError { Program(AgentProgramError), Other { kind: Option<JsonValue>, thrown: Box<Thrown>, }, }
 }
 
 impl From<RunnerError> for StartError {
@@ -253,12 +238,9 @@ pub fn agent_start_failed(error: &StartError) -> AgentStartResult {
     }
 }
 
-/// `AgentPermissionAnswer`: `allow: true` may carry a `scope`, `allow: false` a `message`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentPermissionAnswer {
-    pub allow: bool,
-    pub scope: Option<String>,
-    pub message: Option<String>,
+dto! {
+    /// `AgentPermissionAnswer`: `allow: true` may carry a `scope`, `allow: false` a `message`
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentPermissionAnswer { pub allow: bool, pub scope: Option<String>, pub message: Option<String> }
 }
 
 impl AgentPermissionAnswer {
@@ -274,23 +256,14 @@ impl AgentPermissionAnswer {
     }
 }
 
-/// `AgentMcpRelay`: one relay of a person's MCP server for a session
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentMcpRelay {
-    pub name: String,
-    pub url: String,
-    pub token: String,
-    pub tools: Vec<String>,
+dto! {
+    /// `AgentMcpRelay`: one relay of a person's MCP server for a session
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentMcpRelay { pub name: String, pub url: String, pub token: String, pub tools: Vec<String> }
 }
 
 impl AgentMcpRelay {
     fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("name", text(&self.name)),
-            ("url", text(&self.url)),
-            ("token", text(&self.token)),
-            ("tools", strings(&self.tools)),
-        ])
+        jobj! { "name" => text(&self.name), "url" => text(&self.url), "token" => text(&self.token), "tools" => strings(&self.tools) }
     }
 }
 
@@ -336,7 +309,7 @@ impl AgentSessionOptions {
         if let Some((url, token)) = &self.app_mcp {
             pairs.push((
                 "appMcp",
-                object(vec![("url", text(url)), ("token", text(token))]),
+                jobj! { "url" => text(url), "token" => text(token) },
             ));
         }
         if let Some(relays) = &self.user_mcp_relays {
@@ -350,12 +323,9 @@ impl AgentSessionOptions {
     }
 }
 
-/// what the Codex runner is given besides the options
-#[derive(Debug, Clone, PartialEq)]
-pub struct CodexRunOptions {
-    pub metered_accepted: bool,
-    pub web_search: String,
-    pub network: bool,
+dto! {
+    /// what the Codex runner is given besides the options
+    #[derive(Debug, Clone, PartialEq)] pub struct CodexRunOptions { pub metered_accepted: bool, pub web_search: String, pub network: bool }
 }
 
 impl CodexRunOptions {
@@ -391,11 +361,9 @@ pub trait Stoppable {
     fn stop(&mut self);
 }
 
-/// `startAppMcp`'s answer: the address and token the program gets, and the server to stop
-pub struct AppMcp {
-    pub url: String,
-    pub token: String,
-    pub server: Box<dyn Stoppable>,
+dto! {
+    /// `startAppMcp`'s answer: the address and token the program gets, and the server to stop
+    pub struct AppMcp { pub url: String, pub token: String, pub server: Box<dyn Stoppable> }
 }
 
 /// `AgentMcpRelays`
@@ -406,27 +374,14 @@ pub struct McpRelays {
     pub handle: Box<dyn Stoppable>,
 }
 
-/// `AgentSkillBundle`: the folder of the session's copy and the skills in it (the list of the
-/// skills left out is not used here)
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentSkillBundle {
-    pub dir: String,
-    pub skills: Vec<AgentSkillEntry>,
-}
-
-/// `AgentMcpSession`: the session a session MCP server serves
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentMcpSession {
-    pub owner_id: i64,
-    pub session_id: String,
-}
-
-/// `AgentRelayAsk`'s request
-#[derive(Debug, Clone, PartialEq)]
-pub struct RelayAskRequest {
-    pub exposed_name: String,
-    pub server: String,
-    pub input: JsonValue,
+dto! {
+    /// `AgentSkillBundle`: the folder of the session's copy and the skills in it (the list of the
+    /// skills left out is not used here)
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentSkillBundle { pub dir: String, pub skills: Vec<AgentSkillEntry> }
+    /// `AgentMcpSession`: the session a session MCP server serves
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentMcpSession { pub owner_id: i64, pub session_id: String }
+    /// `AgentRelayAsk`'s request
+    #[derive(Debug, Clone, PartialEq)] pub struct RelayAskRequest { pub exposed_name: String, pub server: String, pub input: JsonValue }
 }
 
 /// `AgentRelayAnswer`
@@ -441,11 +396,8 @@ pub enum RelayAnswer {
 impl RelayAnswer {
     pub fn to_json(self) -> JsonValue {
         match self {
-            RelayAnswer::Allow { scope } => object(vec![
-                ("allow", JsonValue::Bool(true)),
-                ("scope", text(scope)),
-            ]),
-            RelayAnswer::Deny => object(vec![("allow", JsonValue::Bool(false))]),
+            RelayAnswer::Allow { scope } => jobj! { "allow" => true, "scope" => text(scope) },
+            RelayAnswer::Deny => jobj! { "allow" => false },
         }
     }
 }
@@ -460,13 +412,11 @@ pub enum RelayAsk {
     Pending(String),
 }
 
-/// `removeOptions` of the session folders: `{ recursive, force, maxRetries, retryDelay }`. The
-/// folder is the program's working directory: Windows refuses to remove it until the ended
-/// process is gone, which can take a moment
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoveOptions {
-    pub max_retries: u32,
-    pub retry_delay_ms: u32,
+dto! {
+    /// `removeOptions` of the session folders: `{ recursive, force, maxRetries, retryDelay }`. The
+    /// folder is the program's working directory: Windows refuses to remove it until the ended
+    /// process is gone, which can take a moment
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct RemoveOptions { pub max_retries: u32, pub retry_delay_ms: u32 }
 }
 
 pub const REMOVE_OPTIONS: RemoveOptions = RemoveOptions {
@@ -531,14 +481,9 @@ pub enum AgentStartStep {
     Done(AgentStartResult),
 }
 
-/// Where a start waits
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Waiting {
-    SessionFolder,
-    AppMcp,
-    Relays,
-    BuildSkills,
-    Run,
+dto! {
+    /// Where a start waits
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Waiting { SessionFolder, AppMcp, Relays, BuildSkills, Run, }
 }
 
 /// What the TypeScript's `start` keeps in its locals across the awaits
@@ -563,17 +508,11 @@ struct StartState {
     truncated: Vec<String>,
 }
 
-/// A start that waits on an [`AgentStartCall`]; it lives on the core thread with the manager
-pub struct AgentStartJob {
-    state: Box<StartState>,
-}
-
-/// the call a send waits on: the program takes the message
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentSendCall {
-    pub owner_id: i64,
-    pub session_id: String,
-    pub text: String,
+dto! {
+    /// A start that waits on an [`AgentStartCall`]; it lives on the core thread with the manager
+    pub struct AgentStartJob { state: Box<StartState> }
+    /// the call a send waits on: the program takes the message
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentSendCall { pub owner_id: i64, pub session_id: String, pub text: String }
 }
 
 /// A send that waits on its [`AgentSendCall`]. Nothing of the manager's state is read after the
@@ -957,10 +896,7 @@ fn prop<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
 
 /// `event.type`
 fn event_type(event: &JsonValue) -> Option<&str> {
-    match prop(event, "type") {
-        Some(JsonValue::String(kind)) => Some(kind),
-        _ => None,
-    }
+    event.str_field("type")
 }
 
 /// the manager of `createAgentManager(deps)`
@@ -1085,21 +1021,7 @@ impl AgentManager {
         host.emit(
             owner_id,
             session_id,
-            &object(vec![
-                ("type", text("permission")),
-                (
-                    "request",
-                    object(vec![
-                        ("id", text(&id)),
-                        ("provider", text(provider)),
-                        ("kind", text("mcp-tool")),
-                        ("tool", text(&request.exposed_name)),
-                        ("server", text(&request.server)),
-                        ("target", text(&relay_input_preview(&request.input))),
-                        ("paths", JsonValue::Array(Vec::new())),
-                    ]),
-                ),
-            ]),
+            &jobj! { "type" => "permission", "request" => jobj! { "id" => text(&id), "provider" => text(provider), "kind" => "mcp-tool", "tool" => text(&request.exposed_name), "server" => text(&request.server), "target" => text(&relay_input_preview(&request.input)), "paths" => JsonValue::Array(Vec::new()) } },
         );
         RelayAsk::Pending(id)
     }
@@ -1627,11 +1549,7 @@ impl AgentManager {
             host.emit(
                 owner_id,
                 session_id,
-                &object(vec![
-                    ("type", text("error")),
-                    ("kind", text("off-in-app")),
-                    ("message", text(OFF_IN_APP_MESSAGE)),
-                ]),
+                &jobj! { "type" => "error", "kind" => "off-in-app", "message" => text(OFF_IN_APP_MESSAGE) },
             );
             Self::stop_session(&entry);
             self.cleanup(host, &entry);
@@ -1658,10 +1576,7 @@ impl AgentManager {
             host.emit(
                 owner_id,
                 session_id,
-                &object(vec![
-                    ("type", text("documents-unprotected")),
-                    ("paths", strings(&added)),
-                ]),
+                &jobj! { "type" => "documents-unprotected", "paths" => strings(&added) },
             );
         }
         // tabs opened or closed since the last message count from here on

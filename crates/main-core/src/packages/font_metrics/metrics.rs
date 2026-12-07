@@ -107,20 +107,7 @@ fn nullable(x: Option<i64>) -> JsonValue {
 
 /// `m` of a cache entry as the TypeScript writes it
 fn metrics_json(m: &FaceVerticalMetrics) -> JsonValue {
-    let mut o = JsObject::new();
-    o.set("unitsPerEm", number(m.units_per_em));
-    o.set("hheaAscender", number(m.hhea_ascender));
-    o.set("hheaDescender", number(m.hhea_descender));
-    o.set("hheaLineGap", number(m.hhea_line_gap));
-    o.set("typoAscender", nullable(m.typo_ascender));
-    o.set("typoDescender", nullable(m.typo_descender));
-    o.set("typoLineGap", nullable(m.typo_line_gap));
-    o.set("winAscent", nullable(m.win_ascent));
-    o.set("winDescent", nullable(m.win_descent));
-    o.set("useTypoMetrics", JsonValue::Bool(m.use_typo_metrics));
-    o.set("xAvgCharWidth", nullable(m.x_avg_char_width));
-    o.set("codePageRange1", nullable(m.code_page_range1));
-    JsonValue::Object(o)
+    jobj! { "unitsPerEm" => m.units_per_em, "hheaAscender" => m.hhea_ascender, "hheaDescender" => m.hhea_descender, "hheaLineGap" => m.hhea_line_gap, "typoAscender" => nullable(m.typo_ascender), "typoDescender" => nullable(m.typo_descender), "typoLineGap" => nullable(m.typo_line_gap), "winAscent" => nullable(m.win_ascent), "winDescent" => nullable(m.win_descent), "useTypoMetrics" => m.use_typo_metrics, "xAvgCharWidth" => nullable(m.x_avg_char_width), "codePageRange1" => nullable(m.code_page_range1) }
 }
 
 /// The `m` of a persisted entry back into metrics; `None` when it is not what
@@ -154,21 +141,15 @@ fn metrics_of(m: &JsonValue) -> Option<FaceVerticalMetrics> {
     })
 }
 
-/// What `cache[key]` is: an own entry, or what `Object.prototype` answers for
-/// the one lower-case name it has (`constructor`: a function, truthy, with
-/// no `path`).
-enum Hit {
-    Own(JsonValue),
-    Inherited,
-    None,
-}
-
-/// `persisted`: the cache object, or the array the file held (which
-/// `JSON.stringify` writes back with its elements and without the properties
-/// set on it).
-struct Persisted {
-    entries: JsObject<JsonValue>,
-    array: Option<JsonValue>,
+dto! {
+    /// What `cache[key]` is: an own entry, or what `Object.prototype` answers for
+    /// the one lower-case name it has (`constructor`: a function, truthy, with
+    /// no `path`).
+    enum Hit { Own(JsonValue), Inherited, None, }
+    /// `persisted`: the cache object, or the array the file held (which
+    /// `JSON.stringify` writes back with its elements and without the properties
+    /// set on it).
+    struct Persisted { entries: JsObject<JsonValue>, array: Option<JsonValue> }
 }
 
 impl Persisted {
@@ -226,12 +207,9 @@ fn cache_valid(entry: &JsonValue) -> bool {
     same("mtimeMs", st.mtime_ms) && same("size", st.size as f64)
 }
 
-/// The module state of `metrics.ts`.
-pub struct MetricsCache {
-    cache_file: Option<String>,
-    persisted: Option<Persisted>,
-    misses: HashSet<String>,
-    misses_generation: u64,
+dto! {
+    /// The module state of `metrics.ts`.
+    pub struct MetricsCache { cache_file: Option<String>, persisted: Option<Persisted>, misses: HashSet<String>, misses_generation: u64 }
 }
 
 impl MetricsCache {
@@ -360,11 +338,7 @@ impl MetricsCache {
         }
         if let (Some(st), true) = (st, parsed) {
             let mut entry = JsObject::new();
-            entry.set("path", JsonValue::String(face.path.clone()));
-            entry.set("offset", number(face.offset));
-            entry.set("mtimeMs", JsonValue::Number(st.mtime_ms));
-            entry.set("size", JsonValue::Number(st.size as f64));
-            entry.set("m", metrics.as_ref().map_or(JsonValue::Null, metrics_json));
+            jset!(entry, "path" => &face.path, "offset" => face.offset, "mtimeMs" => st.mtime_ms, "size" => st.size as f64, "m" => metrics.as_ref().map_or(JsonValue::Null, metrics_json));
             self.load_cache().entries.set(key, JsonValue::Object(entry));
             self.save_cache();
         }

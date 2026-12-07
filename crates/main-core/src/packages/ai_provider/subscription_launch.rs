@@ -107,26 +107,13 @@ impl SubscriptionLaunchResult {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let mut out = jscompat::JsObject::new();
-        out.set("ok", JsonValue::Bool(self.ok));
-        if let Some(reason) = &self.reason {
-            out.set("reason", JsonValue::String(reason.clone()));
-        }
-        if let Some(error) = &self.error {
-            out.set("error", JsonValue::String(error.clone()));
-        }
-        if let Some(url) = &self.install_url {
-            out.set("installUrl", JsonValue::String(url.clone()));
-        }
-        JsonValue::Object(out)
+        jobj! { "ok" => self.ok, ?"reason" => &self.reason, ?"error" => &self.error, ?"installUrl" => &self.install_url }
     }
 }
 
-/// `SubscriptionOffChange`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SubscriptionOffChange {
-    pub provider: String,
-    pub off: bool,
+dto! {
+    /// `SubscriptionOffChange`
+    #[derive(Debug, Clone, PartialEq)] pub struct SubscriptionOffChange { pub provider: String, pub off: bool }
 }
 
 pub type LoginChangeListener = Rc<dyn Fn(&str) -> Result<(), JsError>>;
@@ -828,14 +815,12 @@ pub const SUBSCRIPTION_CODEX_UPDATE_COMMAND_NPM: &str = "npm install -g @openai/
 /// `SUBSCRIPTION_CODEX_UPDATE_COMMANDS.winget`
 pub const SUBSCRIPTION_CODEX_UPDATE_COMMAND_WINGET: &str = "winget upgrade --id OpenAI.Codex -e";
 
-/// `SubscriptionUpdatePlan`: how the CLI the app found is brought up to date:
-/// the program's own update command (`Program`, run as the located file,
-/// never by name, since a PC can hold another copy the name finds first), or
-/// the fixed command of the package manager that installed it (`Command`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum SubscriptionUpdatePlan {
-    Program { args: Vec<String> },
-    Command { command: String },
+plain_enum! {
+    /// `SubscriptionUpdatePlan`: how the CLI the app found is brought up to date:
+    /// the program's own update command (`Program`, run as the located file,
+    /// never by name, since a PC can hold another copy the name finds first), or
+    /// the fixed command of the package manager that installed it (`Command`).
+    #[derive(Debug, Clone, PartialEq)] pub enum SubscriptionUpdatePlan { Program { args: Vec<String> }, Command { command: String }, }
 }
 
 /// `subscriptionUpdatePlan(program)`: `None` when the app cannot tell how it

@@ -119,23 +119,9 @@ fn looks_like_svg(head: &[u8]) -> bool {
     js_regex!(r"^\s*<(\?xml|svg[\s>])", "i").test(text)
 }
 
+str_enum!(
 /// `AssetSlot`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AssetSlot {
-    Image,
-    Style,
-    Other,
-}
-
-impl AssetSlot {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AssetSlot::Image => "image",
-            AssetSlot::Style => "style",
-            AssetSlot::Other => "other",
-        }
-    }
-}
+    pub enum AssetSlot (as_str) { Image => "image", Style => "style", Other => "other" });
 
 /// `slotFromAccept(accept)`: Electron strips Sec-Fetch-* before
 /// protocol.handle sees a request, so the slot is read from Accept: images

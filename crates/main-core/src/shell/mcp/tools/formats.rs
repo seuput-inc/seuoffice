@@ -12,12 +12,9 @@
 
 use jscompat::{JsObject, JsonValue, js_regex};
 
-/// `SessionFamily`: the families with a visible editing session today
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionFamily {
-    Docx,
-    Pptx,
-    Xlsx,
+plain_enum! {
+    /// `SessionFamily`: the families with a visible editing session today
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum SessionFamily { Docx, Pptx, Xlsx, }
 }
 
 impl SessionFamily {
@@ -50,40 +47,11 @@ impl SessionFamily {
     }
 }
 
+str_enum!(
 /// `EditorFamily`: every family the app can edit, including ones MCP does not
 /// drive yet. The variants run in the order of [`FORMAT_FAMILIES`], which
 /// [`format_family`] relies on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditorFamily {
-    Docx,
-    Xlsx,
-    Pptx,
-    Md,
-    Html,
-    Pdf,
-    Xmind,
-    Hwp,
-    Epub,
-    Drawio,
-}
-
-impl EditorFamily {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            EditorFamily::Docx => "docx",
-            EditorFamily::Xlsx => "xlsx",
-            EditorFamily::Pptx => "pptx",
-            EditorFamily::Md => "md",
-            EditorFamily::Html => "html",
-            EditorFamily::Pdf => "pdf",
-            EditorFamily::Xmind => "xmind",
-            EditorFamily::Hwp => "hwp",
-            EditorFamily::Epub => "epub",
-            EditorFamily::Drawio => "drawio",
-        }
-    }
-}
+    pub enum EditorFamily (as_str) { Docx => "docx", Xlsx => "xlsx", Pptx => "pptx", Md => "md", Html => "html", Pdf => "pdf", Xmind => "xmind", Hwp => "hwp", Epub => "epub", Drawio => "drawio" });
 
 /// `McpFormats`: what MCP exposes of a family
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,140 +83,36 @@ pub struct FormatFamily {
 /// `FORMAT_FAMILIES`: the editor's format matrix. Order is presentation order:
 /// the three edit-in-place families first (they have MCP sessions), then the
 /// editor-only ones.
-pub static FORMAT_FAMILIES: [FormatFamily; 10] = [
-    FormatFamily {
-        family: EditorFamily::Docx,
-        label: "Word document",
-        // .odt opens in the same Word tab and its Save As offers docx and ODT. MCP
-        // sessions stay docx (a dialog-free save never changes a tab's format);
-        // read_docx also reads .odt. Legacy Word .doc/.dot open as a converted
-        // .docx copy, so they are open-only (never in editorSave)
-        editor_open: &["docx", "odt", "doc", "dot"],
-        editor_save: &["docx", "odt"],
-        editor_export: &["pdf"],
-        mcp: Some(McpFormats {
-            generate: Some("docx"),
-            save: Some(&["docx"]),
-            read: Some("docx"),
-        }),
-    },
-    FormatFamily {
-        family: EditorFamily::Xlsx,
-        label: "spreadsheet",
-        // .tsv and .ods open as converted copies and save as .xlsx, so they are
-        // open-only formats: they must not appear in editorSave
-        editor_open: &["xlsx", "xlsm", "xls", "csv", "tsv", "ods"],
-        // the interactive Save As also offers .xlsm/.csv; the explicit-path save the
-        // MCP bridge uses writes .xlsx only (sheets-main.ts forces the extension),
-        // so mcp.save stays xlsx until that pipeline is widened
-        editor_save: &["xlsx", "xlsm", "csv"],
-        editor_export: &["pdf"],
-        mcp: Some(McpFormats {
-            generate: Some("xlsx"),
-            save: Some(&["xlsx"]),
-            read: None,
-        }),
-    },
-    FormatFamily {
-        family: EditorFamily::Pptx,
-        label: "presentation",
-        // .odp/.otp and the legacy .ppt open as converted copies and save as
-        // .pptx, so they are open-only formats like .ods: they must not appear in
-        // editorSave
-        editor_open: &["pptx", "odp", "otp", "ppt"],
-        editor_save: &["pptx"],
-        editor_export: &["pdf"],
-        mcp: Some(McpFormats {
-            generate: Some("pptx"),
-            save: Some(&["pptx"]),
-            read: None,
-        }),
-    },
-    // editor-only today: no MCP session/reader yet. Add an `mcp` block and a
-    // driver to expose them (kept here so the upgrade path is visible in code).
-    FormatFamily {
-        family: EditorFamily::Md,
-        label: "Markdown document",
-        editor_open: &["md", "markdown"],
-        editor_save: &["md", "markdown"],
-        editor_export: &["docx", "odt", "pdf"],
-        mcp: None,
-    },
-    FormatFamily {
-        family: EditorFamily::Html,
-        label: "HTML page",
-        editor_open: &["html", "htm"],
-        editor_save: &["html", "htm"],
-        editor_export: &["docx", "odt", "pdf"],
-        mcp: None,
-    },
-    FormatFamily {
-        family: EditorFamily::Pdf,
-        label: "PDF document",
-        editor_open: &["pdf"],
-        editor_save: &["pdf"],
-        // the PDF app converts on-device to the three editable formats
-        editor_export: &["docx", "xlsx", "pptx"],
-        // read-only by design: the pdf app is a viewer, MCP exposes text
-        // extraction only and does not drive the editor
-        mcp: Some(McpFormats {
-            generate: None,
-            save: None,
-            read: Some("pdf"),
-        }),
-    },
-    FormatFamily {
-        family: EditorFamily::Xmind,
-        label: "mind map",
-        // a FreeMind / Freeplane map opens as a new map, saved as .xmind
-        editor_open: &["xmind", "mm"],
-        editor_save: &["xmind"],
-        // the map menu's three exports: picture of a sheet, PDF, Markdown outline
-        editor_export: &["png", "pdf", "md"],
-        // no `mcp` block: there is no session, generator or file reader for maps;
-        // an open map is listed, read, saved and closed through open_documents only
-        mcp: None,
-    },
-    FormatFamily {
-        family: EditorFamily::Hwp,
-        label: "HWP document",
-        editor_open: &["hwp", "hwpx"],
-        // a document is saved back in the format it was opened in
-        editor_save: &["hwp", "hwpx"],
-        editor_export: &[],
-        // read-only: read_hwp extracts the text of a .hwp or .hwpx file; editing is
-        // done in the editor, by its own AI panel
-        mcp: Some(McpFormats {
-            generate: None,
-            save: None,
-            read: Some("hwp"),
-        }),
-    },
-    FormatFamily {
-        family: EditorFamily::Epub,
-        label: "e-book",
-        editor_open: &["epub"],
-        // a book is saved back as itself; its translations are new books, not exports
-        editor_save: &["epub"],
-        editor_export: &[],
-        // no `mcp` block: an open book is listed, read, saved and closed through
-        // open_documents only (epub_translate and epub_status are the command line's)
-        mcp: None,
-    },
-    FormatFamily {
-        family: EditorFamily::Drawio,
-        label: "diagram",
-        // a Visio drawing opens as a new, untitled diagram made from it: open-only
-        editor_open: &["drawio", "dio", "drawio.svg", "drawio.png", "vsdx"],
-        // a diagram is saved back in the format it was opened in; a new one as .drawio
-        editor_save: &["drawio", "dio", "drawio.svg", "drawio.png"],
-        editor_export: &["png", "svg", "pdf"],
-        // no `mcp` block: there is no session, generator or file reader for
-        // diagrams; an open diagram is listed, read, saved and closed through
-        // open_documents and read and edited through read_diagram / apply_diagram_ops
-        mcp: None,
-    },
-];
+pub static FORMAT_FAMILIES: [FormatFamily; 10] = {
+    const fn mcp(
+        generate: Option<&'static str>,
+        save: Option<&'static [&'static str]>,
+        read: Option<&'static str>,
+    ) -> Option<McpFormats> {
+        Some(McpFormats {
+            generate,
+            save,
+            read,
+        })
+    }
+    macro_rules! rows {
+        ($($fam:ident, $lbl:literal, [$($o:literal),*], [$($s:literal),*], [$($e:literal),*], $mcp:expr;)*) => {
+            [$(FormatFamily { family: EditorFamily::$fam, label: $lbl, editor_open: &[$($o),*], editor_save: &[$($s),*], editor_export: &[$($e),*], mcp: $mcp }),*]
+        };
+    }
+    rows! {
+        Docx, "Word document", ["docx", "odt", "doc", "dot"], ["docx", "odt"], ["pdf"], mcp(Some("docx"), Some(&["docx"]), Some("docx"));
+        Xlsx, "spreadsheet", ["xlsx", "xlsm", "xls", "csv", "tsv", "ods"], ["xlsx", "xlsm", "csv"], ["pdf"], mcp(Some("xlsx"), Some(&["xlsx"]), None);
+        Pptx, "presentation", ["pptx", "odp", "otp", "ppt"], ["pptx"], ["pdf"], mcp(Some("pptx"), Some(&["pptx"]), None);
+        Md, "Markdown document", ["md", "markdown"], ["md", "markdown"], ["docx", "odt", "pdf"], None;
+        Html, "HTML page", ["html", "htm"], ["html", "htm"], ["docx", "odt", "pdf"], None;
+        Pdf, "PDF document", ["pdf"], ["pdf"], ["docx", "xlsx", "pptx"], mcp(None, None, Some("pdf"));
+        Xmind, "mind map", ["xmind", "mm"], ["xmind"], ["png", "pdf", "md"], None;
+        Hwp, "HWP document", ["hwp", "hwpx"], ["hwp", "hwpx"], [], mcp(None, None, Some("hwp"));
+        Epub, "e-book", ["epub"], ["epub"], [], None;
+        Drawio, "diagram", ["drawio", "dio", "drawio.svg", "drawio.png", "vsdx"], ["drawio", "dio", "drawio.svg", "drawio.png"], ["png", "svg", "pdf"], None;
+    }
+};
 
 /// `formatFamily(family)`: the row of the registry. Every variant has its row
 /// at its own position, so there is no `unknown format family` to throw.
@@ -349,24 +213,15 @@ pub fn capability_report(generating: Option<bool>) -> JsonValue {
             formats.generate = None;
         }
         let mut editor = JsObject::new();
-        editor.set("open", string_list(f.editor_open));
-        editor.set("save", string_list(f.editor_save));
-        editor.set("export", string_list(f.editor_export));
+        jset!(editor, "open" => string_list(f.editor_open), "save" => string_list(f.editor_save), "export" => string_list(f.editor_export));
         let mut entry = JsObject::new();
-        entry.set("family", JsonValue::String(f.family.as_str().to_owned()));
-        entry.set("label", JsonValue::String(f.label.to_owned()));
-        entry.set("editor", JsonValue::Object(editor));
+        jset!(entry, "family" => JsonValue::String(f.family.as_str().to_owned()), "label" => JsonValue::String(f.label.to_owned()), "editor" => JsonValue::Object(editor));
         if let Some(formats) = mcp {
-            let mut out = JsObject::new();
-            if let Some(generate) = formats.generate {
-                out.set("generate", JsonValue::String(generate.to_owned()));
-            }
+            let mut out = jobj! { #obj ?"generate" => formats.generate };
             if let Some(save) = formats.save {
                 out.set("save", string_list(save));
             }
-            if let Some(read) = formats.read {
-                out.set("read", JsonValue::String(read.to_owned()));
-            }
+            jset!(out, ?"read" => formats.read);
             if !out.is_empty() {
                 entry.set("mcp", JsonValue::Object(out));
             }

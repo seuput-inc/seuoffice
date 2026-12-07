@@ -63,11 +63,9 @@ pub trait RetainedZipBytes: Send + Sync {
 /// The entry table of a zip, shared between the cache and its readers.
 pub type ZipEntries = Rc<JsMap<ZipEntry>>;
 
-/// `ZipFile`
-pub struct ZipFile {
-    pub size: u64,
-    pub entries: ZipEntries,
-    pub reader: Box<dyn ZipRead>,
+dto! {
+    /// `ZipFile`
+    pub struct ZipFile { pub size: u64, pub entries: ZipEntries, pub reader: Box<dyn ZipRead> }
 }
 
 /// A zip handed around the way the promise of one is.
@@ -150,11 +148,7 @@ fn mime_of(ext: &str) -> Option<&'static str> {
     })
 }
 
-struct Table {
-    size: u64,
-    mtime_ms: f64,
-    entries: ZipEntries,
-}
+dto! { struct Table { size: u64, mtime_ms: f64, entries: ZipEntries } }
 
 /// `Source`
 struct Source {
@@ -168,11 +162,7 @@ struct Source {
     mem_table: Option<ZipEntries>,
 }
 
-#[derive(Clone)]
-enum MemorySource {
-    Owned(Rc<Vec<u8>>),
-    Retained(Arc<dyn RetainedZipBytes>),
-}
+plain_enum! { #[derive(Clone)] enum MemorySource { Owned(Rc<Vec<u8>>), Retained(Arc<dyn RetainedZipBytes>), } }
 
 impl MemorySource {
     fn bytes(&self) -> &[u8] {
@@ -196,8 +186,8 @@ impl ZipRead for BytesReader {
     }
 }
 
-struct FileReader {
-    file: Arc<fs::File>,
+dto! {
+    struct FileReader { file: Arc<fs::File> }
 }
 
 pub fn read_file_at(file: &fs::File, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -254,33 +244,15 @@ fn sha256_file(file: &fs::File, lib: &dyn ZipLibrary) -> Result<String, JsError>
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The document `openLazyDocx` made slim.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenedLazyDocx {
-    pub bytes: Vec<u8>,
-    pub hash: String,
-}
-
-/// What `materializeLazyDocx` answers.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MaterializedDocx {
-    pub bytes: Vec<u8>,
-    pub hashes: Vec<String>,
-}
-
-/// A picture served by URL.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LazyMediaBody {
-    pub body: Vec<u8>,
-    pub mime: String,
-}
-
-/// The `Response` of the protocol handler.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MediaAnswer {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+dto! {
+    /// The document `openLazyDocx` made slim.
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenedLazyDocx { pub bytes: Vec<u8>, pub hash: String }
+    /// What `materializeLazyDocx` answers.
+    #[derive(Debug, Clone, PartialEq)] pub struct MaterializedDocx { pub bytes: Vec<u8>, pub hashes: Vec<String> }
+    /// A picture served by URL.
+    #[derive(Debug, Clone, PartialEq)] pub struct LazyMediaBody { pub body: Vec<u8>, pub mime: String }
+    /// The `Response` of the protocol handler.
+    #[derive(Debug, Clone, PartialEq)] pub struct MediaAnswer { pub status: u16, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
 }
 
 /// `registerLazyMediaProtocol(templateFontsDir)`, up to the `protocol.handle`
@@ -295,10 +267,9 @@ pub fn register_lazy_media_protocol(is_handled: &mut dyn FnMut() -> bool) -> Res
     Ok(!is_handled())
 }
 
-/// `sources`: original-file sha256 to where its media lives.
-#[derive(Default)]
-pub struct LazyMedia {
-    sources: JsMap<Source>,
+dto! {
+    /// `sources`: original-file sha256 to where its media lives.
+    #[derive(Default)] pub struct LazyMedia { sources: JsMap<Source> }
 }
 
 /// Whether two handles name the same file object, so that an entry table read

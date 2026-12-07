@@ -37,6 +37,7 @@
 //! places, so an abort between two awaits that the script cannot place
 //! between two host calls is the only thing a script cannot reproduce).
 
+use crate::common::JsonExt;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -50,7 +51,7 @@ use super::oauth_loopback::{
     LoopbackFailure, LoopbackHost, LoopbackOutcome, LoopbackPages, LoopbackReceiver,
 };
 use super::store::{McpOAuthConfig, McpServersStore};
-use crate::packages::ai_provider::jsval::{as_str, object, prop, text};
+use crate::packages::ai_provider::jsval::{as_str, prop, text};
 use crate::packages::mcp_sdk::auth::{
     self, AuthError, AuthHost, ExchangeAuthorizationOptions, RefreshAuthorizationOptions,
     StartAuthorizationOptions,
@@ -100,10 +101,9 @@ pub trait McpOAuthAccess {
     fn write_tokens(&mut self, tokens: &str) -> Result<(), String>;
 }
 
-/// `storeOAuthAccess(store, serverId)`'s value
-pub struct StoreOAuthAccess<'a, 'h> {
-    store: &'a mut McpServersStore<'h>,
-    server_id: String,
+dto! {
+    /// `storeOAuthAccess(store, serverId)`'s value
+    pub struct StoreOAuthAccess<'a, 'h> { store: &'a mut McpServersStore<'h>, server_id: String }
 }
 
 /// `storeOAuthAccess(store, serverId)`: the store's OAuth values of one
@@ -158,10 +158,9 @@ impl McpOAuthAccess for StoreOAuthAccess<'_, '_> {
     }
 }
 
-/// [`StoreOAuthAccess`] over the store the hub and its connections share
-pub struct SharedStoreOAuthAccess<'h> {
-    store: Rc<RefCell<McpServersStore<'h>>>,
-    server_id: String,
+dto! {
+    /// [`StoreOAuthAccess`] over the store the hub and its connections share
+    pub struct SharedStoreOAuthAccess<'h> { store: Rc<RefCell<McpServersStore<'h>>>, server_id: String }
 }
 
 /// `storeOAuthAccess(store, serverId)` over a shared store
@@ -234,10 +233,7 @@ pub fn parse_stored_oauth(source: &str) -> Option<StoredOAuth> {
         is_record(client) && as_str(client.and_then(|c| prop(c, "client_id"))).is_some();
     Some(StoredOAuth {
         tokens: tokens?.clone(),
-        expires_at: match prop(&raw, "expiresAt") {
-            Some(JsonValue::Number(at)) => Some(*at),
-            _ => None,
-        },
+        expires_at: raw.f64_field("expiresAt"),
         authorization_server_url: as_str(prop(&raw, "authorizationServerUrl"))?.to_owned(),
         metadata: metadata?.clone(),
         resource: as_str(prop(&raw, "resource")).map(str::to_owned),
@@ -247,27 +243,9 @@ pub fn parse_stored_oauth(source: &str) -> Option<StoredOAuth> {
 
 /// `serializeStoredOAuth(stored)`
 pub fn serialize_stored_oauth(stored: &StoredOAuth) -> String {
-    json_stringify(&object(vec![
-        ("v", JsonValue::Number(1.0)),
-        ("tokens", stored.tokens.clone()),
-        (
-            "expiresAt",
-            stored.expires_at.map_or(JsonValue::Null, JsonValue::Number),
-        ),
-        (
-            "authorizationServerUrl",
-            text(stored.authorization_server_url.as_str()),
-        ),
-        ("metadata", stored.metadata.clone()),
-        (
-            "resource",
-            stored.resource.as_deref().map_or(JsonValue::Null, text),
-        ),
-        (
-            "registeredClient",
-            stored.registered_client.clone().unwrap_or(JsonValue::Null),
-        ),
-    ]))
+    json_stringify(
+        &jobj! { "v" => 1.0, "tokens" => stored.tokens.clone(), "expiresAt" => stored.expires_at.map_or(JsonValue::Null, JsonValue::Number), "authorizationServerUrl" => text(stored.authorization_server_url.as_str()), "metadata" => stored.metadata.clone(), "resource" => stored.resource.as_deref().map_or(JsonValue::Null, text), "registeredClient" => stored.registered_client.clone().unwrap_or(JsonValue::Null) },
+    )
 }
 
 /// `accessTokenExpired(stored, now)`: whether the access token should be refreshed before it is sent
@@ -292,12 +270,9 @@ fn client_of(registered: Option<&JsonValue>, config: Option<&McpOAuthConfig>) ->
     }
     let config = config.filter(|c| !c.client_id.is_empty())?;
     Some(if config.client_secret.is_empty() {
-        object(vec![("client_id", text(config.client_id.as_str()))])
+        jobj! { "client_id" => text(config.client_id.as_str()) }
     } else {
-        object(vec![
-            ("client_id", text(config.client_id.as_str())),
-            ("client_secret", text(config.client_secret.as_str())),
-        ])
+        jobj! { "client_id" => text(config.client_id.as_str()), "client_secret" => text(config.client_secret.as_str()) }
     })
 }
 
@@ -346,11 +321,11 @@ pub fn is_unresolved(check: AddressCheck) -> bool {
     matches!(check, AddressCheck::Refused(AddressProblem::Unresolved))
 }
 
-/// `authFetch(base, resolve)`: the fetch for sign-in, refresh and revoke.
-/// Each address is checked as a server address would be (4.3), redirects are
-/// not followed, and every request has a time limit.
-pub struct AuthFetch<'a> {
-    host: &'a mut dyn NetHost,
+dto! {
+    /// `authFetch(base, resolve)`: the fetch for sign-in, refresh and revoke.
+    /// Each address is checked as a server address would be (4.3), redirects are
+    /// not followed, and every request has a time limit.
+    pub struct AuthFetch<'a> { host: &'a mut dyn NetHost }
 }
 
 impl<'a> AuthFetch<'a> {
@@ -407,6 +382,7 @@ impl RefreshNet for AuthFetch<'_> {
 
 // ---- signing in ------------------------------------------------------------
 
+str_enum!(
 /// `McpSignInFailure`: cancelled: stopped, or replaced by a newer attempt;
 /// timeout: the browser did not come back in ten minutes; denied: refused in
 /// the browser or by the token endpoint; not-supported: the server offers no
@@ -414,32 +390,7 @@ impl RefreshNet for AuthFetch<'_> {
 /// client entered under "advanced"; network: a server could not be reached;
 /// insecure-address: discovery named an address plain http may not reach;
 /// key-in-use: the server is set up with a pasted `Authorization` header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpSignInFailure {
-    Cancelled,
-    Timeout,
-    Denied,
-    NotSupported,
-    ClientRequired,
-    Network,
-    InsecureAddress,
-    KeyInUse,
-}
-
-impl McpSignInFailure {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpSignInFailure::Cancelled => "cancelled",
-            McpSignInFailure::Timeout => "timeout",
-            McpSignInFailure::Denied => "denied",
-            McpSignInFailure::NotSupported => "not-supported",
-            McpSignInFailure::ClientRequired => "client-required",
-            McpSignInFailure::Network => "network",
-            McpSignInFailure::InsecureAddress => "insecure-address",
-            McpSignInFailure::KeyInUse => "key-in-use",
-        }
-    }
-}
+    pub enum McpSignInFailure (as_str) { Cancelled => "cancelled", Timeout => "timeout", Denied => "denied", NotSupported => "not-supported", ClientRequired => "client-required", Network => "network", InsecureAddress => "insecure-address", KeyInUse => "key-in-use" });
 
 impl From<LoopbackFailure> for McpSignInFailure {
     fn from(reason: LoopbackFailure) -> McpSignInFailure {
@@ -451,11 +402,9 @@ impl From<LoopbackFailure> for McpSignInFailure {
     }
 }
 
-/// `McpSignInResult`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpSignInResult {
-    Ok,
-    Failed(McpSignInFailure),
+dto! {
+    /// `McpSignInResult`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum McpSignInResult { Ok, Failed(McpSignInFailure), }
 }
 
 /// `McpSignInOptions` without the `AbortSignal` (the caller reports an abort
@@ -499,20 +448,10 @@ pub enum SignInResult {
     Threw(String),
 }
 
-/// What is known when the browser has been opened
-struct Waiting {
-    receiver: LoopbackReceiver,
-    authorization_server_url: String,
-    metadata: JsonValue,
-    resource: Option<String>,
-    client: JsonValue,
-    registered_client: Option<JsonValue>,
-    code_verifier: String,
-}
-
-enum Phase {
-    Waiting(Box<Waiting>),
-    Done(Option<SignInResult>),
+dto! {
+    /// What is known when the browser has been opened
+    struct Waiting { receiver: LoopbackReceiver, authorization_server_url: String, metadata: JsonValue, resource: Option<String>, client: JsonValue, registered_client: Option<JsonValue>, code_verifier: String }
+    enum Phase { Waiting(Box<Waiting>), Done(Option<SignInResult>), }
 }
 
 /// `signInToServer(ctx)` as a state machine; see the module doc
@@ -550,11 +489,7 @@ fn fail(reason: McpSignInFailure) -> SignInResult {
     SignInResult::Failed(reason)
 }
 
-struct Prepared {
-    client: JsonValue,
-    registered_client: Option<JsonValue>,
-    code_verifier: String,
-}
+dto! { struct Prepared { client: JsonValue, registered_client: Option<JsonValue>, code_verifier: String } }
 
 impl SignIn {
     fn done(result: SignInResult, aborted: bool) -> SignIn {
@@ -710,19 +645,7 @@ impl SignIn {
             if !has_registration {
                 return Err(fail(McpSignInFailure::ClientRequired));
             }
-            let client_metadata = object(vec![
-                ("client_name", text(ctx.client_name.as_str())),
-                (
-                    "redirect_uris",
-                    JsonValue::Array(vec![text(receiver.redirect_uri())]),
-                ),
-                (
-                    "grant_types",
-                    JsonValue::Array(vec![text("authorization_code"), text("refresh_token")]),
-                ),
-                ("response_types", JsonValue::Array(vec![text("code")])),
-                ("token_endpoint_auth_method", text("none")),
-            ]);
+            let client_metadata = jobj! { "client_name" => text(ctx.client_name.as_str()), "redirect_uris" => JsonValue::Array(vec![text(receiver.redirect_uri())]), "grant_types" => JsonValue::Array(vec![text("authorization_code"), text("refresh_token")]), "response_types" => JsonValue::Array(vec![text("code")]), "token_endpoint_auth_method" => "none" };
             let registered = {
                 let mut fetch = AuthFetch::new(&mut *host);
                 auth::register_client(
@@ -906,13 +829,10 @@ impl SignIn {
 
 // ---- refreshing and revoking -------------------------------------------------
 
-/// `RefreshOutcome`: refused: the grant is gone and only a new sign-in
-/// helps; network: try again later
-#[derive(Debug, Clone, PartialEq)]
-pub enum RefreshOutcome {
-    Refreshed(Box<StoredOAuth>),
-    Refused,
-    Network,
+plain_enum! {
+    /// `RefreshOutcome`: refused: the grant is gone and only a new sign-in
+    /// helps; network: try again later
+    #[derive(Debug, Clone, PartialEq)] pub enum RefreshOutcome { Refreshed(Box<StoredOAuth>), Refused, Network, }
 }
 
 /// `REFUSALS`: OAuth answers that mean the refresh token or the client is no longer honoured

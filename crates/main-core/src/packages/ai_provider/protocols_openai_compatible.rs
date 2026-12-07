@@ -54,10 +54,9 @@ pub struct OpenAiRequestOptions {
     pub temperature: Option<f64>,
 }
 
-/// The module state of `openai-compatible.ts`: `usageRejectedGateways`.
-#[derive(Debug, Clone, Default)]
-pub struct OpenAiCompatibleState {
-    usage_rejected_gateways: JsMap<()>,
+dto! {
+    /// The module state of `openai-compatible.ts`: `usageRejectedGateways`.
+    #[derive(Debug, Clone, Default)] pub struct OpenAiCompatibleState { usage_rejected_gateways: JsMap<()> }
 }
 
 impl OpenAiCompatibleState {
@@ -146,8 +145,7 @@ fn open_ai_messages(
 ) -> Result<JsonValue, JsError> {
     let mut out: Vec<JsonValue> = Vec::new();
     let mut head = Obj::new();
-    head.set("role", text("system"));
-    head.set("content", text(system));
+    jset!(head, "role" => "system", "content" => text(system));
     out.push(JsonValue::Object(head));
     for m in iterate_or_throw(Some(messages), "messages")? {
         let role = prop(m, "role");
@@ -169,18 +167,9 @@ fn open_ai_messages(
                     return Err(JsError::type_error("m.images.map is not a function"));
                 };
                 for img in images {
-                    let mut url = Obj::new();
-                    url.set(
-                        "url",
-                        text(format!(
-                            "data:{};base64,{}",
-                            value_key(prop(img, "mime")),
-                            value_key(prop(img, "base64"))
-                        )),
-                    );
+                    let url = jobj! { #obj "url" => format!( "data:{};base64,{}", value_key(prop(img, "mime")), value_key(prop(img, "base64")) ) };
                     let mut part = Obj::new();
-                    part.set("type", text("image_url"));
-                    part.set("image_url", JsonValue::Object(url));
+                    jset!(part, "type" => "image_url", "image_url" => JsonValue::Object(url));
                     parts.push(JsonValue::Object(part));
                 }
                 user.set("content", JsonValue::Array(parts));
@@ -220,8 +209,7 @@ fn open_ai_messages(
                     }
                     let mut entry = Obj::new();
                     put(&mut entry, "id", prop(call, "id"));
-                    entry.set("type", text("function"));
-                    entry.set("function", JsonValue::Object(function));
+                    jset!(entry, "type" => "function", "function" => JsonValue::Object(function));
                     mapped.push(JsonValue::Object(entry));
                 }
                 assistant.set("tool_calls", JsonValue::Array(mapped));
@@ -256,14 +244,7 @@ fn usage_of(input: Option<&JsonValue>, output: Option<&JsonValue>) -> Option<Jso
     if input.is_none() && output.is_none() {
         return None;
     }
-    let mut usage = Obj::new();
-    if let Some(input) = input {
-        usage.set("inputTokens", number(input));
-    }
-    if let Some(output) = output {
-        usage.set("outputTokens", number(output));
-    }
-    Some(JsonValue::Object(usage))
+    Some(jobj! { ?"inputTokens" => input, ?"outputTokens" => output })
 }
 
 /// `emitOpenAiJsonMessage(bodyText, cb)`: emits a complete (non-streamed)
@@ -332,10 +313,7 @@ fn emit_open_ai_json_message(
             None => call.set("id", text(rt.random_uuid())),
         }
         put(&mut call, "name", name);
-        call.set("input", JsonValue::Object(input));
-        if let Some(error) = error {
-            call.set("inputError", text(error));
-        }
+        jset!(call, "input" => JsonValue::Object(input), ?"inputError" => error);
         tool_calls.push(call);
     }
     // a 'length' finish may have cut off the last tool call's arguments
@@ -522,12 +500,7 @@ fn flush_tools(
             let (input, error) = parse_tool_input(&pending.json);
             *emitted = true;
             let mut call = Obj::new();
-            call.set("id", pending.id);
-            call.set("name", text(pending.name));
-            call.set("input", JsonValue::Object(input));
-            if let Some(error) = error {
-                call.set("inputError", text(error));
-            }
+            jset!(call, "id" => pending.id, "name" => text(pending.name), "input" => JsonValue::Object(input), ?"inputError" => error);
             // a 'length' finish cuts off the last streaming tool's arguments
             if stop_reason == Some("max_tokens") && position == last {
                 call.set("truncated", JsonValue::Bool(true));
@@ -587,8 +560,7 @@ async fn open_ai_compatible_turn(
             put(&mut function, "description", prop(t, "description"));
             put(&mut function, "parameters", prop(t, "inputSchema"));
             let mut tool = Obj::new();
-            tool.set("type", text("function"));
-            tool.set("function", JsonValue::Object(function));
+            jset!(tool, "type" => "function", "function" => JsonValue::Object(function));
             mapped.push(JsonValue::Object(tool));
         }
         body.set("tools", JsonValue::Array(mapped));
@@ -849,11 +821,9 @@ async fn chat_open_ai_compatible_turn(
     let mut body = Obj::new();
     put(&mut body, "model", prop(config, "model"));
     let mut system_message = Obj::new();
-    system_message.set("role", text("system"));
-    system_message.set("content", text(system));
+    jset!(system_message, "role" => "system", "content" => text(system));
     let mut user_message = Obj::new();
-    user_message.set("role", text("user"));
-    user_message.set("content", text(user));
+    jset!(user_message, "role" => "user", "content" => text(user));
     body.set(
         "messages",
         JsonValue::Array(vec![
@@ -861,9 +831,7 @@ async fn chat_open_ai_compatible_turn(
             JsonValue::Object(user_message),
         ]),
     );
-    if let Some(max_tokens) = options.max_tokens {
-        body.set("max_tokens", number(max_tokens));
-    }
+    jset!(body, ?"max_tokens" => options.max_tokens);
     if !options.omit_temperature {
         body.set("temperature", number(options.temperature.unwrap_or(0.3)));
     }

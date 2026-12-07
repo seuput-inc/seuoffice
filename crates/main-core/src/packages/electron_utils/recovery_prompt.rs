@@ -29,11 +29,7 @@ pub struct RecoveryPromptOptions<'a, D, W> {
 const RESTORE: u32 = 0;
 const DISCARD: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryPromptAnswer {
-    Restore,
-    Discard,
-}
+plain_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RecoveryPromptAnswer { Restore, Discard, } }
 
 pub fn prompt_recovery_for_file<D, W>(
     options: &RecoveryPromptOptions<'_, D, W>,

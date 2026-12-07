@@ -2,6 +2,7 @@
 //! framing every streaming protocol reads its body with, the capped body
 //! reads, the tool-input parser and the callbacks of a streamed turn.
 
+use crate::common::JsonExt;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -168,10 +169,7 @@ pub fn open_ai_content_text(content: Option<&JsonValue>) -> String {
         Some(JsonValue::Array(parts)) => parts
             .iter()
             .map(|part| match part {
-                JsonValue::Object(o) => match o.get("text") {
-                    Some(JsonValue::String(t)) => t.clone(),
-                    _ => String::new(),
-                },
+                JsonValue::Object(o) => o.str_field("text").unwrap_or_default().to_owned(),
                 _ => String::new(),
             })
             .collect(),
@@ -179,16 +177,10 @@ pub fn open_ai_content_text(content: Option<&JsonValue>) -> String {
     }
 }
 
-/// `sseLines(body, onBytes)`: the lines of a body. Dropping it is the
-/// generator's `finally`: the body is cancelled.
-pub struct SseLines<'a> {
-    response: &'a Response,
-    on_bytes: Option<Rc<dyn Fn()>>,
-    decoder: Utf8Stream,
-    buffer: String,
-    line_bytes: f64,
-    ready: VecDeque<String>,
-    ended: bool,
+dto! {
+    /// `sseLines(body, onBytes)`: the lines of a body. Dropping it is the
+    /// generator's `finally`: the body is cancelled.
+    pub struct SseLines<'a> { response: &'a Response, on_bytes: Option<Rc<dyn Fn()>>, decoder: Utf8Stream, buffer: String, line_bytes: f64, ready: VecDeque<String>, ended: bool }
 }
 
 impl<'a> SseLines<'a> {
@@ -258,19 +250,11 @@ impl Drop for SseLines<'_> {
 /// Per-tool streamed argument buffer cap.
 pub const MAX_TOOL_JSON_CHARS: f64 = 512_000.0;
 
-/// `SseDataEvent`: `json` is `None` (`undefined`) for a non-JSON payload.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SseDataEvent {
-    pub raw: String,
-    pub json: Option<JsonValue>,
-}
-
-/// `sseDataEvents(body, onBytes)`: the `data:` payloads framed into whole events.
-pub struct SseDataEvents<'a> {
-    lines: SseLines<'a>,
-    parts: Vec<String>,
-    ready: VecDeque<SseDataEvent>,
-    ended: bool,
+dto! {
+    /// `SseDataEvent`: `json` is `None` (`undefined`) for a non-JSON payload.
+    #[derive(Debug, Clone, PartialEq)] pub struct SseDataEvent { pub raw: String, pub json: Option<JsonValue> }
+    /// `sseDataEvents(body, onBytes)`: the `data:` payloads framed into whole events.
+    pub struct SseDataEvents<'a> { lines: SseLines<'a>, parts: Vec<String>, ready: VecDeque<SseDataEvent>, ended: bool }
 }
 
 impl<'a> SseDataEvents<'a> {

@@ -81,32 +81,12 @@ fn sanitize_base_url(raw: &JsonValue) -> Option<String> {
     normalize_base_url(as_str(Some(raw)), "").ok()
 }
 
-struct ProviderConfig {
-    api_key: String,
-    model: String,
-    base_url: Option<String>,
-    cli_path: Option<String>,
-    effort: Option<&'static str>,
-    model_efforts: Option<JsonValue>,
-}
+dto! { struct ProviderConfig { api_key: String, model: String, base_url: Option<String>, cli_path: Option<String>, effort: Option<&'static str>, model_efforts: Option<JsonValue> } }
 
 impl ProviderConfig {
     fn to_obj(&self) -> Obj {
         let mut out = Obj::new();
-        out.set("apiKey", text(self.api_key.as_str()));
-        out.set("model", text(self.model.as_str()));
-        if let Some(u) = &self.base_url {
-            out.set("baseUrl", text(u.as_str()));
-        }
-        if let Some(p) = &self.cli_path {
-            out.set("cliPath", text(p.as_str()));
-        }
-        if let Some(e) = self.effort {
-            out.set("effort", text(e));
-        }
-        if let Some(m) = &self.model_efforts {
-            out.set("modelEfforts", m.clone());
-        }
+        jset!(out, "apiKey" => text(self.api_key.as_str()), "model" => text(self.model.as_str()), ?"baseUrl" => &self.base_url, ?"cliPath" => &self.cli_path, ?"effort" => self.effort, ?"modelEfforts" => &self.model_efforts);
         out
     }
 }
@@ -216,24 +196,12 @@ fn sanitize_custom_endpoints(
             _ => None,
         };
         let mut item = Obj::new();
-        item.set("id", text(id));
-        item.set(
-            "name",
-            text(slice_to(
-                &js_string_or_empty_checked(e.get("name"))?,
-                MAX_ENDPOINT_NAME_LENGTH,
-            )),
-        );
-        item.set("baseUrl", text(config.base_url.clone().unwrap_or_default()));
-        item.set("apiKey", text(config.api_key.as_str()));
-        item.set("model", text(config.model.as_str()));
+        jset!(item, "id" => text(id), "name" => text(slice_to( &js_string_or_empty_checked(e.get("name"))?, MAX_ENDPOINT_NAME_LENGTH, )), "baseUrl" => text(config.base_url.clone().unwrap_or_default()), "apiKey" => text(config.api_key.as_str()), "model" => text(config.model.as_str()));
         if let Some(models) = models.filter(|m| !m.is_empty()) {
             let refs: Vec<&str> = models.iter().map(String::as_str).collect();
             item.set("models", super::jsval::string_list(&refs));
         }
-        if let Some(effort) = config.effort {
-            item.set("effort", text(effort));
-        }
+        jset!(item, ?"effort" => config.effort);
         // local-only fields: bounded, and dropped rather than rejecting the endpoint
         item.assign(&local_endpoint_fields_of(entry));
         out.push(JsonValue::Object(item));
@@ -275,8 +243,7 @@ pub fn sanitize_ai_settings(
         providers.set(id, JsonValue::Object(clean));
     }
     let mut settings = Obj::new();
-    settings.set("provider", text(provider));
-    settings.set("providers", JsonValue::Object(providers));
+    jset!(settings, "provider" => text(provider), "providers" => JsonValue::Object(providers));
     // accepting a metered login lets the app spend the user's money: only the
     // two subscription ids and only real booleans get through
     if let Some(JsonValue::Object(metered)) = raw.get("meteredAccepted") {
@@ -289,9 +256,7 @@ pub fn sanitize_ai_settings(
         settings.set("meteredAccepted", JsonValue::Object(accepted));
     }
     // what a renderer read from the file rides on its run requests and can only stop more
-    if let Some(off) = sanitize_subscription_off(raw.get("subscriptionOff")) {
-        settings.set("subscriptionOff", off);
-    }
+    jset!(settings, ?"subscriptionOff" => sanitize_subscription_off(raw.get("subscriptionOff")));
     if let Some(JsonValue::Bool(b)) = raw.get("headlessSubscriptionEnabled") {
         settings.set("headlessSubscriptionEnabled", JsonValue::Bool(*b));
     }

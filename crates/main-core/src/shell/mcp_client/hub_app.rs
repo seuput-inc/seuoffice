@@ -43,11 +43,9 @@ pub fn local_work_root(temp_dir: &str) -> String {
     join(&[temp_dir, LOCAL_WORK_DIR_NAME])
 }
 
-/// `{ name: PRODUCT_NAME, version: app.getVersion() }`: what servers are told (5.6)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientInfo {
-    pub name: String,
-    pub version: String,
+dto! {
+    /// `{ name: PRODUCT_NAME, version: app.getVersion() }`: what servers are told (5.6)
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct ClientInfo { pub name: String, pub version: String }
 }
 
 pub fn client_info(app_version: &str) -> ClientInfo {
@@ -143,10 +141,10 @@ pub fn is_settings_sender(app: &dyn McpAppHost, sender_id: f64) -> bool {
     app.shell_contents().is_some_and(|c| c.id() == sender_id)
 }
 
-/// What `registerMcpHubIpc({ hub, ipcMain, isSettingsSender, allWindows,
-/// settingsWindow })` gets from the app, over the Electron objects
-pub struct AppIpcHost<'a> {
-    pub app: &'a dyn McpAppHost,
+dto! {
+    /// What `registerMcpHubIpc({ hub, ipcMain, isSettingsSender, allWindows,
+    /// settingsWindow })` gets from the app, over the Electron objects
+    pub struct AppIpcHost<'a> { pub app: &'a dyn McpAppHost }
 }
 
 fn channel_named(table: &[(&'static str, &'static str)], key: &str) -> &'static str {
@@ -193,10 +191,10 @@ impl McpHubIpcHost for AppIpcHost<'_> {
     }
 }
 
-/// `fetch = redirectSafeFetch((url, init) => net.fetch(url, init))`: `net.fetch`
-/// behind the redirect guard. Only `fetch` is guarded; the body calls go to `net`.
-pub struct RedirectSafeHost<'a> {
-    pub net: &'a mut dyn FetchHost,
+dto! {
+    /// `fetch = redirectSafeFetch((url, init) => net.fetch(url, init))`: `net.fetch`
+    /// behind the redirect guard. Only `fetch` is guarded; the body calls go to `net`.
+    pub struct RedirectSafeHost<'a> { pub net: &'a mut dyn FetchHost }
 }
 
 impl FetchHost for RedirectSafeHost<'_> {
@@ -235,10 +233,9 @@ pub trait McpConnectionFactory<'h> {
     fn planned_launch(&self, server: &McpServerConfig) -> PlannedLaunch;
 }
 
-/// The hub's deps in the running app
-pub struct AppHubHost<'h> {
-    pub app: Rc<dyn McpAppHost + 'h>,
-    pub connections: Box<dyn McpConnectionFactory<'h> + 'h>,
+dto! {
+    /// The hub's deps in the running app
+    pub struct AppHubHost<'h> { pub app: Rc<dyn McpAppHost + 'h>, pub connections: Box<dyn McpConnectionFactory<'h> + 'h> }
 }
 
 impl<'h> McpHubHost<'h> for AppHubHost<'h> {

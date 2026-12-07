@@ -9,7 +9,7 @@
 //! throws a `TypeError`; the settings every caller passes went through
 //! `normalizeAiSettings`, so a missing table reads as empty here.
 
-use super::jsval::{as_str, number, object, prop, spread, str_trim, text};
+use super::jsval::{as_str, prop, spread, str_trim, text};
 use super::providers::{AI_PROVIDERS, listed_models_of};
 use jscompat::{JsObject, JsonValue};
 
@@ -125,8 +125,7 @@ pub fn with_free_ai_connection(
     out.set("provider", text(provider));
     let mut providers = providers_of(settings);
     let mut config = spread(providers.get(provider));
-    config.set("apiKey", text(api_key));
-    config.set("model", text(model));
+    jset!(config, "apiKey" => text(api_key), "model" => text(model));
     providers.set(provider, JsonValue::Object(config));
     out.set("providers", JsonValue::Object(providers));
     JsonValue::Object(out)
@@ -147,8 +146,7 @@ pub fn without_free_ai_connection(settings: &JsonValue, provider: &str) -> JsonV
     }
     let mut providers = providers_of(settings);
     let mut config = spread(providers.get(provider));
-    config.set("apiKey", text(""));
-    config.set("model", text(default_model));
+    jset!(config, "apiKey" => "", "model" => text(default_model));
     providers.set(provider, JsonValue::Object(config));
     out.set("providers", JsonValue::Object(providers));
     JsonValue::Object(out)
@@ -179,24 +177,14 @@ pub fn free_ai_connect_result_of(raw: Option<&JsonValue>) -> JsonValue {
         && is_free_ai_provider(field("provider"))
         && let Some(model) = as_str(field("model"))
     {
-        return object(vec![
-            ("ok", JsonValue::Bool(true)),
-            (
-                "provider",
-                field("provider").cloned().unwrap_or(JsonValue::Null),
-            ),
-            ("model", text(model)),
-        ]);
+        return jobj! { "ok" => true, "provider" => field("provider").cloned().unwrap_or(JsonValue::Null), "model" => text(model) };
     }
     let reason = FAILURES
         .iter()
         .find(|f| as_str(field("reason")) == Some(**f))
         .copied()
         .unwrap_or("network");
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("reason", text(reason)),
-    ])
+    jobj! { "ok" => false, "reason" => text(reason) }
 }
 
 /// `freeAiQuotaOf(raw)`: a quota answer as the renderer reads it.
@@ -207,9 +195,5 @@ pub fn free_ai_quota_of(raw: Option<&JsonValue>) -> Option<JsonValue> {
         _ => None,
     };
     let (used, limit, remaining) = (count("used")?, count("limit")?, count("remaining")?);
-    Some(object(vec![
-        ("used", number(used)),
-        ("limit", number(limit)),
-        ("remaining", number(remaining)),
-    ]))
+    Some(jobj! { "used" => used, "limit" => limit, "remaining" => remaining })
 }

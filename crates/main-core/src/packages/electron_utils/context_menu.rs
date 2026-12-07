@@ -16,17 +16,9 @@ use serde::ser::{SerializeMap, Serializer};
 /// Native "View Image" hands the src to the renderer, which owns the viewer overlay
 pub const VIEW_IMAGE_CHANNEL: &str = "seuoffice:view-image";
 
-/// `ContextMenuLabels`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextMenuLabels {
-    pub cut: &'static str,
-    pub copy: &'static str,
-    pub paste: &'static str,
-    pub select_all: &'static str,
-    pub view_image: &'static str,
-    pub copy_image: &'static str,
-    pub save_image_as: &'static str,
+dto! {
+    /// `ContextMenuLabels`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "camelCase")] pub struct ContextMenuLabels { pub cut: &'static str, pub copy: &'static str, pub paste: &'static str, pub select_all: &'static str, pub view_image: &'static str, pub copy_image: &'static str, pub save_image_as: &'static str }
 }
 
 const EN: ContextMenuLabels = ContextMenuLabels {
@@ -89,13 +81,9 @@ pub struct ContextMenuParams {
     pub y: f64,
 }
 
-/// The four editing commands, by the name of the `webContents` method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditAction {
-    Cut,
-    Copy,
-    Paste,
-    SelectAll,
+dto! {
+    /// The four editing commands, by the name of the `webContents` method.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum EditAction { Cut, Copy, Paste, SelectAll, }
 }
 
 impl EditAction {
@@ -110,12 +98,9 @@ impl EditAction {
     }
 }
 
-/// The three image entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageAction {
-    ViewImage,
-    CopyImage,
-    SaveImageAs,
+dto! {
+    /// The three image entries.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ImageAction { ViewImage, CopyImage, SaveImageAs, }
 }
 
 impl ImageAction {
@@ -128,22 +113,9 @@ impl ImageAction {
     }
 }
 
-/// `ContextMenuItem`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContextMenuItem {
-    Separator,
-    ReplaceMisspelling {
-        label: String,
-    },
-    Edit {
-        action: EditAction,
-        label: String,
-        enabled: bool,
-    },
-    Image {
-        action: ImageAction,
-        label: String,
-    },
+dto! {
+    /// `ContextMenuItem`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum ContextMenuItem { Separator, ReplaceMisspelling { label: String, }, Edit { action: EditAction, label: String, enabled: bool, }, Image { action: ImageAction, label: String, }, }
 }
 
 impl Serialize for ContextMenuItem {
@@ -328,11 +300,11 @@ pub fn context_menu_template(
         .collect()
 }
 
-/// `setContextMenuInterceptor` and the lookup of `installContextMenu`: the
-/// interceptor of each `webContents`, by its id. The TypeScript keeps the
-/// table on the `app` object; the caller keeps this one.
-pub struct ContextMenuInterceptors<I> {
-    by_contents: HashMap<u64, I>,
+dto! {
+    /// `setContextMenuInterceptor` and the lookup of `installContextMenu`: the
+    /// interceptor of each `webContents`, by its id. The TypeScript keeps the
+    /// table on the `app` object; the caller keeps this one.
+    pub struct ContextMenuInterceptors<I> { by_contents: HashMap<u64, I> }
 }
 
 impl<I> Default for ContextMenuInterceptors<I> {

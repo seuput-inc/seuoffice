@@ -33,30 +33,14 @@ use crate::shell::mcp::headless_cli::create_pptx_via_cli;
 use crate::shell::mcp::mcp_server::{HostCall, McpToolDefinition, ToolStep};
 use crate::shell::mcp::pptx_outline::{PptxSourceFormat, outline_to_ops, parse_pptx_outline};
 
+str_enum!(
 /// `SlidesTxnRequest['isolation']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Isolation {
-    Atomic,
-    PerOp,
-}
+    pub enum Isolation (as_str) { Atomic => "atomic", PerOp => "per_op" });
 
-impl Isolation {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Isolation::Atomic => "atomic",
-            Isolation::PerOp => "per_op",
-        }
-    }
-}
-
-/// `SlidesTxnRequest`: transaction request for the visible deck (executor
-/// semantics, ops are EMU-space)
-#[derive(Debug, Clone, PartialEq)]
-pub struct SlidesTxnRequest {
-    pub ops: Vec<JsonValue>,
-    pub isolation: Option<Isolation>,
-    pub dry_run: bool,
+dto! {
+    /// `SlidesTxnRequest`: transaction request for the visible deck (executor
+    /// semantics, ops are EMU-space)
+    #[derive(Debug, Clone, PartialEq)] pub struct SlidesTxnRequest { pub ops: Vec<JsonValue>, pub isolation: Option<Isolation>, pub dry_run: bool }
 }
 
 impl SlidesTxnRequest {
@@ -75,10 +59,9 @@ impl SlidesTxnRequest {
     }
 }
 
-/// `options` of `SlidesControl.readDeck`: `{ withhold?: boolean }`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReadDeckOptions {
-    pub withhold: Option<bool>,
+dto! {
+    /// `options` of `SlidesControl.readDeck`: `{ withhold?: boolean }`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub struct ReadDeckOptions { pub withhold: Option<bool> }
 }
 
 /// `SlidesToolDeps`
@@ -109,11 +92,7 @@ impl FamilyDriver for SlidesDriver {
     }
 
     fn open_blank_tab(&self) -> HostCall {
-        HostCall {
-            control: "SlidesControl",
-            method: "openBlankTab",
-            args: Vec::new(),
-        }
+        HostCall::new("SlidesControl", "openBlankTab", Vec::new())
     }
 
     fn save(&self, wc_id: i64, path: &str, overwrite: bool) -> HostCall {
@@ -138,84 +117,60 @@ const PPTX_EXT: &str = ".pptx";
 
 /// the headless tool: outline -> ops -> pptx bytes written straight to disk
 fn create_headless_pptx_tool<'h>(deps: Rc<SlidesToolDeps<'h>>) -> McpToolDefinition<'h> {
-    McpToolDefinition {
-        name: "create_pptx".to_owned(),
-        description: concat!(
-            "Create a PowerPoint .pptx file from an outline and save it to disk without opening the app UI. ",
-            "By default `outline` is Markdown where `# Title` starts each slide, `## text` adds a bold line, ",
-            "`- text` a bullet (indent two spaces per level) and `1. text` a numbered bullet. Use ",
-            "format:\"json\" to pass {\"slides\":[{\"title\":\"...\",\"bullets\":[\"...\",\"...\",{\"text\":\"...\",\"level\":1}]}]} instead. ",
-            "Returns the absolute path of the written file."
-        )
-        .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("title", z::string().describe("presentation title, used as the file name")),
-            (
-                "outline",
-                z::string().describe(
-                    "Markdown outline (default) or a JSON string of {\"slides\":[...]} when format is \"json\"",
-                ),
-            ),
-            (
-                "format",
-                z::enum_(&["markdown", "json"])
-                    .optional()
-                    .describe("outline format; default markdown"),
-            ),
-            (
-                "path",
-                z::string()
-                    .optional()
-                    .describe("absolute output path; default is a new file in the default save folder"),
-            ),
-            (
-                "overwrite",
-                z::boolean()
-                    .optional()
-                    .describe("allow replacing an existing file at `path`; default false"),
-            ),
-        ])),
-        handler: Box::new(move |args: JsonValue| {
-            ToolStep::Done((|| -> Result<Option<JsonValue>, String> {
-                let title = string_or_empty(&args, "title")?;
-                let title = trim(&title);
-                if title.is_empty() {
-                    return Err("title must not be empty".to_owned());
-                }
-                let Some(outline) = string_arg(&args, "outline") else {
-                    return Err(
-                        "outline must be a string (markdown by default, JSON with format:\"json\")"
-                            .to_owned(),
-                    );
-                };
-                let Some(cli) = &deps.cli else {
-                    return Err("headless generation is not available in this build".to_owned());
-                };
-                let format = if matches!(args.get("format").as_deref(), Some(JsonValue::String(f)) if f == "json")
-                {
-                    PptxSourceFormat::Json
-                } else {
-                    PptxSourceFormat::Markdown
-                };
-                let ops = outline_to_ops(&parse_pptx_outline(format, &outline)?)?;
+    mcp_tool!("create_pptx", concat!(
+        "Create a PowerPoint .pptx file from an outline and save it to disk without opening the app UI. ",
+        "By default `outline` is Markdown where `# Title` starts each slide, `## text` adds a bold line, ",
+        "`- text` a bullet (indent two spaces per level) and `1. text` a numbered bullet. Use ",
+        "format:\"json\" to pass {\"slides\":[{\"title\":\"...\",\"bullets\":[\"...\",\"...\",{\"text\":\"...\",\"level\":1}]}]} instead. ",
+        "Returns the absolute path of the written file."
+    ), ["title" => z::string().describe("presentation title, used as the file name"), "outline" => z::string().describe(
+                "Markdown outline (default) or a JSON string of {\"slides\":[...]} when format is \"json\"",
+            ), "format" => z::enum_(&["markdown", "json"])
+                .optional()
+                .describe("outline format; default markdown"), "path" => z::string()
+                .optional()
+                .describe("absolute output path; default is a new file in the default save folder"), "overwrite" => z::boolean()
+                .optional()
+                .describe("allow replacing an existing file at `path`; default false")], move |args: JsonValue| {
+        ToolStep::Done((|| -> Result<Option<JsonValue>, String> {
+            let title = string_or_empty(&args, "title")?;
+            let title = trim(&title);
+            if title.is_empty() {
+                return Err("title must not be empty".to_owned());
+            }
+            let Some(outline) = string_arg(&args, "outline") else {
+                return Err(
+                    "outline must be a string (markdown by default, JSON with format:\"json\")"
+                        .to_owned(),
+                );
+            };
+            let Some(cli) = &deps.cli else {
+                return Err("headless generation is not available in this build".to_owned());
+            };
+            let format = if matches!(args.get("format").as_deref(), Some(JsonValue::String(f)) if f == "json")
+            {
+                PptxSourceFormat::Json
+            } else {
+                PptxSourceFormat::Markdown
+            };
+            let ops = outline_to_ops(&parse_pptx_outline(format, &outline)?)?;
 
-                let target_path = resolve_output_path(&OutputPathOptions {
-                    default_save_dir: &*deps.default_save_dir,
-                    ext: PPTX_EXT,
-                    title,
-                    requested_path: string_arg(&args, "path").as_deref(),
-                    overwrite: is_true(&args, "overwrite"),
-                })?;
+            let target_path = resolve_output_path(&OutputPathOptions {
+                default_save_dir: &*deps.default_save_dir,
+                ext: PPTX_EXT,
+                title,
+                requested_path: string_arg(&args, "path").as_deref(),
+                overwrite: is_true(&args, "overwrite"),
+            })?;
 
-                let created =
-                    create_pptx_via_cli(&**cli, &ops, &target_path, is_true(&args, "overwrite"))?;
-                let mut out = ObjectDraft::new();
-                out.set("path", Some(created.output_path));
-                out.set("summary", created.summary);
-                Ok(Some(out.finish()))
-            })())
-        }),
-    }
+            let created =
+                create_pptx_via_cli(&**cli, &ops, &target_path, is_true(&args, "overwrite"))?;
+            let mut out = ObjectDraft::new();
+            out.set("path", Some(created.output_path));
+            out.set("summary", created.summary);
+            Ok(Some(out.finish()))
+        })())
+    })
 }
 
 /// `createSlidesTools(deps, host)`: headless generation is opt-in, same rule
@@ -264,112 +219,86 @@ fn create_deck_content_tools<'h>(
 
     let read_deck = {
         let host = Rc::clone(&host);
-        McpToolDefinition {
-            name: "read_deck".to_owned(),
-            description: concat!(
-                "Read the visible presentation: every slide with its elements (ids, types, text, geometry) ",
-                "so you can target follow-up edits. Element ids and slide indexes are what apply_slide_ops ",
-                "addresses; geometry is document-space EMU (1 px = 9525 EMU on a standard 16:9 deck). ",
-                "Slides skipped in slideshows carry hidden:true; slide comments (author, date, text) appear ",
-                "under comments when present."
+        mcp_tool!("read_deck", concat!(
+            "Read the visible presentation: every slide with its elements (ids, types, text, geometry) ",
+            "so you can target follow-up edits. Element ids and slide indexes are what apply_slide_ops ",
+            "addresses; geometry is document-space EMU (1 px = 9525 EMU on a standard 16:9 deck). ",
+            "Slides skipped in slideshows carry hidden:true; slide comments (author, date, text) appear ",
+            "under comments when present."
+        ), ["document" => document_field()], move |args: JsonValue| {
+            let document = args.get("document").map(|d| d.into_owned());
+            target_step(
+                &host,
+                resolver,
+                SessionFamily::Pptx,
+                document.as_ref(),
+                false,
+                |wc| {
+                    ask(
+                        "SlidesControl",
+                        "readDeck",
+                        vec![JsonValue::Number(wc as f64)],
+                        ToolStep::Done,
+                    )
+                },
             )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![("document", document_field())])),
-            handler: Box::new(move |args: JsonValue| {
-                let document = args.get("document").map(|d| d.into_owned());
-                target_step(
-                    &host,
-                    resolver,
-                    SessionFamily::Pptx,
-                    document.as_ref(),
-                    false,
-                    |wc| {
-                        ask(
-                            "SlidesControl",
-                            "readDeck",
-                            vec![JsonValue::Number(wc as f64)],
-                            ToolStep::Done,
-                        )
-                    },
-                )
-            }),
-        }
+        })
     };
 
     let apply_slide_ops = {
         let host = Rc::clone(&host);
-        McpToolDefinition {
-            name: "apply_slide_ops".to_owned(),
-            description: concat!(
-                "Apply slide editing ops to the visible presentation as one transaction (atomic by default, ",
-                "plan-validated with snapshot rollback; per_op isolation skips failures instead). Ops address ",
-                "{slide, el} and use document-space EMU. Common ops: setText, setFont, setParagraphFormat, ",
-                "addElement (textbox/shapes/lines), addTable, addChart, addBlankSlide, deleteSlide, moveSlide, ",
-                "duplicateSlide, deleteElement, setFill, setStroke, setTransform, setBackground, applyTheme, ",
-                "findReplace, setTableCell, tableStructure, setTransition, setNotes. A failing atomic batch ",
-                "changes nothing \u{2014} fix the op named in the error and resend the whole batch. ",
-                "Use read_deck for ids and geometry first."
+        mcp_tool!("apply_slide_ops", concat!(
+            "Apply slide editing ops to the visible presentation as one transaction (atomic by default, ",
+            "plan-validated with snapshot rollback; per_op isolation skips failures instead). Ops address ",
+            "{slide, el} and use document-space EMU. Common ops: setText, setFont, setParagraphFormat, ",
+            "addElement (textbox/shapes/lines), addTable, addChart, addBlankSlide, deleteSlide, moveSlide, ",
+            "duplicateSlide, deleteElement, setFill, setStroke, setTransform, setBackground, applyTheme, ",
+            "findReplace, setTableCell, tableStructure, setTransition, setNotes. A failing atomic batch ",
+            "changes nothing \u{2014} fix the op named in the error and resend the whole batch. ",
+            "Use read_deck for ids and geometry first."
+        ), ["ops" => z::array(z::any())
+                    .describe("array of op objects (at most 50 per transaction)")
+                    .max(50.0), "isolation" => z::enum_(&["atomic", "per_op"])
+                    .optional()
+                    .describe("atomic (default) applies all-or-nothing; per_op applies independently"), "dryRun" => z::boolean()
+                    .optional()
+                    .describe("validate and plan the batch without changing the deck"), "document" => document_field()], move |args: JsonValue| {
+            let document = args.get("document").map(|d| d.into_owned());
+            target_step(
+                &host,
+                resolver,
+                SessionFamily::Pptx,
+                document.as_ref(),
+                true,
+                move |wc| {
+                    let ops = match args.get("ops").as_deref() {
+                        Some(JsonValue::Array(ops)) => ops.clone(),
+                        _ => Vec::new(),
+                    };
+                    let isolation = match args.get("isolation").as_deref() {
+                        Some(JsonValue::String(text)) if text == "per_op" => {
+                            Some(Isolation::PerOp)
+                        }
+                        Some(JsonValue::String(text)) if text == "atomic" => {
+                            Some(Isolation::Atomic)
+                        }
+                        _ => None,
+                    };
+                    let dry_run = is_true(&args, "dryRun");
+                    let request = SlidesTxnRequest {
+                        ops,
+                        isolation,
+                        dry_run,
+                    };
+                    ask(
+                        "SlidesControl",
+                        "runTxn",
+                        vec![JsonValue::Number(wc as f64), request.to_json()],
+                        move |settled| ToolStep::Done(rejected_or_result(settled, dry_run)),
+                    )
+                },
             )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![
-                (
-                    "ops",
-                    z::array(z::any())
-                        .describe("array of op objects (at most 50 per transaction)")
-                        .max(50.0),
-                ),
-                (
-                    "isolation",
-                    z::enum_(&["atomic", "per_op"])
-                        .optional()
-                        .describe("atomic (default) applies all-or-nothing; per_op applies independently"),
-                ),
-                (
-                    "dryRun",
-                    z::boolean()
-                        .optional()
-                        .describe("validate and plan the batch without changing the deck"),
-                ),
-                ("document", document_field()),
-            ])),
-            handler: Box::new(move |args: JsonValue| {
-                let document = args.get("document").map(|d| d.into_owned());
-                target_step(
-                    &host,
-                    resolver,
-                    SessionFamily::Pptx,
-                    document.as_ref(),
-                    true,
-                    move |wc| {
-                        let ops = match args.get("ops").as_deref() {
-                            Some(JsonValue::Array(ops)) => ops.clone(),
-                            _ => Vec::new(),
-                        };
-                        let isolation = match args.get("isolation").as_deref() {
-                            Some(JsonValue::String(text)) if text == "per_op" => {
-                                Some(Isolation::PerOp)
-                            }
-                            Some(JsonValue::String(text)) if text == "atomic" => {
-                                Some(Isolation::Atomic)
-                            }
-                            _ => None,
-                        };
-                        let dry_run = is_true(&args, "dryRun");
-                        let request = SlidesTxnRequest {
-                            ops,
-                            isolation,
-                            dry_run,
-                        };
-                        ask(
-                            "SlidesControl",
-                            "runTxn",
-                            vec![JsonValue::Number(wc as f64), request.to_json()],
-                            move |settled| ToolStep::Done(rejected_or_result(settled, dry_run)),
-                        )
-                    },
-                )
-            }),
-        }
+        })
     };
 
     vec![read_deck, apply_slide_ops]

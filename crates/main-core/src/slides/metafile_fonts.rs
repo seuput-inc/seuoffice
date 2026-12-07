@@ -9,12 +9,9 @@ use std::io::Read;
 use jscompat::{js_regex, trim};
 use serde::Serialize;
 
-/// `MetafileFontRequest`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct MetafileFontRequest {
-    pub family: String,
-    pub bold: bool,
-    pub italic: bool,
+dto! {
+    /// `MetafileFontRequest`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct MetafileFontRequest { pub family: String, pub bold: bool, pub italic: bool }
 }
 
 const EMR_COMMENT: u64 = 70;

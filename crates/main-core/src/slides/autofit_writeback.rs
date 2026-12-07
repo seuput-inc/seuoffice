@@ -16,27 +16,13 @@ use jscompat::{math_max, math_min, math_round, number_truthy, truthy};
 /// `EMU_PER_PX_96` of pptx-render
 pub const EMU_PER_PX_96: f64 = 9525.0;
 
-/// `RenderTextLayout.insets`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextInsets {
-    pub l: f64,
-    pub t: f64,
-    pub r: f64,
-    pub b: f64,
-}
-
-/// one run of a laid-out line: `x` and `widthPx`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextRun {
-    pub x: f64,
-    pub width_px: f64,
-}
-
-/// one laid-out line: its `align` and its runs
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextLine {
-    pub align: Option<String>,
-    pub runs: Vec<TextRun>,
+dto! {
+    /// `RenderTextLayout.insets`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct TextInsets { pub l: f64, pub t: f64, pub r: f64, pub b: f64 }
+    /// one run of a laid-out line: `x` and `widthPx`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct TextRun { pub x: f64, pub width_px: f64 }
+    /// one laid-out line: its `align` and its runs
+    #[derive(Debug, Clone, PartialEq)] pub struct TextLine { pub align: Option<String>, pub runs: Vec<TextRun> }
 }
 
 /// `RenderTextLayout`, as far as the write-back reads it
@@ -88,11 +74,9 @@ pub struct AutofitElement {
     pub offset_x: f64,
 }
 
-/// what `layoutText({ ..., refitAutofit: true })` answers, as far as it is read
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextRefit {
-    pub font_scale: f64,
-    pub ln_spc_reduction: Option<f64>,
+dto! {
+    /// what `layoutText({ ..., refitAutofit: true })` answers, as far as it is read
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct TextRefit { pub font_scale: f64, pub ln_spc_reduction: Option<f64> }
 }
 
 /// The session as the write-back reaches it.

@@ -14,10 +14,9 @@ pub const RESULT_STORE_SIZE_CHANNEL: &str = "home:result-store-size";
 /// `RESULT_STORE_CHANNELS.deleteAll`
 pub const RESULT_STORE_DELETE_ALL_CHANNEL: &str = "home:result-store-delete-all";
 
-/// What a handler throws (or rejects with): the error's message.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoreError {
-    pub message: String,
+dto! {
+    /// What a handler throws (or rejects with): the error's message.
+    #[derive(Debug, Clone, PartialEq)] pub struct StoreError { pub message: String }
 }
 
 /// The two methods of `ResultStore` the module calls.

@@ -17,13 +17,9 @@ use super::fingerprint::{
 };
 use crate::shell::mcp_servers_api::McpPermission;
 
-/// `ListedTool`: one tool as a server lists it
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListedTool {
-    pub name: String,
-    pub description: Option<String>,
-    pub input_schema: Option<JsonValue>,
-    pub annotations: Option<JsonValue>,
+dto! {
+    /// `ListedTool`: one tool as a server lists it
+    #[derive(Debug, Clone, PartialEq)] pub struct ListedTool { pub name: String, pub description: Option<String>, pub input_schema: Option<JsonValue>, pub annotations: Option<JsonValue> }
 }
 
 /// `McpListing`
@@ -102,22 +98,7 @@ pub fn initial_permission(annotations: Option<&JsonValue>) -> McpPermission {
 
 /// `definitionOf(tool)`: `{ description, inputSchema, annotations? }`
 pub fn definition_of(tool: &ListedTool) -> JsonValue {
-    let mut def = JsObject::new();
-    def.set(
-        "description",
-        text(tool.description.as_deref().unwrap_or("")),
-    );
-    def.set(
-        "inputSchema",
-        match &tool.input_schema {
-            None | Some(JsonValue::Null) => JsonValue::Object(JsObject::new()),
-            Some(schema) => schema.clone(),
-        },
-    );
-    if let Some(annotations) = tool.annotations.as_ref().filter(|a| a.truthy()) {
-        def.set("annotations", annotations.clone());
-    }
-    JsonValue::Object(def)
+    jobj! { "description" => text(tool.description.as_deref().unwrap_or("")), "inputSchema" => match &tool.input_schema { None | Some(JsonValue::Null) => JsonValue::Object(JsObject::new()), Some(schema) => schema.clone(), }, ?"annotations" => tool.annotations.as_ref().filter(|a| a.truthy()) }
 }
 
 /// `toolFingerprint(name, definition)` of a definition object

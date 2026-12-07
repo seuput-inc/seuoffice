@@ -68,11 +68,9 @@ pub fn local_timestamp(date_ms: f64, utc_offset_ms: f64) -> String {
     )
 }
 
-/// `McpLogger`
-pub struct McpLogger {
-    buffer: Vec<String>,
-    pub file_path: String,
-    clock: Box<dyn LogClock>,
+dto! {
+    /// `McpLogger`
+    pub struct McpLogger { buffer: Vec<String>, pub file_path: String, clock: Box<dyn LogClock> }
 }
 
 /// `array.slice(-limit)`: where it starts in an array of `len` items. `-0` and

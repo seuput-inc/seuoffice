@@ -260,8 +260,7 @@ pub fn reveal_answer(
 ) -> Result<String, CodecThrow> {
     let Some(values) = values else {
         let mut answer: JsObject<JsonValue> = JsObject::new();
-        answer.set("status", text("error"));
-        answer.set("error", text("bad request"));
+        jset!(answer, "status" => "error", "error" => "bad request");
         return Ok(json_stringify(&JsonValue::Object(answer)));
     };
     let mut secrets: Obj = Obj::new();
@@ -271,8 +270,7 @@ pub fn reveal_answer(
         }
     }
     let mut answer: Obj = Obj::new();
-    answer.set("status", text("ok"));
-    answer.set("secrets", JsonValue::Object(secrets));
+    jset!(answer, "status" => "ok", "secrets" => JsonValue::Object(secrets));
     Ok(json_stringify(&JsonValue::Object(answer)))
 }
 

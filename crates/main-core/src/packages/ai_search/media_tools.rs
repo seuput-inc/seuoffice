@@ -10,13 +10,9 @@ use crate::packages::ai_provider::providers::{default_ai_settings, resolve_ai_se
 use jscompat::node_path::host::dirname;
 use jscompat::{JsonValue, json_parse};
 
-/// `MEDIA_BUDGET`: the production budget of one media tool call
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MediaBudget {
-    pub max_items: f64,
-    pub max_item_bytes: f64,
-    pub max_total_bytes: f64,
-    pub concurrency: f64,
+dto! {
+    /// `MEDIA_BUDGET`: the production budget of one media tool call
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct MediaBudget { pub max_items: f64, pub max_item_bytes: f64, pub max_total_bytes: f64, pub concurrency: f64 }
 }
 
 /// `MEDIA_BUDGET`

@@ -123,28 +123,12 @@ pub enum ProjectWindow {
     },
 }
 
-/// Core-owned panel choice or an unresolved starting selection for worker lookup.
-pub enum WindowProjectLookup {
-    Chosen(Option<ProjectId>),
-    Initial(SelectionTarget),
-}
-
-/// Owner and target captured before a queued selection write.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SelectionRequest {
-    pub sender: i64,
-    pub window: ProjectWindow,
-    pub target: SelectionTarget,
-    pub project_id: Option<ProjectId>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChatAppendRequest {
-    pub sender: i64,
-    pub window: ProjectWindow,
-    pub args: JsonValue,
-    pub poster: ChatSender,
-    chat_ref: ProjectChatRef,
+dto! {
+    /// Core-owned panel choice or an unresolved starting selection for worker lookup.
+    pub enum WindowProjectLookup { Chosen(Option<ProjectId>), Initial(SelectionTarget), }
+    /// Owner and target captured before a queued selection write.
+    #[derive(Debug, Clone, PartialEq)] pub struct SelectionRequest { pub sender: i64, pub window: ProjectWindow, pub target: SelectionTarget, pub project_id: Option<ProjectId> }
+    #[derive(Debug, Clone, PartialEq)] pub struct ChatAppendRequest { pub sender: i64, pub window: ProjectWindow, pub args: JsonValue, pub poster: ChatSender, chat_ref: ProjectChatRef }
 }
 
 impl ChatAppendRequest {
@@ -162,24 +146,12 @@ pub enum MemoryAuthor {
     Person,
 }
 
-impl MemoryAuthor {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ai => "ai",
-            Self::Person => "person",
-        }
-    }
-}
+impl_str_enum!(as_str MemoryAuthor { Ai => "ai", Person => "person" });
 
-/// `Partial<ProjectSettings>` of `setSettings`: a key the request did not
-/// carry as a boolean is left out
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSettingsPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_agents_files: Option<bool>,
+dto! {
+    /// `Partial<ProjectSettings>` of `setSettings`: a key the request did not
+    /// carry as a boolean is left out
+    #[derive(Debug, Clone, Default, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct ProjectSettingsPatch { #[serde(skip_serializing_if = "Option::is_none")] pub memory_enabled: Option<bool>, #[serde(skip_serializing_if = "Option::is_none")] pub read_agents_files: Option<bool> }
 }
 
 /// What `openDocumentChat` reads of a chat's info (`chats.chatInfo(ref)`)
@@ -190,12 +162,10 @@ pub struct ChatDocuments {
     pub last_editor: ProjectEditor,
 }
 
-/// A message the chat store's `onAppended` listeners saw: the event and the
-/// `key` of the sender that recorded it (`None`: the sender carried none)
-#[derive(Debug, Clone, PartialEq)]
-pub struct AppendedNotice {
-    pub event: ChatAppendedEvent,
-    pub from: Option<JsonValue>,
+dto! {
+    /// A message the chat store's `onAppended` listeners saw: the event and the
+    /// `key` of the sender that recorded it (`None`: the sender carried none)
+    #[derive(Debug, Clone, PartialEq)] pub struct AppendedNotice { pub event: ChatAppendedEvent, pub from: Option<JsonValue> }
 }
 
 /// `ProjectFolderServices.guide`: the `Pick<ProjectGuide, ...>` the handlers
@@ -299,17 +269,9 @@ pub trait ProjectIpcGuide {
     ) -> Result<DecideTrustResult, Thrown>;
 }
 
-pub enum IpcAppendProgress {
-    Done(Value),
-    NeedInstallId(AppendContinuation),
-}
-
-pub enum IpcAppendStep<P> {
-    Done(IpcStep<P>),
-    NeedInstallId {
-        request: ChatAppendRequest,
-        continuation: AppendContinuation,
-    },
+dto! {
+    pub enum IpcAppendProgress { Done(Value), NeedInstallId(AppendContinuation), }
+    pub enum IpcAppendStep<P> { Done(IpcStep<P>), NeedInstallId { request: ChatAppendRequest, continuation: AppendContinuation, }, }
 }
 /// `ProjectFolderServices.chats`: the `Pick<ProjectChatStore, ...>` the
 /// handlers call. Where the handler reads only the `status` of an answer, it
@@ -412,15 +374,10 @@ pub trait ProjectIpcHost {
     fn preset_project_of(&mut self, sender: i64) -> Result<Option<ProjectId>, Thrown>;
 }
 
-/// What a request is served with: `services()`, `dialogs` and the rest of
-/// `deps`
-pub struct ProjectIpcDeps<'a, P> {
-    pub guide: &'a mut dyn ProjectIpcGuide<Pending = P>,
-    pub chats: &'a mut dyn ProjectIpcChats,
-    pub tools: &'a mut dyn ProjectIpcTools,
-    pub scopes: &'a mut dyn ProjectIpcScopes,
-    pub dialogs: &'a mut dyn ProjectIpcDialogs,
-    pub host: &'a mut dyn ProjectIpcHost,
+dto! {
+    /// What a request is served with: `services()`, `dialogs` and the rest of
+    /// `deps`
+    pub struct ProjectIpcDeps<'a, P> { pub guide: &'a mut dyn ProjectIpcGuide<Pending = P>, pub chats: &'a mut dyn ProjectIpcChats, pub tools: &'a mut dyn ProjectIpcTools, pub scopes: &'a mut dyn ProjectIpcScopes, pub dialogs: &'a mut dyn ProjectIpcDialogs, pub host: &'a mut dyn ProjectIpcHost }
 }
 
 /// What a request that reaches the trust prompt does with the person's answer
@@ -447,13 +404,10 @@ enum Resume<P> {
     },
 }
 
-/// A request that waits for the person: the prompt it asked, and where the
-/// guide's call goes on
-#[derive(Debug, Clone, PartialEq)]
-struct Waiting<P> {
-    owner: i64,
-    prompt: Box<ProjectTrustPrompt>,
-    resume: Resume<P>,
+dto! {
+    /// A request that waits for the person: the prompt it asked, and where the
+    /// guide's call goes on
+    #[derive(Debug, Clone, PartialEq)] struct Waiting<P> { owner: i64, prompt: Box<ProjectTrustPrompt>, resume: Resume<P> }
 }
 
 impl<P> Waiting<P> {
@@ -801,9 +755,9 @@ impl Wrote for UndoMemoryConsolidationResult {
     }
 }
 
-/// An insertion-ordered table (`Map`, `Set`): a key set again keeps its place
-struct Ordered<K, V> {
-    entries: Vec<(K, V)>,
+dto! {
+    /// An insertion-ordered table (`Map`, `Set`): a key set again keeps its place
+    struct Ordered<K, V> { entries: Vec<(K, V)> }
 }
 
 impl<K, V> Default for Ordered<K, V> {
@@ -1235,8 +1189,7 @@ impl ProjectIpc {
             "openChat" => {
                 let chat_ref = chat_ref_of(raw)?;
                 let mut args = JsObject::new();
-                args.set("projectId", JsonValue::String(chat_ref.project_id.clone()));
-                args.set("chatId", JsonValue::String(chat_ref.chat_id.clone()));
+                jset!(args, "projectId" => &chat_ref.project_id, "chatId" => &chat_ref.chat_id);
                 if let Some(JsonValue::Number(limit)) = field(raw, "limit") {
                     args.set("limit", JsonValue::Number(*limit));
                 }
@@ -1250,9 +1203,7 @@ impl ProjectIpc {
                 let chat_ref = chat_ref_of(raw)?;
                 let title = text_of(raw, "title")?;
                 let mut args = JsObject::new();
-                args.set("projectId", JsonValue::String(chat_ref.project_id.clone()));
-                args.set("chatId", JsonValue::String(chat_ref.chat_id.clone()));
-                args.set("title", JsonValue::String(title.to_owned()));
+                jset!(args, "projectId" => &chat_ref.project_id, "chatId" => &chat_ref.chat_id, "title" => JsonValue::String(title.to_owned()));
                 Ok(IpcStep::RenameChat {
                     chat_ref,
                     args: JsonValue::Object(args),
@@ -2298,8 +2249,7 @@ impl ProjectIpc {
             Some(JsonValue::Object(object)) => object.clone(),
             _ => JsObject::new(),
         };
-        args.set("projectId", JsonValue::String(chat_ref.project_id.clone()));
-        args.set("chatId", JsonValue::String(chat_ref.chat_id.clone()));
+        jset!(args, "projectId" => &chat_ref.project_id, "chatId" => &chat_ref.chat_id);
         let poster = ChatSender {
             editor: match &win {
                 ProjectWindow::Home => "home".to_owned(),
@@ -2446,21 +2396,19 @@ fn after_add_created(
     result
 }
 
-/// `waitForPageReturn(page, armAfterMs)`: resolves `true` when the person
-/// comes back to the page (it takes the focus again) after [view all] opened
-/// the files elsewhere, `false` when the page is gone first. The focus a
-/// closing dialog hands straight back to its window is not a return: a focus
-/// counts once the page lost it, or after `armAfterMs`.
-///
-/// The page's events and the timer are the caller's to drive: it calls
-/// [`PageReturnWatch::arm`] when `armAfterMs` has passed (the `setTimeout`),
-/// [`PageReturnWatch::blur`], [`PageReturnWatch::focus`] and
-/// [`PageReturnWatch::destroyed`] as the page emits them, and stops when
-/// [`PageReturnWatch::outcome`] answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageReturnWatch {
-    armed: bool,
-    outcome: Option<bool>,
+dto! {
+    /// `waitForPageReturn(page, armAfterMs)`: resolves `true` when the person
+    /// comes back to the page (it takes the focus again) after [view all] opened
+    /// the files elsewhere, `false` when the page is gone first. The focus a
+    /// closing dialog hands straight back to its window is not a return: a focus
+    /// counts once the page lost it, or after `armAfterMs`.
+    ///
+    /// The page's events and the timer are the caller's to drive: it calls
+    /// [`PageReturnWatch::arm`] when `armAfterMs` has passed (the `setTimeout`),
+    /// [`PageReturnWatch::blur`], [`PageReturnWatch::focus`] and
+    /// [`PageReturnWatch::destroyed`] as the page emits them, and stops when
+    /// [`PageReturnWatch::outcome`] answers.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct PageReturnWatch { armed: bool, outcome: Option<bool> }
 }
 
 impl PageReturnWatch {

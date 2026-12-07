@@ -57,13 +57,10 @@ pub struct LinkedDocument<C> {
     pub title: String,
 }
 
-/// the argument of `openGenerateWindowForDocument`; `file_path` is left out of
-/// the TypeScript's object when the document has none
-pub struct GenerateWindowRequest<W> {
-    pub web_contents_id: f64,
-    pub file_path: Option<String>,
-    pub title: String,
-    pub parent: Option<W>,
+dto! {
+    /// the argument of `openGenerateWindowForDocument`; `file_path` is left out of
+    /// the TypeScript's object when the document has none
+    pub struct GenerateWindowRequest<W> { pub web_contents_id: f64, pub file_path: Option<String>, pub title: String, pub parent: Option<W> }
 }
 
 /// `DocumentLinksShellDeps`, with the Electron and OS calls the module makes
@@ -101,11 +98,10 @@ pub trait DocumentLinksShellHost {
     fn is_mac(&self) -> bool;
 }
 
-/// the File-menu entries built for one document, and the webContents their
-/// clicks act on (`onMake` captures it when the entries are built)
-pub struct FileMenu<C> {
-    pub items: Vec<MenuItem>,
-    pub contents: Option<C>,
+dto! {
+    /// the File-menu entries built for one document, and the webContents their
+    /// clicks act on (`onMake` captures it when the entries are built)
+    pub struct FileMenu<C> { pub items: Vec<MenuItem>, pub contents: Option<C> }
 }
 
 /// the module state of `document-links-shell.ts`

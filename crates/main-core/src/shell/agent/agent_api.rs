@@ -64,21 +64,7 @@ pub struct AgentPrefs {
 impl AgentPrefs {
     /// the preferences as the object the TypeScript holds, keys in the order of its literal
     pub fn to_json(&self) -> JsonValue {
-        let mut object: JsObject<JsonValue> = JsObject::new();
-        object.set("provider", JsonValue::String(self.provider.clone()));
-        object.set("mode", JsonValue::String(self.mode.clone()));
-        object.set(
-            "recentFolders",
-            JsonValue::Array(
-                self.recent_folders
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        );
-        object.set("warningAccepted", JsonValue::Number(self.warning_accepted));
-        JsonValue::Object(object)
+        jobj! { "provider" => &self.provider, "mode" => &self.mode, "recentFolders" => JsonValue::Array( self.recent_folders .iter() .cloned() .map(JsonValue::String) .collect(), ), "warningAccepted" => self.warning_accepted }
     }
 }
 
@@ -104,13 +90,7 @@ pub struct AgentProjectPrefs {
 
 impl AgentProjectPrefs {
     pub fn to_json(&self) -> JsonValue {
-        let mut object: JsObject<JsonValue> = JsObject::new();
-        object.set(
-            "codexWebSearch",
-            JsonValue::String(self.codex_web_search.clone()),
-        );
-        object.set("codexNetwork", JsonValue::Bool(self.codex_network));
-        JsonValue::Object(object)
+        jobj! { "codexWebSearch" => &self.codex_web_search, "codexNetwork" => self.codex_network }
     }
 }
 
@@ -122,23 +102,14 @@ pub fn default_agent_project_prefs() -> AgentProjectPrefs {
     }
 }
 
-/// `Partial<AgentProjectPrefs>`: a field left out is `None`
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct AgentProjectPrefsPatch {
-    pub codex_web_search: Option<String>,
-    pub codex_network: Option<bool>,
+dto! {
+    /// `Partial<AgentProjectPrefs>`: a field left out is `None`
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct AgentProjectPrefsPatch { pub codex_web_search: Option<String>, pub codex_network: Option<bool> }
 }
 
 impl AgentProjectPrefsPatch {
     pub fn to_json(&self) -> JsonValue {
-        let mut object: JsObject<JsonValue> = JsObject::new();
-        if let Some(search) = &self.codex_web_search {
-            object.set("codexWebSearch", JsonValue::String(search.clone()));
-        }
-        if let Some(network) = self.codex_network {
-            object.set("codexNetwork", JsonValue::Bool(network));
-        }
-        JsonValue::Object(object)
+        jobj! { ?"codexWebSearch" => &self.codex_web_search, ?"codexNetwork" => self.codex_network }
     }
 }
 
@@ -164,20 +135,11 @@ pub fn agent_project_prefs_patch(raw: Option<&JsonValue>) -> AgentProjectPrefsPa
     patch
 }
 
-/// `AgentProjectSkillsView`: a project folder's own skills as the start screen lists them
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentProjectSkillsView {
-    pub skills: Vec<AgentProjectSkillView>,
-    pub allowed: bool,
-    pub changed: bool,
-}
-
-/// one of the `skills` of the view
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentProjectSkillView {
-    pub name: String,
-    pub title: String,
-    pub description: String,
+dto! {
+    /// `AgentProjectSkillsView`: a project folder's own skills as the start screen lists them
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentProjectSkillsView { pub skills: Vec<AgentProjectSkillView>, pub allowed: bool, pub changed: bool }
+    /// one of the `skills` of the view
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentProjectSkillView { pub name: String, pub title: String, pub description: String }
 }
 
 impl AgentProjectSkillsView {
@@ -186,18 +148,10 @@ impl AgentProjectSkillsView {
             .skills
             .iter()
             .map(|skill| {
-                let mut object: JsObject<JsonValue> = JsObject::new();
-                object.set("name", JsonValue::String(skill.name.clone()));
-                object.set("title", JsonValue::String(skill.title.clone()));
-                object.set("description", JsonValue::String(skill.description.clone()));
-                JsonValue::Object(object)
+                jobj! { "name" => &skill.name, "title" => &skill.title, "description" => &skill.description }
             })
             .collect();
-        let mut object: JsObject<JsonValue> = JsObject::new();
-        object.set("skills", JsonValue::Array(skills));
-        object.set("allowed", JsonValue::Bool(self.allowed));
-        object.set("changed", JsonValue::Bool(self.changed));
-        JsonValue::Object(object)
+        jobj! { "skills" => JsonValue::Array(skills), "allowed" => self.allowed, "changed" => self.changed }
     }
 }
 
@@ -213,27 +167,9 @@ pub const AGENT_RUN_ERROR_KINDS: [&str; 8] = [
     "off-in-app",
 ];
 
+str_enum!(
 /// `AgentPrepareStep`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentPrepareStep {
-    SessionFolder,
-    AppTools,
-    UserMcp,
-    Skills,
-    Instructions,
-}
-
-impl AgentPrepareStep {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentPrepareStep::SessionFolder => "session-folder",
-            AgentPrepareStep::AppTools => "app-tools",
-            AgentPrepareStep::UserMcp => "user-mcp",
-            AgentPrepareStep::Skills => "skills",
-            AgentPrepareStep::Instructions => "instructions",
-        }
-    }
-}
+    pub enum AgentPrepareStep (as_str) { SessionFolder => "session-folder", AppTools => "app-tools", UserMcp => "user-mcp", Skills => "skills", Instructions => "instructions" });
 
 /// `AgentStartFailure`
 #[derive(Debug, Clone, PartialEq)]

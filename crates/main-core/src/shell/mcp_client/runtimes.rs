@@ -56,21 +56,9 @@ pub fn mcp_runtimes_root(user_data_dir: &str) -> String {
     host::join(&[user_data_dir, MCP_RUNTIMES_DIR_NAME])
 }
 
+str_enum!(
 /// The runtimes that are unpacked into a folder of their own: `'node' | 'uv'`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallId {
-    Node,
-    Uv,
-}
-
-impl InstallId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            InstallId::Node => "node",
-            InstallId::Uv => "uv",
-        }
-    }
-}
+    pub enum InstallId (as_str) { Node => "node", Uv => "uv" });
 
 /// `runtimeInstallDir(runtimesRoot, id, version)`: where a downloaded Node or
 /// uv of `version` is unpacked
@@ -78,11 +66,9 @@ pub fn runtime_install_dir(runtimes_root: &str, id: InstallId, version: &str) ->
     host::join(&[runtimes_root, &format!("{}-{version}", id.as_str())])
 }
 
-/// `UvDataEnv`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UvDataEnv {
-    pub uv_python_install_dir: String,
-    pub uv_cache_dir: String,
+dto! {
+    /// `UvDataEnv`
+    #[derive(Debug, Clone, PartialEq)] pub struct UvDataEnv { pub uv_python_install_dir: String, pub uv_cache_dir: String }
 }
 
 /// `uvDataEnv(runtimesRoot)`: variables a launch adds when it runs the app's own uv (spec 5.3)
@@ -155,11 +141,7 @@ pub struct ProgramSearch<'a> {
     pub extra_dirs: Vec<String>,
 }
 
-struct Lookup {
-    env: JsObject<String>,
-    platform: String,
-    fallback_dirs: Option<Vec<String>>,
-}
+dto! { struct Lookup { env: JsObject<String>, platform: String, fallback_dirs: Option<Vec<String>> } }
 
 fn lookup_of(options: &PcLookupOptions) -> Lookup {
     Lookup {
@@ -432,11 +414,9 @@ pub fn find_pc_node(options: &PcLookupOptions) -> Option<NodeInstall> {
     })
 }
 
-/// `UvInstall`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UvInstall {
-    pub uv: String,
-    pub uvx: Option<String>,
+dto! {
+    /// `UvInstall`
+    #[derive(Debug, Clone, PartialEq)] pub struct UvInstall { pub uv: String, pub uvx: Option<String> }
 }
 
 fn uv_installer_dirs(lookup: &Lookup) -> Vec<String> {
@@ -540,11 +520,9 @@ pub struct RuntimeDownloadQuestion {
     pub total_bytes: f64,
 }
 
-/// `UvRunResult`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UvRunResult {
-    pub code: f64,
-    pub stdout: String,
+dto! {
+    /// `UvRunResult`
+    #[derive(Debug, Clone, PartialEq)] pub struct UvRunResult { pub code: f64, pub stdout: String }
 }
 
 /// What the kit asks of the app. Every method that is a promise in the
@@ -692,10 +670,9 @@ fn missing(
     }
 }
 
-/// `DownloadFailure`
-struct DownloadFailure {
-    detail: RuntimeMissingDetail,
-    message: String,
+dto! {
+    /// `DownloadFailure`
+    struct DownloadFailure { detail: RuntimeMissingDetail, message: String }
 }
 
 impl DownloadFailure {
@@ -723,29 +700,11 @@ fn failure_detail(kind: RuntimeArchiveFailure) -> RuntimeMissingDetail {
 /// a host callback threw: `resolveCommand` rejects in the TypeScript
 struct Thrown;
 
-/// uv's side of a resolution
-enum UvSide {
-    Missing(RuntimeMissing),
-    Ready {
-        uv: String,
-        uvx: Option<String>,
-        app_uv: bool,
-        python: Option<String>,
-    },
-}
-
-/// `createMcpRuntimeKit(options)`
-pub struct RuntimeKit<'h> {
-    host: &'h dyn RuntimeKitHost,
-    root: String,
-    platform: String,
-    arch: String,
-    pins: McpRuntimePins,
-    platform_key: Option<McpRuntimePlatformKey>,
-    lookup: PcLookupOptions,
-    uv_env: UvDataEnv,
-    env: JsObject<String>,
-    failed: Cell<bool>,
+dto! {
+    /// uv's side of a resolution
+    enum UvSide { Missing(RuntimeMissing), Ready { uv: String, uvx: Option<String>, app_uv: bool, python: Option<String>, }, }
+    /// `createMcpRuntimeKit(options)`
+    pub struct RuntimeKit<'h> { host: &'h dyn RuntimeKitHost, root: String, platform: String, arch: String, pins: McpRuntimePins, platform_key: Option<McpRuntimePlatformKey>, lookup: PcLookupOptions, uv_env: UvDataEnv, env: JsObject<String>, failed: Cell<bool> }
 }
 
 impl<'h> RuntimeKit<'h> {

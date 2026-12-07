@@ -34,33 +34,11 @@ pub fn print_options_for(request: &Value) -> Value {
     let page_size = request.get("pageSize");
     let device_name = request.get("deviceName");
     let mut options = Map::new();
-    options.insert("silent".into(), Value::Bool(device_name.is_some()));
-    if let Some(device_name) = device_name {
-        options.insert("deviceName".into(), device_name.clone());
-    }
-    if let Some(copies) = request.get("copies") {
-        options.insert("copies".into(), copies.clone());
-    }
-    if let Some(collate) = request.get("collate") {
-        options.insert("collate".into(), collate.clone());
-    }
-    options.insert("printBackground".into(), Value::Bool(true));
-    if let Some(landscape) = request.get("landscape") {
-        options.insert("landscape".into(), landscape.clone());
-    }
+    sset!(options, "silent" => Value::Bool(device_name.is_some()), ?"deviceName" => device_name, ?"copies" => request.get("copies"), ?"collate" => request.get("collate"), "printBackground" => true, ?"landscape" => request.get("landscape"));
     let size = match page_size {
         Some(Value::String(name)) => Value::String(name.clone()),
         _ => {
-            let mut size = Map::new();
-            size.insert(
-                "width".into(),
-                rounded(number_of(field(page_size, "width")) * MICRONS_PER_INCH),
-            );
-            size.insert(
-                "height".into(),
-                rounded(number_of(field(page_size, "height")) * MICRONS_PER_INCH),
-            );
-            Value::Object(size)
+            sobj! { "width" => rounded(number_of(field(page_size, "width")) * MICRONS_PER_INCH), "height" => rounded(number_of(field(page_size, "height")) * MICRONS_PER_INCH) }
         }
     };
     options.insert("pageSize".into(), size);
@@ -72,10 +50,6 @@ pub fn print_options_for(request: &Value) -> Value {
             rounded(number_of(field(margins, side)) * CSS_PX_PER_INCH),
         );
     }
-    options.insert("margins".into(), Value::Object(custom));
-    options.insert(
-        "scaleFactor".into(),
-        rounded(number_of(request.get("scale")) * 100.0),
-    );
+    sset!(options, "margins" => Value::Object(custom), "scaleFactor" => rounded(number_of(request.get("scale")) * 100.0));
     Value::Object(options)
 }

@@ -144,11 +144,9 @@ pub struct IndexHit {
     pub snippet: Option<Vec<String>>,
 }
 
-/// `SearchResult` of the file index
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndexSearchResult {
-    pub hits: Vec<IndexHit>,
-    pub total: u64,
+dto! {
+    /// `SearchResult` of the file index
+    #[derive(Debug, Clone, PartialEq)] pub struct IndexSearchResult { pub hits: Vec<IndexHit>, pub total: u64 }
 }
 
 /// `Pick<FileIndexStore, 'search' | 'pathsIndexedAsOnDisk'>`
@@ -278,10 +276,10 @@ fn cloud_verdicts(paths: &[String], resolve: &mut dyn CloudOnlyResolver) -> Opti
 fn refused(reason: ProjectReadRefusal) -> ProjectReadResult {
     ProjectReadResult::Refused { reason }
 }
-/// A guarded read that may perform its parser work away from the core thread.
-pub enum ProjectReadStep {
-    Done(ProjectReadResult),
-    Read { path: String, offset: f64 },
+
+dto! {
+    /// A guarded read that may perform its parser work away from the core thread.
+    pub enum ProjectReadStep { Done(ProjectReadResult), Read { path: String, offset: f64 }, }
 }
 
 pub fn finish_project_read(page: Result<KbReadPage, Thrown>) -> ProjectReadResult {
@@ -298,11 +296,10 @@ pub fn finish_project_read(page: Result<KbReadPage, Thrown>) -> ProjectReadResul
     }
 }
 
-/// the function `visibleTest` returns: the project's "visible to the AI" test
-/// on absolute paths
-pub struct VisibleTest {
-    visibility: ProjectAiVisibility,
-    platform: String,
+dto! {
+    /// the function `visibleTest` returns: the project's "visible to the AI" test
+    /// on absolute paths
+    pub struct VisibleTest { visibility: ProjectAiVisibility, platform: String }
 }
 
 impl VisibleTest {

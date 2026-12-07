@@ -40,6 +40,26 @@ pub struct NodeError {
     pub message: String,
 }
 
+impl NodeError {
+    /// A non-system `Error(message)` with `code: None`.
+    #[allow(dead_code)]
+    pub(crate) fn plain(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    /// An error with an explicit Node error code and message.
+    #[allow(dead_code)]
+    pub(crate) fn with_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            message: message.into(),
+        }
+    }
+}
+
 /// libuv's name and text of every error (`UV_ERRNO_MAP`, what `uv_strerror`
 /// prints); the tables below only yield names of this list.
 const ERRORS: &[(&str, &str)] = &[
@@ -548,6 +568,125 @@ pub fn mkdtemp_random(prefix: &str) -> Result<String, NodeError> {
             })
             .collect()
     })
+}
+
+/// Common Node-style filesystem helpers shared across modules.
+#[allow(dead_code)]
+pub(crate) fn lstat(path: &str) -> Result<std::fs::Metadata, NodeError> {
+    std::fs::symlink_metadata(namespaced(path)).map_err(|e| node_error(&e, "lstat", path))
+}
+
+#[allow(dead_code)]
+pub(crate) fn stat(path: &str) -> Result<std::fs::Metadata, NodeError> {
+    std::fs::metadata(namespaced(path)).map_err(|e| node_error(&e, "stat", path))
+}
+
+#[allow(dead_code)]
+pub(crate) fn realpath(path: &str) -> Result<String, NodeError> {
+    let real =
+        std::fs::canonicalize(namespaced(path)).map_err(|e| node_error(&e, "realpath", path))?;
+    let text = real.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    if let Some(plain) = text.strip_prefix(r"\\?\")
+        && !plain.starts_with("UNC\\")
+    {
+        return Ok(plain.to_owned());
+    }
+    Ok(text)
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_file(path: &str) -> Result<Vec<u8>, NodeError> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(namespaced(path)).map_err(|e| node_error(&e, "open", path))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| node_error_fd(&e, "read"))?;
+    Ok(bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mkdir_recursive(path: &str) -> Result<(), NodeError> {
+    std::fs::create_dir_all(namespaced(path)).map_err(|e| node_error(&e, "mkdir", path))
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), NodeError> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(namespaced(path))
+        .map_err(|e| node_error(&e, "open", path))?;
+    file.write_all(bytes)
+        .map_err(|e| node_error_fd(&e, "write"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn rm_file_strict(path: &str) -> Result<(), NodeError> {
+    rm_file(path, false)
+}
+
+#[allow(dead_code)]
+pub(crate) fn rm_file(path: &str, force: bool) -> Result<(), NodeError> {
+    let full = namespaced(path);
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_dir() => Err(NodeError::with_code(
+            "ERR_FS_EISDIR",
+            format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
+        )),
+        Ok(_) => std::fs::remove_file(&full).map_err(|e| node_error(&e, "unlink", path)),
+        Err(e) if force && code_of(&e) == Some("ENOENT") => Ok(()),
+        Err(e) => Err(node_error(&e, "lstat", path)),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn rm_recursive_force(path: &str) -> Result<(), NodeError> {
+    let full = namespaced(path);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(e) if code_of(&e) == Some("ENOENT") => return Ok(()),
+        Err(e) => return Err(node_error(&e, "lstat", path)),
+    };
+    if meta.is_dir() {
+        std::fs::remove_dir_all(&full).map_err(|e| node_error(&e, "rmdir", path))
+    } else {
+        std::fs::remove_file(&full).map_err(|e| node_error(&e, "unlink", path))
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn rename(from: &str, to: &str) -> Result<(), NodeError> {
+    std::fs::rename(namespaced(from), namespaced(to))
+        .map_err(|e| node_error2(&e, "rename", from, to))
+}
+
+#[allow(dead_code)]
+pub(crate) fn exists_sync(path: &str) -> bool {
+    std::fs::metadata(namespaced(path)).is_ok()
+}
+
+#[allow(dead_code)]
+pub(crate) fn remove_quietly(path: &str) {
+    let _ = std::fs::remove_file(namespaced(path));
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_dir_names(dir: &str) -> Result<Vec<String>, NodeError> {
+    let entries = std::fs::read_dir(namespaced(dir)).map_err(|e| node_error(&e, "scandir", dir))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| node_error(&e, "scandir", dir))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
+#[allow(dead_code)]
+pub(crate) fn sha256_file(path: &str) -> Result<String, NodeError> {
+    Ok(crate::common::sha256_hex_bytes(&read_file(path)?))
 }
 
 /// `errno_name` against libuv's own `uv_translate_sys_error` (tests/fixtures,

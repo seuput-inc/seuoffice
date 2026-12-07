@@ -25,12 +25,7 @@ pub const MAX_REMOTE_TABLE_CELL_CHARS: usize = 32_767;
 /// fetch owns a deadline (the caller builds the signal from it).
 pub const REMOTE_TABLE_TIMEOUT_MS: u64 = 30_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RemoteTableSource {
-    Html,
-    Csv,
-}
+plain_enum! { #[derive(Debug, Clone, Copy, PartialEq, Serialize)] #[serde(rename_all = "lowercase")] pub enum RemoteTableSource { Html, Csv, } }
 
 /// `RemoteTable`; the fields in the order the TypeScript writes them.
 #[derive(Debug, Clone, PartialEq, Serialize)]

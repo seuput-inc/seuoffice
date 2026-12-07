@@ -21,7 +21,7 @@ use crate::packages::ai_provider::free_ai_browser::{
 use crate::packages::ai_provider::free_connect::{
     FreeConnectFailure, FreeConnectPage, FreeConnectResult, OpenRouterConnectOptions,
 };
-use crate::packages::ai_provider::jsval::{as_str, object, prop, text};
+use crate::packages::ai_provider::jsval::{as_str, prop, text};
 use crate::packages::electron_utils::safe_external_url::safe_external_url;
 use crate::packages::i18n::Lang;
 
@@ -32,13 +32,10 @@ use jscompat::JsonValue;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttemptId(u64);
 
-/// `let pending: AbortController | null`, and the abort state of each
-/// attempt that was made
-#[derive(Debug, Default)]
-pub struct FreeAiIpc {
-    next: u64,
-    pending: Option<AttemptId>,
-    aborted: Vec<AttemptId>,
+dto! {
+    /// `let pending: AbortController | null`, and the abort state of each
+    /// attempt that was made
+    #[derive(Debug, Default)] pub struct FreeAiIpc { next: u64, pending: Option<AttemptId>, aborted: Vec<AttemptId> }
 }
 
 /// What a connect request asks for.
@@ -55,19 +52,11 @@ pub enum ConnectPlan {
     },
 }
 
-/// the window state `raiseWindowOf` reads
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowState {
-    pub destroyed: bool,
-    pub minimized: bool,
-}
-
-/// the calls `raiseWindowOf` makes on the window
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowCommand {
-    Restore,
-    Show,
-    Focus,
+dto! {
+    /// the window state `raiseWindowOf` reads
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct WindowState { pub destroyed: bool, pub minimized: bool }
+    /// the calls `raiseWindowOf` makes on the window
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum WindowCommand { Restore, Show, Focus, }
 }
 
 /// `FreeAiIpcDeps` and the Electron objects the handlers reach.
@@ -130,16 +119,9 @@ fn save(host: &mut dyn FreeAiIpcHost, provider: &str, result: &FreeConnectResult
     let current = host.read_settings();
     let written = host.write_settings(&with_free_ai_connection(&current, provider, api_key, model));
     if written {
-        object(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("provider", text(provider)),
-            ("model", text(model.as_str())),
-        ])
+        jobj! { "ok" => true, "provider" => text(provider), "model" => text(model.as_str()) }
     } else {
-        object(vec![
-            ("ok", JsonValue::Bool(false)),
-            ("reason", text("network")),
-        ])
+        jobj! { "ok" => false, "reason" => "network" }
     }
 }
 

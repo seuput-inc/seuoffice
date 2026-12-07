@@ -30,7 +30,6 @@ use super::hub_input::{
     boolean_of, mcp_server_input_of, mcp_server_patch_of, paste_text_of, permission_of_input,
     plan_fingerprint_of, server_id_of, tool_name_of,
 };
-use crate::packages::ai_provider::jsval::{object, text};
 use crate::packages::electron_utils::mcp_tools_channels::{
     mcp_call_id_of, mcp_server_name_of, mcp_tool_call_request_of,
 };
@@ -98,31 +97,21 @@ fn lift<T>(reply: Reply<T>, f: impl FnOnce(T) -> IpcValue) -> IpcReply {
 }
 
 fn ok_flag(ok: bool) -> JsonValue {
-    object(vec![("ok", JsonValue::Bool(ok))])
+    jobj! { "ok" => ok }
 }
 
 /// `malformed`
 fn malformed() -> JsonValue {
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("problem", text("invalid")),
-    ])
+    jobj! { "ok" => false, "problem" => "invalid" }
 }
 
 /// `notSettings`
 fn not_settings() -> JsonValue {
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("problem", text("invalid")),
-        ("detail", text("sender")),
-    ])
+    jobj! { "ok" => false, "problem" => "invalid", "detail" => "sender" }
 }
 
 fn not_found_problem() -> JsonValue {
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("problem", text("not-found")),
-    ])
+    jobj! { "ok" => false, "problem" => "not-found" }
 }
 
 /// `MCP_SETTINGS_CHANNEL_NAMES`: the settings channels by name, so tests can
@@ -131,11 +120,10 @@ pub fn mcp_settings_channel_names() -> Vec<&'static str> {
     MCP_SERVERS_CHANNELS.iter().map(|(_, name)| *name).collect()
 }
 
-/// `registerMcpHubIpc(deps)`: the hub and the module's own state, `watched`, the
-/// windows whose going away is watched, so their calls end with them
-pub struct McpHubIpc<'h> {
-    pub hub: McpHub<'h>,
-    watched: Vec<f64>,
+dto! {
+    /// `registerMcpHubIpc(deps)`: the hub and the module's own state, `watched`, the
+    /// windows whose going away is watched, so their calls end with them
+    pub struct McpHubIpc<'h> { pub hub: McpHub<'h>, watched: Vec<f64> }
 }
 
 impl<'h> McpHubIpc<'h> {
@@ -208,10 +196,7 @@ impl<'h> McpHubIpc<'h> {
         raw: Option<&JsonValue>,
     ) -> IpcReply {
         let Some(request) = mcp_tool_call_request_of(raw) else {
-            return now(object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("error", text("The MCP call was malformed.")),
-            ]));
+            return now(jobj! { "ok" => false, "error" => "The MCP call was malformed." });
         };
         self.watch(host, sender_id);
         lift(
@@ -251,26 +236,55 @@ impl<'h> McpHubIpc<'h> {
 
     // ---- Settings (the shell window only) ----
 
-    /// the refusal of `settings(channel, answer, refused)`; `None` when the
-    /// sender is the shell window
-    fn refused<X: McpHubIpcHost>(
+    fn settings_guard<X: McpHubIpcHost>(
+        &mut self,
         host: &mut X,
         sender_id: f64,
         refused: JsonValue,
-    ) -> Option<IpcReply> {
+        f: impl FnOnce(&mut McpHub) -> IpcReply,
+    ) -> IpcReply {
         if host.is_settings_sender(sender_id) {
-            None
+            f(&mut self.hub)
         } else {
-            Some(now(refused))
+            now(refused)
         }
+    }
+
+    fn settings_opt<X: McpHubIpcHost, T>(
+        &mut self,
+        host: &mut X,
+        sender_id: f64,
+        refused: JsonValue,
+        parsed: Option<T>,
+        on_none: JsonValue,
+        f: impl FnOnce(&mut McpHub, T) -> IpcReply,
+    ) -> IpcReply {
+        self.settings_guard(host, sender_id, refused, |hub| match parsed {
+            Some(v) => f(hub, v),
+            None => now(on_none),
+        })
+    }
+
+    fn settings_id<X: McpHubIpcHost>(
+        &mut self,
+        host: &mut X,
+        sender_id: f64,
+        raw: Option<&JsonValue>,
+        f: impl FnOnce(&mut McpHub, &str) -> IpcReply,
+    ) -> IpcReply {
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            server_id_of(raw),
+            malformed(),
+            |h, id| f(h, &id),
+        )
     }
 
     /// `C.list`
     pub fn servers_list<X: McpHubIpcHost>(&mut self, host: &mut X, sender_id: f64) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, JsonValue::Null) {
-            return refused;
-        }
-        now(self.hub.settings_view())
+        self.settings_guard(host, sender_id, JsonValue::Null, |h| now(h.settings_view()))
     }
 
     /// `C.parsePaste`
@@ -280,16 +294,14 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match paste_text_of(raw) {
-            Some(pasted) => now(self.hub.parse_paste(&pasted)),
-            None => now(object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("error", text("unreadable")),
-            ])),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            paste_text_of(raw),
+            jobj! { "ok" => false, "error" => "unreadable" },
+            |h, pasted| now(h.parse_paste(&pasted)),
+        )
     }
 
     /// `C.add`
@@ -299,13 +311,14 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match mcp_server_input_of(raw) {
-            Some(input) => now_result(self.hub.add(&input)),
-            None => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            mcp_server_input_of(raw),
+            malformed(),
+            |h, input| now_result(h.add(&input)),
+        )
     }
 
     /// `C.edit`
@@ -316,15 +329,14 @@ impl<'h> McpHubIpc<'h> {
         raw_id: Option<&JsonValue>,
         raw_patch: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        let id = server_id_of(raw_id);
-        let patch = mcp_server_patch_of(raw_patch);
-        match (id, patch) {
-            (Some(id), Some(patch)) => now_result(self.hub.edit(&id, &patch)),
-            _ => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            server_id_of(raw_id).zip(mcp_server_patch_of(raw_patch)),
+            malformed(),
+            |h, (id, patch)| now_result(h.edit(&id, &patch)),
+        )
     }
 
     /// `C.remove`
@@ -334,13 +346,9 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => lift(self.hub.remove(&id), |v| v.map(Some)),
-            None => now(malformed()),
-        }
+        self.settings_id(host, sender_id, raw, |h, id| {
+            lift(h.remove(id), |v| v.map(Some))
+        })
     }
 
     /// `C.test`
@@ -350,13 +358,9 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => lift(self.hub.test(&id), |v| v.map(Some)),
-            None => now(malformed()),
-        }
+        self.settings_id(host, sender_id, raw, |h, id| {
+            lift(h.test(id), |v| v.map(Some))
+        })
     }
 
     /// `C.signIn`
@@ -366,17 +370,15 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        let not_found = object(vec![
-            ("ok", JsonValue::Bool(false)),
-            ("reason", text("not-found")),
-        ]);
-        if let Some(refused) = Self::refused(host, sender_id, not_found) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => lift(self.hub.sign_in(&id), |v| Ok(Some(v))),
-            None => now(malformed()),
-        }
+        let not_found = jobj! { "ok" => false, "reason" => "not-found" };
+        self.settings_opt(
+            host,
+            sender_id,
+            not_found,
+            server_id_of(raw),
+            malformed(),
+            |h, id| lift(h.sign_in(&id), |v| Ok(Some(v))),
+        )
     }
 
     /// `C.cancelSignIn`
@@ -386,16 +388,10 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => {
-                self.hub.cancel_sign_in(&id);
-                now_undefined()
-            }
-            None => now(malformed()),
-        }
+        self.settings_id(host, sender_id, raw, |h, id| {
+            h.cancel_sign_in(id);
+            now_undefined()
+        })
     }
 
     /// `C.approveTool`
@@ -406,13 +402,14 @@ impl<'h> McpHubIpc<'h> {
         raw_id: Option<&JsonValue>,
         raw_tool: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match (server_id_of(raw_id), tool_name_of(raw_tool)) {
-            (Some(id), Some(tool)) => now_result(self.hub.approve_tool(&id, &tool)),
-            _ => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            server_id_of(raw_id).zip(tool_name_of(raw_tool)),
+            malformed(),
+            |h, (id, tool)| now_result(h.approve_tool(&id, &tool)),
+        )
     }
 
     /// `C.approveInstructions`
@@ -422,13 +419,9 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => now_result(self.hub.approve_instructions(&id)),
-            None => now(malformed()),
-        }
+        self.settings_id(host, sender_id, raw, |h, id| {
+            now_result(h.approve_instructions(id))
+        })
     }
 
     /// `C.approveLaunch`
@@ -439,13 +432,14 @@ impl<'h> McpHubIpc<'h> {
         raw_id: Option<&JsonValue>,
         raw_fingerprint: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match (server_id_of(raw_id), plan_fingerprint_of(raw_fingerprint)) {
-            (Some(id), Some(fingerprint)) => now_result(self.hub.approve_launch(&id, &fingerprint)),
-            _ => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            server_id_of(raw_id).zip(plan_fingerprint_of(raw_fingerprint)),
+            malformed(),
+            |h, (id, fp)| now_result(h.approve_launch(&id, &fp)),
+        )
     }
 
     /// `C.setToolPermission`
@@ -457,19 +451,17 @@ impl<'h> McpHubIpc<'h> {
         raw_tool: Option<&JsonValue>,
         raw_permission: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match (
-            server_id_of(raw_id),
-            tool_name_of(raw_tool),
-            permission_of_input(raw_permission),
-        ) {
-            (Some(id), Some(tool), Some(permission)) => {
-                now_result(self.hub.set_tool_permission(&id, &tool, permission))
-            }
-            _ => now(malformed()),
-        }
+        let parsed = server_id_of(raw_id)
+            .zip(tool_name_of(raw_tool))
+            .zip(permission_of_input(raw_permission));
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            parsed,
+            malformed(),
+            |h, ((id, tool), perm)| now_result(h.set_tool_permission(&id, &tool, perm)),
+        )
     }
 
     /// `C.setKeepResultsInside`
@@ -480,13 +472,14 @@ impl<'h> McpHubIpc<'h> {
         raw_id: Option<&JsonValue>,
         raw_on: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match (server_id_of(raw_id), boolean_of(raw_on)) {
-            (Some(id), Some(on)) => now_result(self.hub.set_keep_results_inside(&id, on)),
-            _ => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            server_id_of(raw_id).zip(boolean_of(raw_on)),
+            malformed(),
+            |h, (id, on)| now_result(h.set_keep_results_inside(&id, on)),
+        )
     }
 
     /// `C.setEnabled`
@@ -497,13 +490,14 @@ impl<'h> McpHubIpc<'h> {
         raw_id: Option<&JsonValue>,
         raw_on: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match (server_id_of(raw_id), boolean_of(raw_on)) {
-            (Some(id), Some(on)) => now_result(self.hub.set_enabled(&id, on)),
-            _ => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_settings(),
+            server_id_of(raw_id).zip(boolean_of(raw_on)),
+            malformed(),
+            |h, (id, on)| now_result(h.set_enabled(&id, on)),
+        )
     }
 
     /// `C.markToolsSeen`
@@ -513,13 +507,9 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => now_result(self.hub.mark_tools_seen(&id)),
-            None => now(malformed()),
-        }
+        self.settings_id(host, sender_id, raw, |h, id| {
+            now_result(h.mark_tools_seen(id))
+        })
     }
 
     /// `C.plannedLaunch`
@@ -529,13 +519,14 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_found_problem()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => now(self.hub.planned_launch(&id)),
-            None => now(malformed()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_found_problem(),
+            server_id_of(raw),
+            malformed(),
+            |h, id| now(h.planned_launch(&id)),
+        )
     }
 
     /// `C.answerRuntimeDownload`
@@ -546,15 +537,14 @@ impl<'h> McpHubIpc<'h> {
         raw_id: Option<&JsonValue>,
         raw_download: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_found_problem()) {
-            return refused;
-        }
-        match (server_id_of(raw_id), boolean_of(raw_download)) {
-            (Some(id), Some(download)) => {
-                now_result(self.hub.answer_runtime_download(&id, download))
-            }
-            _ => now(not_found_problem()),
-        }
+        self.settings_opt(
+            host,
+            sender_id,
+            not_found_problem(),
+            server_id_of(raw_id).zip(boolean_of(raw_download)),
+            not_found_problem(),
+            |h, (id, dl)| now_result(h.answer_runtime_download(&id, dl)),
+        )
     }
 
     /// `C.retry`
@@ -564,12 +554,6 @@ impl<'h> McpHubIpc<'h> {
         sender_id: f64,
         raw: Option<&JsonValue>,
     ) -> IpcReply {
-        if let Some(refused) = Self::refused(host, sender_id, not_settings()) {
-            return refused;
-        }
-        match server_id_of(raw) {
-            Some(id) => now(self.hub.retry(&id)),
-            None => now(malformed()),
-        }
+        self.settings_id(host, sender_id, raw, |h, id| now(h.retry(id)))
     }
 }

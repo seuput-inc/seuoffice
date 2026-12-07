@@ -43,12 +43,7 @@ fn flatten_error(error: &FetchError) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadyState {
-    Connecting,
-    Open,
-    Closed,
-}
+plain_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum ReadyState { Connecting, Open, Closed, } }
 
 /// the `EventSource` of `_startOrAuth`
 struct EventSource {

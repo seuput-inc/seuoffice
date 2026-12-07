@@ -8,16 +8,13 @@
 //! `model.trim()` throws.
 
 use super::effort::{AiModelEffort, ai_effort_of, ai_model_effort_of};
-use super::jsval::{object, prop, text};
+use super::jsval::{prop, text};
 use super::task::JsError;
 use jscompat::{JsonValue, inherited_string, trim};
 
-/// `EffortField`: where each vendor takes the level
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EffortField {
-    OutputConfig,
-    Reasoning,
-    ReasoningEffort,
+plain_enum! {
+    /// `EffortField`: where each vendor takes the level
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum EffortField { OutputConfig, Reasoning, ReasoningEffort, }
 }
 
 /// `EFFORT_FIELDS[provider]` for an own key of the table
@@ -107,21 +104,17 @@ pub fn key_effort_body(
     let field = effort_field(provider);
     if protocol == "anthropic" {
         return Ok((field == Some(EffortField::OutputConfig)).then(|| {
-            object(vec![(
-                "output_config",
-                object(vec![("effort", text(effort))]),
-            )])
+            jobj! { "output_config" => jobj! { "effort" => text(effort) } }
         }));
     }
     if protocol != "openai-compatible" {
         return Ok(None);
     }
     if field == Some(EffortField::Reasoning) {
-        return Ok(Some(object(vec![(
-            "reasoning",
-            object(vec![("effort", text(effort))]),
-        )])));
+        return Ok(Some(
+            jobj! { "reasoning" => jobj! { "effort" => text(effort) } },
+        ));
     }
     Ok((field == Some(EffortField::ReasoningEffort))
-        .then(|| object(vec![("reasoning_effort", text(effort))])))
+        .then(|| jobj! { "reasoning_effort" => text(effort) }))
 }

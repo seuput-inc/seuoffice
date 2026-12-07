@@ -29,11 +29,7 @@ impl DecisionError {
     }
 }
 
-impl std::fmt::Display for DecisionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+impl_display!(DecisionError : |s, f| f.write_str(&s.0));
 
 fn invalid_response() -> DecisionError {
     DecisionError::of("invalid-response")
@@ -199,12 +195,9 @@ const PROB_TOLERANCE: f64 = 0.02;
 /// `Number.MAX_SAFE_INTEGER`
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// `JevDocument`
-#[derive(Debug, Clone, PartialEq)]
-pub struct JevDocument {
-    pub title: String,
-    pub heading: String,
-    pub text: String,
+dto! {
+    /// `JevDocument`
+    #[derive(Debug, Clone, PartialEq)] pub struct JevDocument { pub title: String, pub heading: String, pub text: String }
 }
 
 /// `JevJudgement`
@@ -216,12 +209,9 @@ pub struct JevJudgement {
     pub cost: Option<f64>,
 }
 
-/// `JevResponse`; `status` is a JavaScript number
-#[derive(Debug, Clone, PartialEq)]
-pub struct JevResponse {
-    pub status: f64,
-    pub retry_after: Option<String>,
-    pub body: String,
+dto! {
+    /// `JevResponse`; `status` is a JavaScript number
+    #[derive(Debug, Clone, PartialEq)] pub struct JevResponse { pub status: f64, pub retry_after: Option<String>, pub body: String }
 }
 
 /// The seams of [`evaluate`]: the request, the wait and the clock.
@@ -271,10 +261,7 @@ fn openai_levels() -> JsonValue {
             .iter()
             .enumerate()
             .map(|(value, description)| {
-                object(vec![
-                    ("label", string(&value.to_string())),
-                    ("description", string(description)),
-                ])
+                jobj! { "label" => string(&value.to_string()), "description" => string(description) }
             })
             .collect(),
     )
@@ -302,14 +289,6 @@ fn string(text: &str) -> JsonValue {
     JsonValue::String(text.to_owned())
 }
 
-fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
-    let mut out = JsObject::new();
-    for (key, value) in entries {
-        out.set(key, value);
-    }
-    JsonValue::Object(out)
-}
-
 /// the request body for the documents so far
 fn make(
     query: &str,
@@ -321,84 +300,45 @@ fn make(
         // with ordered levels; the documents are numbered where they stand
         let questions = (0..documents.len())
             .map(|i| {
-                object(vec![
-                    ("type", string("score")),
-                    ("name", string(&format!("d{i}"))),
-                    ("instructions", string(&openai_instructions(i))),
-                    ("levels", openai_levels()),
-                ])
+                jobj! { "type" => string("score"), "name" => string(&format!("d{i}")), "instructions" => string(&openai_instructions(i)), "levels" => openai_levels() }
             })
             .collect();
         let model = body_model(opts)?;
-        return Ok(json_stringify(&object(vec![
-            ("model", string(&model)),
-            (
-                "input",
-                string(&openai_input(&clip(query, MAX_QUERY_CHARS), documents)),
-            ),
-            ("questions", JsonValue::Array(questions)),
-        ])));
+        return Ok(json_stringify(
+            &jobj! { "model" => string(&model), "input" => string(&openai_input(&clip(query, MAX_QUERY_CHARS), documents)), "questions" => JsonValue::Array(questions) },
+        ));
     }
     let docs = documents
         .iter()
         .map(|d| {
-            object(vec![
-                ("title", string(&d.title)),
-                ("heading", string(&d.heading)),
-                ("text", string(&d.text)),
-            ])
+            jobj! { "title" => string(&d.title), "heading" => string(&d.heading), "text" => string(&d.text) }
         })
         .collect();
-    let state = object(vec![
-        ("query", string(&clip(query, MAX_QUERY_CHARS))),
-        ("documents", JsonValue::Array(docs)),
-    ]);
+    let state = jobj! { "query" => string(&clip(query, MAX_QUERY_CHARS)), "documents" => JsonValue::Array(docs) };
     let mut questions = JsObject::new();
     for i in 0..documents.len() {
         questions.set(
             format!("d{i}"),
-            object(vec![
-                ("type", string("score")),
-                ("instructions", string(&instructions(i))),
-                (
-                    "criteria",
-                    JsonValue::Array(CRITERIA.iter().map(|c| string(c)).collect()),
-                ),
-            ]),
+            jobj! { "type" => string("score"), "instructions" => string(&instructions(i)), "criteria" => JsonValue::Array(CRITERIA.iter().map(|c| string(c)).collect()) },
         );
     }
     let questions = JsonValue::Object(questions);
     if opts.endpoint == DecisionEndpoint::Openrouter {
         // pin the route to TypeSafe: other providers cannot return score distributions
-        let provider = object(vec![
-            ("only", JsonValue::Array(vec![string("typesafe")])),
-            ("allow_fallbacks", JsonValue::Bool(false)),
-            ("zdr", JsonValue::Bool(true)),
-            ("data_collection", string("deny")),
-        ]);
-        return Ok(json_stringify(&object(vec![
-            (
-                "model",
-                string(endpoint_spec(DecisionEndpoint::Openrouter).1),
-            ),
-            ("state", state),
-            ("questions", questions),
-            ("provider", provider),
-        ])));
+        let provider = jobj! { "only" => JsonValue::Array(vec![string("typesafe")]), "allow_fallbacks" => false, "zdr" => true, "data_collection" => string("deny") };
+        return Ok(json_stringify(
+            &jobj! { "model" => string(endpoint_spec(DecisionEndpoint::Openrouter).1), "state" => state, "questions" => questions, "provider" => provider },
+        ));
     }
     let model = body_model(opts)?;
-    Ok(json_stringify(&object(vec![
-        ("model", string(&model)),
-        ("state", state),
-        ("questions", questions),
-    ])))
+    Ok(json_stringify(
+        &jobj! { "model" => string(&model), "state" => state, "questions" => questions },
+    ))
 }
 
-/// `{ body, count }` of [`prepare`]
-#[derive(Debug, Clone, PartialEq)]
-pub struct Prepared {
-    pub body: String,
-    pub count: usize,
+dto! {
+    /// `{ body, count }` of [`prepare`]
+    #[derive(Debug, Clone, PartialEq)] pub struct Prepared { pub body: String, pub count: usize }
 }
 
 /// request body for as many leading documents as fit the size budget
@@ -613,13 +553,9 @@ pub fn validate(
     })
 }
 
-/// What `fetchTransport` hands to `keyedFetch` over the platform's fetch.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FetchRequest {
-    pub url: String,
-    pub method: &'static str,
-    pub headers: Vec<(String, String)>,
-    pub body: String,
+dto! {
+    /// What `fetchTransport` hands to `keyedFetch` over the platform's fetch.
+    #[derive(Debug, Clone, PartialEq)] pub struct FetchRequest { pub url: String, pub method: &'static str, pub headers: Vec<(String, String)>, pub body: String }
 }
 
 /// `fetchTransport`: the headers it writes, then the caller's `keyedFetch`

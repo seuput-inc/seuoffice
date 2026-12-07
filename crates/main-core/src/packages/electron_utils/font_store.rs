@@ -11,11 +11,10 @@ use crate::node_fs::{NodeError, node_error};
 /// Reads the family names out of one font file.
 pub type FontFileFamilies<'a> = dyn Fn(&str) -> Result<Vec<String>, NodeError> + 'a;
 
-/// `FontStoreEnv`: where the files live, and the injected name-table reader
-/// (`None` for a host that offers no local install).
-pub struct FontStoreEnv<'a> {
-    pub dir: &'a str,
-    pub font_file_families: Option<&'a FontFileFamilies<'a>>,
+dto! {
+    /// `FontStoreEnv`: where the files live, and the injected name-table reader
+    /// (`None` for a host that offers no local install).
+    pub struct FontStoreEnv<'a> { pub dir: &'a str, pub font_file_families: Option<&'a FontFileFamilies<'a>> }
 }
 
 /// `SFNT_MAGIC`: the first four bytes a real font file starts with, as hex.

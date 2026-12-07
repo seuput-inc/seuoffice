@@ -56,12 +56,9 @@ pub fn feedback_text(lang: Lang, key: &str, params: Option<&JsObject<JsonValue>>
     feedback_strings().t(lang, key, params)
 }
 
-/// `FeedbackEnvironment`
-#[derive(Debug, Clone, PartialEq)]
-pub struct FeedbackEnvironment {
-    pub version: String,
-    pub os: String,
-    pub language: String,
+dto! {
+    /// `FeedbackEnvironment`
+    #[derive(Debug, Clone, PartialEq)] pub struct FeedbackEnvironment { pub version: String, pub os: String, pub language: String }
 }
 
 /// `platformLabel(platform)`: `Windows`, `macOS`, `Linux`; anything else is
@@ -79,8 +76,6 @@ pub fn platform_label(platform: &str) -> String {
 /// OS and UI language, nothing else.
 pub fn feedback_details(lang: Lang, env: &FeedbackEnvironment) -> String {
     let mut params = JsObject::new();
-    params.set("version", JsonValue::String(env.version.clone()));
-    params.set("os", JsonValue::String(env.os.clone()));
-    params.set("language", JsonValue::String(env.language.clone()));
+    jset!(params, "version" => &env.version, "os" => &env.os, "language" => &env.language);
     feedback_text(lang, "details", Some(&params))
 }

@@ -22,11 +22,9 @@ use serde_json::Value;
 
 use crate::node_fs::{NodeError, node_error};
 
-/// What a call of the TypeScript throws: a Node error or the window's own.
-#[derive(Debug, Clone, PartialEq)]
-pub struct JsError {
-    pub code: Option<String>,
-    pub message: String,
+dto! {
+    /// What a call of the TypeScript throws: a Node error or the window's own.
+    #[derive(Debug, Clone, PartialEq)] pub struct JsError { pub code: Option<String>, pub message: String }
 }
 
 impl JsError {
@@ -38,14 +36,7 @@ impl JsError {
     }
 }
 
-impl From<NodeError> for JsError {
-    fn from(e: NodeError) -> Self {
-        JsError {
-            code: e.code.map(str::to_owned),
-            message: e.message,
-        }
-    }
-}
+impl_from_err!(NodeError => JsError : |e| JsError { code: e.code.map(str::to_owned), message: e.message, });
 
 /// `rm(path, { recursive: true, force: true })`
 pub fn rm_recursive_force(path: &str) -> Result<(), NodeError> {
@@ -77,11 +68,9 @@ pub enum ExecOutcome {
     Pending,
 }
 
-/// The arguments of `(success, failureReason)` of the `print` callback.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PrintReport {
-    pub success: bool,
-    pub failure_reason: String,
+dto! {
+    /// The arguments of `(success, failureReason)` of the `print` callback.
+    #[derive(Debug, Clone, PartialEq)] pub struct PrintReport { pub success: bool, pub failure_reason: String }
 }
 
 /// Throwaway window supplied by the caller so each app keeps its own
@@ -244,19 +233,12 @@ pub(crate) fn release_job<W>(
 const DEFAULT_FILE_NAME: &str = "print.html";
 const DEFAULT_DIR_PREFIX: &str = "seuoffice-print-";
 
-/// Where `loadPrintHtml` waits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoadPhase {
-    Loading,
-    Probing,
-}
-
-/// `loadPrintHtml` between its awaits: the temp dir it made and what it waits
-/// for.
-#[derive(Debug)]
-pub struct PrintLoad {
-    temp_dir: String,
-    phase: LoadPhase,
+dto! {
+    /// Where `loadPrintHtml` waits.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum LoadPhase { Loading, Probing, }
+    /// `loadPrintHtml` between its awaits: the temp dir it made and what it waits
+    /// for.
+    #[derive(Debug)] pub struct PrintLoad { temp_dir: String, phase: LoadPhase }
 }
 
 /// A step of `loadPrintHtml`; [`WindowStep::Done`] holds the temp dir the
@@ -365,11 +347,9 @@ enum PrintPhase {
     Printing(String),
 }
 
-/// `printHtmlDocument` between its awaits.
-#[derive(Debug)]
-pub struct PrintJob {
-    win32: bool,
-    phase: PrintPhase,
+dto! {
+    /// `printHtmlDocument` between its awaits.
+    #[derive(Debug)] pub struct PrintJob { win32: bool, phase: PrintPhase }
 }
 
 /// A step of `printHtmlDocument`; [`WindowStep::Done`] holds the outcome once
@@ -446,10 +426,7 @@ fn after_load(win: &mut dyn PrintDialogWindow, win32: bool, loading: LoadStep) -
 
 /// the options of the system print dialog
 fn dialog_options() -> Value {
-    let mut options = serde_json::Map::new();
-    options.insert("silent".into(), Value::Bool(false));
-    options.insert("printBackground".into(), Value::Bool(true));
-    Value::Object(options)
+    sobj! { "silent" => false, "printBackground" => true }
 }
 
 fn open_dialog(win: &mut dyn PrintDialogWindow, win32: bool, temp_dir: String) -> PrintStep {

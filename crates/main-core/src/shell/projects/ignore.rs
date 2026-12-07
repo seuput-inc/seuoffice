@@ -24,10 +24,9 @@ pub struct IgnoreMatcher {
     compiled: Vec<CompiledPattern>,
 }
 
-/// `IgnoreOptions`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IgnoreOptions {
-    pub case_insensitive: bool,
+dto! {
+    /// `IgnoreOptions`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct IgnoreOptions { pub case_insensitive: bool }
 }
 
 /// `ignoreFoldsCase(platform)`: case is folded where the file system ignores it
@@ -35,11 +34,9 @@ pub fn ignore_folds_case(platform: &str) -> bool {
     platform == "win32" || platform == "darwin"
 }
 
-/// `CompiledPattern`
-#[derive(Debug)]
-struct CompiledPattern {
-    regex: TryJsRegex,
-    dir_only: bool,
+dto! {
+    /// `CompiledPattern`
+    #[derive(Debug)] struct CompiledPattern { regex: TryJsRegex, dir_only: bool }
 }
 
 /// `REGEX_SYNTAX`: `/[\\^$.*+?()[\]{}|/]/`

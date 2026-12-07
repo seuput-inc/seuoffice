@@ -9,24 +9,9 @@ pub const MAX_GITHUB_REF_SEGMENTS: usize = 4;
 /// classify HTTP errors, and propagate cancellation as a `cancelled` error.
 pub type GitHubGet<'a> = dyn FnMut(&str, &str, usize) -> Result<Vec<u8>, SkillImportError> + 'a;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitHubSkillAddress {
-    pub owner: String,
-    pub repo: String,
-    pub ref_: Option<String>,
-    pub path: String,
-    pub skill: Option<String>,
-    pub ref_path: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedGitHubSkillAddress {
-    pub owner: String,
-    pub repo: String,
-    pub ref_: String,
-    pub path: String,
-    pub commit: String,
-    pub skill: Option<String>,
+dto! {
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct GitHubSkillAddress { pub owner: String, pub repo: String, pub ref_: Option<String>, pub path: String, pub skill: Option<String>, pub ref_path: Option<Vec<String>> }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct ResolvedGitHubSkillAddress { pub owner: String, pub repo: String, pub ref_: String, pub path: String, pub commit: String, pub skill: Option<String> }
 }
 
 fn owner_ok(s: &str) -> bool {

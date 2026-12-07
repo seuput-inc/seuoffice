@@ -21,18 +21,11 @@ pub const ZOTERO_INTEGRATION_HOST: &str = "127.0.0.1";
 pub const ZOTERO_INTEGRATION_PORT: f64 = 23116.0;
 const MAX_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
 
-/// `ZoteroWireFrame`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ZoteroWireFrame {
-    pub transaction_id: u32,
-    pub payload: String,
-}
-
-/// `ZoteroWireRequest`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ZoteroWireRequest {
-    pub command: String,
-    pub args: Vec<JsonValue>,
+dto! {
+    /// `ZoteroWireFrame`
+    #[derive(Debug, Clone, PartialEq)] pub struct ZoteroWireFrame { pub transaction_id: u32, pub payload: String }
+    /// `ZoteroWireRequest`
+    #[derive(Debug, Clone, PartialEq)] pub struct ZoteroWireRequest { pub command: String, pub args: Vec<JsonValue> }
 }
 
 /// `encodeZoteroFrame(transactionId, payload)`: `transactionId >>> 0`, the
@@ -46,10 +39,9 @@ pub fn encode_zotero_frame(transaction_id: f64, payload: &str) -> Vec<u8> {
     frame
 }
 
-/// `ZoteroFrameDecoder`
-#[derive(Debug, Default)]
-pub struct ZoteroFrameDecoder {
-    buffered: Vec<u8>,
+dto! {
+    /// `ZoteroFrameDecoder`
+    #[derive(Debug, Default)] pub struct ZoteroFrameDecoder { buffered: Vec<u8> }
 }
 
 impl ZoteroFrameDecoder {
@@ -124,31 +116,14 @@ pub trait ZoteroNet {
 /// of what it rejected with (`error.message`, or `String(error)`).
 pub type Handled = Result<JsonValue, String>;
 
-/// A frame whose `handleRequest` has not settled yet: the continuation of
-/// `respondToFrame` after its `await`.
-struct Pending {
-    socket: u32,
-    transaction_id: u32,
-    command: String,
-    handled: Handled,
-}
-
-/// What one `run` holds in local variables.
-struct Run {
-    decoder: ZoteroFrameDecoder,
-    failure: Option<String>,
-    error_seen: bool,
-    closed: bool,
-}
-
-/// `ZoteroWireClient`
-pub struct ZoteroWireClient {
-    pub host: String,
-    pub port: f64,
-    socket: Option<u32>,
-    active: bool,
-    runs: HashMap<u32, Run>,
-    pending: VecDeque<Pending>,
+dto! {
+    /// A frame whose `handleRequest` has not settled yet: the continuation of
+    /// `respondToFrame` after its `await`.
+    struct Pending { socket: u32, transaction_id: u32, command: String, handled: Handled }
+    /// What one `run` holds in local variables.
+    struct Run { decoder: ZoteroFrameDecoder, failure: Option<String>, error_seen: bool, closed: bool }
+    /// `ZoteroWireClient`
+    pub struct ZoteroWireClient { pub host: String, pub port: f64, socket: Option<u32>, active: bool, runs: HashMap<u32, Run>, pending: VecDeque<Pending> }
 }
 
 impl ZoteroWireClient {

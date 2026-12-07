@@ -22,14 +22,10 @@ use super::save_conflict_labels::save_conflict_labels;
 use crate::node_fs::namespaced;
 use crate::shell::recent_files::StatInfo;
 
-/// `SaveDiskState`: the disk snapshot recorded when a copy last read or wrote
-/// a document path.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveDiskState {
-    pub mtime_ms: f64,
-    pub size: f64,
-    pub hash: String,
+dto! {
+    /// `SaveDiskState`: the disk snapshot recorded when a copy last read or wrote
+    /// a document path.
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct SaveDiskState { pub mtime_ms: f64, pub size: f64, pub hash: String }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -114,12 +110,9 @@ pub struct SaveConflictOptions<'a, D: ?Sized, W> {
     pub lang: &'a str,
 }
 
-/// the answer of `confirmOverwriteIfConflicted`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SaveConflictAnswer {
-    Proceed,
-    Cancel,
+dto! {
+    /// the answer of `confirmOverwriteIfConflicted`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum SaveConflictAnswer { Proceed, Cancel, }
 }
 
 /// `confirmOverwriteIfConflicted(options)`: `Proceed` when nothing should

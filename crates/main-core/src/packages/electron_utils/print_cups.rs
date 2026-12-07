@@ -12,12 +12,9 @@ use super::printer_options::{
     CommandOutcome, CommandRunner, is_valid_option_name, is_valid_option_value,
 };
 
-/// `'simplex' | 'longEdge' | 'shortEdge'`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DuplexMode {
-    Simplex,
-    LongEdge,
-    ShortEdge,
+plain_enum! {
+    /// `'simplex' | 'longEdge' | 'shortEdge'`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DuplexMode { Simplex, LongEdge, ShortEdge, }
 }
 
 impl DuplexMode {
@@ -31,11 +28,7 @@ impl DuplexMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct DriverOption {
-    pub name: String,
-    pub value: String,
-}
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct DriverOption { pub name: String, pub value: String } }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CupsPrintJob {
@@ -97,30 +90,17 @@ pub struct PrintToPdfRequest {
     pub print_background: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PageSize {
-    pub width: f64,
-    pub height: f64,
-}
-
-/// What `printToPdfOptionsFor` returns, its keys in the order the TypeScript
-/// writes them.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PrintToPdfOptions {
-    pub print_background: bool,
-    pub margins: Option<Value>,
-    pub page_size: Option<PageSize>,
-    pub landscape: Option<bool>,
-    pub scale: Option<f64>,
+dto! {
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct PageSize { pub width: f64, pub height: f64 }
+    /// What `printToPdfOptionsFor` returns, its keys in the order the TypeScript
+    /// writes them.
+    #[derive(Debug, Clone, PartialEq)] pub struct PrintToPdfOptions { pub print_background: bool, pub margins: Option<Value>, pub page_size: Option<PageSize>, pub landscape: Option<bool>, pub scale: Option<f64> }
 }
 
 impl PrintToPdfOptions {
     pub fn to_value(&self) -> Value {
         let mut map = serde_json::Map::new();
-        map.insert("printBackground".into(), Value::Bool(self.print_background));
-        if let Some(margins) = &self.margins {
-            map.insert("margins".into(), margins.clone());
-        }
+        sset!(map, "printBackground" => self.print_background, ?"margins" => &self.margins);
         if let Some(size) = &self.page_size {
             let mut page = serde_json::Map::new();
             page.insert("width".into(), number(size.width));
@@ -158,12 +138,9 @@ pub fn print_to_pdf_options_for(request: &PrintToPdfRequest) -> PrintToPdfOption
     }
 }
 
-/// `{ ok, error? }`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CupsResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+dto! {
+    /// `{ ok, error? }`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct CupsResult { pub ok: bool, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String> }
 }
 
 /// Runs `lp` with the PDF on stdin and settles with the queue's verdict: a

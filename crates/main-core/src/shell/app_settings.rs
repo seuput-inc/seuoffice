@@ -21,19 +21,13 @@ use crate::packages::project_store::is_valid_project_id;
 /// What `readAppSettings` returns: a plain object.
 pub type Settings = JsObject<JsonValue>;
 
-/// What a function of this module throws: an `Error` with a message only, or
-/// a Node file error.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SettingsError {
-    Plain(String),
-    Node(NodeError),
+plain_enum! {
+    /// What a function of this module throws: an `Error` with a message only, or
+    /// a Node file error.
+    #[derive(Debug, Clone, PartialEq)] pub enum SettingsError { Plain(String), Node(NodeError), }
 }
 
-impl From<NodeError> for SettingsError {
-    fn from(e: NodeError) -> Self {
-        SettingsError::Node(e)
-    }
-}
+impl_from_err!(NodeError => SettingsError : |e| SettingsError::Node(e));
 
 /// `readAppSettings(path)`: a missing or corrupt file, and a JSON value that
 /// is not a plain object, read as empty settings.
@@ -164,10 +158,7 @@ pub fn write_skill_settings(path: &str, settings: &UserSkillSettings) -> Result<
             states.set(id, kept.to_json());
         }
     }
-    let mut value = JsObject::new();
-    if !states.is_empty() {
-        value.set("states", JsonValue::Object(states));
-    }
+    let mut value = jobj! { #obj if !states.is_empty() => "states" => JsonValue::Object(states) };
     let mut hidden: Vec<String> = Vec::new();
     for name in &settings.hidden_builtins {
         if !name.is_empty() && !hidden.contains(name) {
@@ -230,22 +221,14 @@ pub fn write_agent_prefs(path: &str, prefs: &JsonValue) -> Result<(), NodeError>
     write_app_settings(path, &updates)
 }
 
-/// `AgentProjectPref`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentProjectPref {
-    pub codex_web_search: String,
-    pub codex_network: bool,
+dto! {
+    /// `AgentProjectPref`
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentProjectPref { pub codex_web_search: String, pub codex_network: bool }
 }
 
 impl AgentProjectPref {
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set(
-            "codexWebSearch",
-            JsonValue::String(self.codex_web_search.clone()),
-        );
-        object.set("codexNetwork", JsonValue::Bool(self.codex_network));
-        JsonValue::Object(object)
+        jobj! { "codexWebSearch" => &self.codex_web_search, "codexNetwork" => self.codex_network }
     }
 }
 
@@ -283,9 +266,7 @@ pub fn normalize_agent_project_prefs(raw: Option<&JsonValue>) -> JsObject<Stored
             continue;
         }
         let mut kept = StoredAgentProjectPref::new();
-        if let Some(web_search) = codex_web_search_of(value.get("codexWebSearch").as_deref()) {
-            kept.set("codexWebSearch", JsonValue::String(web_search.to_owned()));
-        }
+        jset!(kept, ?"codexWebSearch" => codex_web_search_of(value.get("codexWebSearch").as_deref()));
         if let Some(JsonValue::Bool(network)) = value.get("codexNetwork").as_deref() {
             kept.set("codexNetwork", JsonValue::Bool(*network));
         }
@@ -379,9 +360,7 @@ pub fn apply_agent_project_pref(
     if let Some(stored) = prefs.get(&key) {
         next.assign(stored);
     }
-    if let Some(web_search) = codex_web_search_of(patch.get("codexWebSearch").as_deref()) {
-        next.set("codexWebSearch", JsonValue::String(web_search.to_owned()));
-    }
+    jset!(next, ?"codexWebSearch" => codex_web_search_of(patch.get("codexWebSearch").as_deref()));
     if let Some(JsonValue::Bool(network)) = patch.get("codexNetwork").as_deref() {
         next.set("codexNetwork", JsonValue::Bool(*network));
     }
@@ -432,13 +411,9 @@ fn iso_time(value: Option<&JsonValue>) -> Option<&str> {
     }
 }
 
-/// An entry of `list`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectListEntry {
-    pub id: String,
-    pub path: String,
-    pub pinned: bool,
-    pub last_used_at: String,
+dto! {
+    /// An entry of `list`.
+    #[derive(Debug, Clone, PartialEq)] pub struct ProjectListEntry { pub id: String, pub path: String, pub pinned: bool, pub last_used_at: String }
 }
 
 /// `ProjectTrustRecord`; `hashes` holds the files of `PROJECT_HASHED_FILES`
@@ -450,32 +425,14 @@ pub struct ProjectTrustRecord {
     pub hashes: JsObject<String>,
 }
 
-/// `OutsideDocumentChoice`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OutsideDocumentChoice {
-    pub project_id: Option<String>,
-    pub last_chat_id: Option<String>,
-}
-
-/// The switches of `StoredProjectsSettings.settings[id]`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectSwitches {
-    pub memory_enabled: bool,
-    pub read_agents_files: bool,
-}
-
-/// `StoredProjectsSettings`. `home_project_id` is `None` when the key is
-/// absent, `Some(None)` for `null`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredProjectsSettings {
-    pub install_id: String,
-    pub list: Vec<ProjectListEntry>,
-    pub trust: JsObject<ProjectTrustRecord>,
-    pub outside_documents: JsObject<OutsideDocumentChoice>,
-    pub opted_out_documents: JsObject<String>,
-    pub settings: JsObject<ProjectSwitches>,
-    pub sync_notice_shown: Vec<String>,
-    pub home_project_id: Option<Option<String>>,
+dto! {
+    /// `OutsideDocumentChoice`
+    #[derive(Debug, Clone, PartialEq)] pub struct OutsideDocumentChoice { pub project_id: Option<String>, pub last_chat_id: Option<String> }
+    /// The switches of `StoredProjectsSettings.settings[id]`.
+    #[derive(Debug, Clone, PartialEq)] pub struct ProjectSwitches { pub memory_enabled: bool, pub read_agents_files: bool }
+    /// `StoredProjectsSettings`. `home_project_id` is `None` when the key is
+    /// absent, `Some(None)` for `null`.
+    #[derive(Debug, Clone, PartialEq)] pub struct StoredProjectsSettings { pub install_id: String, pub list: Vec<ProjectListEntry>, pub trust: JsObject<ProjectTrustRecord>, pub outside_documents: JsObject<OutsideDocumentChoice>, pub opted_out_documents: JsObject<String>, pub settings: JsObject<ProjectSwitches>, pub sync_notice_shown: Vec<String>, pub home_project_id: Option<Option<String>> }
 }
 
 impl StoredProjectsSettings {
@@ -488,12 +445,7 @@ impl StoredProjectsSettings {
             .list
             .iter()
             .map(|entry| {
-                let mut object = JsObject::new();
-                object.set("id", string(&entry.id));
-                object.set("path", string(&entry.path));
-                object.set("pinned", JsonValue::Bool(entry.pinned));
-                object.set("lastUsedAt", string(&entry.last_used_at));
-                JsonValue::Object(object)
+                jobj! { "id" => string(&entry.id), "path" => string(&entry.path), "pinned" => entry.pinned, "lastUsedAt" => string(&entry.last_used_at) }
             })
             .collect();
         let mut trust = JsObject::new();
@@ -503,17 +455,12 @@ impl StoredProjectsSettings {
                 hashes.set(file, string(hash));
             }
             let mut object = JsObject::new();
-            object.set("decision", string(&record.decision));
-            object.set("hashes", JsonValue::Object(hashes));
+            jset!(object, "decision" => string(&record.decision), "hashes" => JsonValue::Object(hashes));
             trust.set(id, JsonValue::Object(object));
         }
         let mut outside = JsObject::new();
         for (doc, choice) in self.outside_documents.entries() {
-            let mut object = JsObject::new();
-            object.set(
-                "projectId",
-                choice.project_id.as_deref().map_or(JsonValue::Null, string),
-            );
+            let mut object = jobj! { #obj "projectId" => choice.project_id.as_deref().map_or(JsonValue::Null, string) };
             if let Some(chat) = &choice.last_chat_id {
                 object.set("lastChatId", string(chat));
             }
@@ -528,24 +475,11 @@ impl StoredProjectsSettings {
         let mut settings = JsObject::new();
         for (id, switches) in self.settings.entries() {
             let mut object = JsObject::new();
-            object.set("memoryEnabled", JsonValue::Bool(switches.memory_enabled));
-            object.set(
-                "readAgentsFiles",
-                JsonValue::Bool(switches.read_agents_files),
-            );
+            jset!(object, "memoryEnabled" => switches.memory_enabled, "readAgentsFiles" => switches.read_agents_files);
             settings.set(id, JsonValue::Object(object));
         }
         let mut out = JsObject::new();
-        out.set("installId", string(&self.install_id));
-        out.set("list", JsonValue::Array(list));
-        out.set("trust", JsonValue::Object(trust));
-        out.set("outsideDocuments", JsonValue::Object(outside));
-        out.set("optedOutDocuments", JsonValue::Object(opted_out));
-        out.set("settings", JsonValue::Object(settings));
-        out.set(
-            "syncNoticeShown",
-            JsonValue::Array(self.sync_notice_shown.iter().map(|id| string(id)).collect()),
-        );
+        jset!(out, "installId" => string(&self.install_id), "list" => JsonValue::Array(list), "trust" => JsonValue::Object(trust), "outsideDocuments" => JsonValue::Object(outside), "optedOutDocuments" => JsonValue::Object(opted_out), "settings" => JsonValue::Object(settings), "syncNoticeShown" => JsonValue::Array(self.sync_notice_shown.iter().map(|id| string(id)).collect()));
         if let Some(home) = &self.home_project_id {
             out.set(
                 "homeProjectId",

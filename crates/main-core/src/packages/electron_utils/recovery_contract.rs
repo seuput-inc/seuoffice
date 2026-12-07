@@ -22,11 +22,9 @@ pub enum RecoveryOpenDecision {
     Original,
 }
 
-/// open a file tab whose recovery question is already answered
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveryOpenFileRequest {
-    pub file_path: String,
-    pub decision: RecoveryOpenDecision,
+dto! {
+    /// open a file tab whose recovery question is already answered
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveryOpenFileRequest { pub file_path: String, pub decision: RecoveryOpenDecision }
 }
 
 /// open a copy as an untitled tab
@@ -73,9 +71,9 @@ pub trait RecoveryEditorContract<C, A> {
     fn is_unprotectable(&self, contents: &C) -> bool;
 }
 
-/// `registry()`: a `Map` from kind to contract, in the order of first registration.
-pub struct RecoveryRegistry<C, A> {
-    table: Vec<(RecoveryEditorKind, Rc<dyn RecoveryEditorContract<C, A>>)>,
+dto! {
+    /// `registry()`: a `Map` from kind to contract, in the order of first registration.
+    pub struct RecoveryRegistry<C, A> { table: Vec<(RecoveryEditorKind, Rc<dyn RecoveryEditorContract<C, A>>)> }
 }
 
 impl<C, A> Default for RecoveryRegistry<C, A> {
@@ -84,10 +82,10 @@ impl<C, A> Default for RecoveryRegistry<C, A> {
     }
 }
 
-/// The function `registerRecoveryEditor` returns: hand it to
-/// [`RecoveryRegistry::unregister`].
-pub struct RecoveryRegistration<C, A> {
-    contract: Rc<dyn RecoveryEditorContract<C, A>>,
+dto! {
+    /// The function `registerRecoveryEditor` returns: hand it to
+    /// [`RecoveryRegistry::unregister`].
+    pub struct RecoveryRegistration<C, A> { contract: Rc<dyn RecoveryEditorContract<C, A>> }
 }
 
 impl<C, A> RecoveryRegistry<C, A> {

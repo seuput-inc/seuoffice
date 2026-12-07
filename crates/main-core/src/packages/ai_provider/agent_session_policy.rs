@@ -19,26 +19,11 @@ use url::Url;
 
 use crate::packages::ai_provider::jsval::length16;
 
-/// `AgentPermissionMode`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentPermissionMode {
-    AskCommands,
-    AskWrites,
-    TrustProject,
-}
-
-/// `AgentActionKind`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentActionKind {
-    Read,
-    Write,
-    Command,
-    AppTool,
-    McpTool,
-    Skill,
-    WebSearch,
-    WebFetch,
-    Other,
+dto! {
+    /// `AgentPermissionMode`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AgentPermissionMode { AskCommands, AskWrites, TrustProject, }
+    /// `AgentActionKind`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AgentActionKind { Read, Write, Command, AppTool, McpTool, Skill, WebSearch, WebFetch, Other, }
 }
 
 /// `AgentAction`
@@ -72,31 +57,13 @@ pub struct AgentSessionAllowances {
     pub web_hosts: HashSet<String>,
 }
 
+str_enum!(
 /// `AgentDenyReason`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentDenyReason {
-    OutsideProject,
-    OpenDocument,
-    ProtectedPath,
-}
+    pub enum AgentDenyReason (as_str) { OutsideProject => "outside-project", OpenDocument => "open-document", ProtectedPath => "protected-path" });
 
-impl AgentDenyReason {
-    /// the word the TypeScript writes
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentDenyReason::OutsideProject => "outside-project",
-            AgentDenyReason::OpenDocument => "open-document",
-            AgentDenyReason::ProtectedPath => "protected-path",
-        }
-    }
-}
-
-/// `AgentPolicyVerdict`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentPolicyVerdict {
-    Allow,
-    Ask,
-    Deny(AgentDenyReason),
+plain_enum! {
+    /// `AgentPolicyVerdict`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AgentPolicyVerdict { Allow, Ask, Deny(AgentDenyReason), }
 }
 
 /// `AgentPolicyContext`
@@ -122,10 +89,9 @@ pub fn process_platform() -> &'static str {
     }
 }
 
-/// `pathApi(platform)`: `win32` or `posix` of `node:path`.
-#[derive(Clone, Copy)]
-struct PathApi {
-    win: bool,
+dto! {
+    /// `pathApi(platform)`: `win32` or `posix` of `node:path`.
+    #[derive(Clone, Copy)] struct PathApi { win: bool }
 }
 
 impl PathApi {

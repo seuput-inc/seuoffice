@@ -9,14 +9,7 @@ pub enum CloseGuardDecision {
     Prompt,
 }
 
-impl CloseGuardDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CloseGuardDecision::Proceed => "proceed",
-            CloseGuardDecision::Prompt => "prompt",
-        }
-    }
-}
+impl_str_enum!(as_str CloseGuardDecision { Proceed => "proceed", Prompt => "prompt" });
 
 /// `closeGuardDecision(state)`. `pending_edits` is a number the renderer
 /// reported (NaN stays a prompt: `NaN <= 0` is false).
@@ -37,10 +30,9 @@ pub fn close_guard_decision(
     CloseGuardDecision::Prompt
 }
 
-/// `ShutdownLatch`: tracks an in-flight quit for the close guard.
-#[derive(Debug, Default)]
-pub struct ShutdownLatch {
-    shutting_down: bool,
+dto! {
+    /// `ShutdownLatch`: tracks an in-flight quit for the close guard.
+    #[derive(Debug, Default)] pub struct ShutdownLatch { shutting_down: bool }
 }
 
 impl ShutdownLatch {

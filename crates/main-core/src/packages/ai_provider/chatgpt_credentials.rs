@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use jscompat::{JsonValue, js_regex, json_parse, json_stringify_pretty, number_to_string};
 
-use super::jsval::{Obj, as_record, as_str, length16, number, prop, text};
+use super::jsval::{Obj, as_record, as_str, length16, prop, text};
 use super::settings_secrets::{AiSecretCodec, open_secret_value, seal_secret_value};
 use super::task::{FsAnswer, FsOp, JsError, Rt};
 
@@ -44,18 +44,7 @@ pub struct ChatGptSession {
 impl ChatGptSession {
     /// the object `sessionOf` builds
     pub fn to_json(&self) -> JsonValue {
-        let mut out = Obj::new();
-        out.set("accessToken", text(self.access_token.clone()));
-        out.set("refreshToken", text(self.refresh_token.clone()));
-        out.set("expiresAt", number(self.expires_at));
-        out.set(
-            "scopes",
-            JsonValue::Array(self.scopes.iter().map(|s| text(s.clone())).collect()),
-        );
-        if let Some(id_token) = non_empty(&self.id_token) {
-            out.set("idToken", text(id_token));
-        }
-        JsonValue::Object(out)
+        jobj! { "accessToken" => text(self.access_token.clone()), "refreshToken" => text(self.refresh_token.clone()), "expiresAt" => self.expires_at, "scopes" => JsonValue::Array(self.scopes.iter().map(|s| text(s.clone())).collect()), ?"idToken" => non_empty(&self.id_token) }
     }
 }
 
@@ -214,32 +203,15 @@ pub fn stored_chatgpt_connection(
     let mut out = Obj::new();
     out.set("hostId", text(record.host_id.clone()));
     if let Some(client_id) = non_empty(&record.client_id) {
-        out.set("clientId", text(client_id));
-        if let Some(path) = non_empty(&record.callback_path) {
-            out.set("callbackPath", text(path));
-        }
+        jset!(out, "clientId" => text(client_id), ?"callbackPath" => non_empty(&record.callback_path));
     }
-    if let Some(subject) = non_empty(&record.subject) {
-        out.set("subject", text(subject));
-    }
+    jset!(out, ?"subject" => non_empty(&record.subject));
     if let Some(session) = &record.session {
-        let mut stored = Obj::new();
-        stored.set(
-            "accessToken",
-            text(seal_secret_value(codec, &session.access_token)),
-        );
-        stored.set(
-            "refreshToken",
-            text(seal_secret_value(codec, &session.refresh_token)),
-        );
+        let mut stored = jobj! { #obj "accessToken" => seal_secret_value(codec, &session.access_token), "refreshToken" => seal_secret_value(codec, &session.refresh_token) };
         if let Some(id_token) = non_empty(&session.id_token) {
             stored.set("idToken", text(seal_secret_value(codec, id_token)));
         }
-        stored.set("expiresAt", number(session.expires_at));
-        stored.set(
-            "scopes",
-            JsonValue::Array(session.scopes.iter().map(|s| text(s.clone())).collect()),
-        );
+        jset!(stored, "expiresAt" => session.expires_at, "scopes" => JsonValue::Array(session.scopes.iter().map(|s| text(s.clone())).collect()));
         out.set("session", JsonValue::Object(stored));
     }
     JsonValue::Object(out)
@@ -347,10 +319,10 @@ impl ChatGptConnectionStore for ChatGptConnectionFileStore {
     }
 }
 
-/// `createChatGptConnectionMemoryStore(initial)`: a store in memory, for tests
-/// and for processes that must not touch the disk
-pub struct ChatGptConnectionMemoryStore {
-    record: RefCell<ChatGptConnectionRecord>,
+dto! {
+    /// `createChatGptConnectionMemoryStore(initial)`: a store in memory, for tests
+    /// and for processes that must not touch the disk
+    pub struct ChatGptConnectionMemoryStore { record: RefCell<ChatGptConnectionRecord> }
 }
 
 impl ChatGptConnectionMemoryStore {

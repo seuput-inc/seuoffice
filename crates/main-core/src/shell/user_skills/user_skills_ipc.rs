@@ -20,6 +20,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::common::JsonExt;
 use jscompat::{JsMap, JsObject, JsonValue, slice_utf16};
 
 use super::user_skills_service::{
@@ -42,13 +43,10 @@ pub const DROPPED_SKILLS_MAX: usize = 20;
 /// Longest bundle name a window may suggest; the core cuts it to a file name
 const BUNDLE_NAME_MAX_CHARS: usize = 300;
 
-/// What a drop leaves for the settings screen: a file that holds skills, or
-/// word that the dropped zip or `SKILL.md` held none (the screen says so)
-#[derive(Debug, Clone, PartialEq)]
-pub enum DroppedSkillEntry {
-    Zip { file: String },
-    SkillFile { file: String },
-    NoSkills,
+plain_enum! {
+    /// What a drop leaves for the settings screen: a file that holds skills, or
+    /// word that the dropped zip or `SKILL.md` held none (the screen says so)
+    #[derive(Debug, Clone, PartialEq)] pub enum DroppedSkillEntry { Zip { file: String }, SkillFile { file: String }, NoSkills, }
 }
 
 /// The window and OS parts of `UserSkillsIpcDeps` and of the Electron objects
@@ -80,10 +78,7 @@ pub trait UserSkillsIpcHost {
     fn open_path(&mut self, path: &str) -> String;
 }
 
-struct Pending<T> {
-    value: T,
-    owner: f64,
-}
+dto! { struct Pending<T> { value: T, owner: f64 } }
 
 /// the GitHub import or update check running for a window: its abort signal
 #[derive(Debug, Clone)]
@@ -99,23 +94,10 @@ impl Run {
     }
 }
 
-struct UpdateEntry {
-    id: String,
-    check: ChangedCheck,
-}
-
-/// A reserved preview; the source remains alive until the worker completes.
-pub struct InstallWork {
-    pub token: String,
-    pub owner: f64,
-    pub imported: SkillImport,
-    pub selected: Vec<String>,
-    pub on_collision: Vec<(String, String)>,
-    cancelled: Arc<AtomicBool>,
-}
-
-fn text(value: &str) -> JsonValue {
-    JsonValue::String(value.to_owned())
+dto! {
+    struct UpdateEntry { id: String, check: ChangedCheck }
+    /// A reserved preview; the source remains alive until the worker completes.
+    pub struct InstallWork { pub token: String, pub owner: f64, pub imported: SkillImport, pub selected: Vec<String>, pub on_collision: Vec<(String, String)>, cancelled: Arc<AtomicBool> }
 }
 
 fn fail_json(reason: &str) -> JsonValue {
@@ -125,22 +107,14 @@ fn fail_json(reason: &str) -> JsonValue {
     }
     .to_json()
 }
-
 fn not_allowed() -> JsonValue {
     fail_json("not-allowed")
 }
-
 fn invalid() -> JsonValue {
     fail_json("invalid")
 }
-
-fn ok_with(entries: Vec<(&str, JsonValue)>) -> JsonValue {
-    let mut object = JsObject::new();
-    object.set("ok", JsonValue::Bool(true));
-    for (key, value) in entries {
-        object.set(key, value);
-    }
-    JsonValue::Object(object)
+fn ok_empty() -> JsonValue {
+    jobj! { "ok" => true }
 }
 
 /// the result a `manage` handler ends with: a thrown error is `failureOf`
@@ -160,40 +134,70 @@ fn string_within(value: Option<&JsonValue>, max: usize) -> Option<&str> {
 }
 
 fn dialog_canceled(picked: &JsonValue) -> bool {
-    match picked {
-        JsonValue::Object(object) => object.get("canceled").is_some_and(JsonValue::truthy),
-        _ => false,
-    }
+    matches!(picked, JsonValue::Object(o) if o.get("canceled").is_some_and(JsonValue::truthy))
 }
 
 fn first_path(picked: &JsonValue) -> Option<String> {
-    let JsonValue::Object(object) = picked else {
-        return None;
-    };
-    match object.get("filePaths") {
-        Some(JsonValue::Array(paths)) => match paths.first() {
-            Some(JsonValue::String(path)) if !path.is_empty() => Some(path.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
+    picked
+        .arr_field("filePaths")?
+        .first()?
+        .as_str_val()
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
 }
 
 fn file_path(picked: &JsonValue) -> Option<String> {
-    let JsonValue::Object(object) = picked else {
-        return None;
-    };
-    match object.get("filePath") {
-        Some(JsonValue::String(path)) if !path.is_empty() => Some(path.clone()),
-        _ => None,
-    }
+    picked
+        .str_field("filePath")
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
 }
 
 fn zip_filter() -> JsonValue {
-    let mut filter = JsObject::new();
-    filter.set("name", text("Zip"));
-    filter.set("extensions", JsonValue::Array(vec![text("zip")]));
-    JsonValue::Array(vec![JsonValue::Object(filter)])
+    JsonValue::Array(vec![
+        jobj! { "name" => "Zip", "extensions" => JsonValue::Array(vec![JsonValue::String("zip".into())]) },
+    ])
+}
+
+type ParsedInstallRequest = (String, Vec<String>, Vec<(String, String)>);
+
+fn parse_install_request(raw: Option<&JsonValue>) -> Option<ParsedInstallRequest> {
+    let JsonValue::Object(request) = install_request_of(raw)? else {
+        return None;
+    };
+    let token = request.str_field("token")?.to_owned();
+    let selected = request
+        .arr_field("selected")
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i.as_str_val().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut on_collision = Vec::new();
+    if let Some(choices) = request.obj_field("onCollision") {
+        for (key, choice) in choices.entries() {
+            if let Some(choice) = choice.as_str_val() {
+                on_collision.push((key.to_owned(), choice.to_owned()));
+            }
+        }
+    }
+    Some((token, selected, on_collision))
+}
+
+fn install_done_json(done: &InstallDone) -> JsonValue {
+    let installed = done
+        .installed
+        .iter()
+        .map(|(key, id)| jobj! { "key" => key, "id" => id })
+        .collect();
+    let skipped = done
+        .skipped
+        .iter()
+        .map(|key| JsonValue::String(key.clone()))
+        .collect();
+    jobj! { "ok" => true, "installed" => JsonValue::Array(installed), "skipped" => JsonValue::Array(skipped) }
 }
 
 /// `registerUserSkillsIpc(deps)`
@@ -329,7 +333,36 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
                 owner: sender_id,
             },
         );
-        ok_with(vec![("preview", preview)])
+        jobj! { "ok" => true, "preview" => preview }
+    }
+
+    fn prepare_import<X: UserSkillsIpcHost>(
+        &mut self,
+        host: &mut X,
+        sender_id: f64,
+        source: &SkillImportSource,
+    ) -> JsonValue {
+        match self.service.prepare(source, None) {
+            Ok(imported) => self.keep_import(host, sender_id, imported),
+            Err(failure) => failure.as_fail().to_json(),
+        }
+    }
+
+    fn start_run<X: UserSkillsIpcHost>(
+        &mut self,
+        host: &mut X,
+        sender_id: f64,
+    ) -> Result<Run, JsonValue> {
+        if self.running_of(sender_id).is_some() {
+            return Err(fail_json("busy"));
+        }
+        self.watch(host, sender_id);
+        let signal = Arc::new(AtomicBool::new(false));
+        self.running.push((sender_id, signal.clone()));
+        Ok(Run {
+            owner: sender_id,
+            signal,
+        })
     }
 
     /// `ownImport(event, token)`: the previewed import a window asks about by its token: its own only
@@ -371,9 +404,10 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let Some(skill_id) = skill_id_of(id) else {
             return invalid();
         };
-        settled(self.service.read(&skill_id), |skill| {
-            ok_with(vec![("skill", skill)])
-        })
+        settled(
+            self.service.read(&skill_id),
+            |skill| jobj! { "ok" => true, "skill" => skill },
+        )
     }
 
     /// `C.suggestName`
@@ -382,10 +416,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             Some(JsonValue::String(title)) => slice_utf16(title, 0.0, Some(10_000.0)),
             _ => String::new(),
         };
-        match self.service.suggest_name(&title) {
-            Ok(name) => JsonValue::String(name),
-            Err(_) => JsonValue::String(String::new()),
-        }
+        JsonValue::String(self.service.suggest_name(&title).unwrap_or_default())
     }
 
     /// `C.checkName`
@@ -394,12 +425,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         name: Option<&JsonValue>,
         for_id: Option<&JsonValue>,
     ) -> JsonValue {
-        let problem = |problem: &str| {
-            let mut object = JsObject::new();
-            object.set("ok", JsonValue::Bool(false));
-            object.set("problem", text(problem));
-            JsonValue::Object(object)
-        };
+        let problem = |problem: &str| jobj! { "ok" => false, "problem" => problem };
         let Some(JsonValue::String(name)) = name else {
             return problem("empty");
         };
@@ -407,7 +433,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             .service
             .check_name(name, skill_id_of(for_id).as_deref())
         {
-            Ok(None) => ok_with(Vec::new()),
+            Ok(None) => ok_empty(),
             Ok(Some(found)) => problem(&found),
             Err(_) => problem("empty"),
         }
@@ -427,9 +453,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             return invalid();
         };
         let result = self.service.save_from_card(&input);
-        Self::changing(host, result, |id| {
-            ok_with(vec![("id", JsonValue::String(id))])
-        })
+        Self::changing(host, result, |id| jobj! { "ok" => true, "id" => id })
     }
 
     /// `C.aiRead`
@@ -437,20 +461,21 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let Some(skill_id) = skill_id_of(id) else {
             return invalid();
         };
-        settled(self.service.ai_read(&skill_id), |skill| {
-            ok_with(vec![("skill", skill)])
-        })
+        settled(
+            self.service.ai_read(&skill_id),
+            |skill| jobj! { "ok" => true, "skill" => skill },
+        )
     }
 
     /// `C.aiReadFile`
     pub fn ai_read_file(&mut self, id: Option<&JsonValue>, rel: Option<&JsonValue>) -> JsonValue {
-        let skill_id = skill_id_of(id);
-        let (Some(skill_id), Some(rel)) = (skill_id, string_within(rel, 4096)) else {
+        let (Some(skill_id), Some(rel)) = (skill_id_of(id), string_within(rel, 4096)) else {
             return invalid();
         };
-        settled(self.service.ai_read_file(&skill_id, rel), |body| {
-            ok_with(vec![("text", JsonValue::String(body))])
-        })
+        settled(
+            self.service.ai_read_file(&skill_id, rel),
+            |body| jobj! { "ok" => true, "text" => body },
+        )
     }
 
     /// `C.openSettings`
@@ -481,15 +506,13 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:set-state") {
             return refused;
         }
-        let skill_id = skill_id_of(id);
-        let change = state_patch_of(patch);
-        let (Some(skill_id), Some(change)) = (skill_id, change) else {
+        let (Some(skill_id), Some(change)) = (skill_id_of(id), state_patch_of(patch)) else {
             return invalid();
         };
         let result = self
             .service
             .set_state(&skill_id, &UserSkillStatePatch::from_json(&change));
-        Self::changing(host, result, |()| ok_with(Vec::new()))
+        Self::changing(host, result, |()| ok_empty())
     }
 
     /// `C.hideBuiltin`
@@ -506,7 +529,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             return invalid();
         };
         let result = self.service.hide_builtin(&skill_id);
-        Self::changing(host, result, |()| ok_with(Vec::new()))
+        Self::changing(host, result, |()| ok_empty())
     }
 
     /// `C.unhideBuiltins`
@@ -524,16 +547,13 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             Some(JsonValue::Array(items)) => Some(
                 items
                     .iter()
-                    .filter_map(|item| match item {
-                        JsonValue::String(name) => Some(name.clone()),
-                        _ => None,
-                    })
+                    .filter_map(|i| i.as_str_val().map(str::to_owned))
                     .collect(),
             ),
             Some(_) => return invalid(),
         };
         let result = self.service.unhide_builtins(list.as_deref());
-        Self::changing(host, result, |()| ok_with(Vec::new()))
+        Self::changing(host, result, |()| ok_empty())
     }
 
     /// `C.remove`
@@ -550,7 +570,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             return invalid();
         };
         let result = self.service.remove(&skill_id);
-        Self::changing(host, result, |()| ok_with(Vec::new()))
+        Self::changing(host, result, |()| ok_empty())
     }
 
     /// `C.copyToMine`
@@ -570,9 +590,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let result = self
             .service
             .copy_to_mine(&skill_id, overwrite == Some(&JsonValue::Bool(true)));
-        Self::changing(host, result, |id| {
-            ok_with(vec![("id", JsonValue::String(id))])
-        })
+        Self::changing(host, result, |id| jobj! { "ok" => true, "id" => id })
     }
 
     /// `C.save`
@@ -591,9 +609,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             return invalid();
         };
         let result = self.service.save(&input);
-        Self::changing(host, result, |id| {
-            ok_with(vec![("id", JsonValue::String(id))])
-        })
+        Self::changing(host, result, |id| jobj! { "ok" => true, "id" => id })
     }
 
     /// the dialog of `C.importFolder` and `C.importZip`: the picked path, or
@@ -620,19 +636,12 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:import-folder") {
             return refused;
         }
-        let mut options = JsObject::new();
-        options.set("properties", JsonValue::Array(vec![text("openDirectory")]));
+        let options = jobj! { #obj "properties" => JsonValue::Array(vec![JsonValue::String("openDirectory".into())]) };
         let folder = match Self::pick_to_import(host, sender_id, &options) {
             Ok(folder) => folder,
             Err(cancelled) => return cancelled,
         };
-        match self
-            .service
-            .prepare(&SkillImportSource::Folder { folder }, None)
-        {
-            Ok(imported) => self.keep_import(host, sender_id, imported),
-            Err(failure) => failure.as_fail().to_json(),
-        }
+        self.prepare_import(host, sender_id, &SkillImportSource::Folder { folder })
     }
 
     /// `C.importZip`
@@ -640,17 +649,12 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:import-zip") {
             return refused;
         }
-        let mut options = JsObject::new();
-        options.set("properties", JsonValue::Array(vec![text("openFile")]));
-        options.set("filters", zip_filter());
+        let options = jobj! { #obj "properties" => JsonValue::Array(vec![JsonValue::String("openFile".into())]), "filters" => zip_filter() };
         let file = match Self::pick_to_import(host, sender_id, &options) {
             Ok(file) => file,
             Err(cancelled) => return cancelled,
         };
-        match self.service.prepare(&SkillImportSource::Zip { file }, None) {
-            Ok(imported) => self.keep_import(host, sender_id, imported),
-            Err(failure) => failure.as_fail().to_json(),
-        }
+        self.prepare_import(host, sender_id, &SkillImportSource::Zip { file })
     }
 
     /// `C.importText`
@@ -666,13 +670,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let Some(body) = import_text_of(raw) else {
             return invalid();
         };
-        match self
-            .service
-            .prepare(&SkillImportSource::Text { text: body }, None)
-        {
-            Ok(imported) => self.keep_import(host, sender_id, imported),
-            Err(failure) => failure.as_fail().to_json(),
-        }
+        self.prepare_import(host, sender_id, &SkillImportSource::Text { text: body })
     }
 
     /// `C.takeDropped`
@@ -685,18 +683,14 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             return refused;
         }
         if self.dropped.is_empty() {
-            return ok_with(vec![("preview", JsonValue::Null)]);
+            return jobj! { "ok" => true, "preview" => JsonValue::Null };
         }
-        let next = self.dropped.remove(0);
-        let source = match next {
+        let source = match self.dropped.remove(0) {
             DroppedSkillEntry::NoSkills => return fail_json("no-skills"),
             DroppedSkillEntry::Zip { file } => SkillImportSource::Zip { file },
             DroppedSkillEntry::SkillFile { file } => SkillImportSource::SkillFile { file },
         };
-        match self.service.prepare(&source, None) {
-            Ok(imported) => self.keep_import(host, sender_id, imported),
-            Err(failure) => failure.as_fail().to_json(),
-        }
+        self.prepare_import(host, sender_id, &source)
     }
 
     /// `C.importGitHub`, first half: the checks and the abort controller. `Err`
@@ -714,17 +708,9 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let Some(address) = string_within(address, 2048) else {
             return Err(invalid());
         };
-        if self.running_of(sender_id).is_some() {
-            return Err(fail_json("busy"));
-        }
-        self.watch(host, sender_id);
-        let signal = Arc::new(AtomicBool::new(false));
-        self.running.push((sender_id, signal.clone()));
+        let run = self.start_run(host, sender_id)?;
         Ok((
-            Run {
-                owner: sender_id,
-                signal,
-            },
+            run,
             SkillImportSource::Github {
                 address: address.to_owned(),
             },
@@ -740,14 +726,11 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
     ) -> JsonValue {
         let answer = match prepared {
             Err(failure) => failure.as_fail().to_json(),
-            Ok(imported) => {
-                if run.aborted() || host.is_destroyed(run.owner) {
-                    self.service.dispose(&imported);
-                    fail_json("cancelled")
-                } else {
-                    self.keep_import(host, run.owner, imported)
-                }
+            Ok(imported) if run.aborted() || host.is_destroyed(run.owner) => {
+                self.service.dispose(&imported);
+                fail_json("cancelled")
             }
+            Ok(imported) => self.keep_import(host, run.owner, imported),
         };
         self.finish_run(run);
         answer
@@ -780,9 +763,10 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let Some(imported) = self.own_import(sender_id, token) else {
             return fail_json("not-found");
         };
-        settled(self.service.read_imported(&imported, key), |content| {
-            ok_with(vec![("content", content)])
-        })
+        settled(
+            self.service.read_imported(&imported, key),
+            |content| jobj! { "ok" => true, "content" => content },
+        )
     }
 
     /// `C.readImportFile`
@@ -797,10 +781,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:read-import-file") {
             return refused;
         }
-        let Some(key) = string_within(key, 4096) else {
-            return invalid();
-        };
-        let Some(rel) = string_within(rel, 4096) else {
+        let (Some(key), Some(rel)) = (string_within(key, 4096), string_within(rel, 4096)) else {
             return invalid();
         };
         let Some(imported) = self.own_import(sender_id, token) else {
@@ -808,7 +789,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         };
         settled(
             self.service.read_imported_file(&imported, key, rel),
-            |file| ok_with(vec![("file", file)]),
+            |file| jobj! { "ok" => true, "file" => file },
         )
     }
 
@@ -822,18 +803,15 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:cancel-import") {
             return refused;
         }
-        match token {
+        let token = match token {
             None | Some(JsonValue::Null) => {
                 if let Some(signal) = self.running_of(sender_id) {
                     signal.store(true, Ordering::SeqCst);
                 }
-                return ok_with(Vec::new());
+                return ok_empty();
             }
-            Some(JsonValue::String(_)) => {}
+            Some(JsonValue::String(token)) => token,
             Some(_) => return invalid(),
-        }
-        let Some(JsonValue::String(token)) = token else {
-            return invalid();
         };
         if let Some(entry) = self
             .installing
@@ -850,7 +828,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         {
             self.service.dispose(&entry.value);
         }
-        ok_with(Vec::new())
+        ok_empty()
     }
 
     /// Reserve an import on core before its filesystem work is queued.
@@ -863,51 +841,30 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:install") {
             return Err(refused);
         }
-        let Some(JsonValue::Object(request)) = install_request_of(raw) else {
+        let Some((token, selected, on_collision)) = parse_install_request(raw) else {
             return Err(invalid());
         };
-        let Some(JsonValue::String(token)) = request.get("token") else {
-            return Err(invalid());
-        };
-        let selected = match request.get("selected") {
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    JsonValue::String(key) => Some(key.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let mut on_collision = Vec::new();
-        if let Some(JsonValue::Object(choices)) = request.get("onCollision") {
-            for (key, choice) in choices.entries() {
-                if let JsonValue::String(choice) = choice {
-                    on_collision.push((key.to_owned(), choice.clone()));
-                }
-            }
-        }
         if !self
             .imports
-            .get(token)
+            .get(&token)
             .is_some_and(|entry| entry.owner == sender_id)
         {
             return Err(fail_json("not-found"));
         }
         let entry = self
             .imports
-            .delete(token)
+            .delete(&token)
             .expect("the import was just found");
         let cancelled = Arc::new(AtomicBool::new(false));
         self.installing.set(
-            token,
+            &token,
             Pending {
                 value: cancelled.clone(),
                 owner: sender_id,
             },
         );
         Ok(InstallWork {
-            token: token.clone(),
+            token,
             owner: sender_id,
             imported: entry.value,
             selected,
@@ -938,24 +895,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         } else {
             Some(work.imported)
         };
-        let answer = settled(done, |done| {
-            let installed = done
-                .installed
-                .iter()
-                .map(|(key, id)| {
-                    let mut entry = JsObject::new();
-                    entry.set("key", text(key));
-                    entry.set("id", text(id));
-                    JsonValue::Object(entry)
-                })
-                .collect();
-            let skipped = done.skipped.iter().map(|key| text(key)).collect();
-            ok_with(vec![
-                ("installed", JsonValue::Array(installed)),
-                ("skipped", JsonValue::Array(skipped)),
-            ])
-        });
-        (answer, dispose, succeeded)
+        (settled(done, |d| install_done_json(&d)), dispose, succeeded)
     }
 
     /// `C.install`
@@ -968,37 +908,15 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         if let Some(refused) = Self::managed(host, sender_id, "skills:install") {
             return refused;
         }
-        let Some(JsonValue::Object(request)) = install_request_of(raw) else {
+        let Some((token, selected, on_collision)) = parse_install_request(raw) else {
             return invalid();
         };
-        let token = match request.get("token") {
-            Some(JsonValue::String(token)) => token.clone(),
-            _ => return invalid(),
-        };
-        let selected: Vec<String> = match request.get("selected") {
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    JsonValue::String(key) => Some(key.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let mut on_collision: Vec<(String, String)> = Vec::new();
-        if let Some(JsonValue::Object(choices)) = request.get("onCollision") {
-            for (key, choice) in choices.entries() {
-                if let JsonValue::String(choice) = choice {
-                    on_collision.push((key.to_owned(), choice.clone()));
-                }
-            }
-        }
-        let entry = self
+        let Some(imported) = self
             .imports
             .get(&token)
-            .filter(|entry| entry.owner == sender_id)
-            .map(|entry| entry.value.clone());
-        let Some(imported) = entry else {
+            .filter(|e| e.owner == sender_id)
+            .map(|e| e.value.clone())
+        else {
             return fail_json("not-found");
         };
         let done = self.service.install(&imported, &selected, &on_collision);
@@ -1009,25 +927,8 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             self.imports.delete(&token);
             self.service.dispose(&imported);
         }
-        let answer = settled(done, |done| {
-            let installed = done
-                .installed
-                .iter()
-                .map(|(key, id)| {
-                    let mut entry = JsObject::new();
-                    entry.set("key", text(key));
-                    entry.set("id", text(id));
-                    JsonValue::Object(entry)
-                })
-                .collect();
-            let skipped = done.skipped.iter().map(|key| text(key)).collect();
-            ok_with(vec![
-                ("installed", JsonValue::Array(installed)),
-                ("skipped", JsonValue::Array(skipped)),
-            ])
-        });
-        if matches!(&answer, JsonValue::Object(object) if object.get("ok") == Some(&JsonValue::Bool(true)))
-        {
+        let answer = settled(done, |d| install_done_json(&d));
+        if answer.bool_field("ok") == Some(true) {
             host.broadcast_changed();
         }
         answer
@@ -1048,19 +949,8 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         let Some(skill_id) = skill_id_of(id) else {
             return Err(invalid());
         };
-        if self.running_of(sender_id).is_some() {
-            return Err(fail_json("busy"));
-        }
-        self.watch(host, sender_id);
-        let signal = Arc::new(AtomicBool::new(false));
-        self.running.push((sender_id, signal.clone()));
-        Ok((
-            Run {
-                owner: sender_id,
-                signal,
-            },
-            skill_id,
-        ))
+        let run = self.start_run(host, sender_id)?;
+        Ok((run, skill_id))
     }
 
     /// `C.checkUpdate`, second half: what the handler does with the check
@@ -1073,56 +963,39 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
     ) -> JsonValue {
         let result = match answer {
             Err(failure) => failure.as_fail().to_json(),
-            Ok(GitHubSkillUpdateCheck::UpToDate { locally_edited, .. }) => ok_with(vec![
-                ("status", text("up-to-date")),
-                ("locallyEdited", JsonValue::Bool(locally_edited)),
-            ]),
+            Ok(GitHubSkillUpdateCheck::UpToDate { locally_edited, .. }) => {
+                jobj! { "ok" => true, "status" => "up-to-date", "locallyEdited" => locally_edited }
+            }
+            Ok(GitHubSkillUpdateCheck::Changed(check))
+                if run.aborted() || host.is_destroyed(run.owner) =>
+            {
+                self.service.dispose(&check.update);
+                fail_json("cancelled")
+            }
             Ok(GitHubSkillUpdateCheck::Changed(check)) => {
-                if run.aborted() || host.is_destroyed(run.owner) {
-                    self.service.dispose(&check.update);
-                    fail_json("cancelled")
-                } else {
-                    let token = host.random_uuid();
-                    let preview = import_preview_of(&check.update, &token);
-                    let candidate = match &preview {
-                        JsonValue::Object(preview) => match preview.get("candidates") {
-                            Some(JsonValue::Array(candidates)) => candidates.first().cloned(),
-                            _ => None,
+                let token = host.random_uuid();
+                let preview = import_preview_of(&check.update, &token);
+                let candidate = preview
+                    .arr_field("candidates")
+                    .and_then(|c| c.first())
+                    .cloned();
+                let changed_files = check
+                    .changed_files
+                    .iter()
+                    .map(|c| jobj! { "rel" => &c.rel, "change" => c.change })
+                    .collect();
+                let locally_edited = check.locally_edited;
+                self.updates.set(
+                    token.clone(),
+                    Pending {
+                        value: UpdateEntry {
+                            id: skill_id.to_owned(),
+                            check: *check,
                         },
-                        _ => None,
-                    };
-                    let changed_files = check
-                        .changed_files
-                        .iter()
-                        .map(|change| {
-                            let mut entry = JsObject::new();
-                            entry.set("rel", text(&change.rel));
-                            entry.set("change", text(change.change));
-                            JsonValue::Object(entry)
-                        })
-                        .collect();
-                    let locally_edited = check.locally_edited;
-                    self.updates.set(
-                        token.clone(),
-                        Pending {
-                            value: UpdateEntry {
-                                id: skill_id.to_owned(),
-                                check: *check,
-                            },
-                            owner: run.owner,
-                        },
-                    );
-                    let mut entries = vec![
-                        ("status", text("changed")),
-                        ("token", JsonValue::String(token)),
-                        ("locallyEdited", JsonValue::Bool(locally_edited)),
-                        ("changedFiles", JsonValue::Array(changed_files)),
-                    ];
-                    if let Some(candidate) = candidate {
-                        entries.push(("candidate", candidate));
-                    }
-                    ok_with(entries)
-                }
+                        owner: run.owner,
+                    },
+                );
+                jobj! { "ok" => true, "status" => "changed", "token" => token, "locallyEdited" => locally_edited, "changedFiles" => JsonValue::Array(changed_files), ?"candidate" => candidate }
             }
         };
         self.finish_run(run);
@@ -1160,9 +1033,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         host: &mut X,
         result: Svc<String>,
     ) -> JsonValue {
-        Self::changing(host, result, |id| {
-            ok_with(vec![("id", JsonValue::String(id))])
-        })
+        Self::changing(host, result, |id| jobj! { "ok" => true, "id" => id })
     }
 
     pub fn apply_update<X: UserSkillsIpcHost>(
@@ -1200,17 +1071,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         {
             self.service.dispose(&entry.value.check.update);
         }
-        ok_with(Vec::new())
-    }
-
-    /// the answer of `C.exportInfo`
-    fn export_info_json(
-        info: &crate::packages::ai_provider::user_skills_folder::SkillExportInfo,
-    ) -> JsonValue {
-        ok_with(vec![
-            ("fileName", text(&info.file_name)),
-            ("includesTemplate", JsonValue::Bool(info.includes_template)),
-        ])
+        ok_empty()
     }
 
     /// `C.exportInfo`
@@ -1227,7 +1088,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             return invalid();
         };
         settled(self.service.export_info(&skill_id), |info| {
-            Self::export_info_json(&info)
+            jobj! { "ok" => true, "fileName" => info.file_name, "includesTemplate" => info.includes_template }
         })
     }
 
@@ -1237,9 +1098,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
         sender_id: f64,
         default_path: &str,
     ) -> Result<String, JsonValue> {
-        let mut options = JsObject::new();
-        options.set("defaultPath", text(default_path));
-        options.set("filters", zip_filter());
+        let options = jobj! { #obj "defaultPath" => default_path, "filters" => zip_filter() };
         let parent = host.parent_of(sender_id);
         let picked = host.dialog().show_save_dialog(parent.as_ref(), &options);
         match file_path(&picked) {
@@ -1269,9 +1128,10 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             Ok(path) => path,
             Err(cancelled) => return cancelled,
         };
-        settled(self.service.export_to(&skill_id, &path), |path| {
-            ok_with(vec![("path", JsonValue::String(path))])
-        })
+        settled(
+            self.service.export_to(&skill_id, &path),
+            |path| jobj! { "ok" => true, "path" => path },
+        )
     }
 
     /// `C.exportBundle`
@@ -1306,9 +1166,10 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             Ok(path) => path,
             Err(cancelled) => return cancelled,
         };
-        settled(self.service.export_bundle_to(&ids, &path), |path| {
-            ok_with(vec![("path", JsonValue::String(path))])
-        })
+        settled(
+            self.service.export_bundle_to(&ids, &path),
+            |path| jobj! { "ok" => true, "path" => path },
+        )
     }
 
     /// `C.openFolder`
@@ -1329,7 +1190,7 @@ impl<H: UserSkillsHost, L: SkillLibrary> UserSkillsIpc<H, L> {
             Err(failure) => return failure.as_fail().to_json(),
         };
         if host.open_path(&dir).is_empty() {
-            ok_with(Vec::new())
+            ok_empty()
         } else {
             fail_json("failed")
         }

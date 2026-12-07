@@ -20,6 +20,7 @@
 //! prompts, completions, logging levels, `sendToolListChanged`. A tool is
 //! registered before the server connects.
 
+use crate::common::JsonExt;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -34,40 +35,19 @@ use crate::shell::mcp::mcp_server::{HostCall, Settled};
 
 // ---- the sans-IO surface -------------------------------------------------
 
-/// One HTTP response of the server, as the caller numbers it (the
-/// `ServerResponse` object of Node).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ResponseId(pub u64);
+newtype_ids! {
+    pub struct ResponseId(pub u64);
+    pub struct TimerId(pub u32);
+    pub struct SocketId(pub u64);
+    pub struct ListenerId(pub u32);
+    pub struct Ticket(pub u64);
+    pub struct StartId(pub u32);
+    pub struct StopId(pub u32);
+}
 
-/// A timer the code started (`setInterval`, `setTimeout`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TimerId(pub u32);
-
-/// A connection of the HTTP server (`net.Socket`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SocketId(pub u64);
-
-/// One `http.Server` the service listens with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ListenerId(pub u32);
-
-/// A request whose handler answered later (`HandlerReply::Later`): the
-/// caller settles it with the ticket of `RequestExtra`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ticket(pub u64);
-
-/// One call of `start`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StartId(pub u32);
-
-/// One call of `stop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StopId(pub u32);
-
-/// How a `start` ended: `String(error)` of what the promise rejected with.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StartError {
-    pub text: String,
+dto! {
+    /// How a `start` ended: `String(error)` of what the promise rejected with.
+    #[derive(Debug, Clone, PartialEq)] pub struct StartError { pub text: String }
 }
 
 /// Why the `AbortSignal` of a deferred request fired.
@@ -150,11 +130,9 @@ pub trait SdkHost {
     fn now_ms(&self) -> f64;
 }
 
-/// The queue of [`Command`]s, shared by the service and the transports.
-pub struct SdkIo {
-    queue: RefCell<Vec<Command>>,
-    next_timer: Cell<u32>,
-    host: Box<dyn SdkHost>,
+dto! {
+    /// The queue of [`Command`]s, shared by the service and the transports.
+    pub struct SdkIo { queue: RefCell<Vec<Command>>, next_timer: Cell<u32>, host: Box<dyn SdkHost> }
 }
 
 /// The handle every module holds.
@@ -282,13 +260,10 @@ pub trait SessionServer {
 
 // ---- Server ----------------------------------------------------------------
 
-/// What a request handler throws: `error.code` (used when a safe integer),
-/// `error.message` (`'Internal error'` when it has none) and `error.data`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HandlerError {
-    pub code: Option<f64>,
-    pub message: Option<String>,
-    pub data: Option<JsonValue>,
+dto! {
+    /// What a request handler throws: `error.code` (used when a safe integer),
+    /// `error.message` (`'Internal error'` when it has none) and `error.data`.
+    #[derive(Debug, Clone, PartialEq)] pub struct HandlerError { pub code: Option<f64>, pub message: Option<String>, pub data: Option<JsonValue> }
 }
 
 impl HandlerError {
@@ -302,15 +277,7 @@ impl HandlerError {
     }
 }
 
-impl From<McpError> for HandlerError {
-    fn from(error: McpError) -> Self {
-        HandlerError {
-            code: Some(error.code),
-            message: Some(error.message),
-            data: error.data,
-        }
-    }
-}
+impl_from_err!(McpError => HandlerError : |error| HandlerError { code: Some(error.code), message: Some(error.message), data: error.data, });
 
 /// What a handler receives besides the parsed request (`extra`).
 #[derive(Debug, Clone)]
@@ -321,16 +288,14 @@ pub struct RequestExtra {
     pub ticket: Ticket,
 }
 
-/// What a handler answers: at once, or later (the SDK's handler returns a
-/// promise that settles when `McpServerService::settle` is called with the
-/// ticket). A request that answers later is aborted by the client's
-/// `notifications/cancelled` or by the transport closing; `Command::Aborted`
-/// tells the caller, which then settles or not: an aborted request sends
-/// nothing.
-#[derive(Debug, Clone, PartialEq)]
-pub enum HandlerReply {
-    Now(Result<JsonValue, HandlerError>),
-    Later(Ticket),
+dto! {
+    /// What a handler answers: at once, or later (the SDK's handler returns a
+    /// promise that settles when `McpServerService::settle` is called with the
+    /// ticket). A request that answers later is aborted by the client's
+    /// `notifications/cancelled` or by the transport closing; `Command::Aborted`
+    /// tells the caller, which then settles or not: an aborted request sends
+    /// nothing.
+    #[derive(Debug, Clone, PartialEq)] pub enum HandlerReply { Now(Result<JsonValue, HandlerError>), Later(Ticket), }
 }
 
 /// A request handler that may answer later.
@@ -342,13 +307,9 @@ pub type DeferredHandler<'h> = Box<dyn FnMut(&JsonValue, &RequestExtra) -> Handl
 pub type RequestHandler<'h> =
     Box<dyn FnMut(&JsonValue, &RequestExtra) -> Result<JsonValue, HandlerError> + 'h>;
 
-/// The request schemas of the SDK a handler is set with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestSchema {
-    Initialize,
-    Ping,
-    ListTools,
-    CallTool,
+plain_enum! {
+    /// The request schemas of the SDK a handler is set with.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RequestSchema { Initialize, Ping, ListTools, CallTool, }
 }
 
 impl RequestSchema {
@@ -478,19 +439,10 @@ fn is_safe_integer(x: f64) -> bool {
     x.is_finite() && x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0
 }
 
-/// `new Server(serverInfo, options)`: a protocol endpoint with the handlers
-/// of `initialize` and `ping`; `connect` is the transport's `start`.
-pub struct Server<'h> {
-    server_info: JsonValue,
-    capabilities: JsonValue,
-    instructions: Option<String>,
-    handlers: JsMap<Handler<'h>>,
-    connected: bool,
-    client_capabilities: Option<JsonValue>,
-    client_version: Option<JsonValue>,
-    next_ticket: u64,
-    pending: Vec<Pending>,
-    aborted: Vec<Aborted>,
+dto! {
+    /// `new Server(serverInfo, options)`: a protocol endpoint with the handlers
+    /// of `initialize` and `ping`; `connect` is the transport's `start`.
+    pub struct Server<'h> { server_info: JsonValue, capabilities: JsonValue, instructions: Option<String>, handlers: JsMap<Handler<'h>>, connected: bool, client_capabilities: Option<JsonValue>, client_version: Option<JsonValue>, next_ticket: u64, pending: Vec<Pending>, aborted: Vec<Aborted> }
 }
 
 impl<'h> Server<'h> {
@@ -685,10 +637,7 @@ impl<'h> Server<'h> {
             .get("id")
             .map(|v| v.into_owned())
             .unwrap_or(JsonValue::Null);
-        let method = match request.get("method").as_deref() {
-            Some(JsonValue::String(method)) => method.clone(),
-            _ => String::new(),
-        };
+        let method = request.str_field("method").unwrap_or_default().to_owned();
         let kind = match self.handlers.get(&method) {
             None => {
                 return vec![Outgoing {
@@ -794,10 +743,7 @@ impl<'h> Server<'h> {
         let Some(request_id) = request_id.filter(JsonValue::truthy) else {
             return;
         };
-        let reason = match params.get("reason").as_deref() {
-            Some(JsonValue::String(reason)) => Some(reason.clone()),
-            _ => None,
-        };
+        let reason = params.str_field("reason").map(str::to_owned);
         if let Some(at) = self.pending.iter().rposition(|p| p.id == request_id) {
             self.abort(at, AbortCause::Cancelled { reason });
         }
@@ -840,8 +786,7 @@ fn validated_call_result(
     result: JsonValue,
 ) -> Result<JsonValue, HandlerError> {
     if task_requested {
-        let created =
-            schema::result().extend(schema::shape(vec![("task", schema::object(Vec::new()))]));
+        let created = schema::result().extend(mcp_shape! { "task" => schema::object(Vec::new()) });
         return match schema::safe_parse(&created, &result) {
             Ok(parsed) => Ok(parsed),
             Err(issues) => Err(McpError::new(
@@ -936,11 +881,9 @@ impl SessionServer for Server<'_> {
 
 /// `isTaskAugmentedRequestParams(params) ? params.task : undefined`, truthy
 fn task_creation_requested(params: &JsonValue) -> bool {
-    use schema::{number, object, shape};
-    let augmented = base_request_params().extend(shape(vec![(
-        "task",
-        object(shape(vec![("ttl", number().optional())])).optional(),
-    )]));
+    use schema::number;
+    let augmented = base_request_params()
+        .extend(mcp_shape! { "task" => mcp_obj! { "ttl" => number().optional() }.optional() });
     schema::is_valid(&augmented, params) && params.get("task").is_some_and(|task| task.truthy())
 }
 
@@ -957,98 +900,29 @@ fn base_request_params() -> schema::Schema {
 }
 
 fn implementation() -> schema::Schema {
-    use schema::{array, enum_of, object, shape, string};
-    object(shape(vec![
-        ("name", string()),
-        ("title", string().optional()),
-        (
-            "icons",
-            array(object(shape(vec![
-                ("src", string()),
-                ("mimeType", string().optional()),
-                ("sizes", array(string()).optional()),
-                ("theme", enum_of(&["light", "dark"]).optional()),
-            ])))
-            .optional(),
-        ),
-        ("version", string()),
-        ("websiteUrl", string().optional()),
-        ("description", string().optional()),
-    ]))
+    use schema::{array, enum_of, string};
+    mcp_obj! { "name" => string(), "title" => string().optional(), "icons" => array(mcp_obj! { "src" => string(), "mimeType" => string().optional(), "sizes" => array(string()).optional(), "theme" => enum_of(&["light", "dark"]).optional() })
+    .optional(), "version" => string(), "websiteUrl" => string().optional(), "description" => string().optional() }
 }
 
 /// `ClientCapabilitiesSchema`; `elicitation` is read as a loose object (its
 /// intersection with a record makes one more issue for a value that is not
 /// an object)
 fn client_capabilities() -> schema::Schema {
-    use schema::{boolean, loose_object, object, object_like, record, shape};
-    object(shape(vec![
-        ("experimental", record(object_like()).optional()),
-        (
-            "sampling",
-            object(shape(vec![
-                ("context", object_like().optional()),
-                ("tools", object_like().optional()),
-            ]))
-            .optional(),
-        ),
-        (
-            "elicitation",
-            loose_object(shape(vec![
-                (
-                    "form",
-                    loose_object(shape(vec![("applyDefaults", boolean().optional())])).optional(),
-                ),
-                ("url", object_like().optional()),
-            ]))
-            .optional(),
-        ),
-        (
-            "roots",
-            object(shape(vec![("listChanged", boolean().optional())])).optional(),
-        ),
-        (
-            "tasks",
-            loose_object(shape(vec![
-                ("list", object_like().optional()),
-                ("cancel", object_like().optional()),
-                (
-                    "requests",
-                    loose_object(shape(vec![
-                        (
-                            "sampling",
-                            loose_object(shape(vec![("createMessage", object_like().optional())]))
-                                .optional(),
-                        ),
-                        (
-                            "elicitation",
-                            loose_object(shape(vec![("create", object_like().optional())]))
-                                .optional(),
-                        ),
-                    ]))
-                    .optional(),
-                ),
-            ]))
-            .optional(),
-        ),
-        ("extensions", record(object_like()).optional()),
-    ]))
+    use schema::{boolean, object_like, record};
+    mcp_obj! { "experimental" => record(object_like()).optional(), "sampling" => mcp_obj! { "context" => object_like().optional(), "tools" => object_like().optional() }
+    .optional(), "elicitation" => mcp_loose! { "form" => mcp_loose! { "applyDefaults" => boolean().optional() }.optional(), "url" => object_like().optional() }
+    .optional(), "roots" => mcp_obj! { "listChanged" => boolean().optional() }.optional(), "tasks" => mcp_loose! { "list" => object_like().optional(), "cancel" => object_like().optional(), "requests" => mcp_loose! { "sampling" => mcp_loose! { "createMessage" => object_like().optional() }
+                        .optional(), "elicitation" => mcp_loose! { "create" => object_like().optional() }
+                        .optional() }
+            .optional() }
+    .optional(), "extensions" => record(object_like()).optional() }
 }
 
 /// `InitializeRequestSchema`
 pub fn initialize_request() -> schema::Schema {
-    use schema::{literal, shape, string};
-    schema::ping_request().extend(shape(vec![
-        ("method", literal("initialize")),
-        (
-            "params",
-            base_request_params().extend(shape(vec![
-                ("protocolVersion", string()),
-                ("capabilities", client_capabilities()),
-                ("clientInfo", implementation()),
-            ])),
-        ),
-    ]))
+    use schema::{literal, string};
+    schema::ping_request().extend(mcp_shape! { "method" => literal("initialize"), "params" => base_request_params().extend(mcp_shape! { "protocolVersion" => string(), "capabilities" => client_capabilities(), "clientInfo" => implementation() }) })
 }
 
 /// `isInitializeRequest(value)`
@@ -1058,35 +932,18 @@ pub fn is_initialize_request(value: &JsonValue) -> bool {
 
 /// `ListToolsRequestSchema`
 pub fn list_tools_request() -> schema::Schema {
-    use schema::{literal, shape, string};
-    schema::ping_request().extend(shape(vec![
-        ("method", literal("tools/list")),
-        (
-            "params",
-            base_request_params()
-                .extend(shape(vec![("cursor", string().optional())]))
-                .optional(),
-        ),
-    ]))
+    use schema::{literal, string};
+    schema::ping_request().extend(
+        mcp_shape! { "method" => literal("tools/list"), "params" => base_request_params()
+        .extend(mcp_shape! { "cursor" => string().optional() })
+        .optional() },
+    )
 }
 
 /// `CallToolRequestSchema`
 pub fn call_tool_request() -> schema::Schema {
-    use schema::{literal, number, object, record, shape, string, unknown};
-    schema::ping_request().extend(shape(vec![
-        ("method", literal("tools/call")),
-        (
-            "params",
-            base_request_params().extend(shape(vec![
-                (
-                    "task",
-                    object(shape(vec![("ttl", number().optional())])).optional(),
-                ),
-                ("name", string()),
-                ("arguments", record(unknown()).optional()),
-            ])),
-        ),
-    ]))
+    use schema::{literal, number, record, string, unknown};
+    schema::ping_request().extend(mcp_shape! { "method" => literal("tools/call"), "params" => base_request_params().extend(mcp_shape! { "task" => mcp_obj! { "ttl" => number().optional() }.optional(), "name" => string(), "arguments" => record(unknown()).optional() }) })
 }
 
 // ---- McpServer -------------------------------------------------------------
@@ -1109,25 +966,17 @@ pub struct ToolReturn {
     pub rejected: bool,
 }
 
-/// A step of a tool callback: done, or awaiting a host call (the promise of
-/// the callback stays pending until `McpServer::resume_tool`).
-pub enum CallStep<'h> {
-    Done(ToolReturn),
-    Await {
-        call: HostCall,
-        then: Box<dyn FnOnce(Settled) -> CallStep<'h> + 'h>,
-    },
+dto! {
+    /// A step of a tool callback: done, or awaiting a host call (the promise of
+    /// the callback stays pending until `McpServer::resume_tool`).
+    pub enum CallStep<'h> { Done(ToolReturn), Await { call: HostCall, then: Box<dyn FnOnce(Settled) -> CallStep<'h> + 'h>, }, }
 }
 
 /// The callback of a tool, called with the parsed arguments, `None` where
 /// the tool has no schema (the SDK hands such a callback its `extra`).
 pub type ToolCallback<'h> = Rc<RefCell<dyn FnMut(Option<&JsonValue>) -> CallStep<'h> + 'h>>;
 
-struct RegisteredTool<'h> {
-    description: Option<String>,
-    input_schema: Option<Rc<ZodShape>>,
-    callback: ToolCallback<'h>,
-}
+dto! { struct RegisteredTool<'h> { description: Option<String>, input_schema: Option<Rc<ZodShape>>, callback: ToolCallback<'h> } }
 
 type Continuation<'h> = Box<dyn FnOnce(Settled) -> CallStep<'h> + 'h>;
 
@@ -1150,11 +999,9 @@ pub struct McpServerOptions {
     pub max_tool_input_elements: Option<f64>,
 }
 
-/// `McpServer`: tools by `registerTool`, served through a [`Server`].
-pub struct McpServer<'h> {
-    server: Server<'h>,
-    registry: Rc<RefCell<Registry<'h>>>,
-    tool_handlers_initialized: bool,
+dto! {
+    /// `McpServer`: tools by `registerTool`, served through a [`Server`].
+    pub struct McpServer<'h> { server: Server<'h>, registry: Rc<RefCell<Registry<'h>>>, tool_handlers_initialized: bool }
 }
 
 /// the depths of `tools/call` for the callback the shell registers (an async
@@ -1202,16 +1049,7 @@ fn tool_input_element_count(value: &JsonValue, max: f64) -> f64 {
 
 /// `createToolError(message)`
 fn create_tool_error(message: &str) -> JsonValue {
-    object(vec![
-        (
-            "content",
-            JsonValue::Array(vec![object(vec![
-                ("type", text("text")),
-                ("text", text(message)),
-            ])]),
-        ),
-        ("isError", JsonValue::Bool(true)),
-    ])
+    jobj! { "content" => JsonValue::Array(vec![jobj! { "type" => "text", "text" => text(message) }]), "isError" => true }
 }
 
 impl<'h> McpServer<'h> {
@@ -1264,10 +1102,8 @@ impl<'h> McpServer<'h> {
             .assert_can_set_request_handler(RequestSchema::ListTools.method())?;
         self.server
             .assert_can_set_request_handler(RequestSchema::CallTool.method())?;
-        self.server.register_capabilities(&object(vec![(
-            "tools",
-            object(vec![("listChanged", JsonValue::Bool(true))]),
-        )]))?;
+        self.server
+            .register_capabilities(&jobj! { "tools" => jobj! { "listChanged" => true } })?;
         let registry = Rc::clone(&self.registry);
         self.server.set_ticked_handler(
             RequestSchema::ListTools,
@@ -1289,23 +1125,19 @@ fn list_tools(registry: &Registry<'_>) -> JsonValue {
     for (name, tool) in registry.tools.entries() {
         let input_schema = match &tool.input_schema {
             Some(shape) => to_json_schema(shape),
-            None => object(vec![
-                ("type", text("object")),
-                ("properties", JsonValue::Object(JsObject::new())),
-            ]),
+            None => {
+                jobj! { "type" => "object", "properties" => JsonValue::Object(JsObject::new()) }
+            }
         };
         let mut entries = vec![("name", text(name))];
         if let Some(description) = &tool.description {
             entries.push(("description", text(description)));
         }
         entries.push(("inputSchema", input_schema));
-        entries.push((
-            "execution",
-            object(vec![("taskSupport", text("forbidden"))]),
-        ));
+        entries.push(("execution", jobj! { "taskSupport" => "forbidden" }));
         tools.push(object(entries));
     }
-    object(vec![("tools", JsonValue::Array(tools))])
+    jobj! { "tools" => JsonValue::Array(tools) }
 }
 
 /// the `tools/call` handler
@@ -1317,10 +1149,7 @@ fn call_tool<'h>(
     let null = JsonValue::Null;
     let params = request.get("params");
     let params = params.as_deref().unwrap_or(&null);
-    let name = match params.get("name").as_deref() {
-        Some(JsonValue::String(name)) => name.clone(),
-        _ => String::new(),
-    };
+    let name = params.str_field("name").unwrap_or_default().to_owned();
     let arguments = params.get("arguments").map(|v| v.into_owned());
     let (result, ticks, log) = match run_tool(registry, &name, arguments.as_ref()) {
         Ok(ToolRun::Done(done)) => done,
@@ -1344,13 +1173,9 @@ fn call_tool<'h>(
     }
 }
 
-/// how far the `try` of the `tools/call` handler got
-enum ToolRun<'h> {
-    Done((JsonValue, u32, Option<String>)),
-    Await {
-        call: HostCall,
-        then: Continuation<'h>,
-    },
+dto! {
+    /// how far the `try` of the `tools/call` handler got
+    enum ToolRun<'h> { Done((JsonValue, u32, Option<String>)), Await { call: HostCall, then: Continuation<'h>, }, }
 }
 
 /// the body of the `try` of the `tools/call` handler; `Err` is the message

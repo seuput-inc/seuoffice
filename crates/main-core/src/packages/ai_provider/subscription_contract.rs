@@ -13,8 +13,8 @@ use jscompat::{JsonValue, js_regex, to_number, trim};
 
 use super::effort::{ai_effort_of, ai_efforts_of};
 use super::jsval::{
-    Obj, as_record, as_str, is_integer, length16, number, object, prop, slice_to, spread,
-    string_list, text, without,
+    Obj, as_record, as_str, is_integer, length16, number, prop, slice_to, spread, string_list,
+    text, without,
 };
 use super::types::{AI_SUBSCRIPTION_LOGIN_FAILURE_REASONS, AI_SUBSCRIPTION_LOGIN_FAILURE_STEPS};
 
@@ -125,21 +125,13 @@ pub fn subscription_version_at_least(version: &str, minimum: &str) -> bool {
 /// `checkingSubscriptionStatus(provider)`: the status of a provider nothing
 /// is known about yet.
 pub fn checking_subscription_status(provider: &str) -> JsonValue {
-    object(vec![
-        ("provider", text(provider)),
-        ("state", text("checking")),
-        ("meteredAccepted", JsonValue::Bool(false)),
-    ])
+    jobj! { "provider" => text(provider), "state" => "checking", "meteredAccepted" => false }
 }
 
 /// `offSubscriptionStatus(provider)`: the status of a CLI the person turned
 /// off in this app.
 pub fn off_subscription_status(provider: &str) -> JsonValue {
-    object(vec![
-        ("provider", text(provider)),
-        ("state", text("off")),
-        ("meteredAccepted", JsonValue::Bool(false)),
-    ])
+    jobj! { "provider" => text(provider), "state" => "off", "meteredAccepted" => false }
 }
 
 /// `subscriptionStatusErrorText(kind, detail)`: an `error` status starts its
@@ -203,11 +195,9 @@ pub fn subscription_needs_update(status: &JsonValue) -> Option<JsonValue> {
     if subscription_version_at_least(version, minimum) {
         return None;
     }
-    Some(object(vec![
-        ("version", text(version)),
-        ("minimum", text(minimum)),
-        ("command", text(command)),
-    ]))
+    Some(
+        jobj! { "version" => text(version), "minimum" => text(minimum), "command" => text(command) },
+    )
 }
 
 /// `SUBSCRIPTION_PROGRAM_PATH_MAX_LENGTH`: a Windows long path is at most
@@ -251,11 +241,7 @@ const SUBSCRIPTION_LAUNCH_FAILURES: [&str; 4] =
 
 /// `checkingSubscriptionStatuses()`: every provider `checking`
 pub fn checking_subscription_statuses() -> JsonValue {
-    object(vec![
-        ("claude-code", checking_subscription_status("claude-code")),
-        ("chatgpt", checking_subscription_status("chatgpt")),
-        ("codex", checking_subscription_status("codex")),
-    ])
+    jobj! { "claude-code" => checking_subscription_status("claude-code"), "chatgpt" => checking_subscription_status("chatgpt"), "codex" => checking_subscription_status("codex") }
 }
 
 /// `isSubscriptionProviderId(value)`
@@ -384,8 +370,7 @@ pub fn subscription_models_of(value: Option<&JsonValue>) -> Option<Vec<JsonValue
             };
         }
         let mut model = Obj::new();
-        model.set("id", text(id));
-        model.set("label", text(label));
+        jset!(model, "id" => text(id), "label" => text(label));
         if let Some(resolved) = &resolved {
             model.set("resolved", text(resolved.clone()));
         }
@@ -459,11 +444,7 @@ pub fn subscription_status_map_of(result: Option<&JsonValue>) -> JsonValue {
             && status.is_none()
             && provider == "chatgpt"
         {
-            return object(vec![
-                ("provider", text(provider)),
-                ("state", text("signed-out")),
-                ("meteredAccepted", JsonValue::Bool(false)),
-            ]);
+            return jobj! { "provider" => text(provider), "state" => "signed-out", "meteredAccepted" => false };
         }
         let Some(status) = status.filter(|s| as_record(s).is_some()) else {
             return checking_subscription_status(provider);
@@ -473,14 +454,7 @@ pub fn subscription_status_map_of(result: Option<&JsonValue>) -> JsonValue {
             return checking_subscription_status(provider);
         }
         let mut read = spread(Some(status));
-        read.set("provider", text(provider));
-        read.set(
-            "meteredAccepted",
-            JsonValue::Bool(matches!(
-                prop(status, "meteredAccepted"),
-                Some(JsonValue::Bool(true))
-            )),
-        );
+        jset!(read, "provider" => text(provider), "meteredAccepted" => JsonValue::Bool(matches!( prop(status, "meteredAccepted"), Some(JsonValue::Bool(true)) )));
         let read_state = as_str(read.get("state")).unwrap_or("").to_owned();
         let signed_in = read_state == "ready" || read_state == "metered";
         let account = if signed_in {
@@ -510,15 +484,11 @@ pub fn subscription_status_map_of(result: Option<&JsonValue>) -> JsonValue {
                 "programPath",
             ],
         );
-        if let Some(account) = account {
-            read.set("account", text(account));
-        }
+        jset!(read, ?"account" => account);
         if let Some(models) = models {
             read.set("models", JsonValue::Array(models));
         }
-        if let Some(program_path) = program_path {
-            read.set("programPath", text(program_path));
-        }
+        jset!(read, ?"programPath" => program_path);
         // a program turned off in this app has no sign-in to show
         if let Some(signing_in) = as_str(prop(status, "signingIn"))
             && (signing_in == "browser" || signing_in == "window")
@@ -530,18 +500,11 @@ pub fn subscription_status_map_of(result: Option<&JsonValue>) -> JsonValue {
         if read_state == "signed-out"
             && matches!(prop(status, "loginUnfinished"), Some(JsonValue::Bool(true)))
         {
-            read.set("loginUnfinished", JsonValue::Bool(true));
-            if let Some(failure) = subscription_login_failure_of(prop(status, "loginFailure")) {
-                read.set("loginFailure", failure);
-            }
+            jset!(read, "loginUnfinished" => true, ?"loginFailure" => subscription_login_failure_of(prop(status, "loginFailure")));
         }
         JsonValue::Object(read)
     };
-    object(vec![
-        ("claude-code", status_of("claude-code")),
-        ("chatgpt", status_of("chatgpt")),
-        ("codex", status_of("codex")),
-    ])
+    jobj! { "claude-code" => status_of("claude-code"), "chatgpt" => status_of("chatgpt"), "codex" => status_of("codex") }
 }
 
 /// `subscriptionLaunchResultOf(result)`: an IPC answer as a launch result;
@@ -550,29 +513,19 @@ pub fn subscription_status_map_of(result: Option<&JsonValue>) -> JsonValue {
 pub fn subscription_launch_result_of(result: Option<&JsonValue>) -> JsonValue {
     let get = |key: &str| result.and_then(|r| prop(r, key));
     if matches!(get("ok"), Some(JsonValue::Bool(true))) {
-        return object(vec![("ok", JsonValue::Bool(true))]);
+        return jobj! { "ok" => true };
     }
     let reason = as_str(get("reason"))
         .filter(|reason| SUBSCRIPTION_LAUNCH_FAILURES.contains(reason))
         .unwrap_or("failed");
-    let mut entries = vec![("ok", JsonValue::Bool(false)), ("reason", text(reason))];
-    if let Some(url) = as_str(get("installUrl")) {
-        entries.push(("installUrl", text(url)));
-    }
-    object(entries)
+    jobj! { "ok" => false, "reason" => text(reason), ?"installUrl" => as_str(get("installUrl")) }
 }
 
 /// `subscriptionMeteredResultOf(result)`: an IPC answer to "use anyway":
 /// accepted only on a literal `true`, the statuses always a full map.
 pub fn subscription_metered_result_of(result: Option<&JsonValue>) -> JsonValue {
     let get = |key: &str| result.and_then(|r| prop(r, key));
-    object(vec![
-        (
-            "ok",
-            JsonValue::Bool(matches!(get("ok"), Some(JsonValue::Bool(true)))),
-        ),
-        ("statuses", subscription_status_map_of(get("statuses"))),
-    ])
+    jobj! { "ok" => JsonValue::Bool(matches!(get("ok"), Some(JsonValue::Bool(true)))), "statuses" => subscription_status_map_of(get("statuses")) }
 }
 
 /// `subscriptionOffResultOf(result)`: an IPC answer to turning a CLI off or

@@ -1,12 +1,9 @@
 //! `apps/docs/src/main/external-change.ts`.
 
-/// `DiskFileState`: the disk snapshot recorded at the last read or write of a
-/// document path. The numbers are doubles, as the TypeScript holds them.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DiskFileState {
-    pub mtime_ms: f64,
-    pub size: f64,
-    pub hash: String,
+dto! {
+    /// `DiskFileState`: the disk snapshot recorded at the last read or write of a
+    /// document path. The numbers are doubles, as the TypeScript holds them.
+    #[derive(Debug, Clone, PartialEq)] pub struct DiskFileState { pub mtime_ms: f64, pub size: f64, pub hash: String }
 }
 
 /// True when the file on disk no longer matches the recorded state. No record

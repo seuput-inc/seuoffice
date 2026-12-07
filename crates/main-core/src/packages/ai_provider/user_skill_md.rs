@@ -157,11 +157,7 @@ pub struct ParsedSkillMd {
     pub body: String,
 }
 
-struct Line {
-    text: String,
-    indent: usize,
-    blank: bool,
-}
+dto! { struct Line { text: String, indent: usize, blank: bool } }
 
 /// One top-level key with the lines that belong to it
 struct Block {
@@ -175,17 +171,9 @@ struct Block {
     raw: Vec<String>,
 }
 
-struct MapEntry {
-    key: String,
-    inline: String,
-    children: Vec<Line>,
-    raw: Vec<String>,
-}
-
-struct BlockMap {
-    indent: usize,
-    entries: Vec<MapEntry>,
-    lead: Vec<String>,
+dto! {
+    struct MapEntry { key: String, inline: String, children: Vec<Line>, raw: Vec<String> }
+    struct BlockMap { indent: usize, entries: Vec<MapEntry>, lead: Vec<String> }
 }
 
 const KEY_LINE: &str = r#"^([ \t]*)((?!- )(?!-$)[^\s#'"][^:]*?)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$"#;
@@ -843,11 +831,9 @@ fn write_scalar(value: &str, indent: usize) -> Vec<String> {
     out
 }
 
-/// A value of a top-level key set by [`SkillMdInput::fields`]
-#[derive(Debug, Clone, PartialEq)]
-pub enum FieldValue {
-    Text(String),
-    Bool(bool),
+dto! {
+    /// A value of a top-level key set by [`SkillMdInput::fields`]
+    #[derive(Debug, Clone, PartialEq)] pub enum FieldValue { Text(String), Bool(bool), }
 }
 
 fn key_value(key: &str, value: &FieldValue, indent: usize) -> Vec<String> {
@@ -860,13 +846,10 @@ fn key_value(key: &str, value: &FieldValue, indent: usize) -> Vec<String> {
     out
 }
 
-/// `editors` of `SkillMdInput`: undefined keeps what the file has, `null`
-/// takes the key out, a string sets it
-#[derive(Debug, Clone, PartialEq)]
-pub enum EditorsText {
-    Keep,
-    Remove,
-    Set(String),
+dto! {
+    /// `editors` of `SkillMdInput`: undefined keeps what the file has, `null`
+    /// takes the key out, a string sets it
+    #[derive(Debug, Clone, PartialEq)] pub enum EditorsText { Keep, Remove, Set(String), }
 }
 
 /// `SkillMdInput`

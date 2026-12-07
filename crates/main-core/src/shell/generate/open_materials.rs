@@ -23,22 +23,12 @@ use crate::packages::electron_utils::unsaved_files::OpenFilesHolder;
 use crate::shell::app_routing::DocumentTabKind;
 use crate::shell::renderer_disposal::Failure;
 
-/// `OpenDocumentTab` of `apps/shell/src/shared/tabs-api.ts`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenDocumentTab {
-    pub id: String,
-    pub kind: DocumentTabKind,
-    pub title: String,
-    pub file_path: Option<String>,
-    pub active: bool,
-    pub dirty: bool,
-}
-
-/// What the shell hands over with a call: the open files (the shell's
-/// `OpenFilesSource`, read once) and the open tabs (`deps.list()`).
-pub struct OpenSnapshot<'a> {
-    pub files: &'a OpenFilesHolder,
-    pub tabs: &'a [OpenDocumentTab],
+dto! {
+    /// `OpenDocumentTab` of `apps/shell/src/shared/tabs-api.ts`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenDocumentTab { pub id: String, pub kind: DocumentTabKind, pub title: String, pub file_path: Option<String>, pub active: bool, pub dirty: bool }
+    /// What the shell hands over with a call: the open files (the shell's
+    /// `OpenFilesSource`, read once) and the open tabs (`deps.list()`).
+    pub struct OpenSnapshot<'a> { pub files: &'a OpenFilesHolder, pub tabs: &'a [OpenDocumentTab] }
 }
 
 /// the part of an Electron webContents this module needs
@@ -47,23 +37,9 @@ pub trait MaterialContents {
     fn is_destroyed(&self) -> bool;
 }
 
+str_enum!(
 /// What `save_material` answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SaveOutcome {
-    Saved,
-    Shown,
-    Failed,
-}
-
-impl SaveOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SaveOutcome::Saved => "saved",
-            SaveOutcome::Shown => "shown",
-            SaveOutcome::Failed => "failed",
-        }
-    }
-}
+    pub enum SaveOutcome (as_str) { Saved => "saved", Shown => "shown", Failed => "failed" });
 
 /// `OpenMaterialsDeps` without `list` (the snapshot answers it) and without
 /// the save commands (the steps of [`save_material_begin`]); `has_save` is
@@ -94,23 +70,18 @@ pub enum SaveNeed {
     },
 }
 
-/// What the caller answers a [`SaveNeed`] with; a rejection is a [`Failure`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum SaveAnswer {
-    ToPath(Result<(), Failure>),
-    Editor(Result<bool, Failure>),
+dto! {
+    /// What the caller answers a [`SaveNeed`] with; a rejection is a [`Failure`].
+    #[derive(Debug, Clone, PartialEq)] pub enum SaveAnswer { ToPath(Result<(), Failure>), Editor(Result<bool, Failure>), }
 }
 
 /// The continuation of `saveMaterial` while an editor saves.
 #[derive(Debug)]
 pub struct SaveMaterialRun(());
 
-/// One step of `saveMaterial`.
-#[derive(Debug)]
-pub enum SaveMaterialStep {
-    Done(SaveOutcome),
-    Reveal(String),
-    Need(SaveNeed, SaveMaterialRun),
+plain_enum! {
+    /// One step of `saveMaterial`.
+    #[derive(Debug)] pub enum SaveMaterialStep { Done(SaveOutcome), Reveal(String), Need(SaveNeed, SaveMaterialRun), }
 }
 
 /// one spelling per file, resolved and through links (case-folded where the disk is)

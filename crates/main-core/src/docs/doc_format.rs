@@ -4,21 +4,9 @@
 
 use jscompat::{js_regex, text_decoder_decode};
 
+str_enum!(
 /// `DocFormat`: the formats the Word editor opens and saves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocFormat {
-    Docx,
-    Odt,
-}
-
-impl DocFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DocFormat::Docx => "docx",
-            DocFormat::Odt => "odt",
-        }
-    }
-}
+    pub enum DocFormat (as_str) { Docx => "docx", Odt => "odt" });
 
 /// `docFormatOfPath(filePath)`: `.docx` is docx, `.odt` is odt, anything else
 /// is not a Word-editor document.
@@ -114,13 +102,11 @@ pub fn recovery_ext_for(file_path: &str) -> &'static str {
     }
 }
 
-/// What `deps.materialize` answers: the document with its lazily served
-/// pictures inlined, and the hashes it absorbed (a `Set`: each once, in order
-/// of first appearance).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Materialized {
-    pub bytes: Vec<u8>,
-    pub hashes: Vec<String>,
+dto! {
+    /// What `deps.materialize` answers: the document with its lazily served
+    /// pictures inlined, and the hashes it absorbed (a `Set`: each once, in order
+    /// of first appearance).
+    #[derive(Debug, Clone, PartialEq)] pub struct Materialized { pub bytes: Vec<u8>, pub hashes: Vec<String> }
 }
 
 /// The open-password wrapper step of a save.
