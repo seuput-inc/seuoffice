@@ -1,9 +1,7 @@
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
-use shell_contract::ipc::{
-    NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition, NativeClosureReceipt,
-};
+use shell_contract::ipc::{NativeBrowserOwner, NativeBrowserTransition};
 use shell_ipc_d1::sheets::{PreparedTabClose, PreparedTabTransfer, RegisteredTab};
 use shell_ipc_w::tabs::host::{EditorSeedRollback, SpareActor, SpareClosePlan, SpareTransferPlan};
 
@@ -27,54 +25,24 @@ impl SheetsSpareActor {
     }
 }
 
-impl EditorSeedRollback for SheetsSpareActor {
-    fn retire_closed(
-        &self,
-        proof: NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.receipt()
-                .and_then(|receipt| receipt.retire_closed(&proof)),
-        );
-    }
-    fn retire_adopted(
-        &self,
-        proof: NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.receipt()
-                .and_then(|receipt| receipt.retire_adopted(&proof)),
-        );
-    }
-    fn retire_superseded(
-        &self,
-        proof: NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.receipt()
-                .and_then(|receipt| receipt.retire_superseded(&proof)),
-        );
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        let result = match self.receipt.get() {
-            Some(receipt) => receipt.discard().and_then(|removed| {
-                if removed {
-                    Ok(())
-                } else {
-                    Err("The captured Sheets registration cannot be rolled back".into())
-                }
-            }),
-            None => {
-                self.cancelled.set(true);
+super::hooks::impl_editor_seed_rollback!(custom SheetsSpareActor;
+    closed |s, proof| s.receipt().and_then(|receipt| receipt.retire_closed(&proof));
+    adopted |s, proof| s.receipt().and_then(|receipt| receipt.retire_adopted(&proof));
+    superseded |s, proof| s.receipt().and_then(|receipt| receipt.retire_superseded(&proof));
+    rollback |s| match s.receipt.get() {
+        Some(receipt) => receipt.discard().and_then(|removed| {
+            if removed {
                 Ok(())
+            } else {
+                Err("The captured Sheets registration cannot be rolled back".into())
             }
-        };
-        done(result);
-    }
-}
+        }),
+        None => {
+            s.cancelled.set(true);
+            Ok(())
+        }
+    };
+);
 
 struct ClosePlan<'a>(Option<PreparedTabClose<'a>>);
 impl SpareClosePlan for ClosePlan<'_> {

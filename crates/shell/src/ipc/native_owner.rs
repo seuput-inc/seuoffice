@@ -96,13 +96,8 @@ ui_admit_fns! {
         => operation.with_active(|| action);
     pub(crate) fn run_native_invocation_created_ui(target: &shell_contract::ipc::NativeInvocationTarget; action)
         => target.with_active(|| action);
-    pub(crate) fn run_accepted_native_invocation_ui_many(document: &shell_contract::ipc::NativeInvocationDocument, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken; action)
-        => with_native_invocation_many_effect(document.target(), owner, participants, cancel, pending, || action);
     pub(crate) fn run_accepted_native_operation_ui_many(operation: &shell_contract::ipc::NativeInvocationOperation, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken; action)
         => effects::with_startup_operation_effect(operation, owner, participants, cancel, pending, || action);
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_accepted_startup_recovery_ui_many(startup: &shell_contract::ipc::NativeInvocationOperation, shell: &NativeRequestOwner, child: &shell_contract::ipc::NativeInvocationDocument, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken; action)
-        => effects::with_startup_recovery_effect(startup, shell, child, owner, participants, cancel, pending, || action);
     pub(crate) fn run_recovery_seeded_ui(receipt: &shell_contract::ipc::RecoverySeedReceipt; action)
         => effects::with_recovery_seeded_effect(receipt, || action);
     pub(crate) fn run_accepted_created_ui(source: &NativeRequestOwner, created: &RendererGeneration, cancel: &CancelToken, pending: &CancelToken; action)

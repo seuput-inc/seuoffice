@@ -34,33 +34,10 @@ struct Pending {
     _losses: Vec<CancelSubscription>,
 }
 thread_local! { static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new()); }
-thread_local! { static FAILED: RefCell<HashMap<u64, Done>> = RefCell::new(HashMap::new()); }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn fail_prepared(prepared: PreparedEditorView, error: TabError, done: Done) {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    FAILED.with(|entries| {
-        entries.borrow_mut().insert(id, done);
-    });
-    let proof = prepared.proof.clone();
-    let cx = prepared.cx.clone();
-    let core = prepared.core.clone();
-    let view = prepared.view;
-    let created = prepared.generation.clone();
-    drop(prepared);
-    let cleanup = accepted::cleanup_proof(cx, view, created, proof);
-    let retry = cleanup.clone();
-    cleanup(Box::new(move |result| {
-        core.post(Box::new(move || {
-            let cleanup = match result {
-                Ok(receipt) => ViewCreationCleanupState::Acknowledged(receipt),
-                Err(_) => ViewCreationCleanupState::Pending(retry),
-            };
-            if let Some(done) = FAILED.with(|entries| entries.borrow_mut().remove(&id)) {
-                done(Err(ViewCreationFailure { error, cleanup }));
-            }
-        }))
-    }));
+    super::hooks::fail_prepared_view(prepared, error, Box::new(move |failure| done(Err(failure))));
 }
 
 pub(super) fn start(
