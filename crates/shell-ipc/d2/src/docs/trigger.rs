@@ -8,45 +8,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision;
-use main_core::packages::electron_utils::recovery_store::{
-    RecoveryFileIdentity, RecoveryIdentity, RecoveryUntitledIdentity,
-};
 use serde_json::Value;
-use shell_contract::editors::{DocumentEditors, SaveMode, Then};
+use shell_contract::editors::{DocumentEditors, Then};
 use shell_contract::runtime::Services;
-use shell_contract::{IpcValue, Provided, ViewId, WindowId};
+use shell_contract::{IpcValue, Provided, ViewId};
 
 use super::editors::DocsEditors;
+use crate::fake_support::trigger::{
+    parent_window, parse_recovery_identity, recovery_identity_ipc, reply_ipc, save_mode,
+    text_arg as text,
+};
 use crate::kit::{self, IntoIpc};
-
-fn text(args: &Value, i: usize) -> String {
-    args[i].as_str().unwrap_or_default().to_owned()
-}
-
-/// A recovery identity as the TypeScript writes it: `{kind, filePath}` or
-/// `{kind, untitledId, ext}`
-fn identity(v: &Value) -> RecoveryIdentity {
-    let kind = v["kind"].as_str().unwrap_or("docs").to_owned();
-    match v["filePath"].as_str() {
-        Some(path) => RecoveryIdentity::File(RecoveryFileIdentity {
-            kind,
-            file_path: path.to_owned(),
-        }),
-        None => RecoveryIdentity::Untitled(RecoveryUntitledIdentity {
-            kind,
-            untitled_id: v["untitledId"].as_str().unwrap_or_default().to_owned(),
-            ext: v["ext"].as_str().unwrap_or(".docx").to_owned(),
-        }),
-    }
-}
-
-fn untitled_json(u: RecoveryUntitledIdentity) -> IpcValue {
-    super::Obj::new()
-        .set("kind", u.kind)
-        .set("untitledId", u.untitled_id)
-        .set("ext", u.ext)
-        .done()
-}
 
 /// Runs the shell call `what` for `view`; false when `what` is not one
 pub(crate) fn probe_trigger(
@@ -62,28 +34,10 @@ pub(crate) fn probe_trigger(
     };
     match what {
         // the tab menu's save: `contents.send('menu:command', 'save' | 'save-as')`
-        "request-save" => {
-            let mode = if args[0] == "saveAs" {
-                SaveMode::SaveAs
-            } else {
-                SaveMode::Save
-            };
-            editor.request_save(
-                view,
-                mode,
-                Box::new(move |r| then(r.map(IntoIpc::into_ipc))),
-            );
-        }
+        "request-save" => editor.request_save(view, save_mode(args, 0), reply_ipc(then)),
         // requestDocsClose(contents, parent)
-        "request-close" => {
-            let parent = args[0].as_u64().map(|w| WindowId(w as u32));
-            editor.request_close(
-                view,
-                parent,
-                Box::new(move |r| then(r.map(IntoIpc::into_ipc))),
-            );
-        }
-        "read-text" => editor.read_text(view, Box::new(move |r| then(r.map(IntoIpc::into_ipc)))),
+        "request-close" => editor.request_close(view, parent_window(args, 0), reply_ipc(then)),
+        "read-text" => editor.read_text(view, reply_ipc(then)),
         "save-to-path" => editor.save_to_path(
             view,
             PathBuf::from(text(args, 0)),
@@ -137,9 +91,11 @@ pub(crate) fn probe_trigger(
             then(Ok(IpcValue::Undefined))
         }
         // docsRecoveryIdentity(webContentsId)
-        "recovery-identity" => then(Ok(editor
-            .recovery_identity(view)
-            .map_or(IpcValue::Null, untitled_json))),
+        "recovery-identity" => then(Ok(recovery_identity_ipc(
+            editor.recovery_identity(view).map(
+                main_core::packages::electron_utils::recovery_store::RecoveryIdentity::Untitled,
+            ),
+        ))),
         // docsRecoveryEditor.writeCopiesNow()
         "write-copies-now" => editor.write_copies_now(Box::new(move |result| {
             then(
@@ -185,7 +141,7 @@ pub(crate) fn probe_trigger(
             let r = &args[0];
             editor.open_untitled_copy(
                 view,
-                identity(&r["copy"]),
+                parse_recovery_identity(&r["copy"], "docs", ".docx"),
                 r["title"].as_str().unwrap_or_default().into(),
                 r["saveAsDefaultPath"].as_str().map(str::to_owned),
             );

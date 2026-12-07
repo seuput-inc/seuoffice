@@ -47,139 +47,7 @@ fn with_recovery<R>(
     action(&store)
 }
 
-#[derive(Clone)]
-enum RenameAuthority {
-    Owned(NativeRequestOwner),
-    Native(
-        shell_contract::ipc::NativeSaveRevisionSnapshot,
-        std::path::PathBuf,
-    ),
-    Recovery {
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
-        receiver: NativeRequestOwner,
-    },
-}
-
-#[derive(Clone)]
-struct RenameScope {
-    authority: RenameAuthority,
-    destinations: Vec<NativeRequestOwner>,
-    cancel: CancelToken,
-    pending: CancelToken,
-    additional: Vec<CancelToken>,
-    effects: OwnedEffectsHost,
-}
-
-impl RenameScope {
-    fn effect<T>(&self, action: impl FnOnce() -> Result<T, IpcError>) -> Result<T, IpcError> {
-        let mut action = Some(action);
-        let mut output = None;
-        let mut failure = None;
-        let mut effect = || {
-            if let RenameAuthority::Native(snapshot, expected) = &self.authority
-                && snapshot.selection().path() != expected
-            {
-                return Err("The native save destination changed".into());
-            }
-            let run = action
-                .take()
-                .ok_or_else(|| "The rename effect was already consumed".to_owned())?;
-            match run() {
-                Ok(value) => {
-                    output = Some(value);
-                    Ok(())
-                }
-                Err(error) => {
-                    let message = error.message.clone();
-                    failure = Some(error);
-                    Err(message)
-                }
-            }
-        };
-        let admitted = match &self.authority {
-            RenameAuthority::Owned(origin) => self.effects.with_owned_effect_many_extra(
-                origin,
-                &self.destinations,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                &mut effect,
-            ),
-            RenameAuthority::Native(snapshot, _) => {
-                self.effects.with_native_save_revision_snapshot_effect(
-                    snapshot,
-                    &self.destinations,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    &mut effect,
-                )
-            }
-            RenameAuthority::Recovery { receipt, receiver } => {
-                self.effects.with_recovery_open_effect_many(
-                    receipt,
-                    receiver,
-                    &self.destinations,
-                    &self.cancel,
-                    &self.pending,
-                    &mut effect,
-                )
-            }
-        };
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        admitted.map_err(thrown)?;
-        output.ok_or_else(|| thrown("The native rename effect did not run"))
-    }
-
-    fn check(&self) -> Result<(), IpcError> {
-        self.effect(|| Ok(()))
-    }
-
-    fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), IpcError> {
-        match &self.authority {
-            RenameAuthority::Owned(origin) => self.effects.emit_owned_many_extra(
-                origin,
-                &self.destinations,
-                0,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                channel,
-                args,
-            ),
-            RenameAuthority::Native(snapshot, expected)
-                if snapshot.selection().path() == expected =>
-            {
-                self.effects.emit_native_save_revision_snapshot(
-                    snapshot,
-                    &self.destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    channel,
-                    args,
-                )
-            }
-            RenameAuthority::Native(_, _) => Err("The native save destination changed".into()),
-            RenameAuthority::Recovery { receipt, receiver } => {
-                self.effects.emit_recovery_open_many(
-                    receipt,
-                    receiver,
-                    &self.destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    channel,
-                    args,
-                )
-            }
-        }
-        .map_err(thrown)
-    }
-}
+use crate::owned_rename::{RenameAuthority, RenameScope};
 
 pub(super) struct PendingSave {
     scope: OwnedSave,
@@ -265,38 +133,13 @@ impl DiagramViews {
         scope: &OwnedSave,
         owns_pending: bool,
     ) -> Vec<CancelSubscription> {
-        let mut losses = vec![scope.cancel.clone(), scope.document.loss_token()];
-        if let Some(loss) = scope.authority.loss_token() {
-            losses.push(loss);
-        }
-        for owner in scope.participants(&[]) {
-            if let Some(loss) = owner.loss_token() {
-                losses.push(loss);
-            }
-        }
         let instance = self.0.id;
-        losses
-            .into_iter()
-            .map(|loss| {
-                let pending = scope.pending.clone();
-                let core = self.0.services.core.clone();
-                let id = id.to_owned();
-                loss.on_cancel(move || {
-                    if owns_pending {
-                        pending.cancel();
-                    }
-                    core.post(Box::new(move || {
-                        if let Some(views) = super::lookup(instance) {
-                            views.finish_owned_save(
-                                view,
-                                &id,
-                                Err(thrown("The save owner was released")),
-                            );
-                        }
-                    }));
-                })
-            })
-            .collect()
+        let id = id.to_owned();
+        scope.watch_losses(&self.0.services, owns_pending, move || {
+            if let Some(views) = super::lookup(instance) {
+                views.finish_owned_save(view, &id, Err(thrown("The save owner was released")));
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -311,32 +154,14 @@ impl DiagramViews {
         then: Then<bool>,
     ) {
         let prepared = (|| {
-            use shell_contract::ipc::{
-                NativeEditorCommand, NativeInvocationSelection, NativeSaveSelection,
-            };
-            match (binding.operation().selection(), &path) {
-                (
-                    NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                        surface: shell_contract::Surface::Diagram,
-                        view: selected_view,
-                        selection: NativeSaveSelection::Mode(selected_mode),
-                    }),
-                    None,
-                ) if *selected_view == view && *selected_mode == mode => {}
-                (
-                    NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                        surface: shell_contract::Surface::Diagram,
-                        view: selected_view,
-                        selection: NativeSaveSelection::ExactPath(selected),
-                    }),
-                    Some(path),
-                ) if *selected_view == view && selected == path => {}
-                _ => {
-                    return Err(thrown(
-                        "The native save selection does not match the diagram",
-                    ));
-                }
-            }
+            OwnedSave::check_native_save_selection(
+                &binding,
+                shell_contract::Surface::Diagram,
+                view,
+                mode,
+                path.as_deref(),
+                "The native save selection does not match the diagram",
+            )?;
             if binding.owner().view != view {
                 return Err(thrown("The native save belongs to another view"));
             }
@@ -445,53 +270,25 @@ impl DiagramViews {
             return then(scope.effect(|| Ok(true)));
         }
         let id = self.0.shell.save_token();
-        let native_destination = match (&scope.authority, target.as_ref()) {
-            (SaveAuthority::Native(binding), Some(path)) => {
-                let cap = scope.effect(|| {
-                    use shell_contract::ipc::{
-                        NativeEditorCommand, NativeInvocationSelection, NativeSaveDestination,
-                        NativeSaveSelection,
-                    };
-                    match binding.operation().selection() {
-                        NativeInvocationSelection::NativeCommand(
-                            NativeEditorCommand::SaveDocument {
-                                selection: NativeSaveSelection::ExactPath(_),
-                                ..
-                            },
-                        ) => NativeSaveDestination::from_exact_selection(binding.clone())
-                            .map_err(thrown),
-                        NativeInvocationSelection::NativeCommand(
-                            NativeEditorCommand::SaveDocument {
-                                selection: NativeSaveSelection::Mode(SaveMode::Save),
-                                ..
-                            },
-                        ) => {
-                            if !self.with_state(|state| {
-                                state
-                                    .views
-                                    .get(&view)
-                                    .and_then(|entry| entry.save_path.as_deref())
-                                    .is_some_and(|current| current == path)
-                            }) {
-                                return Err(thrown("The diagram save path was replaced"));
-                            }
-                            NativeSaveDestination::from_current_document(
-                                binding.clone(),
-                                PathBuf::from(path),
-                            )
-                            .map_err(thrown)
-                        }
-                        _ => Err(thrown(
-                            "The native diagram save has no selected destination",
-                        )),
-                    }
-                });
-                match cap {
-                    Ok(cap) => Some(cap),
-                    Err(error) => return then(Err(error)),
-                }
-            }
-            _ => None,
+        let native_destination = match target.as_deref() {
+            Some(path) => match scope.select_native_destination(
+                path,
+                || {
+                    self.with_state(|state| {
+                        state
+                            .views
+                            .get(&view)
+                            .and_then(|entry| entry.save_path.as_deref())
+                            .is_some_and(|current| current == path)
+                    })
+                },
+                "The diagram save path was replaced",
+                "The native diagram save has no selected destination",
+            ) {
+                Ok(cap) => cap,
+                Err(error) => return then(Err(error)),
+            },
+            None => None,
         };
         if let Some(destination) = &native_destination
             && let Err(error) = scope.retain_native_selection(destination)
@@ -1527,95 +1324,7 @@ impl DiagramViews {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn rename_owned_diagram(
-        &self,
-        view: ViewId,
-        old_path: &std::path::Path,
-        new_path: &std::path::Path,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        self.rename_diagram(
-            view,
-            old_path,
-            new_path,
-            RenameAuthority::Owned(origin.clone()),
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn rename_native_diagram(
-        &self,
-        view: ViewId,
-        old_path: &std::path::Path,
-        new_path: &std::path::Path,
-        snapshot: &shell_contract::ipc::NativeSaveRevisionSnapshot,
-        expected_path: &std::path::Path,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        self.rename_diagram(
-            view,
-            old_path,
-            new_path,
-            RenameAuthority::Native(snapshot.clone(), expected_path.to_path_buf()),
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn rename_recovery_diagram(
-        &self,
-        view: ViewId,
-        old_path: &std::path::Path,
-        new_path: &std::path::Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        self.rename_diagram(
-            view,
-            old_path,
-            new_path,
-            RenameAuthority::Recovery {
-                receipt: receipt.clone(),
-                receiver: receiver.clone(),
-            },
-            destination,
-            participants,
-            cancel,
-            pending,
-            &[],
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn rename_diagram(
+    pub(super) fn rename_diagram(
         &self,
         view: ViewId,
         old_path: &std::path::Path,
@@ -1629,12 +1338,7 @@ impl DiagramViews {
         then: Then<()>,
     ) {
         let prepared = (|| -> Result<_, IpcError> {
-            let old = old_path
-                .to_str()
-                .ok_or_else(|| thrown("The old path is not valid Unicode"))?;
-            let new = new_path
-                .to_str()
-                .ok_or_else(|| thrown("The new path is not valid Unicode"))?;
+            let (old, new) = crate::owned_rename::utf8_pair(old_path, new_path)?;
             if destination.view != view {
                 return Err(thrown("The rename belongs to another view"));
             }
@@ -1648,23 +1352,15 @@ impl DiagramViews {
             {
                 return Err(thrown("The diagram document was replaced"));
             }
-            let effects = self
-                .0
-                .services
-                .hosts
-                .need::<OwnedEffectsHost>(Batch::D1)
-                .map_err(|_| thrown("Native save effects are unavailable"))?;
-            let mut destinations = Vec::with_capacity(participants.len() + 1);
-            destinations.push(destination.clone());
-            destinations.extend_from_slice(participants);
-            let scope = RenameScope {
+            let scope = RenameScope::new(
+                &self.0.services,
                 authority,
-                destinations,
-                cancel: cancel.clone(),
-                pending: pending.clone(),
-                additional: additional.to_vec(),
-                effects,
-            };
+                destination.clone(),
+                participants,
+                cancel,
+                pending,
+                additional,
+            )?;
             scope.effect(|| {
                 self.with_state(|state| {
                     let entry = state

@@ -15,6 +15,7 @@
 //! - `strings`: `tm(key)`; `fail`: names of `create*View` calls that throw
 //! - `defaultSaveDir`, `blankXlsx`, `blankPdf` (hex), `refuse` (diagram path to reason)
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,39 +23,54 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use main_core::shell::detached_windows::WindowOptions;
 use main_core::shell::split_layout::Rect;
 use main_core::shell::tab_manager::{
-    DiagramIdentity, HwpUntitledCopy, Opener, SplitViewState, TabError, TabKind, TabResult,
-    UnloadedTabOpenContext, ViewSpec,
+    DiagramIdentity, EditorSeed, HwpUntitledCopy, Opener, SplitViewState, TabError, TabKind,
+    TabResult, UnloadedTabOpenContext, ViewSpec,
 };
 use serde_json::{Map, Value, json};
-use shell_contract::Hosts;
-use shell_contract::editors::{DocumentEditors, SaveMode, Then};
+use shell_contract::editors::{DocumentEditors, SaveMode, SavedDocumentLoadOutcome, Then};
 use shell_contract::error::IpcError;
+use shell_contract::hosts::OwnedEffectsHost;
+use shell_contract::hosts::synthetic::{self, SyntheticOwnedEffects};
 use shell_contract::ids::{ViewId, WindowId};
-use shell_contract::provided::Provided;
-use shell_contract::runtime::Services;
-
-use super::host::{
-    DocAction, HostEvent, HostEvents, MenuEntry, MenuEntryKind, ShellWindow, TabHooks, TabsChanged,
-    TimerKey, ViewCreationCleanup, ViewCreationCleanupState, ViewCreationFailure,
-    ViewCreationReady, ViewCreationResult, ViewListen, WindowEvent, WindowState, WindowsHost,
-    WindowsHostRef,
+use shell_contract::ipc::{
+    NativeBrowserClosePermit, NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition,
+    NativeClosureReceipt, NativeClosureReservation, NativeEditorCommand,
+    NativeExistingDocumentBinding, NativeInvocationDocument, NativeInvocationOperation,
+    NativeInvocationSelection, NativeRequestOwner, NativeSaveDestination,
+    NativeSaveRevisionAuthority, NativeSaveRevisionReceipt, NativeSavedDocument, NativeSavedInput,
+    NativeSavedPath, NativeSavedTarget, PdfDocumentGatePlan, RecoverySeedReceipt,
+    SavedPublication as ContractSavedPublication, Sender,
 };
+use shell_contract::provided::Provided;
+use shell_contract::runtime::{
+    CancelToken, CancelTokenGatePlan, RendererGeneration, RendererGenerationGatePlan, Services,
+    Thread,
+};
+use shell_contract::{Hosts, Surface};
+
+use super::activation::{
+    PreparedTabActivationPublication, PreparedTabUiStep, SplitMemoryRevision,
+    TabActivationAuthority, TabUiDone, TabUiStepDone, TabUiStepOutcome,
+};
+use super::host::{
+    DocAction, EditorInitializer, EditorSeedRollback, EditorSeedRollbackStore,
+    GeneratedManagerAdoption, GeneratedManagerRegistration, GeneratedPrecloseBarrier,
+    GeneratedPrecloseInstaller, GeneratedRetryChoice, GeneratedViewCommit, HostEvent, HostEvents,
+    MenuEntry, MenuEntryKind, NativeBrowserBinding, NativeBrowserCloseProducer,
+    NativeBrowserRegistration, PreparedGeneratedView, PreparedSavedView, RetainedSpareBinding,
+    SavedManagerAdoption, SavedManagerRegistration, SavedViewLoaded, ShellWindow, SpareActor,
+    SpareActorSlot, SpareSeedPlan, TabHooks, TabsChanged, TimerKey, ViewCreationCleanup,
+    ViewCreationCleanupState, ViewCreationFailure, ViewCreationReady, ViewCreationResult,
+    ViewListen, WindowEvent, WindowState, WindowsHost, WindowsHostRef,
+};
+use super::window_snapshot::WindowReservation;
 
 /// The call log of the case, the one `ipc-probe` puts in `Hosts`
 pub type ProbeLog = Arc<Mutex<Vec<Value>>>;
-pub type ProbeViewRegistrar = Arc<
-    dyn Fn(
-            shell_contract::ipc::Sender,
-            shell_contract::runtime::RendererGeneration,
-        ) -> Result<(), String>
-        + Send
-        + Sync,
->;
+pub type ProbeViewRegistrar =
+    Arc<dyn Fn(Sender, RendererGeneration) -> Result<(), String> + Send + Sync>;
 
-type ProbeShellEvent = (
-    shell_contract::ipc::Sender,
-    shell_contract::runtime::RendererGeneration,
-);
+type ProbeShellEvent = (Sender, RendererGeneration);
 type ProbeShellCallback = Box<dyn FnOnce(Option<ProbeShellEvent>) + Send>;
 
 #[derive(Default)]
@@ -77,20 +93,14 @@ impl ProbeShellRegistration {
         Ok(())
     }
 
-    pub fn registered(
-        &self,
-        sender: shell_contract::ipc::Sender,
-        generation: shell_contract::runtime::RendererGeneration,
-    ) {
+    pub fn registered(&self, sender: Sender, generation: RendererGeneration) {
         let callback = {
             let mut pending = self
                 .pending
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if !pending.as_ref().is_some_and(|(view, window, _)| {
-                sender.view == *view
-                    && sender.window == *window
-                    && sender.surface == shell_contract::Surface::Shell
+                sender.view == *view && sender.window == *window && sender.surface == Surface::Shell
             }) {
                 return;
             }
@@ -125,21 +135,21 @@ struct ViewState {
 }
 
 struct FixtureClosure {
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    created: shell_contract::runtime::RendererGeneration,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
+    created: RendererGeneration,
     state: Mutex<FixtureClosureState>,
 }
 
 struct FixtureClosureState {
     issuer: Option<shell_contract::ipc::NativeClosureIssuer>,
-    receipt: Option<shell_contract::ipc::NativeClosureReceipt>,
-    retry_permit: Option<shell_contract::ipc::NativeBrowserClosePermit>,
-    watchers: Vec<Box<dyn FnOnce(shell_contract::ipc::NativeClosureReceipt) + Send>>,
+    receipt: Option<NativeClosureReceipt>,
+    retry_permit: Option<NativeBrowserClosePermit>,
+    watchers: Vec<Box<dyn FnOnce(NativeClosureReceipt) + Send>>,
 }
 
 impl FixtureClosure {
-    fn new(view: ViewId, created: shell_contract::runtime::RendererGeneration) -> Self {
+    fn new(view: ViewId, created: RendererGeneration) -> Self {
         let (issuer, reservation, owner) =
             shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, created.clone());
         Self {
@@ -155,7 +165,7 @@ impl FixtureClosure {
         }
     }
 
-    fn close(&self) -> shell_contract::ipc::NativeClosureReceipt {
+    fn close(&self) -> NativeClosureReceipt {
         let (receipt, watchers) = {
             let mut state = self.state.lock().unwrap();
             if let Some(receipt) = &state.receipt {
@@ -176,10 +186,7 @@ impl FixtureClosure {
         receipt
     }
 
-    fn subscribe(
-        &self,
-        watcher: Box<dyn FnOnce(shell_contract::ipc::NativeClosureReceipt) + Send>,
-    ) {
+    fn subscribe(&self, watcher: Box<dyn FnOnce(NativeClosureReceipt) + Send>) {
         let mut state = self.state.lock().unwrap();
         if let Some(receipt) = state.receipt.clone() {
             drop(state);
@@ -200,7 +207,7 @@ struct FixturePreclose {
 
 #[derive(Default)]
 struct FixturePrecloseState {
-    barrier: Option<super::host::GeneratedPrecloseBarrier>,
+    barrier: Option<GeneratedPrecloseBarrier>,
     failure: Option<super::host::GeneratedPrecloseFailure>,
     pending: bool,
     running: bool,
@@ -212,7 +219,7 @@ impl FixturePreclose {
     fn install(
         self: &Arc<Self>,
         close: ViewCreationCleanup,
-        barrier: super::host::GeneratedPrecloseBarrier,
+        barrier: GeneratedPrecloseBarrier,
         failure: super::host::GeneratedPrecloseFailure,
     ) -> Result<super::host::GeneratedPrecloseRetry, String> {
         let mut state = self.state.lock().unwrap();
@@ -243,41 +250,33 @@ impl FixturePreclose {
             state.running = true;
             state.barrier.clone()
         };
+        let gate = self.clone();
+        let finish = move |result: Result<shell_contract::ipc::NativeBrowserRetirement, String>,
+                           mark_done: bool| {
+            let (waiters, failure) = {
+                let mut state = gate.state.lock().unwrap();
+                state.running = false;
+                if mark_done && result.is_ok() {
+                    state.completed = true;
+                    state.pending = false;
+                    state.barrier = None;
+                }
+                (std::mem::take(&mut state.waiters), state.failure.clone())
+            };
+            if let Err(error) = &result
+                && let Some(failure) = failure
+            {
+                failure(error.clone());
+            }
+            for waiter in waiters {
+                waiter(result.clone());
+            }
+        };
         let complete = move |result: Result<(), String>| {
             if let Err(error) = result {
-                let (waiters, failure) = {
-                    let mut state = self.state.lock().unwrap();
-                    state.running = false;
-                    (std::mem::take(&mut state.waiters), state.failure.clone())
-                };
-                if let Some(failure) = failure {
-                    failure(error.clone());
-                }
-                for waiter in waiters {
-                    waiter(Err(error.clone()));
-                }
-                return;
+                return finish(Err(error), false);
             }
-            close(Box::new(move |result| {
-                let (waiters, failure) = {
-                    let mut state = self.state.lock().unwrap();
-                    state.running = false;
-                    if result.is_ok() {
-                        state.completed = true;
-                        state.pending = false;
-                        state.barrier = None;
-                    }
-                    (std::mem::take(&mut state.waiters), state.failure.clone())
-                };
-                if let Err(error) = &result
-                    && let Some(failure) = failure
-                {
-                    failure(error.clone());
-                }
-                for waiter in waiters {
-                    waiter(result.clone());
-                }
-            }));
+            close(Box::new(move |result| finish(result, true)));
         };
         match barrier {
             Some(barrier) => barrier(Box::new(complete)),
@@ -341,7 +340,7 @@ impl super::window_snapshot::NativeWindowProof for FixtureWindowProof {
         let result = captured
             .ok_or("Synthetic window revision is invalid".to_owned())
             .map(|(revision, destroyed, title)| {
-                let reservation = super::window_snapshot::WindowReservation::new(self.window, self);
+                let reservation = WindowReservation::new(self.window, self);
                 super::window_snapshot::WindowObservation::new(
                     reservation,
                     revision,
@@ -399,21 +398,21 @@ struct World {
     muted: bool,
     events: Option<Arc<dyn HostEvents>>,
     registrar: Option<ProbeViewRegistrar>,
-    owners: Option<shell_contract::hosts::OwnedEffectsHost>,
-    cleanup_lifetime: shell_contract::runtime::CancelToken,
+    owners: Option<OwnedEffectsHost>,
+    cleanup_lifetime: CancelToken,
     startup_issuer: Option<Arc<shell_contract::ipc::NativeInvocationIssuer>>,
-    startup_generation: Option<shell_contract::runtime::RendererGeneration>,
+    startup_generation: Option<RendererGeneration>,
     startup_error: Option<String>,
     next_view: u32,
     next_window: u32,
     next_uuid: u32,
     views: HashMap<u32, ViewState>,
     kinds: HashMap<u32, TabKind>,
-    saved_barriers: HashMap<ViewId, (shell_contract::ipc::NativeSavedTarget, Arc<()>)>,
+    saved_barriers: HashMap<ViewId, (NativeSavedTarget, Arc<()>)>,
     closures: HashMap<ViewId, Arc<FixtureClosure>>,
-    generated: HashMap<ViewId, main_core::shell::tab_manager::EditorSeed>,
+    generated: HashMap<ViewId, EditorSeed>,
     generated_tokens: HashMap<ViewId, Arc<()>>,
-    generated_epochs: HashMap<ViewId, shell_contract::runtime::RendererGeneration>,
+    generated_epochs: HashMap<ViewId, RendererGeneration>,
     generated_epoch_tokens: HashMap<ViewId, Arc<()>>,
     generated_placements:
         HashMap<ViewId, Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
@@ -505,7 +504,7 @@ impl World {
             events: None,
             registrar: None,
             owners: None,
-            cleanup_lifetime: shell_contract::runtime::CancelToken::default(),
+            cleanup_lifetime: CancelToken::default(),
             startup_issuer: None,
             startup_generation: None,
             startup_error: None,
@@ -570,6 +569,11 @@ impl World {
     fn string(&self, key: &str) -> String {
         self.case["strings"][key].as_str().unwrap_or(key).to_owned()
     }
+    fn fails(&self, name: &str) -> bool {
+        self.case["fail"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name)))
+    }
 }
 
 /// The world, behind the traits
@@ -580,13 +584,28 @@ impl Fake {
     fn w(&self) -> MutexGuard<'_, World> {
         self.0.lock().unwrap()
     }
+    fn log_win(&self, window: WindowId, op: &str) {
+        self.w().log(vec![json!("win"), json!(window.0), json!(op)]);
+    }
+    fn make_help_view(&self) -> ViewId {
+        let mut w = self.w();
+        let view = w.make_view();
+        w.log(vec![
+            json!("newWebContentsView"),
+            json!(view.0),
+            json!({
+                "contextIsolation": true,
+                "nodeIntegration": false,
+                "sandbox": true,
+                "backgroundThrottling": false
+            }),
+        ]);
+        w.log(vec![json!("setWindowOpenHandler"), json!(view.0)]);
+        view
+    }
 }
 
-fn fixture_reserve(
-    fake: &Fake,
-    view: ViewId,
-    created: shell_contract::runtime::RendererGeneration,
-) -> Arc<FixtureClosure> {
+fn fixture_reserve(fake: &Fake, view: ViewId, created: RendererGeneration) -> Arc<FixtureClosure> {
     let closure = Arc::new(FixtureClosure::new(view, created));
     fake.w().closures.insert(view, closure.clone());
     closure
@@ -597,12 +616,7 @@ fn fixture_close_state(fake: &Fake, view: ViewId) -> Arc<FixtureClosure> {
     world
         .closures
         .entry(view)
-        .or_insert_with(|| {
-            Arc::new(FixtureClosure::new(
-                view,
-                shell_contract::runtime::RendererGeneration::new(),
-            ))
-        })
+        .or_insert_with(|| Arc::new(FixtureClosure::new(view, RendererGeneration::new())))
         .clone()
 }
 
@@ -612,22 +626,16 @@ struct FixtureCloseProducer {
     closure: Arc<FixtureClosure>,
 }
 
-impl super::host::NativeBrowserCloseProducer for FixtureCloseProducer {
-    fn watch(
-        &self,
-        done: Box<dyn FnOnce(shell_contract::ipc::NativeClosureReceipt) + Send>,
-    ) -> Result<(), String> {
+impl NativeBrowserCloseProducer for FixtureCloseProducer {
+    fn watch(&self, done: Box<dyn FnOnce(NativeClosureReceipt) + Send>) -> Result<(), String> {
         self.closure.subscribe(done);
         Ok(())
     }
 
     fn dispatch_close(
         &self,
-        mut permit: shell_contract::ipc::NativeBrowserClosePermit,
-    ) -> Result<
-        shell_contract::ipc::NativeBrowserClosePermit,
-        (String, shell_contract::ipc::NativeBrowserClosePermit),
-    > {
+        mut permit: NativeBrowserClosePermit,
+    ) -> Result<NativeBrowserClosePermit, (String, NativeBrowserClosePermit)> {
         if !permit
             .reservation()
             .same_reservation(&self.closure.reservation)
@@ -669,10 +677,23 @@ fn fixture_cleanup(fake: &Fake, view: ViewId) -> ViewCreationCleanup {
     fixture_cleanup_for(fake, view, closure.owner.clone())
 }
 
+fn fixture_revoking_cleanup(
+    fake: &Fake,
+    view: ViewId,
+    created: &RendererGeneration,
+) -> ViewCreationCleanup {
+    let close = fixture_cleanup(fake, view);
+    let generation = created.clone();
+    Arc::new(move |done| {
+        generation.revoke();
+        close(done);
+    })
+}
+
 fn fixture_cleanup_for(
     fake: &Fake,
     view: ViewId,
-    owner: shell_contract::ipc::NativeBrowserOwner,
+    owner: NativeBrowserOwner,
 ) -> ViewCreationCleanup {
     let closure = fixture_close_state(fake, view);
     let producer = Arc::new(FixtureCloseProducer {
@@ -698,26 +719,22 @@ fn fixture_cleanup_for(
             }
             Ok(NativeBrowserCloseClaim::Won { permit, .. }) => {
                 let result = Arc::new(Mutex::new(Some(done)));
+                let fail = |error: String, permit| {
+                    closure.state.lock().unwrap().retry_permit = Some(permit);
+                    if let Some(done) = result.lock().unwrap().take() {
+                        done(Err(error));
+                    }
+                };
                 let callback = result.clone();
                 if let Err(error) = producer.watch(Box::new(move |receipt| {
-                    let done = callback.lock().unwrap().take();
-                    if let Some(done) = done {
+                    if let Some(done) = callback.lock().unwrap().take() {
                         done(Ok(NativeBrowserRetirement::Closed(receipt)));
                     }
                 })) {
-                    closure.state.lock().unwrap().retry_permit = Some(permit);
-                    let done = result.lock().unwrap().take();
-                    if let Some(done) = done {
-                        done(Err(error));
-                    }
-                    return;
+                    return fail(error, permit);
                 }
                 if let Err((error, permit)) = producer.dispatch_close(permit) {
-                    closure.state.lock().unwrap().retry_permit = Some(permit);
-                    let done = result.lock().unwrap().take();
-                    if let Some(done) = done {
-                        done(Err(error));
-                    }
+                    fail(error, permit);
                 }
             }
             Err(error) => done(Err(error)),
@@ -727,12 +744,11 @@ fn fixture_cleanup_for(
 
 fn fixture_ready<T>(fake: &Fake, view: ViewId, value: T) -> ViewCreationReady<T> {
     let state = fixture_close_state(fake, view);
-    let producer: Arc<dyn super::host::NativeBrowserCloseProducer> =
-        Arc::new(FixtureCloseProducer {
-            fake: fake.clone(),
-            view,
-            closure: state.clone(),
-        });
+    let producer: Arc<dyn NativeBrowserCloseProducer> = Arc::new(FixtureCloseProducer {
+        fake: fake.clone(),
+        view,
+        closure: state.clone(),
+    });
     let watched = state.clone();
     let closure: main_core::shell::tab_manager::ViewClosureWatch<
         shell_contract::ipc::NativeBrowserRetirement,
@@ -749,7 +765,7 @@ fn fixture_ready<T>(fake: &Fake, view: ViewId, value: T) -> ViewCreationReady<T>
         owner: state.owner.clone(),
         producer,
         closure: closure.clone(),
-        registration: super::host::NativeBrowserRegistration::Unregistered,
+        registration: NativeBrowserRegistration::Unregistered,
     };
     ViewCreationReady {
         view: value,
@@ -759,17 +775,27 @@ fn fixture_ready<T>(fake: &Fake, view: ViewId, value: T) -> ViewCreationReady<T>
     }
 }
 
+fn registered_ready<T>(
+    fake: &Fake,
+    view: ViewId,
+    value: T,
+    owner: NativeRequestOwner,
+    cleanup: ViewCreationCleanup,
+) -> ViewCreationReady<T> {
+    let mut ready = fixture_ready(fake, view, value);
+    ready.reservation.registration = NativeBrowserRegistration::Registered(owner);
+    ready.cleanup = cleanup;
+    ready
+}
+
 fn fixture_creation<T>(fake: &Fake, result: TabResult<(ViewId, T)>) -> ViewCreationResult<T> {
     match result {
         Ok((view, value)) => Ok(fixture_ready(fake, view, value)),
-        Err(error) => Err(ViewCreationFailure {
-            error,
-            cleanup: ViewCreationCleanupState::Complete,
-        }),
+        Err(error) => complete_fail(error),
     }
 }
 
-fn fixture_surface(kind: TabKind) -> shell_contract::Surface {
+fn fixture_surface(kind: TabKind) -> Surface {
     use shell_contract::Surface;
     match kind {
         TabKind::Home | TabKind::Help => Surface::Shell,
@@ -789,9 +815,9 @@ fn fixture_surface(kind: TabKind) -> shell_contract::Surface {
 fn fixture_register_owner(
     fake: &Fake,
     view: ViewId,
-    generation: &shell_contract::runtime::RendererGeneration,
-    surface: shell_contract::Surface,
-) -> Result<shell_contract::ipc::NativeRequestOwner, String> {
+    generation: &RendererGeneration,
+    surface: Surface,
+) -> Result<NativeRequestOwner, String> {
     let (registrar, owners, window) = {
         let world = fake.w();
         (
@@ -807,7 +833,7 @@ fn fixture_register_owner(
         )
     };
     registrar(
-        shell_contract::ipc::Sender {
+        Sender {
             view,
             window,
             surface,
@@ -820,15 +846,15 @@ fn fixture_register_owner(
 #[allow(clippy::too_many_arguments)]
 fn fixture_native_command(
     fake: &Fake,
-    operation: &shell_contract::ipc::NativeInvocationOperation,
-    expected: &shell_contract::ipc::NativeEditorCommand,
-    created: &shell_contract::runtime::RendererGeneration,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    operation: &NativeInvocationOperation,
+    expected: &NativeEditorCommand,
+    created: &RendererGeneration,
+    participants: &[NativeRequestOwner],
+    cancel: &CancelToken,
+    pending: &CancelToken,
     create: impl FnOnce() -> TabResult<ViewId>,
-    initialize: super::host::EditorInitializer,
-) -> ViewCreationResult<shell_contract::ipc::NativeInvocationDocument> {
+    initialize: EditorInitializer,
+) -> ViewCreationResult<NativeInvocationDocument> {
     use shell_contract::hosts::synthetic::{
         register_native_invocation_fixture, with_native_command_creation,
         with_native_command_target,
@@ -855,36 +881,20 @@ fn fixture_native_command(
     );
     if let Err(error) = admitted {
         return match view {
-            Some(view) => {
-                let close = fixture_cleanup(fake, view);
-                let generation = created.clone();
-                let cleanup = Arc::new(move |done| {
-                    generation.revoke();
-                    close(done);
-                });
-                Err(ViewCreationFailure {
-                    error: TabError(error),
-                    cleanup: ViewCreationCleanupState::Pending(cleanup),
-                })
-            }
+            Some(view) => pending_fail(
+                TabError(error),
+                fixture_revoking_cleanup(fake, view, created),
+            ),
             None => fixture_creation(fake, Err(TabError(error))),
         };
     }
     let Some(view) = view else {
         return fixture_creation(fake, Err(TabError("Synthetic creation did not run".into())));
     };
-    let close = fixture_cleanup(fake, view);
-    let generation = created.clone();
-    let cleanup: ViewCreationCleanup = Arc::new(move |done| {
-        generation.revoke();
-        close(done);
-    });
+    let cleanup = fixture_revoking_cleanup(fake, view, created);
     let state = fixture_close_state(fake, view);
     if let Err(error) = initialize(view, created, &state.reservation, &state.owner) {
-        return Err(ViewCreationFailure {
-            error,
-            cleanup: ViewCreationCleanupState::Pending(cleanup),
-        });
+        return pending_fail(error, cleanup);
     }
     let result = (|| {
         let owner = fixture_register_owner(fake, view, created, operation.selection().surface())?;
@@ -905,23 +915,13 @@ fn fixture_native_command(
     match result {
         Ok(document) => {
             let owner = document.owner().clone();
-            let mut ready = fixture_ready(fake, view, document);
-            ready.reservation.registration =
-                super::host::NativeBrowserRegistration::Registered(owner);
-            ready.cleanup = cleanup;
-            Ok(ready)
+            Ok(registered_ready(fake, view, document, owner, cleanup))
         }
-        Err(error) => Err(ViewCreationFailure {
-            error: TabError(error),
-            cleanup: ViewCreationCleanupState::Pending(cleanup),
-        }),
+        Err(error) => pending_fail(TabError(error), cleanup),
     }
 }
 
-fn fixture_command_matches(
-    spec: &ViewSpec<'_>,
-    command: &shell_contract::ipc::NativeEditorCommand,
-) -> bool {
+fn fixture_command_matches(spec: &ViewSpec<'_>, command: &NativeEditorCommand) -> bool {
     use shell_contract::{Surface, ipc::NativeEditorCommand};
     let (surface, path, sheets_opening) = match spec {
         ViewSpec::Docs { path } => (Surface::Docs, *path, None),
@@ -1056,7 +1056,7 @@ impl WindowsHost for Fake {
         }
     }
 
-    fn create_window(&self, options: &WindowOptions) -> super::window_snapshot::WindowReservation {
+    fn create_window(&self, options: &WindowOptions) -> WindowReservation {
         let mut w = self.w();
         let id = w.next_window;
         w.next_window += 1;
@@ -1090,24 +1090,20 @@ impl WindowsHost for Fake {
                 proof: proof.clone(),
             },
         );
-        super::window_snapshot::WindowReservation::new(WindowId(id), proof)
+        WindowReservation::new(WindowId(id), proof)
     }
 
     fn window_restore(&self, window: WindowId) {
-        self.w()
-            .log(vec![json!("win"), json!(window.0), json!("restore")]);
+        self.log_win(window, "restore");
     }
     fn window_show(&self, window: WindowId) {
-        self.w()
-            .log(vec![json!("win"), json!(window.0), json!("show")]);
+        self.log_win(window, "show");
     }
     fn window_show_inactive(&self, window: WindowId) {
-        self.w()
-            .log(vec![json!("win"), json!(window.0), json!("showInactive")]);
+        self.log_win(window, "showInactive");
     }
     fn window_focus(&self, window: WindowId) {
-        self.w()
-            .log(vec![json!("win"), json!(window.0), json!("focus")]);
+        self.log_win(window, "focus");
     }
     fn window_destroy(&self, window: WindowId) {
         let mut w = self.w();
@@ -1118,7 +1114,7 @@ impl WindowsHost for Fake {
         }
         w.send(HostEvent::Window(window, WindowEvent::Closed));
     }
-    fn window_set_title(&self, window: &super::window_snapshot::WindowReservation, title: &str) {
+    fn window_set_title(&self, window: &WindowReservation, title: &str) {
         if window.set_title(title).is_ok() {
             self.w().log(vec![
                 json!("win"),
@@ -1237,41 +1233,27 @@ impl WindowsHost for Fake {
         }
     }
     fn create_help_view(&self, done: Box<dyn FnOnce(ViewCreationResult<ViewId>)>) {
-        let mut w = self.w();
-        let view = w.make_view();
-        w.log(vec![
-            json!("newWebContentsView"),
-            json!(view.0),
-            json!({
-                "contextIsolation": true,
-                "nodeIntegration": false,
-                "sandbox": true,
-                "backgroundThrottling": false
-            }),
-        ]);
-        w.log(vec![json!("setWindowOpenHandler"), json!(view.0)]);
-        drop(w);
+        let view = self.make_help_view();
         done(fixture_creation(self, Ok((view, view))));
     }
 
     fn create_help_native_command(
         &self,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(ViewCreationResult<shell_contract::ipc::NativeInvocationDocument>)>,
+        operation: NativeInvocationOperation,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        done: Box<dyn FnOnce(ViewCreationResult<NativeInvocationDocument>)>,
     ) {
-        let created = shell_contract::runtime::RendererGeneration::new();
+        let created = RendererGeneration::new();
         let expected = match operation.selection() {
-            shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-                command @ shell_contract::ipc::NativeEditorCommand::OpenHelp { .. },
+            NativeInvocationSelection::NativeCommand(
+                command @ NativeEditorCommand::OpenHelp { .. },
             ) => command.clone(),
             _ => {
-                return done(fixture_creation(
-                    self,
-                    Err(TabError("Synthetic help command does not match".into())),
-                ));
+                return done(complete_fail(TabError(
+                    "Synthetic help command does not match".into(),
+                )));
             }
         };
         done(fixture_native_command(
@@ -1282,15 +1264,7 @@ impl WindowsHost for Fake {
             &participants,
             &cancel,
             &pending,
-            || {
-                let mut world = self.w();
-                let view = world.make_view();
-                world.log(vec![json!("newWebContentsView"), json!(view.0), json!({
-                "contextIsolation": true, "nodeIntegration": false, "sandbox": true, "backgroundThrottling": false
-            })]);
-                world.log(vec![json!("setWindowOpenHandler"), json!(view.0)]);
-                Ok(view)
-            },
+            || Ok(self.make_help_view()),
             Box::new(|_, _, _, _| Ok(())),
         ));
     }
@@ -1396,80 +1370,173 @@ fn create_call(spec: &ViewSpec<'_>) -> (&'static str, Vec<Value>, TabKind) {
     }
 }
 
-struct ProbeEpochRollback {
+type SlotMaps<T> = fn(&mut World) -> (&mut HashMap<ViewId, T>, &mut HashMap<ViewId, Arc<()>>);
+
+struct SlotKind<T> {
+    maps: SlotMaps<T>,
+    closure_mismatch: &'static str,
+    adopted_requires_closed: &'static str,
+    replaced: &'static str,
+    superseded_mismatch: &'static str,
+    remove_on_superseded: bool,
+}
+
+impl<T> Clone for SlotKind<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SlotKind<T> {}
+
+const EPOCH_SLOT: SlotKind<RendererGeneration> = SlotKind {
+    maps: |w| (&mut w.generated_epochs, &mut w.generated_epoch_tokens),
+    closure_mismatch: "Synthetic generated epoch closure mismatch",
+    adopted_requires_closed: "An adopted epoch requires a closed browser",
+    replaced: "Synthetic generated epoch was replaced",
+    superseded_mismatch: "Synthetic epoch replacement mismatch",
+    remove_on_superseded: false,
+};
+
+const SEED_SLOT: SlotKind<EditorSeed> = SlotKind {
+    maps: |w| (&mut w.generated, &mut w.generated_tokens),
+    closure_mismatch: "Synthetic seed closure mismatch",
+    adopted_requires_closed: "An adopted seed requires a closed browser",
+    replaced: "Synthetic editor seed was replaced",
+    superseded_mismatch: "Synthetic seed replacement mismatch",
+    remove_on_superseded: true,
+};
+
+const PLACEMENT_SLOT: SlotKind<
+    Option<main_core::shell::projects::new_documents::NewDocumentPlacement>,
+> = SlotKind {
+    maps: |w| {
+        (
+            &mut w.generated_placements,
+            &mut w.generated_placement_tokens,
+        )
+    },
+    closure_mismatch: "Synthetic placement closure mismatch",
+    adopted_requires_closed: "An adopted placement requires a closed browser",
+    replaced: "Synthetic editor placement was replaced",
+    superseded_mismatch: "Synthetic placement replacement mismatch",
+    remove_on_superseded: true,
+};
+
+struct ProbeSlotRollback<T> {
+    kind: SlotKind<T>,
     world: Fake,
     view: ViewId,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
+    created: RendererGeneration,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
     token: Arc<()>,
-    previous:
-        std::cell::RefCell<Option<(shell_contract::runtime::RendererGeneration, Option<Arc<()>>)>>,
+    #[allow(clippy::type_complexity)]
+    displaced: std::cell::RefCell<Option<(T, Option<Arc<()>>)>>,
     completed: std::cell::Cell<bool>,
 }
 
-impl ProbeEpochRollback {
+impl<T> ProbeSlotRollback<T> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        kind: SlotKind<T>,
+        world: Fake,
+        view: ViewId,
+        created: RendererGeneration,
+        reservation: NativeClosureReservation,
+        owner: NativeBrowserOwner,
+        token: Arc<()>,
+        displaced: Option<(T, Option<Arc<()>>)>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            kind,
+            world,
+            view,
+            created,
+            reservation,
+            owner,
+            token,
+            displaced: std::cell::RefCell::new(displaced),
+            completed: std::cell::Cell::new(false),
+        })
+    }
+
     fn remove(&self, restore: bool) -> Result<(), String> {
         if self.completed.get() {
             return Ok(());
         }
         let mut world = self.world.w();
-        if !world
-            .generated_epoch_tokens
+        let (values, tokens) = (self.kind.maps)(&mut world);
+        if !tokens
             .get(&self.view)
             .is_some_and(|token| Arc::ptr_eq(token, &self.token))
         {
-            return Err("Synthetic generated epoch was replaced".into());
+            return Err(self.kind.replaced.into());
         }
-        world.generated_epochs.remove(&self.view);
-        world.generated_epoch_tokens.remove(&self.view);
-        if restore && let Some((epoch, token)) = self.previous.borrow_mut().take() {
-            world.generated_epochs.insert(self.view, epoch);
+        values.remove(&self.view);
+        tokens.remove(&self.view);
+        if restore && let Some((value, token)) = self.displaced.borrow_mut().take() {
+            values.insert(self.view, value);
             if let Some(token) = token {
-                world.generated_epoch_tokens.insert(self.view, token);
+                tokens.insert(self.view, token);
             }
         }
         self.completed.set(true);
         Ok(())
     }
-    fn validate(&self, receipt: &shell_contract::ipc::NativeClosureReceipt) -> Result<(), String> {
+
+    fn validate(&self, receipt: &NativeClosureReceipt) -> Result<(), String> {
         if receipt.matches(&self.reservation, self.view, &self.created) {
             Ok(())
         } else {
-            Err("Synthetic generated epoch closure mismatch".into())
+            Err(self.kind.closure_mismatch.into())
         }
     }
 }
 
-impl super::host::EditorSeedRollback for ProbeEpochRollback {
+impl<T> EditorSeedRollback for ProbeSlotRollback<T> {
     fn retire_closed(
         &self,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         done(self.validate(&receipt));
     }
     fn retire_adopted(
         &self,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         done(self.validate(&receipt).and_then(|()| {
             if receipt.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
-                return Err("An adopted epoch requires a closed browser".into());
+                return Err(self.kind.adopted_requires_closed.into());
             }
             self.remove(false)
         }));
     }
     fn retire_superseded(
         &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
+        proof: NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         if !proof.matches(&self.reservation, &self.owner) {
-            return done(Err("Synthetic epoch replacement mismatch".into()));
+            return done(Err(self.kind.superseded_mismatch.into()));
         }
-        self.completed.set(true);
+        if !self.completed.get() {
+            if self.kind.remove_on_superseded {
+                let mut world = self.world.w();
+                let (values, tokens) = (self.kind.maps)(&mut world);
+                if tokens
+                    .get(&self.view)
+                    .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+                {
+                    values.remove(&self.view);
+                    tokens.remove(&self.view);
+                }
+                self.displaced.borrow_mut().take();
+            }
+            self.completed.set(true);
+        }
         done(Ok(()));
     }
     fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
@@ -1480,10 +1547,10 @@ impl super::host::EditorSeedRollback for ProbeEpochRollback {
 fn fixture_install_epoch(
     fake: &Fake,
     view: ViewId,
-    created: &shell_contract::runtime::RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
-    owner: &shell_contract::ipc::NativeBrowserOwner,
-    rollback: &super::host::EditorSeedRollbackStore,
+    created: &RendererGeneration,
+    reservation: &NativeClosureReservation,
+    owner: &NativeBrowserOwner,
+    rollback: &EditorSeedRollbackStore,
 ) -> Arc<()> {
     let token = Arc::new(());
     let previous = {
@@ -1492,21 +1559,21 @@ fn fixture_install_epoch(
         let prior_token = world.generated_epoch_tokens.insert(view, token.clone());
         prior.map(|epoch| (epoch, prior_token))
     };
-    rollback.borrow_mut().push(Rc::new(ProbeEpochRollback {
-        world: fake.clone(),
+    rollback.borrow_mut().push(ProbeSlotRollback::new(
+        EPOCH_SLOT,
+        fake.clone(),
         view,
-        created: created.clone(),
-        reservation: reservation.clone(),
-        owner: owner.clone(),
-        token: token.clone(),
-        previous: std::cell::RefCell::new(previous),
-        completed: std::cell::Cell::new(false),
-    }));
+        created.clone(),
+        reservation.clone(),
+        owner.clone(),
+        token.clone(),
+        previous,
+    ));
     token
 }
 
 struct ProbeSpareState {
-    owner: shell_contract::ipc::NativeBrowserOwner,
+    owner: NativeBrowserOwner,
     closing: bool,
 }
 
@@ -1514,18 +1581,15 @@ struct ProbeSpareState {
 struct ProbeSpareActor {
     fake: Fake,
     view: ViewId,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    epoch: shell_contract::runtime::RendererGeneration,
+    reservation: NativeClosureReservation,
+    epoch: RendererGeneration,
     token: Arc<()>,
-    owner: Rc<std::cell::RefCell<Option<shell_contract::ipc::NativeBrowserOwner>>>,
+    owner: Rc<std::cell::RefCell<Option<NativeBrowserOwner>>>,
     state: Rc<std::cell::RefCell<ProbeSpareState>>,
 }
 
 impl ProbeSpareActor {
-    fn validate(
-        &self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
-    ) -> Result<(), String> {
+    fn validate(&self, transition: &NativeBrowserTransition<'_>) -> Result<(), String> {
         let held = self.owner.borrow();
         let owner = held
             .as_ref()
@@ -1560,10 +1624,10 @@ struct ProbeSpareReceipt {
     completed: std::cell::Cell<bool>,
 }
 
-impl super::host::EditorSeedRollback for ProbeSpareReceipt {
+impl EditorSeedRollback for ProbeSpareReceipt {
     fn retire_closed(
         &self,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         let result = if receipt.matches(&self.actor.reservation, self.actor.view, &self.actor.epoch)
@@ -1577,7 +1641,7 @@ impl super::host::EditorSeedRollback for ProbeSpareReceipt {
 
     fn retire_adopted(
         &self,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         let result = (|| {
@@ -1614,7 +1678,7 @@ impl super::host::EditorSeedRollback for ProbeSpareReceipt {
 
     fn retire_superseded(
         &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
+        proof: NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         let result = (|| {
@@ -1651,7 +1715,7 @@ struct ProbeSpareClosePlan<'a>(&'a ProbeSpareActor);
 impl super::host::SpareClosePlan for ProbeSpareClosePlan<'_> {
     fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         next: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         self.0.validate(transition)?;
@@ -1668,17 +1732,17 @@ struct ProbeSpareTransferPlan {
 }
 
 impl super::host::SpareTransferPlan for ProbeSpareTransferPlan {
-    fn successor(&self) -> Rc<dyn super::host::SpareActor> {
+    fn successor(&self) -> Rc<dyn SpareActor> {
         self.successor.clone()
     }
-    fn successor_receipt(&self) -> Rc<dyn super::host::EditorSeedRollback> {
+    fn successor_receipt(&self) -> Rc<dyn EditorSeedRollback> {
         self.receipt.clone()
     }
 
     fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
-        successor: &shell_contract::ipc::NativeBrowserOwner,
+        transition: &NativeBrowserTransition<'_>,
+        successor: &NativeBrowserOwner,
         next: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         if self.receipt.completed.get() {
@@ -1696,14 +1760,14 @@ impl super::host::SpareTransferPlan for ProbeSpareTransferPlan {
 }
 struct ProbeSpareSavedBarrier {
     original: ProbeSpareActor,
-    target: shell_contract::ipc::NativeSavedTarget,
+    target: NativeSavedTarget,
     token: Arc<()>,
     committed: bool,
 }
 impl super::host::SpareSavedBarrier for ProbeSpareSavedBarrier {
     fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         next: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         self.original.validate(transition)?;
@@ -1732,7 +1796,7 @@ impl super::host::SpareSavedBarrier for ProbeSpareSavedBarrier {
     }
 }
 
-impl super::host::SpareActor for ProbeSpareActor {
+impl SpareActor for ProbeSpareActor {
     fn prepare_close(&self) -> Result<Box<dyn super::host::SpareClosePlan + '_>, String> {
         Ok(Box::new(ProbeSpareClosePlan(self)))
     }
@@ -1759,9 +1823,9 @@ impl super::host::SpareActor for ProbeSpareActor {
     }
     fn prepare_saved_barrier(
         &self,
-        target: &shell_contract::ipc::NativeSavedTarget,
+        target: &NativeSavedTarget,
     ) -> Result<Box<dyn super::host::SpareSavedBarrier>, String> {
-        if target.surface() != shell_contract::Surface::Sheets
+        if target.surface() != Surface::Sheets
             || target.view() != self.view
             || !target.created().same_generation(&self.epoch)
             || !target.reservation().same_reservation(&self.reservation)
@@ -1786,260 +1850,88 @@ impl super::host::SpareActor for ProbeSpareActor {
     }
 }
 
-struct ProbeSeedRollback {
-    world: Fake,
-    view: ViewId,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    token: Arc<()>,
-    displaced:
-        std::cell::RefCell<Option<(main_core::shell::tab_manager::EditorSeed, Option<Arc<()>>)>>,
-    completed: std::cell::Cell<bool>,
+struct PreparedSlotState<T: 'static> {
+    kind: SlotKind<T>,
+    pending: Option<T>,
+    expected_token: Option<Arc<()>>,
+    expected_present: bool,
+    token: Option<Arc<()>>,
+    previous: Option<(T, Option<Arc<()>>)>,
 }
 
-impl ProbeSeedRollback {
-    fn retire_closed(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if proof.matches(&self.reservation, self.view, &self.created) {
-            Ok(())
-        } else {
-            Err("Synthetic seed closure mismatch".into())
-        }
+impl<T: 'static> PreparedSlotState<T> {
+    fn prepare(
+        kind: SlotKind<T>,
+        world: &mut World,
+        view: ViewId,
+        pending: Option<T>,
+    ) -> TabResult<Self> {
+        let (values, tokens) = (kind.maps)(world);
+        values.try_reserve(1).map_err(|e| TabError(e.to_string()))?;
+        tokens.try_reserve(1).map_err(|e| TabError(e.to_string()))?;
+        Ok(Self {
+            kind,
+            expected_token: tokens.get(&view).cloned(),
+            expected_present: values.contains_key(&view),
+            token: pending.as_ref().map(|_| Arc::new(())),
+            pending,
+            previous: None,
+        })
     }
-    fn retire_adopted(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        self.retire_closed(proof)?;
-        if proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
-            return Err("An adopted seed requires a closed browser".into());
-        }
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut world = self.world.w();
-        if !world
-            .generated_tokens
-            .get(&self.view)
-            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
-        {
-            return Err("Synthetic editor seed was replaced".into());
-        }
-        world.generated.remove(&self.view);
-        world.generated_tokens.remove(&self.view);
-        self.completed.set(true);
-        Ok(())
-    }
-    fn rollback(&self) -> Result<(), String> {
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut world = self.world.w();
-        if !world
-            .generated_tokens
-            .get(&self.view)
-            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
-        {
-            return Err("Synthetic editor seed was replaced".into());
-        }
-        world.generated.remove(&self.view);
-        world.generated_tokens.remove(&self.view);
-        if let Some((seed, token)) = self.displaced.borrow_mut().take() {
-            world.generated.insert(self.view, seed);
-            if let Some(token) = token {
-                world.generated_tokens.insert(self.view, token);
-            }
-        }
-        self.completed.set(true);
-        Ok(())
-    }
-}
-impl super::host::EditorSeedRollback for ProbeSeedRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(ProbeSeedRollback::retire_closed(self, &proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(ProbeSeedRollback::retire_adopted(self, &proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        if !proof.matches(&self.reservation, &self.owner) {
-            return done(Err("Synthetic seed replacement mismatch".into()));
-        }
-        if !self.completed.get() {
-            let mut world = self.world.w();
-            if world
-                .generated_tokens
-                .get(&self.view)
-                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
-            {
-                world.generated.remove(&self.view);
-                world.generated_tokens.remove(&self.view);
-            }
-            self.displaced.borrow_mut().take();
-            self.completed.set(true);
-        }
-        done(Ok(()));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(ProbeSeedRollback::rollback(self));
-    }
-}
 
-struct ProbePlacementRollback {
-    world: Fake,
-    view: ViewId,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    token: Arc<()>,
-    #[allow(clippy::type_complexity)]
-    displaced: std::cell::RefCell<
-        Option<(
-            Option<main_core::shell::projects::new_documents::NewDocumentPlacement>,
-            Option<Arc<()>>,
-        )>,
-    >,
-    completed: std::cell::Cell<bool>,
-}
-impl ProbePlacementRollback {
-    fn retire_closed(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if proof.matches(&self.reservation, self.view, &self.created) {
-            Ok(())
-        } else {
-            Err("Synthetic placement closure mismatch".into())
+    fn matches(&self, world: &mut World, view: ViewId) -> bool {
+        let (values, tokens) = (self.kind.maps)(world);
+        values.contains_key(&view) == self.expected_present
+            && probe_token_matches(tokens.get(&view), &self.expected_token)
+    }
+
+    fn commit(&mut self, world: &mut World, view: ViewId) {
+        if let Some(value) = self.pending.take() {
+            let (values, tokens) = (self.kind.maps)(world);
+            let prior = values.insert(view, value);
+            let prior_token =
+                tokens.insert(view, self.token.as_ref().expect("prepared token").clone());
+            self.previous = prior.map(|v| (v, prior_token));
         }
     }
-    fn retire_adopted(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        self.retire_closed(proof)?;
-        if proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
-            return Err("An adopted placement requires a closed browser".into());
-        }
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut world = self.world.w();
-        if !world
-            .generated_placement_tokens
-            .get(&self.view)
-            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
-        {
-            return Err("Synthetic editor placement was replaced".into());
-        }
-        world.generated_placements.remove(&self.view);
-        world.generated_placement_tokens.remove(&self.view);
-        self.completed.set(true);
-        Ok(())
-    }
-    fn rollback(&self) -> Result<(), String> {
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut world = self.world.w();
-        if !world
-            .generated_placement_tokens
-            .get(&self.view)
-            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
-        {
-            return Err("Synthetic editor placement was replaced".into());
-        }
-        world.generated_placements.remove(&self.view);
-        world.generated_placement_tokens.remove(&self.view);
-        if let Some((placement, token)) = self.displaced.borrow_mut().take() {
-            world.generated_placements.insert(self.view, placement);
-            if let Some(token) = token {
-                world.generated_placement_tokens.insert(self.view, token);
-            }
-        }
-        self.completed.set(true);
-        Ok(())
-    }
-}
-impl super::host::EditorSeedRollback for ProbePlacementRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rollback(
+        &mut self,
+        rollback: &EditorSeedRollbackStore,
+        fake: &Fake,
+        view: ViewId,
+        created: &RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
     ) {
-        done(ProbePlacementRollback::retire_closed(self, &proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(ProbePlacementRollback::retire_adopted(self, &proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        if !proof.matches(&self.reservation, &self.owner) {
-            return done(Err("Synthetic placement replacement mismatch".into()));
+        if let Some(token) = self.token.take() {
+            rollback.borrow_mut().push(ProbeSlotRollback::new(
+                self.kind,
+                fake.clone(),
+                view,
+                created.clone(),
+                reservation.clone(),
+                owner.clone(),
+                token,
+                self.previous.take(),
+            ));
         }
-        if !self.completed.get() {
-            let mut world = self.world.w();
-            if world
-                .generated_placement_tokens
-                .get(&self.view)
-                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
-            {
-                world.generated_placements.remove(&self.view);
-                world.generated_placement_tokens.remove(&self.view);
-            }
-            self.displaced.borrow_mut().take();
-            self.completed.set(true);
-        }
-        done(Ok(()));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(ProbePlacementRollback::rollback(self));
     }
 }
 
 struct ProbePreparedSeed {
     fake: Fake,
     view: ViewId,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    seed: Option<main_core::shell::tab_manager::EditorSeed>,
-    placement: Option<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
-    expected_seed: Option<Arc<()>>,
-    expected_placement: Option<Arc<()>>,
-    expected_seed_present: bool,
-    expected_placement_present: bool,
-    seed_token: Option<Arc<()>>,
-    placement_token: Option<Arc<()>>,
-    previous_seed: Option<(main_core::shell::tab_manager::EditorSeed, Option<Arc<()>>)>,
-    previous_placement: Option<(
-        Option<main_core::shell::projects::new_documents::NewDocumentPlacement>,
-        Option<Arc<()>>,
-    )>,
-    owner: Option<shell_contract::ipc::NativeBrowserOwner>,
-    rollback: super::host::EditorSeedRollbackStore,
+    created: RendererGeneration,
+    reservation: NativeClosureReservation,
+    seed: PreparedSlotState<EditorSeed>,
+    placement:
+        PreparedSlotState<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
+    owner: Option<NativeBrowserOwner>,
+    rollback: EditorSeedRollbackStore,
     logs: Vec<Vec<Value>>,
-    nudge_target: Option<shell_contract::ipc::NativeRequestOwner>,
+    nudge_target: Option<NativeRequestOwner>,
     committed: bool,
 }
 
@@ -2051,6 +1943,52 @@ fn probe_token_matches(current: Option<&Arc<()>>, expected: &Option<Arc<()>>) ->
     }
 }
 
+fn seed_logs(view: ViewId, seed: &EditorSeed, include_gen: bool) -> Vec<Vec<Value>> {
+    match seed {
+        EditorSeed::Generate(v) if include_gen => {
+            vec![vec![
+                json!("queueGenerateHandoffFor"),
+                json!(view.0),
+                v.clone(),
+            ]]
+        }
+        EditorSeed::Conversion(v) if include_gen => {
+            vec![vec![
+                json!("queueConvertedContent"),
+                json!(view.0),
+                v.clone(),
+            ]]
+        }
+        EditorSeed::DocsAi { new_blank, content } => docs_ai_seed_logs(view, *new_blank, content),
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_generated_target(
+    source: &NativeRequestOwner,
+    participants: &[NativeRequestOwner],
+    generation: &RendererGeneration,
+    cancel: &CancelToken,
+    pending: &CancelToken,
+    reservation: &NativeClosureReservation,
+    owner: &NativeBrowserOwner,
+    target: &NativeRequestOwner,
+    register: GeneratedManagerRegistration,
+    unpublished: &str,
+) -> TabResult<NativeRequestOwner> {
+    let mut published = None;
+    synthetic_created_effect(source, participants, generation, cancel, pending, || {
+        reservation.with_owner(owner, |transition| {
+            register(target, transition, &mut || {
+                published = Some(target.clone());
+                Ok(())
+            })
+        })
+    })
+    .and_then(|r| r.map_err(TabError))?;
+    published.ok_or_else(|| TabError(unpublished.to_owned()))
+}
 /// The editor calls a docs seed makes in TypeScript (`openDocsTab` in
 /// tab-manager.ts): `markDocsNewBlank`, then `queueDocsAiContent`
 fn docs_ai_seed_logs(view: ViewId, new_blank: bool, content: &Option<Value>) -> Vec<Vec<Value>> {
@@ -2072,12 +2010,12 @@ fn docs_ai_seed_logs(view: ViewId, new_blank: bool, content: &Option<Value>) -> 
 fn prepare_probe_seed(
     fake: &Fake,
     view: ViewId,
-    created: &shell_contract::runtime::RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
-    seed: Option<main_core::shell::tab_manager::EditorSeed>,
+    created: &RendererGeneration,
+    reservation: &NativeClosureReservation,
+    seed: Option<EditorSeed>,
     placement: Option<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
     workbook: Option<String>,
-    rollback: &super::host::EditorSeedRollbackStore,
+    rollback: &EditorSeedRollbackStore,
 ) -> TabResult<ProbePreparedSeed> {
     // a docs path is the argument of `createDocsView`, logged when the view is made
     let mut logs = Vec::new();
@@ -2089,39 +2027,11 @@ fn prepare_probe_seed(
         ]);
     }
     if let Some(seed) = &seed {
-        match seed {
-            main_core::shell::tab_manager::EditorSeed::Generate(value) => logs.push(vec![
-                json!("queueGenerateHandoffFor"),
-                json!(view.0),
-                value.clone(),
-            ]),
-            main_core::shell::tab_manager::EditorSeed::Conversion(value) => logs.push(vec![
-                json!("queueConvertedContent"),
-                json!(view.0),
-                value.clone(),
-            ]),
-            main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content } => {
-                logs.extend(docs_ai_seed_logs(view, *new_blank, content))
-            }
-        }
+        logs.extend(seed_logs(view, seed, true));
     }
     let mut world = fake.w();
-    world
-        .generated
-        .try_reserve(1)
-        .map_err(|error| TabError(error.to_string()))?;
-    world
-        .generated_tokens
-        .try_reserve(1)
-        .map_err(|error| TabError(error.to_string()))?;
-    world
-        .generated_placements
-        .try_reserve(1)
-        .map_err(|error| TabError(error.to_string()))?;
-    world
-        .generated_placement_tokens
-        .try_reserve(1)
-        .map_err(|error| TabError(error.to_string()))?;
+    let seed = PreparedSlotState::prepare(SEED_SLOT, &mut world, view, seed)?;
+    let placement = PreparedSlotState::prepare(PLACEMENT_SLOT, &mut world, view, placement)?;
     rollback
         .borrow_mut()
         .try_reserve(2)
@@ -2131,16 +2041,8 @@ fn prepare_probe_seed(
         view,
         created: created.clone(),
         reservation: reservation.clone(),
-        expected_seed: world.generated_tokens.get(&view).cloned(),
-        expected_placement: world.generated_placement_tokens.get(&view).cloned(),
-        expected_seed_present: world.generated.contains_key(&view),
-        expected_placement_present: world.generated_placements.contains_key(&view),
-        seed_token: seed.as_ref().map(|_| Arc::new(())),
-        placement_token: placement.as_ref().map(|_| Arc::new(())),
         seed,
         placement,
-        previous_seed: None,
-        previous_placement: None,
         owner: None,
         rollback: rollback.clone(),
         logs,
@@ -2149,11 +2051,11 @@ fn prepare_probe_seed(
     })
 }
 
-impl super::host::SpareSeedPlan for ProbePreparedSeed {
+impl SpareSeedPlan for ProbePreparedSeed {
     fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
-        successor: &shell_contract::ipc::NativeBrowserOwner,
+        transition: &NativeBrowserTransition<'_>,
+        successor: &NativeBrowserOwner,
         next: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         if self.committed
@@ -2163,81 +2065,42 @@ impl super::host::SpareSeedPlan for ProbePreparedSeed {
             return Err("Synthetic seed transition changed".into());
         }
         {
-            let world = self.fake.w();
-            if world.generated.contains_key(&self.view) != self.expected_seed_present
-                || world.generated_placements.contains_key(&self.view)
-                    != self.expected_placement_present
-                || !probe_token_matches(world.generated_tokens.get(&self.view), &self.expected_seed)
-                || !probe_token_matches(
-                    world.generated_placement_tokens.get(&self.view),
-                    &self.expected_placement,
-                )
+            let mut world = self.fake.w();
+            if !self.seed.matches(&mut world, self.view)
+                || !self.placement.matches(&mut world, self.view)
             {
                 return Err("Synthetic seed state changed".into());
             }
         }
         next()?;
         let mut world = self.fake.w();
-        if let Some(seed) = self.seed.take() {
-            let previous = world.generated.insert(self.view, seed);
-            let previous_token = world.generated_tokens.insert(
-                self.view,
-                self.seed_token
-                    .as_ref()
-                    .expect("prepared seed token")
-                    .clone(),
-            );
-            self.previous_seed = previous.map(|seed| (seed, previous_token));
-        }
-        if let Some(placement) = self.placement.take() {
-            let previous = world.generated_placements.insert(self.view, placement);
-            let previous_token = world.generated_placement_tokens.insert(
-                self.view,
-                self.placement_token
-                    .as_ref()
-                    .expect("prepared placement token")
-                    .clone(),
-            );
-            self.previous_placement = previous.map(|placement| (placement, previous_token));
-        }
+        self.seed.commit(&mut world, self.view);
+        self.placement.commit(&mut world, self.view);
         self.owner = Some(successor.clone());
         self.committed = true;
         Ok(())
     }
-    fn after_commit(
-        &mut self,
-        cancel: &shell_contract::runtime::CancelToken,
-    ) -> Result<(), String> {
+    fn after_commit(&mut self, cancel: &CancelToken) -> Result<(), String> {
         let owner = self
             .owner
             .take()
             .ok_or("Synthetic seed was not committed")?;
-        if let Some(token) = self.seed_token.take() {
-            self.rollback.borrow_mut().push(Rc::new(ProbeSeedRollback {
-                world: self.fake.clone(),
-                view: self.view,
-                created: self.created.clone(),
-                reservation: self.reservation.clone(),
-                owner: owner.clone(),
-                token,
-                displaced: std::cell::RefCell::new(self.previous_seed.take()),
-                completed: std::cell::Cell::new(false),
-            }));
-        }
-        if let Some(token) = self.placement_token.take() {
-            self.rollback
-                .borrow_mut()
-                .push(Rc::new(ProbePlacementRollback {
-                    world: self.fake.clone(),
-                    view: self.view,
-                    created: self.created.clone(),
-                    reservation: self.reservation.clone(),
-                    owner,
-                    token,
-                    displaced: std::cell::RefCell::new(self.previous_placement.take()),
-                    completed: std::cell::Cell::new(false),
-                }));
-        }
+        self.seed.push_rollback(
+            &self.rollback,
+            &self.fake,
+            self.view,
+            &self.created,
+            &self.reservation,
+            &owner,
+        );
+        self.placement.push_rollback(
+            &self.rollback,
+            &self.fake,
+            self.view,
+            &self.created,
+            &self.reservation,
+            &owner,
+        );
         if cancel.is_cancelled() {
             return Err("Synthetic seed request was cancelled".into());
         }
@@ -2248,7 +2111,7 @@ impl super::host::SpareSeedPlan for ProbePreparedSeed {
             }
         }
         if let Some(target) = self.nudge_target.take() {
-            shell_contract::hosts::synthetic::admit_many(&target, &[], cancel, cancel, || {
+            synthetic::admit_many(&target, &[], cancel, cancel, || {
                 self.fake
                     .w()
                     .log(vec![json!("nudgeQueuedWorkbook"), json!(self.view.0)]);
@@ -2262,11 +2125,20 @@ struct ProbeSupersededDrain {
     state: Rc<std::cell::RefCell<ProbeSupersededState>>,
 }
 struct ProbeSupersededState {
-    receipts: Vec<Rc<dyn super::host::EditorSeedRollback>>,
-    proof: Option<shell_contract::ipc::NativeBrowserSuperseded>,
+    receipts: Vec<Rc<dyn EditorSeedRollback>>,
+    proof: Option<NativeBrowserSuperseded>,
     running: bool,
 }
 impl ProbeSupersededDrain {
+    fn new(receipts: Vec<Rc<dyn EditorSeedRollback>>) -> Rc<Self> {
+        Rc::new(Self {
+            state: Rc::new(RefCell::new(ProbeSupersededState {
+                receipts,
+                proof: None,
+                running: false,
+            })),
+        })
+    }
     fn begin(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
         let ready = {
             let mut state = self.state.borrow_mut();
@@ -2321,24 +2193,16 @@ impl ProbeSupersededDrain {
         );
     }
 }
-impl super::host::EditorSeedRollback for ProbeSupersededDrain {
-    fn retire_closed(
-        &self,
-        _: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
+impl EditorSeedRollback for ProbeSupersededDrain {
+    fn retire_closed(&self, _: NativeClosureReceipt, done: Box<dyn FnOnce(Result<(), String>)>) {
         self.begin(done);
     }
-    fn retire_adopted(
-        &self,
-        _: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
+    fn retire_adopted(&self, _: NativeClosureReceipt, done: Box<dyn FnOnce(Result<(), String>)>) {
         self.begin(done);
     }
     fn retire_superseded(
         &self,
-        _: shell_contract::ipc::NativeBrowserSuperseded,
+        _: NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         self.begin(done);
@@ -2350,98 +2214,80 @@ impl super::host::EditorSeedRollback for ProbeSupersededDrain {
 
 struct Hooks(Fake, Services);
 
+#[derive(Clone)]
 struct ProbeGeneratedRetryPrompt {
     fake: Fake,
     services: Services,
     shell: ShellWindow,
     window: Arc<FixtureWindowProof>,
-    output: shell_contract::ipc::SavedPublication,
-    participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    additional: Vec<shell_contract::runtime::CancelToken>,
+    output: ContractSavedPublication,
+    participants: Vec<NativeRequestOwner>,
+    cancel: CancelToken,
+    pending: CancelToken,
+    additional: Vec<CancelToken>,
+}
+
+impl ProbeGeneratedRetryPrompt {
+    fn with_effect(
+        &self,
+        effects: &OwnedEffectsHost,
+        body: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let extra: Vec<_> = self.additional.iter().collect();
+        self.output.with_effect(
+            effects.as_ref(),
+            &self.participants,
+            &self.cancel,
+            &self.pending,
+            &extra,
+            body,
+        )
+    }
 }
 
 impl super::host::CapturedGeneratedRetryPrompt for ProbeGeneratedRetryPrompt {
-    fn show(
-        &self,
-        error: String,
-        done: Box<dyn FnOnce(Result<super::host::GeneratedRetryChoice, String>)>,
-    ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
+    fn show(&self, error: String, done: Box<dyn FnOnce(Result<GeneratedRetryChoice, String>)>) {
+        let Some(effects) = self.services.hosts.get::<OwnedEffectsHost>().cloned() else {
             return done(Err("Synthetic retry authority unavailable".into()));
         };
-        let fake = self.fake.clone();
-        let output = self.output.clone();
-        let participants = self.participants.clone();
-        let cancel = self.cancel.clone();
-        let pending = self.pending.clone();
-        let additional = self.additional.clone();
+        let core_prompt = self.clone();
+        let ui_prompt = self.clone();
         let ui_effects = effects.clone();
-        let ui_output = output.clone();
-        let ui_participants = participants.clone();
-        let ui_cancel = cancel.clone();
-        let ui_pending = pending.clone();
-        let ui_additional = additional.clone();
-        let shell = self.shell;
-        let window = self.window.clone();
         let reply = crate::home_files::back_to_core(
             self.services.core.clone(),
             move |answer: Result<String, String>| {
-                let extra: Vec<_> = additional.iter().collect();
-                let admitted = output.with_effect(
-                    effects.as_ref(),
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &extra,
-                    &mut || Ok(()),
-                );
+                let admitted = core_prompt.with_effect(&effects, &mut || Ok(()));
                 done(admitted.and_then(|()| match answer?.as_str() {
-                    "retry" => Ok(super::host::GeneratedRetryChoice::Retry),
-                    "cancel" => Ok(super::host::GeneratedRetryChoice::Cancel),
+                    "retry" => Ok(GeneratedRetryChoice::Retry),
+                    "cancel" => Ok(GeneratedRetryChoice::Cancel),
                     _ => Err("Unknown synthetic retry prompt choice".into()),
                 }));
             },
         );
         self.services.ui.post(Box::new(move || {
             let mut answer = None;
-            let extra: Vec<_> = ui_additional.iter().collect();
-            let admitted = ui_output.with_effect(
-                ui_effects.as_ref(),
-                &ui_participants,
-                &ui_cancel,
-                &ui_pending,
-                &extra,
-                &mut || {
-                    let mut world = fake.w();
-                    if !world.windows.get(&shell.window.0).is_some_and(|current| {
-                        !current.destroyed && Arc::ptr_eq(&current.proof, &window)
-                    }) {
-                        return Err("The synthetic retry parent was replaced or closed".into());
+            let admitted = ui_prompt.with_effect(&ui_effects, &mut || {
+                let mut world = ui_prompt.fake.w();
+                if !world
+                    .windows
+                    .get(&ui_prompt.shell.window.0)
+                    .is_some_and(|c| !c.destroyed && Arc::ptr_eq(&c.proof, &ui_prompt.window))
+                {
+                    return Err("The synthetic retry parent was replaced or closed".into());
+                }
+                world.log(vec![json!("generatedRetryPrompt"), json!(error)]);
+                answer = Some(match world.generated_retry_answers.pop_front() {
+                    Some(Value::String(a)) if a == "retry" || a == "cancel" => Ok(a),
+                    Some(Value::String(a)) if a == "throws" => {
+                        Err("Synthetic retry prompt failed".into())
                     }
-                    world.log(vec![json!("generatedRetryPrompt"), json!(error)]);
-                    answer = Some(match world.generated_retry_answers.pop_front() {
-                        Some(Value::String(answer)) if answer == "retry" || answer == "cancel" => {
-                            Ok(answer)
-                        }
-                        Some(Value::String(answer)) if answer == "throws" => {
-                            Err("Synthetic retry prompt failed".into())
-                        }
-                        _ => Err("Synthetic retry prompt requires a scripted choice".into()),
-                    });
-                    Ok(())
-                },
-            );
-            let answer = admitted.and_then(|()| {
-                answer.ok_or_else(|| "Synthetic retry prompt was not admitted".to_owned())?
+                    _ => Err("Synthetic retry prompt requires a scripted choice".into()),
+                });
+                Ok(())
             });
-            reply(answer);
+            reply(admitted.and_then(|()| {
+                answer.ok_or_else(|| "Synthetic retry prompt was not admitted".to_owned())?
+            }));
         }));
     }
 }
@@ -2479,30 +2325,109 @@ impl Drop for ProbeUnstartedSaved {
     }
 }
 
+fn reserve_fresh_view(
+    fake: &Fake,
+) -> (
+    ViewId,
+    RendererGeneration,
+    Arc<FixtureClosure>,
+    ProbeUnstartedSaved,
+    ViewCreationReady<ViewId>,
+) {
+    let view = fake.w().make_view();
+    let created = RendererGeneration::new();
+    let closure = fixture_reserve(fake, view, created.clone());
+    let unstarted = ProbeUnstartedSaved {
+        fake: fake.clone(),
+        view,
+        closure: closure.clone(),
+        armed: true,
+    };
+    (
+        view,
+        created,
+        closure,
+        unstarted,
+        fixture_ready(fake, view, view),
+    )
+}
+
+struct PreparedProbeSpare {
+    closure: Arc<FixtureClosure>,
+    actor: Rc<dyn SpareActor>,
+    transfer: Box<dyn super::host::SpareTransferPlan>,
+    successor_actor: Rc<dyn SpareActor>,
+    successor_receipt: Rc<dyn EditorSeedRollback>,
+    replacement: shell_contract::ipc::NativeBrowserReplacement,
+    proposed: NativeBrowserBinding,
+    prior: Rc<ProbeSupersededDrain>,
+}
+
+fn prepare_probe_spare(
+    fake: &Fake,
+    view: ViewId,
+    expected: &RendererGeneration,
+    spare: &RetainedSpareBinding,
+    rollback: &EditorSeedRollbackStore,
+    missing_reservation: &str,
+    missing_actor: &str,
+) -> TabResult<PreparedProbeSpare> {
+    let closure = fake
+        .w()
+        .closures
+        .get(&view)
+        .cloned()
+        .ok_or_else(|| TabError(missing_reservation.into()))?;
+    if !closure.reservation.matches(view, expected)
+        || !closure
+            .reservation
+            .same_reservation(&spare.browser.reservation)
+    {
+        return Err(TabError("Synthetic spare reservation changed".into()));
+    }
+    let actor = spare
+        .spare_actor
+        .clone()
+        .ok_or_else(|| TabError(missing_actor.into()))?;
+    let replacement = closure
+        .reservation
+        .prepare_replacement(&spare.browser.owner)
+        .map_err(TabError)?;
+    let transfer = actor.prepare_transfer().map_err(TabError)?;
+    let (successor_actor, successor_receipt) = (transfer.successor(), transfer.successor_receipt());
+    rollback
+        .borrow_mut()
+        .try_reserve(2)
+        .map_err(|error| TabError(error.to_string()))?;
+    let prior = ProbeSupersededDrain::new(spare.rollback.borrow().clone());
+    let mut proposed = spare.browser.clone();
+    proposed.owner = replacement.successor().clone();
+    Ok(PreparedProbeSpare {
+        closure,
+        actor,
+        transfer,
+        successor_actor,
+        successor_receipt,
+        replacement,
+        proposed,
+        prior,
+    })
+}
+
 struct ProbeCapturedSavedShell {
     fake: Fake,
     services: Services,
     shell: ShellWindow,
-    owner: shell_contract::ipc::NativeRequestOwner,
+    owner: NativeRequestOwner,
     window: Arc<FixtureWindowProof>,
 }
 
-impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
-    fn prepare_fresh(
-        &self,
-        spec: &ViewSpec<'_>,
-        input: shell_contract::ipc::NativeSavedInput,
-        path: shell_contract::ipc::NativeSavedPath,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        rollback: super::host::EditorSeedRollbackStore,
-    ) -> TabResult<super::host::PreparedSavedView> {
+impl ProbeCapturedSavedShell {
+    fn check_shell(&self) -> TabResult<Arc<SyntheticOwnedEffects>> {
         let effects = self
             .services
             .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
+            .get::<Arc<SyntheticOwnedEffects>>()
             .cloned()
             .ok_or_else(|| TabError("Synthetic saved authority unavailable".into()))?;
         if self.owner.view != self.shell.view
@@ -2514,28 +2439,69 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
         {
             return Err(TabError("Synthetic saved shell was replaced".into()));
         }
+        Ok(effects)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_saved_target(
+    effects: &SyntheticOwnedEffects,
+    target: &NativeSavedTarget,
+    owner: &NativeRequestOwner,
+    participants: &[NativeRequestOwner],
+    cancel: &CancelToken,
+    pending: &CancelToken,
+    extra: &[&CancelToken],
+    registration: SavedManagerRegistration,
+    consumed: &str,
+    uncommitted: &str,
+) -> Result<NativeSavedDocument, String> {
+    let mut document = None;
+    let mut registration = Some(registration);
+    effects.with_saved_target_registration(
+        target,
+        owner,
+        participants,
+        cancel,
+        pending,
+        extra,
+        &mut |transition| {
+            let mut register = || {
+                document = Some(target.register_from_native_admitted(owner.clone())?);
+                Ok(())
+            };
+            registration.take().ok_or(consumed)?(target, owner, transition, &mut register)
+        },
+    )?;
+    document.ok_or_else(|| uncommitted.to_owned())
+}
+
+impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
+    fn prepare_fresh(
+        &self,
+        spec: &ViewSpec<'_>,
+        input: NativeSavedInput,
+        path: NativeSavedPath,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        rollback: EditorSeedRollbackStore,
+    ) -> TabResult<PreparedSavedView> {
+        let effects = self.check_shell()?;
+        if !self
+            .fake
+            .w()
+            .windows
+            .get(&self.shell.window.0)
+            .is_some_and(|window| !window.destroyed && Arc::ptr_eq(&window.proof, &self.window))
         {
-            let world = self.fake.w();
-            if !world
-                .windows
-                .get(&self.shell.window.0)
-                .is_some_and(|window| !window.destroyed && Arc::ptr_eq(&window.proof, &self.window))
-            {
-                return Err(TabError("Synthetic saved shell window was replaced".into()));
-            }
+            return Err(TabError("Synthetic saved shell window was replaced".into()));
         }
         participants.push(self.owner.clone());
         let (name, args, kind) = create_call(spec);
-        let view = self.fake.w().make_view();
-        let generation = shell_contract::runtime::RendererGeneration::new();
-        let closure = fixture_reserve(&self.fake, view, generation.clone());
-        let mut unstarted = ProbeUnstartedSaved {
-            fake: self.fake.clone(),
-            view,
-            closure: closure.clone(),
-            armed: true,
-        };
-        let target = shell_contract::ipc::NativeSavedTarget::prepare(
+        let (view, generation, closure, mut unstarted, ready) = reserve_fresh_view(&self.fake);
+        let target = NativeSavedTarget::prepare(
             input,
             path,
             fixture_surface(kind),
@@ -2557,70 +2523,101 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
             .borrow_mut()
             .try_reserve(1)
             .map_err(|error| TabError(error.to_string()))?;
-        let ready = fixture_ready(&self.fake, view, view);
         let binding = ready.reservation.clone();
         let start_target = target.clone();
         let fake = self.fake.clone();
-        let start = Box::new(move |adopt: super::host::SavedManagerAdoption,
-            registration: super::host::SavedManagerRegistration,
-            _cleanup: ViewCreationCleanup,
-            done: Box<dyn FnOnce(ViewCreationResult<super::host::SavedViewLoaded>)>| {
-            let unstarted = &mut unstarted;
-            unstarted.armed = false;
-            let extra: Vec<_> = additional.iter().collect();
-            let mut adopt = Some(adopt);
-            let result = effects.with_saved_target_creation(&start_target, &participants, &cancel, &pending, &extra,
-                &mut |transition| {
-                    let mut commit_actor = |next: &mut dyn FnMut() -> Result<(), String>| {
-                        prepared.with_validated(transition, &mut || next().map_err(probe_saved_error))
-                            .map_err(|error| error.message)
+        let start = Box::new(
+            move |adopt: SavedManagerAdoption,
+                  registration: SavedManagerRegistration,
+                  _cleanup: ViewCreationCleanup,
+                  done: Box<dyn FnOnce(ViewCreationResult<SavedViewLoaded>)>| {
+                let unstarted = &mut unstarted;
+                unstarted.armed = false;
+                let extra: Vec<_> = additional.iter().collect();
+                let mut adopt = Some(adopt);
+                let result = effects.with_saved_target_creation(
+                    &start_target,
+                    &participants,
+                    &cancel,
+                    &pending,
+                    &extra,
+                    &mut |transition| {
+                        let mut commit_actor = |next: &mut dyn FnMut() -> Result<(), String>| {
+                            prepared
+                                .with_validated(transition, &mut || {
+                                    next().map_err(probe_saved_error)
+                                })
+                                .map_err(|error| error.message)
+                        };
+                        adopt
+                            .take()
+                            .ok_or("Synthetic saved adoption was already consumed")?(
+                            &start_target,
+                            transition,
+                            &mut commit_actor,
+                        )
+                    },
+                );
+                rollback
+                    .borrow_mut()
+                    .push(Rc::new(ProbeSavedActorRollback(prepared.finish())));
+                let prepare_doc =
+                    || -> Result<(NativeRequestOwner, NativeSavedDocument), String> {
+                        result?;
+                        {
+                            let world = fake.w();
+                            let mut line = vec![Value::from(name)];
+                            line.extend(args);
+                            world.log(line);
+                            if world.fails(name) {
+                                return Err("Synthetic saved view construction failed".into());
+                            }
+                        }
+                        let owner = fixture_register_owner(
+                            &fake,
+                            view,
+                            &generation,
+                            fixture_surface(kind),
+                        )?;
+                        let doc = register_saved_target(
+                            &effects,
+                            &start_target,
+                            &owner,
+                            &participants,
+                            &cancel,
+                            &pending,
+                            &extra,
+                            registration,
+                            "Synthetic saved registration was already consumed",
+                            "Synthetic saved registration did not commit",
+                        )?;
+                        Ok((owner, doc))
                     };
-                    adopt.take().ok_or("Synthetic saved adoption was already consumed")?(&start_target, transition, &mut commit_actor)
-                });
-            let receipt = prepared.finish();
-            rollback.borrow_mut().push(Rc::new(ProbeSavedActorRollback(receipt)));
-            let fail = |error: String, done: Box<dyn FnOnce(ViewCreationResult<super::host::SavedViewLoaded>)>| {
-                done(Err(ViewCreationFailure { error: TabError(error), cleanup: ViewCreationCleanupState::Pending(ready.cleanup.clone()) }));
-            };
-            if let Err(error) = result { return fail(error, done); }
-            {
-                let world = fake.w();
-                let mut line = vec![Value::from(name)];
-                line.extend(args);
-                world.log(line);
-                if world.case["fail"].as_array().is_some_and(|fail| fail.iter().any(|item| item.as_str() == Some(name))) {
-                    drop(world);
-                    return fail("Synthetic saved view construction failed".into(), done);
-                }
-            }
-            let owner = match fixture_register_owner(&fake, view, &generation, fixture_surface(kind)) {
-                Ok(owner) => owner,
-                Err(error) => return fail(error, done),
-            };
-            let mut document = None;
-            let mut registration = Some(registration);
-            let result = effects.with_saved_target_registration(&start_target, &owner, &participants, &cancel, &pending, &extra,
-                &mut |transition| {
-                    let mut register = || {
-                        document = Some(start_target.register_from_native_admitted(owner.clone())?);
-                        Ok(())
-                    };
-                    registration.take().ok_or("Synthetic saved registration was already consumed")?(&start_target, &owner, transition, &mut register)
-                });
-            if let Err(error) = result { return fail(error, done); }
-            let Some(document) = document else { return fail("Synthetic saved registration did not commit".into(), done); };
-            let mut binding = ready.reservation;
-            binding.registration = super::host::NativeBrowserRegistration::Registered(owner);
-            let saved_document = document.clone();
-            actor.load_saved_document(document, Box::new(move |outcome| match outcome {
-                Ok(outcome) => done(Ok(ViewCreationReady {
-                    view: super::host::SavedViewLoaded { document: saved_document, outcome },
-                    cleanup: ready.cleanup, closure: ready.closure, reservation: binding,
-                })),
-                Err(error) => done(Err(ViewCreationFailure { error: TabError(error.message), cleanup: ViewCreationCleanupState::Pending(ready.cleanup) })),
-            }));
-        });
-        Ok(super::host::PreparedSavedView {
+                let (owner, document) = match prepare_doc() {
+                    Ok(pair) => pair,
+                    Err(error) => return done(pending_fail(TabError(error), ready.cleanup)),
+                };
+                let mut binding = ready.reservation;
+                binding.registration = NativeBrowserRegistration::Registered(owner);
+                let saved_document = document.clone();
+                actor.load_saved_document(
+                    document,
+                    Box::new(move |outcome| match outcome {
+                        Ok(outcome) => done(Ok(ViewCreationReady {
+                            view: SavedViewLoaded {
+                                document: saved_document,
+                                outcome,
+                            },
+                            cleanup: ready.cleanup,
+                            closure: ready.closure,
+                            reservation: binding,
+                        })),
+                        Err(error) => done(pending_fail(TabError(error.message), ready.cleanup)),
+                    }),
+                );
+            },
+        );
+        Ok(PreparedSavedView {
             target,
             binding,
             spare_actor: None,
@@ -2630,33 +2627,17 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
 
     fn prepare_spare(
         &self,
-        spare: &super::host::RetainedSpareBinding,
-        input: shell_contract::ipc::NativeSavedInput,
-        path: shell_contract::ipc::NativeSavedPath,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        rollback: super::host::EditorSeedRollbackStore,
-    ) -> TabResult<super::host::PreparedSavedView> {
-        let effects = self
-            .services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .cloned()
-            .ok_or_else(|| TabError("Synthetic saved authority unavailable".into()))?;
-        if self.owner.view != self.shell.view
-            || !self
-                .owner
-                .context
-                .renderer()
-                .is_some_and(|generation| generation.is_active())
-        {
-            return Err(TabError("Synthetic saved shell was replaced".into()));
-        }
-        let super::host::NativeBrowserRegistration::Registered(original) =
-            &spare.browser.registration
-        else {
+        spare: &RetainedSpareBinding,
+        input: NativeSavedInput,
+        path: NativeSavedPath,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        rollback: EditorSeedRollbackStore,
+    ) -> TabResult<PreparedSavedView> {
+        let effects = self.check_shell()?;
+        let NativeBrowserRegistration::Registered(original) = &spare.browser.registration else {
             return Err(TabError("Synthetic saved spare is not registered".into()));
         };
         let view = original.view;
@@ -2665,33 +2646,24 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
             .renderer()
             .cloned()
             .ok_or_else(|| TabError("Synthetic saved spare renderer unavailable".into()))?;
-        let closure = self
-            .fake
-            .w()
-            .closures
-            .get(&view)
-            .cloned()
-            .ok_or_else(|| TabError("Synthetic saved spare reservation unavailable".into()))?;
-        if !closure.reservation.matches(view, &expected)
-            || !closure
-                .reservation
-                .same_reservation(&spare.browser.reservation)
-        {
-            return Err(TabError("Synthetic saved spare reservation changed".into()));
-        }
-        let actor = spare
-            .spare_actor
-            .as_ref()
-            .ok_or_else(|| TabError("Synthetic saved spare actor unavailable".into()))?;
+        let mut s = prepare_probe_spare(
+            &self.fake,
+            view,
+            &expected,
+            spare,
+            &rollback,
+            "Synthetic saved spare reservation unavailable",
+            "Synthetic saved spare actor unavailable",
+        )?;
         participants.push(self.owner.clone());
         participants.push(original.clone());
-        let target = shell_contract::ipc::NativeSavedTarget::prepare(
+        let target = NativeSavedTarget::prepare(
             input,
             path,
-            shell_contract::Surface::Sheets,
+            Surface::Sheets,
             view,
             expected.clone(),
-            closure.reservation.clone(),
+            s.closure.reservation.clone(),
             spare.browser.owner.clone(),
             participants.clone(),
             cancel.clone(),
@@ -2699,40 +2671,25 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
             additional.clone(),
         )
         .map_err(TabError)?;
-        let replacement = closure
-            .reservation
-            .prepare_replacement(&spare.browser.owner)
-            .map_err(TabError)?;
-        let successor_target = target.prepare_successor(&replacement).map_err(TabError)?;
-        let mut transfer = actor.prepare_transfer().map_err(TabError)?;
-        let successor_actor = transfer.successor();
-        let successor_receipt = transfer.successor_receipt();
-        let mut barrier = actor
+        let successor_target = target.prepare_successor(&s.replacement).map_err(TabError)?;
+        let mut barrier = s
+            .actor
             .prepare_saved_barrier(&successor_target)
             .map_err(TabError)?;
-        rollback
-            .borrow_mut()
-            .try_reserve(2)
-            .map_err(|error| TabError(error.to_string()))?;
-        let prior = Rc::new(ProbeSupersededDrain {
-            state: Rc::new(std::cell::RefCell::new(ProbeSupersededState {
-                receipts: spare.rollback.borrow().clone(),
-                proof: None,
-                running: false,
-            })),
-        });
-        let mut proposed = spare.browser.clone();
-        proposed.owner = replacement.successor().clone();
-        let editors = Rc::new(Editors(self.fake.clone(), shell_contract::Surface::Sheets));
-        let source = self.owner.clone();
-        let original = original.clone();
-        let start_target = successor_target.clone();
-        let ready_binding = proposed.clone();
+        let editors = Rc::new(Editors(self.fake.clone(), Surface::Sheets));
+        let (source, original, start_target, ready_binding) = (
+            self.owner.clone(),
+            original.clone(),
+            successor_target.clone(),
+            s.proposed.clone(),
+        );
+        let (prior, successor_receipt) = (s.prior, s.successor_receipt);
+        let replacement = s.replacement;
         let start = Box::new(
-            move |adopt: super::host::SavedManagerAdoption,
-                  registration: super::host::SavedManagerRegistration,
+            move |adopt: SavedManagerAdoption,
+                  registration: SavedManagerRegistration,
                   cleanup: ViewCreationCleanup,
-                  done: Box<dyn FnOnce(ViewCreationResult<super::host::SavedViewLoaded>)>| {
+                  done: Box<dyn FnOnce(ViewCreationResult<SavedViewLoaded>)>| {
                 let extra: Vec<_> = additional.iter().collect();
                 let mut adopt = Some(adopt);
                 let committed = synthetic_created_effect(
@@ -2745,7 +2702,7 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
                         replacement.commit(|transition, next_owner| {
                             let adoption = start_target.validate_in_transition(transition)?;
                             let mut actor = |next: &mut dyn FnMut() -> Result<(), String>| {
-                                transfer.with_validated(transition, next_owner, &mut || {
+                                s.transfer.with_validated(transition, next_owner, &mut || {
                                     barrier.with_validated(transition, next)
                                 })
                             };
@@ -2764,60 +2721,25 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
                 .and_then(|result| result.map_err(TabError));
                 let (_, superseded, ()) = match committed {
                     Ok(committed) => committed,
-                    Err(error) => {
-                        return done(Err(ViewCreationFailure {
-                            error,
-                            cleanup: ViewCreationCleanupState::Complete,
-                        }));
-                    }
+                    Err(error) => return done(complete_fail(error)),
                 };
                 prior.state.borrow_mut().proof = Some(superseded);
                 rollback.borrow_mut().push(prior.clone());
                 rollback.borrow_mut().push(successor_receipt);
-                let fail = |error: String,
-                            cleanup: ViewCreationCleanup,
-                            done: Box<
-                    dyn FnOnce(ViewCreationResult<super::host::SavedViewLoaded>),
-                >| {
-                    done(Err(ViewCreationFailure {
-                        error: TabError(error),
-                        cleanup: ViewCreationCleanupState::Pending(cleanup),
-                    }));
-                };
-                let mut document = None;
-                let mut registration = Some(registration);
-                let registered = effects.with_saved_target_registration(
+                let document = match register_saved_target(
+                    &effects,
                     &start_target,
                     &original,
                     &participants,
                     &cancel,
                     &pending,
                     &extra,
-                    &mut |transition| {
-                        let mut register = || {
-                            document =
-                                Some(start_target.register_from_native_admitted(original.clone())?);
-                            Ok(())
-                        };
-                        registration
-                            .take()
-                            .ok_or("Synthetic saved spare registration was consumed")?(
-                            &start_target,
-                            &original,
-                            transition,
-                            &mut register,
-                        )
-                    },
-                );
-                if let Err(error) = registered {
-                    return fail(error, cleanup, done);
-                }
-                let Some(document) = document else {
-                    return fail(
-                        "Synthetic saved spare registration did not commit".into(),
-                        cleanup,
-                        done,
-                    );
+                    registration,
+                    "Synthetic saved spare registration was consumed",
+                    "Synthetic saved spare registration did not commit",
+                ) {
+                    Ok(document) => document,
+                    Err(error) => return done(pending_fail(TabError(error), cleanup)),
                 };
                 let saved_document = document.clone();
                 editors.load_saved_document(
@@ -2825,30 +2747,28 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
                     Box::new(move |outcome| match outcome {
                         Ok(outcome) => prior.begin(Box::new(move |retired| match retired {
                             Ok(()) => done(Ok(ViewCreationReady {
-                                view: super::host::SavedViewLoaded {
+                                view: SavedViewLoaded {
                                     document: saved_document,
                                     outcome,
                                 },
                                 cleanup,
                                 closure: ready_binding.closure.clone(),
-                                reservation: super::host::NativeBrowserBinding {
-                                    registration: super::host::NativeBrowserRegistration::Registered(
-                                        original,
-                                    ),
+                                reservation: NativeBrowserBinding {
+                                    registration: NativeBrowserRegistration::Registered(original),
                                     ..ready_binding
                                 },
                             })),
-                            Err(error) => fail(error, cleanup, done),
+                            Err(error) => done(pending_fail(TabError(error), cleanup)),
                         })),
-                        Err(error) => fail(error.message, cleanup, done),
+                        Err(error) => done(pending_fail(TabError(error.message), cleanup)),
                     }),
                 );
             },
         );
-        Ok(super::host::PreparedSavedView {
+        Ok(PreparedSavedView {
             target: successor_target,
-            binding: proposed,
-            spare_actor: Some(successor_actor),
+            binding: s.proposed,
+            spare_actor: Some(s.successor_actor),
             start,
         })
     }
@@ -2856,13 +2776,13 @@ impl super::host::CapturedSavedShell for ProbeCapturedSavedShell {
 
 struct ProbeDocsDisposal {
     fake: Fake,
-    core: Arc<dyn shell_contract::runtime::Thread>,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-    origin: shell_contract::ipc::NativeRequestOwner,
-    participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-    target: shell_contract::ipc::NativeRequestOwner,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
+    core: Arc<dyn Thread>,
+    effects: OwnedEffectsHost,
+    origin: NativeRequestOwner,
+    participants: Vec<NativeRequestOwner>,
+    target: NativeRequestOwner,
+    cancel: CancelToken,
+    pending: CancelToken,
     running: std::cell::Cell<bool>,
     closed: std::cell::Cell<bool>,
 }
@@ -2903,11 +2823,7 @@ impl super::activation::DocsDisposalOperation for ProbeDocsDisposal {
                 if world.view(view.0).destroyed {
                     return Err("synthetic disposal target was already closed".into());
                 }
-                if world.case["fail"].as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.as_str() == Some("disposeDocs"))
-                }) {
+                if world.fails("disposeDocs") {
                     return Err("synthetic document disposal failed".into());
                 }
                 world.log(vec![json!("teardownDocsRenderer"), json!(view.0)]);
@@ -2923,35 +2839,561 @@ impl super::activation::DocsDisposalOperation for ProbeDocsDisposal {
     }
 }
 
+fn pending_fail<T>(error: TabError, cleanup: ViewCreationCleanup) -> ViewCreationResult<T> {
+    Err(ViewCreationFailure {
+        error,
+        cleanup: ViewCreationCleanupState::Pending(cleanup),
+    })
+}
+
+fn complete_fail<T>(error: TabError) -> ViewCreationResult<T> {
+    Err(ViewCreationFailure {
+        error,
+        cleanup: ViewCreationCleanupState::Complete,
+    })
+}
+
+#[derive(Clone)]
+enum SavedPubAuth {
+    Owned(NativeRequestOwner),
+    Existing(NativeSaveDestination),
+    SavedDocument(NativeSavedDocument),
+    Recovery {
+        receipt: RecoverySeedReceipt,
+        receiver: NativeRequestOwner,
+    },
+}
+
+#[derive(Clone)]
+struct SavedPubGate {
+    auth: SavedPubAuth,
+    participants: Vec<NativeRequestOwner>,
+    cancel: CancelToken,
+    pending: CancelToken,
+    additional: Vec<CancelToken>,
+    effects: OwnedEffectsHost,
+}
+
+impl SavedPubGate {
+    fn extra(&self) -> Vec<&CancelToken> {
+        self.additional.iter().collect()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let extra = self.extra();
+        let (p, c, q) = (&self.participants, &self.cancel, &self.pending);
+        match &self.auth {
+            SavedPubAuth::Owned(origin) => {
+                self.effects
+                    .with_owned_effect_many_extra(origin, p, c, q, &extra, &mut || Ok(()))
+            }
+            SavedPubAuth::Existing(dest) => self.effects.with_existing_document_destination_effect(
+                dest,
+                dest.path(),
+                p,
+                c,
+                q,
+                &extra,
+                &mut || Ok(()),
+            ),
+            SavedPubAuth::SavedDocument(doc) => {
+                self.effects
+                    .with_native_saved_document_input(doc, p, c, q, &extra, &mut |_| Ok(()))
+            }
+            SavedPubAuth::Recovery { receipt, receiver } => self
+                .effects
+                .with_recovery_open_effect_many(receipt, receiver, &[], c, q, &mut || Ok(())),
+        }
+    }
+
+    fn emit_or_check(&self, ack: &super::owned_saved::SavedTabAck) -> Result<(), String> {
+        let Some(args) = ack.event_args() else {
+            return self.check();
+        };
+        let extra = self.extra();
+        let (p, c, q) = (&self.participants, &self.cancel, &self.pending);
+        match &self.auth {
+            SavedPubAuth::Owned(origin) => self.effects.emit_owned_many_extra(
+                origin,
+                p,
+                p.len() - 1,
+                c,
+                q,
+                &extra,
+                "tabs:changed",
+                args,
+            ),
+            SavedPubAuth::Existing(dest) => self.effects.emit_existing_document_save_many_extra(
+                dest.binding(),
+                p,
+                p.len() - 1,
+                c,
+                q,
+                &extra,
+                "tabs:changed",
+                args,
+            ),
+            SavedPubAuth::SavedDocument(doc) => {
+                let Some(shell) = ack.shell else {
+                    return self.check();
+                };
+                let idx = p
+                    .iter()
+                    .position(|o| o.view == shell.view)
+                    .ok_or("Synthetic saved event recipient unavailable")?;
+                self.effects.emit_native_saved_document_input(
+                    doc,
+                    p,
+                    idx,
+                    c,
+                    q,
+                    &extra,
+                    "tabs:changed",
+                    args,
+                )
+            }
+            SavedPubAuth::Recovery { receipt, receiver } => self.effects.emit_recovery_open_many(
+                receipt,
+                receiver,
+                std::slice::from_ref(receiver),
+                0,
+                c,
+                q,
+                "tabs:changed",
+                args,
+            ),
+        }
+    }
+
+    fn post_title(
+        &self,
+        reservation: WindowReservation,
+        title: String,
+        done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) {
+        let task = Box::new(move || reservation.set_title(&title));
+        let (p, c, q, a) = (
+            self.participants.clone(),
+            self.cancel.clone(),
+            self.pending.clone(),
+            self.additional.clone(),
+        );
+        match &self.auth {
+            SavedPubAuth::Owned(origin) => {
+                self.effects
+                    .post_ui_owned_many_extra(origin.clone(), p, c, q, a, task, done)
+            }
+            SavedPubAuth::Existing(dest) => self.effects.post_ui_existing_document_save_extra(
+                dest.binding().clone(),
+                p,
+                c,
+                q,
+                a,
+                task,
+                done,
+            ),
+            SavedPubAuth::SavedDocument(doc) => self.effects.post_ui_native_saved_document_input(
+                doc.clone(),
+                p,
+                c,
+                q,
+                a,
+                task,
+                done,
+            ),
+            SavedPubAuth::Recovery { .. } => done(Ok(())),
+        }
+    }
+}
+
 impl Hooks {
     fn log(&self, name: &str, args: Vec<Value>) {
         let mut line = vec![Value::from(name)];
         line.extend(args);
         self.0.w().log(line);
     }
+    fn effects(&self, missing: &str) -> Result<OwnedEffectsHost, String> {
+        self.1
+            .hosts
+            .get::<OwnedEffectsHost>()
+            .cloned()
+            .ok_or_else(|| missing.to_owned())
+    }
+    fn diagram_refusal_for(&self, path: &str) -> Option<String> {
+        let world = self.0.w();
+        world.case["refuse"]
+            .as_array()
+            .and_then(|refused| {
+                refused
+                    .iter()
+                    .find(|item| item["path"].as_str() == Some(path))
+            })
+            .and_then(|item| item["reason"].as_str().map(str::to_owned))
+    }
+    fn run_native_open_file_effect<T>(
+        &self,
+        operation: &NativeInvocationOperation,
+        expected: &NativeEditorCommand,
+        require_path: Option<&str>,
+        mismatch: &str,
+        not_admitted: &str,
+        mut action: impl FnMut() -> T,
+    ) -> Result<T, String> {
+        let matches_cmd = operation.is_root_native_command()
+            && match (expected, require_path) {
+                (NativeEditorCommand::OpenFile { path: selected, .. }, Some(path)) => {
+                    selected == std::path::Path::new(path)
+                }
+                (NativeEditorCommand::OpenFile { .. }, None) => true,
+                _ => false,
+            };
+        if !matches_cmd {
+            return Err(mismatch.to_owned());
+        }
+        let effects = self.effects("Synthetic ownership service unavailable")?;
+        let cancel = operation.cancel().clone();
+        let mut out = None;
+        effects.with_native_command_preparation_effect(
+            operation,
+            expected,
+            &[],
+            &cancel,
+            &cancel,
+            &mut || {
+                out = Some(action());
+                Ok(())
+            },
+        )?;
+        out.ok_or_else(|| not_admitted.to_owned())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_saved_pub(
+        &self,
+        auth: SavedPubAuth,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        capture_windows: bool,
+    ) -> Result<super::owned_saved::SavedPublication, String> {
+        let gate = SavedPubGate {
+            auth,
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+        };
+        gate.check()?;
+        let windows = capture_windows.then(|| {
+            self.0
+                .w()
+                .windows
+                .iter()
+                .map(|(id, window)| {
+                    let id = WindowId(*id);
+                    (id, WindowReservation::new(id, window.proof.clone()))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        let core = self.1.core.clone();
+        let session_gate = gate.clone();
+        Ok(super::owned_saved::SavedPublication {
+            publish: Rc::new(move |ack, done| {
+                if let Err(error) = gate.emit_or_check(&ack) {
+                    return done(Err(error));
+                }
+                let Some(windows) = &windows else {
+                    return done(Ok(()));
+                };
+                match ack.detached_title {
+                    None => done(Ok(())),
+                    Some((reservation, title)) => {
+                        if !windows
+                            .get(&reservation.window())
+                            .is_some_and(|captured| captured.same_reservation(&reservation))
+                        {
+                            return done(Err("The synthetic detached window was replaced".into()));
+                        }
+                        let done = crate::home_files::back_to_core(core.clone(), done);
+                        gate.post_title(reservation, title, done);
+                    }
+                }
+            }),
+            session: Box::new(move |_| {
+                session_gate.check()?;
+                Ok(shell_contract::hosts::SavedSessionReceipt::NoPublication)
+            }),
+        })
+    }
     fn create_prepared(&self, name: &str, args: Vec<Value>, kind: TabKind) -> TabResult<ViewId> {
         let mut w = self.0.w();
         let mut line = vec![Value::from(name)];
         line.extend(args);
         w.log(line);
-        if w.case["fail"]
-            .as_array()
-            .is_some_and(|fail| fail.iter().any(|item| item.as_str() == Some(name)))
-        {
+        if w.fails(name) {
             return Err(TabError("create failed".into()));
         }
         let view = w.make_view();
         w.kinds.insert(view.0, kind);
         Ok(view)
     }
+    fn permit_step(
+        &self,
+        effects: &OwnedEffectsHost,
+        action: ProbePermitAction,
+        missing: &'static str,
+    ) -> PreparedTabUiStep {
+        let (effects, core, ui) = (effects.clone(), self.1.core.clone(), self.1.ui.clone());
+        PreparedTabUiStep::new(Box::new(
+            move |authority, participants, cancel, pending, permit, done| {
+                let Some(permit) = permit else {
+                    return done(Err(missing.into()));
+                };
+                Rc::new(ProbeCloseRetry {
+                    ui,
+                    core,
+                    effects,
+                    authority,
+                    participants,
+                    cancel,
+                    pending,
+                    action,
+                    permit: RefCell::new(Some(permit)),
+                })
+                .start(done);
+            },
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn post_activation_ui(
+        &self,
+        effects: OwnedEffectsHost,
+        authority: TabActivationAuthority,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        done: TabUiDone,
+        action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    ) {
+        let reply = crate::home_files::back_to_core(self.1.core.clone(), done);
+        self.1.ui.post(Box::new(move || {
+            reply(probe_activation_ui(
+                &effects,
+                &authority,
+                &participants,
+                &cancel,
+                &pending,
+                action,
+            ));
+        }));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn with_docs_captured_many(
+        &self,
+        view: ViewId,
+        origin: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
+        not_admitted: &'static str,
+        then: Then<bool>,
+        mut body: impl FnMut(&mut World) -> Result<bool, IpcError>,
+    ) {
+        if destination.view != view {
+            return then(Err(probe_saved_error("synthetic Docs owner mismatch")));
+        }
+        let effects = match self.effects("synthetic ownership service unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return then(Err(probe_saved_error(error))),
+        };
+        participants.push(destination);
+        let mut answer = None;
+        let admitted =
+            effects.with_owned_effect_many(&origin, &participants, &cancel, &pending, &mut || {
+                answer = Some(body(&mut self.0.w()));
+                Ok(())
+            });
+        then(match admitted {
+            Err(message) => Err(probe_saved_error(message)),
+            Ok(()) => answer.unwrap_or_else(|| Err(probe_saved_error(not_admitted))),
+        });
+    }
+
+    fn commit_workbook_and_seed(
+        &self,
+        view: ViewId,
+        workbook: Option<&str>,
+        seed: Option<EditorSeed>,
+        token: &Arc<()>,
+    ) -> Option<Option<(EditorSeed, Option<Arc<()>>)>> {
+        let mut world = self.0.w();
+        if let Some(path) = workbook {
+            world.log(vec![
+                json!("queueWorkbookForView"),
+                json!(view.0),
+                json!(path),
+            ]);
+        }
+        seed.map(|seed| {
+            if let EditorSeed::DocsAi { new_blank, content } = &seed {
+                for line in docs_ai_seed_logs(view, *new_blank, content) {
+                    world.log(line);
+                }
+            }
+            let prior = world.generated.insert(view, seed);
+            let prior_token = world.generated_tokens.insert(view, token.clone());
+            prior.map(|seed| (seed, prior_token))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_slot_rollback<T: 'static>(
+        &self,
+        rollback: &EditorSeedRollbackStore,
+        kind: SlotKind<T>,
+        view: ViewId,
+        created: &RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+        token: Arc<()>,
+        displaced: Option<(T, Option<Arc<()>>)>,
+    ) {
+        rollback.borrow_mut().push(ProbeSlotRollback::new(
+            kind,
+            self.0.clone(),
+            view,
+            created.clone(),
+            reservation.clone(),
+            owner.clone(),
+            token,
+            displaced,
+        ));
+    }
+
+    fn run_owned_effect_many<T>(
+        &self,
+        origin: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        not_admitted: &str,
+        mut body: impl FnMut() -> T,
+    ) -> Result<T, String> {
+        let effects = self.effects("Synthetic ownership service unavailable")?;
+        let mut out = None;
+        effects.with_owned_effect_many(origin, participants, cancel, pending, &mut || {
+            out = Some(body());
+            Ok(())
+        })?;
+        out.ok_or_else(|| not_admitted.to_owned())
+    }
+}
+
+macro_rules! log_hook {
+    ($($fn_name:ident ($($arg:ident : $ty:ty),*) => $log_name:literal [$($expr:expr),*];)*) => {
+        $(
+            fn $fn_name(&self, $($arg: $ty),*) {
+                self.log($log_name, vec![$($expr),*]);
+            }
+        )*
+    };
+}
+
+macro_rules! native_open_hook {
+    ($($fn_name:ident ($($arg:ident : $ty:ty),* => $ret:ty, $req_path:expr, $mismatch:literal, $not_admitted:literal, |$s:ident| $body:expr);)*) => {
+        $(
+            fn $fn_name(
+                &self,
+                $($arg: $ty,)*
+                operation: NativeInvocationOperation,
+                expected: NativeEditorCommand,
+                done: Box<dyn FnOnce(Result<$ret, String>)>,
+            ) {
+                let $s = self;
+                done($s.run_native_open_file_effect(&operation, &expected, $req_path, $mismatch, $not_admitted, || $body));
+            }
+        )*
+    };
+}
+
+macro_rules! owned_many_hook {
+    ($($fn_name:ident ($($arg:ident : $ty:ty),* => $ret:ty, $not_admitted:literal, |$s:ident| $body:expr);)*) => {
+        $(
+            fn $fn_name(
+                &self,
+                $($arg: $ty,)*
+                origin: NativeRequestOwner,
+                participants: Vec<NativeRequestOwner>,
+                cancel: CancelToken,
+                pending: CancelToken,
+                done: Box<dyn FnOnce(Result<$ret, String>)>,
+            ) {
+                let $s = self;
+                done($s.run_owned_effect_many(&origin, &participants, &cancel, &pending, $not_admitted, || $body));
+            }
+        )*
+    };
+}
+
+macro_rules! no_probe_opener {
+    ($($fn_name:ident ($t3:ty, $ret:ty);)*) => {
+        $(
+            fn $fn_name(&self, _: &Opener, _: &UnloadedTabOpenContext, _: $t3, done: Box<dyn FnOnce(Result<$ret, String>)>) {
+                done(Err("no opener in the probe".into()));
+            }
+        )*
+    };
+    (with_tokens $($fn_name:ident ($t3:ty, $ret:ty);)*) => {
+        $(
+            fn $fn_name(&self, _: &Opener, _: &UnloadedTabOpenContext, _: $t3, _: CancelToken, _: CancelToken, done: Box<dyn FnOnce(Result<$ret, String>)>) {
+                done(Err("no opener in the probe".into()));
+            }
+        )*
+    };
+}
+
+#[derive(Clone)]
+struct ActivationPubCtx {
+    events: Arc<SyntheticOwnedEffects>,
+    revision: SplitMemoryRevision,
+    effects: OwnedEffectsHost,
+    origin: TabActivationAuthority,
+    participants: Vec<NativeRequestOwner>,
+    cancel: CancelToken,
+    pending: CancelToken,
+}
+
+impl ActivationPubCtx {
+    fn emit(
+        &self,
+        target: usize,
+        channel: &'static str,
+        args: Vec<shell_contract::IpcValue>,
+    ) -> Result<(), String> {
+        probe_activation_emit(
+            self.events.as_ref(),
+            &self.revision,
+            &self.effects,
+            &self.origin,
+            &self.participants,
+            target,
+            &self.cancel,
+            &self.pending,
+            channel,
+            args,
+        )
+    }
 }
 
 fn synthetic_created_effect<T>(
-    source: &shell_contract::ipc::NativeRequestOwner,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    created: &shell_contract::runtime::RendererGeneration,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    source: &NativeRequestOwner,
+    participants: &[NativeRequestOwner],
+    created: &RendererGeneration,
+    cancel: &CancelToken,
+    pending: &CancelToken,
     effect: impl FnOnce() -> T,
 ) -> TabResult<T> {
     let mut generations = vec![created];
@@ -2981,10 +3423,9 @@ fn synthetic_created_effect<T>(
     }
     let mut tokens = vec![cancel, pending];
     tokens.extend(losses.iter());
-    let mut generations =
-        shell_contract::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = shell_contract::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = shell_contract::runtime::CancelTokenGatePlan::from_tokens(tokens);
+    let mut generations = RendererGenerationGatePlan::from_generations(generations);
+    let mut pdf = PdfDocumentGatePlan::new(&pdf);
+    let mut tokens = CancelTokenGatePlan::from_tokens(tokens);
     generations
         .with_active(|| pdf.with_live(|| tokens.with_active(effect)))
         .flatten()
@@ -2993,161 +3434,26 @@ fn synthetic_created_effect<T>(
 }
 
 fn probe_activation_effect(
-    effects: &shell_contract::hosts::OwnedEffectsHost,
-    authority: &super::activation::TabActivationAuthority,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    effects: &OwnedEffectsHost,
+    authority: &TabActivationAuthority,
+    participants: &[NativeRequestOwner],
+    cancel: &CancelToken,
+    pending: &CancelToken,
     effect: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    match authority {
-        super::activation::TabActivationAuthority::Interactive(origin) => {
-            effects.with_owned_effect_many(origin, participants, cancel, pending, effect)
-        }
-        super::activation::TabActivationAuthority::NativeInvocation { document, owner } => {
-            shell_contract::hosts::synthetic::with_native_invocation(
-                document,
-                owner,
-                participants,
-                cancel,
-                pending,
-                effect,
-            )
-        }
-        super::activation::TabActivationAuthority::NativeOperation { operation, owner } => effects
-            .with_native_operation_effect(operation, owner, participants, cancel, pending, effect),
-        super::activation::TabActivationAuthority::StartupRecovery {
-            startup,
-            shell,
-            child,
-            owner,
-        } => effects.with_startup_recovery_effect(
-            startup,
-            shell,
-            child,
-            owner,
-            participants,
-            cancel,
-            pending,
-            effect,
-        ),
-        super::activation::TabActivationAuthority::CommandRecovery {
-            command,
-            child,
-            owner,
-        } => effects.with_command_recovery_target_effect(
-            command,
-            child,
-            owner,
-            participants,
-            cancel,
-            pending,
-            effect,
-        ),
-        super::activation::TabActivationAuthority::ExistingDocumentSave {
-            path,
-            owner,
-            additional,
-        } => {
-            let mut captured = vec![owner.clone()];
-            captured.extend_from_slice(participants);
-            path.with_effect(effects, &captured, cancel, pending, additional, effect)
-        }
-        super::activation::TabActivationAuthority::SavedDocument {
-            document,
-            owner,
-            additional,
-        } => {
-            let extra: Vec<_> = additional.iter().collect();
-            effects.with_native_saved_document_same_origin(
-                document,
-                owner,
-                cancel,
-                participants,
-                cancel,
-                pending,
-                &extra,
-                &mut |_| effect(),
-            )
-        }
-        super::activation::TabActivationAuthority::NativeSaveReload { receipt, owner } => effects
-            .with_native_save_reload_many_effect(
-                receipt,
-                owner,
-                participants,
-                cancel,
-                pending,
-                effect,
-            ),
-        super::activation::TabActivationAuthority::NativeCommand {
-            operation,
-            expected,
-            owner,
-        } => {
-            let mut captured = vec![owner.clone()];
-            captured.extend_from_slice(participants);
-            effects.with_native_command_preparation_effect(
-                operation, expected, &captured, cancel, pending, effect,
-            )
-        }
-        super::activation::TabActivationAuthority::NativeCommandTarget {
-            document,
-            expected,
-            owner,
-        } => effects.with_native_command_target_effect(
-            document.operation(),
-            expected,
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            effect,
-        ),
-        super::activation::TabActivationAuthority::StartupCommand {
-            startup,
-            shell,
-            child,
-            expected,
-            owner,
-        } => {
-            let mut captured = vec![owner.clone()];
-            captured.extend_from_slice(participants);
-            effects.with_startup_command_preparation_effect(
-                startup, shell, child, expected, &captured, cancel, pending, effect,
-            )
-        }
-        super::activation::TabActivationAuthority::StartupCommandTarget {
-            startup,
-            shell,
-            document,
-            expected,
-            owner,
-        } => effects.with_startup_command_target_effect(
-            startup,
-            shell,
-            document.operation(),
-            expected,
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            effect,
-        ),
-    }
+    authority.with_effect(effects, participants, cancel, pending, effect)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn probe_activation_emit(
-    events: &shell_contract::hosts::synthetic::SyntheticOwnedEffects,
-    revision: &super::activation::SplitMemoryRevision,
-    effects: &shell_contract::hosts::OwnedEffectsHost,
-    authority: &super::activation::TabActivationAuthority,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
+    events: &synthetic::SyntheticOwnedEffects,
+    revision: &SplitMemoryRevision,
+    effects: &OwnedEffectsHost,
+    authority: &TabActivationAuthority,
+    participants: &[NativeRequestOwner],
     target: usize,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    cancel: &CancelToken,
+    pending: &CancelToken,
     channel: &'static str,
     args: Vec<shell_contract::IpcValue>,
 ) -> Result<(), String> {
@@ -3172,11 +3478,11 @@ fn probe_activation_emit(
 }
 
 fn probe_activation_ui(
-    effects: &shell_contract::hosts::OwnedEffectsHost,
-    authority: &super::activation::TabActivationAuthority,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    effects: &OwnedEffectsHost,
+    authority: &TabActivationAuthority,
+    participants: &[NativeRequestOwner],
+    cancel: &CancelToken,
+    pending: &CancelToken,
     action: Box<dyn FnOnce() -> Result<(), String> + Send>,
 ) -> Result<(), String> {
     let mut action = Some(action);
@@ -3201,26 +3507,26 @@ enum ProbePermitAction {
         fake: Fake,
         window: WindowId,
         view: ViewId,
-        reservation: shell_contract::ipc::NativeClosureReservation,
-        owner: shell_contract::ipc::NativeBrowserOwner,
+        reservation: NativeClosureReservation,
+        owner: NativeBrowserOwner,
     },
-    Close(Arc<dyn super::host::NativeBrowserCloseProducer>),
+    Close(Arc<dyn NativeBrowserCloseProducer>),
 }
 
 struct ProbeCloseRetry {
-    ui: Arc<dyn shell_contract::runtime::Thread>,
-    core: Arc<dyn shell_contract::runtime::Thread>,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-    authority: super::activation::TabActivationAuthority,
-    participants: Arc<[shell_contract::ipc::NativeRequestOwner]>,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
+    ui: Arc<dyn Thread>,
+    core: Arc<dyn Thread>,
+    effects: OwnedEffectsHost,
+    authority: TabActivationAuthority,
+    participants: Arc<[NativeRequestOwner]>,
+    cancel: CancelToken,
+    pending: CancelToken,
     action: ProbePermitAction,
-    permit: std::cell::RefCell<Option<shell_contract::ipc::NativeBrowserClosePermit>>,
+    permit: std::cell::RefCell<Option<NativeBrowserClosePermit>>,
 }
 
 impl ProbeCloseRetry {
-    fn start(self: Rc<Self>, done: super::activation::TabUiStepDone) {
+    fn start(self: Rc<Self>, done: TabUiStepDone) {
         let permit = self.permit.borrow_mut().take();
         let Some(permit) = permit else {
             return done(Err("The synthetic close permit is already in flight".into()));
@@ -3229,24 +3535,20 @@ impl ProbeCloseRetry {
         let reply = crate::home_files::back_to_core(
             self.core.clone(),
             move |result: Result<
-                Option<shell_contract::ipc::NativeBrowserClosePermit>,
-                (String, shell_contract::ipc::NativeBrowserClosePermit),
+                Option<NativeBrowserClosePermit>,
+                (String, NativeBrowserClosePermit),
             >| {
                 match result {
-                    Ok(Some(permit)) => done(Ok(
-                        super::activation::TabUiStepOutcome::AppliedWithClosePermit(permit),
-                    )),
-                    Ok(None) => done(Ok(super::activation::TabUiStepOutcome::Applied)),
+                    Ok(Some(permit)) => done(Ok(TabUiStepOutcome::AppliedWithClosePermit(permit))),
+                    Ok(None) => done(Ok(TabUiStepOutcome::Applied)),
                     Err((error, permit)) => {
                         *state.permit.borrow_mut() = Some(permit);
                         let retry_state = state.clone();
                         let retry = Rc::new(move |done| retry_state.clone().start(done));
-                        done(Ok(
-                            super::activation::TabUiStepOutcome::CommittedCleanupPending {
-                                error,
-                                retry,
-                            },
-                        ));
+                        done(Ok(TabUiStepOutcome::CommittedCleanupPending {
+                            error,
+                            retry,
+                        }));
                     }
                 }
             },
@@ -3304,35 +3606,33 @@ impl ProbeCloseRetry {
 }
 
 impl TabHooks for Hooks {
-    fn cleanup_lifetime(&self) -> shell_contract::runtime::CancelToken {
+    fn cleanup_lifetime(&self) -> CancelToken {
         self.0.w().cleanup_lifetime.clone()
     }
     fn register_generated_path_task(
         &self,
         task: std::sync::Arc<dyn shell_contract::hosts::GeneratedPathPending>,
     ) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> {
-        self.1.hosts.get::<std::sync::Arc<shell_contract::hosts::synthetic::SyntheticGeneratedCleanupRegistry>>()
-            .ok_or_else(|| "The synthetic generated cleanup registry is unavailable".to_owned())?.register(task)
+        self.1
+            .hosts
+            .get::<std::sync::Arc<synthetic::SyntheticGeneratedCleanupRegistry>>()
+            .ok_or_else(|| "The synthetic generated cleanup registry is unavailable".to_owned())?
+            .register(task)
     }
     fn capture_generated_retry_prompt(
         &self,
         shell: ShellWindow,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        output: shell_contract::ipc::SavedPublication,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
+        owner: NativeRequestOwner,
+        output: ContractSavedPublication,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
     ) -> Result<Rc<dyn super::host::CapturedGeneratedRetryPrompt>, String> {
         if owner.view != shell.view {
             return Err("The synthetic retry owner does not match its shell".into());
         }
-        let effects = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or("Synthetic retry authority unavailable")?;
+        let effects = self.effects("Synthetic retry authority unavailable")?;
         participants.push(owner);
         let extra: Vec<_> = additional.iter().collect();
         let mut captured = None;
@@ -3371,17 +3671,12 @@ impl TabHooks for Hooks {
     fn capture_saved_shell(
         &self,
         shell: ShellWindow,
-        owner: shell_contract::ipc::NativeRequestOwner,
+        owner: NativeRequestOwner,
     ) -> Result<Rc<dyn super::host::CapturedSavedShell>, String> {
         if owner.view != shell.view {
             return Err("Synthetic saved shell owner does not match".into());
         }
-        let effects = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or("Synthetic saved shell authority unavailable")?;
+        let effects = self.effects("Synthetic saved shell authority unavailable")?;
         let loss = owner
             .loss_token()
             .ok_or("Synthetic saved shell lifetime unavailable")?;
@@ -3413,20 +3708,15 @@ impl TabHooks for Hooks {
     fn prepare_activation_ui(
         &self,
         shell: ShellWindow,
-        shell_owner: &shell_contract::ipc::NativeRequestOwner,
+        shell_owner: &NativeRequestOwner,
         target: Option<ViewId>,
         effects: &[main_core::shell::tab_manager::TabActivationEffect<
             ViewId,
-            super::host::RetainedSpareBinding,
+            RetainedSpareBinding,
         >],
     ) -> Result<super::activation::PreparedTabUiBatch, String> {
         use main_core::shell::tab_manager::TabActivationEffect;
-        let owners = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or("synthetic ownership service unavailable")?;
+        let owners = self.effects("synthetic ownership service unavailable")?;
         let capture = |view: ViewId| {
             let generation = self
                 .1
@@ -3465,12 +3755,12 @@ impl TabHooks for Hooks {
                 && view != shell.view
                 && !participants
                     .iter()
-                    .any(|owner: &shell_contract::ipc::NativeRequestOwner| owner.view == view)
+                    .any(|owner: &NativeRequestOwner| owner.view == view)
             {
                 match effect {
                     TabActivationEffect::RemoveChild(_, binding)
                     | TabActivationEffect::Close(_, binding) => {
-                        if let super::host::NativeBrowserRegistration::Registered(owner) =
+                        if let NativeBrowserRegistration::Registered(owner) =
                             &binding.browser.registration
                         {
                             if owner.view != view {
@@ -3490,39 +3780,36 @@ impl TabHooks for Hooks {
         }
         let mut steps = Vec::with_capacity(effects.len());
         for effect in effects {
+            let fake = self.0.clone();
             let action: Option<Box<dyn FnOnce() -> Result<(), String> + Send>> = match effect {
                 TabActivationEffect::Visible(view, visible) => {
-                    let (fake, view, visible) = (self.0.clone(), *view, *visible);
+                    let (view, visible) = (*view, *visible);
                     Some(Box::new(move || {
                         fake.view_set_visible(view, visible);
                         Ok(())
                     }))
                 }
                 TabActivationEffect::Bounds(view, bounds) => {
-                    let (fake, view, bounds) = (self.0.clone(), *view, *bounds);
+                    let (view, bounds) = (*view, *bounds);
                     Some(Box::new(move || {
                         fake.view_set_bounds(view, &bounds);
                         Ok(())
                     }))
                 }
                 TabActivationEffect::Focus(view) => {
-                    let (fake, view) = (self.0.clone(), *view);
+                    let view = *view;
                     Some(Box::new(move || {
                         fake.view_focus(view);
                         Ok(())
                     }))
                 }
-                TabActivationEffect::FocusShell => {
-                    let fake = self.0.clone();
-                    Some(Box::new(move || {
-                        fake.view_focus(shell.view);
-                        Ok(())
-                    }))
-                }
+                TabActivationEffect::FocusShell => Some(Box::new(move || {
+                    fake.view_focus(shell.view);
+                    Ok(())
+                })),
                 TabActivationEffect::Menu(kind) => {
-                    let (fake, kind) = (self.0.clone(), *kind);
-                    // TypeScript's applyMenuFor rebuilds the menu without a call
-                    // of the world's log
+                    let kind = *kind;
+                    // TypeScript's applyMenuFor rebuilds the menu without a call of the world's log
                     Some(Box::new(move || {
                         fake.w().active_menu = Some((kind, target));
                         Ok(())
@@ -3530,64 +3817,25 @@ impl TabHooks for Hooks {
                 }
                 TabActivationEffect::RemoveChild(view, binding) => {
                     let action = ProbePermitAction::Remove {
-                        fake: self.0.clone(),
+                        fake,
                         window: shell.window,
                         view: *view,
                         reservation: binding.browser.reservation.clone(),
                         owner: binding.browser.owner.clone(),
                     };
-                    let effects = owners.clone();
-                    let core = self.1.core.clone();
-                    let ui = self.1.ui.clone();
-                    steps.push(Some(super::activation::PreparedTabUiStep::new(Box::new(
-                        move |authority, participants, cancel, pending, permit, done| {
-                            let Some(permit) = permit else {
-                                return done(Err(
-                                    "The synthetic removal permit is unavailable".into()
-                                ));
-                            };
-                            Rc::new(ProbeCloseRetry {
-                                ui,
-                                core,
-                                effects,
-                                authority,
-                                participants,
-                                cancel,
-                                pending,
-                                action,
-                                permit: std::cell::RefCell::new(Some(permit)),
-                            })
-                            .start(done);
-                        },
-                    ))));
+                    steps.push(Some(self.permit_step(
+                        &owners,
+                        action,
+                        "The synthetic removal permit is unavailable",
+                    )));
                     continue;
                 }
                 TabActivationEffect::Close(_, binding) => {
-                    let action = ProbePermitAction::Close(binding.browser.producer.clone());
-                    let effects = owners.clone();
-                    let core = self.1.core.clone();
-                    let ui = self.1.ui.clone();
-                    steps.push(Some(super::activation::PreparedTabUiStep::new(Box::new(
-                        move |authority, participants, cancel, pending, permit, done| {
-                            let Some(permit) = permit else {
-                                return done(Err(
-                                    "The synthetic close permit is unavailable".into()
-                                ));
-                            };
-                            Rc::new(ProbeCloseRetry {
-                                ui,
-                                core,
-                                effects,
-                                authority,
-                                participants,
-                                cancel,
-                                pending,
-                                action,
-                                permit: std::cell::RefCell::new(Some(permit)),
-                            })
-                            .start(done);
-                        },
-                    ))));
+                    steps.push(Some(self.permit_step(
+                        &owners,
+                        ProbePermitAction::Close(binding.browser.producer.clone()),
+                        "The synthetic close permit is unavailable",
+                    )));
                     continue;
                 }
                 TabActivationEffect::SetSpareTimer(_)
@@ -3603,7 +3851,7 @@ impl TabHooks for Hooks {
                 let core = self.1.core.clone();
                 let ui = self.1.ui.clone();
                 let fake = self.0.clone();
-                super::activation::PreparedTabUiStep::new(Box::new(
+                PreparedTabUiStep::new(Box::new(
                     move |origin, participants, cancel, pending, permit, done| {
                         if permit.is_some() {
                             return done(Err("Unexpected synthetic close permit".into()));
@@ -3611,16 +3859,12 @@ impl TabHooks for Hooks {
                         let reply = crate::home_files::back_to_core(
                             core,
                             move |result: Result<(), String>| {
-                                done(result.map(|()| super::activation::TabUiStepOutcome::Applied))
+                                done(result.map(|()| TabUiStepOutcome::Applied))
                             },
                         );
                         ui.post(Box::new(move || {
                             let action = Box::new(move || {
-                                if fake.w().case["fail"].as_array().is_some_and(|items| {
-                                    items
-                                        .iter()
-                                        .any(|item| item.as_str() == Some("activationUi"))
-                                }) {
+                                if fake.w().fails("activationUi") {
                                     return Err("synthetic activation UI failed".into());
                                 }
                                 action()
@@ -3648,12 +3892,12 @@ impl TabHooks for Hooks {
     fn prepare_docs_disposal_owned(
         &self,
         view: ViewId,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        target: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        target: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
     ) -> Result<Rc<dyn super::activation::DocsDisposalOperation>, String> {
         if target.view != view || self.0.view_destroyed(view) {
             return Err("synthetic disposal target unavailable".into());
@@ -3662,12 +3906,7 @@ impl TabHooks for Hooks {
             .context
             .renderer()
             .ok_or("synthetic disposal renderer unavailable")?;
-        let effects = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or("synthetic ownership service unavailable")?;
+        let effects = self.effects("synthetic ownership service unavailable")?;
         participants.push(destination);
         participants.push(target.clone());
         effects.with_owned_effect_many(
@@ -3693,14 +3932,14 @@ impl TabHooks for Hooks {
 
     fn prepare_activation_publication_owned(
         &self,
-        origin: super::activation::TabActivationAuthority,
-        shell: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        origin: TabActivationAuthority,
+        shell: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        effects: OwnedEffectsHost,
         snapshot: super::activation::TabActivationPublicationSnapshot,
-    ) -> Result<super::activation::PreparedTabActivationPublication, String> {
+    ) -> Result<PreparedTabActivationPublication, String> {
         participants.push(shell);
         let shell_index = participants.len() - 1;
         probe_activation_effect(
@@ -3739,105 +3978,71 @@ impl TabHooks for Hooks {
         ];
         let split_state = snapshot.split.clone();
         let persisted = snapshot.split.as_ref().map(|state| state.to_value());
-        let changed_revision = snapshot.split_memory_revision.clone();
-        let split_revision = snapshot.split_memory_revision.clone();
         let events = self
             .1
             .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
+            .get::<Arc<SyntheticOwnedEffects>>()
             .cloned()
             .ok_or("synthetic event publication unavailable")?;
-        let changed_events = events.clone();
-        let split_events = events;
-        let changed_origin = origin.clone();
-        let changed_participants = participants.clone();
-        let changed_cancel = cancel.clone();
-        let changed_pending = pending.clone();
-        let changed_effects = effects.clone();
-        let changed = Box::new(move |done: super::activation::TabUiStepDone| {
+        let ctx = ActivationPubCtx {
+            events,
+            revision: snapshot.split_memory_revision,
+            effects,
+            origin,
+            participants,
+            cancel,
+            pending,
+        };
+        let changed_ctx = ctx.clone();
+        let changed = Box::new(move |done: TabUiStepDone| {
             done(
-                probe_activation_emit(
-                    changed_events.as_ref(),
-                    &changed_revision,
-                    &changed_effects,
-                    &changed_origin,
-                    &changed_participants,
-                    shell_index,
-                    &changed_cancel,
-                    &changed_pending,
-                    "tabs:changed",
-                    changed_args,
-                )
-                .map(|()| super::activation::TabUiStepOutcome::Applied),
+                changed_ctx
+                    .emit(shell_index, "tabs:changed", changed_args)
+                    .map(|()| TabUiStepOutcome::Applied),
             );
         });
-        let split_origin = origin.clone();
-        let split_participants = participants.clone();
-        let split_cancel = cancel.clone();
-        let split_pending = pending.clone();
-        let split_effects = effects.clone();
-        let split = Box::new(
-            move |ratio_only: bool, done: super::activation::TabUiStepDone| {
-                let result = (|| -> Result<(), String> {
-                    if !ratio_only {
-                        for (id, index) in &recipients {
-                            let role = split_state.as_ref().and_then(|state| {
-                                let pane = if id == &state.a_tab_id {
-                                    "a"
-                                } else if id == &state.b_tab_id {
-                                    "b"
-                                } else {
-                                    return None;
-                                };
-                                Some(if state.focus.as_str() == pane {
-                                    "focus"
-                                } else {
-                                    "secondary"
-                                })
-                            });
-                            probe_activation_emit(
-                                split_events.as_ref(),
-                                &split_revision,
-                                &split_effects,
-                                &split_origin,
-                                &split_participants,
-                                *index,
-                                &split_cancel,
-                                &split_pending,
-                                "app:split-role-changed",
-                                vec![role.map_or(shell_contract::IpcValue::Null, |role| {
-                                    shell_contract::IpcValue::String(role.into())
-                                })],
-                            )?;
-                        }
+        let split_ctx = ctx.clone();
+        let split = Box::new(move |ratio_only: bool, done: TabUiStepDone| {
+            let result = (|| -> Result<(), String> {
+                if !ratio_only {
+                    for (id, index) in &recipients {
+                        let role = split_state.as_ref().and_then(|state| {
+                            let pane = if id == &state.a_tab_id {
+                                "a"
+                            } else if id == &state.b_tab_id {
+                                "b"
+                            } else {
+                                return None;
+                            };
+                            Some(if state.focus.as_str() == pane {
+                                "focus"
+                            } else {
+                                "secondary"
+                            })
+                        });
+                        split_ctx.emit(
+                            *index,
+                            "app:split-role-changed",
+                            vec![role.map_or(shell_contract::IpcValue::Null, |role| {
+                                shell_contract::IpcValue::String(role.into())
+                            })],
+                        )?;
                     }
-                    probe_activation_emit(
-                        split_events.as_ref(),
-                        &split_revision,
-                        &split_effects,
-                        &split_origin,
-                        &split_participants,
-                        shell_index,
-                        &split_cancel,
-                        &split_pending,
-                        "tabs:split-changed",
-                        split_args,
-                    )
-                })();
-                done(result.map(|()| super::activation::TabUiStepOutcome::Applied));
-            },
-        );
+                }
+                split_ctx.emit(shell_index, "tabs:split-changed", split_args)
+            })();
+            done(result.map(|()| TabUiStepOutcome::Applied));
+        });
         let log = self.0.clone();
-        let revision = snapshot.split_memory_revision;
-        let persist_split = Box::new(move |done: super::activation::TabUiStepDone| {
+        let persist_split = Box::new(move |done: TabUiStepDone| {
             let result = probe_activation_effect(
-                &effects,
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
+                &ctx.effects,
+                &ctx.origin,
+                &ctx.participants,
+                &ctx.cancel,
+                &ctx.pending,
                 &mut || {
-                    revision
+                    ctx.revision
                         .with_current_commit(|| {
                             log.w().log(vec![
                                 json!("persistSplitMemory"),
@@ -3848,9 +4053,9 @@ impl TabHooks for Hooks {
                     Ok(())
                 },
             );
-            done(result.map(|()| super::activation::TabUiStepOutcome::Applied));
+            done(result.map(|()| TabUiStepOutcome::Applied));
         });
-        Ok(super::activation::PreparedTabActivationPublication {
+        Ok(PreparedTabActivationPublication {
             changed,
             split,
             persist_split,
@@ -3871,14 +4076,13 @@ impl TabHooks for Hooks {
     }
     fn create_spare_view_owned(
         &self,
-        startup: shell_contract::ipc::NativeInvocationOperation,
-        shell: shell_contract::ipc::NativeRequestOwner,
-        cleanup_token: shell_contract::runtime::CancelToken,
-        rollback: super::host::EditorSeedRollbackStore,
-        spare_actor: super::host::SpareActorSlot,
-        done: Box<dyn FnOnce(ViewCreationResult<shell_contract::ipc::NativeInvocationDocument>)>,
+        startup: NativeInvocationOperation,
+        shell: NativeRequestOwner,
+        cleanup_token: CancelToken,
+        rollback: EditorSeedRollbackStore,
+        spare_actor: SpareActorSlot,
+        done: Box<dyn FnOnce(ViewCreationResult<NativeInvocationDocument>)>,
     ) {
-        use super::host::NativeBrowserRegistration;
         use shell_contract::ipc::NativeEditorCommand;
         let (issuer, startup_error) = {
             let world = self.0.w();
@@ -3894,7 +4098,7 @@ impl TabHooks for Hooks {
             ));
         };
         let command = NativeEditorCommand::NewDocument {
-            surface: shell_contract::Surface::Sheets,
+            surface: Surface::Sheets,
             directory: None,
         };
         let child =
@@ -3902,19 +4106,12 @@ impl TabHooks for Hooks {
                 Ok(child) => child,
                 Err(error) => return done(fixture_creation(&self.0, Err(TabError(error)))),
             };
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(fixture_creation(
-                &self.0,
-                Err(TabError("Synthetic ownership unavailable".into())),
-            ));
+        let effects = match self.effects("Synthetic ownership unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(complete_fail(TabError(error))),
         };
-        let created = shell_contract::runtime::RendererGeneration::new();
-        let pending = shell_contract::runtime::CancelToken::default();
+        let created = RendererGeneration::new();
+        let pending = CancelToken::default();
         let mut view = None;
         let mut actor_token = None;
         let (name, args, kind) = create_call(&ViewSpec::Sheets {
@@ -3954,27 +4151,19 @@ impl TabHooks for Hooks {
                 }))),
             ));
         };
-        let close = fixture_cleanup(&self.0, view);
-        let generation = created.clone();
-        let cleanup: ViewCreationCleanup = Arc::new(move |done| {
-            generation.revoke();
-            close(done);
-        });
+        let cleanup = fixture_revoking_cleanup(&self.0, view, &created);
         if let Err(error) = admitted {
-            return done(Err(ViewCreationFailure {
-                error: TabError(error),
-                cleanup: ViewCreationCleanupState::Pending(cleanup),
-            }));
+            return done(pending_fail(TabError(error), cleanup));
         }
         let Some(token) = actor_token else {
-            return done(Err(ViewCreationFailure {
-                error: TabError("Synthetic spare actor registration did not complete".into()),
-                cleanup: ViewCreationCleanupState::Pending(cleanup),
-            }));
+            return done(pending_fail(
+                TabError("Synthetic spare actor registration did not complete".into()),
+                cleanup,
+            ));
         };
         let browser = fixture_close_state(&self.0, view);
         let owner = browser.owner.clone();
-        let actor: Rc<dyn super::host::SpareActor> = Rc::new(ProbeSpareActor {
+        let actor: Rc<dyn SpareActor> = Rc::new(ProbeSpareActor {
             fake: self.0.clone(),
             view,
             reservation: browser.reservation.clone(),
@@ -3988,19 +4177,13 @@ impl TabHooks for Hooks {
         });
         *spare_actor.borrow_mut() = Some(actor);
         let registered = (|| {
-            let owner =
-                fixture_register_owner(&self.0, view, &created, shell_contract::Surface::Sheets)?;
+            let owner = fixture_register_owner(&self.0, view, &created, Surface::Sheets)?;
             let target = child.reserve_target(view, created.clone())?;
-            shell_contract::hosts::synthetic::register_native_invocation_fixture(&target, owner)
+            synthetic::register_native_invocation_fixture(&target, owner)
         })();
         let document = match registered {
             Ok(document) => document,
-            Err(error) => {
-                return done(Err(ViewCreationFailure {
-                    error: TabError(error),
-                    cleanup: ViewCreationCleanupState::Pending(cleanup),
-                }));
-            }
+            Err(error) => return done(pending_fail(TabError(error), cleanup)),
         };
         let fake = self.0.clone();
         let ui_fake = fake.clone();
@@ -4013,15 +4196,9 @@ impl TabHooks for Hooks {
             Box::new(move |result: Result<(), String>| match result {
                 Ok(()) => {
                     let owner = document.owner().clone();
-                    let mut ready = fixture_ready(&fake, view, document);
-                    ready.reservation.registration = NativeBrowserRegistration::Registered(owner);
-                    ready.cleanup = cleanup;
-                    done(Ok(ready));
+                    done(Ok(registered_ready(&fake, view, document, owner, cleanup)));
                 }
-                Err(error) => done(Err(ViewCreationFailure {
-                    error: TabError(error),
-                    cleanup: ViewCreationCleanupState::Pending(cleanup),
-                })),
+                Err(error) => done(pending_fail(TabError(error), cleanup)),
             }),
         );
         self.1.ui.post(Box::new(move || {
@@ -4049,22 +4226,18 @@ impl TabHooks for Hooks {
     fn prepare_view_native_command(
         &self,
         spec: &ViewSpec<'_>,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        _rollback: super::host::EditorSeedRollbackStore,
-        initialize: super::host::EditorInitializer,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        operation: NativeInvocationOperation,
+        _rollback: EditorSeedRollbackStore,
+        initialize: EditorInitializer,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
     ) -> TabResult<(
-        shell_contract::runtime::RendererGeneration,
-        Box<
-            dyn FnOnce(
-                Box<dyn FnOnce(ViewCreationResult<shell_contract::ipc::NativeInvocationDocument>)>,
-            ),
-        >,
+        RendererGeneration,
+        Box<dyn FnOnce(Box<dyn FnOnce(ViewCreationResult<NativeInvocationDocument>)>)>,
     )> {
         let expected = match operation.selection() {
-            shell_contract::ipc::NativeInvocationSelection::NativeCommand(command)
+            NativeInvocationSelection::NativeCommand(command)
                 if fixture_command_matches(spec, command) =>
             {
                 command.clone()
@@ -4077,7 +4250,7 @@ impl TabHooks for Hooks {
         };
         let (name, args, kind) = create_call(spec);
         let hooks = Hooks(self.0.clone(), self.1.clone());
-        let created = shell_contract::runtime::RendererGeneration::new();
+        let created = RendererGeneration::new();
         let generation = created.clone();
         Ok((
             created,
@@ -4099,22 +4272,22 @@ impl TabHooks for Hooks {
     fn prepare_view_owned(
         &self,
         spec: &ViewSpec<'_>,
-        _rollback: super::host::EditorSeedRollbackStore,
-        initialize: super::host::EditorInitializer,
+        _rollback: EditorSeedRollbackStore,
+        initialize: EditorInitializer,
     ) -> TabResult<(
-        shell_contract::runtime::RendererGeneration,
+        RendererGeneration,
         Box<
             dyn FnOnce(
-                shell_contract::ipc::NativeRequestOwner,
-                shell_contract::runtime::CancelToken,
-                shell_contract::runtime::CancelToken,
-                Box<dyn FnOnce(ViewCreationResult<shell_contract::ipc::NativeRequestOwner>)>,
+                NativeRequestOwner,
+                CancelToken,
+                CancelToken,
+                Box<dyn FnOnce(ViewCreationResult<NativeRequestOwner>)>,
             ),
         >,
     )> {
         let (name, args, kind) = create_call(spec);
         let hooks = Hooks(self.0.clone(), self.1.clone());
-        let created = shell_contract::runtime::RendererGeneration::new();
+        let created = RendererGeneration::new();
         let generation = created.clone();
         Ok((
             created,
@@ -4128,12 +4301,7 @@ impl TabHooks for Hooks {
                     Err(error) => return then(fixture_creation(&hooks.0, Err(error))),
                 };
                 let closure = fixture_reserve(&hooks.0, view, generation.clone());
-                let close = fixture_cleanup(&hooks.0, view);
-                let retired = generation.clone();
-                let cleanup: ViewCreationCleanup = Arc::new(move |done| {
-                    retired.revoke();
-                    close(done);
-                });
+                let cleanup = fixture_revoking_cleanup(&hooks.0, view, &generation);
                 // the shell adopts the browser's first owner under the request's
                 // authority before it initializes the editor
                 let adopted =
@@ -4147,15 +4315,12 @@ impl TabHooks for Hooks {
                         initialize(view, &generation, &closure.reservation, &closure.owner)
                     });
                 if let Err(error) = adopted {
-                    return then(Err(ViewCreationFailure {
-                        error,
-                        cleanup: ViewCreationCleanupState::Pending(cleanup),
-                    }));
+                    return then(pending_fail(error, cleanup));
                 }
                 let captured =
                     fixture_register_owner(&hooks.0, view, &generation, fixture_surface(kind))
                         .and_then(|target| {
-                            shell_contract::hosts::synthetic::admit_many(
+                            synthetic::admit_many(
                                 &owner,
                                 std::slice::from_ref(&target),
                                 &cancel,
@@ -4166,16 +4331,11 @@ impl TabHooks for Hooks {
                 match captured {
                     Ok(target) => {
                         let registered = target.clone();
-                        let mut ready = fixture_ready(&hooks.0, view, target);
-                        ready.reservation.registration =
-                            super::host::NativeBrowserRegistration::Registered(registered);
-                        ready.cleanup = cleanup;
-                        then(Ok(ready))
+                        then(Ok(registered_ready(
+                            &hooks.0, view, target, registered, cleanup,
+                        )))
                     }
-                    Err(error) => then(Err(ViewCreationFailure {
-                        error: TabError(error),
-                        cleanup: ViewCreationCleanupState::Pending(cleanup),
-                    })),
+                    Err(error) => then(pending_fail(TabError(error), cleanup)),
                 }
             }),
         ))
@@ -4183,25 +4343,17 @@ impl TabHooks for Hooks {
     fn prepare_generated_view_owned(
         &self,
         spec: &ViewSpec<'_>,
-        source: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        seed: Option<main_core::shell::tab_manager::EditorSeed>,
+        source: NativeRequestOwner,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        seed: Option<EditorSeed>,
         placement: Option<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
-        rollback: super::host::EditorSeedRollbackStore,
-    ) -> TabResult<super::host::PreparedGeneratedView> {
+        rollback: EditorSeedRollbackStore,
+    ) -> TabResult<PreparedGeneratedView> {
         use super::host::SpareSeedPlan;
         let (name, args, kind) = create_call(spec);
-        let view = self.0.w().make_view();
-        let created = shell_contract::runtime::RendererGeneration::new();
-        let closure = fixture_reserve(&self.0, view, created.clone());
-        let mut unstarted = ProbeUnstartedSaved {
-            fake: self.0.clone(),
-            view,
-            closure: closure.clone(),
-            armed: true,
-        };
+        let (view, created, closure, mut unstarted, ready) = reserve_fresh_view(&self.0);
         let mut seed_plan = prepare_probe_seed(
             &self.0,
             view,
@@ -4232,193 +4384,150 @@ impl TabHooks for Hooks {
             .borrow_mut()
             .try_reserve(1)
             .map_err(|error| TabError(error.to_string()))?;
-        let epoch_receipt = Rc::new(ProbeEpochRollback {
-            world: self.0.clone(),
+        let epoch_receipt = ProbeSlotRollback::new(
+            EPOCH_SLOT,
+            self.0.clone(),
             view,
-            created: created.clone(),
-            reservation: closure.reservation.clone(),
-            owner: closure.owner.clone(),
-            token: epoch_token.clone(),
-            previous: std::cell::RefCell::new(None),
-            completed: std::cell::Cell::new(false),
-        });
-        let ready = fixture_ready(&self.0, view, view);
+            created.clone(),
+            closure.reservation.clone(),
+            closure.owner.clone(),
+            epoch_token.clone(),
+            None,
+        );
         let binding = ready.reservation.clone();
         let gate = Arc::new(FixturePreclose::default());
         let start_gate = gate.clone();
         let close = fixture_cleanup(&self.0, view);
-        let installer: super::host::GeneratedPrecloseInstaller =
+        let installer: GeneratedPrecloseInstaller =
             Box::new(move |barrier, failure| gate.install(close, barrier, failure));
         let fake = self.0.clone();
         let generation = created.clone();
-        let start =
-            Box::new(
-                move |adopt: super::host::GeneratedManagerAdoption,
-                      register: super::host::GeneratedManagerRegistration,
-                      cleanup: ViewCreationCleanup,
-                      done: Box<
-                    dyn FnOnce(ViewCreationResult<super::host::GeneratedViewCommit>),
-                >| {
-                    let cleanup = gated_cleanup(start_gate, cleanup);
-                    let unstarted = &mut unstarted;
-                    unstarted.armed = false;
-                    let mut adoption = Some(adopt);
-                    let mut epoch_committed = false;
-                    let result = synthetic_created_effect(
-                        &source,
-                        &participants,
-                        &generation,
-                        &cancel,
-                        &pending,
-                        || {
-                            closure
-                                .reservation
-                                .with_initial_owner(&closure.owner, |transition| {
+        let start = Box::new(
+            move |adopt: GeneratedManagerAdoption,
+                  register: GeneratedManagerRegistration,
+                  cleanup: ViewCreationCleanup,
+                  done: Box<dyn FnOnce(ViewCreationResult<GeneratedViewCommit>)>| {
+                let cleanup = gated_cleanup(start_gate, cleanup);
+                let unstarted = &mut unstarted;
+                unstarted.armed = false;
+                let mut adoption = Some(adopt);
+                let mut epoch_committed = false;
+                let result = synthetic_created_effect(
+                    &source,
+                    &participants,
+                    &generation,
+                    &cancel,
+                    &pending,
+                    || {
+                        closure
+                            .reservation
+                            .with_initial_owner(&closure.owner, |transition| {
+                                {
+                                    let world = fake.w();
+                                    if world.kinds.contains_key(&view.0)
+                                        || world.generated_epochs.contains_key(&view)
+                                        || !world
+                                            .closures
+                                            .get(&view)
+                                            .is_some_and(|current| Arc::ptr_eq(current, &closure))
                                     {
-                                        let world = fake.w();
-                                        if world.kinds.contains_key(&view.0)
-                                            || world.generated_epochs.contains_key(&view)
-                                            || !world.closures.get(&view).is_some_and(|current| {
-                                                Arc::ptr_eq(current, &closure)
-                                            })
-                                        {
-                                            return Err(
-                                                "Synthetic generated reservation changed".into()
-                                            );
-                                        }
+                                        return Err(
+                                            "Synthetic generated reservation changed".into()
+                                        );
                                     }
-                                    let mut actor =
-                                        |next: &mut dyn FnMut() -> Result<(), String>| {
-                                            seed_plan.with_validated(
-                                                transition,
-                                                &closure.owner,
-                                                &mut || {
-                                                    next()?;
-                                                    let mut world = fake.w();
-                                                    world.kinds.insert(view.0, kind);
-                                                    world
-                                                        .generated_epochs
-                                                        .insert(view, generation.clone());
-                                                    world
-                                                        .generated_epoch_tokens
-                                                        .insert(view, epoch_token.clone());
-                                                    epoch_committed = true;
-                                                    Ok(())
-                                                },
-                                            )
-                                        };
-                                    adoption
-                                        .take()
-                                        .ok_or("Synthetic generated adoption was consumed")?(
+                                }
+                                let mut actor = |next: &mut dyn FnMut() -> Result<(), String>| {
+                                    seed_plan.with_validated(
                                         transition,
                                         &closure.owner,
-                                        &mut actor,
+                                        &mut || {
+                                            next()?;
+                                            let mut world = fake.w();
+                                            world.kinds.insert(view.0, kind);
+                                            world.generated_epochs.insert(view, generation.clone());
+                                            world
+                                                .generated_epoch_tokens
+                                                .insert(view, epoch_token.clone());
+                                            epoch_committed = true;
+                                            Ok(())
+                                        },
+                                    )
+                                };
+                                adoption
+                                    .take()
+                                    .ok_or("Synthetic generated adoption was consumed")?(
+                                    transition,
+                                    &closure.owner,
+                                    &mut actor,
+                                )
+                            })
+                    },
+                )
+                .and_then(|result| result.map_err(TabError));
+                if epoch_committed {
+                    rollback.borrow_mut().push(epoch_receipt);
+                }
+                let seeded = if seed_plan.committed {
+                    seed_plan.after_commit(&cancel).map_err(TabError)
+                } else {
+                    Ok(())
+                };
+                let finish_generated =
+                    || -> TabResult<(NativeRequestOwner, GeneratedViewCommit)> {
+                        result.and(seeded)?;
+                        {
+                            let world = fake.w();
+                            let mut line = vec![Value::from(name)];
+                            line.extend(args);
+                            world.log(line);
+                            if world.fails(name) || world.fails("loadGeneratedView") {
+                                return Err(TabError("Synthetic generated load failed".into()));
+                            }
+                            world.log(vec![json!("loadGeneratedView"), json!(view.0)]);
+                        }
+                        let target =
+                            fixture_register_owner(&fake, view, &generation, fixture_surface(kind))
+                                .and_then(|t| {
+                                    synthetic::admit_many(
+                                        &source,
+                                        std::slice::from_ref(&t),
+                                        &cancel,
+                                        &pending,
+                                        || t.clone(),
                                     )
                                 })
-                        },
-                    )
-                    .and_then(|result| result.map_err(TabError));
-                    if epoch_committed {
-                        rollback.borrow_mut().push(epoch_receipt);
-                    }
-                    let seeded = if seed_plan.committed {
-                        seed_plan.after_commit(&cancel).map_err(TabError)
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(error) = result.and(seeded) {
-                        return done(Err(ViewCreationFailure {
-                            error,
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        }));
-                    }
-                    {
-                        let world = fake.w();
-                        let mut line = vec![Value::from(name)];
-                        line.extend(args);
-                        world.log(line);
-                        if world.case["fail"].as_array().is_some_and(|items| items.iter().any(|item| matches!(item.as_str(), Some(value) if value == name || value == "loadGeneratedView"))) {
-                    drop(world);
-                    return done(Err(ViewCreationFailure { error: TabError("Synthetic generated load failed".into()), cleanup: ViewCreationCleanupState::Pending(cleanup) }));
-                }
-                        world.log(vec![json!("loadGeneratedView"), json!(view.0)]);
-                    }
-                    let target = match fixture_register_owner(
-                        &fake,
-                        view,
-                        &generation,
-                        fixture_surface(kind),
-                    )
-                    .and_then(|target| {
-                        shell_contract::hosts::synthetic::admit_many(
+                                .map_err(TabError)?;
+                        let target = register_generated_target(
                             &source,
                             std::slice::from_ref(&target),
+                            &generation,
                             &cancel,
                             &pending,
-                            || target.clone(),
-                        )
-                    }) {
-                        Ok(target) => target,
-                        Err(error) => {
-                            return done(Err(ViewCreationFailure {
-                                error: TabError(error),
-                                cleanup: ViewCreationCleanupState::Pending(cleanup),
-                            }));
-                        }
+                            &closure.reservation,
+                            &closure.owner,
+                            &target,
+                            register,
+                            "Synthetic generated registration was not published",
+                        )?;
+                        let commit = GeneratedViewCommit::loaded(target.clone(), generation)?;
+                        Ok((target, commit))
                     };
-                    let mut published = None;
-                    let registered = synthetic_created_effect(
-                        &source,
-                        std::slice::from_ref(&target),
-                        &generation,
-                        &cancel,
-                        &pending,
-                        || {
-                            closure
-                                .reservation
-                                .with_owner(&closure.owner, |transition| {
-                                    register(&target, transition, &mut || {
-                                        published = Some(target.clone());
-                                        Ok(())
-                                    })
-                                })
-                        },
-                    )
-                    .and_then(|result| result.map_err(TabError));
-                    if let Err(error) = registered {
-                        return done(Err(ViewCreationFailure {
-                            error,
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
+                match finish_generated() {
+                    Ok((target, commit)) => {
+                        let mut reservation = ready.reservation;
+                        reservation.registration = NativeBrowserRegistration::Registered(target);
+                        done(Ok(ViewCreationReady {
+                            view: commit,
+                            cleanup,
+                            closure: ready.closure,
+                            reservation,
                         }));
                     }
-                    let Some(target) = published else {
-                        return done(Err(ViewCreationFailure {
-                            error: TabError(
-                                "Synthetic generated registration was not published".into(),
-                            ),
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        }));
-                    };
-                    match super::host::GeneratedViewCommit::loaded(target.clone(), generation) {
-                        Ok(commit) => {
-                            let mut reservation = ready.reservation;
-                            reservation.registration =
-                                super::host::NativeBrowserRegistration::Registered(target);
-                            done(Ok(ViewCreationReady {
-                                view: commit,
-                                cleanup,
-                                closure: ready.closure,
-                                reservation,
-                            }));
-                        }
-                        Err(error) => done(Err(ViewCreationFailure {
-                            error,
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        })),
-                    }
-                },
-            );
-        Ok(super::host::PreparedGeneratedView {
+                    Err(error) => done(pending_fail(error, cleanup)),
+                }
+            },
+        );
+        Ok(PreparedGeneratedView {
             view,
             created,
             binding,
@@ -4430,33 +4539,19 @@ impl TabHooks for Hooks {
     fn prepare_initialized_spare_owned(
         &self,
         view: ViewId,
-        expected: &shell_contract::runtime::RendererGeneration,
-        binding: super::host::RetainedSpareBinding,
-        source: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        seed: Option<main_core::shell::tab_manager::EditorSeed>,
+        expected: &RendererGeneration,
+        binding: RetainedSpareBinding,
+        source: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        seed: Option<EditorSeed>,
         placement: Option<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
-        rollback: super::host::EditorSeedRollbackStore,
-    ) -> TabResult<super::host::PreparedGeneratedView> {
+        rollback: EditorSeedRollbackStore,
+    ) -> TabResult<PreparedGeneratedView> {
         use super::host::SpareSeedPlan;
-        let closure = self
-            .0
-            .w()
-            .closures
-            .get(&view)
-            .cloned()
-            .ok_or_else(|| TabError("Synthetic spare reservation unavailable".into()))?;
-        if !closure.reservation.matches(view, expected)
-            || !closure
-                .reservation
-                .same_reservation(&binding.browser.reservation)
-        {
-            return Err(TabError("Synthetic spare reservation changed".into()));
-        }
         let target = match &binding.browser.registration {
-            super::host::NativeBrowserRegistration::Registered(owner)
+            NativeBrowserRegistration::Registered(owner)
                 if owner.view == view
                     && owner
                         .context
@@ -4467,20 +4562,25 @@ impl TabHooks for Hooks {
             }
             _ => return Err(TabError("Synthetic spare registration changed".into())),
         };
-        let actor = binding
-            .spare_actor
-            .as_ref()
-            .ok_or_else(|| TabError("Synthetic spare actor unavailable".into()))?;
-        let mut transfer = actor.prepare_transfer().map_err(TabError)?;
-        let successor_receipt = transfer.successor_receipt();
-        let successor_actor = transfer.successor();
-        let replacement = closure
-            .reservation
-            .prepare_replacement(&binding.browser.owner)
-            .map_err(TabError)?;
+        let PreparedProbeSpare {
+            closure,
+            mut transfer,
+            successor_actor,
+            successor_receipt,
+            replacement,
+            proposed,
+            prior,
+            ..
+        } = prepare_probe_spare(
+            &self.0,
+            view,
+            expected,
+            &binding,
+            &rollback,
+            "Synthetic spare reservation unavailable",
+            "Synthetic spare actor unavailable",
+        )?;
         let successor = replacement.successor().clone();
-        let mut proposed = binding.browser.clone();
-        proposed.owner = successor.clone();
         let mut seed_plan = prepare_probe_seed(
             &self.0,
             view,
@@ -4491,128 +4591,84 @@ impl TabHooks for Hooks {
             None,
             &rollback,
         )?;
-        rollback
-            .borrow_mut()
-            .try_reserve(2)
-            .map_err(|error| TabError(error.to_string()))?;
-        let prior = Rc::new(ProbeSupersededDrain {
-            state: Rc::new(std::cell::RefCell::new(ProbeSupersededState {
-                receipts: binding.rollback.borrow().clone(),
-                proof: None,
-                running: false,
-            })),
-        });
         let gate = Arc::new(FixturePreclose::default());
         let close = fixture_cleanup_for(&self.0, view, successor.clone());
-        let installer: super::host::GeneratedPrecloseInstaller =
+        let installer: GeneratedPrecloseInstaller =
             Box::new(move |barrier, failure| gate.install(close, barrier, failure));
         let created = expected.clone();
         let generation = created.clone();
         let ready_binding = proposed.clone();
         participants.push(target.clone());
-        let start =
-            Box::new(
-                move |adopt: super::host::GeneratedManagerAdoption,
-                      register: super::host::GeneratedManagerRegistration,
-                      cleanup: ViewCreationCleanup,
-                      done: Box<
-                    dyn FnOnce(ViewCreationResult<super::host::GeneratedViewCommit>),
-                >| {
-                    let mut adopt = Some(adopt);
-                    let result = synthetic_created_effect(
-                        &source,
-                        &participants,
-                        &generation,
-                        &cancel,
-                        &pending,
-                        || {
-                            replacement.commit(|transition, next_owner| {
-                                let mut actor = |next: &mut dyn FnMut() -> Result<(), String>| {
-                                    transfer.with_validated(transition, next_owner, &mut || {
-                                        seed_plan.with_validated(transition, next_owner, next)
-                                    })
-                                };
-                                adopt
-                                    .take()
-                                    .ok_or("Synthetic spare adoption was consumed")?(
-                                    transition, next_owner, &mut actor,
-                                )
-                            })
-                        },
-                    )
-                    .and_then(|result| result.map_err(TabError));
-                    let (_, proof, ()) = match result {
-                        Ok(value) => value,
-                        Err(error) => {
-                            return done(Err(ViewCreationFailure {
-                                error,
-                                cleanup: ViewCreationCleanupState::Complete,
-                            }));
-                        }
-                    };
-                    prior.state.borrow_mut().proof = Some(proof);
-                    rollback.borrow_mut().push(prior.clone());
-                    rollback.borrow_mut().push(successor_receipt);
-                    let mut published = None;
-                    let registered = synthetic_created_effect(
-                        &source,
-                        &participants,
-                        &generation,
-                        &cancel,
-                        &pending,
-                        || {
-                            closure.reservation.with_owner(&successor, |transition| {
-                                register(&target, transition, &mut || {
-                                    published = Some(target.clone());
-                                    Ok(())
+        let start = Box::new(
+            move |adopt: GeneratedManagerAdoption,
+                  register: GeneratedManagerRegistration,
+                  cleanup: ViewCreationCleanup,
+                  done: Box<dyn FnOnce(ViewCreationResult<GeneratedViewCommit>)>| {
+                let mut adopt = Some(adopt);
+                let result = synthetic_created_effect(
+                    &source,
+                    &participants,
+                    &generation,
+                    &cancel,
+                    &pending,
+                    || {
+                        replacement.commit(|transition, next_owner| {
+                            let mut actor = |next: &mut dyn FnMut() -> Result<(), String>| {
+                                transfer.with_validated(transition, next_owner, &mut || {
+                                    seed_plan.with_validated(transition, next_owner, next)
                                 })
-                            })
-                        },
-                    )
-                    .and_then(|result| result.map_err(TabError));
-                    if let Err(error) = registered {
-                        return done(Err(ViewCreationFailure {
-                            error,
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        }));
+                            };
+                            adopt
+                                .take()
+                                .ok_or("Synthetic spare adoption was consumed")?(
+                                transition, next_owner, &mut actor,
+                            )
+                        })
+                    },
+                )
+                .and_then(|result| result.map_err(TabError));
+                let (_, proof, ()) = match result {
+                    Ok(value) => value,
+                    Err(error) => return done(complete_fail(error)),
+                };
+                prior.state.borrow_mut().proof = Some(proof);
+                rollback.borrow_mut().push(prior.clone());
+                rollback.borrow_mut().push(successor_receipt);
+                let target = match register_generated_target(
+                    &source,
+                    &participants,
+                    &generation,
+                    &cancel,
+                    &pending,
+                    &closure.reservation,
+                    &successor,
+                    &target,
+                    register,
+                    "Synthetic spare registration was not published",
+                ) {
+                    Ok(target) => target,
+                    Err(error) => return done(pending_fail(error, cleanup)),
+                };
+                if let Err(error) = seed_plan.after_commit(&cancel) {
+                    return done(pending_fail(TabError(error), cleanup));
+                }
+                prior.begin(Box::new(move |retired| {
+                    if let Err(error) = retired {
+                        return done(pending_fail(TabError(error), cleanup));
                     }
-                    let Some(target) = published else {
-                        return done(Err(ViewCreationFailure {
-                            error: TabError(
-                                "Synthetic spare registration was not published".into(),
-                            ),
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        }));
-                    };
-                    if let Err(error) = seed_plan.after_commit(&cancel) {
-                        return done(Err(ViewCreationFailure {
-                            error: TabError(error),
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        }));
+                    match GeneratedViewCommit::loaded(target, generation) {
+                        Ok(commit) => done(Ok(ViewCreationReady {
+                            view: commit,
+                            cleanup,
+                            closure: ready_binding.closure.clone(),
+                            reservation: ready_binding,
+                        })),
+                        Err(error) => done(pending_fail(error, cleanup)),
                     }
-                    prior.begin(Box::new(move |retired| {
-                        if let Err(error) = retired {
-                            return done(Err(ViewCreationFailure {
-                                error: TabError(error),
-                                cleanup: ViewCreationCleanupState::Pending(cleanup),
-                            }));
-                        }
-                        match super::host::GeneratedViewCommit::loaded(target, generation) {
-                            Ok(commit) => done(Ok(ViewCreationReady {
-                                view: commit,
-                                cleanup,
-                                closure: ready_binding.closure.clone(),
-                                reservation: ready_binding,
-                            })),
-                            Err(error) => done(Err(ViewCreationFailure {
-                                error,
-                                cleanup: ViewCreationCleanupState::Pending(cleanup),
-                            })),
-                        }
-                    }));
-                },
-            );
-        Ok(super::host::PreparedGeneratedView {
+                }));
+            },
+        );
+        Ok(PreparedGeneratedView {
             view,
             created,
             binding: proposed,
@@ -4624,16 +4680,16 @@ impl TabHooks for Hooks {
     fn commit_generated_seed_owned(
         &self,
         view: ViewId,
-        seed: Option<main_core::shell::tab_manager::EditorSeed>,
+        seed: Option<EditorSeed>,
         placement: Option<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
-        source: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        created: &shell_contract::runtime::RendererGeneration,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
-        rollback: &super::host::EditorSeedRollbackStore,
+        source: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        created: &RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+        rollback: &EditorSeedRollbackStore,
     ) -> TabResult<()> {
         let seed_token = seed.as_ref().map(|_| Arc::new(()));
         let placement_token = placement.as_ref().map(|_| Arc::new(()));
@@ -4657,24 +4713,8 @@ impl TabHooks for Hooks {
                 previous_placement = prior.map(|placement| (placement, prior_token));
             }
             if let Some(seed) = seed {
-                match &seed {
-                    main_core::shell::tab_manager::EditorSeed::Generate(value) => world.log(vec![
-                        json!("queueGenerateHandoffFor"),
-                        json!(view.0),
-                        value.clone(),
-                    ]),
-                    main_core::shell::tab_manager::EditorSeed::Conversion(value) => {
-                        world.log(vec![
-                            json!("queueConvertedContent"),
-                            json!(view.0),
-                            value.clone(),
-                        ])
-                    }
-                    main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content } => {
-                        for line in docs_ai_seed_logs(view, *new_blank, content) {
-                            world.log(line);
-                        }
-                    }
+                for line in seed_logs(view, &seed, true) {
+                    world.log(line);
                 }
                 let token = seed_token.as_ref().expect("prepared seed token");
                 let prior = world.generated.insert(view, seed);
@@ -4684,53 +4724,49 @@ impl TabHooks for Hooks {
             Ok(())
         })??;
         if let Some(token) = placement_token {
-            rollback
-                .borrow_mut()
-                .push(std::rc::Rc::new(ProbePlacementRollback {
-                    world: self.0.clone(),
-                    view,
-                    token,
-                    created: created.clone(),
-                    reservation: reservation.clone(),
-                    owner: owner.clone(),
-                    displaced: std::cell::RefCell::new(previous_placement),
-                    completed: std::cell::Cell::new(false),
-                }));
+            self.push_slot_rollback(
+                rollback,
+                PLACEMENT_SLOT,
+                view,
+                created,
+                reservation,
+                owner,
+                token,
+                previous_placement,
+            );
         }
         if let Some(token) = seed_token {
-            rollback
-                .borrow_mut()
-                .push(std::rc::Rc::new(ProbeSeedRollback {
-                    world: self.0.clone(),
-                    view,
-                    token,
-                    created: created.clone(),
-                    reservation: reservation.clone(),
-                    owner: owner.clone(),
-                    displaced: std::cell::RefCell::new(previous_seed),
-                    completed: std::cell::Cell::new(false),
-                }));
+            self.push_slot_rollback(
+                rollback,
+                SEED_SLOT,
+                view,
+                created,
+                reservation,
+                owner,
+                token,
+                previous_seed,
+            );
         }
         Ok(())
     }
     fn prepare_spare_editor_seed(
         &self,
         view: ViewId,
-        seed: Option<main_core::shell::tab_manager::EditorSeed>,
+        seed: Option<EditorSeed>,
         _docs_open_path: Option<String>,
         workbook: Option<String>,
         new_blank: bool,
-        target: &shell_contract::ipc::NativeRequestOwner,
-        binding: &super::host::RetainedSpareBinding,
-        rollback: &super::host::EditorSeedRollbackStore,
-    ) -> TabResult<Box<dyn super::host::SpareSeedPlan>> {
+        target: &NativeRequestOwner,
+        binding: &RetainedSpareBinding,
+        rollback: &EditorSeedRollbackStore,
+    ) -> TabResult<Box<dyn SpareSeedPlan>> {
         let created = target
             .context
             .renderer()
             .ok_or_else(|| TabError("Synthetic spare renderer unavailable".into()))?;
         if target.view != view
             || !binding.browser.reservation.matches(view, created)
-            || !matches!(&binding.browser.registration, super::host::NativeBrowserRegistration::Registered(registered)
+            || !matches!(&binding.browser.registration, NativeBrowserRegistration::Registered(registered)
                 if registered.view == view && registered.context.renderer().is_some_and(|generation| generation.same_generation(created)))
         {
             return Err(TabError("Synthetic spare seed target changed".into()));
@@ -4757,69 +4793,47 @@ impl TabHooks for Hooks {
     fn commit_editor_seed_owned(
         &self,
         view: ViewId,
-        seed: Option<main_core::shell::tab_manager::EditorSeed>,
+        seed: Option<EditorSeed>,
         _docs_open_path: Option<String>,
         workbook: Option<String>,
-        reused_target: Option<&shell_contract::ipc::NativeRequestOwner>,
-        source: &shell_contract::ipc::NativeRequestOwner,
-        rollback: &super::host::EditorSeedRollbackStore,
-        created: &shell_contract::runtime::RendererGeneration,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        reused_target: Option<&NativeRequestOwner>,
+        source: &NativeRequestOwner,
+        rollback: &EditorSeedRollbackStore,
+        created: &RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> TabResult<()> {
         let nudge = workbook.is_some() && reused_target.is_some();
-        synthetic_created_effect(source, &[], created, cancel, pending, || {
-            let mut world = self.0.w();
-            if let Some(path) = workbook {
-                world.log(vec![
-                    json!("queueWorkbookForView"),
-                    json!(view.0),
-                    json!(path),
-                ]);
-            }
-            if let Some(seed) = seed {
-                if let main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content } =
-                    &seed
-                {
-                    for line in docs_ai_seed_logs(view, *new_blank, content) {
-                        world.log(line);
-                    }
-                }
-                let token = Arc::new(());
-                let prior = world.generated.insert(view, seed);
-                let prior_token = world.generated_tokens.insert(view, token.clone());
-                let displaced = prior.map(|seed| (seed, prior_token));
-                rollback
-                    .borrow_mut()
-                    .push(std::rc::Rc::new(ProbeSeedRollback {
-                        world: self.0.clone(),
-                        view,
-                        token,
-                        created: created.clone(),
-                        reservation: reservation.clone(),
-                        owner: owner.clone(),
-                        displaced: std::cell::RefCell::new(displaced),
-                        completed: std::cell::Cell::new(false),
-                    }));
-            }
-            Ok::<(), TabError>(())
-        })??;
+        let token = Arc::new(());
+        let displaced = synthetic_created_effect(source, &[], created, cancel, pending, || {
+            self.commit_workbook_and_seed(view, workbook.as_deref(), seed, &token)
+        })?;
+        if let Some(displaced) = displaced {
+            self.push_slot_rollback(
+                rollback,
+                SEED_SLOT,
+                view,
+                created,
+                reservation,
+                owner,
+                token,
+                displaced,
+            );
+        }
         if nudge {
             let target = reused_target
                 .ok_or_else(|| TabError("Synthetic spare target is unavailable".into()))?;
             if target.view != view {
                 return Err(TabError("Synthetic spare target changed".into()));
             }
-            shell_contract::hosts::synthetic::admit_many(
+            synthetic::admit_many(
                 source,
                 std::slice::from_ref(target),
                 cancel,
                 pending,
-                || {
-                    self.log("nudgeQueuedWorkbook", vec![json!(view.0)]);
-                },
+                || self.log("nudgeQueuedWorkbook", vec![json!(view.0)]),
             )
             .map_err(TabError)?;
         }
@@ -4827,22 +4841,21 @@ impl TabHooks for Hooks {
     }
     fn commit_native_editor_seed(
         &self,
-        operation: &shell_contract::ipc::NativeInvocationOperation,
-        expected: &shell_contract::ipc::NativeEditorCommand,
+        operation: &NativeInvocationOperation,
+        expected: &NativeEditorCommand,
         view: ViewId,
-        seed: Option<main_core::shell::tab_manager::EditorSeed>,
+        seed: Option<EditorSeed>,
         docs_open_path: Option<String>,
         workbook: Option<String>,
-        reused_target: Option<&shell_contract::ipc::NativeRequestOwner>,
-        rollback: &super::host::EditorSeedRollbackStore,
-        created: &shell_contract::runtime::RendererGeneration,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        reused_target: Option<&NativeRequestOwner>,
+        rollback: &EditorSeedRollbackStore,
+        created: &RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> TabResult<()> {
-        use main_core::shell::tab_manager::EditorSeed;
-        use shell_contract::{Surface, ipc::NativeEditorCommand};
+        use shell_contract::ipc::NativeEditorCommand;
         if reused_target.is_some_and(|owner| {
             owner.view != view
                 || owner
@@ -4890,11 +4903,8 @@ impl TabHooks for Hooks {
         }
         let participants = reused_target.map(std::slice::from_ref).unwrap_or(&[]);
         let effects = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| TabError("Synthetic owned effects are unavailable".into()))?;
+            .effects("Synthetic owned effects are unavailable")
+            .map_err(TabError)?;
         let nudge = workbook.is_some() && reused_target.is_some();
         let mut seed = seed;
         let token = Arc::new(());
@@ -4908,41 +4918,27 @@ impl TabHooks for Hooks {
                 cancel,
                 pending,
                 &mut || {
-                    let mut world = self.0.w();
-                    if let Some(path) = &workbook {
-                        world.log(vec![
-                            json!("queueWorkbookForView"),
-                            json!(view.0),
-                            json!(path),
-                        ]);
-                    }
-                    if let Some(seed) = seed.take() {
-                        if let EditorSeed::DocsAi { new_blank, content } = &seed {
-                            for line in docs_ai_seed_logs(view, *new_blank, content) {
-                                world.log(line);
-                            }
-                        }
-                        let prior = world.generated.insert(view, seed);
-                        let prior_token = world.generated_tokens.insert(view, token.clone());
-                        displaced = Some(prior.map(|seed| (seed, prior_token)));
-                    }
+                    displaced = self.commit_workbook_and_seed(
+                        view,
+                        workbook.as_deref(),
+                        seed.take(),
+                        &token,
+                    );
                     Ok(())
                 },
             )
             .map_err(TabError)?;
         if let Some(displaced) = displaced {
-            rollback
-                .borrow_mut()
-                .push(std::rc::Rc::new(ProbeSeedRollback {
-                    world: self.0.clone(),
-                    view,
-                    token,
-                    created: created.clone(),
-                    reservation: reservation.clone(),
-                    owner: owner.clone(),
-                    displaced: std::cell::RefCell::new(displaced),
-                    completed: std::cell::Cell::new(false),
-                }));
+            self.push_slot_rollback(
+                rollback,
+                SEED_SLOT,
+                view,
+                created,
+                reservation,
+                owner,
+                token,
+                displaced,
+            );
         }
         if nudge {
             effects
@@ -4964,10 +4960,10 @@ impl TabHooks for Hooks {
     fn reveal_written_export_owned(
         &self,
         path: std::path::PathBuf,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         if cancel.is_cancelled()
@@ -4983,67 +4979,61 @@ impl TabHooks for Hooks {
     }
     fn reveal_written_export_existing_document(
         &self,
-        selection: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
+        selection: NativeSaveDestination,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Owned export reveal effects are unavailable".into()));
-        };
         let extra: Vec<_> = additional.iter().collect();
-        let result = effects.with_existing_document_destination_effect(
-            &selection,
-            selection.path(),
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || {
-                self.log(
-                    "showItemInFolder",
-                    vec![json!(selection.path().to_string_lossy())],
-                );
-                Ok(())
-            },
+        done(
+            self.effects("Owned export reveal effects are unavailable")
+                .and_then(|effects| {
+                    effects.with_existing_document_destination_effect(
+                        &selection,
+                        selection.path(),
+                        &participants,
+                        &cancel,
+                        &pending,
+                        &extra,
+                        &mut || {
+                            self.log(
+                                "showItemInFolder",
+                                vec![json!(selection.path().to_string_lossy())],
+                            );
+                            Ok(())
+                        },
+                    )
+                }),
         );
-        done(result);
     }
     fn reveal_written_publication(
         &self,
-        output: shell_contract::ipc::SavedPublication,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
+        output: ContractSavedPublication,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic export reveal authority unavailable".into()));
-        };
         let extra: Vec<_> = additional.iter().collect();
         let mut accepted = false;
-        let result = output.with_effect(
-            effects.as_ref(),
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || {
-                accepted = true;
-                Ok(())
-            },
-        );
+        let result = self
+            .effects("Synthetic export reveal authority unavailable")
+            .and_then(|effects| {
+                output.with_effect(
+                    effects.as_ref(),
+                    &participants,
+                    &cancel,
+                    &pending,
+                    &extra,
+                    &mut || {
+                        accepted = true;
+                        Ok(())
+                    },
+                )
+            });
         if let Err(error) = result {
             return done(Err(error));
         }
@@ -5051,11 +5041,7 @@ impl TabHooks for Hooks {
             return done(Err("Synthetic export reveal was not admitted".into()));
         }
         let world = self.0.w();
-        if world.case["fail"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.as_str() == Some("revealWritten"))
-        }) {
+        if world.fails("revealWritten") {
             drop(world);
             return done(Err("Synthetic export reveal failed".into()));
         }
@@ -5066,11 +5052,7 @@ impl TabHooks for Hooks {
         drop(world);
         done(Ok(()));
     }
-    fn rollback_generated_seed_owned(
-        &self,
-        view: ViewId,
-        expected: &shell_contract::runtime::RendererGeneration,
-    ) {
+    fn rollback_generated_seed_owned(&self, view: ViewId, expected: &RendererGeneration) {
         let mut world = self.0.w();
         if world
             .generated_epochs
@@ -5085,54 +5067,20 @@ impl TabHooks for Hooks {
             world.log(vec![json!("dropGenerateHandoff"), json!(view.0)]);
         }
     }
-    fn open_opener_owned(
-        &self,
-        _: &Opener,
-        _: &UnloadedTabOpenContext,
-        _: shell_contract::ipc::NativeRequestOwner,
-        _: shell_contract::runtime::CancelToken,
-        _: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<super::activation::OwnedLoadedTabView, String>)>,
-    ) {
-        done(Err("no opener in the probe".into()));
+    no_probe_opener! {
+        open_opener_startup(super::activation::StartupRecoveryConstraint, super::activation::OwnedLoadedTabView);
     }
-    fn open_opener_startup(
-        &self,
-        _: &Opener,
-        _: &UnloadedTabOpenContext,
-        _: super::activation::StartupRecoveryConstraint,
-        done: Box<dyn FnOnce(Result<super::activation::OwnedLoadedTabView, String>)>,
-    ) {
-        done(Err("no opener in the probe".into()));
-    }
-    fn open_opener_native_command(
-        &self,
-        _: &Opener,
-        _: &UnloadedTabOpenContext,
-        _: shell_contract::ipc::NativeInvocationOperation,
-        _: shell_contract::runtime::CancelToken,
-        _: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<super::activation::OwnedLoadedTabView, String>)>,
-    ) {
-        done(Err("no opener in the probe".into()));
-    }
-    fn opener_needs_user_owned(
-        &self,
-        _: &Opener,
-        _: &UnloadedTabOpenContext,
-        _: shell_contract::ipc::NativeRequestOwner,
-        _: shell_contract::runtime::CancelToken,
-        _: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<bool, String>)>,
-    ) {
-        done(Err("no opener in the probe".into()));
+    no_probe_opener! { with_tokens
+        open_opener_owned(NativeRequestOwner, super::activation::OwnedLoadedTabView);
+        open_opener_native_command(NativeInvocationOperation, super::activation::OwnedLoadedTabView);
+        opener_needs_user_owned(NativeRequestOwner, bool);
     }
     fn reveal_view_owned(
         &self,
         view: ViewId,
-        expected: &shell_contract::runtime::RendererGeneration,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
+        expected: &RendererGeneration,
+        owner: NativeRequestOwner,
+        cancel: CancelToken,
         then: Box<dyn FnOnce(TabResult<()>)>,
     ) {
         if !expected.is_active()
@@ -5152,63 +5100,49 @@ impl TabHooks for Hooks {
     }
     fn reveal_captured_many(
         &self,
-        authority: super::activation::TabActivationAuthority,
-        target: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: super::activation::TabUiDone,
+        authority: TabActivationAuthority,
+        target: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        done: TabUiDone,
     ) {
         if self.0.view_destroyed(target.view) {
-            done(Err("Synthetic target view is unavailable".into()));
-            return;
+            return done(Err("Synthetic target view is unavailable".into()));
         }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            done(Err("Synthetic ownership service unavailable".into()));
-            return;
+        let effects = match self.effects("Synthetic ownership service unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(error)),
         };
         let view = target.view;
         participants.push(target);
         let fake = self.0.clone();
-        let reply = crate::home_files::back_to_core(self.1.core.clone(), done);
-        self.1.ui.post(Box::new(move || {
-            let action = Box::new(move || {
+        self.post_activation_ui(
+            effects,
+            authority,
+            participants,
+            cancel,
+            pending,
+            done,
+            Box::new(move || {
                 fake.w().log(vec![json!("ownedReveal"), json!(view.0)]);
                 Ok(())
-            });
-            reply(probe_activation_ui(
-                &effects,
-                &authority,
-                &participants,
-                &cancel,
-                &pending,
-                action,
-            ));
-        }));
+            }),
+        );
     }
     fn adopt_recovery_view_owned(
         &self,
         shell: ShellWindow,
-        authority: super::activation::TabActivationAuthority,
-        target: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: super::activation::TabUiDone,
+        authority: TabActivationAuthority,
+        target: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        done: TabUiDone,
     ) {
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            done(Err("Synthetic ownership service unavailable".into()));
-            return;
+        let effects = match self.effects("Synthetic ownership service unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(error)),
         };
         if self.0.view_destroyed(target.view)
             || self
@@ -5217,65 +5151,48 @@ impl TabHooks for Hooks {
                 .sender_of(shell.view)
                 .is_none_or(|sender| sender.window != shell.window)
         {
-            done(Err("Synthetic recovery view or shell is unavailable".into()));
-            return;
+            return done(Err("Synthetic recovery view or shell is unavailable".into()));
         }
-        let shell_owner = self
+        let shell_owner = match self
             .1
             .views
             .renderer_generation(shell.view)
             .ok_or_else(|| "Synthetic recovery shell is unavailable".to_owned())
-            .and_then(|generation| effects.capture_owner(shell.view, &generation));
-        let shell_owner = match shell_owner {
+            .and_then(|generation| effects.capture_owner(shell.view, &generation))
+        {
             Ok(owner) => owner,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
+            Err(error) => return done(Err(error)),
         };
         let view = target.view;
         participants.extend([target, shell_owner]);
         let fake = self.0.clone();
-        let reply = crate::home_files::back_to_core(self.1.core.clone(), done);
-        self.1.ui.post(Box::new(move || {
-            // the adoption is one UI action; its calls in Electron's order
-            // (tab-manager.ts: addChildView, then setVisible(false))
-            let action = Box::new(move || {
+        self.post_activation_ui(
+            effects,
+            authority,
+            participants,
+            cancel,
+            pending,
+            done,
+            Box::new(move || {
+                // the adoption is one UI action; its calls in Electron's order
+                // (tab-manager.ts: addChildView, then setVisible(false))
                 fake.add_child_view(shell.window, view);
                 fake.view_set_visible(view, false);
                 fake.view_listen(view, ViewListen::HtmlFullScreen);
                 fake.view_listen(view, ViewListen::PaneFocus);
                 Ok(())
-            });
-            reply(probe_activation_ui(
-                &effects,
-                &authority,
-                &participants,
-                &cancel,
-                &pending,
-                action,
-            ));
-        }));
+            }),
+        );
     }
     fn prepare_reopen_owned(
         &self,
         path: String,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        owner: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Box<
-            dyn FnOnce(
-                Result<
-                    (
-                        String,
-                        Option<String>,
-                        shell_contract::ipc::NativeRequestOwner,
-                        shell_contract::runtime::CancelToken,
-                    ),
-                    String,
-                >,
-            ),
+            dyn FnOnce(Result<(String, Option<String>, NativeRequestOwner, CancelToken), String>),
         >,
     ) {
         if cancel.is_cancelled()
@@ -5291,45 +5208,42 @@ impl TabHooks for Hooks {
     }
     fn prepare_reopen_existing_document(
         &self,
-        output: shell_contract::ipc::SavedPublication,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
+        output: ContractSavedPublication,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
         then: Box<dyn FnOnce(Result<shell_contract::ipc::NativeDriveReopen, String>)>,
     ) {
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return then(Err("Native reopen effects are unavailable".into()));
-        };
         let extra: Vec<_> = additional.iter().collect();
-        let result = output.with_effect(
-            effects.as_ref(),
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || {
-                if output.commit().path() != output.path() {
-                    return Err("The committed output does not match its selection".into());
-                }
-                Ok(())
-            },
-        );
+        let result = self
+            .effects("Native reopen effects are unavailable")
+            .and_then(|effects| {
+                output.with_effect(
+                    effects.as_ref(),
+                    &participants,
+                    &cancel,
+                    &pending,
+                    &extra,
+                    &mut || {
+                        if output.commit().path() != output.path() {
+                            return Err("The committed output does not match its selection".into());
+                        }
+                        Ok(())
+                    },
+                )
+            });
         then(result.map(|()| shell_contract::ipc::NativeDriveReopen::Unchanged(output)));
     }
     fn read_saved_input(
         &self,
-        output: shell_contract::ipc::SavedPublication,
-        path: shell_contract::ipc::NativeSavedPath,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        then: Box<dyn FnOnce(Result<shell_contract::ipc::NativeSavedInput, String>)>,
+        output: ContractSavedPublication,
+        path: NativeSavedPath,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        then: Box<dyn FnOnce(Result<NativeSavedInput, String>)>,
     ) {
         let done = crate::home_files::back_to_core(self.1.core.clone(), then);
         self.1.workers.spawn(Box::new(move || {
@@ -5411,8 +5325,8 @@ impl TabHooks for Hooks {
     fn docs_query_dirty_owned(
         &self,
         view: ViewId,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
+        owner: NativeRequestOwner,
+        cancel: CancelToken,
         then: Then<bool>,
     ) {
         if let Err(error) = self.with_request_owner(&owner, &cancel, &mut || Ok(())) {
@@ -5424,133 +5338,95 @@ impl TabHooks for Hooks {
     fn docs_query_dirty_captured_many(
         &self,
         view: ViewId,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        origin: NativeRequestOwner,
+        participants: Vec<NativeRequestOwner>,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Then<bool>,
     ) {
-        let error = |message: String| IpcError {
-            name: Some("Error".into()),
-            message,
-        };
-        if destination.view != view {
-            return then(Err(error("synthetic Docs owner mismatch".into())));
-        }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return then(Err(error("synthetic ownership service unavailable".into())));
-        };
-        participants.push(destination);
-        let mut answer = None;
-        let admitted =
-            effects.with_owned_effect_many(&origin, &participants, &cancel, &pending, &mut || {
-                let mut world = self.0.w();
+        self.with_docs_captured_many(
+            view,
+            origin,
+            participants,
+            destination,
+            cancel,
+            pending,
+            "synthetic query not admitted",
+            then,
+            |world| {
                 world.log(vec![json!("docsQueryDirty"), json!(view.0)]);
                 let state = world.view(view.0);
-                answer = Some(if state.destroyed {
-                    Err(error("synthetic Docs view destroyed".into()))
+                if state.destroyed {
+                    Err(probe_saved_error("synthetic Docs view destroyed"))
                 } else if state.query_fails {
-                    Err(error("query failed".into()))
+                    Err(probe_saved_error("query failed"))
                 } else {
                     Ok(state.dirty)
-                });
-                Ok(())
-            });
-        then(match admitted {
-            Err(message) => Err(error(message)),
-            Ok(()) => answer.unwrap_or_else(|| Err(error("synthetic query not admitted".into()))),
-        });
+                }
+            },
+        );
     }
 
     fn docs_request_close_captured_many(
         &self,
         view: ViewId,
         parent: Option<WindowId>,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        origin: NativeRequestOwner,
+        participants: Vec<NativeRequestOwner>,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Then<bool>,
     ) {
-        let error = |message: String| IpcError {
-            name: Some("Error".into()),
-            message,
-        };
-        if destination.view != view {
-            return then(Err(error("synthetic Docs owner mismatch".into())));
-        }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return then(Err(error("synthetic ownership service unavailable".into())));
-        };
-        participants.push(destination);
-        let mut answer = None;
-        let admitted =
-            effects.with_owned_effect_many(&origin, &participants, &cancel, &pending, &mut || {
-                let mut world = self.0.w();
+        self.with_docs_captured_many(
+            view,
+            origin,
+            participants,
+            destination,
+            cancel,
+            pending,
+            "synthetic close not admitted",
+            then,
+            |world| {
                 if world.view(view.0).destroyed {
-                    answer = Some(Err(error("synthetic Docs view destroyed".into())));
-                } else {
-                    let kind = world
-                        .kinds
-                        .get(&view.0)
-                        .map_or("docs", |kind| kind.as_str());
-                    let label = world.label_of(parent);
-                    world.log(vec![
-                        json!("requestClose"),
-                        json!(kind),
-                        json!(view.0),
-                        label,
-                    ]);
-                    answer = Some(match world.close_answers.pop_front() {
-                        Some(Value::String(value)) if value == "throws" => {
-                            Err(error("prompt failed".into()))
-                        }
-                        Some(Value::Bool(value)) => Ok(value),
-                        _ => Ok(true),
-                    });
+                    return Err(probe_saved_error("synthetic Docs view destroyed"));
                 }
-                Ok(())
-            });
-        then(match admitted {
-            Err(message) => Err(error(message)),
-            Ok(()) => answer.unwrap_or_else(|| Err(error("synthetic close not admitted".into()))),
-        });
+                let kind = world.kinds.get(&view.0).map_or("docs", |k| k.as_str());
+                let label = world.label_of(parent);
+                world.log(vec![
+                    json!("requestClose"),
+                    json!(kind),
+                    json!(view.0),
+                    label,
+                ]);
+                match world.close_answers.pop_front() {
+                    Some(Value::String(s)) if s == "throws" => {
+                        Err(probe_saved_error("prompt failed"))
+                    }
+                    Some(Value::Bool(b)) => Ok(b),
+                    _ => Ok(true),
+                }
+            },
+        );
     }
     fn with_request_owner(
         &self,
-        owner: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
+        owner: &NativeRequestOwner,
+        cancel: &CancelToken,
         effect: &mut dyn FnMut() -> Result<(), IpcError>,
     ) -> Result<(), IpcError> {
         let loss = owner.loss_token();
-        let generation = owner.context.renderer().ok_or_else(|| IpcError {
-            name: Some("Error".into()),
-            message: "synthetic request owner is unbound".into(),
-        })?;
-        shell_contract::runtime::RendererGeneration::with_active_all(
+        let generation = owner
+            .context
+            .renderer()
+            .ok_or_else(|| probe_saved_error("synthetic request owner is unbound"))?;
+        RendererGeneration::with_active_all(
             [Some(generation), owner.context.document_lease()],
-            || {
-                shell_contract::runtime::CancelToken::with_active_all(
-                    [Some(cancel), loss.as_ref()],
-                    effect,
-                )
-            },
+            || CancelToken::with_active_all([Some(cancel), loss.as_ref()], effect),
         )
         .flatten()
-        .ok_or_else(|| IpcError {
-            name: Some("Error".into()),
-            message: "Renderer document is no longer available.".into(),
-        })?
+        .ok_or_else(|| probe_saved_error("Renderer document is no longer available."))?
     }
     fn set_active_docs_resolver(&self, view: Option<ViewId>, null_if_destroyed: bool) {
         let id = match view {
@@ -5559,103 +5435,43 @@ impl TabHooks for Hooks {
         };
         self.log("setActiveDocsResolver", vec![id]);
     }
-    fn set_active_sheets_web_contents(&self, view: Option<ViewId>) {
-        self.log(
-            "setActiveSheetsWebContents",
-            vec![view.map_or(Value::Null, |v| json!(v.0))],
-        );
-    }
-    fn set_active_slides_web_contents(&self, view: ViewId) {
-        self.log("setActiveSlidesWebContents", vec![json!(view.0)]);
-    }
     fn apply_menu_for(&self, _kind: TabKind) {}
-    fn teardown_docs_renderer(&self, view: ViewId) {
-        self.log("teardownDocsRenderer", vec![json!(view.0)]);
-    }
-    fn release_closed_renderer(&self, view: ViewId) {
-        self.log("releaseClosedRenderer", vec![json!(view.0)]);
-    }
-    fn mark_docs_new_blank(&self, wc_id: i64) {
-        self.log("markDocsNewBlank", vec![json!(wc_id)]);
-    }
-    fn queue_docs_ai_content(
-        &self,
-        wc_id: i64,
-        content: &Value,
-    ) -> main_core::shell::tab_manager::TabResult<()> {
+    fn queue_docs_ai_content(&self, wc_id: i64, content: &Value) -> TabResult<()> {
         self.log("queueDocsAiContent", vec![json!(wc_id), content.clone()]);
         Ok(())
-    }
-    fn queue_docs_copy(&self, wc_id: i64, path: &str, name: &str) {
-        self.log(
-            "queueDocsCopy",
-            vec![json!(wc_id), json!(path), json!(name)],
-        );
-    }
-    fn set_sheets_new_blank(&self) {
-        self.log("setSheetsNewBlank", vec![]);
-    }
-    fn queue_workbook_for_view(&self, view: ViewId, path: &str) {
-        self.log("queueWorkbookForView", vec![json!(view.0), json!(path)]);
-    }
-    fn nudge_queued_workbook(&self, view: ViewId) {
-        self.log("nudgeQueuedWorkbook", vec![json!(view.0)]);
-    }
-    fn mark_pdf_untitled_copy(&self, path: &str) {
-        self.log("markPdfUntitledCopy", vec![json!(path)]);
-    }
-    fn clear_pdf_dirty(&self, wc_id: i64) {
-        self.log("clearPdfDirty", vec![json!(wc_id)]);
-    }
-    fn queue_markdown_seed_for(&self, view: ViewId, text: &str) {
-        self.log("queueMarkdownSeedFor", vec![json!(view.0), json!(text)]);
-    }
-    fn queue_html_seed_for(&self, view: ViewId, text: &str) {
-        self.log("queueHtmlSeedFor", vec![json!(view.0), json!(text)]);
-    }
-    fn queue_mindmap_seed_for(&self, view: ViewId, bytes: &[u8]) {
-        self.log(
-            "queueMindmapSeedFor",
-            vec![json!(view.0), json!(hex(bytes))],
-        );
-    }
-    fn queue_slides_seed_for(&self, view: ViewId, bytes: &[u8], suggested_name: &str) {
-        self.log(
-            "queueSlidesSeedFor",
-            vec![
-                json!(view.0),
-                json!(hex(bytes)),
-                json!({ "askPathOnFirstSave": true, "suggestedName": suggested_name }),
-            ],
-        );
-    }
-    fn queue_generate_handoff_for(&self, view: ViewId, handoff: &Value) {
-        self.log(
-            "queueGenerateHandoffFor",
-            vec![json!(view.0), handoff.clone()],
-        );
-    }
-    fn queue_converted_content(&self, view: ViewId, doc: &Value) {
-        self.log("queueConvertedContent", vec![json!(view.0), doc.clone()]);
-    }
-    fn drop_generate_handoff(&self, wc_id: i64) {
-        self.log("dropGenerateHandoff", vec![json!(wc_id)]);
     }
     fn diagram_tab_identity(&self, wc_id: i64) -> Option<DiagramIdentity> {
         self.log("diagramTabIdentity", vec![json!(wc_id)]);
         None
     }
-    fn reset_sheets_shutting_down(&self) {
-        self.log("resetSheetsShuttingDown", vec![]);
-    }
-    fn cancel_update_restart(&self) {
-        self.log("cancelUpdateRestart", vec![]);
-    }
-    fn resume_discarded_copies(&self) {
-        self.log("resumeDiscardedCopies", vec![]);
-    }
-    fn pdf_close_cancelled(&self, view: ViewId) {
-        self.log("pdfCloseCancelled", vec![json!(view.0)]);
+    log_hook! {
+        set_active_sheets_web_contents(view: Option<ViewId>) => "setActiveSheetsWebContents" [view.map_or(Value::Null, |v| json!(v.0))];
+        set_active_slides_web_contents(view: ViewId) => "setActiveSlidesWebContents" [json!(view.0)];
+        teardown_docs_renderer(view: ViewId) => "teardownDocsRenderer" [json!(view.0)];
+        release_closed_renderer(view: ViewId) => "releaseClosedRenderer" [json!(view.0)];
+        mark_docs_new_blank(wc_id: i64) => "markDocsNewBlank" [json!(wc_id)];
+        queue_docs_copy(wc_id: i64, path: &str, name: &str) => "queueDocsCopy" [json!(wc_id), json!(path), json!(name)];
+        set_sheets_new_blank() => "setSheetsNewBlank" [];
+        queue_workbook_for_view(view: ViewId, path: &str) => "queueWorkbookForView" [json!(view.0), json!(path)];
+        nudge_queued_workbook(view: ViewId) => "nudgeQueuedWorkbook" [json!(view.0)];
+        mark_pdf_untitled_copy(path: &str) => "markPdfUntitledCopy" [json!(path)];
+        clear_pdf_dirty(wc_id: i64) => "clearPdfDirty" [json!(wc_id)];
+        queue_markdown_seed_for(view: ViewId, text: &str) => "queueMarkdownSeedFor" [json!(view.0), json!(text)];
+        queue_html_seed_for(view: ViewId, text: &str) => "queueHtmlSeedFor" [json!(view.0), json!(text)];
+        queue_mindmap_seed_for(view: ViewId, bytes: &[u8]) => "queueMindmapSeedFor" [json!(view.0), json!(hex(bytes))];
+        queue_slides_seed_for(view: ViewId, bytes: &[u8], suggested_name: &str) => "queueSlidesSeedFor" [json!(view.0), json!(hex(bytes)), json!({ "askPathOnFirstSave": true, "suggestedName": suggested_name })];
+        queue_generate_handoff_for(view: ViewId, handoff: &Value) => "queueGenerateHandoffFor" [json!(view.0), handoff.clone()];
+        queue_converted_content(view: ViewId, doc: &Value) => "queueConvertedContent" [json!(view.0), doc.clone()];
+        drop_generate_handoff(wc_id: i64) => "dropGenerateHandoff" [json!(wc_id)];
+        reset_sheets_shutting_down() => "resetSheetsShuttingDown" [];
+        cancel_update_restart() => "cancelUpdateRestart" [];
+        resume_discarded_copies() => "resumeDiscardedCopies" [];
+        pdf_close_cancelled(view: ViewId) => "pdfCloseCancelled" [json!(view.0)];
+        warn(message: &str, error: &str) => "console" [json!(message), json!(error)];
+        record_recent_file(path: &str) => "recordRecentFile" [json!(path)];
+        show_error_dialog(title: &str, error: &str) => "showErrorDialog" [json!(title), json!(error)];
+        open_agent_window() => "openAgentWindow" [];
+        open_file_via_dialog() => "openFileViaDialog" [];
     }
 
     fn ui_scale(&self) -> f64 {
@@ -5683,396 +5499,85 @@ impl TabHooks for Hooks {
         w.next_uuid += 1;
         format!("00000000-0000-4000-8000-{n:012}")
     }
-    fn warn(&self, message: &str, error: &str) {
-        self.log("console", vec![json!(message), json!(error)]);
-    }
 
     fn tabs_changed(&self, _changed: &TabsChanged) {}
     fn prepare_saved_publication_owned(
         &self,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
     ) -> Result<super::owned_saved::SavedPublication, String> {
-        participants.push(destination.clone());
-        let extra = additional.iter().collect::<Vec<_>>();
-        effects.with_owned_effect_many_extra(
-            &origin,
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || Ok(()),
-        )?;
-        let windows: HashMap<WindowId, super::window_snapshot::WindowReservation> = {
-            let world = self.0.w();
-            world
-                .windows
-                .iter()
-                .map(|(id, window)| {
-                    let id = WindowId(*id);
-                    (
-                        id,
-                        super::window_snapshot::WindowReservation::new(id, window.proof.clone()),
-                    )
-                })
-                .collect()
-        };
-        let core = self.1.core.clone();
-        let session_origin = origin.clone();
-        let session_participants = participants.clone();
-        let session_cancel = cancel.clone();
-        let session_pending = pending.clone();
-        let session_additional = additional.clone();
-        let session_effects = effects.clone();
-        // This probe's existing hooks have no session, menus or recovery publishers.
-        Ok(super::owned_saved::SavedPublication {
-            publish: Rc::new(move |ack, done| {
-                let extra = additional.iter().collect::<Vec<_>>();
-                let result = ack.event_args().map_or_else(
-                    || {
-                        effects.with_owned_effect_many_extra(
-                            &origin,
-                            &participants,
-                            &cancel,
-                            &pending,
-                            &extra,
-                            &mut || Ok(()),
-                        )
-                    },
-                    |args| {
-                        effects.emit_owned_many_extra(
-                            &origin,
-                            &participants,
-                            participants.len() - 1,
-                            &cancel,
-                            &pending,
-                            &extra,
-                            "tabs:changed",
-                            args,
-                        )
-                    },
-                );
-                if let Err(error) = result {
-                    return done(Err(error));
-                }
-                match ack.detached_title {
-                    None => done(Ok(())),
-                    Some((reservation, title)) => {
-                        if !windows
-                            .get(&reservation.window())
-                            .is_some_and(|captured| captured.same_reservation(&reservation))
-                        {
-                            return done(Err("The synthetic detached window was replaced".into()));
-                        }
-                        let done = crate::home_files::back_to_core(core.clone(), done);
-                        effects.post_ui_owned_many_extra(
-                            origin.clone(),
-                            participants.clone(),
-                            cancel.clone(),
-                            pending.clone(),
-                            additional.clone(),
-                            Box::new(move || reservation.set_title(&title)),
-                            done,
-                        );
-                    }
-                }
-            }),
-            session: Box::new(move |_| {
-                let extra = session_additional.iter().collect::<Vec<_>>();
-                session_effects.with_owned_effect_many_extra(
-                    &session_origin,
-                    &session_participants,
-                    &session_cancel,
-                    &session_pending,
-                    &extra,
-                    &mut || Ok(()),
-                )?;
-                Ok(shell_contract::hosts::SavedSessionReceipt::NoPublication)
-            }),
-        })
+        participants.push(destination);
+        self.prepare_saved_pub(
+            SavedPubAuth::Owned(origin),
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            true,
+        )
     }
     fn prepare_saved_publication_existing_document(
         &self,
-        destination: shell_contract::ipc::NativeSaveDestination,
-        mut participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        destination: NativeSaveDestination,
+        mut participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
     ) -> Result<super::owned_saved::SavedPublication, String> {
         participants.push(destination.binding().owner().clone());
-        let extra = additional.iter().collect::<Vec<_>>();
-        effects.with_existing_document_destination_effect(
-            &destination,
-            destination.path(),
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || Ok(()),
-        )?;
-        let windows: HashMap<WindowId, super::window_snapshot::WindowReservation> = {
-            let world = self.0.w();
-            world
-                .windows
-                .iter()
-                .map(|(id, window)| {
-                    let id = WindowId(*id);
-                    (
-                        id,
-                        super::window_snapshot::WindowReservation::new(id, window.proof.clone()),
-                    )
-                })
-                .collect()
-        };
-        let core = self.1.core.clone();
-        let session_destination = destination.clone();
-        let session_participants = participants.clone();
-        let session_cancel = cancel.clone();
-        let session_pending = pending.clone();
-        let session_additional = additional.clone();
-        let session_effects = effects.clone();
-        Ok(super::owned_saved::SavedPublication {
-            publish: Rc::new(move |ack, done| {
-                let extra = additional.iter().collect::<Vec<_>>();
-                let result = ack.event_args().map_or_else(
-                    || {
-                        effects.with_existing_document_destination_effect(
-                            &destination,
-                            destination.path(),
-                            &participants,
-                            &cancel,
-                            &pending,
-                            &extra,
-                            &mut || Ok(()),
-                        )
-                    },
-                    |args| {
-                        effects.emit_existing_document_save_many_extra(
-                            destination.binding(),
-                            &participants,
-                            participants.len() - 1,
-                            &cancel,
-                            &pending,
-                            &extra,
-                            "tabs:changed",
-                            args,
-                        )
-                    },
-                );
-                if let Err(error) = result {
-                    return done(Err(error));
-                }
-                match ack.detached_title {
-                    None => done(Ok(())),
-                    Some((reservation, title)) => {
-                        if !windows
-                            .get(&reservation.window())
-                            .is_some_and(|captured| captured.same_reservation(&reservation))
-                        {
-                            return done(Err("The synthetic detached window was replaced".into()));
-                        }
-                        let done = crate::home_files::back_to_core(core.clone(), done);
-                        effects.post_ui_existing_document_save_extra(
-                            destination.binding().clone(),
-                            participants.clone(),
-                            cancel.clone(),
-                            pending.clone(),
-                            additional.clone(),
-                            Box::new(move || reservation.set_title(&title)),
-                            done,
-                        );
-                    }
-                }
-            }),
-            session: Box::new(move |_| {
-                let extra = session_additional.iter().collect::<Vec<_>>();
-                session_effects.with_existing_document_destination_effect(
-                    &session_destination,
-                    session_destination.path(),
-                    &session_participants,
-                    &session_cancel,
-                    &session_pending,
-                    &extra,
-                    &mut || Ok(()),
-                )?;
-                Ok(shell_contract::hosts::SavedSessionReceipt::NoPublication)
-            }),
-        })
+        self.prepare_saved_pub(
+            SavedPubAuth::Existing(destination),
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            true,
+        )
     }
     fn prepare_saved_publication_saved_document(
         &self,
-        document: shell_contract::ipc::NativeSavedDocument,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        document: NativeSavedDocument,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
     ) -> Result<super::owned_saved::SavedPublication, String> {
-        let extra: Vec<_> = additional.iter().collect();
-        effects.with_native_saved_document_input(
-            &document,
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut |_| Ok(()),
-        )?;
-        let windows: HashMap<WindowId, super::window_snapshot::WindowReservation> = {
-            let world = self.0.w();
-            world
-                .windows
-                .iter()
-                .map(|(id, window)| {
-                    let id = WindowId(*id);
-                    (
-                        id,
-                        super::window_snapshot::WindowReservation::new(id, window.proof.clone()),
-                    )
-                })
-                .collect()
-        };
-        let core = self.1.core.clone();
-        let session_document = document.clone();
-        let session_participants = participants.clone();
-        let session_cancel = cancel.clone();
-        let session_pending = pending.clone();
-        let session_additional = additional.clone();
-        let session_effects = effects.clone();
-        Ok(super::owned_saved::SavedPublication {
-            publish: Rc::new(move |ack, done| {
-                let extra: Vec<_> = additional.iter().collect();
-                let result = match (ack.event_args(), ack.shell) {
-                    (Some(args), Some(shell)) => match participants
-                        .iter()
-                        .position(|owner| owner.view == shell.view)
-                    {
-                        Some(index) => effects.emit_native_saved_document_input(
-                            &document,
-                            &participants,
-                            index,
-                            &cancel,
-                            &pending,
-                            &extra,
-                            "tabs:changed",
-                            args,
-                        ),
-                        None => Err("Synthetic saved event recipient unavailable".into()),
-                    },
-                    _ => effects.with_native_saved_document_input(
-                        &document,
-                        &participants,
-                        &cancel,
-                        &pending,
-                        &extra,
-                        &mut |_| Ok(()),
-                    ),
-                };
-                if let Err(error) = result {
-                    return done(Err(error));
-                }
-                match ack.detached_title {
-                    None => done(Ok(())),
-                    Some((reservation, title)) => {
-                        if !windows
-                            .get(&reservation.window())
-                            .is_some_and(|captured| captured.same_reservation(&reservation))
-                        {
-                            return done(Err("The synthetic detached window was replaced".into()));
-                        }
-                        let done = crate::home_files::back_to_core(core.clone(), done);
-                        effects.post_ui_native_saved_document_input(
-                            document.clone(),
-                            participants.clone(),
-                            cancel.clone(),
-                            pending.clone(),
-                            additional.clone(),
-                            Box::new(move || reservation.set_title(&title)),
-                            done,
-                        );
-                    }
-                }
-            }),
-            session: Box::new(move |_| {
-                let extra: Vec<_> = session_additional.iter().collect();
-                session_effects.with_native_saved_document_input(
-                    &session_document,
-                    &session_participants,
-                    &session_cancel,
-                    &session_pending,
-                    &extra,
-                    &mut |_| Ok(()),
-                )?;
-                Ok(shell_contract::hosts::SavedSessionReceipt::NoPublication)
-            }),
-        })
+        self.prepare_saved_pub(
+            SavedPubAuth::SavedDocument(document),
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            true,
+        )
     }
     fn prepare_saved_publication_recovery(
         &self,
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
-        receiver: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        receipt: RecoverySeedReceipt,
+        receiver: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
+        effects: OwnedEffectsHost,
     ) -> Result<super::owned_saved::SavedPublication, String> {
-        effects.with_recovery_open_effect_many(
-            &receipt,
-            &receiver,
-            &[],
-            &cancel,
-            &pending,
-            &mut || Ok(()),
-        )?;
-        let session_receipt = receipt.clone();
-        let session_receiver = receiver.clone();
-        let session_cancel = cancel.clone();
-        let session_pending = pending.clone();
-        let session_effects = effects.clone();
-        Ok(super::owned_saved::SavedPublication {
-            publish: Rc::new(move |ack, done| {
-                let result = ack.event_args().map_or_else(
-                    || {
-                        effects.with_recovery_open_effect_many(
-                            &receipt,
-                            &receiver,
-                            &[],
-                            &cancel,
-                            &pending,
-                            &mut || Ok(()),
-                        )
-                    },
-                    |args| {
-                        effects.emit_recovery_open_many(
-                            &receipt,
-                            &receiver,
-                            std::slice::from_ref(&receiver),
-                            0,
-                            &cancel,
-                            &pending,
-                            "tabs:changed",
-                            args,
-                        )
-                    },
-                );
-                done(result);
-            }),
-            session: Box::new(move |_| {
-                session_effects.with_recovery_open_effect_many(
-                    &session_receipt,
-                    &session_receiver,
-                    &[],
-                    &session_cancel,
-                    &session_pending,
-                    &mut || Ok(()),
-                )?;
-                Ok(shell_contract::hosts::SavedSessionReceipt::NoPublication)
-            }),
-        })
+        self.prepare_saved_pub(
+            SavedPubAuth::Recovery { receipt, receiver },
+            Vec::new(),
+            cancel,
+            pending,
+            Vec::new(),
+            effects,
+            false,
+        )
     }
     fn split_changed(&self, _state: Option<&SplitViewState>) {}
     fn detached_changed(&self) {}
@@ -6114,29 +5619,30 @@ impl TabHooks for Hooks {
                 .collect()
         }
         let mut entries = build(&menu, true, &mut labels);
-        let id = labels.len() as u32;
-        labels.push(String::new());
-        entries.push(MenuEntry {
-            id,
-            kind: MenuEntryKind::Separator,
-            label: String::new(),
-            enabled: true,
-            checked: false,
-            icon: None,
-            submenu: Vec::new(),
-        });
-        let id = labels.len() as u32;
+        let push_item = |entries: &mut Vec<MenuEntry>,
+                         labels: &mut Vec<String>,
+                         kind: MenuEntryKind,
+                         label: String| {
+            let id = labels.len() as u32;
+            labels.push(label.clone());
+            entries.push(MenuEntry {
+                id,
+                kind,
+                label,
+                enabled: true,
+                checked: false,
+                icon: None,
+                submenu: Vec::new(),
+            });
+        };
+        push_item(
+            &mut entries,
+            &mut labels,
+            MenuEntryKind::Separator,
+            String::new(),
+        );
         let check = w.string("menuCheckUpdates");
-        labels.push(check.clone());
-        entries.push(MenuEntry {
-            id,
-            kind: MenuEntryKind::Normal,
-            label: check,
-            enabled: true,
-            checked: false,
-            icon: None,
-            submenu: Vec::new(),
-        });
+        push_item(&mut entries, &mut labels, MenuEntryKind::Normal, check);
         w.app_labels = labels;
         Some(entries)
     }
@@ -6162,57 +5668,27 @@ impl TabHooks for Hooks {
     }
     fn issue_native_command(
         &self,
-        command: shell_contract::ipc::NativeEditorCommand,
-        cancel: shell_contract::runtime::CancelToken,
-    ) -> Result<shell_contract::ipc::NativeInvocationOperation, String> {
+        command: NativeEditorCommand,
+        cancel: CancelToken,
+    ) -> Result<NativeInvocationOperation, String> {
         const GONE: &str = "The native command is no longer available.";
         if cancel.is_cancelled() {
             return Err(GONE.into());
         }
-        let operation = shell_contract::ipc::NativeInvocationIssuer::new(
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .issue_command(command, cancel);
+        let operation = shell_contract::ipc::NativeInvocationIssuer::new(CancelToken::default())
+            .issue_command(command, cancel);
         operation.with_active(|| ()).ok_or(GONE)?;
         Ok(operation)
     }
-    fn record_recent_file(&self, path: &str) {
-        self.log("recordRecentFile", vec![json!(path)]);
+    native_open_hook! {
+        record_recent_file_native(path: String => (), Some(&path), "Synthetic recent path does not match the native command", "Synthetic recent file was not admitted", |s| s.log("recordRecentFile", vec![json!(path)]));
+        notify_unsupported_file_native(path: String => (), Some(&path), "Synthetic warning path does not match the native command", "Synthetic warning was not admitted", |s| s.notify_unsupported_file(&path));
+        show_app_warning_native(message: String, detail: Option<String> => (), None, "Synthetic warning does not match the native command", "Synthetic warning was not admitted", |s| s.show_app_warning(&message, detail.as_deref()));
+        diagram_open_refusal_native(path: String => Option<String>, Some(&path), "Synthetic diagram path does not match the native command", "Synthetic refusal was not admitted", |s| s.diagram_refusal_for(&path));
     }
-    fn record_recent_file_native(
-        &self,
-        path: String,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        expected: shell_contract::ipc::NativeEditorCommand,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        let matches_path = operation.is_root_native_command()
-            && matches!(&expected, shell_contract::ipc::NativeEditorCommand::OpenFile { path: selected, .. } if selected == std::path::Path::new(&path));
-        if !matches_path {
-            return done(Err(
-                "Synthetic recent path does not match the native command".into(),
-            ));
-        }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic ownership service unavailable".into()));
-        };
-        let cancel = operation.cancel().clone();
-        let result = effects.with_native_command_preparation_effect(
-            &operation,
-            &expected,
-            &[],
-            &cancel,
-            &cancel,
-            &mut || {
-                self.log("recordRecentFile", vec![json!(path)]);
-                Ok(())
-            },
-        );
-        done(result);
+    owned_many_hook! {
+        show_app_warning_owned(message: String, detail: Option<String> => (), "Synthetic warning was not admitted", |s| s.show_app_warning(&message, detail.as_deref()));
+        diagram_open_refusal_owned(path: String => Option<String>, "Synthetic refusal was not admitted", |s| s.diagram_refusal_for(&path));
     }
     fn notify_unsupported_file(&self, path: &str) {
         let ext = std::path::Path::new(path)
@@ -6226,41 +5702,6 @@ impl TabHooks for Hooks {
         };
         let message = self.tm_params("errUnsupportedExt", &[("ext", &ext)]);
         self.show_app_warning(&message, None);
-    }
-    fn notify_unsupported_file_native(
-        &self,
-        path: String,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        expected: shell_contract::ipc::NativeEditorCommand,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        if !operation.is_root_native_command()
-            || !matches!(&expected, shell_contract::ipc::NativeEditorCommand::OpenFile { path: selected, .. } if selected == std::path::Path::new(&path))
-        {
-            return done(Err(
-                "Synthetic warning path does not match the native command".into(),
-            ));
-        }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic ownership service unavailable".into()));
-        };
-        let cancel = operation.cancel().clone();
-        let result = effects.with_native_command_preparation_effect(
-            &operation,
-            &expected,
-            &[],
-            &cancel,
-            &cancel,
-            &mut || {
-                self.notify_unsupported_file(&path);
-                Ok(())
-            },
-        );
-        done(result);
     }
     fn show_app_warning(&self, message: &str, detail: Option<&str>) {
         let w = self.0.w();
@@ -6278,153 +5719,6 @@ impl TabHooks for Hooks {
             json!(shell),
             Value::Object(options),
         ]);
-    }
-    fn show_app_warning_owned(
-        &self,
-        message: String,
-        detail: Option<String>,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic ownership service unavailable".into()));
-        };
-        let result =
-            effects.with_owned_effect_many(&origin, &participants, &cancel, &pending, &mut || {
-                self.show_app_warning(&message, detail.as_deref());
-                Ok(())
-            });
-        done(result);
-    }
-    fn show_app_warning_native(
-        &self,
-        message: String,
-        detail: Option<String>,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        expected: shell_contract::ipc::NativeEditorCommand,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        if !operation.is_root_native_command()
-            || !matches!(
-                &expected,
-                shell_contract::ipc::NativeEditorCommand::OpenFile { .. }
-            )
-        {
-            return done(Err(
-                "Synthetic warning does not match the native command".into()
-            ));
-        }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic ownership service unavailable".into()));
-        };
-        let cancel = operation.cancel().clone();
-        let result = effects.with_native_command_preparation_effect(
-            &operation,
-            &expected,
-            &[],
-            &cancel,
-            &cancel,
-            &mut || {
-                self.show_app_warning(&message, detail.as_deref());
-                Ok(())
-            },
-        );
-        done(result);
-    }
-    fn diagram_open_refusal_owned(
-        &self,
-        path: String,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<String>, String>)>,
-    ) {
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic ownership service unavailable".into()));
-        };
-        let mut answer = None;
-        let result =
-            effects.with_owned_effect_many(&origin, &participants, &cancel, &pending, &mut || {
-                let world = self.0.w();
-                answer = Some(
-                    world.case["refuse"]
-                        .as_array()
-                        .and_then(|refused| {
-                            refused
-                                .iter()
-                                .find(|item| item["path"].as_str() == Some(path.as_str()))
-                        })
-                        .and_then(|item| item["reason"].as_str().map(str::to_owned)),
-                );
-                Ok(())
-            });
-        done(
-            result.and_then(|()| answer.ok_or_else(|| "Synthetic refusal was not admitted".into())),
-        );
-    }
-    fn diagram_open_refusal_native(
-        &self,
-        path: String,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        expected: shell_contract::ipc::NativeEditorCommand,
-        done: Box<dyn FnOnce(Result<Option<String>, String>)>,
-    ) {
-        if !operation.is_root_native_command()
-            || !matches!(&expected, shell_contract::ipc::NativeEditorCommand::OpenFile { path: selected, .. } if selected == std::path::Path::new(&path))
-        {
-            return done(Err(
-                "Synthetic diagram path does not match the native command".into(),
-            ));
-        }
-        let Some(effects) = self
-            .1
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err("Synthetic ownership service unavailable".into()));
-        };
-        let cancel = operation.cancel().clone();
-        let mut answer = None;
-        let result = effects.with_native_command_preparation_effect(
-            &operation,
-            &expected,
-            &[],
-            &cancel,
-            &cancel,
-            &mut || {
-                let world = self.0.w();
-                answer = Some(
-                    world.case["refuse"]
-                        .as_array()
-                        .and_then(|refused| {
-                            refused
-                                .iter()
-                                .find(|item| item["path"].as_str() == Some(path.as_str()))
-                        })
-                        .and_then(|item| item["reason"].as_str().map(str::to_owned)),
-                );
-                Ok(())
-            },
-        );
-        done(
-            result.and_then(|()| answer.ok_or_else(|| "Synthetic refusal was not admitted".into())),
-        );
     }
     fn start_queued_workbook_nudge(&self) {}
     fn default_save_dir(&self) -> String {
@@ -6463,21 +5757,12 @@ impl TabHooks for Hooks {
     fn unmark_sheets_unsaved_new(&self, _backing: &str) {}
     fn mark_sheets_untitled_path(&self, _path: &str) {}
     fn mark_pdf_untitled_path(&self, _path: &str) {}
-    fn show_error_dialog(&self, title: &str, error: &str) {
-        self.log("showErrorDialog", vec![json!(title), json!(error)]);
-    }
-    fn open_agent_window(&self) {
-        self.log("openAgentWindow", vec![]);
-    }
     fn drop_skill_file(&self, _path: &str, then: Box<dyn FnOnce(bool)>) {
         then(false);
     }
     fn drop_no_skills_found(&self) {}
     fn is_inside_root(&self, root: &str, path: &str) -> bool {
         path == root || path.starts_with(&format!("{root}/"))
-    }
-    fn open_file_via_dialog(&self) {
-        self.log("openFileViaDialog", vec![]);
     }
     fn tab_document_action(
         &self,
@@ -6505,18 +5790,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The editors of the world: every view made by a `create*View` call
-struct Editors(Fake, shell_contract::Surface);
+struct Editors(Fake, Surface);
 
 fn probe_saved_error(message: impl Into<String>) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: message.into(),
-    }
+    shell_ipc_common::value::thrown(message)
 }
 
 struct ProbeSavedActor {
     fake: Fake,
-    target: shell_contract::ipc::NativeSavedTarget,
+    target: NativeSavedTarget,
     token: Arc<()>,
     committed: std::cell::Cell<bool>,
     retired: std::cell::Cell<bool>,
@@ -6546,7 +5828,7 @@ impl ProbeSavedActor {
 }
 
 impl shell_contract::editors::SavedActorRegistration for ProbeSavedActor {
-    fn retire_closed(&self, receipt: shell_contract::ipc::NativeClosureReceipt, then: Then<()>) {
+    fn retire_closed(&self, receipt: NativeClosureReceipt, then: Then<()>) {
         if !receipt.matches(
             self.target.reservation(),
             self.target.view(),
@@ -6558,11 +5840,7 @@ impl shell_contract::editors::SavedActorRegistration for ProbeSavedActor {
         }
         then(self.retire());
     }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        then: Then<()>,
-    ) {
+    fn retire_superseded(&self, proof: NativeBrowserSuperseded, then: Then<()>) {
         if !proof.matches(self.target.reservation(), self.target.browser()) {
             return then(Err(probe_saved_error(
                 "Synthetic saved actor replacement proof does not match",
@@ -6597,7 +5875,7 @@ impl Drop for ProbePreparedSavedActor {
 impl shell_contract::editors::PreparedSavedDocument for ProbePreparedSavedActor {
     fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         next: &mut dyn FnMut() -> Result<(), IpcError>,
     ) -> Result<(), IpcError> {
         let receipt = &self.receipt;
@@ -6636,43 +5914,82 @@ impl shell_contract::editors::PreparedSavedDocument for ProbePreparedSavedActor 
 }
 
 struct ProbeSavedActorRollback(Rc<dyn shell_contract::editors::SavedActorRegistration>);
-impl super::host::EditorSeedRollback for ProbeSavedActorRollback {
+impl ProbeSavedActorRollback {
+    fn map_done(done: Box<dyn FnOnce(Result<(), String>)>) -> Then<()> {
+        Box::new(move |r| done(r.map_err(|e| e.message)))
+    }
+}
+impl EditorSeedRollback for ProbeSavedActorRollback {
     fn retire_closed(
         &self,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_closed(
-            receipt,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_closed(receipt, Self::map_done(done));
     }
     fn retire_adopted(
         &self,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         self.retire_closed(receipt, done);
     }
     fn retire_superseded(
         &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
+        proof: NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_superseded(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_superseded(proof, Self::map_done(done));
     }
     fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        self.0.rollback(Box::new(move |result| {
-            done(result.map_err(|error| error.message))
-        }));
+        self.0.rollback(Self::map_done(done));
+    }
+}
+
+impl Editors {
+    fn owners(&self) -> Result<OwnedEffectsHost, String> {
+        self.0
+            .w()
+            .owners
+            .clone()
+            .ok_or_else(|| "Synthetic ownership service unavailable".to_owned())
+    }
+
+    fn admit_native_save(
+        &self,
+        view: ViewId,
+        binding: &NativeExistingDocumentBinding,
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        matches_selection: impl Fn(&shell_contract::ipc::NativeSaveSelection) -> bool,
+    ) -> Result<(), String> {
+        self.owners()?.with_existing_document_save_effect(
+            binding,
+            &[],
+            cancel,
+            pending,
+            &mut || {
+                let ok = matches!(
+                    binding.operation().selection(),
+                    NativeInvocationSelection::NativeCommand(
+                        NativeEditorCommand::SaveDocument {
+                            view: selected,
+                            selection,
+                            ..
+                        }
+                    ) if *selected == view && matches_selection(selection)
+                );
+                if !ok || !self.owns(view) {
+                    return Err("Synthetic editor save selection changed".into());
+                }
+                Ok(())
+            },
+        )
     }
 }
 
 impl DocumentEditors for Editors {
-    fn saved_surface(&self) -> shell_contract::Surface {
+    fn saved_surface(&self) -> Surface {
         self.1
     }
     fn owns(&self, view: ViewId) -> bool {
@@ -6685,28 +6002,28 @@ impl DocumentEditors for Editors {
     fn capture_document_owner(
         &self,
         _view: ViewId,
-        native: shell_contract::ipc::NativeRequestOwner,
-    ) -> Result<shell_contract::ipc::NativeRequestOwner, IpcError> {
+        native: NativeRequestOwner,
+    ) -> Result<NativeRequestOwner, IpcError> {
         Ok(native)
     }
     fn prepare_saved_document(
         &self,
-        target: shell_contract::ipc::NativeSavedTarget,
+        target: NativeSavedTarget,
     ) -> Result<Box<dyn shell_contract::editors::PreparedSavedDocument>, IpcError> {
         if target.surface() != self.1 {
             return Err(probe_saved_error("Synthetic saved actor surface changed"));
         }
         let kind = match target.surface() {
-            shell_contract::Surface::Docs => TabKind::Docs,
-            shell_contract::Surface::Sheets => TabKind::Sheets,
-            shell_contract::Surface::Slides => TabKind::Slides,
-            shell_contract::Surface::Pdf => TabKind::Pdf,
-            shell_contract::Surface::Markdown => TabKind::Markdown,
-            shell_contract::Surface::Html => TabKind::Html,
-            shell_contract::Surface::Mindmap => TabKind::Mindmap,
-            shell_contract::Surface::Hwp => TabKind::Hwp,
-            shell_contract::Surface::Epub => TabKind::Epub,
-            shell_contract::Surface::Diagram => TabKind::Diagram,
+            Surface::Docs => TabKind::Docs,
+            Surface::Sheets => TabKind::Sheets,
+            Surface::Slides => TabKind::Slides,
+            Surface::Pdf => TabKind::Pdf,
+            Surface::Markdown => TabKind::Markdown,
+            Surface::Html => TabKind::Html,
+            Surface::Mindmap => TabKind::Mindmap,
+            Surface::Hwp => TabKind::Hwp,
+            Surface::Epub => TabKind::Epub,
+            Surface::Diagram => TabKind::Diagram,
             _ => {
                 return Err(probe_saved_error(
                     "Unsupported synthetic saved actor surface",
@@ -6741,8 +6058,8 @@ impl DocumentEditors for Editors {
 
     fn load_saved_document(
         &self,
-        document: shell_contract::ipc::NativeSavedDocument,
-        then: Then<shell_contract::editors::SavedDocumentLoadOutcome>,
+        document: NativeSavedDocument,
+        then: Then<SavedDocumentLoadOutcome>,
     ) {
         let effects = self.0.w().owners.clone();
         let Some(effects) = effects else {
@@ -6776,10 +6093,10 @@ impl DocumentEditors for Editors {
                 ]);
                 outcome = Some(match answer {
                     Some(Value::String(answer)) if answer == "applied" => {
-                        Ok(shell_contract::editors::SavedDocumentLoadOutcome::Applied)
+                        Ok(SavedDocumentLoadOutcome::Applied)
                     }
                     Some(Value::String(answer)) if answer == "recovery" => {
-                        Ok(shell_contract::editors::SavedDocumentLoadOutcome::RecoveryApplied)
+                        Ok(SavedDocumentLoadOutcome::RecoveryApplied)
                     }
                     Some(Value::String(answer)) if answer == "throws" => {
                         Err("Synthetic saved input failed".to_owned())
@@ -6802,38 +6119,31 @@ impl DocumentEditors for Editors {
     }
     fn request_save_owned(
         &self,
-        view: ViewId,
-        mode: SaveMode,
-        _origin: shell_contract::ipc::NativeRequestOwner,
-        _cancel: shell_contract::runtime::CancelToken,
+        v: ViewId,
+        m: SaveMode,
+        _: NativeRequestOwner,
+        _: CancelToken,
         then: Then<bool>,
     ) {
-        self.request_save(view, mode, then)
+        self.request_save(v, m, then)
     }
     fn request_save_native(
         &self,
         view: ViewId,
         mode: SaveMode,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        binding: NativeExistingDocumentBinding,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Then<bool>,
     ) {
-        let effects = self.0.w().owners.clone();
-        let result = effects.ok_or_else(|| "Synthetic ownership service unavailable".to_owned()).and_then(|effects| {
-            effects.with_existing_document_save_effect(&binding, &[], &cancel, &pending, &mut || {
-                if !matches!(binding.operation().selection(), shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-                    shell_contract::ipc::NativeEditorCommand::SaveDocument { view: selected, selection: shell_contract::ipc::NativeSaveSelection::Mode(selected_mode), .. })
-                    if *selected == view && *selected_mode == mode) || !self.owns(view) {
-                    return Err("Synthetic editor save selection changed".into());
-                }
-                Ok(())
-            })
-        });
-        then(result.map(|()| true).map_err(|message| IpcError {
-            name: Some("Error".into()),
-            message,
-        }));
+        let r = self.admit_native_save(
+            view,
+            &binding,
+            &cancel,
+            &pending,
+            |s| matches!(s, shell_contract::ipc::NativeSaveSelection::Mode(m) if *m == mode),
+        );
+        then(r.map(|()| true).map_err(probe_saved_error));
     }
     fn request_close(&self, view: ViewId, parent: Option<WindowId>, then: Then<bool>) {
         let answer = {
@@ -6848,24 +6158,21 @@ impl DocumentEditors for Editors {
             ]);
             w.close_answers.pop_front()
         };
-        match answer {
-            Some(Value::String(s)) if s == "throws" => then(Err(IpcError {
-                name: Some("Error".into()),
-                message: "prompt failed".into(),
-            })),
-            Some(Value::Bool(b)) => then(Ok(b)),
-            _ => then(Ok(true)),
-        }
+        then(match answer {
+            Some(Value::String(s)) if s == "throws" => Err(probe_saved_error("prompt failed")),
+            Some(Value::Bool(b)) => Ok(b),
+            _ => Ok(true),
+        });
     }
     fn request_close_owned(
         &self,
-        view: ViewId,
-        parent: Option<WindowId>,
-        _origin: shell_contract::ipc::NativeRequestOwner,
-        _cancel: shell_contract::runtime::CancelToken,
+        v: ViewId,
+        p: Option<WindowId>,
+        _: NativeRequestOwner,
+        _: CancelToken,
         then: Then<bool>,
     ) {
-        self.request_close(view, parent, then)
+        self.request_close(v, p, then)
     }
     fn read_text(&self, _view: ViewId, then: Then<String>) {
         then(Ok(String::new()))
@@ -6875,52 +6182,45 @@ impl DocumentEditors for Editors {
     }
     fn save_to_path_owned(
         &self,
-        view: ViewId,
-        path: std::path::PathBuf,
-        _origin: shell_contract::ipc::NativeRequestOwner,
-        _cancel: shell_contract::runtime::CancelToken,
+        v: ViewId,
+        p: std::path::PathBuf,
+        _: NativeRequestOwner,
+        _: CancelToken,
         then: Then<()>,
     ) {
-        self.save_to_path(view, path, then)
+        self.save_to_path(v, p, then)
     }
     fn save_to_path_native(
         &self,
         view: ViewId,
         path: std::path::PathBuf,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        binding: NativeExistingDocumentBinding,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Then<()>,
     ) {
-        let effects = self.0.w().owners.clone();
-        let result = effects.ok_or_else(|| "Synthetic ownership service unavailable".to_owned()).and_then(|effects| {
-            effects.with_existing_document_save_effect(&binding, &[], &cancel, &pending, &mut || {
-                if !matches!(binding.operation().selection(), shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-                    shell_contract::ipc::NativeEditorCommand::SaveDocument { view: selected, selection: shell_contract::ipc::NativeSaveSelection::ExactPath(selected_path), .. })
-                    if *selected == view && selected_path == &path) || !self.owns(view) {
-                    return Err("Synthetic editor save selection changed".into());
-                }
-                Ok(())
-            })
-        });
-        then(result.map_err(|message| IpcError {
-            name: Some("Error".into()),
-            message,
-        }));
+        let r = self.admit_native_save(
+            view,
+            &binding,
+            &cancel,
+            &pending,
+            |s| matches!(s, shell_contract::ipc::NativeSaveSelection::ExactPath(p) if p == &path),
+        );
+        then(r.map_err(probe_saved_error));
     }
     fn file_renamed(&self, _view: ViewId, _old: &std::path::Path, _new: &std::path::Path) {}
     fn file_renamed_owned(
         &self,
-        view: ViewId,
-        old_path: &std::path::Path,
-        new_path: &std::path::Path,
-        _origin: &shell_contract::ipc::NativeRequestOwner,
-        _destination: &shell_contract::ipc::NativeRequestOwner,
-        _cancel: &shell_contract::runtime::CancelToken,
-        _pending: &shell_contract::runtime::CancelToken,
+        v: ViewId,
+        old: &std::path::Path,
+        new: &std::path::Path,
+        _: &NativeRequestOwner,
+        _: &NativeRequestOwner,
+        _: &CancelToken,
+        _: &CancelToken,
         then: Then<()>,
     ) {
-        self.file_renamed(view, old_path, new_path);
+        self.file_renamed(v, old, new);
         then(Ok(()))
     }
     fn file_renamed_many_owned_extra(
@@ -6928,101 +6228,92 @@ impl DocumentEditors for Editors {
         view: ViewId,
         old_path: &std::path::Path,
         new_path: &std::path::Path,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
         then: Then<()>,
     ) {
         let mut captured = Vec::with_capacity(participants.len() + 1);
         captured.push(destination.clone());
         captured.extend_from_slice(participants);
-        let extra = additional.iter().collect::<Vec<_>>();
-        let effects = self.0.w().owners.clone();
-        let result = effects
-            .ok_or_else(|| "Synthetic ownership service unavailable".to_owned())
-            .and_then(|effects| {
-                effects.with_owned_effect_many_extra(
-                    origin,
-                    &captured,
-                    cancel,
-                    pending,
-                    &extra,
-                    &mut || {
-                        self.file_renamed(view, old_path, new_path);
-                        Ok(())
-                    },
-                )
-            });
-        then(result.map_err(|message| shell_contract::IpcError {
-            name: Some("Error".into()),
-            message,
-        }));
+        let extra: Vec<_> = additional.iter().collect();
+        let result = self.owners().and_then(|effects| {
+            effects.with_owned_effect_many_extra(
+                origin,
+                &captured,
+                cancel,
+                pending,
+                &extra,
+                &mut || {
+                    self.file_renamed(view, old_path, new_path);
+                    Ok(())
+                },
+            )
+        });
+        then(result.map_err(shell_ipc_common::value::thrown));
     }
     fn file_renamed_existing_document(
         &self,
         view: ViewId,
         old: &std::path::Path,
         new: &std::path::Path,
-        authority: &shell_contract::ipc::NativeSaveRevisionAuthority,
+        authority: &NativeSaveRevisionAuthority,
         expected_path: &std::path::Path,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        then: Then<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        then: Then<Option<NativeSaveRevisionReceipt>>,
     ) {
         let mut captured = participants.to_vec();
         captured.push(destination.clone());
-        let additional = additional.iter().collect::<Vec<_>>();
-        let effects = self.0.w().owners.clone();
+        let additional: Vec<_> = additional.iter().collect();
         let result = authority.snapshot().and_then(|snapshot| {
-            effects
-                .ok_or_else(|| "Synthetic ownership service unavailable".to_owned())
-                .and_then(|effects| {
-                    if snapshot.selection().path() != expected_path {
-                        return Err("The native save path changed".into());
+            let effects = self.owners()?;
+            if snapshot.selection().path() != expected_path {
+                return Err("The native save path changed".into());
+            }
+            effects.with_native_save_revision_snapshot_effect(
+                &snapshot,
+                &captured,
+                cancel,
+                pending,
+                &additional,
+                &mut || {
+                    if destination.view != view || !self.owns(view) {
+                        return Err("Synthetic editor was replaced".into());
                     }
-                    effects.with_native_save_revision_snapshot_effect(
-                        &snapshot,
-                        &captured,
-                        cancel,
-                        pending,
-                        &additional,
-                        &mut || {
-                            if destination.view != view || !self.owns(view) {
-                                return Err("Synthetic editor was replaced".into());
-                            }
-                            self.file_renamed(view, old, new);
-                            Ok(())
-                        },
-                    )
-                })
+                    self.file_renamed(view, old, new);
+                    Ok(())
+                },
+            )
         });
-        then(result.map(|()| None).map_err(|message| IpcError {
-            name: Some("Error".into()),
-            message,
-        }));
+        then(
+            result
+                .map(|()| None)
+                .map_err(shell_ipc_common::value::thrown),
+        );
     }
     fn file_renamed_recovery(
         &self,
         view: ViewId,
         old: &std::path::Path,
         new: &std::path::Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        receipt: &RecoverySeedReceipt,
+        receiver: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
         then: Then<()>,
     ) {
         let mut captured = participants.to_vec();
         captured.push(destination.clone());
-        let result = shell_contract::hosts::synthetic::with_recovery_open_many(
+        let result = synthetic::with_recovery_open_many(
             receipt,
             receiver,
             &captured,
@@ -7033,10 +6324,7 @@ impl DocumentEditors for Editors {
                 Ok(())
             },
         );
-        then(result.map_err(|message| shell_contract::IpcError {
-            name: Some("Error".into()),
-            message,
-        }));
+        then(result.map_err(shell_ipc_common::value::thrown));
     }
     fn export_request(&self, _view: ViewId, _format: &str) {}
     fn document_path(&self, _view: ViewId) -> Option<std::path::PathBuf> {
@@ -7067,24 +6355,21 @@ pub(super) fn provide_hooks(provided: &Rc<Provided>, services: &Services) {
     {
         let mut fake = world.0.w();
         fake.registrar = services.hosts.get::<ProbeViewRegistrar>().cloned();
-        fake.owners = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned();
+        fake.owners = services.hosts.get::<OwnedEffectsHost>().cloned();
     }
     provided.add::<dyn TabHooks>(Rc::new(Hooks(world.0.clone(), services.clone())));
     for surface in [
-        shell_contract::Surface::Shell,
-        shell_contract::Surface::Docs,
-        shell_contract::Surface::Sheets,
-        shell_contract::Surface::Slides,
-        shell_contract::Surface::Pdf,
-        shell_contract::Surface::Markdown,
-        shell_contract::Surface::Html,
-        shell_contract::Surface::Mindmap,
-        shell_contract::Surface::Hwp,
-        shell_contract::Surface::Epub,
-        shell_contract::Surface::Diagram,
+        Surface::Shell,
+        Surface::Docs,
+        Surface::Sheets,
+        Surface::Slides,
+        Surface::Pdf,
+        Surface::Markdown,
+        Surface::Html,
+        Surface::Mindmap,
+        Surface::Hwp,
+        Surface::Epub,
+        Surface::Diagram,
     ] {
         provided.add::<dyn DocumentEditors>(Rc::new(Editors(world.0.clone(), surface)));
     }
@@ -7093,10 +6378,10 @@ pub(super) fn provide_hooks(provided: &Rc<Provided>, services: &Services) {
 fn install_registered_shell(
     state: &super::TabsState,
     views: &dyn shell_contract::runtime::Views,
-    effects: &shell_contract::hosts::OwnedEffectsHost,
+    effects: &OwnedEffectsHost,
     world: &WorldBox,
-    sender: shell_contract::ipc::Sender,
-    generation: shell_contract::runtime::RendererGeneration,
+    sender: Sender,
+    generation: RendererGeneration,
 ) -> Result<(), String> {
     let (shell, shutdown, installed) = {
         let fake = world.0.w();
@@ -7108,7 +6393,7 @@ fn install_registered_shell(
     };
     if sender.view != shell.view
         || sender.window != shell.window
-        || sender.surface != shell_contract::Surface::Shell
+        || sender.surface != Surface::Shell
     {
         return Err("The synthetic first shell registration does not match".into());
     }
@@ -7133,12 +6418,7 @@ fn install_registered_shell(
     }
     let owner = effects.capture_owner(sender.view, &generation)?;
     let issuer = Arc::new(shell_contract::ipc::NativeInvocationIssuer::new(shutdown));
-    let root = issuer.issue_startup(
-        Vec::new(),
-        false,
-        owner,
-        shell_contract::runtime::CancelToken::default(),
-    );
+    let root = issuer.issue_startup(Vec::new(), false, owner, CancelToken::default());
     state.install_spare_creator_authority(root)?;
     let mut fake = world.0.w();
     fake.startup_issuer = Some(issuer);
@@ -7156,11 +6436,11 @@ pub(super) fn install_first_shell(
     let shell = world.0.w().shell;
     if let Some(sender) = services.views.sender_of(shell.view)
         && sender.window == shell.window
-        && sender.surface == shell_contract::Surface::Shell
+        && sender.surface == Surface::Shell
     {
         let effects = services
             .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
+            .get::<OwnedEffectsHost>()
             .cloned()
             .ok_or("Synthetic ownership unavailable")?;
         let generation = services
@@ -7181,7 +6461,7 @@ pub(super) fn install_first_shell(
     };
     let effects = services
         .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
+        .get::<OwnedEffectsHost>()
         .cloned()
         .ok_or("Synthetic ownership unavailable")?;
     let weak = Rc::downgrade(state);
@@ -7210,7 +6490,7 @@ pub(super) fn install_first_shell(
     events.arm(shell.view, shell.window, callback)?;
     if let Some(sender) = services.views.sender_of(shell.view)
         && sender.window == shell.window
-        && sender.surface == shell_contract::Surface::Shell
+        && sender.surface == Surface::Shell
         && let Some(generation) = services.views.renderer_generation(shell.view)
     {
         events.registered(sender, generation);
@@ -7247,20 +6527,297 @@ pub fn probe_state(
 #[cfg(test)]
 mod command_tests {
     use super::*;
-    use shell_contract::{Surface, ipc::NativeEditorCommand};
+    use main_core::packages::electron_utils::generate_handoff::GenerateHandoffTarget;
+    use shell_contract::Surface;
+    use shell_contract::hosts::OwnedEffectsHost;
+    use shell_contract::ipc::{
+        NativeBrowserRetirement, NativeClosureIssuer, NativeClosureReservation,
+        NativeEditorCommand, NativeInvocationIssuer, NativeRequestOwner, Sender,
+    };
+    use shell_contract::runtime::{CancelToken, RendererGeneration, Thread, Views};
+    use shell_ipc_common::testkit::{
+        FakeEvents, FakeViews, FlatPaths, InlineThread, InlineWorkers,
+    };
+    use std::cell::{Cell, RefCell};
 
     /// A retirement is a terminal close of exactly this reservation, view and generation.
     fn closed_matches(
-        retirement: &shell_contract::ipc::NativeBrowserRetirement,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
+        retirement: &NativeBrowserRetirement,
+        reservation: &NativeClosureReservation,
         view: ViewId,
-        generation: &shell_contract::runtime::RendererGeneration,
+        generation: &RendererGeneration,
     ) -> bool {
         matches!(
             retirement,
-            shell_contract::ipc::NativeBrowserRetirement::Closed(receipt)
+            NativeBrowserRetirement::Closed(receipt)
                 if receipt.matches(reservation, view, generation)
         )
+    }
+
+    fn empty_fake() -> Fake {
+        Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))))
+    }
+
+    fn rc_slot<T>() -> (Rc<RefCell<Option<T>>>, impl FnOnce(T)) {
+        let slot = Rc::new(RefCell::new(None));
+        let sink = slot.clone();
+        (slot, move |value| *sink.borrow_mut() = Some(value))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn sync_slot<T: Send + 'static>() -> (Arc<Mutex<Option<T>>>, Box<dyn FnOnce(T) + Send>) {
+        let slot = Arc::new(Mutex::new(None));
+        let sink = slot.clone();
+        (
+            slot,
+            Box::new(move |value| *sink.lock().unwrap() = Some(value)),
+        )
+    }
+
+    #[derive(Default)]
+    struct QueuedUi(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+    impl Thread for QueuedUi {
+        fn post(&self, job: Box<dyn FnOnce() + Send>) {
+            self.0.lock().unwrap().push(job);
+        }
+        fn is_current(&self) -> bool {
+            false
+        }
+    }
+    impl QueuedUi {
+        fn run(&self) {
+            let jobs = std::mem::take(&mut *self.0.lock().unwrap());
+            for job in jobs {
+                job();
+            }
+        }
+    }
+
+    fn insert_view(views: &FakeViews, sender: Sender, generation: RendererGeneration) {
+        let mut list = views.views.lock().unwrap();
+        list.retain(|s| s.view != sender.view);
+        list.push(sender);
+        drop(list);
+        views
+            .generations
+            .lock()
+            .unwrap()
+            .insert(sender.view, generation);
+    }
+
+    fn views_registrar(views: &Arc<FakeViews>) -> ProbeViewRegistrar {
+        let views = views.clone();
+        Arc::new(move |sender, generation| {
+            insert_view(&views, sender, generation);
+            Ok(())
+        })
+    }
+
+    fn unused_cleanup() -> ViewCreationCleanup {
+        Arc::new(|done| done(Err("unused cleanup".into())))
+    }
+
+    struct ProbeFixture {
+        services: Services,
+        provided: Rc<Provided>,
+        state: Rc<super::super::TabsState>,
+        fake: Fake,
+        effects: OwnedEffectsHost,
+        views: Arc<FakeViews>,
+        ui: Arc<QueuedUi>,
+        shell: super::super::host::ShellWindow,
+        shell_generation: RendererGeneration,
+    }
+
+    impl ProbeFixture {
+        fn build(
+            case: Value,
+            queued_ui: bool,
+            register_shell: bool,
+            setup_hosts: impl FnOnce(&mut Hosts),
+            setup_views: impl FnOnce(&FakeViews),
+        ) -> Self {
+            let views = Arc::new(FakeViews::default());
+            setup_views(&views);
+            let mut hosts = Hosts::default();
+            probe_hosts(&mut hosts, &case);
+            hosts.insert(views_registrar(&views));
+            setup_hosts(&mut hosts);
+            let ui = Arc::new(QueuedUi::default());
+            let ui_thread: Arc<dyn Thread> = if queued_ui {
+                ui.clone()
+            } else {
+                Arc::new(InlineThread::current())
+            };
+            let services = synthetic::SyntheticOwnedEffects::install(Services {
+                ui: ui_thread,
+                core: Arc::new(InlineThread::current()),
+                workers: Arc::new(InlineWorkers),
+                events: Arc::new(FakeEvents::default()),
+                views: views.clone(),
+                paths: Arc::new(FlatPaths(std::path::PathBuf::from("/synthetic"))),
+                hosts: Arc::new(hosts),
+            });
+            let fake = services.hosts.get::<Arc<WorldBox>>().unwrap().0.clone();
+            let shell = fake.w().shell;
+            let shell_generation = RendererGeneration::new();
+            if register_shell {
+                insert_view(
+                    &views,
+                    Sender {
+                        view: shell.view,
+                        window: shell.window,
+                        surface: Surface::Shell,
+                    },
+                    shell_generation.clone(),
+                );
+            }
+            let provided = Rc::new(Provided::default());
+            let state = probe_state(&services, provided.clone()).unwrap();
+            let effects = services.hosts.get::<OwnedEffectsHost>().unwrap().clone();
+            Self {
+                services,
+                provided,
+                state,
+                fake,
+                effects,
+                views,
+                ui,
+                shell,
+                shell_generation,
+            }
+        }
+
+        fn new(case: Value, queued_ui: bool, register_shell: bool) -> Self {
+            Self::build(case, queued_ui, register_shell, |_| {}, |_| {})
+        }
+
+        fn queued() -> Self {
+            Self::new(json!({}), true, true)
+        }
+
+        fn owner(&self) -> NativeRequestOwner {
+            self.effects
+                .capture_owner(self.shell.view, &self.shell_generation)
+                .unwrap()
+        }
+
+        #[cfg(unix)]
+        fn captured_saved_shell(&self) -> Rc<dyn super::super::host::CapturedSavedShell> {
+            let hooks = self
+                .provided
+                .all::<dyn TabHooks>()
+                .into_iter()
+                .next()
+                .unwrap();
+            hooks.capture_saved_shell(self.shell, self.owner()).unwrap()
+        }
+
+        #[cfg(unix)]
+        fn commit_saved_fixture(
+            &self,
+            surface: Surface,
+            filename: &str,
+            bytes: &[u8],
+        ) -> (
+            shell_ipc_common::testkit::TempDir,
+            ContractSavedPublication,
+            NativeSavedInput,
+            CancelToken,
+            CancelToken,
+        ) {
+            use shell_contract::ipc::{
+                NativeSaveDestination, NativeSaveSelection, NativeSavedInput,
+            };
+            let dir = shell_ipc_common::testkit::TempDir::new("probe-saved", filename);
+            let path = dir.path().join(filename);
+            let mut document_owner = self.owner();
+            document_owner.context = document_owner
+                .context
+                .with_document_lease(RendererGeneration::new());
+            let binding = NativeInvocationIssuer::new(CancelToken::default())
+                .issue_existing_document_save(
+                    surface,
+                    self.shell.view,
+                    NativeSaveSelection::ExactPath(path.clone()),
+                    document_owner,
+                    CancelToken::default(),
+                )
+                .unwrap();
+            let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
+            let cancel = CancelToken::default();
+            let pending = CancelToken::default();
+            let parent = std::fs::File::open(dir.path()).unwrap();
+            let write = self
+                .effects
+                .begin_native_direct_write(
+                    &selection,
+                    &[],
+                    &cancel,
+                    &pending,
+                    &[],
+                    file_commit::prepare_direct(&parent, &path).unwrap(),
+                )
+                .unwrap();
+            let written = match write.write_owned(bytes.to_vec()) {
+                Ok(written) => written,
+                Err(_) => panic!("fixture write failed"),
+            };
+            let (output, snapshot) = match written.finish(self.effects.as_ref()) {
+                shell_contract::ipc::DirectWriteCompletion::Committed {
+                    publication,
+                    snapshot,
+                } => (publication, snapshot),
+                _ => panic!("fixture publication failed"),
+            };
+            let input = NativeSavedInput::from_written_snapshot(output.clone(), snapshot).unwrap();
+            (dir, output, input, cancel, pending)
+        }
+        #[cfg(unix)]
+        fn make_spare(
+            &self,
+        ) -> (
+            super::RetainedSpareBinding,
+            ViewId,
+            Arc<FixtureClosure>,
+            Rc<ProbeSpareActor>,
+        ) {
+            let view = self.fake.w().make_view();
+            let generation = RendererGeneration::new();
+            let closure = fixture_reserve(&self.fake, view, generation.clone());
+            closure
+                .reservation
+                .with_initial_owner(&closure.owner, |_| Ok(()))
+                .unwrap();
+            let owner =
+                fixture_register_owner(&self.fake, view, &generation, Surface::Sheets).unwrap();
+            let token = Arc::new(());
+            {
+                let mut w = self.fake.w();
+                w.generated_epochs.insert(view, generation.clone());
+                w.generated_epoch_tokens.insert(view, token.clone());
+            }
+            let actor = Rc::new(ProbeSpareActor {
+                fake: self.fake.clone(),
+                view,
+                reservation: closure.reservation.clone(),
+                epoch: generation,
+                token,
+                owner: Rc::new(RefCell::new(Some(closure.owner.clone()))),
+                state: Rc::new(RefCell::new(ProbeSpareState {
+                    owner: closure.owner.clone(),
+                    closing: false,
+                })),
+            });
+            let mut ready = fixture_ready(&self.fake, view, ());
+            ready.reservation.registration = super::NativeBrowserRegistration::Registered(owner);
+            let spare = super::RetainedSpareBinding::new(
+                ready.reservation,
+                Rc::default(),
+                Some(actor.clone()),
+            );
+            (spare, view, closure, actor)
+        }
     }
 
     #[test]
@@ -7279,9 +6836,9 @@ mod command_tests {
                 }),
             )
             .unwrap();
-        let generation = shell_contract::runtime::RendererGeneration::new();
+        let generation = RendererGeneration::new();
         events.registered(
-            shell_contract::ipc::Sender {
+            Sender {
                 view: ViewId(7),
                 window: WindowId(3),
                 surface: Surface::Docs,
@@ -7289,7 +6846,7 @@ mod command_tests {
             generation.clone(),
         );
         events.registered(
-            shell_contract::ipc::Sender {
+            Sender {
                 view: ViewId(8),
                 window: WindowId(3),
                 surface: Surface::Shell,
@@ -7297,104 +6854,28 @@ mod command_tests {
             generation.clone(),
         );
         assert!(seen.lock().unwrap().is_empty());
-        let sender = shell_contract::ipc::Sender {
+        let sender = Sender {
             view: ViewId(7),
             window: WindowId(3),
             surface: Surface::Shell,
         };
         events.registered(sender, generation.clone());
-        events.registered(sender, shell_contract::runtime::RendererGeneration::new());
+        events.registered(sender, RendererGeneration::new());
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0.view, sender.view);
         assert!(seen[0].1.same_generation(&generation));
     }
 
-    struct TestThread;
-    impl shell_contract::runtime::Thread for TestThread {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            job();
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-    #[derive(Default)]
-    struct QueuedUi(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-    impl shell_contract::runtime::Thread for QueuedUi {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            self.0.lock().unwrap().push(job);
-        }
-        fn is_current(&self) -> bool {
-            false
-        }
-    }
-    impl QueuedUi {
-        fn run(&self) {
-            let jobs = std::mem::take(&mut *self.0.lock().unwrap());
-            for job in jobs {
-                job();
-            }
-        }
-    }
-    struct TestWorkers;
-    impl shell_contract::runtime::Workers for TestWorkers {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            job();
-        }
-    }
     #[test]
     fn generated_open_cancelled_before_admission_starts_no_view() {
-        use main_core::packages::electron_utils::generate_handoff::GenerateHandoffTarget;
-        use shell_contract::runtime::{CancelToken, RendererGeneration};
-
-        let views = Arc::new(RegisteredViews::default());
-        let shell = shell_contract::ipc::Sender {
-            view: ViewId(1),
-            window: WindowId(1),
-            surface: Surface::Shell,
-        };
-        let generation = RendererGeneration::new();
-        views
-            .0
-            .lock()
-            .unwrap()
-            .insert(shell.view, (shell, generation.clone()));
-        let registrar_views = views.clone();
-        let registrar: ProbeViewRegistrar = Arc::new(move |sender, generation| {
-            registrar_views
-                .0
-                .lock()
-                .unwrap()
-                .insert(sender.view, (sender, generation));
-            Ok(())
-        });
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({}));
-        hosts.insert(registrar);
-        let ui = Arc::new(QueuedUi::default());
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: ui.clone(),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views,
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let state = probe_state(&services, Rc::new(Provided::default())).unwrap();
-        let fake = services.hosts.get::<Arc<WorldBox>>().unwrap().0.clone();
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-        let owner = effects.capture_owner(shell.view, &generation).unwrap();
-        let next_view = fake.w().next_view;
+        let f = ProbeFixture::queued();
+        let owner = f.owner();
+        let next_view = f.fake.w().next_view;
         let cancel = CancelToken::default();
         cancel.cancel();
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let observed = result.clone();
-        state.open_generated_editor_owned(
+        let (result, done) = rc_slot();
+        f.state.open_generated_editor_owned(
             super::super::open::GeneratedEditorOpen::Generate {
                 target: GenerateHandoffTarget::Slides,
                 handoff: json!({"text": "fixture"}),
@@ -7402,121 +6883,71 @@ mod command_tests {
             },
             owner.clone(),
             cancel,
-            Box::new(move |reply| *observed.borrow_mut() = Some(reply.map(|tab| tab.view()))),
+            Box::new(move |reply| done(reply.map(|tab| tab.view()))),
         );
-        ui.run();
+        f.ui.run();
         assert!(
             matches!(&*result.borrow(), Some(Err(error)) if error == "The initialized tab operation is no longer active")
         );
-        assert_eq!(fake.w().next_view, next_view);
-        assert!(fake.w().generated.is_empty());
+        assert_eq!(f.fake.w().next_view, next_view);
+        assert!(f.fake.w().generated.is_empty());
 
         let pending = CancelToken::default();
         pending.cancel();
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let observed = result.clone();
-        state.open_initialized_editor_owned(
+        let (result, done) = rc_slot();
+        f.state.open_initialized_editor_owned(
             main_core::shell::tab_manager::EditorOpen::Slides { path: None },
             owner,
             Vec::new(),
             CancelToken::default(),
             pending,
             Some(main_core::shell::projects::new_documents::NewDocumentOpener::Home),
-            Box::new(move |reply| *observed.borrow_mut() = Some(reply.map(|tab| tab.view()))),
+            Box::new(move |reply| done(reply.map(|tab| tab.view()))),
         );
-        ui.run();
+        f.ui.run();
         assert!(
             matches!(&*result.borrow(), Some(Err(error)) if error == "The initialized tab operation is no longer active")
         );
-        assert_eq!(fake.w().next_view, next_view);
-        assert!(fake.w().generated.is_empty());
+        assert_eq!(f.fake.w().next_view, next_view);
+        assert!(f.fake.w().generated.is_empty());
     }
 
     #[test]
     fn canceled_generated_open_retires_its_view_and_preserves_existing_tab() {
-        use main_core::packages::electron_utils::generate_handoff::GenerateHandoffTarget;
-        use shell_contract::runtime::{CancelToken, RendererGeneration};
-
-        let views = Arc::new(RegisteredViews::default());
-        let shell = shell_contract::ipc::Sender {
-            view: ViewId(1),
-            window: WindowId(1),
-            surface: Surface::Shell,
-        };
-        let shell_generation = RendererGeneration::new();
-        views
-            .0
-            .lock()
-            .unwrap()
-            .insert(shell.view, (shell, shell_generation.clone()));
-        let registrar_views = views.clone();
-        let registrar: ProbeViewRegistrar = Arc::new(move |sender, generation| {
-            registrar_views
-                .0
-                .lock()
-                .unwrap()
-                .insert(sender.view, (sender, generation));
-            Ok(())
-        });
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({}));
-        hosts.insert(registrar);
-        let ui = Arc::new(QueuedUi::default());
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: ui.clone(),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views,
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let state = probe_state(&services, Rc::new(Provided::default())).unwrap();
-        let fake = services.hosts.get::<Arc<WorldBox>>().unwrap().0.clone();
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-        let owner = effects
-            .capture_owner(shell.view, &shell_generation)
-            .unwrap();
+        let f = ProbeFixture::queued();
+        let owner = f.owner();
         let request = || super::super::open::GeneratedEditorOpen::Generate {
             target: GenerateHandoffTarget::Slides,
             handoff: json!({"text": "fixture"}),
             opener: None,
         };
-        let first = Rc::new(std::cell::RefCell::new(None));
-        let first_result = first.clone();
-        state.open_generated_editor_owned(
+        let (first, first_done) = rc_slot();
+        f.state.open_generated_editor_owned(
             request(),
             owner.clone(),
             CancelToken::default(),
             Box::new(move |result| {
-                *first_result.borrow_mut() =
-                    Some(result.map(|tab| (tab.tab_id().to_owned(), tab.view())));
+                first_done(result.map(|tab| (tab.tab_id().to_owned(), tab.view())))
             }),
         );
         for _ in 0..64 {
             if first.borrow().is_some() {
                 break;
             }
-            ui.run();
+            f.ui.run();
         }
         let (existing_id, existing_view) = first.borrow_mut().take().unwrap().unwrap();
-        let existing_generation = services.views.renderer_generation(existing_view).unwrap();
+        let existing_generation = f.services.views.renderer_generation(existing_view).unwrap();
         let cancel = CancelToken::default();
-        let second = Rc::new(std::cell::RefCell::new(None));
-        let second_result = second.clone();
-        state.open_generated_editor_owned(
+        let (second, second_done) = rc_slot();
+        f.state.open_generated_editor_owned(
             request(),
             owner,
             cancel.clone(),
-            Box::new(move |result| {
-                *second_result.borrow_mut() = Some(result.map(|tab| tab.view()))
-            }),
+            Box::new(move |result| second_done(result.map(|tab| tab.view()))),
         );
         let generated = {
-            let inner = state.inner.borrow();
+            let inner = f.state.inner.borrow();
             let manager = inner.manager.as_ref().unwrap();
             let active = manager.list().into_iter().find(|tab| tab.active).unwrap();
             assert_ne!(active.id, existing_id);
@@ -7525,13 +6956,13 @@ mod command_tests {
         assert!(second.borrow().is_none());
         cancel.cancel();
         for _ in 0..64 {
-            ui.run();
-            state.drain_creation_cleanups();
+            f.ui.run();
+            f.state.drain_creation_cleanups();
         }
         assert!(matches!(&*second.borrow(), Some(Err(_))));
-        assert!(fake.view_destroyed(generated));
-        assert!(!fake.w().generated.contains_key(&generated));
-        let inner = state.inner.borrow();
+        assert!(f.fake.view_destroyed(generated));
+        assert!(!f.fake.w().generated.contains_key(&generated));
+        let inner = f.state.inner.borrow();
         let manager = inner.manager.as_ref().unwrap();
         assert!(
             manager
@@ -7544,327 +6975,76 @@ mod command_tests {
             Some(existing_view)
         );
         assert!(existing_generation.is_active());
-        assert!(!fake.view_destroyed(existing_view));
+        assert!(!f.fake.view_destroyed(existing_view));
     }
 
     #[test]
     fn help_open_cancelled_before_admission_starts_no_view() {
-        use shell_contract::runtime::{CancelToken, RendererGeneration};
-
-        let views = Arc::new(RegisteredViews::default());
-        let shell = shell_contract::ipc::Sender {
-            view: ViewId(1),
-            window: WindowId(1),
-            surface: Surface::Shell,
-        };
-        let generation = RendererGeneration::new();
-        views
-            .0
-            .lock()
-            .unwrap()
-            .insert(shell.view, (shell, generation.clone()));
-        let registrar_views = views.clone();
-        let registrar: ProbeViewRegistrar = Arc::new(move |sender, generation| {
-            registrar_views
-                .0
-                .lock()
-                .unwrap()
-                .insert(sender.view, (sender, generation));
-            Ok(())
-        });
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({}));
-        hosts.insert(registrar);
-        let ui = Arc::new(QueuedUi::default());
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: ui.clone(),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views,
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let state = probe_state(&services, Rc::new(Provided::default())).unwrap();
-        let fake = services.hosts.get::<Arc<WorldBox>>().unwrap().0.clone();
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-        let owner = effects.capture_owner(shell.view, &generation).unwrap();
-        let next_view = fake.w().next_view;
+        let f = ProbeFixture::queued();
+        let owner = f.owner();
+        let next_view = f.fake.w().next_view;
         let cancel = CancelToken::default();
         cancel.cancel();
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let observed = result.clone();
-        state.open_help_owned(
+        let (result, done) = rc_slot();
+        f.state.open_help_owned(
             Some("diagram".into()),
             owner,
             cancel,
             CancelToken::default(),
-            Box::new(move |reply| *observed.borrow_mut() = Some(reply.map_err(|error| error.0))),
+            Box::new(move |reply| done(reply.map_err(|error| error.0))),
         );
-        ui.run();
+        f.ui.run();
         assert!(matches!(&*result.borrow(), Some(Err(_))));
-        assert_eq!(fake.w().next_view, next_view);
-    }
-
-    struct TestEvents;
-    impl shell_contract::ipc::EventSink for TestEvents {
-        fn emit(
-            &self,
-            _: shell_contract::ipc::Target,
-            _: &'static str,
-            _: Vec<shell_contract::IpcValue>,
-        ) {
-        }
-    }
-    struct TestViews;
-    impl shell_contract::runtime::Views for TestViews {
-        fn sender_of(&self, _: ViewId) -> Option<shell_contract::ipc::Sender> {
-            None
-        }
-        fn all(&self) -> Vec<shell_contract::ipc::Sender> {
-            Vec::new()
-        }
-        fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-        fn renderer_generation(
-            &self,
-            _: ViewId,
-        ) -> Option<shell_contract::runtime::RendererGeneration> {
-            None
-        }
-        fn on_renderer_replaced(
-            &self,
-            _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-        ) {
-        }
-    }
-    struct BoundViews(
-        shell_contract::ipc::Sender,
-        shell_contract::runtime::RendererGeneration,
-    );
-    impl shell_contract::runtime::Views for BoundViews {
-        fn sender_of(&self, view: ViewId) -> Option<shell_contract::ipc::Sender> {
-            (view == self.0.view).then_some(self.0)
-        }
-        fn all(&self) -> Vec<shell_contract::ipc::Sender> {
-            vec![self.0]
-        }
-        fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-        fn renderer_generation(
-            &self,
-            view: ViewId,
-        ) -> Option<shell_contract::runtime::RendererGeneration> {
-            (view == self.0.view).then(|| self.1.clone())
-        }
-        fn on_renderer_replaced(
-            &self,
-            _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-        ) {
-        }
-    }
-
-    #[derive(Default)]
-    struct RegisteredViews(
-        Mutex<
-            HashMap<
-                ViewId,
-                (
-                    shell_contract::ipc::Sender,
-                    shell_contract::runtime::RendererGeneration,
-                ),
-            >,
-        >,
-    );
-    impl shell_contract::runtime::Views for RegisteredViews {
-        fn sender_of(&self, view: ViewId) -> Option<shell_contract::ipc::Sender> {
-            self.0.lock().unwrap().get(&view).map(|(sender, _)| *sender)
-        }
-        fn all(&self) -> Vec<shell_contract::ipc::Sender> {
-            self.0
-                .lock()
-                .unwrap()
-                .values()
-                .map(|(sender, _)| *sender)
-                .collect()
-        }
-        fn renderer_generation(
-            &self,
-            view: ViewId,
-        ) -> Option<shell_contract::runtime::RendererGeneration> {
-            self.0
-                .lock()
-                .unwrap()
-                .get(&view)
-                .map(|(_, generation)| generation.clone())
-        }
-        fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-        fn on_renderer_replaced(
-            &self,
-            _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-        ) {
-        }
-    }
-    struct TestPaths;
-    impl shell_contract::runtime::AppPaths for TestPaths {
-        fn path(&self, _: shell_contract::runtime::PathName) -> std::path::PathBuf {
-            std::path::PathBuf::from("/synthetic")
-        }
+        assert_eq!(f.fake.w().next_view, next_view);
     }
 
     #[cfg(unix)]
     #[test]
     fn saved_creator_adopts_then_registers_before_scripted_input_completion() {
-        use shell_contract::ipc::{
-            NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection, NativeSavedInput,
-            NativeSavedPath,
-        };
-        use shell_contract::runtime::{CancelToken, RendererGeneration};
-        use std::{
-            fs::{self, File},
-            time::{SystemTime, UNIX_EPOCH},
-        };
-        let dir = std::env::temp_dir().join(format!(
-            "probe-saved-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("saved.docx");
-        let views = Arc::new(RegisteredViews::default());
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({"savedLoadAnswers":["applied"]}));
-        let registrar_views = views.clone();
-        let registrar: ProbeViewRegistrar = Arc::new(move |sender, generation| {
-            registrar_views
-                .0
-                .lock()
-                .unwrap()
-                .insert(sender.view, (sender, generation));
-            Ok(())
-        });
-        hosts.insert(registrar);
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: Arc::new(TestThread),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views: views.clone(),
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let provided = Rc::new(Provided::default());
-        provide_hooks(&provided, &services);
-        let fake = services.hosts.get::<Arc<WorldBox>>().unwrap().0.clone();
-        let shell = fake.w().shell;
-        let shell_generation = RendererGeneration::new();
-        views.0.lock().unwrap().insert(
-            shell.view,
-            (
-                shell_contract::ipc::Sender {
-                    view: shell.view,
-                    window: shell.window,
-                    surface: Surface::Shell,
-                },
-                shell_generation.clone(),
-            ),
-        );
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-        let shell_owner = effects
-            .capture_owner(shell.view, &shell_generation)
-            .unwrap();
-        let mut document_owner = shell_owner.clone();
-        document_owner.context = document_owner
-            .context
-            .with_document_lease(RendererGeneration::new());
-        let binding = NativeInvocationIssuer::new(CancelToken::default())
-            .issue_existing_document_save(
-                Surface::Docs,
-                shell.view,
-                NativeSaveSelection::ExactPath(path.clone()),
-                document_owner,
-                CancelToken::default(),
-            )
-            .unwrap();
-        let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-        let cancel = CancelToken::default();
-        let pending = CancelToken::default();
-        let parent = File::open(&dir).unwrap();
-        let write = effects
-            .begin_native_direct_write(
-                &selection,
-                &[],
-                &cancel,
-                &pending,
-                &[],
-                file_commit::prepare_direct(&parent, &path).unwrap(),
-            )
-            .unwrap();
-        let written = match write.write_owned(b"synthetic saved input".to_vec()) {
-            Ok(written) => written,
-            Err(_) => panic!("fixture write failed"),
-        };
-        let (output, snapshot) = match written.finish(effects.as_ref()) {
-            shell_contract::ipc::DirectWriteCompletion::Committed {
-                publication,
-                snapshot,
-            } => (publication, snapshot),
-            _ => panic!("fixture publication failed"),
-        };
-        let input = NativeSavedInput::from_written_snapshot(output.clone(), snapshot).unwrap();
-        let hooks = provided.all::<dyn TabHooks>().into_iter().next().unwrap();
-        let captured = hooks.capture_saved_shell(shell, shell_owner).unwrap();
-        let rollback: super::super::host::EditorSeedRollbackStore =
-            Rc::new(std::cell::RefCell::new(Vec::new()));
+        use shell_contract::ipc::NativeSavedPath;
+        let f = ProbeFixture::new(json!({"savedLoadAnswers":["applied"]}), false, true);
+        let (_dir, output, input, cancel, pending) =
+            f.commit_saved_fixture(Surface::Docs, "saved.docx", b"synthetic saved input");
+        let captured = f.captured_saved_shell();
+        let rollback: super::EditorSeedRollbackStore = Rc::default();
         let prepared = captured
             .prepare_fresh(
                 &ViewSpec::Docs { path: None },
                 input.clone(),
                 NativeSavedPath::Selected(output.clone()),
                 vec![],
-                cancel.clone(),
+                cancel,
                 pending.clone(),
                 vec![],
                 rollback.clone(),
             )
             .unwrap();
         let view = prepared.target.view();
-        assert!(!fake.w().kinds.contains_key(&view.0));
-        let adopted = Rc::new(std::cell::Cell::new(false));
-        let registered = Rc::new(std::cell::Cell::new(false));
-        let adopted_callback = adopted.clone();
-        let registered_callback = registered.clone();
-        let fake_at_adoption = fake.clone();
-        let fake_at_registration = fake.clone();
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let result_slot = result.clone();
+        assert!(!f.fake.w().kinds.contains_key(&view.0));
+        let adopted = Rc::new(Cell::new(false));
+        let registered = Rc::new(Cell::new(false));
+        let (adopted_cb, registered_cb) = (adopted.clone(), registered.clone());
+        let (fake_adopt, fake_reg) = (f.fake.clone(), f.fake.clone());
+        let (result, done) = rc_slot();
         (prepared.start)(
             Box::new(move |target, transition, actor| {
                 assert_eq!(target.view(), view);
                 assert!(transition.matches(target.reservation()));
                 actor(&mut || {
-                    assert!(!fake_at_adoption.w().kinds.contains_key(&view.0));
-                    adopted_callback.set(true);
+                    assert!(!fake_adopt.w().kinds.contains_key(&view.0));
+                    adopted_cb.set(true);
                     Ok(())
                 })
             }),
             Box::new(move |target, owner, transition, register| {
                 assert_eq!(target.view(), owner.view);
                 assert!(transition.matches(target.reservation()));
-                assert!(fake_at_registration.w().kinds.contains_key(&view.0));
-                registered_callback.set(true);
+                assert!(fake_reg.w().kinds.contains_key(&view.0));
+                registered_cb.set(true);
                 register()
             }),
-            Arc::new(|done| done(Err("unused cleanup".into()))),
-            Box::new(move |value| *result_slot.borrow_mut() = Some(value)),
+            unused_cleanup(),
+            Box::new(done),
         );
         assert!(adopted.get() && registered.get());
         let ready = match result.borrow_mut().take() {
@@ -7873,7 +7053,7 @@ mod command_tests {
         };
         assert!(matches!(
             ready.view.outcome,
-            shell_contract::editors::SavedDocumentLoadOutcome::Applied
+            SavedDocumentLoadOutcome::Applied
         ));
         assert_eq!(ready.view.document.target().view(), view);
         assert_eq!(rollback.borrow().len(), 1);
@@ -7892,180 +7072,36 @@ mod command_tests {
             .unwrap();
         let refused_view = refused.target.view();
         cancelled.cancel();
-        let denied = Rc::new(std::cell::Cell::new(false));
+        let denied = Rc::new(Cell::new(false));
         let denied_slot = denied.clone();
         (refused.start)(
             Box::new(|_, _, _| panic!("cancelled adoption must not run")),
             Box::new(|_, _, _, _| panic!("cancelled registration must not run")),
-            Arc::new(|done| done(Err("unused cleanup".into()))),
+            unused_cleanup(),
             Box::new(move |value| denied_slot.set(value.is_err())),
         );
         assert!(denied.get());
-        assert!(!fake.w().kinds.contains_key(&refused_view.0));
-        fs::remove_dir_all(dir).unwrap();
+        assert!(!f.fake.w().kinds.contains_key(&refused_view.0));
     }
 
     #[cfg(unix)]
     #[test]
     fn saved_spare_replaces_its_browser_owner_and_installs_the_barrier_before_load() {
-        use shell_contract::ipc::{
-            NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection, NativeSavedInput,
-            NativeSavedPath,
-        };
-        use shell_contract::runtime::{CancelToken, RendererGeneration};
-        use std::{
-            fs::{self, File},
-            time::{SystemTime, UNIX_EPOCH},
-        };
-        let dir = std::env::temp_dir().join(format!(
-            "probe-saved-spare-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("saved.xlsx");
-        let views = Arc::new(RegisteredViews::default());
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({"savedLoadAnswers":["applied"]}));
-        let registrar_views = views.clone();
-        let registrar: ProbeViewRegistrar = Arc::new(move |sender, generation| {
-            registrar_views
-                .0
-                .lock()
-                .unwrap()
-                .insert(sender.view, (sender, generation));
-            Ok(())
-        });
-        hosts.insert(registrar);
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: Arc::new(TestThread),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views: views.clone(),
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let provided = Rc::new(Provided::default());
-        provide_hooks(&provided, &services);
-        let fake = services.hosts.get::<Arc<WorldBox>>().unwrap().0.clone();
-        let shell = fake.w().shell;
-        let shell_generation = RendererGeneration::new();
-        views.0.lock().unwrap().insert(
-            shell.view,
-            (
-                shell_contract::ipc::Sender {
-                    view: shell.view,
-                    window: shell.window,
-                    surface: Surface::Shell,
-                },
-                shell_generation.clone(),
-            ),
-        );
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-        let shell_owner = effects
-            .capture_owner(shell.view, &shell_generation)
-            .unwrap();
-        let mut document_owner = shell_owner.clone();
-        document_owner.context = document_owner
-            .context
-            .with_document_lease(RendererGeneration::new());
-        let binding = NativeInvocationIssuer::new(CancelToken::default())
-            .issue_existing_document_save(
-                Surface::Sheets,
-                shell.view,
-                NativeSaveSelection::ExactPath(path.clone()),
-                document_owner,
-                CancelToken::default(),
-            )
-            .unwrap();
-        let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-        let cancel = CancelToken::default();
-        let pending = CancelToken::default();
-        let parent = File::open(&dir).unwrap();
-        let write = effects
-            .begin_native_direct_write(
-                &selection,
-                &[],
-                &cancel,
-                &pending,
-                &[],
-                file_commit::prepare_direct(&parent, &path).unwrap(),
-            )
-            .unwrap();
-        let written = match write.write_owned(b"synthetic saved workbook".to_vec()) {
-            Ok(written) => written,
-            Err(_) => panic!("fixture write failed"),
-        };
-        let (output, snapshot) = match written.finish(effects.as_ref()) {
-            shell_contract::ipc::DirectWriteCompletion::Committed {
-                publication,
-                snapshot,
-            } => (publication, snapshot),
-            _ => panic!("fixture publication failed"),
-        };
-        let input = NativeSavedInput::from_written_snapshot(output.clone(), snapshot).unwrap();
-        let hooks = provided.all::<dyn TabHooks>().into_iter().next().unwrap();
-        let captured = hooks.capture_saved_shell(shell, shell_owner).unwrap();
-        let make_spare = || {
-            let view = fake.w().make_view();
-            let generation = RendererGeneration::new();
-            let closure = fixture_reserve(&fake, view, generation.clone());
-            closure
-                .reservation
-                .with_initial_owner(&closure.owner, |_| Ok(()))
-                .unwrap();
-            let owner = fixture_register_owner(&fake, view, &generation, Surface::Sheets).unwrap();
-            let token = Arc::new(());
-            {
-                let mut world = fake.w();
-                world.generated_epochs.insert(view, generation.clone());
-                world.generated_epoch_tokens.insert(view, token.clone());
-            }
-            let actor = Rc::new(ProbeSpareActor {
-                fake: fake.clone(),
-                view,
-                reservation: closure.reservation.clone(),
-                epoch: generation,
-                token,
-                owner: Rc::new(std::cell::RefCell::new(Some(closure.owner.clone()))),
-                state: Rc::new(std::cell::RefCell::new(ProbeSpareState {
-                    owner: closure.owner.clone(),
-                    closing: false,
-                })),
-            });
-            let shared: Rc<dyn super::super::host::SpareActor> = actor.clone();
-            let mut ready = fixture_ready(&fake, view, ());
-            ready.reservation.registration =
-                super::super::host::NativeBrowserRegistration::Registered(owner);
-            let spare = super::super::host::RetainedSpareBinding::new(
-                ready.reservation,
-                Rc::default(),
-                Some(shared),
-            );
-            (spare, view, closure, actor)
-        };
-        let unused_cleanup =
-            || -> ViewCreationCleanup { Arc::new(|done| done(Err("unused cleanup".into()))) };
-
-        let (spare, view, closure, actor) = make_spare();
+        use shell_contract::ipc::NativeSavedPath;
+        let f = ProbeFixture::new(json!({"savedLoadAnswers":["applied"]}), false, true);
+        let (_dir, output, input, cancel, pending) =
+            f.commit_saved_fixture(Surface::Sheets, "saved.xlsx", b"synthetic saved workbook");
+        let captured = f.captured_saved_shell();
+        let (spare, view, closure, actor) = f.make_spare();
         let original_browser = closure.owner.clone();
-        let rollback: super::super::host::EditorSeedRollbackStore =
-            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let rollback: super::EditorSeedRollbackStore = Rc::default();
         let prepared = captured
             .prepare_spare(
                 &spare,
                 input.clone(),
                 NativeSavedPath::Selected(output.clone()),
                 vec![],
-                cancel.clone(),
+                cancel,
                 pending.clone(),
                 vec![],
                 rollback.clone(),
@@ -8076,60 +7112,54 @@ mod command_tests {
         assert!(prepared.spare_actor.is_some());
         assert!(!target.browser().same_owner(&original_browser));
         assert!(prepared.binding.owner.same_owner(target.browser()));
-        assert!(!fake.w().saved_barriers.contains_key(&view));
+        assert!(!f.fake.w().saved_barriers.contains_key(&view));
         assert!(rollback.borrow().is_empty());
-        let adopted = Rc::new(std::cell::Cell::new(false));
-        let registered = Rc::new(std::cell::Cell::new(false));
-        let adopted_callback = adopted.clone();
-        let registered_callback = registered.clone();
-        let fake_at_adoption = fake.clone();
-        let fake_at_registration = fake.clone();
+        let (adopted, registered) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let (adopted_cb, registered_cb) = (adopted.clone(), registered.clone());
+        let (fake_adopt, fake_reg) = (f.fake.clone(), f.fake.clone());
         let transition_original = original_browser.clone();
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let result_slot = result.clone();
+        let (result, done) = rc_slot();
         (prepared.start)(
             Box::new(move |target, transition, actor| {
                 assert!(transition.matches_owner(&transition_original));
                 assert!(transition.proposes_owner(target.browser()));
-                assert!(!fake_at_adoption.w().saved_barriers.contains_key(&view));
+                assert!(!fake_adopt.w().saved_barriers.contains_key(&view));
                 actor(&mut || {
-                    adopted_callback.set(true);
+                    adopted_cb.set(true);
                     Ok(())
                 })
             }),
             Box::new(move |target, owner, transition, register| {
                 assert_eq!(owner.view, view);
                 assert!(transition.matches_owner(target.browser()));
-                assert!(fake_at_registration.w().saved_barriers.contains_key(&view));
-                registered_callback.set(true);
+                assert!(fake_reg.w().saved_barriers.contains_key(&view));
+                registered_cb.set(true);
                 register()
             }),
             unused_cleanup(),
-            Box::new(move |value| *result_slot.borrow_mut() = Some(value)),
+            Box::new(done),
         );
         assert!(adopted.get() && registered.get());
-        let ready = match result.borrow_mut().take() {
-            Some(Ok(ready)) => ready,
-            _ => panic!("fixture saved spare load did not complete"),
+        let Some(Ok(ready)) = result.borrow_mut().take() else {
+            panic!("fixture saved spare load did not complete");
         };
         assert!(matches!(
             ready.view.outcome,
-            shell_contract::editors::SavedDocumentLoadOutcome::Applied
+            SavedDocumentLoadOutcome::Applied
         ));
         assert!(ready.view.document.target().same_target(&target));
         assert!(ready.reservation.owner.same_owner(target.browser()));
         assert!(matches!(
             ready.reservation.registration,
-            super::super::host::NativeBrowserRegistration::Registered(_)
+            super::NativeBrowserRegistration::Registered(_)
         ));
         assert!(actor.state.borrow().owner.same_owner(target.browser()));
-        assert!(fake.w().saved_barriers.contains_key(&view));
+        assert!(f.fake.w().saved_barriers.contains_key(&view));
         assert_eq!(rollback.borrow().len(), 2);
 
-        let (spare, refused_view, refused_closure, refused_actor) = make_spare();
+        let (spare, refused_view, refused_closure, refused_actor) = f.make_spare();
         let cancelled = CancelToken::default();
-        let refused_rollback: super::super::host::EditorSeedRollbackStore =
-            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let refused_rollback: super::EditorSeedRollbackStore = Rc::default();
         let refused = captured
             .prepare_spare(
                 &spare,
@@ -8143,22 +7173,21 @@ mod command_tests {
             )
             .unwrap();
         cancelled.cancel();
-        let denied = Rc::new(std::cell::RefCell::new(None));
-        let denied_slot = denied.clone();
+        let (denied, denied_done) = rc_slot();
         (refused.start)(
             Box::new(|_, _, _| panic!("cancelled spare adoption must not run")),
             Box::new(|_, _, _, _| panic!("cancelled spare registration must not run")),
             unused_cleanup(),
-            Box::new(move |value| *denied_slot.borrow_mut() = Some(value)),
+            Box::new(denied_done),
         );
-        match denied.borrow_mut().take() {
-            Some(Err(failure)) => assert!(matches!(
-                failure.cleanup,
-                ViewCreationCleanupState::Complete
-            )),
-            _ => panic!("cancelled spare must fail without cleanup"),
-        }
-        assert!(!fake.w().saved_barriers.contains_key(&refused_view));
+        let Some(Err(failure)) = denied.borrow_mut().take() else {
+            panic!("cancelled spare must fail without cleanup");
+        };
+        assert!(matches!(
+            failure.cleanup,
+            ViewCreationCleanupState::Complete
+        ));
+        assert!(!f.fake.w().saved_barriers.contains_key(&refused_view));
         assert!(refused_rollback.borrow().is_empty());
         assert!(
             refused_actor
@@ -8173,71 +7202,23 @@ mod command_tests {
                 .with_owner(&refused_closure.owner, |_| Ok(()))
                 .is_ok()
         );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[derive(Default)]
-    struct LateViews(Mutex<Option<ProbeShellEvent>>);
-    impl shell_contract::runtime::Views for LateViews {
-        fn sender_of(&self, view: ViewId) -> Option<shell_contract::ipc::Sender> {
-            self.0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|(sender, _)| (sender.view == view).then_some(*sender))
-        }
-        fn all(&self) -> Vec<shell_contract::ipc::Sender> {
-            self.0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or_else(Vec::new, |(sender, _)| vec![*sender])
-        }
-        fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-        fn renderer_generation(
-            &self,
-            view: ViewId,
-        ) -> Option<shell_contract::runtime::RendererGeneration> {
-            self.0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|(sender, generation)| (sender.view == view).then(|| generation.clone()))
-        }
-        fn on_renderer_replaced(
-            &self,
-            _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-        ) {
-        }
     }
 
     #[test]
     fn late_registered_shell_installs_only_its_original_startup() {
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({}));
         let registration = Arc::new(ProbeShellRegistration::default());
-        hosts.insert(registration.clone());
-        let views = Arc::new(LateViews::default());
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: Arc::new(TestThread),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views: views.clone(),
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let state = probe_state(&services, Rc::new(Provided::default())).unwrap();
-        assert!(state.spare_creator_authority.borrow().is_none());
-        let sender = shell_contract::ipc::Sender {
+        let reg = registration.clone();
+        let f = ProbeFixture::build(json!({}), false, false, |h| h.insert(reg), |_| {});
+        assert!(f.state.spare_creator_authority.borrow().is_none());
+        let sender = Sender {
             view: ViewId(1),
             window: WindowId(1),
             surface: Surface::Shell,
         };
-        let generation = shell_contract::runtime::RendererGeneration::new();
-        *views.0.lock().unwrap() = Some((sender, generation.clone()));
+        let generation = RendererGeneration::new();
+        insert_view(&f.views, sender, generation.clone());
         registration.registered(sender, generation.clone());
-        let root = state.spare_creator_authority.borrow().clone().unwrap();
+        let root = f.state.spare_creator_authority.borrow().clone().unwrap();
         assert!(
             root.startup_owner()
                 .unwrap()
@@ -8246,16 +7227,12 @@ mod command_tests {
                 .unwrap()
                 .same_generation(&generation)
         );
-        let world = services.hosts.get::<Arc<WorldBox>>().unwrap();
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
+        let world = f.services.hosts.get::<Arc<WorldBox>>().unwrap();
         assert!(
             install_registered_shell(
-                &state,
-                views.as_ref(),
-                effects,
+                &f.state,
+                f.views.as_ref(),
+                &f.effects,
                 world,
                 sender,
                 generation.clone()
@@ -8264,12 +7241,12 @@ mod command_tests {
         );
         assert!(
             install_registered_shell(
-                &state,
-                views.as_ref(),
-                effects,
+                &f.state,
+                f.views.as_ref(),
+                &f.effects,
                 world,
                 sender,
-                shell_contract::runtime::RendererGeneration::new()
+                RendererGeneration::new()
             )
             .is_err()
         );
@@ -8285,33 +7262,20 @@ mod command_tests {
 
     #[test]
     fn real_tabs_cleanup_waits_for_async_retry_and_reports_each_drain() {
-        let mut hosts = Hosts::default();
-        probe_hosts(&mut hosts, &json!({}));
-        let services = Services {
-            ui: Arc::new(TestThread),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views: Arc::new(TestViews),
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        };
-        let state = probe_state(&services, Rc::new(Provided::default())).unwrap();
-        type CloseDone =
-            Box<dyn FnOnce(Result<shell_contract::ipc::NativeBrowserRetirement, String>) + Send>;
+        let f = ProbeFixture::new(json!({}), false, false);
+        let state = f.state;
+        type CloseDone = Box<dyn FnOnce(Result<NativeBrowserRetirement, String>) + Send>;
         type RollbackDone = Box<dyn FnOnce(Result<(), String>)>;
         let close = Arc::new(Mutex::new(None::<CloseDone>));
         let close_slot = close.clone();
         let cleanup: ViewCreationCleanup =
             Arc::new(move |done| *close_slot.lock().unwrap() = Some(done));
-        let generation = shell_contract::runtime::RendererGeneration::new();
-        let (issuer, reservation) =
-            shell_contract::ipc::NativeClosureIssuer::new(ViewId(88), generation.clone());
-        let rollback = Rc::new(std::cell::RefCell::new(None::<RollbackDone>));
+        let generation = RendererGeneration::new();
+        let (issuer, reservation) = NativeClosureIssuer::new(ViewId(88), generation.clone());
+        let rollback = Rc::new(RefCell::new(None::<RollbackDone>));
         let rollback_slot = rollback.clone();
         let rollback_fn = Rc::new(
-            move |proof: Option<shell_contract::ipc::NativeBrowserRetirement>,
-                  done: RollbackDone| {
+            move |proof: Option<NativeBrowserRetirement>, done: RollbackDone| {
                 assert!(proof.as_ref().is_some_and(|proof| closed_matches(
                     proof,
                     &reservation,
@@ -8321,44 +7285,37 @@ mod command_tests {
                 *rollback_slot.borrow_mut() = Some(done);
             },
         );
-        let replies = Rc::new(std::cell::Cell::new(0));
-        let replied = replies.clone();
-        let failure = Box::new(move |_: &str| {
-            if replied.get() == 0 {
-                replied.set(1);
-            }
-        });
-        let completed = replies.clone();
+        let replies = Rc::new(Cell::new(0));
+        let (replied, completed) = (replies.clone(), replies.clone());
         state.retain_creation_cleanup_with_rollback(
             Some(cleanup),
             None,
             Some(rollback_fn),
-            failure,
+            Box::new(move |_: &str| {
+                if replied.get() == 0 {
+                    replied.set(1);
+                }
+            }),
             Box::new(move || {
                 if completed.get() == 0 {
                     completed.set(1);
                 }
             }),
         );
-        let first = Rc::new(std::cell::RefCell::new(None));
-        let sink = first.clone();
-        state.cancel_creations_and_drain(Box::new(move |result| *sink.borrow_mut() = Some(result)));
+        let (first, sink) = rc_slot();
+        state.cancel_creations_and_drain(Box::new(sink));
         assert!(first.borrow().is_none());
         close.lock().unwrap().take().unwrap()(Err("close failed".into()));
         assert!(matches!(&*first.borrow(), Some(Err(_))));
         assert_eq!(replies.get(), 1);
-        let second = Rc::new(std::cell::RefCell::new(None));
-        let sink = second.clone();
-        state.cancel_creations_and_drain(Box::new(move |result| *sink.borrow_mut() = Some(result)));
-        close.lock().unwrap().take().unwrap()(Ok(
-            shell_contract::ipc::NativeBrowserRetirement::Closed(issuer.closed()),
-        ));
+        let (second, sink) = rc_slot();
+        state.cancel_creations_and_drain(Box::new(sink));
+        close.lock().unwrap().take().unwrap()(Ok(NativeBrowserRetirement::Closed(issuer.closed())));
         assert!(second.borrow().is_none());
         rollback.borrow_mut().take().unwrap()(Err("rollback failed".into()));
         assert!(matches!(&*second.borrow(), Some(Err(_))));
-        let third = Rc::new(std::cell::RefCell::new(None));
-        let sink = third.clone();
-        state.cancel_creations_and_drain(Box::new(move |result| *sink.borrow_mut() = Some(result)));
+        let (third, sink) = rc_slot();
+        state.cancel_creations_and_drain(Box::new(sink));
         assert!(third.borrow().is_none());
         rollback.borrow_mut().take().unwrap()(Ok(()));
         assert!(matches!(&*third.borrow(), Some(Ok(()))));
@@ -8368,15 +7325,15 @@ mod command_tests {
     #[test]
     fn generated_preclose_joins_callers_and_retries_after_failure() {
         type BarrierDone = Box<dyn FnOnce(Result<(), String>) + Send>;
-        let fake = Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))));
+        let fake = empty_fake();
         let view = ViewId(97);
-        let generation = shell_contract::runtime::RendererGeneration::new();
+        let generation = RendererGeneration::new();
         let created = fixture_reserve(&fake, view, generation.clone());
         let gate = Arc::new(FixturePreclose::default());
         let cleanup = fixture_preclose_cleanup(&fake, view, gate.clone());
         let pending = Arc::new(Mutex::new(None::<BarrierDone>));
         let slot = pending.clone();
-        let barrier: super::super::host::GeneratedPrecloseBarrier =
+        let barrier: super::GeneratedPrecloseBarrier =
             Arc::new(move |done| *slot.lock().unwrap() = Some(done));
         let failures = Arc::new(Mutex::new(Vec::new()));
         let observed = failures.clone();
@@ -8393,20 +7350,15 @@ mod command_tests {
             cleanup(Box::new(move |result| results.lock().unwrap().push(result)));
         }
         assert!(results.lock().unwrap().is_empty());
-        let barrier_done = pending.lock().unwrap().take().unwrap();
-        barrier_done(Err("drain failed".into()));
+        pending.lock().unwrap().take().unwrap()(Err("drain failed".into()));
         assert_eq!(results.lock().unwrap().len(), 2);
         assert!(results.lock().unwrap().iter().all(Result::is_err));
         assert_eq!(failures.lock().unwrap().as_slice(), &["drain failed"]);
-        let observed = Arc::new(Mutex::new(None));
-        let sink = observed.clone();
-        created.subscribe(Box::new(move |receipt| {
-            *sink.lock().unwrap() = Some(receipt)
-        }));
+        let (observed, sink) = sync_slot();
+        created.subscribe(sink);
         retry();
         assert!(observed.lock().unwrap().is_none());
-        let barrier_done = pending.lock().unwrap().take().unwrap();
-        barrier_done(Ok(()));
+        pending.lock().unwrap().take().unwrap()(Ok(()));
         assert!(observed.lock().unwrap().as_ref().unwrap().matches(
             &created.reservation,
             view,
@@ -8416,22 +7368,15 @@ mod command_tests {
 
     #[test]
     fn fixture_close_replays_original_receipt_after_terminal() {
-        let fake = Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))));
+        let fake = empty_fake();
         let view = ViewId(99);
-        let generation = shell_contract::runtime::RendererGeneration::new();
+        let generation = RendererGeneration::new();
         let state = fixture_reserve(&fake, view, generation.clone());
         let ready = fixture_ready(&fake, view, view);
-        let received = Arc::new(Mutex::new(None));
-        let sink = received.clone();
-        (ready.cleanup)(Box::new(move |result| {
-            *sink.lock().unwrap() = Some(result.unwrap())
-        }));
-        let replay = Arc::new(Mutex::new(None));
-        let sink = replay.clone();
-        (ready.closure)(Box::new(move |receipt| {
-            *sink.lock().unwrap() = Some(receipt)
-        }))
-        .unwrap();
+        let (received, sink) = sync_slot();
+        (ready.cleanup)(Box::new(move |result| sink(result.unwrap())));
+        let (replay, sink) = sync_slot();
+        (ready.closure)(sink).unwrap();
         let original = received.lock().unwrap();
         let later = replay.lock().unwrap();
         assert!(closed_matches(
@@ -8446,7 +7391,7 @@ mod command_tests {
             view,
             &generation
         ));
-        let (_, forged) = shell_contract::ipc::NativeClosureIssuer::new(view, generation.clone());
+        let (_, forged) = NativeClosureIssuer::new(view, generation.clone());
         assert!(!closed_matches(
             later.as_ref().unwrap(),
             &forged,
@@ -8457,15 +7402,12 @@ mod command_tests {
 
     #[test]
     fn unstarted_saved_reservation_closes_only_its_own_fixture() {
-        let fake = Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))));
+        let fake = empty_fake();
         let view = fake.w().make_view();
-        let generation = shell_contract::runtime::RendererGeneration::new();
+        let generation = RendererGeneration::new();
         let closure = fixture_reserve(&fake, view, generation.clone());
-        let observed = Arc::new(Mutex::new(None));
-        let sink = observed.clone();
-        closure.subscribe(Box::new(move |receipt| {
-            *sink.lock().unwrap() = Some(receipt)
-        }));
+        let (observed, sink) = sync_slot();
+        closure.subscribe(sink);
         drop(ProbeUnstartedSaved {
             fake: fake.clone(),
             view,
@@ -8481,16 +7423,8 @@ mod command_tests {
         assert!(!fake.w().closures.contains_key(&view));
 
         let reused = fake.w().make_view();
-        let stale = fixture_reserve(
-            &fake,
-            reused,
-            shell_contract::runtime::RendererGeneration::new(),
-        );
-        let successor = fixture_reserve(
-            &fake,
-            reused,
-            shell_contract::runtime::RendererGeneration::new(),
-        );
+        let stale = fixture_reserve(&fake, reused, RendererGeneration::new());
+        let successor = fixture_reserve(&fake, reused, RendererGeneration::new());
         drop(ProbeUnstartedSaved {
             fake: fake.clone(),
             view: reused,
@@ -8509,20 +7443,17 @@ mod command_tests {
     #[test]
     fn generated_seed_commits_only_after_manager_and_rolls_back_exact_token() {
         use super::super::host::SpareSeedPlan;
-        let fake = Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))));
+        let fake = empty_fake();
         let view = fake.w().make_view();
-        let generation = shell_contract::runtime::RendererGeneration::new();
+        let generation = RendererGeneration::new();
         let closure = fixture_reserve(&fake, view, generation.clone());
-        let rollback: super::super::host::EditorSeedRollbackStore =
-            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let rollback: super::EditorSeedRollbackStore = Rc::default();
         let mut plan = prepare_probe_seed(
             &fake,
             view,
             &generation,
             &closure.reservation,
-            Some(main_core::shell::tab_manager::EditorSeed::Generate(
-                json!({"fixture": true}),
-            )),
+            Some(EditorSeed::Generate(json!({"fixture": true}))),
             None,
             None,
             &rollback,
@@ -8548,14 +7479,10 @@ mod command_tests {
                 })
             })
             .unwrap();
-        plan.after_commit(&shell_contract::runtime::CancelToken::default())
-            .unwrap();
+        plan.after_commit(&CancelToken::default()).unwrap();
         assert!(fake.w().generated.contains_key(&view));
-        let done = Rc::new(std::cell::RefCell::new(None));
-        let observed = done.clone();
-        rollback.borrow()[0].rollback(Box::new(move |result| {
-            *observed.borrow_mut() = Some(result)
-        }));
+        let (done, sink) = rc_slot();
+        rollback.borrow()[0].rollback(Box::new(sink));
         assert!(matches!(&*done.borrow(), Some(Ok(()))));
         assert!(!fake.w().generated.contains_key(&view));
     }
@@ -8563,28 +7490,28 @@ mod command_tests {
     #[test]
     fn superseded_cleanup_retains_failed_receipt_for_retry() {
         struct Receipt {
-            reservation: shell_contract::ipc::NativeClosureReservation,
-            owner: shell_contract::ipc::NativeBrowserOwner,
-            calls: Rc<std::cell::Cell<usize>>,
+            reservation: NativeClosureReservation,
+            owner: NativeBrowserOwner,
+            calls: Rc<Cell<usize>>,
         }
-        impl super::super::host::EditorSeedRollback for Receipt {
+        impl super::EditorSeedRollback for Receipt {
             fn retire_closed(
                 &self,
-                _: shell_contract::ipc::NativeClosureReceipt,
+                _: NativeClosureReceipt,
                 done: Box<dyn FnOnce(Result<(), String>)>,
             ) {
                 done(Err("wrong path".into()));
             }
             fn retire_adopted(
                 &self,
-                _: shell_contract::ipc::NativeClosureReceipt,
+                _: NativeClosureReceipt,
                 done: Box<dyn FnOnce(Result<(), String>)>,
             ) {
                 done(Err("wrong path".into()));
             }
             fn retire_superseded(
                 &self,
-                proof: shell_contract::ipc::NativeBrowserSuperseded,
+                proof: NativeBrowserSuperseded,
                 done: Box<dyn FnOnce(Result<(), String>)>,
             ) {
                 if !proof.matches(&self.reservation, &self.owner) {
@@ -8601,40 +7528,33 @@ mod command_tests {
                 done(Err("wrong path".into()));
             }
         }
-        let generation = shell_contract::runtime::RendererGeneration::new();
         let (_issuer, reservation, owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(77), generation);
+            NativeClosureIssuer::new_with_owner(ViewId(77), RendererGeneration::new());
         reservation.with_initial_owner(&owner, |_| Ok(())).unwrap();
         let (_, proof, ()) = reservation
             .prepare_replacement(&owner)
             .unwrap()
             .commit(|_, _| Ok(()))
             .unwrap();
-        let calls = Rc::new(std::cell::Cell::new(0));
+        let calls = Rc::new(Cell::new(0));
         let receipt = Rc::new(Receipt {
             reservation,
             owner,
             calls: calls.clone(),
         });
         let drain = ProbeSupersededDrain {
-            state: Rc::new(std::cell::RefCell::new(ProbeSupersededState {
+            state: Rc::new(RefCell::new(ProbeSupersededState {
                 receipts: vec![receipt],
                 proof: Some(proof),
                 running: false,
             })),
         };
-        let first = Rc::new(std::cell::RefCell::new(None));
-        let first_slot = first.clone();
-        drain.begin(Box::new(move |result| {
-            *first_slot.borrow_mut() = Some(result)
-        }));
+        let (first, first_done) = rc_slot();
+        drain.begin(Box::new(first_done));
         assert!(matches!(&*first.borrow(), Some(Err(_))));
         assert_eq!(drain.state.borrow().receipts.len(), 1);
-        let second = Rc::new(std::cell::RefCell::new(None));
-        let second_slot = second.clone();
-        drain.begin(Box::new(move |result| {
-            *second_slot.borrow_mut() = Some(result)
-        }));
+        let (second, second_done) = rc_slot();
+        drain.begin(Box::new(second_done));
         assert!(matches!(&*second.borrow(), Some(Ok(()))));
         assert!(drain.state.borrow().receipts.is_empty());
         assert_eq!(calls.get(), 2);
@@ -8642,22 +7562,13 @@ mod command_tests {
 
     #[test]
     fn fixture_old_cleanup_cannot_close_a_replaced_view() {
-        let fake = Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))));
+        let fake = empty_fake();
         let view = ViewId(98);
-        fixture_reserve(
-            &fake,
-            view,
-            shell_contract::runtime::RendererGeneration::new(),
-        );
+        fixture_reserve(&fake, view, RendererGeneration::new());
         let old_close = fixture_cleanup(&fake, view);
-        let successor = fixture_reserve(
-            &fake,
-            view,
-            shell_contract::runtime::RendererGeneration::new(),
-        );
-        let result = Arc::new(Mutex::new(None));
-        let sink = result.clone();
-        old_close(Box::new(move |value| *sink.lock().unwrap() = Some(value)));
+        let successor = fixture_reserve(&fake, view, RendererGeneration::new());
+        let (result, sink) = sync_slot();
+        old_close(sink);
         assert!(matches!(&*result.lock().unwrap(), Some(Err(_))));
         assert!(!fake.view_destroyed(view));
         assert!(successor.state.lock().unwrap().receipt.is_none());
@@ -8666,13 +7577,9 @@ mod command_tests {
     #[test]
     fn fixture_window_observation_rejects_changed_revision() {
         let proof = FixtureWindowProof::new(WindowId(7), "before".into());
-        let reservation =
-            super::super::window_snapshot::WindowReservation::new(WindowId(7), proof.clone());
-        let observed = Arc::new(Mutex::new(None));
-        let target = observed.clone();
-        reservation.observe(Box::new(move |result| {
-            *target.lock().unwrap() = Some(result.unwrap())
-        }));
+        let reservation = super::WindowReservation::new(WindowId(7), proof);
+        let (observed, sink) = sync_slot();
+        reservation.observe(Box::new(move |result| sink(result.unwrap())));
         let observed = observed.lock().unwrap().take().unwrap();
         assert!(
             super::super::window_snapshot::with_window_observations(
@@ -8690,26 +7597,16 @@ mod command_tests {
     #[test]
     fn saved_detached_slides_title_uses_the_slides_policy() {
         use main_core::shell::detached_windows::DetachedWindowOptions;
-        use shell_contract::runtime::CancelToken;
-        let sender = shell_contract::ipc::Sender {
+        let sender = Sender {
             view: ViewId(42),
             window: WindowId(2),
             surface: Surface::Slides,
         };
-        let generation = shell_contract::runtime::RendererGeneration::new();
-        let mut hosts = Hosts::default();
-        let ui = Arc::new(QueuedUi::default());
-        probe_hosts(&mut hosts, &json!({}));
-        let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: ui.clone(),
-            core: Arc::new(TestThread),
-            workers: Arc::new(TestWorkers),
-            events: Arc::new(TestEvents),
-            views: Arc::new(BoundViews(sender, generation.clone())),
-            paths: Arc::new(TestPaths),
-            hosts: Arc::new(hosts),
-        });
-        let state = probe_state(&services, Rc::new(Provided::default())).unwrap();
+        let f = ProbeFixture::build(json!({}), true, false, |_| {}, |v| v.add_sender(sender));
+        let generation = f.views.renderer_generation(sender.view).unwrap();
+        let state = f.state;
+        let services = f.services;
+        let ui = f.ui;
         {
             let mut inner = state.inner.borrow_mut();
             let super::super::state::Inner {
@@ -8719,13 +7616,8 @@ mod command_tests {
                 bridge,
                 DetachedWindowOptions {
                     view: sender.view,
-                    binding: super::super::host::RetainedSpareBinding::new(
-                        fixture_ready(
-                            &Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default())))),
-                            sender.view,
-                            (),
-                        )
-                        .reservation,
+                    binding: super::RetainedSpareBinding::new(
+                        fixture_ready(&empty_fake(), sender.view, ()).reservation,
                         Rc::default(),
                         None,
                     ),
@@ -8737,51 +7629,44 @@ mod command_tests {
             );
         }
         let windows = services.hosts.get::<WindowsHostRef>().unwrap().clone();
-        let effects = services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
+        let effects = services.hosts.get::<OwnedEffectsHost>().unwrap().clone();
         let owner = effects.capture_owner(sender.view, &generation).unwrap();
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let sink = result.clone();
-        state.set_document_title_owned(
-            "Regular".into(),
-            owner.clone(),
-            owner.clone(),
-            CancelToken::default(),
-            CancelToken::default(),
-            effects.clone(),
-            Box::new(move |value| *sink.borrow_mut() = Some(value)),
-        );
-        assert!(matches!(&*result.borrow(), Some(Ok(()))));
+        let set_title = |slides: bool, title: &str| {
+            let (result, sink) = rc_slot();
+            if slides {
+                state.set_slides_document_title_owned(
+                    title.into(),
+                    owner.clone(),
+                    owner.clone(),
+                    CancelToken::default(),
+                    CancelToken::default(),
+                    effects.clone(),
+                    Box::new(sink),
+                );
+            } else {
+                state.set_document_title_owned(
+                    title.into(),
+                    owner.clone(),
+                    owner.clone(),
+                    CancelToken::default(),
+                    CancelToken::default(),
+                    effects.clone(),
+                    Box::new(sink),
+                );
+            }
+            result
+        };
+        assert!(matches!(
+            &*set_title(false, "Regular").borrow(),
+            Some(Ok(()))
+        ));
         assert_eq!(windows.window_state(WindowId(2)).title, "Before");
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let sink = result.clone();
-        state.set_slides_document_title_owned(
-            "Slides".into(),
-            owner.clone(),
-            owner.clone(),
-            CancelToken::default(),
-            CancelToken::default(),
-            effects.clone(),
-            Box::new(move |value| *sink.borrow_mut() = Some(value)),
-        );
+        let result = set_title(true, "Slides");
         assert!(result.borrow().is_none());
         ui.run();
         assert!(matches!(&*result.borrow(), Some(Ok(()))));
         assert_eq!(windows.window_state(WindowId(2)).title, "Slides");
-        let result = Rc::new(std::cell::RefCell::new(None));
-        let sink = result.clone();
-        state.set_slides_document_title_owned(
-            "Stale".into(),
-            owner.clone(),
-            owner,
-            CancelToken::default(),
-            CancelToken::default(),
-            effects,
-            Box::new(move |value| *sink.borrow_mut() = Some(value)),
-        );
+        let result = set_title(true, "Stale");
         let world = services.hosts.get::<Arc<WorldBox>>().unwrap();
         {
             let mut world = world.0.w();
@@ -8839,11 +7724,7 @@ mod command_tests {
 
     #[test]
     fn canceled_native_command_does_not_create_a_probe_view() {
-        use shell_contract::{
-            ipc::NativeInvocationIssuer,
-            runtime::{CancelToken, RendererGeneration},
-        };
-        let fake = Fake(Arc::new(Mutex::new(World::new(&json!({}), Arc::default()))));
+        let fake = empty_fake();
         let shutdown = CancelToken::default();
         let cancel = CancelToken::default();
         let command = NativeEditorCommand::NewDocument {
@@ -8853,7 +7734,7 @@ mod command_tests {
         let operation =
             NativeInvocationIssuer::new(shutdown).issue_command(command.clone(), cancel.clone());
         cancel.cancel();
-        let called = std::cell::Cell::new(false);
+        let called = Cell::new(false);
         let result = fixture_native_command(
             &fake,
             &operation,

@@ -27,14 +27,13 @@ use main_core::shell::quick_look::{
 };
 use shell_contract::hosts::{ContentsHost, OsShellHost};
 use shell_contract::ids::ViewId;
-use shell_contract::ipc::{
-    CallContext, ChannelKind, EventSink, Handler, RegisterError, Registry, Responder, Target,
-};
+use shell_contract::ipc::{EventSink, RegisterError, Registry, Target};
 use shell_contract::runtime::{PathName, Services, Workers};
 use shell_contract::{Batch, IpcValue};
+use shell_ipc_common::ipc_routes;
+use shell_ipc_common::route::register_routes;
 
 use crate::convert::{field, node_error};
-use crate::handle;
 
 /// What the Windows Explorer hook and the tray do (`syncQuickLookRuntime`);
 /// there is neither on macOS
@@ -695,73 +694,6 @@ fn payload_ipc(p: &QuickLookPayload) -> IpcValue {
     object(entries)
 }
 
-/// `quick-look:home-inspect`: the file is read on a worker, the answer is
-/// sent from there
-struct HomeInspect {
-    contents: ContentsHost,
-    control: QuickLookControl,
-}
-
-impl Handler for HomeInspect {
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        // `fromParentOrAnyShellWindow(event)`: the sender is in a window
-        let in_window = self.contents.window_of(cx.sender.view).is_some();
-        let path = match args.first() {
-            Some(IpcValue::String(path)) if in_window && !trim(path).is_empty() => path.clone(),
-            _ => return reply.reply(Ok(IpcValue::Null)),
-        };
-        self.control.spawn(move |inner| {
-            reply.reply(Ok(payload_ipc(&inner.extract(&path))));
-        });
-    }
-}
-
-struct SetSettings {
-    path: String,
-    control: QuickLookControl,
-    core: Arc<dyn shell_contract::runtime::Thread>,
-}
-
-impl Handler for SetSettings {
-    fn call(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let path = self.path.clone();
-        let control = self.control.clone();
-        let core = self.core.clone();
-        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let current = normalize(read_app_settings(&path).get("quickLook"));
-            let partial = args.first().filter(|p| {
-                matches!(
-                    p,
-                    IpcValue::Object(_)
-                        | IpcValue::Array(_)
-                        | IpcValue::Bytes(..)
-                        | IpcValue::Date(_)
-                )
-            });
-            let flag = |key: &str, current: bool| match partial.and_then(|p| field(p, key)) {
-                Some(IpcValue::Bool(b)) => *b,
-                _ => current,
-            };
-            let next = QuickLookSettings {
-                explorer_space_preview: flag(
-                    "explorerSpacePreview",
-                    current.explorer_space_preview,
-                ),
-                keep_in_tray: flag("keepInTray", current.keep_in_tray),
-            };
-            let result =
-                write_app_setting(&path, "quickLook", Some(next.to_json())).map_err(node_error);
-            core.post(Box::new(move || {
-                let _completion = completion;
-                reply.reply(result.map(|()| {
-                    control.sync_runtime(&next);
-                    next.to_ipc()
-                }));
-            }));
-        });
-    }
-}
-
 pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), RegisterError> {
     let runtime: QuickLookHost = services.hosts.need(Batch::W)?;
     let window: QuickLookWindowHost = services.hosts.need(Batch::W)?;
@@ -798,107 +730,106 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
             .on_destroyed(Box::new(move |view| control.window_closed(view)));
     }
 
-    let path = settings_path.clone();
-    let read = move || normalize(read_app_settings(&path).get("quickLook"));
-
-    registry.register(
+    let ctx = (
+        control.clone(),
+        contents,
+        settings_path.clone(),
+        services.core.clone(),
+    );
+    register_routes(
+        registry,
         Batch::W,
-        "quick-look:home-inspect",
-        ChannelKind::Invoke,
-        Rc::new(HomeInspect {
-            contents,
-            control: control.clone(),
-        }),
-    )?;
-
-    let get = read.clone();
-    handle(
-        registry,
-        "quick-look:get-settings",
-        ChannelKind::Invoke,
-        move |_, _| Ok(get().to_ipc()),
-    )?;
-
-    let after = read.clone();
-    registry.register(
-        Batch::W,
-        "quick-look:set-settings",
-        ChannelKind::Invoke,
-        Rc::new(SetSettings {
-            path: settings_path.clone(),
-            control: control.clone(),
-            core: services.core.clone(),
-        }),
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "quick-look:get-init",
-        ChannelKind::Invoke,
-        move |cx, _| {
-            if !c.is_window_view(cx.sender.view) {
-                return Ok(IpcValue::Null);
-            }
-            let payload = c.0.lock().current_payload.as_ref().map(payload_ipc);
-            Ok(object(vec![
-                ("lang", text(c.0.window.lang().as_str())),
-                ("theme", IpcValue::String(c.0.window.theme())),
-                ("payload", payload.unwrap_or(IpcValue::Null)),
-            ]))
-        },
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "quick-look:open-in-editor",
-        ChannelKind::Invoke,
-        move |cx, _| {
-            if !c.is_window_view(cx.sender.view) {
-                return Ok(IpcValue::Undefined);
-            }
-            let target = c.0.lock().current_path.clone();
-            c.close_window(None);
-            if let Some(target) = target.filter(|t| std::path::Path::new(t).exists()) {
-                c.0.window.open_in_editor(&target);
-            }
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "quick-look:reveal-in-folder",
-        ChannelKind::Invoke,
-        move |cx, _| {
-            if c.is_window_view(cx.sender.view) {
-                let target = c.0.lock().current_path.clone();
-                if let Some(target) = target.filter(|t| std::path::Path::new(t).exists()) {
-                    c.0.os_shell
-                        .show_item_in_folder(std::path::Path::new(&target));
+        ipc_routes!(ctx, {
+            later "quick-look:home-inspect" => |(c, contents, _, _), cx, args, reply| {
+                // `fromParentOrAnyShellWindow(event)`: the sender is in a window
+                let in_window = contents.window_of(cx.sender.view).is_some();
+                let Some(path) = args.str(0).filter(|p| in_window && !trim(p).is_empty()).map(str::to_owned) else {
+                    return reply.reply(Ok(IpcValue::Null));
+                };
+                c.spawn(move |inner| reply.reply(Ok(payload_ipc(&inner.extract(&path)))));
+            },
+            invoke "quick-look:get-settings" => |(_, _, path, _), _, _| {
+                Ok(normalize(read_app_settings(path).get("quickLook")).to_ipc())
+            },
+            later "quick-look:set-settings" => |(c, _, path, core), _, args, reply| {
+                let (path, control, core) = (path.clone(), c.clone(), core.clone());
+                main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
+                    let current = normalize(read_app_settings(&path).get("quickLook"));
+                    let partial = args.0.first().filter(|p| {
+                        matches!(
+                            p,
+                            IpcValue::Object(_)
+                                | IpcValue::Array(_)
+                                | IpcValue::Bytes(..)
+                                | IpcValue::Date(_)
+                        )
+                    });
+                    let flag = |key: &str, current: bool| match partial.and_then(|p| field(p, key)) {
+                        Some(IpcValue::Bool(b)) => *b,
+                        _ => current,
+                    };
+                    let next = QuickLookSettings {
+                        explorer_space_preview: flag(
+                            "explorerSpacePreview",
+                            current.explorer_space_preview,
+                        ),
+                        keep_in_tray: flag("keepInTray", current.keep_in_tray),
+                    };
+                    let result =
+                        write_app_setting(&path, "quickLook", Some(next.to_json())).map_err(node_error);
+                    core.post(Box::new(move || {
+                        let _completion = completion;
+                        reply.reply(result.map(|()| {
+                            control.sync_runtime(&next);
+                            next.to_ipc()
+                        }));
+                    }));
+                });
+            },
+            invoke "quick-look:get-init" => |(c, _, _, _), cx, _| {
+                if !c.is_window_view(cx.sender.view) {
+                    return Ok(IpcValue::Null);
                 }
-            }
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "quick-look:close",
-        ChannelKind::Invoke,
-        move |cx, _| {
-            if c.is_window_view(cx.sender.view) {
+                let payload = c.0.lock().current_payload.as_ref().map(payload_ipc);
+                Ok(object(vec![
+                    ("lang", text(c.0.window.lang().as_str())),
+                    ("theme", IpcValue::String(c.0.window.theme())),
+                    ("payload", payload.unwrap_or(IpcValue::Null)),
+                ]))
+            },
+            invoke "quick-look:open-in-editor" => |(c, _, _, _), cx, _| {
+                if !c.is_window_view(cx.sender.view) {
+                    return Ok(IpcValue::Undefined);
+                }
+                let target = c.0.lock().current_path.clone();
                 c.close_window(None);
-            }
-            Ok(IpcValue::Undefined)
-        },
+                if let Some(target) = target.filter(|t| std::path::Path::new(t).exists()) {
+                    c.0.window.open_in_editor(&target);
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "quick-look:reveal-in-folder" => |(c, _, _, _), cx, _| {
+                if c.is_window_view(cx.sender.view) {
+                    let target = c.0.lock().current_path.clone();
+                    if let Some(target) = target.filter(|t| std::path::Path::new(t).exists()) {
+                        c.0.os_shell.show_item_in_folder(std::path::Path::new(&target));
+                    }
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "quick-look:close" => |(c, _, _, _), cx, _| {
+                if c.is_window_view(cx.sender.view) {
+                    c.close_window(None);
+                }
+                Ok(IpcValue::Undefined)
+            },
+        }),
     )?;
 
     // `configureQuickLookWindow` syncs the runtime once the handlers are in
-    control.sync_runtime(&after());
+    control.sync_runtime(&normalize(
+        read_app_settings(&settings_path).get("quickLook"),
+    ));
     Ok(())
 }
 

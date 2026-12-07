@@ -15,8 +15,8 @@ mod menu;
 mod print;
 mod settings;
 mod spell;
-mod staged;
 mod value;
+pub(crate) use shell_ipc_common::staged;
 
 #[cfg(any(test, feature = "probe"))]
 mod probe;

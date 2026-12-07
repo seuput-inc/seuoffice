@@ -22,14 +22,15 @@ use main_core::shell::app_settings::queue::Completion;
 use main_core::shell::app_settings::{read_app_settings, write_app_setting};
 use main_core::shell::atomic_write::atomic_write_file;
 use main_core::shell::csv_import_limit::csv_import_limit_mb;
-use shell_contract::channels::Surface;
+use shell_contract::channels::{Batch, Surface};
 use shell_contract::ipc::{RegisterError, Registry, Reply, Responder, Target};
 use shell_contract::{IpcError, IpcValue};
+use shell_ipc_common::route::register_routes;
 
 use crate::Ctx;
-use crate::handler::{error, invoke, invoke_later};
+use crate::handler::error;
 use crate::state::{DOC_THEMES, UI_THEMES};
-use crate::value::{arg, as_str, object, string, to_json, to_serde};
+use crate::value::{as_str, object, string, to_json, to_serde};
 
 /// `MARKDOWN_THEME_IDS` of apps/markdown/src/shared/markdown-theme.ts
 const MARKDOWN_THEME_IDS: [&str; 7] = [
@@ -153,6 +154,27 @@ fn author_name_setting(cx: &Ctx) -> (String, String) {
     )
 }
 
+fn write_string_setting(
+    cx: Rc<Ctx>,
+    key: &'static str,
+    value: String,
+    reply: Responder,
+    completion: Completion,
+    on_ok: impl FnOnce(&Ctx) + 'static,
+) {
+    let completed = cx.clone();
+    queue_settings(
+        &cx,
+        completion,
+        move |path| {
+            write_app_setting(&path, key, Some(JsonValue::String(value)))
+                .map_err(node_error)
+                .map(|()| IpcValue::Undefined)
+        },
+        move |result| reply.reply(result.inspect(|_| on_ok(&completed))),
+    );
+}
+
 fn set_language(cx: Rc<Ctx>, raw: &IpcValue, reply: Responder, completion: Completion) {
     let Some(lang) = as_str(raw)
         .filter(|s| i18n::is_lang(s))
@@ -163,30 +185,21 @@ fn set_language(cx: Rc<Ctx>, raw: &IpcValue, reply: Responder, completion: Compl
     if lang == lang_of(&cx) {
         return reply.reply(Ok(IpcValue::Undefined));
     }
-    let completed = cx.clone();
-    queue_settings(
-        &cx,
+    write_string_setting(
+        cx,
+        "language",
+        lang.as_str().to_owned(),
+        reply,
         completion,
-        move |path| {
-            write_app_setting(
-                &path,
-                "language",
-                Some(JsonValue::String(lang.as_str().to_owned())),
-            )
-            .map_err(node_error)
-            .map(|()| IpcValue::Undefined)
-        },
-        move |result| {
-            reply.reply(result.inspect(|_| {
-                completed.state.set_language(lang);
-                completed.host.rebuild_menus_for_language();
-                notify_quick_look(&completed);
-                completed.emit(
-                    Target::All,
-                    "app:language-changed",
-                    vec![string(lang.as_str())],
-                );
-            }))
+        move |completed| {
+            completed.state.set_language(lang);
+            completed.host.rebuild_menus_for_language();
+            notify_quick_look(completed);
+            completed.emit(
+                Target::All,
+                "app:language-changed",
+                vec![string(lang.as_str())],
+            );
         },
     );
 }
@@ -202,23 +215,17 @@ fn set_theme(cx: Rc<Ctx>, raw: &IpcValue, reply: Responder, completion: Completi
         return reply.reply(Ok(IpcValue::Undefined));
     }
     cx.state.set_theme(&theme);
-    let written = theme.clone();
-    let completed = cx.clone();
-    queue_settings(
-        &cx,
+    write_string_setting(
+        cx,
+        "theme",
+        theme.clone(),
+        reply,
         completion,
-        move |path| {
-            write_app_setting(&path, "theme", Some(JsonValue::String(written)))
-                .map_err(node_error)
-                .map(|()| IpcValue::Undefined)
-        },
-        move |result| {
-            reply.reply(result.inspect(|_| {
-                completed.host.set_native_theme(&theme);
-                completed.host.refresh_title_bar_overlay();
-                notify_quick_look(&completed);
-                completed.emit(Target::All, "app:theme-changed", vec![string(theme)]);
-            }))
+        move |completed| {
+            completed.host.set_native_theme(&theme);
+            completed.host.refresh_title_bar_overlay();
+            notify_quick_look(completed);
+            completed.emit(Target::All, "app:theme-changed", vec![string(theme)]);
         },
     );
 }
@@ -234,24 +241,18 @@ fn set_document_theme(cx: Rc<Ctx>, raw: &IpcValue, reply: Responder, completion:
         return reply.reply(Ok(IpcValue::Undefined));
     }
     cx.state.set_doc_theme(&theme);
-    let written = theme.clone();
-    let completed = cx.clone();
-    queue_settings(
-        &cx,
+    write_string_setting(
+        cx,
+        "documentTheme",
+        theme.clone(),
+        reply,
         completion,
-        move |path| {
-            write_app_setting(&path, "documentTheme", Some(JsonValue::String(written)))
-                .map_err(node_error)
-                .map(|()| IpcValue::Undefined)
-        },
-        move |result| {
-            reply.reply(result.inspect(|_| {
-                completed.emit(
-                    Target::All,
-                    "app:document-theme-changed",
-                    vec![string(theme)],
-                );
-            }))
+        move |completed| {
+            completed.emit(
+                Target::All,
+                "app:document-theme-changed",
+                vec![string(theme)],
+            );
         },
     );
 }
@@ -355,147 +356,88 @@ fn primitive_property(kind: &str, text: &str) -> IpcError {
     ))
 }
 
+fn enqueue_setting(
+    cx: &Rc<Ctx>,
+    raw: IpcValue,
+    reply: Responder,
+    apply: fn(Rc<Ctx>, &IpcValue, Responder, Completion),
+) {
+    let owned = cx.clone();
+    start_settings(cx, move |completion| apply(owned, &raw, reply, completion));
+}
+
 pub(crate) fn register(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let language = |cx: Rc<Ctx>| move |_: &_, _| Ok(string(lang_of(&cx).as_str()));
-    invoke(registry, "app:get-language", language(cx.clone()))?;
-    invoke(registry, "home:get-language", language(cx.clone()))?;
-    let c = cx.clone();
-    invoke(registry, "app:get-document-locale", move |_, _| {
-        let requested = c.state.language(&*c.host, &c.settings_path()).requested;
-        Ok(string(i18n::document_locale_for(Some(&requested))))
-    })?;
-    let c = cx.clone();
-    invoke_later(registry, "home:set-language", move |_, args, reply| {
-        let raw = arg(&args, 0).clone();
-        let owned = c.clone();
-        start_settings(&c, move |completion| {
-            set_language(owned, &raw, reply, completion)
-        });
-    })?;
-
-    let theme = |cx: Rc<Ctx>| move |_: &_, _| Ok(string(cx.state.theme(&cx.settings_path())));
-    invoke(registry, "app:get-theme", theme(cx.clone()))?;
-    invoke(registry, "home:get-theme", theme(cx.clone()))?;
-    let c = cx.clone();
-    invoke_later(registry, "home:set-theme", move |_, args, reply| {
-        let raw = arg(&args, 0).clone();
-        let owned = c.clone();
-        start_settings(&c, move |completion| {
-            set_theme(owned, &raw, reply, completion)
-        });
-    })?;
-
-    let doc_theme =
-        |cx: Rc<Ctx>| move |_: &_, _| Ok(string(cx.state.doc_theme(&cx.settings_path())));
-    invoke(registry, "app:get-document-theme", doc_theme(cx.clone()))?;
-    invoke(registry, "home:get-document-theme", doc_theme(cx.clone()))?;
-    let c = cx.clone();
-    invoke_later(
+    let cx = cx.clone();
+    register_routes(
         registry,
-        "home:set-document-theme",
-        move |_, args, reply| {
-            let raw = arg(&args, 0).clone();
-            let owned = c.clone();
-            start_settings(&c, move |completion| {
-                set_document_theme(owned, &raw, reply, completion)
-            });
-        },
-    )?;
-
-    let c = cx.clone();
-    invoke(registry, "home:get-author-name", move |_, _| {
-        let (value, fallback) = author_name_setting(&c);
-        Ok(object([
-            ("value", string(value)),
-            ("fallback", string(fallback)),
-        ]))
-    })?;
-    let c = cx.clone();
-    invoke(registry, "app:get-author-name", move |_, _| {
-        let (value, fallback) = author_name_setting(&c);
-        Ok(string(if value.is_empty() { fallback } else { value }))
-    })?;
-    let c = cx.clone();
-    invoke_later(registry, "home:set-author-name", move |_, args, reply| {
-        let raw = arg(&args, 0).clone();
-        let owned = c.clone();
-        start_settings(&c, move |completion| {
-            set_author_name(owned, &raw, reply, completion)
-        });
-    })?;
-    let c = cx.clone();
-    invoke(registry, "user:display-name", move |call, _| {
-        if !c.docs.sheets_session(call.sender.view) {
-            return Err(error("Untrusted IPC sender."));
-        }
-        let user_data = c.user_data().to_string_lossy().into_owned();
-        Ok(string(configured_author_name(
-            &user_data,
-            c.host.username().as_deref(),
-        )))
-    })?;
-
-    let c = cx.clone();
-    invoke(registry, "app:get-auto-save-default", move |_, _| {
-        let (on, updated_at) = c.state.auto_save_default(&c.settings_path());
-        Ok(object([
-            ("on", IpcValue::Bool(on)),
-            ("updatedAt", IpcValue::Number(updated_at)),
-        ]))
-    })?;
-    let c = cx.clone();
-    invoke(registry, "app:get-csv-import-limit", move |_, _| {
-        Ok(IpcValue::Number(csv_import_limit_mb(&read_app_settings(
-            &c.settings_path(),
-        ))))
-    })?;
-
-    let c = cx.clone();
-    invoke(registry, "markdown:get-theme", move |_, _| {
-        Ok(get_markdown_theme(&c))
-    })?;
-    let c = cx.clone();
-    invoke(registry, "markdown:set-theme", move |_, args| {
-        set_markdown_theme(&c, arg(&args, 0))
-    })?;
-
-    let c = cx.clone();
-    invoke(registry, "docs:system-locale", move |_, _| {
-        Ok(string(c.host.system_locale()))
-    })?;
-
-    let c = cx.clone();
-    invoke(registry, "slides:open-font-settings", move |_, _| {
-        if c.host.reveal_home()
-            && let Some(view) = c.main_window.view()
-        {
-            c.emit(
-                Target::View(view),
-                "home:open-settings",
-                vec![object([
-                    ("section", string("general")),
-                    ("field", string("slidesAiFonts")),
-                ])],
-            );
-        }
-        Ok(IpcValue::Undefined)
-    })?;
-    let c = cx.clone();
-    invoke_later(
-        registry,
-        "slides:open-template-fonts-folder",
-        move |_, _, reply| {
-            let host = c.host.clone();
-            let os = c.os.clone();
-            c.services.workers.spawn(Box::new(move || {
-                let folder = template_fonts_dir(&TemplateFonts(&*host));
-                reply.reply(Ok(IpcValue::Bool(
-                    os.open_path(std::path::Path::new(&folder)).is_empty(),
-                )))
-            }))
-        },
-    )?;
-    Ok(())
+        Batch::M,
+        shell_ipc_common::ipc_routes!(cx, {
+            invoke "app:get-language" => |c, _, _| Ok(string(lang_of(c).as_str())),
+            invoke "home:get-language" => |c, _, _| Ok(string(lang_of(c).as_str())),
+            invoke "app:get-document-locale" => |c, _, _| {
+                let requested = c.state.language(&*c.host, &c.settings_path()).requested;
+                Ok(string(i18n::document_locale_for(Some(&requested))))
+            },
+            later "home:set-language" => |c, _, args, reply| enqueue_setting(c, args.get(0).clone(), reply, set_language),
+            invoke "app:get-theme" => |c, _, _| Ok(string(c.state.theme(&c.settings_path()))),
+            invoke "home:get-theme" => |c, _, _| Ok(string(c.state.theme(&c.settings_path()))),
+            later "home:set-theme" => |c, _, args, reply| enqueue_setting(c, args.get(0).clone(), reply, set_theme),
+            invoke "app:get-document-theme" => |c, _, _| Ok(string(c.state.doc_theme(&c.settings_path()))),
+            invoke "home:get-document-theme" => |c, _, _| Ok(string(c.state.doc_theme(&c.settings_path()))),
+            later "home:set-document-theme" => |c, _, args, reply| enqueue_setting(c, args.get(0).clone(), reply, set_document_theme),
+            invoke "home:get-author-name" => |c, _, _| {
+                let (value, fallback) = author_name_setting(c);
+                Ok(object([("value", string(value)), ("fallback", string(fallback))]))
+            },
+            invoke "app:get-author-name" => |c, _, _| {
+                let (value, fallback) = author_name_setting(c);
+                Ok(string(if value.is_empty() { fallback } else { value }))
+            },
+            later "home:set-author-name" => |c, _, args, reply| enqueue_setting(c, args.get(0).clone(), reply, set_author_name),
+            invoke "user:display-name" => |c, call, _| {
+                if !c.docs.sheets_session(call.sender.view) {
+                    return Err(error("Untrusted IPC sender."));
+                }
+                let user_data = c.user_data().to_string_lossy().into_owned();
+                Ok(string(configured_author_name(&user_data, c.host.username().as_deref())))
+            },
+            invoke "app:get-auto-save-default" => |c, _, _| {
+                let (on, updated_at) = c.state.auto_save_default(&c.settings_path());
+                Ok(object([("on", IpcValue::Bool(on)), ("updatedAt", IpcValue::Number(updated_at))]))
+            },
+            invoke "app:get-csv-import-limit" => |c, _, _| {
+                Ok(IpcValue::Number(csv_import_limit_mb(&read_app_settings(&c.settings_path()))))
+            },
+            invoke "markdown:get-theme" => |c, _, _| Ok(get_markdown_theme(c)),
+            invoke "markdown:set-theme" => |c, _, args| set_markdown_theme(c, args.get(0)),
+            invoke "docs:system-locale" => |c, _, _| Ok(string(c.host.system_locale())),
+            invoke "slides:open-font-settings" => |c, _, _| {
+                if c.host.reveal_home()
+                    && let Some(view) = c.main_window.view()
+                {
+                    c.emit(
+                        Target::View(view),
+                        "home:open-settings",
+                        vec![object([
+                            ("section", string("general")),
+                            ("field", string("slidesAiFonts")),
+                        ])],
+                    );
+                }
+                Ok(IpcValue::Undefined)
+            },
+            later "slides:open-template-fonts-folder" => |c, _, _, reply| {
+                let host = c.host.clone();
+                let os = c.os.clone();
+                c.services.workers.spawn(Box::new(move || {
+                    let folder = template_fonts_dir(&TemplateFonts(&*host));
+                    reply.reply(Ok(IpcValue::Bool(
+                        os.open_path(std::path::Path::new(&folder)).is_empty(),
+                    )))
+                }));
+            },
+        }),
+    )
 }
 
 #[cfg(test)]

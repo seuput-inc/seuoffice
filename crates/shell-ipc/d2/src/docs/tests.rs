@@ -39,37 +39,7 @@ fn obj(entries: &[(&str, IpcValue)]) -> IpcValue {
     )
 }
 
-struct BackgroundWorkers;
-
-impl shell_contract::runtime::Workers for BackgroundWorkers {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        let _ = std::thread::spawn(job);
-    }
-}
-
-struct DiscardWorkers;
-
-impl shell_contract::runtime::Workers for DiscardWorkers {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        drop(job);
-    }
-}
-
-#[derive(Default)]
-struct HeldWorkers {
-    hold: std::sync::atomic::AtomicBool,
-    jobs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-}
-
-impl shell_contract::runtime::Workers for HeldWorkers {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
-            self.jobs.lock().unwrap().push(job);
-        } else {
-            let _ = std::thread::spawn(job);
-        }
-    }
-}
+use shell_ipc_common::testkit::{BackgroundWorkers, DiscardWorkers, HeldWorkers};
 
 struct T {
     rt: Rt,
@@ -145,24 +115,92 @@ impl T {
     }
 }
 
+fn closure_for(
+    t: &T,
+) -> (
+    ViewId,
+    shell_contract::runtime::RendererGeneration,
+    shell_contract::ipc::NativeClosureIssuer,
+    shell_contract::ipc::NativeClosureReservation,
+    shell_contract::ipc::NativeBrowserOwner,
+) {
+    let view = t.a.view;
+    let generation = t.rt.generation(view);
+    let (issuer, reservation, browser) =
+        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
+    (view, generation, issuer, reservation, browser)
+}
+
+fn admit_transition(
+    res: &shell_contract::ipc::NativeClosureReservation,
+    browser: &shell_contract::ipc::NativeBrowserOwner,
+    initial: bool,
+    f: impl FnOnce(&shell_contract::ipc::NativeBrowserTransition<'_>) -> Result<(), String>,
+) {
+    if initial {
+        res.with_initial_owner(browser, f).unwrap();
+    } else {
+        res.with_owner(browser, f).unwrap();
+    }
+}
+
+fn commit_registration(
+    editor: &DocsEditors,
+    view: ViewId,
+    generation: shell_contract::runtime::RendererGeneration,
+    res: &shell_contract::ipc::NativeClosureReservation,
+    browser: &shell_contract::ipc::NativeBrowserOwner,
+    initial: bool,
+) -> super::editors::DocsRegisteredView {
+    let mut prepared = editor
+        .prepare_view_registration(view, generation, None, res, browser)
+        .unwrap();
+    admit_transition(res, browser, initial, |tr| {
+        prepared.commit_admitted(tr, None)
+    });
+    prepared.finish().unwrap()
+}
+
+fn commit_open(
+    editor: &DocsEditors,
+    view: ViewId,
+    path: &str,
+    generation: shell_contract::runtime::RendererGeneration,
+    res: &shell_contract::ipc::NativeClosureReservation,
+    browser: &shell_contract::ipc::NativeBrowserOwner,
+    initial: bool,
+) -> super::editors::DocsOpenReceipt {
+    let mut open = editor
+        .prepare_queue_open(view, path.into(), generation, res)
+        .unwrap();
+    admit_transition(res, browser, initial, |tr| {
+        open.commit_admitted(tr, browser)
+    });
+    open.finish().unwrap()
+}
+
+fn commit_blank(
+    editor: &DocsEditors,
+    view: ViewId,
+    generation: shell_contract::runtime::RendererGeneration,
+    res: &shell_contract::ipc::NativeClosureReservation,
+    browser: &shell_contract::ipc::NativeBrowserOwner,
+    initial: bool,
+) -> super::editors::DocsBlankReceipt {
+    let mut blank = editor.prepare_blank_seed(view, generation, res).unwrap();
+    admit_transition(res, browser, initial, |tr| {
+        blank.commit_admitted(tr, browser)
+    });
+    blank.finish().unwrap()
+}
+
 #[test]
 fn prepared_view_registration_is_admitted_before_replacing_the_lease() {
     let t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (_issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
+    let (view, generation, _issuer, reservation, browser) = closure_for(&t);
     editor.0.revoke_media_view(view);
-    let mut prepared = editor
-        .prepare_view_registration(view, generation, None, &reservation, &browser)
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            prepared.commit_admitted(transition, None)
-        })
-        .unwrap();
-    let receipt = prepared.finish().unwrap();
+    let receipt = commit_registration(&editor, view, generation, &reservation, &browser, true);
     let permit = receipt.lease().current().unwrap();
     assert!(editor.media_permit(view).unwrap().same_session(&permit));
     assert!(receipt.discard().unwrap());
@@ -174,20 +212,9 @@ fn prepared_view_registration_is_admitted_before_replacing_the_lease() {
 fn prepared_view_discard_does_not_revoke_a_successor() {
     let t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (_issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
+    let (view, generation, _issuer, reservation, browser) = closure_for(&t);
     editor.0.revoke_media_view(view);
-    let mut prepared = editor
-        .prepare_view_registration(view, generation, None, &reservation, &browser)
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            prepared.commit_admitted(transition, None)
-        })
-        .unwrap();
-    let receipt = prepared.finish().unwrap();
+    let receipt = commit_registration(&editor, view, generation, &reservation, &browser, true);
     let successor = receipt.lease().stage_document().unwrap();
     assert!(!receipt.discard().unwrap());
     assert!(successor.is_active());
@@ -197,32 +224,29 @@ fn prepared_view_discard_does_not_revoke_a_successor() {
 fn prepared_open_rolls_back_only_its_exact_queue_entry() {
     let t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (_issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
+    let (view, generation, _issuer, reservation, browser) = closure_for(&t);
     editor.queue_open(view, "old.docx".into());
-    let mut open = editor
-        .prepare_queue_open(view, "same.docx".into(), generation.clone(), &reservation)
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            open.commit_admitted(transition, &browser)
-        })
-        .unwrap();
-    let receipt = open.finish().unwrap();
+    let receipt = commit_open(
+        &editor,
+        view,
+        "same.docx",
+        generation.clone(),
+        &reservation,
+        &browser,
+        true,
+    );
     receipt.discard().unwrap();
     assert_eq!(editor.0.window_opens.get(view).as_deref(), Some("old.docx"));
 
-    let mut open = editor
-        .prepare_queue_open(view, "same.docx".into(), generation, &reservation)
-        .unwrap();
-    reservation
-        .with_owner(&browser, |transition| {
-            open.commit_admitted(transition, &browser)
-        })
-        .unwrap();
-    let receipt = open.finish().unwrap();
+    let receipt = commit_open(
+        &editor,
+        view,
+        "same.docx",
+        generation,
+        &reservation,
+        &browser,
+        false,
+    );
     editor.queue_open(view, "same.docx".into());
     assert!(receipt.discard().is_err());
     assert_eq!(
@@ -235,24 +259,16 @@ fn prepared_open_rolls_back_only_its_exact_queue_entry() {
 fn destroyed_view_without_exact_close_proof_does_not_acknowledge_cleanup() {
     let mut t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
-    let mut open = editor
-        .prepare_queue_open(
-            view,
-            "pending.docx".into(),
-            generation.clone(),
-            &reservation,
-        )
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            open.commit_admitted(transition, &browser)
-        })
-        .unwrap();
-    let receipt = open.finish().unwrap();
+    let (view, generation, issuer, reservation, browser) = closure_for(&t);
+    let receipt = commit_open(
+        &editor,
+        view,
+        "pending.docx",
+        generation.clone(),
+        &reservation,
+        &browser,
+        true,
+    );
     t.rt.destroy(view);
     assert!(receipt.discard().is_err());
     let (forged, _) = shell_contract::ipc::NativeClosureIssuer::new(view, generation);
@@ -265,32 +281,20 @@ fn destroyed_view_without_exact_close_proof_does_not_acknowledge_cleanup() {
 fn registration_receipt_rejects_unproven_removal_and_replacement() {
     let t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (_issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
+    let (view, generation, _issuer, reservation, browser) = closure_for(&t);
     editor.0.revoke_media_view(view);
-    let mut registration = editor
-        .prepare_view_registration(view, generation.clone(), None, &reservation, &browser)
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            registration.commit_admitted(transition, None)
-        })
-        .unwrap();
-    let receipt = registration.finish().unwrap();
+    let receipt = commit_registration(
+        &editor,
+        view,
+        generation.clone(),
+        &reservation,
+        &browser,
+        true,
+    );
     editor.0.revoke_media_view(view);
     assert!(!receipt.discard().unwrap());
 
-    let mut registration = editor
-        .prepare_view_registration(view, generation, None, &reservation, &browser)
-        .unwrap();
-    reservation
-        .with_owner(&browser, |transition| {
-            registration.commit_admitted(transition, None)
-        })
-        .unwrap();
-    let receipt = registration.finish().unwrap();
+    let receipt = commit_registration(&editor, view, generation, &reservation, &browser, false);
     let successor = editor.register_view(view).unwrap();
     assert!(!receipt.discard().unwrap());
     assert!(successor.current().is_some());
@@ -300,28 +304,16 @@ fn registration_receipt_rejects_unproven_removal_and_replacement() {
 fn blank_seed_receipt_preserves_same_generation_successor() {
     let t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (_issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
-    let mut first = editor
-        .prepare_blank_seed(view, generation.clone(), &reservation)
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            first.commit_admitted(transition, &browser)
-        })
-        .unwrap();
-    let receipt = first.finish().unwrap();
-    let mut successor = editor
-        .prepare_blank_seed(view, generation, &reservation)
-        .unwrap();
-    reservation
-        .with_owner(&browser, |transition| {
-            successor.commit_admitted(transition, &browser)
-        })
-        .unwrap();
-    let _successor = successor.finish().unwrap();
+    let (view, generation, _issuer, reservation, browser) = closure_for(&t);
+    let receipt = commit_blank(
+        &editor,
+        view,
+        generation.clone(),
+        &reservation,
+        &browser,
+        true,
+    );
+    let _successor = commit_blank(&editor, view, generation, &reservation, &browser, false);
     assert!(receipt.rollback().is_err());
     assert!(editor.0.owned_new_blank.get(view).is_some());
 }
@@ -330,19 +322,15 @@ fn blank_seed_receipt_preserves_same_generation_successor() {
 fn adopted_blank_requires_the_original_closed_reservation() {
     let t = T::new(json!({}));
     let editor = t.editor();
-    let view = t.a.view;
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let (issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
-    let mut blank = editor
-        .prepare_blank_seed(view, generation.clone(), &reservation)
-        .unwrap();
-    reservation
-        .with_initial_owner(&browser, |transition| {
-            blank.commit_admitted(transition, &browser)
-        })
-        .unwrap();
-    let receipt = blank.finish().unwrap();
+    let (view, generation, issuer, reservation, browser) = closure_for(&t);
+    let receipt = commit_blank(
+        &editor,
+        view,
+        generation.clone(),
+        &reservation,
+        &browser,
+        true,
+    );
     let (forged, _) = shell_contract::ipc::NativeClosureIssuer::new(view, generation);
     assert!(receipt.retire_adopted(&forged.closed()).is_err());
     assert!(editor.0.owned_new_blank.get(view).is_some());
@@ -1004,15 +992,25 @@ fn owned_dirty_queries_are_independent_and_allow_same_source_target() {
     assert_eq!(*first.borrow(), vec![Ok(true)]);
 }
 
+fn last_close_check_token(t: &T) -> String {
+    t.rt.events()
+        .iter()
+        .rev()
+        .find(|event| {
+            event.channel == "docs:close-check"
+                && event.args.first().and_then(kit::as_str).is_some()
+        })
+        .and_then(|event| event.args.first())
+        .and_then(kit::as_str)
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 fn owned_dirty_query_rejects_owner_loss_before_ack_without_waiting_for_core_notification() {
     let mut t = T::new(json!({}));
     let source = t.rt.view(2, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
+    let generation = t.rt.generation(source.view);
     let loss = shell_contract::runtime::CancelToken::default();
     let owner = shell_contract::ipc::NativeRequestOwner {
         view: source.view,
@@ -1026,15 +1024,7 @@ fn owned_dirty_query_rejects_owner_loss_before_ack_without_waiting_for_core_noti
         shell_contract::runtime::CancelToken::default(),
         Box::new(move |result| output.borrow_mut().push(result)),
     );
-    let token =
-        t.rt.events()
-            .iter()
-            .rev()
-            .find(|event| event.channel == "docs:close-check")
-            .and_then(|event| event.args.first())
-            .and_then(kit::as_str)
-            .unwrap()
-            .to_owned();
+    let token = last_close_check_token(&t);
     loss.cancel();
     t.rt.send(
         "docs:close-check-result",
@@ -1105,18 +1095,7 @@ fn owned_close_does_not_join_or_settle_a_legacy_close() {
     let path = t.file("owned-close.docx", b"plain docx");
     t.open(&path);
     let source = t.rt.view(22, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(source.view, &generation)
-            .unwrap();
+    let origin = t.rt.capture_owner(source.view);
     let editor = editor_for(&t.rt.provided(), t.a.view).unwrap();
     let owned = Rc::new(RefCell::new(Vec::new()));
     let legacy = Rc::new(RefCell::new(Vec::new()));
@@ -1134,18 +1113,7 @@ fn owned_close_does_not_join_or_settle_a_legacy_close() {
         shell_contract::runtime::CancelToken::default(),
         Box::new(move |result| output.borrow_mut().push(result)),
     );
-    let token =
-        t.rt.events()
-            .iter()
-            .rev()
-            .find(|event| {
-                event.channel == "docs:close-check"
-                    && event.args.first().and_then(kit::as_str).is_some()
-            })
-            .and_then(|event| event.args.first())
-            .and_then(kit::as_str)
-            .unwrap()
-            .to_owned();
+    let token = last_close_check_token(&t);
     t.rt.send(
         "docs:close-check-result",
         t.a,
@@ -1168,18 +1136,7 @@ fn owned_close_source_cancellation_rejects_late_dirty_result() {
     let path = t.file("cancel-close.docx", b"plain docx");
     t.open(&path);
     let source = t.rt.view(22, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(source.view, &generation)
-            .unwrap();
+    let origin = t.rt.capture_owner(source.view);
     let cancel = shell_contract::runtime::CancelToken::default();
     let answers = Rc::new(RefCell::new(Vec::new()));
     let sink = answers.clone();
@@ -1192,15 +1149,7 @@ fn owned_close_source_cancellation_rejects_late_dirty_result() {
             cancel.clone(),
             Box::new(move |result| sink.borrow_mut().push(result)),
         );
-    let token =
-        t.rt.events()
-            .iter()
-            .rev()
-            .find(|event| event.channel == "docs:close-check")
-            .and_then(|event| event.args.first())
-            .and_then(kit::as_str)
-            .unwrap()
-            .to_owned();
+    let token = last_close_check_token(&t);
     cancel.cancel();
     t.rt.drain();
     assert_eq!(answers.borrow().len(), 1);
@@ -1220,19 +1169,9 @@ fn captured_many_close_rejects_extra_participant_loss_before_dirty_reply() {
     t.open(&path);
     let source = t.rt.view(22, Surface::Shell);
     let extra = t.rt.view(23, Surface::Shell);
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let capture = |view| {
-        let generation = t.rt.services.views.renderer_generation(view).unwrap();
-        effects.capture_owner(view, &generation).unwrap()
-    };
-    let origin = capture(source.view);
-    let participant = capture(extra.view);
-    let destination = capture(t.a.view);
+    let origin = t.rt.capture_owner(source.view);
+    let participant = t.rt.capture_owner(extra.view);
+    let destination = t.rt.capture_owner(t.a.view);
     let answers = Rc::new(RefCell::new(Vec::new()));
     let output = answers.clone();
     t.editor().request_close_captured_many(
@@ -1245,15 +1184,7 @@ fn captured_many_close_rejects_extra_participant_loss_before_dirty_reply() {
         shell_contract::runtime::CancelToken::default(),
         Box::new(move |result| output.borrow_mut().push(result)),
     );
-    let token =
-        t.rt.events()
-            .iter()
-            .rev()
-            .find(|event| event.channel == "docs:close-check")
-            .and_then(|event| event.args.first())
-            .and_then(kit::as_str)
-            .unwrap()
-            .to_owned();
+    let token = last_close_check_token(&t);
     t.rt.destroy(extra.view);
     t.rt.drain();
     assert_eq!(answers.borrow().len(), 1);
@@ -1508,86 +1439,25 @@ fn a_decided_open_waits_for_boot_then_goes_out_as_docs_opened() {
 
 #[test]
 fn recovery_contract_is_discoverable_and_opens_the_requested_document() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest;
     let mut t = T::with_workers(json!({}), Some(Arc::new(BackgroundWorkers)));
     let path = t.file("recovery.docx", b"saved document");
-    let source = t.rt.view(22, Surface::Shell);
-    let source_generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(source.view, &source_generation)
-            .unwrap();
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: shell_contract::runtime::CancelToken::default(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
-        t.a.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let contract =
-        t.rt.provided()
-            .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-            .into_iter()
-            .find(|editor| editor.kind() == "docs")
-            .unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    contract.open_file_with_decision(
+    let view = t.a.view;
+    let (_issuer, created, target) = bind_docs_recovery(&mut t, view);
+    let (answer, done) = crate::testing::catch_value();
+    docs_recovery_contract(&t).open_file_with_decision(
         &ViewId(1),
         &RecoveryOpenFileRequest {
             file_path: path.clone(),
             decision: RecoveryOpenDecision::Original,
         },
         &target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while answer.borrow().is_none() {
-        t.rt.drain();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "captured recovery did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(answer.borrow().as_ref().unwrap().is_ok());
+    assert!(t.rt.wait_cell(&answer, "captured recovery").is_ok());
     std::fs::rename(&path, format!("{path}.before-replacement")).unwrap();
     std::fs::write(&path, b"replacement").unwrap();
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    target
-        .retain_native_registration(
-            synthetic
-                .capture_invocation_root(t.a.view, &created, &provenance)
-                .unwrap(),
-        )
-        .unwrap();
-    let receiver = synthetic
-        .capture_invocation_docs(t.a.view, &created, &provenance)
-        .unwrap();
+    let (_provenance, receiver) = retain_docs_receiver(&t, &target, t.a.view, &created);
     let pending = t.rt.invoke_native(
         "docs:consume-pending-open",
         t.a,
@@ -2356,13 +2226,15 @@ fn save_to_path_waits_for_renderer_and_real_file() {
     let bridge = Rc::new(Bridge::default());
     t.rt.provided().add::<dyn McpBridgeControl>(bridge.clone());
     let path = t.rt.dir.join("created.docx");
-    let result = Rc::new(RefCell::new(None));
-    let sink = result.clone();
-    t.editor().save_to_path(
-        ViewId(1),
-        path.clone(),
-        Box::new(move |answer| *sink.borrow_mut() = Some(answer)),
-    );
+    let ok_reply = |p: &Path| {
+        let mut reply = jscompat::JsObject::new();
+        reply.set("ok", JsonValue::Bool(true));
+        reply.set("path", JsonValue::String(p.to_string_lossy().into_owned()));
+        Ok(Some(JsonValue::Object(reply)))
+    };
+
+    let (result, done) = crate::testing::catch_value();
+    t.editor().save_to_path(ViewId(1), path.clone(), done);
     assert!(result.borrow().is_none());
     let request = bridge.request.borrow();
     let (id, command, payload) = request.as_ref().unwrap();
@@ -2374,49 +2246,21 @@ fn save_to_path_waits_for_renderer_and_real_file() {
     );
     drop(request);
     std::fs::write(&path, b"docx").unwrap();
-    let mut reply = jscompat::JsObject::new();
-    reply.set("ok", JsonValue::Bool(true));
-    reply.set(
-        "path",
-        JsonValue::String(path.to_string_lossy().into_owned()),
-    );
-    bridge.pending.borrow_mut().take().unwrap()(Ok(Some(JsonValue::Object(reply))));
+    bridge.pending.borrow_mut().take().unwrap()(ok_reply(&path));
     assert!(result.borrow().is_none());
     t.rt.drain();
     assert_eq!(*result.borrow(), Some(Ok(())));
 
     let missing = t.rt.dir.join("not-written.docx");
-    *result.borrow_mut() = None;
-    let sink = result.clone();
-    t.editor().save_to_path(
-        ViewId(1),
-        missing.clone(),
-        Box::new(move |answer| *sink.borrow_mut() = Some(answer)),
-    );
-    let mut reply = jscompat::JsObject::new();
-    reply.set("ok", JsonValue::Bool(true));
-    reply.set(
-        "path",
-        JsonValue::String(missing.to_string_lossy().into_owned()),
-    );
-    bridge.pending.borrow_mut().take().unwrap()(Ok(Some(JsonValue::Object(reply))));
+    let (result, done) = crate::testing::catch_value();
+    t.editor().save_to_path(ViewId(1), missing.clone(), done);
+    bridge.pending.borrow_mut().take().unwrap()(ok_reply(&missing));
     t.rt.drain();
     assert!(result.borrow().as_ref().unwrap().is_err());
 
-    *result.borrow_mut() = None;
-    let sink = result.clone();
-    t.editor().save_to_path(
-        ViewId(1),
-        path.clone(),
-        Box::new(move |answer| *sink.borrow_mut() = Some(answer)),
-    );
-    let mut reply = jscompat::JsObject::new();
-    reply.set("ok", JsonValue::Bool(true));
-    reply.set(
-        "path",
-        JsonValue::String(path.to_string_lossy().into_owned()),
-    );
-    bridge.pending.borrow_mut().take().unwrap()(Ok(Some(JsonValue::Object(reply))));
+    let (result, done) = crate::testing::catch_value();
+    t.editor().save_to_path(ViewId(1), path.clone(), done);
+    bridge.pending.borrow_mut().take().unwrap()(ok_reply(&path));
     t.rt.destroy(ViewId(1));
     t.rt.drain();
     assert!(result.borrow().as_ref().unwrap().is_err());
@@ -2426,21 +2270,12 @@ fn save_to_path_waits_for_renderer_and_real_file() {
 fn save_to_path_fails_without_bridge_or_for_a_closed_view() {
     let mut t = T::new(json!({}));
     let path = t.rt.dir.join("missing.docx");
-    let answer = Rc::new(std::cell::RefCell::new(None));
-    let sink = answer.clone();
-    t.editor().save_to_path(
-        ViewId(1),
-        path.clone(),
-        Box::new(move |result| *sink.borrow_mut() = Some(result)),
-    );
+    let (answer, done) = crate::testing::catch_value();
+    t.editor().save_to_path(ViewId(1), path.clone(), done);
     assert!(answer.borrow().as_ref().unwrap().is_err());
     t.rt.destroy(ViewId(1));
-    let sink = answer.clone();
-    t.editor().save_to_path(
-        ViewId(1),
-        path,
-        Box::new(move |result| *sink.borrow_mut() = Some(result)),
-    );
+    let (answer, done) = crate::testing::catch_value();
+    t.editor().save_to_path(ViewId(1), path, done);
     assert!(answer.borrow().as_ref().unwrap().is_err());
 }
 
@@ -2452,22 +2287,11 @@ fn owned_ai_creation_writes_real_markdown_before_opening() {
     );
     let source_path = t.file("source.docx", b"plain docx");
     let opened = t.rt.invoke("docs:open-path", t.a, vec![s(&source_path)]);
-    assert!(await_owned_reply(&mut t, &opened).is_ok());
+    assert!(t.rt.wait_pending(&opened).is_ok());
     let source = t.a;
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-    let native = effects.capture_owner(source.view, &generation).unwrap();
     let owner = t
         .editor()
-        .capture_document_owner(source.view, native)
+        .capture_document_owner(source.view, t.rt.capture_owner(source.view))
         .unwrap();
     let cancel = shell_contract::runtime::CancelToken::default();
     let pending = shell_contract::runtime::CancelToken::default();
@@ -2476,8 +2300,7 @@ fn owned_ai_creation_writes_real_markdown_before_opening() {
         .0
         .capture_create_admission(source.view, &owner, &owner, &cancel, &pending)
         .unwrap();
-    let answers = Arc::new(Mutex::new(None));
-    let completed = answers.clone();
+    let (answers, done) = crate::testing::catch_sync();
     t.editor().create_ai_document_owned(
         obj(&[
             ("type", s("md")),
@@ -2490,9 +2313,9 @@ fn owned_ai_creation_writes_real_markdown_before_opening() {
         cancel,
         pending,
         admission,
-        Box::new(move |result| *completed.lock().unwrap() = Some(result)),
+        done,
     );
-    let answer = await_ai_creation(&mut t, &answers).unwrap();
+    let answer = t.rt.wait_mutex(&answers, "owned creation").unwrap();
     assert_eq!(get(&answer, "ok"), &IpcValue::Bool(true));
     let path = kit::as_str(get(&answer, "path")).unwrap();
     assert_eq!(
@@ -2510,20 +2333,9 @@ fn owned_ai_creation_writes_real_markdown_before_opening() {
 fn revoked_ai_creator_cannot_write_or_open_a_new_document() {
     let (mut t, _) = background_document();
     let source = t.a;
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-    let native = effects.capture_owner(source.view, &generation).unwrap();
     let owner = t
         .editor()
-        .capture_document_owner(source.view, native)
+        .capture_document_owner(source.view, t.rt.capture_owner(source.view))
         .unwrap();
     let cancel = shell_contract::runtime::CancelToken::default();
     let pending = shell_contract::runtime::CancelToken::default();
@@ -2533,8 +2345,7 @@ fn revoked_ai_creator_cannot_write_or_open_a_new_document() {
         .capture_create_admission(source.view, &owner, &owner, &cancel, &pending)
         .unwrap();
     cancel.cancel();
-    let answers = Arc::new(Mutex::new(None));
-    let completed = answers.clone();
+    let (answers, done) = crate::testing::catch_sync();
     t.editor().create_ai_document_owned(
         obj(&[
             ("type", s("html")),
@@ -2547,9 +2358,9 @@ fn revoked_ai_creator_cannot_write_or_open_a_new_document() {
         cancel,
         pending,
         admission,
-        Box::new(move |result| *completed.lock().unwrap() = Some(result)),
+        done,
     );
-    assert!(await_ai_creation(&mut t, &answers).is_err());
+    assert!(t.rt.wait_mutex(&answers, "owned creation").is_err());
     assert!(
         !t.calls()
             .iter()
@@ -2557,37 +2368,8 @@ fn revoked_ai_creator_cannot_write_or_open_a_new_document() {
     );
 }
 
-fn await_ai_creation(
-    t: &mut T,
-    answer: &Arc<Mutex<Option<Result<IpcValue, String>>>>,
-) -> Result<IpcValue, String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        t.rt.drain();
-        if let Some(answer) = answer.lock().unwrap().take() {
-            return answer;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the owned creation did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 fn await_owned_reply(t: &mut T, pending: &crate::testing::Pending) -> shell_contract::ipc::Reply {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        t.rt.drain();
-        if let Some(reply) = pending.take() {
-            return reply;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the owned save did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    t.rt.wait_pending(pending)
 }
 
 fn background_document() -> (T, String) {
@@ -2612,28 +2394,11 @@ fn owned_save_request(
     Rc<RefCell<Option<Result<(), shell_contract::IpcError>>>>,
 ) {
     let source = t.rt.view(22, Surface::Shell);
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin = effects.capture_owner(source.view, &generation).unwrap();
+    let origin = t.rt.capture_owner(source.view);
     let cancel = shell_contract::runtime::CancelToken::default();
-    let answers = Rc::new(RefCell::new(None));
-    let completed = answers.clone();
-    t.editor().save_to_path_owned(
-        t.a.view,
-        target,
-        origin,
-        cancel.clone(),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
+    let (answers, done) = crate::testing::catch_value();
+    t.editor()
+        .save_to_path_owned(t.a.view, target, origin, cancel.clone(), done);
     t.rt.drain();
     let token =
         t.rt.events()
@@ -2735,14 +2500,7 @@ fn final_owned_save_commit_rechecks_the_current_write_grant() {
     use main_core::packages::electron_utils::atomic_write::owned::{self, Admission};
     let (mut t, path) = background_document();
     let view = t.a.view;
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let owner = effects.capture_owner(view, &generation).unwrap();
+    let owner = t.rt.capture_owner(view);
     let docs = t.editor().0.clone();
     let scope = super::owned_save::capture_close(
         &docs,
@@ -2774,18 +2532,8 @@ fn final_owned_save_commit_rechecks_the_current_write_grant() {
     });
     waiting.recv_timeout(Duration::from_secs(10)).unwrap();
     docs.doc_writable.remove(view);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let result = loop {
-        t.rt.drain();
-        if let Ok(result) = result.try_recv() {
-            break result;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "final grant rejection did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    };
+    let result =
+        t.rt.wait_until("final grant rejection", || result.try_recv().ok());
     worker.join().unwrap();
     assert!(
         result
@@ -2823,13 +2571,7 @@ fn revoked_actual_media_permit_rejects_a_late_owned_save() {
 }
 
 fn captured_docs_owner(t: &T) -> shell_contract::ipc::NativeRequestOwner {
-    let generation = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    t.rt.services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .capture_owner(t.a.view, &generation)
-        .unwrap()
+    t.rt.capture_owner(t.a.view)
 }
 
 fn disposal_admission(
@@ -2837,12 +2579,7 @@ fn disposal_admission(
     owner: shell_contract::ipc::NativeRequestOwner,
     cancel: shell_contract::runtime::CancelToken,
 ) -> super::editors::DisposalAdmission {
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
+    let effects = t.rt.effects();
     let browser = t
         .editor()
         .0
@@ -2865,18 +2602,7 @@ fn await_disposal(
     t: &mut T,
     answer: &Rc<RefCell<Option<super::editors::DocsDisposalOutcome>>>,
 ) -> super::editors::DocsDisposalOutcome {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        t.rt.drain();
-        if let Some(answer) = answer.borrow_mut().take() {
-            return answer;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "captured Docs disposal did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    t.rt.wait_cell(answer, "captured Docs disposal")
 }
 
 /// The shell's actor retirement of the view's current document, which a
@@ -2955,13 +2681,53 @@ fn captured_cleanup_retires_exact_actor_after_request_owner_is_lost() {
     ));
 }
 
+fn run_disposal(
+    t: &mut T,
+    actor: super::editors::DocsActorDisposal,
+    admission: super::editors::DisposalAdmission,
+) -> super::editors::DocsDisposalOutcome {
+    let (answer, done) = crate::testing::catch_value();
+    actor.run(admission, done);
+    await_disposal(t, &answer)
+}
+
+fn run_owned_rename(
+    t: &mut T,
+    old: &str,
+    new: &Path,
+    destination: &shell_contract::ipc::NativeRequestOwner,
+    participants: &[shell_contract::ipc::NativeRequestOwner],
+    extra: &[shell_contract::runtime::CancelToken],
+) -> Result<(), shell_contract::IpcError> {
+    t.rt.events();
+    let (answer, done) = crate::testing::catch_value();
+    t.editor().file_renamed_many_owned_extra(
+        t.a.view,
+        Path::new(old),
+        new,
+        destination,
+        destination,
+        participants,
+        &shell_contract::runtime::CancelToken::default(),
+        &shell_contract::runtime::CancelToken::default(),
+        extra,
+        done,
+    );
+    t.rt.drain();
+    answer.borrow_mut().take().unwrap()
+}
+
+fn has_renamed_event(t: &T) -> bool {
+    t.rt.events()
+        .iter()
+        .any(|event| event.channel == "docs:renamed")
+}
+
 #[test]
 fn terminal_browser_receipt_retires_only_captured_actor() {
     let (mut t, _) = background_document();
     let editor = t.editor();
-    let generation = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let (issuer, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, generation.clone());
+    let (_, generation, issuer, reservation, browser) = closure_for(&t);
     reservation
         .with_initial_owner(&browser, |_| {
             editor
@@ -2979,24 +2745,16 @@ fn terminal_browser_receipt_retires_only_captured_actor() {
     let actor = editor.capture_disposal(t.a.view, &owner).unwrap();
     let (foreign, _, _) =
         shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, generation);
-    let rejected = Rc::new(RefCell::new(None));
-    let reply = rejected.clone();
-    actor.run_closed(
-        foreign.closed(),
-        Box::new(move |result| *reply.borrow_mut() = Some(result)),
-    );
+    let (rejected, done) = crate::testing::catch_value();
+    actor.run_closed(foreign.closed(), done);
     let actor = match rejected.borrow_mut().take().unwrap() {
         super::editors::DocsDisposalOutcome::NotRetired { actor, .. } => *actor,
         _ => panic!("foreign browser retired the Docs actor"),
     };
     assert!(permit.is_active());
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
+    let (answer, done) = crate::testing::catch_value();
     owner.loss_token().unwrap().cancel();
-    actor.run_closed(
-        issuer.closed(),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
+    actor.run_closed(issuer.closed(), done);
     assert!(matches!(
         await_disposal(&mut t, &answer),
         super::editors::DocsDisposalOutcome::Retired { cleanup: Ok(()) }
@@ -3016,14 +2774,13 @@ fn captured_disposal_cannot_retire_a_document_opened_after_capture() {
     let current = t.editor().media_permit(t.a.view).unwrap();
     let invoked = Rc::new(std::cell::Cell::new(false));
     let attempt = invoked.clone();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
+    let (answer, done) = crate::testing::catch_value();
     disposal.run(
         Box::new(move |_| {
             attempt.set(true);
             Ok(())
         }),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
     assert!(matches!(
         answer.borrow().as_ref().unwrap(),
@@ -3060,8 +2817,7 @@ fn disposal_rechecks_the_exact_actor_inside_admission() {
         .unwrap()
         .owner
         .clone();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
+    let (answer, done) = crate::testing::catch_value();
     disposal.run(
         Box::new(move |effect| {
             *created.borrow_mut() = Some(replace.register_view(view)?);
@@ -3069,7 +2825,7 @@ fn disposal_rechecks_the_exact_actor_inside_admission() {
                 .reservation()
                 .with_owner(&browser, |transition| effect(transition))
         }),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
     assert!(matches!(
         answer.borrow().as_ref().unwrap(),
@@ -3088,25 +2844,16 @@ fn canceled_disposal_admission_does_not_retire_the_captured_actor() {
     let disposal = editor.capture_disposal(t.a.view, &owner).unwrap();
     let cancel = shell_contract::runtime::CancelToken::default();
     cancel.cancel();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    disposal.run(
-        disposal_admission(&t, owner.clone(), cancel),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
-    let actor = match await_disposal(&mut t, &answer) {
+    let admission = disposal_admission(&t, owner.clone(), cancel);
+    let actor = match run_disposal(&mut t, disposal, admission) {
         super::editors::DocsDisposalOutcome::NotRetired { actor, .. } => *actor,
         _ => panic!("canceled admission retired the actor"),
     };
     assert!(permit.is_active());
     assert!(!editor.torn_down(t.a.view));
-    let completed = answer.clone();
-    actor.run(
-        disposal_admission(&t, owner, shell_contract::runtime::CancelToken::default()),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
+    let admission = disposal_admission(&t, owner, shell_contract::runtime::CancelToken::default());
     assert!(matches!(
-        await_disposal(&mut t, &answer),
+        run_disposal(&mut t, actor, admission),
         super::editors::DocsDisposalOutcome::Retired { cleanup: Ok(()) }
     ));
 }
@@ -3117,14 +2864,10 @@ fn discarded_disposal_worker_reports_failure_after_actor_retirement() {
     let owner = captured_docs_owner(&t);
     let editor = t.editor();
     let actor = editor.capture_disposal(t.a.view, &owner).unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    actor.run(
-        disposal_admission(&t, owner, shell_contract::runtime::CancelToken::default()),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
+    let admission = disposal_admission(&t, owner, shell_contract::runtime::CancelToken::default());
+    let outcome = run_disposal(&mut t, actor, admission);
     assert!(editor.torn_down(t.a.view));
-    match await_disposal(&mut t, &answer) {
+    match outcome {
         super::editors::DocsDisposalOutcome::Retired {
             cleanup: Err(error),
         } => assert!(error.contains("discarded")),
@@ -3149,13 +2892,8 @@ fn disposal_reports_actual_recovery_errors_after_terminal_actor_retirement() {
     docs.book.borrow_mut().note_closed_saved(t.a.view);
     let owner = captured_docs_owner(&t);
     let disposal = editor.capture_disposal(t.a.view, &owner).unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    disposal.run(
-        disposal_admission(&t, owner, shell_contract::runtime::CancelToken::default()),
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
-    match await_disposal(&mut t, &answer) {
+    let admission = disposal_admission(&t, owner, shell_contract::runtime::CancelToken::default());
+    match run_disposal(&mut t, disposal, admission) {
         super::editors::DocsDisposalOutcome::Retired {
             cleanup: Err(error),
         } => assert!(error.contains("invalid recovery copy extension")),
@@ -3172,33 +2910,10 @@ fn owned_rename_retains_all_participants_at_the_actual_state_and_notification_ef
     t.open(&old);
     let destination = captured_docs_owner(&t);
     let extra = t.rt.view(22, Surface::Shell);
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let generation = t.rt.services.views.renderer_generation(extra.view).unwrap();
-    let participant = effects.capture_owner(extra.view, &generation).unwrap();
+    let participant = t.rt.capture_owner(extra.view);
     let new = t.rt.dir.join("renamed-owned.docx");
     std::fs::rename(&old, &new).unwrap();
-    t.rt.events();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    t.editor().file_renamed_many_owned_extra(
-        t.a.view,
-        Path::new(&old),
-        &new,
-        &destination,
-        &destination,
-        &[participant],
-        &shell_contract::runtime::CancelToken::default(),
-        &shell_contract::runtime::CancelToken::default(),
-        &[],
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
-    t.rt.drain();
-    assert!(answer.borrow().as_ref().unwrap().is_ok());
+    assert!(run_owned_rename(&mut t, &old, &new, &destination, &[participant], &[]).is_ok());
     assert_eq!(t.editor().document_path(t.a.view).as_ref(), Some(&new));
     assert!(t.rt.events().iter().any(|event| {
         event.channel == "docs:renamed"
@@ -3217,43 +2932,19 @@ fn revoked_extra_participant_blocks_owned_rename_state_and_notification() {
     t.open(&old);
     let destination = captured_docs_owner(&t);
     let extra = t.rt.view(22, Surface::Shell);
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let generation = t.rt.services.views.renderer_generation(extra.view).unwrap();
-    let participant = effects.capture_owner(extra.view, &generation).unwrap();
+    let generation = t.rt.generation(extra.view);
+    let participant =
+        t.rt.effects()
+            .capture_owner(extra.view, &generation)
+            .unwrap();
     generation.revoke();
     let new = t.rt.dir.join("must-not-be-acknowledged.docx");
-    t.rt.events();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    t.editor().file_renamed_many_owned_extra(
-        t.a.view,
-        Path::new(&old),
-        &new,
-        &destination,
-        &destination,
-        &[participant],
-        &shell_contract::runtime::CancelToken::default(),
-        &shell_contract::runtime::CancelToken::default(),
-        &[],
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
-    t.rt.drain();
-    assert!(answer.borrow().as_ref().unwrap().is_err());
+    assert!(run_owned_rename(&mut t, &old, &new, &destination, &[participant], &[]).is_err());
     assert_eq!(
         t.editor().document_path(t.a.view),
         Some(PathBuf::from(&old))
     );
-    assert!(
-        !t.rt
-            .events()
-            .iter()
-            .any(|event| event.channel == "docs:renamed")
-    );
+    assert!(!has_renamed_event(&t));
     assert_eq!(std::fs::read(old).unwrap(), b"document");
 }
 
@@ -3266,33 +2957,12 @@ fn cancelled_callback_blocks_owned_rename_state_and_notification() {
     let extra = shell_contract::runtime::CancelToken::default();
     extra.cancel();
     let new = t.rt.dir.join("must-not-rename.docx");
-    t.rt.events();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    t.editor().file_renamed_many_owned_extra(
-        t.a.view,
-        Path::new(&old),
-        &new,
-        &destination,
-        &destination,
-        &[],
-        &shell_contract::runtime::CancelToken::default(),
-        &shell_contract::runtime::CancelToken::default(),
-        &[extra],
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
-    );
-    t.rt.drain();
-    assert!(answer.borrow().as_ref().unwrap().is_err());
+    assert!(run_owned_rename(&mut t, &old, &new, &destination, &[], &[extra]).is_err());
     assert_eq!(
         t.editor().document_path(t.a.view),
         Some(PathBuf::from(&old))
     );
-    assert!(
-        !t.rt
-            .events()
-            .iter()
-            .any(|event| event.channel == "docs:renamed")
-    );
+    assert!(!has_renamed_event(&t));
 }
 
 #[test]
@@ -3326,8 +2996,7 @@ fn native_save_rename_rejects_cancelled_callback_without_changing_document() {
     extra.cancel();
     let new = t.rt.dir.join("native-rename-must-not-publish.docx");
     t.rt.events();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
+    let (answer, done) = crate::testing::catch_value();
     t.editor().file_renamed_existing_document(
         t.a.view,
         Path::new(&old),
@@ -3339,7 +3008,7 @@ fn native_save_rename_rejects_cancelled_callback_without_changing_document() {
         &shell_contract::runtime::CancelToken::default(),
         &shell_contract::runtime::CancelToken::default(),
         &[extra],
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
     t.rt.drain();
     assert!(answer.borrow().as_ref().unwrap().is_err());
@@ -3347,12 +3016,62 @@ fn native_save_rename_rejects_cancelled_callback_without_changing_document() {
         t.editor().document_path(t.a.view),
         Some(PathBuf::from(&old))
     );
-    assert!(
-        !t.rt
-            .events()
-            .iter()
-            .any(|event| event.channel == "docs:renamed")
-    );
+    assert!(!has_renamed_event(&t));
+}
+
+fn docs_recovery_contract(
+    t: &T,
+) -> Rc<
+    dyn main_core::packages::electron_utils::recovery_contract::RecoveryEditorContract<
+            ViewId,
+            shell_contract::ipc::RecoveryOpenTarget,
+        >,
+> {
+    t.rt.provided()
+        .all::<dyn main_core::packages::electron_utils::recovery_contract::RecoveryEditorContract<
+                ViewId,
+                shell_contract::ipc::RecoveryOpenTarget,
+            >>()
+        .into_iter()
+        .find(|editor| editor.kind() == "docs")
+        .unwrap()
+}
+
+fn bind_docs_recovery(
+    t: &mut T,
+    view: ViewId,
+) -> (
+    shell_contract::ipc::NativeClosureIssuer,
+    shell_contract::runtime::RendererGeneration,
+    shell_contract::ipc::RecoveryOpenTarget,
+) {
+    let source = t.rt.view(22, Surface::Shell);
+    let origin = t.rt.capture_owner(source.view);
+    t.rt.bind_recovery_target(origin, view)
+}
+
+fn retain_docs_receiver(
+    t: &T,
+    target: &shell_contract::ipc::RecoveryOpenTarget,
+    view: ViewId,
+    created: &shell_contract::runtime::RendererGeneration,
+) -> (
+    shell_contract::hosts::synthetic::SyntheticNativeOrigin,
+    shell_contract::ipc::NativeRequestOwner,
+) {
+    let synthetic = t.rt.synthetic();
+    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
+    target
+        .retain_native_registration(
+            synthetic
+                .capture_invocation_root(view, created, &provenance)
+                .unwrap(),
+        )
+        .unwrap();
+    let receiver = synthetic
+        .capture_invocation_docs(view, created, &provenance)
+        .unwrap();
+    (provenance, receiver)
 }
 
 #[test]
@@ -3361,57 +3080,23 @@ fn recovery_rename_rejects_revoked_captured_participant_without_changing_documen
     let old = t.file("recovery-rename.docx", b"document");
     t.open(&old);
     let extra = t.rt.view(22, Surface::Shell);
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let extra_generation = t.rt.services.views.renderer_generation(extra.view).unwrap();
-    let participant = effects
-        .capture_owner(extra.view, &extra_generation)
-        .unwrap();
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let source = captured_docs_owner(&t);
+    let extra_generation = t.rt.generation(extra.view);
+    let participant =
+        t.rt.effects()
+            .capture_owner(extra.view, &extra_generation)
+            .unwrap();
     let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: source.clone(),
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        t.a.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let receipt = effects
-        .commit_recovery_seed(&target, &mut || Ok(()))
-        .unwrap();
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    let root = synthetic
-        .capture_invocation_root(t.a.view, &created, &provenance)
-        .unwrap();
-    target.retain_native_registration(root).unwrap();
-    let receiver = synthetic
-        .capture_invocation_docs(t.a.view, &created, &provenance)
-        .unwrap();
+    let (_issuer, created, target) = t.rt.bind_recovery_target(captured_docs_owner(&t), t.a.view);
+    let receipt =
+        t.rt.effects()
+            .commit_recovery_seed(&target, &mut || Ok(()))
+            .unwrap();
+    let (_provenance, receiver) = retain_docs_receiver(&t, &target, t.a.view, &created);
     let destination = receiver.clone();
     extra_generation.revoke();
     let new = t.rt.dir.join("recovery-rename-next.docx");
     t.rt.events();
-    let result = Rc::new(RefCell::new(None));
-    let output = result.clone();
+    let (result, output) = crate::testing::catch_value();
     t.editor().file_renamed_recovery(
         t.a.view,
         Path::new(&old),
@@ -3422,7 +3107,7 @@ fn recovery_rename_rejects_revoked_captured_participant_without_changing_documen
         &[participant],
         &cancel,
         &cancel,
-        Box::new(move |value| *output.borrow_mut() = Some(value)),
+        output,
     );
     assert!(result.borrow().as_ref().unwrap().is_err());
     assert_eq!(
@@ -3442,55 +3127,17 @@ fn recovery_rename_updates_the_captured_document_and_notifies_it() {
     let mut t = T::new(json!({}));
     let old = t.file("recovery-rename-ok.docx", b"document");
     t.open(&old);
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let source = captured_docs_owner(&t);
     let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source,
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        t.a.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let receipt = effects
-        .commit_recovery_seed(&target, &mut || Ok(()))
-        .unwrap();
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    target
-        .retain_native_registration(
-            synthetic
-                .capture_invocation_root(t.a.view, &created, &provenance)
-                .unwrap(),
-        )
-        .unwrap();
-    let receiver = synthetic
-        .capture_invocation_docs(t.a.view, &created, &provenance)
-        .unwrap();
+    let (_issuer, created, target) = t.rt.bind_recovery_target(captured_docs_owner(&t), t.a.view);
+    let receipt =
+        t.rt.effects()
+            .commit_recovery_seed(&target, &mut || Ok(()))
+            .unwrap();
+    let (_provenance, receiver) = retain_docs_receiver(&t, &target, t.a.view, &created);
     let new = t.rt.dir.join("recovery-renamed.docx");
     std::fs::rename(&old, &new).unwrap();
     t.rt.events();
-    let result = Rc::new(RefCell::new(None));
-    let output = result.clone();
+    let (result, output) = crate::testing::catch_value();
     t.editor().file_renamed_recovery(
         t.a.view,
         Path::new(&old),
@@ -3501,7 +3148,7 @@ fn recovery_rename_updates_the_captured_document_and_notifies_it() {
         &[],
         &cancel,
         &cancel,
-        Box::new(move |value| *output.borrow_mut() = Some(value)),
+        output,
     );
     assert!(result.borrow().as_ref().unwrap().is_ok());
     assert_eq!(t.editor().document_path(t.a.view).as_ref(), Some(&new));
@@ -3555,28 +3202,38 @@ fn headless_abort_drains_the_existing_target_input_and_timer_once() {
     assert!(!Path::new(&out).exists());
 }
 
-#[test]
-fn canceled_native_headless_reservation_cannot_seed_or_authorize_an_export() {
+fn reserve_headless_docs(
+    t: &T,
+    input: &str,
+    output: PathBuf,
+    cancel: shell_contract::runtime::CancelToken,
+) -> shell_contract::ipc::NativeInvocationTarget {
     use shell_contract::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
-    let mut t = T::new(json!({ "is_headless": true }));
-    let path = t.file("native-headless-input.docx", b"document");
-    let out = t.rt.dir.join("native-headless-output.pdf");
-    let cancel = shell_contract::runtime::CancelToken::default();
     let issuer = NativeInvocationIssuer::new(shell_contract::runtime::CancelToken::default());
     let operation = issuer.issue(
         NativeInvocationSelection::HeadlessExport {
             surface: Surface::Docs,
-            input: path.clone().into(),
-            output: out.clone(),
+            input: input.into(),
+            output,
             format: "pdf".into(),
             page: None,
             ops: None,
             batch: None,
         },
-        cancel.clone(),
+        cancel,
     );
-    let generation = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let target = operation.reserve_target(t.a.view, generation).unwrap();
+    operation
+        .reserve_target(t.a.view, t.rt.generation(t.a.view))
+        .unwrap()
+}
+
+#[test]
+fn canceled_native_headless_reservation_cannot_seed_or_authorize_an_export() {
+    let mut t = T::new(json!({ "is_headless": true }));
+    let path = t.file("native-headless-input.docx", b"document");
+    let out = t.rt.dir.join("native-headless-output.pdf");
+    let cancel = shell_contract::runtime::CancelToken::default();
+    let target = reserve_headless_docs(&t, &path, out.clone(), cancel.clone());
     cancel.cancel();
     let results = Rc::new(RefCell::new(Vec::new()));
     let completed = results.clone();
@@ -3605,26 +3262,16 @@ fn canceled_native_headless_reservation_cannot_seed_or_authorize_an_export() {
 
 #[test]
 fn native_headless_reservation_cannot_authorize_another_output() {
-    use shell_contract::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
     let mut t = T::new(json!({ "is_headless": true }));
     let path = t.file("selected-headless.docx", b"document");
     let selected = t.rt.dir.join("selected.pdf");
     let other = t.rt.dir.join("other.pdf");
-    let issuer = NativeInvocationIssuer::new(shell_contract::runtime::CancelToken::default());
-    let operation = issuer.issue(
-        NativeInvocationSelection::HeadlessExport {
-            surface: Surface::Docs,
-            input: path.clone().into(),
-            output: selected,
-            format: "pdf".into(),
-            page: None,
-            ops: None,
-            batch: None,
-        },
+    let target = reserve_headless_docs(
+        &t,
+        &path,
+        selected,
         shell_contract::runtime::CancelToken::default(),
     );
-    let generation = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let target = operation.reserve_target(t.a.view, generation).unwrap();
     let results = Rc::new(RefCell::new(Vec::new()));
     let completed = results.clone();
     t.editor().begin_headless_export_native(
@@ -3650,9 +3297,7 @@ fn native_headless_reservation_cannot_authorize_another_output() {
 
 #[test]
 fn captured_recovery_waits_for_real_copy_preparation_before_navigation() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenUntitledRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenUntitledRequest;
     use main_core::packages::electron_utils::recovery_store::RecoveryIdentity;
     let mut t = T::with_workers(json!({}), Some(Arc::new(BackgroundWorkers)));
     let metadata = obj(&[("title", s("Recovered notes")), ("format", s("docx"))]);
@@ -3669,51 +3314,9 @@ fn captured_recovery_waits_for_real_copy_preparation_before_navigation() {
     t.editor().teardown(t.a.view, true);
     let restored_view = t.rt.view(2, Surface::Docs);
     t.editor().register_view(restored_view.view).unwrap();
-    let source = t.rt.view(22, Surface::Shell);
-    let source_generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(source.view, &source_generation)
-            .unwrap();
-    let created =
-        t.rt.services
-            .views
-            .renderer_generation(restored_view.view)
-            .unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-            restored_view.view,
-            created.clone(),
-        );
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: shell_contract::runtime::CancelToken::default(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
-        restored_view.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let editor =
-        t.rt.provided()
-            .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-            .into_iter()
-            .find(|editor| editor.kind() == "docs")
-            .unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    editor.open_untitled_copy(
+    let (_issuer, created, target) = bind_docs_recovery(&mut t, restored_view.view);
+    let (answer, done) = crate::testing::catch_value();
+    docs_recovery_contract(&t).open_untitled_copy(
         &restored_view.view,
         &RecoveryOpenUntitledRequest {
             copy: RecoveryIdentity::Untitled(identity.clone()),
@@ -3721,32 +3324,10 @@ fn captured_recovery_waits_for_real_copy_preparation_before_navigation() {
             save_as_default_path: None,
         },
         &target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while answer.borrow().is_none() {
-        t.rt.drain();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "captured recovery did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(answer.borrow().as_ref().unwrap().is_ok());
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    let root = synthetic
-        .capture_invocation_root(restored_view.view, &created, &provenance)
-        .unwrap();
-    target.retain_native_registration(root).unwrap();
-    let receiver = synthetic
-        .capture_invocation_docs(restored_view.view, &created, &provenance)
-        .unwrap();
+    assert!(t.rt.wait_cell(&answer, "captured recovery").is_ok());
+    let (provenance, receiver) = retain_docs_receiver(&t, &target, restored_view.view, &created);
     let restored = t.rt.invoke_native(
         "docs:consume-copy",
         restored_view,
@@ -3763,17 +3344,17 @@ fn captured_recovery_waits_for_real_copy_preparation_before_navigation() {
     let receipt = target.committed_seed().unwrap();
     assert!(receipt.settlement().is_none());
     let token = get(&restored, "recoveryReceipt").clone();
-    let receiver = synthetic
-        .capture_invocation_docs(restored_view.view, &created, &provenance)
-        .unwrap();
-    let ack = t.rt.invoke_native(
+    let receiver =
+        t.rt.synthetic()
+            .capture_invocation_docs(restored_view.view, &created, &provenance)
+            .unwrap();
+    let ack = t.rt.invoke_native_now(
         "docs:recovery-initialized",
         restored_view,
         vec![token, IpcValue::Bool(true)],
         receiver.context,
-        shell_contract::runtime::CancelToken::default(),
     );
-    assert!(ack.take().unwrap().is_ok());
+    assert!(ack.is_ok());
     assert!(receipt.settlement().unwrap().is_ok());
     assert_eq!(
         t.editor().recovery_identity(restored_view.view),
@@ -3783,69 +3364,30 @@ fn captured_recovery_waits_for_real_copy_preparation_before_navigation() {
 
 #[test]
 fn canceled_captured_recovery_does_not_seed_the_target() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest;
     let mut t = T::with_workers(json!({}), Some(Arc::new(BackgroundWorkers)));
     let path = t.file("canceled-recovery.docx", b"unchanged");
     let source = t.rt.view(22, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(source.view, &generation)
-            .unwrap();
+    let origin = t.rt.capture_owner(source.view);
     let cancel = shell_contract::runtime::CancelToken::default();
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
+    let (_issuer, _created, target) = t.rt.bind_recovery_target_with(
+        origin,
         t.a.view,
-        created,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let contract =
-        t.rt.provided()
-            .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-            .into_iter()
-            .find(|editor| editor.kind() == "docs")
-            .unwrap();
+        cancel.clone(),
+        shell_contract::runtime::CancelToken::default(),
+    );
     cancel.cancel();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    contract.open_file_with_decision(
+    let (answer, done) = crate::testing::catch_value();
+    docs_recovery_contract(&t).open_file_with_decision(
         &t.a.view,
         &RecoveryOpenFileRequest {
             file_path: path.clone(),
             decision: RecoveryOpenDecision::Original,
         },
         &target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while answer.borrow().is_none() {
-        t.rt.drain();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "canceled recovery did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(answer.borrow().as_ref().unwrap().is_err());
+    assert!(t.rt.wait_cell(&answer, "canceled recovery").is_err());
     let pending = t.rt.invoke("docs:consume-pending-open", t.a, vec![]);
     assert_eq!(await_owned_reply(&mut t, &pending).unwrap(), IpcValue::Null);
     assert_eq!(std::fs::read(path).unwrap(), b"unchanged");
@@ -3853,49 +3395,14 @@ fn canceled_captured_recovery_does_not_seed_the_target() {
 
 #[test]
 fn discarded_recovery_worker_settles_the_core_callback_once() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest;
     let mut t = T::with_workers(json!({}), Some(Arc::new(DiscardWorkers)));
     let path = t.file("discarded-recovery.docx", b"unchanged");
-    let source = t.rt.view(22, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let origin =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(source.view, &generation)
-            .unwrap();
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: shell_contract::runtime::CancelToken::default(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
-        t.a.view,
-        created,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let contract =
-        t.rt.provided()
-            .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-            .into_iter()
-            .find(|editor| editor.kind() == "docs")
-            .unwrap();
+    let view = t.a.view;
+    let (_issuer, _created, target) = bind_docs_recovery(&mut t, view);
     let results = Rc::new(RefCell::new(Vec::new()));
     let completed = results.clone();
-    contract.open_file_with_decision(
+    docs_recovery_contract(&t).open_file_with_decision(
         &t.a.view,
         &RecoveryOpenFileRequest {
             file_path: path.clone(),
@@ -3920,91 +3427,29 @@ struct BlankRecovery {
 }
 
 fn blank_recovery(t: &mut T) -> BlankRecovery {
-    let source = t.rt.view(22, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let origin = effects.capture_owner(source.view, &generation).unwrap();
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: shell_contract::runtime::CancelToken::default(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
-        t.a.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let result = Rc::new(RefCell::new(None));
-    let completed = result.clone();
-    t.editor().queue_blank_recovery(
-        t.a.view,
-        &target,
-        "Original tab title".into(),
-        Box::new(move |value| *completed.borrow_mut() = Some(value)),
-    );
+    let (_issuer, created, target) = bind_docs_recovery(t, t.a.view);
+    let (result, done) = crate::testing::catch_value();
+    t.editor()
+        .queue_blank_recovery(t.a.view, &target, "Original tab title".into(), done);
     assert!(result.borrow().as_ref().unwrap().is_ok());
     let receipt = target.committed_seed().unwrap();
     assert!(receipt.settlement().is_none());
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    target
-        .retain_native_registration(
-            synthetic
-                .capture_invocation_root(t.a.view, &created, &provenance)
-                .unwrap(),
-        )
-        .unwrap();
+    let (provenance, _) = retain_docs_receiver(t, &target, t.a.view, &created);
     let wrong = shell_contract::ipc::NativeContext::with_renderer(
         (),
         shell_contract::runtime::RendererGeneration::new(),
     );
     let refused =
-        t.rt.invoke_native(
-            "docs:consume-new-blank",
-            t.a,
-            vec![],
-            wrong,
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .take()
-        .unwrap();
+        t.rt.invoke_native_now("docs:consume-new-blank", t.a, vec![], wrong);
     assert!(refused.is_err());
     assert!(receipt.settlement().is_none());
-    let context = synthetic
-        .capture_invocation_docs(t.a.view, &created, &provenance)
-        .unwrap()
-        .context;
+    let context =
+        t.rt.synthetic()
+            .capture_invocation_docs(t.a.view, &created, &provenance)
+            .unwrap()
+            .context;
     let blank =
-        t.rt.invoke_native(
-            "docs:consume-new-blank",
-            t.a,
-            vec![],
-            context.clone(),
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+        t.rt.invoke_native_ok("docs:consume-new-blank", t.a, vec![], context.clone());
     assert!(receipt.settlement().is_none());
     let token = get(&blank, "recoveryReceipt").clone();
     BlankRecovery {
@@ -4021,29 +3466,14 @@ fn acknowledge_recovery(
     args: Vec<IpcValue>,
     context: shell_contract::ipc::NativeContext,
 ) -> shell_contract::ipc::Reply {
-    t.rt.invoke_native(
-        "docs:recovery-initialized",
-        t.a,
-        args,
-        context,
-        shell_contract::runtime::CancelToken::default(),
-    )
-    .take()
-    .unwrap()
+    t.rt.invoke_native_now("docs:recovery-initialized", t.a, args, context)
 }
 
 #[test]
 fn native_evidence_docs_recovery_initialized_failed_ack_settles_failure_once() {
     let mut t = T::new(json!({}));
     let seed = blank_recovery(&mut t);
-    let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let notified = drained.clone();
-    seed.target
-        .drain_work(
-            t.rt.services.core.clone(),
-            Box::new(move || notified.store(true, std::sync::atomic::Ordering::SeqCst)),
-        )
-        .unwrap();
+    let drained = t.rt.drain_work_flag(&seed.target);
     t.rt.drain();
     assert!(!drained.load(std::sync::atomic::Ordering::SeqCst));
     let failed = acknowledge_recovery(
@@ -4114,30 +3544,14 @@ fn native_evidence_docs_recovery_initialized_settles_only_the_exact_authenticate
     .unwrap_err();
     assert!(seed.receipt.settlement().is_none());
     let pdf_view = t.rt.view(2, Surface::Pdf);
-    let mut table = shell_core::table::Table::default();
-    let provided = shell_contract::ipc::Registry::provided(&table);
-    for entry in super::entries(&t.rt.services, &provided).unwrap() {
-        shell_contract::ipc::Registry::register(
-            &mut table,
-            shell_contract::Batch::D2,
-            entry.channel,
-            entry.kind,
-            entry.handler,
-        )
-        .unwrap();
-    }
-    let dispatcher = shell_core::dispatch::Dispatcher::new(table);
-    let (send, receive) = std::sync::mpsc::channel();
-    dispatcher.dispatch(
+    let dispatcher = t.rt.core_dispatcher(super::entries);
+    let unauthorized = Rt::dispatch_core_invoke(
+        &dispatcher,
         pdf_view,
-        shell_contract::ipc::ChannelKind::Invoke,
-        Some(shell_contract::RequestId(1)),
-        None,
         "docs:recovery-initialized",
         vec![seed.token.clone(), IpcValue::Bool(true)],
-        Box::new(move |result| send.send(result).unwrap()),
-    );
-    let unauthorized = receive.try_recv().unwrap().unwrap_err();
+    )
+    .unwrap_err();
     assert!(unauthorized.message.contains("not open to Pdf"));
     assert!(seed.receipt.settlement().is_none());
     let acknowledged = acknowledge_recovery(
@@ -4185,46 +3599,26 @@ fn native_evidence_docs_recovery_initialized_settles_only_the_exact_authenticate
 
 #[test]
 fn blank_recovery_rejects_a_different_native_selection() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, RecoveryOpenContext, RecoveryOpenTarget,
-    };
+    use shell_contract::ipc::NativeInvocationSelection;
     let t = T::new(json!({}));
-    let issuer = NativeInvocationIssuer::new(shell_contract::runtime::CancelToken::default());
-    let operation = issuer.issue(
+    let (_issuer, _created, target) = t.rt.bind_startup_selection(
+        t.a.view,
         NativeInvocationSelection::RecoveryBlank {
             surface: Surface::Docs,
             title: "Selected".into(),
         },
-        shell_contract::runtime::CancelToken::default(),
+        false,
     );
-    let created = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(t.a.view, created.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
-        t.a.view,
-        created,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let result = Rc::new(RefCell::new(None));
-    let completed = result.clone();
-    t.editor().queue_blank_recovery(
-        t.a.view,
-        &target,
-        "Other".into(),
-        Box::new(move |value| *completed.borrow_mut() = Some(value)),
-    );
+    let (result, done) = crate::testing::catch_value();
+    t.editor()
+        .queue_blank_recovery(t.a.view, &target, "Other".into(), done);
     assert!(result.borrow().as_ref().unwrap().is_err());
     assert!(target.committed_seed().is_none());
 }
 
 #[test]
 fn recovery_file_uses_the_copy_pinned_before_navigation() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest;
     use main_core::packages::electron_utils::recovery_store::recovery_copy_path;
     let mut t = T::with_workers(json!({}), Some(Arc::new(BackgroundWorkers)));
     let path = t.file("pinned-recovery.docx", b"original");
@@ -4246,86 +3640,20 @@ fn recovery_file_uses_the_copy_pinned_before_navigation() {
     .unwrap();
     let restored = t.rt.view(2, Surface::Docs);
     t.editor().register_view(restored.view).unwrap();
-    let source = t.rt.view(22, Surface::Shell);
-    let source_generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let origin = effects
-        .capture_owner(source.view, &source_generation)
-        .unwrap();
-    let created =
-        t.rt.services
-            .views
-            .renderer_generation(restored.view)
-            .unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(restored.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: shell_contract::runtime::CancelToken::default(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
-        restored.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let contract =
-        t.rt.provided()
-            .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-            .into_iter()
-            .find(|editor| editor.kind() == "docs")
-            .unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    contract.open_file_with_decision(
+    let (_issuer, created, target) = bind_docs_recovery(&mut t, restored.view);
+    let (answer, done) = crate::testing::catch_value();
+    docs_recovery_contract(&t).open_file_with_decision(
         &restored.view,
         &RecoveryOpenFileRequest {
             file_path: path,
             decision: RecoveryOpenDecision::Restore,
         },
         &target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while answer.borrow().is_none() {
-        t.rt.drain();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "captured recovery did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(answer.borrow().as_ref().unwrap().is_ok());
+    assert!(t.rt.wait_cell(&answer, "captured recovery").is_ok());
     std::fs::write(copy, b"replacement draft").unwrap();
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    target
-        .retain_native_registration(
-            synthetic
-                .capture_invocation_root(restored.view, &created, &provenance)
-                .unwrap(),
-        )
-        .unwrap();
-    let receiver = synthetic
-        .capture_invocation_docs(restored.view, &created, &provenance)
-        .unwrap();
+    let (_provenance, receiver) = retain_docs_receiver(&t, &target, restored.view, &created);
     let pending = t.rt.invoke_native(
         "docs:consume-pending-open",
         restored,
@@ -4398,13 +3726,8 @@ fn synthetic_media_transition_rejects_cancellation_and_retains_the_exact_success
         prior: None,
         candidate,
     };
-    let generation = t.rt.services.views.renderer_generation(t.a.view).unwrap();
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
+    let generation = t.rt.generation(t.a.view);
+    let synthetic = t.rt.synthetic();
     let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
     let owner = synthetic
         .capture_invocation_docs(t.a.view, &generation, &provenance)
@@ -4420,12 +3743,7 @@ fn synthetic_media_transition_rejects_cancellation_and_retains_the_exact_success
         .unwrap()
         .owner
         .clone();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
+    let effects = t.rt.effects();
     let canceled = shell_contract::runtime::CancelToken::default();
     canceled.cancel();
     assert!(
@@ -4551,12 +3869,10 @@ fn synthetic_media_transition_rejects_cancellation_and_retains_the_exact_success
 
 #[test]
 fn canceled_recovery_drain_waits_for_copy_worker_and_core_continuation() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenUntitledRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenUntitledRequest;
     use main_core::packages::electron_utils::recovery_store::RecoveryIdentity;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let workers = Arc::new(HeldWorkers::default());
+    use std::sync::atomic::Ordering;
+    let workers = Arc::new(HeldWorkers::background());
     let mut t = T::with_workers(json!({}), Some(workers.clone()));
     let metadata = obj(&[("title", s("Recovery")), ("format", s("docx"))]);
     let write = t.rt.invoke(
@@ -4569,48 +3885,9 @@ fn canceled_recovery_drain_waits_for_copy_worker_and_core_continuation() {
     t.editor().teardown(t.a.view, true);
     let restored = t.rt.view(2, Surface::Docs);
     t.editor().register_view(restored.view).unwrap();
-    let source = t.rt.view(22, Surface::Shell);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(source.view)
-            .unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
-    let origin = effects.capture_owner(source.view, &generation).unwrap();
-    let created =
-        t.rt.services
-            .views
-            .renderer_generation(restored.view)
-            .unwrap();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(restored.view, created.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: origin,
-            participants: Vec::new(),
-            cancel: shell_contract::runtime::CancelToken::default(),
-            pending: shell_contract::runtime::CancelToken::default(),
-        },
-        restored.view,
-        created.clone(),
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    let contract =
-        t.rt.provided()
-            .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-            .into_iter()
-            .find(|editor| editor.kind() == "docs")
-            .unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let completed = answer.clone();
-    contract.open_untitled_copy(
+    let (_issuer, created, target) = bind_docs_recovery(&mut t, restored.view);
+    let (answer, done) = crate::testing::catch_value();
+    docs_recovery_contract(&t).open_untitled_copy(
         &restored.view,
         &RecoveryOpenUntitledRequest {
             copy: RecoveryIdentity::Untitled(identity),
@@ -4618,36 +3895,11 @@ fn canceled_recovery_drain_waits_for_copy_worker_and_core_continuation() {
             save_as_default_path: None,
         },
         &target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        done,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while answer.borrow().is_none() {
-        t.rt.drain();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "recovery preparation did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(answer.borrow().as_ref().unwrap().is_ok());
-    let synthetic =
-        t.rt.services
-            .hosts
-            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
-    let provenance = shell_contract::hosts::synthetic::SyntheticNativeOrigin::new();
-    target
-        .retain_native_registration(
-            synthetic
-                .capture_invocation_root(restored.view, &created, &provenance)
-                .unwrap(),
-        )
-        .unwrap();
-    let receiver = synthetic
-        .capture_invocation_docs(restored.view, &created, &provenance)
-        .unwrap();
-    workers.hold.store(true, Ordering::SeqCst);
+    assert!(t.rt.wait_cell(&answer, "recovery preparation").is_ok());
+    let (_provenance, receiver) = retain_docs_receiver(&t, &target, restored.view, &created);
+    workers.hold();
     let _reply = t.rt.invoke_native(
         "docs:consume-copy",
         restored,
@@ -4656,20 +3908,11 @@ fn canceled_recovery_drain_waits_for_copy_worker_and_core_continuation() {
         shell_contract::runtime::CancelToken::default(),
     );
     created.revoke();
-    let drained = Arc::new(AtomicBool::new(false));
-    let notified = drained.clone();
-    target
-        .drain_work(
-            t.rt.services.core.clone(),
-            Box::new(move || notified.store(true, Ordering::SeqCst)),
-        )
-        .unwrap();
+    let drained = t.rt.drain_work_flag(&target);
     t.rt.drain();
     assert!(!drained.load(Ordering::SeqCst));
     let job = workers
-        .jobs
-        .lock()
-        .unwrap()
+        .take_held()
         .pop()
         .expect("copy worker was not queued");
     job();
@@ -4691,24 +3934,11 @@ fn saved_disposal_rejects_other_browser_and_settles_after_commit() {
     let mut t = T::new(json!({}));
     let parent = std::fs::File::open(&t.rt.dir).unwrap();
     let path = t.rt.dir.join("saved.docx");
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .clone();
+    let effects = t.rt.effects();
     let source_view = t.a.view;
-    let source_generation =
-        t.rt.services
-            .views
-            .renderer_generation(source_view)
-            .unwrap();
-    let source = effects
-        .capture_owner(source_view, &source_generation)
-        .unwrap();
     let source = t
         .editor()
-        .capture_document_owner(source_view, source)
+        .capture_document_owner(source_view, t.rt.capture_owner(source_view))
         .unwrap();
     let issuer = NativeInvocationIssuer::new(CancelToken::default());
     let binding = issuer
@@ -4851,80 +4081,141 @@ fn saved_disposal_rejects_other_browser_and_settles_after_commit() {
     assert!(finished.borrow().as_ref().unwrap().is_err());
 }
 
+struct CountingAck {
+    count: std::sync::atomic::AtomicUsize,
+    fail_first: bool,
+}
+impl CountingAck {
+    fn new(fail_first: bool) -> Arc<Self> {
+        Arc::new(Self {
+            count: std::sync::atomic::AtomicUsize::new(0),
+            fail_first,
+        })
+    }
+    fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl shell_contract::hosts::GeneratedTerminalAck for CountingAck {
+    fn complete(&self) -> Result<(), String> {
+        let prev = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_first && prev == 0 {
+            Err("ack unavailable".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn restore(&self, _: Result<shell_contract::hosts::GeneratedPathOutcome, String>) {
+        panic!("unacknowledged test delivery was dropped");
+    }
+}
+
+struct StubGeneratedTask {
+    observer: Mutex<
+        Option<(
+            shell_contract::hosts::GeneratedPathObserver,
+            shell_contract::hosts::GeneratedPathWake,
+        )>,
+    >,
+    immediate: Mutex<Option<shell_contract::hosts::GeneratedTerminalDelivery>>,
+    cancelling: std::sync::atomic::AtomicBool,
+    assert_observed_on_start: bool,
+}
+impl StubGeneratedTask {
+    fn deferred() -> Arc<Self> {
+        Arc::new(Self {
+            observer: Mutex::new(None),
+            immediate: Mutex::new(None),
+            cancelling: std::sync::atomic::AtomicBool::new(false),
+            assert_observed_on_start: true,
+        })
+    }
+    fn immediate(delivery: shell_contract::hosts::GeneratedTerminalDelivery) -> Arc<Self> {
+        Arc::new(Self {
+            observer: Mutex::new(None),
+            immediate: Mutex::new(Some(delivery)),
+            cancelling: std::sync::atomic::AtomicBool::new(false),
+            assert_observed_on_start: false,
+        })
+    }
+}
+impl shell_contract::hosts::GeneratedPathPending for StubGeneratedTask {
+    fn observe(
+        &self,
+        observer: shell_contract::hosts::GeneratedPathObserver,
+        wake: shell_contract::hosts::GeneratedPathWake,
+    ) -> Result<(), shell_contract::hosts::GeneratedObserveFailure> {
+        if let Some(delivery) = self.immediate.lock().unwrap().take() {
+            observer(delivery);
+            return Ok(());
+        }
+        let mut slot = self.observer.lock().unwrap();
+        if slot.is_some() {
+            return Err(shell_contract::hosts::GeneratedObserveFailure {
+                error: "already observing".into(),
+                observer,
+                wake,
+            });
+        }
+        *slot = Some((observer, wake));
+        Ok(())
+    }
+    fn wake_observer(&self) -> Result<(), String> {
+        if let Some((_, wake)) = self.observer.lock().unwrap().as_ref() {
+            wake();
+        }
+        Ok(())
+    }
+    fn take_redelivery(
+        &self,
+    ) -> Result<Option<shell_contract::hosts::GeneratedTerminalDelivery>, String> {
+        Ok(None)
+    }
+    fn retry(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        done(Ok(()));
+    }
+    fn is_cancelling(&self) -> bool {
+        self.cancelling.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn cancel_and_drain(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        self.cancelling
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        done(Ok(()));
+    }
+}
+struct StubGeneratedPrepared(Arc<StubGeneratedTask>);
+impl shell_contract::hosts::PreparedGeneratedPath for StubGeneratedPrepared {
+    fn task(&self) -> Arc<dyn shell_contract::hosts::GeneratedPathPending> {
+        self.0.clone()
+    }
+    fn start(self: Box<Self>) -> Result<(), shell_contract::hosts::GeneratedStartFailure> {
+        if self.0.assert_observed_on_start {
+            assert!(self.0.observer.lock().unwrap().is_some());
+        }
+        Ok(())
+    }
+}
+
+fn deliver_ticket<A: crate::generated_mailbox::Actor>(
+    ticket: crate::generated_mailbox::Ticket,
+    docs: &Rc<A>,
+    delivery: shell_contract::hosts::GeneratedTerminalDelivery,
+) {
+    ticket.attach(
+        docs,
+        Box::new(StubGeneratedPrepared(StubGeneratedTask::immediate(
+            delivery,
+        ))),
+    );
+}
+
 #[test]
 fn generated_cleanup_ack_waits_for_original_completion() {
-    use shell_contract::hosts::{
-        GeneratedObserveFailure, GeneratedPathObserver, GeneratedPathOutcome, GeneratedPathPending,
-        GeneratedPathWake, GeneratedStartFailure, GeneratedTerminalAck, GeneratedTerminalDelivery,
-        PreparedGeneratedPath,
-    };
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    struct Ack(Arc<AtomicUsize>);
-    impl GeneratedTerminalAck for Ack {
-        fn complete(&self) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-        fn restore(&self, _: Result<GeneratedPathOutcome, String>) {
-            panic!("unacknowledged test delivery was dropped");
-        }
-    }
-    #[derive(Default)]
-    struct Pending(
-        Mutex<Option<(GeneratedPathObserver, GeneratedPathWake)>>,
-        AtomicBool,
-    );
-    impl GeneratedPathPending for Pending {
-        fn observe(
-            &self,
-            observer: GeneratedPathObserver,
-            wake: GeneratedPathWake,
-        ) -> Result<(), GeneratedObserveFailure> {
-            let mut slot = self.0.lock().unwrap();
-            if slot.is_some() {
-                return Err(GeneratedObserveFailure {
-                    error: "already observing".into(),
-                    observer,
-                    wake,
-                });
-            }
-            *slot = Some((observer, wake));
-            Ok(())
-        }
-        fn wake_observer(&self) -> Result<(), String> {
-            if let Some((_, wake)) = self.0.lock().unwrap().as_ref() {
-                wake();
-            }
-            Ok(())
-        }
-        fn take_redelivery(&self) -> Result<Option<GeneratedTerminalDelivery>, String> {
-            Ok(None)
-        }
-        fn retry(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
-            done(Ok(()));
-        }
-        fn is_cancelling(&self) -> bool {
-            self.1.load(Ordering::SeqCst)
-        }
-        fn cancel_and_drain(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
-            self.1.store(true, Ordering::SeqCst);
-            done(Ok(()));
-        }
-    }
-    struct Prepared(Arc<Pending>);
-    impl PreparedGeneratedPath for Prepared {
-        fn task(&self) -> Arc<dyn GeneratedPathPending> {
-            self.0.clone()
-        }
-        fn start(self: Box<Self>) -> Result<(), GeneratedStartFailure> {
-            assert!(self.0.0.lock().unwrap().is_some());
-            Ok(())
-        }
-    }
+    use shell_contract::hosts::{GeneratedPathOutcome, GeneratedTerminalDelivery};
     let mut t = T::new(json!({}));
     let docs = t.editor().0.clone();
-    let pending = Arc::new(Pending::default());
-    let acked = Arc::new(AtomicUsize::new(0));
+    let pending = StubGeneratedTask::deferred();
+    let ack = CountingAck::new(false);
     let completed: Rc<RefCell<Option<crate::generated_mailbox::Finished>>> =
         Rc::new(RefCell::new(None));
     let captured = completed.clone();
@@ -4936,33 +4227,24 @@ fn generated_cleanup_ack_waits_for_original_completion() {
         }),
     )
     .unwrap();
-    ticket.attach(&docs, Box::new(Prepared(pending.clone())));
-    let (observer, _) = pending.0.lock().unwrap().take().unwrap();
+    ticket.attach(&docs, Box::new(StubGeneratedPrepared(pending.clone())));
+    let (observer, _) = pending.observer.lock().unwrap().take().unwrap();
     observer(GeneratedTerminalDelivery::new(
         Ok(GeneratedPathOutcome::NotOpened),
-        Arc::new(Ack(acked.clone())),
+        ack.clone(),
     ));
     t.rt.drain();
-    assert_eq!(acked.load(Ordering::SeqCst), 0);
+    assert_eq!(ack.count(), 0);
     completed.borrow_mut().take().unwrap().complete();
-    assert_eq!(acked.load(Ordering::SeqCst), 1);
+    assert_eq!(ack.count(), 1);
     super::cleanup_mailbox::wake(&docs);
     t.rt.drain();
-    assert_eq!(acked.load(Ordering::SeqCst), 1);
+    assert_eq!(ack.count(), 1);
 }
 
 #[test]
 fn generated_completion_survives_a_discarded_core_post() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    struct Ack;
-    impl shell_contract::hosts::GeneratedTerminalAck for Ack {
-        fn complete(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn restore(&self, _: Result<shell_contract::hosts::GeneratedPathOutcome, String>) {
-            panic!("unacknowledged test delivery was dropped");
-        }
-    }
     #[derive(Default)]
     struct Core {
         discard: AtomicBool,
@@ -5009,11 +4291,12 @@ fn generated_completion_survives_a_discarded_core_post() {
     )
     .unwrap();
     core.discard.store(true, Ordering::SeqCst);
-    ticket.deliver(
+    deliver_ticket(
+        ticket,
         &docs,
         shell_contract::hosts::GeneratedTerminalDelivery::new(
             Ok(shell_contract::hosts::GeneratedPathOutcome::NotOpened),
-            Arc::new(Ack),
+            CountingAck::new(false),
         ),
     );
     assert_eq!(calls.get(), 0);
@@ -5027,20 +4310,6 @@ fn generated_completion_survives_a_discarded_core_post() {
 
 #[test]
 fn generated_ack_failure_keeps_actor_task_for_retry() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Ack(AtomicUsize);
-    impl shell_contract::hosts::GeneratedTerminalAck for Ack {
-        fn complete(&self) -> Result<(), String> {
-            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                Err("ack unavailable".into())
-            } else {
-                Ok(())
-            }
-        }
-        fn restore(&self, _: Result<shell_contract::hosts::GeneratedPathOutcome, String>) {
-            panic!("unacknowledged test delivery was dropped");
-        }
-    }
     let mut t = T::new(json!({}));
     let docs = t.editor().0.clone();
     let replies = Rc::new(std::cell::Cell::new(0));
@@ -5057,8 +4326,9 @@ fn generated_ack_failure_keeps_actor_task_for_retry() {
         }),
     )
     .unwrap();
-    let ack = Arc::new(Ack(AtomicUsize::new(0)));
-    ticket.deliver(
+    let ack = CountingAck::new(true);
+    deliver_ticket(
+        ticket,
         &docs,
         shell_contract::hosts::GeneratedTerminalDelivery::new(
             Ok(shell_contract::hosts::GeneratedPathOutcome::NotOpened),
@@ -5067,7 +4337,7 @@ fn generated_ack_failure_keeps_actor_task_for_retry() {
     );
     t.rt.drain();
     assert_eq!(replies.get(), 1);
-    assert_eq!(ack.0.load(Ordering::SeqCst), 1);
+    assert_eq!(ack.count(), 1);
     assert!(
         !t.fake
             .calls
@@ -5078,7 +4348,7 @@ fn generated_ack_failure_keeps_actor_task_for_retry() {
     );
     super::cleanup_mailbox::wake(&docs);
     assert_eq!(replies.get(), 1);
-    assert_eq!(ack.0.load(Ordering::SeqCst), 2);
+    assert_eq!(ack.count(), 2);
     assert!(
         t.fake
             .calls

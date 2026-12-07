@@ -21,12 +21,13 @@ use shell_contract::ipc::{
 use shell_contract::runtime::{CancelSubscription, CancelToken, Services};
 use shell_contract::{IpcError, IpcValue, Surface, ViewId};
 
-use crate::kit;
+use crate::core;
+use crate::value;
 
 const RELEASED: &str = "The saved document operation was released";
 
 /// What one editor family gives the shared barrier.
-pub(crate) trait SavedHost: Sized + 'static {
+pub trait SavedHost: Sized + 'static {
     /// The identity of the document this load targets.
     type Lease: Clone;
     /// What a held renderer request asks for.
@@ -57,9 +58,13 @@ pub(crate) trait SavedHost: Sized + 'static {
     /// The renderer's receipt, inside its admission and before the barrier
     /// ends: the state change a failed load needs.
     fn settled(&self, view: ViewId, ok: bool, error: &str);
+    /// Optional hook called when a barrier is prepared for `view`.
+    fn on_prepare(&self, _view: ViewId, _target: &NativeSavedTarget) {}
+    /// Optional hook called when a barrier fails or is released.
+    fn on_fail(&self, _view: ViewId, _target: &NativeSavedTarget) {}
 }
 
-pub(crate) struct Answer<'a, D> {
+pub struct Answer<'a, D> {
     pub path: &'a str,
     pub token: &'a str,
     pub applying: bool,
@@ -74,7 +79,7 @@ struct Waiter<K> {
     _loss: CancelSubscription,
 }
 
-pub(crate) struct SavedLoad<H: SavedHost> {
+pub struct SavedLoad<H: SavedHost> {
     target: NativeSavedTarget,
     lease: H::Lease,
     document: Option<NativeSavedDocument>,
@@ -91,7 +96,7 @@ pub(crate) struct SavedLoad<H: SavedHost> {
 }
 
 /// The barriers of one editor, by view.
-pub(crate) struct SavedSlots<H: SavedHost>(RefCell<HashMap<ViewId, SavedLoad<H>>>);
+pub struct SavedSlots<H: SavedHost>(RefCell<HashMap<ViewId, SavedLoad<H>>>);
 
 impl<H: SavedHost> Default for SavedSlots<H> {
     fn default() -> Self {
@@ -100,12 +105,12 @@ impl<H: SavedHost> Default for SavedSlots<H> {
 }
 
 impl<H: SavedHost> SavedSlots<H> {
-    pub(crate) fn holds(&self, view: ViewId) -> bool {
+    pub fn holds(&self, view: ViewId) -> bool {
         self.0.borrow().contains_key(&view)
     }
 
     /// The barrier fails its waiters and its load once.
-    pub(crate) fn fail(&self, target: &NativeSavedTarget, message: &str) {
+    pub fn fail(&self, target: &NativeSavedTarget, message: &str) {
         let (waiters, done) = {
             let mut slots = self.0.borrow_mut();
             let Some(slot) = slots
@@ -121,10 +126,10 @@ impl<H: SavedHost> SavedSlots<H> {
             (std::mem::take(&mut slot.waiters), slot.done.take())
         };
         for waiter in waiters {
-            waiter.reply.reply(Err(kit::error(message)));
+            waiter.reply.reply(Err(value::thrown(message)));
         }
         if let Some(done) = done {
-            done(Err(kit::error(message)));
+            done(Err(value::thrown(message)));
         }
     }
 
@@ -145,7 +150,7 @@ impl<H: SavedHost> SavedSlots<H> {
     }
 
     /// The barrier of a destroyed view fails its waiters and is dropped.
-    pub(crate) fn release_view(&self, view: ViewId) {
+    pub fn release_view(&self, view: ViewId) {
         let target = self.0.borrow().get(&view).map(|slot| slot.target.clone());
         if let Some(target) = target {
             self.release(&target, "The document view was destroyed");
@@ -167,9 +172,9 @@ impl<H: SavedHost> SavedSlots<H> {
                 .map(|index| slot.waiters.swap_remove(index))
         };
         if let Some(waiter) = waiter {
-            waiter
-                .reply
-                .reply(Err(kit::error("The saved document request was cancelled")));
+            waiter.reply.reply(Err(value::thrown(
+                "The saved document request was cancelled",
+            )));
         }
     }
 }
@@ -204,7 +209,7 @@ impl<H: SavedHost> PreparedSavedDocument for Prepared<H> {
         let registration = self.registration.clone();
         let target = &registration.target;
         if registration.phase.get() != Phase::Prepared {
-            return Err(kit::error(
+            return Err(value::thrown(
                 "The saved document actor was already committed or released",
             ));
         }
@@ -212,17 +217,19 @@ impl<H: SavedHost> PreparedSavedDocument for Prepared<H> {
             || !(transition.matches_owner(target.browser())
                 || transition.proposes_owner(target.browser()))
         {
-            return Err(kit::error("The saved document belongs to another browser"));
+            return Err(value::thrown(
+                "The saved document belongs to another browser",
+            ));
         }
         let slot = self
             .slot
             .take()
-            .ok_or_else(|| kit::error("The saved document barrier was consumed"))?;
+            .ok_or_else(|| value::thrown("The saved document barrier was consumed"))?;
         if self.host.slots().holds(target.view())
             || !self.host.lease_current(target.view(), &slot.lease)
         {
             self.slot = Some(slot);
-            return Err(kit::error("The saved document target is unavailable"));
+            return Err(value::thrown("The saved document target is unavailable"));
         }
         if let Err(error) = next() {
             self.slot = Some(slot);
@@ -247,7 +254,7 @@ impl<H: SavedHost> SavedActorRegistration for Registration<H> {
                 self.target.created(),
             )
         {
-            return then(Err(kit::error(
+            return then(Err(value::thrown(
                 "The saved document close proof does not match",
             )));
         }
@@ -263,7 +270,7 @@ impl<H: SavedHost> SavedActorRegistration for Registration<H> {
         if !matches!(self.phase.get(), Phase::Committed | Phase::Superseded)
             || !proof.matches(self.target.reservation(), self.target.browser())
         {
-            return then(Err(kit::error(
+            return then(Err(value::thrown(
                 "The saved document supersession proof does not match",
             )));
         }
@@ -282,14 +289,14 @@ impl<H: SavedHost> SavedActorRegistration for Registration<H> {
                 then(Ok(()));
             }
             Phase::Closed | Phase::Superseded => then(Ok(())),
-            Phase::Committed => then(Err(kit::error(
+            Phase::Committed => then(Err(value::thrown(
                 "The saved document actor lacks its exact close proof",
             ))),
         }
     }
 }
 
-pub(crate) fn path_of(target: &NativeSavedTarget) -> Result<&str, String> {
+pub fn path_of(target: &NativeSavedTarget) -> Result<&str, String> {
     target
         .path()
         .path()
@@ -324,7 +331,7 @@ fn watch<H: SavedHost>(
 ) -> CancelSubscription {
     let weak = Rc::downgrade(host);
     let captured = target.clone();
-    let notify = kit::back_on_core(host.services(), move |()| {
+    let notify = core::back_on_core(host.services(), move |()| {
         if let Some(host) = weak.upgrade() {
             host.slots().fail(&captured, message);
         }
@@ -334,18 +341,18 @@ fn watch<H: SavedHost>(
 
 /// Prepare outside admission: validate the target, reserve nothing global and
 /// watch every owner that can end the load.
-pub(crate) fn prepare<H: SavedHost>(
+pub fn prepare<H: SavedHost>(
     host: &Rc<H>,
     target: NativeSavedTarget,
 ) -> Result<Box<dyn PreparedSavedDocument>, IpcError> {
     if target.surface() != H::surface() {
-        return Err(kit::error("The saved target belongs to another editor"));
+        return Err(value::thrown("The saved target belongs to another editor"));
     }
-    path_of(&target).map_err(kit::error)?;
+    path_of(&target).map_err(value::thrown)?;
     let view = target.view();
     let lease = host
         .lease(view)
-        .ok_or_else(|| kit::error("The saved document view is not open"))?;
+        .ok_or_else(|| value::thrown("The saved document view is not open"))?;
     let mut controls = vec![
         target.cancel().clone(),
         target.pending().clone(),
@@ -357,7 +364,7 @@ pub(crate) fn prepare<H: SavedHost>(
         controls.push(
             owner
                 .loss_token()
-                .ok_or_else(|| kit::error("A saved document owner is unavailable"))?,
+                .ok_or_else(|| value::thrown("A saved document owner is unavailable"))?,
         );
     }
     let losses = controls
@@ -391,7 +398,7 @@ pub(crate) fn prepare<H: SavedHost>(
 
 /// Register the exact document under the barrier, then hand it to `install`,
 /// which parses off gate and calls [`installed`] or fails the barrier.
-pub(crate) fn load<H: SavedHost>(
+pub fn load<H: SavedHost>(
     host: &Rc<H>,
     document: NativeSavedDocument,
     done: Then<SavedDocumentLoadOutcome>,
@@ -401,14 +408,14 @@ pub(crate) fn load<H: SavedHost>(
     let view = target.view();
     let effects = match effects(&**host) {
         Ok(effects) => effects,
-        Err(error) => return done(Err(kit::error(error))),
+        Err(error) => return done(Err(value::thrown(error))),
     };
     let lease_owner = match host.capture_owner(view, document.owner().clone()) {
         Ok(owner) => owner,
         Err(error) => return done(Err(error)),
     };
     let Some(owner_loss) = document.owner().loss_token() else {
-        return done(Err(kit::error(
+        return done(Err(value::thrown(
             "The saved document owner lifetime is unavailable",
         )));
     };
@@ -450,7 +457,7 @@ pub(crate) fn load<H: SavedHost>(
     );
     if let Err(error) = admitted {
         if let Some(done) = completion {
-            done(Err(kit::error(error)));
+            done(Err(value::thrown(error)));
         }
         return;
     }
@@ -459,7 +466,7 @@ pub(crate) fn load<H: SavedHost>(
 
 /// The editor has the document ready: `apply` makes its state change inside
 /// the load's admission, and the held requests are answered.
-pub(crate) fn installed<H: SavedHost>(
+pub fn installed<H: SavedHost>(
     host: &Rc<H>,
     document: &NativeSavedDocument,
     lease_owner: &NativeRequestOwner,
@@ -507,7 +514,7 @@ pub(crate) fn installed<H: SavedHost>(
 
 /// A renderer request the barrier holds until the document is installed.
 /// `Err` hands the responder back when this view has no barrier.
-pub(crate) fn dispatch<H: SavedHost>(
+pub fn dispatch<H: SavedHost>(
     host: &Rc<H>,
     cx: &CallContext,
     kind: H::Kind,
@@ -520,12 +527,12 @@ pub(crate) fn dispatch<H: SavedHost>(
     };
     if let Some(error) = slot.failure.clone() {
         drop(slots);
-        reply.reply(Err(kit::error(error)));
+        reply.reply(Err(value::thrown(error)));
         return Ok(());
     }
     let Some(id) = slot.next_waiter.checked_add(1) else {
         drop(slots);
-        reply.reply(Err(kit::error(
+        reply.reply(Err(value::thrown(
             "The saved document request sequence is exhausted",
         )));
         return Ok(());
@@ -533,7 +540,7 @@ pub(crate) fn dispatch<H: SavedHost>(
     slot.next_waiter = id;
     let target = slot.target.clone();
     let weak = Rc::downgrade(host);
-    let notify = kit::back_on_core(host.services(), move |()| {
+    let notify = core::back_on_core(host.services(), move |()| {
         if let Some(host) = weak.upgrade() {
             host.slots().cancel_waiter(&target, id);
         }
@@ -578,7 +585,7 @@ fn drain<H: SavedHost>(host: &Rc<H>, view: ViewId) {
         Ok(effects) => effects,
         Err(error) => {
             for waiter in waiters {
-                waiter.reply.reply(Err(kit::error(error.clone())));
+                waiter.reply.reply(Err(value::thrown(error.clone())));
             }
             return host.slots().fail(&target, &error);
         }
@@ -587,7 +594,7 @@ fn drain<H: SavedHost>(host: &Rc<H>, view: ViewId) {
         Ok(path) => path.to_owned(),
         Err(error) => {
             for waiter in waiters {
-                waiter.reply.reply(Err(kit::error(error.clone())));
+                waiter.reply.reply(Err(value::thrown(error.clone())));
             }
             return host.slots().fail(&target, &error);
         }
@@ -597,7 +604,7 @@ fn drain<H: SavedHost>(host: &Rc<H>, view: ViewId) {
         let actual = match owner_of(&waiter.cx) {
             Ok(actual) => actual,
             Err(error) => {
-                waiter.reply.reply(Err(kit::error(error)));
+                waiter.reply.reply(Err(value::thrown(error)));
                 continue;
             }
         };
@@ -637,8 +644,8 @@ fn drain<H: SavedHost>(host: &Rc<H>, view: ViewId) {
                 Ok(())
             },
         );
-        let answer = admitted.map_err(kit::error).and_then(|()| {
-            value.ok_or_else(|| kit::error("The saved document response was not admitted"))
+        let answer = admitted.map_err(value::thrown).and_then(|()| {
+            value.ok_or_else(|| value::thrown("The saved document response was not admitted"))
         });
         match answer {
             Ok((value, starts)) => {
@@ -654,7 +661,7 @@ fn drain<H: SavedHost>(host: &Rc<H>, view: ViewId) {
 
 /// The renderer's receipt. `Ok(false)` when this view has no barrier or the
 /// token is not this load's, so the caller may treat it as another receipt.
-pub(crate) fn initialized<H: SavedHost>(
+pub fn initialized<H: SavedHost>(
     host: &Rc<H>,
     cx: &CallContext,
     token: &str,
@@ -673,7 +680,7 @@ pub(crate) fn initialized<H: SavedHost>(
         return Ok(false);
     };
     let target = document.target().clone();
-    let actual = owner_of(cx).map_err(kit::error)?;
+    let actual = owner_of(cx).map_err(value::thrown)?;
     let mut completed = None;
     let extra = target.additional().iter().collect::<Vec<_>>();
     effects(&**host)
@@ -709,12 +716,12 @@ pub(crate) fn initialized<H: SavedHost>(
                 },
             )
         })
-        .map_err(kit::error)?;
+        .map_err(value::thrown)?;
     if let Some(done) = completed {
         done(if ok {
             Ok(SavedDocumentLoadOutcome::Applied)
         } else {
-            Err(kit::error(error))
+            Err(value::thrown(error))
         });
     }
     Ok(true)
@@ -722,7 +729,7 @@ pub(crate) fn initialized<H: SavedHost>(
 
 /// The retained input and the authority a read of it runs under.
 #[derive(Clone)]
-pub(crate) struct SavedRead {
+pub struct SavedRead {
     input: NativeSavedInput,
     document: NativeSavedDocument,
     actual: NativeRequestOwner,
@@ -732,14 +739,11 @@ pub(crate) struct SavedRead {
 }
 
 impl SavedRead {
-    pub(crate) fn input(&self) -> &NativeSavedInput {
+    pub fn input(&self) -> &NativeSavedInput {
         &self.input
     }
 
-    pub(crate) fn admit(
-        &self,
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+    pub fn admit(&self, effect: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         let target = self.document.target();
         let extra = target.additional().iter().collect::<Vec<_>>();
         self.effects.with_native_saved_document_same_origin(
@@ -757,7 +761,7 @@ impl SavedRead {
 
 /// A renderer read of the saved path: the retained input, admitted. `Ok(None)`
 /// when this view has no barrier, so the caller reads the file as before.
-pub(crate) fn read_scope<H: SavedHost>(
+pub fn read_scope<H: SavedHost>(
     host: &H,
     cx: &CallContext,
     path: &str,

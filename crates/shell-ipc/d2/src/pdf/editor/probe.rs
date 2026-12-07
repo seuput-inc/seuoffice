@@ -7,7 +7,6 @@
 //! answers `null` while it waits, `{value}` or `{error}` once it settled (the
 //! group in tools/ipc-diff/groups/d2/pdf-editor.ts does the same).
 
-use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -15,14 +14,11 @@ use serde_json::Value;
 use shell_contract::editors::{DocumentEditors, Then};
 use shell_contract::ipc::Reply;
 use shell_contract::runtime::Services;
-use shell_contract::{IpcValue, Provided, ViewId, WindowId};
+use shell_contract::{IpcValue, Provided, ViewId};
 
 use super::editors::{PdfEditors, SaveAsOutcome};
-use crate::kit::{IntoIpc, obj};
-
-fn text(args: &Value, i: usize) -> Option<&str> {
-    args.get(i).and_then(Value::as_str)
-}
+use crate::fake_support::trigger::{OutcomeSlot, parent_window, str_arg as text};
+use crate::kit::IntoIpc;
 
 fn outcome(o: SaveAsOutcome) -> IpcValue {
     match o {
@@ -34,14 +30,12 @@ fn outcome(o: SaveAsOutcome) -> IpcValue {
 }
 
 thread_local! {
-    /// The outcome of the last waiting trigger: `None` while it waits
-    static OUTCOME: RefCell<Option<Reply>> = const { RefCell::new(None) };
+    static OUTCOME: OutcomeSlot = const { OutcomeSlot::new() };
 }
 
-/// Starts a waiting call: what it settles to lands in `OUTCOME`
 fn wait<T: 'static>(into: impl Fn(T) -> Reply + 'static) -> Box<dyn FnOnce(T)> {
-    OUTCOME.with(|o| *o.borrow_mut() = None);
-    Box::new(move |v| OUTCOME.with(|o| *o.borrow_mut() = Some(into(v))))
+    OUTCOME.with(OutcomeSlot::clear);
+    Box::new(move |v| OUTCOME.with(|o| o.set(into(v))))
 }
 
 /// Runs the shell call `what` for `view`; `then` gets its outcome. False
@@ -82,13 +76,9 @@ pub(crate) fn probe_trigger(
             then(done())
         }
         "request-pdf-close" => {
-            let parent = args
-                .get(0)
-                .and_then(Value::as_u64)
-                .map(|w| WindowId(w as u32));
             ed.request_close(
                 view,
-                parent,
+                parent_window(args, 0),
                 wait(|r: Result<bool, _>| r.map(IntoIpc::into_ipc)),
             );
             then(done())
@@ -130,14 +120,7 @@ pub(crate) fn probe_trigger(
             ed.write_copies_now(settled);
             then(done())
         }
-        "outcome" => {
-            let value = match OUTCOME.with(|o| o.borrow().clone()) {
-                None => IpcValue::Null,
-                Some(Ok(value)) => obj([("value", value)]),
-                Some(Err(e)) => obj([("error", e.to_string().into_ipc())]),
-            };
-            then(Ok(value))
-        }
+        "outcome" => then(Ok(OUTCOME.with(OutcomeSlot::value))),
         "discard-pdf-recovery" => {
             ed.discard_recovery(view);
             then(done())

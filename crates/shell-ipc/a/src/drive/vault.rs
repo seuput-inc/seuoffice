@@ -191,9 +191,7 @@ mod tests {
     }
 
     fn vault_in(name: &str, storage: Arc<Storage>, platform: &str) -> (DriveVault, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("shell-a-vault-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testkit::temp_dir("shell-a-vault", name);
         let path = dir.join("google-drive.json");
         let cipher = Arc::new(SafeStorageCipher::new(storage, platform));
         (create_drive_vault(path.clone(), cipher), path)

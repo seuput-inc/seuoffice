@@ -872,44 +872,12 @@ pub fn factory() -> crate::Factory<dyn Zotero> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::net::TcpListener;
 
-    use shell_contract::ipc::Sender;
-    use shell_contract::{IpcError, Surface, WindowId};
+    use shell_contract::{IpcError, Surface};
 
     use super::*;
-
-    #[derive(Default)]
-    struct Core(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>);
-    impl Core {
-        /// runs what was posted, in order, as the core thread does
-        fn run(&self) {
-            loop {
-                let job = self.0.lock().unwrap().pop_front();
-                match job {
-                    Some(job) => job(),
-                    None => break,
-                }
-            }
-        }
-    }
-    impl Thread for Core {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            self.0.lock().unwrap().push_back(job);
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-
-    #[derive(Default)]
-    struct Events(Mutex<Vec<(Target, &'static str, Vec<IpcValue>)>>);
-    impl EventSink for Events {
-        fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-            self.0.lock().unwrap().push((target, channel, args));
-        }
-    }
+    use crate::testkit::{BackgroundWorkers, CondvarQueue, FakeEvents, capture_reply};
 
     #[derive(Default)]
     struct FakeSocket {
@@ -955,15 +923,15 @@ mod tests {
     }
 
     struct Rig {
-        core: Arc<Core>,
-        events: Arc<Events>,
+        core: Arc<CondvarQueue>,
+        events: Arc<FakeEvents>,
         connector: Arc<Connector>,
         port: ZoteroPort,
     }
 
     fn rig() -> Rig {
-        let core = Arc::new(Core::default());
-        let events = Arc::new(Events::default());
+        let core = Arc::new(CondvarQueue::always_current());
+        let events = Arc::new(FakeEvents::untracked());
         let connector = Arc::new(Connector::default());
         let port = ZoteroPort::new(events.clone(), core.clone(), connector.clone());
         Rig {
@@ -974,41 +942,19 @@ mod tests {
         }
     }
 
+    use crate::testkit::{obj, s as text};
+
     fn cx(view: u32, cancel: &CancelToken) -> CallContext {
         CallContext {
-            sender: Sender {
-                view: ViewId(view),
-                window: WindowId(1),
-                surface: Surface::Docs,
-            },
-            request: None,
             cancel: cancel.clone(),
-            native: None,
+            ..crate::testkit::call_context(view, 1, Surface::Docs)
         }
     }
 
     type Slot = Arc<Mutex<Option<Result<IpcValue, IpcError>>>>;
 
     fn responder() -> (Responder, Slot) {
-        let slot: Slot = Arc::new(Mutex::new(None));
-        let out = slot.clone();
-        (
-            Responder::new(move |r| *out.lock().unwrap() = Some(r)),
-            slot,
-        )
-    }
-
-    fn obj(entries: &[(&str, IpcValue)]) -> IpcValue {
-        IpcValue::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.clone()))
-                .collect(),
-        )
-    }
-
-    fn text(s: &str) -> IpcValue {
-        IpcValue::String(s.into())
+        capture_reply()
     }
 
     /// starts `command` from `view`; the invoke stays open
@@ -1027,7 +973,7 @@ mod tests {
         let sink = rig.connector.0.lock().unwrap().last().unwrap().2.clone();
         let socket = Arc::new(FakeSocket::default());
         sink(SocketEvent::Connected(socket.clone()));
-        rig.core.run();
+        rig.core.run_all();
         (sink, socket)
     }
 
@@ -1037,7 +983,7 @@ mod tests {
             bytes.extend(encode_zotero_frame(f64::from(*id), payload));
         }
         sink(SocketEvent::Data(bytes));
-        rig.core.run();
+        rig.core.run_all();
     }
 
     fn respond(rig: &Rig, view: u32, response: IpcValue) {
@@ -1053,7 +999,7 @@ mod tests {
     /// the `(request id, command)` of every `zotero:request` sent to `view` so far
     fn asked(rig: &Rig, view: u32) -> Vec<(String, String, IpcValue)> {
         rig.events
-            .0
+            .events
             .lock()
             .unwrap()
             .iter()
@@ -1080,17 +1026,41 @@ mod tests {
         slot.lock().unwrap().take().expect("answered").unwrap()
     }
 
+    fn err_reply(code: &str, message: &str) -> IpcValue {
+        obj(&[
+            ("ok", IpcValue::Bool(false)),
+            ("errorCode", text(code)),
+            ("error", text(message)),
+        ])
+    }
+
+    fn ok_reply() -> IpcValue {
+        obj(&[("ok", IpcValue::Bool(true))])
+    }
+
+    fn respond_ok(rig: &Rig, view: u32, id: &str, result: Option<IpcValue>) {
+        let mut fields = vec![("requestId", text(id)), ("ok", IpcValue::Bool(true))];
+        if let Some(value) = result {
+            fields.push(("result", value));
+        }
+        respond(rig, view, obj(&fields));
+    }
+
+    fn respond_err(rig: &Rig, view: u32, id: &str, error: Option<IpcValue>) {
+        let mut fields = vec![("requestId", text(id)), ("ok", IpcValue::Bool(false))];
+        if let Some(value) = error {
+            fields.push(("error", value));
+        }
+        respond(rig, view, obj(&fields));
+    }
+
     #[test]
     fn an_unknown_command_is_refused_without_connecting() {
         let rig = rig();
         let slot = start(&rig, 1, "formatBibliography");
         assert_eq!(
             answered(&slot),
-            obj(&[
-                ("ok", IpcValue::Bool(false)),
-                ("errorCode", text("unsupported-command")),
-                ("error", text("Unsupported Zotero command")),
-            ])
+            err_reply("unsupported-command", "Unsupported Zotero command")
         );
         assert!(rig.connector.0.lock().unwrap().is_empty());
     }
@@ -1124,11 +1094,7 @@ mod tests {
         );
         assert_eq!(
             answered(&refused),
-            obj(&[
-                ("ok", IpcValue::Bool(false)),
-                ("errorCode", text("unsupported-command")),
-                ("error", text("Unsupported Zotero command")),
-            ])
+            err_reply("unsupported-command", "Unsupported Zotero command")
         );
     }
 
@@ -1153,15 +1119,11 @@ mod tests {
         let second = start(&rig, 1, "refresh");
         assert_eq!(
             answered(&second),
-            obj(&[
-                ("ok", IpcValue::Bool(false)),
-                ("errorCode", text("operation-failed")),
-                ("error", text("A Zotero operation is already running")),
-            ])
+            err_reply("operation-failed", "A Zotero operation is already running")
         );
         sink(SocketEvent::Close);
-        rig.core.run();
-        assert_eq!(answered(&slot), obj(&[("ok", IpcValue::Bool(true))]));
+        rig.core.run_all();
+        assert_eq!(answered(&slot), ok_reply());
         // the run is over: the view may start another
         let _ = start(&rig, 1, "refresh");
         assert_eq!(rig.connector.0.lock().unwrap().len(), 2);
@@ -1175,14 +1137,10 @@ mod tests {
         sink(SocketEvent::ConnectFailed(
             "connect ECONNREFUSED 127.0.0.1:23116".into(),
         ));
-        rig.core.run();
+        rig.core.run_all();
         assert_eq!(
             answered(&slot),
-            obj(&[
-                ("ok", IpcValue::Bool(false)),
-                ("errorCode", text("connection-refused")),
-                ("error", text("connect ECONNREFUSED 127.0.0.1:23116")),
-            ])
+            err_reply("connection-refused", "connect ECONNREFUSED 127.0.0.1:23116")
         );
 
         let slot = start(&rig, 1, "refresh");
@@ -1192,14 +1150,10 @@ mod tests {
             "a second error is not the failure".into(),
         ));
         sink(SocketEvent::Close);
-        rig.core.run();
+        rig.core.run_all();
         assert_eq!(
             answered(&slot),
-            obj(&[
-                ("ok", IpcValue::Bool(false)),
-                ("errorCode", text("operation-failed")),
-                ("error", text("read ECONNRESET")),
-            ])
+            err_reply("operation-failed", "read ECONNRESET")
         );
     }
 
@@ -1219,29 +1173,15 @@ mod tests {
         assert_eq!(asks[0].2, IpcValue::Array(vec![text("ZOTERO_ITEM")]));
         // nothing is written until the renderer answers
         assert_eq!(socket.frames().len(), 1);
-        respond(
+        respond_ok(
             &rig,
             1,
-            obj(&[
-                ("requestId", text(&asks[0].0)),
-                ("ok", IpcValue::Bool(true)),
-                (
-                    "result",
-                    IpcValue::Array(vec![IpcValue::Number(1.0), text("x")]),
-                ),
-            ]),
+            &asks[0].0,
+            Some(IpcValue::Array(vec![IpcValue::Number(1.0), text("x")])),
         );
         assert_eq!(socket.frames()[1], (7, r#"[1,"x"]"#.to_owned()));
         // answered once: a repeat finds nothing waiting
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&asks[0].0)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", IpcValue::Null),
-            ]),
-        );
+        respond_ok(&rig, 1, &asks[0].0, Some(IpcValue::Null));
         assert_eq!(socket.frames().len(), 2);
     }
 
@@ -1262,24 +1202,8 @@ mod tests {
         assert_eq!(asks.len(), 2);
         assert_ne!(asks[0].0, asks[1].0);
         // the renderer answers the second question first
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&asks[1].0)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", text("data")),
-            ]),
-        );
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&asks[0].0)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", text("fields")),
-            ]),
-        );
+        respond_ok(&rig, 1, &asks[1].0, Some(text("data")));
+        respond_ok(&rig, 1, &asks[0].0, Some(text("fields")));
         let frames = socket.frames();
         assert_eq!(frames[1], (4, r#""data""#.to_owned()));
         assert_eq!(frames[2], (3, r#""fields""#.to_owned()));
@@ -1292,26 +1216,10 @@ mod tests {
         let (sink, socket) = connection(&rig);
         feed(&rig, &sink, &[(5, r#"["Document_getFields",[]]"#)]);
         let id = asked(&rig, 1)[0].0.clone();
-        respond(
-            &rig,
-            2,
-            obj(&[
-                ("requestId", text(&id)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", text("not yours")),
-            ]),
-        );
+        respond_ok(&rig, 2, &id, Some(text("not yours")));
         assert_eq!(socket.frames().len(), 1);
         // the asking view can still answer it
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&id)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", text("mine")),
-            ]),
-        );
+        respond_ok(&rig, 1, &id, Some(text("mine")));
         assert_eq!(socket.frames()[1], (5, r#""mine""#.to_owned()));
         // junk is ignored as well
         respond(&rig, 1, IpcValue::Null);
@@ -1330,23 +1238,8 @@ mod tests {
             &[(1, r#"["a",[]]"#), (2, r#"["b",[]]"#), (3, r#"["c",[]]"#)],
         );
         let asks = asked(&rig, 1);
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&asks[0].0)),
-                ("ok", IpcValue::Bool(false)),
-                ("error", text("No field")),
-            ]),
-        );
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&asks[1].0)),
-                ("ok", IpcValue::Bool(false)),
-            ]),
-        );
+        respond_err(&rig, 1, &asks[0].0, Some(text("No field")));
+        respond_err(&rig, 1, &asks[1].0, None);
         // `ok` is judged as JavaScript does: 0 is a failure, a string a success
         respond(
             &rig,
@@ -1377,29 +1270,20 @@ mod tests {
             &[(1, r#"["a",[]]"#), (2, r#"["b",[]]"#), (3, r#"["c",[]]"#)],
         );
         let asks = asked(&rig, 1);
-        let failed = |at: usize, error: IpcValue| {
-            respond(
-                &rig,
-                1,
-                obj(&[
-                    ("requestId", text(&asks[at].0)),
-                    ("ok", IpcValue::Bool(false)),
-                    ("error", error),
-                ]),
-            )
-        };
         // an array joins its elements with commas, null as nothing
-        failed(
-            0,
-            IpcValue::Array(vec![
+        respond_err(
+            &rig,
+            1,
+            &asks[0].0,
+            Some(IpcValue::Array(vec![
                 text("a"),
                 IpcValue::Number(1.0),
                 IpcValue::Null,
                 IpcValue::Array(vec![text("b")]),
-            ]),
+            ])),
         );
-        failed(1, obj(&[("message", text("m"))]));
-        failed(2, IpcValue::Number(5.0));
+        respond_err(&rig, 1, &asks[1].0, Some(obj(&[("message", text("m"))])));
+        respond_err(&rig, 1, &asks[2].0, Some(IpcValue::Number(5.0)));
         let frames = socket.frames();
         assert_eq!(frames[1], (1, "ERR:a,1,,b".to_owned()));
         assert_eq!(frames[2], (2, "ERR:[object Object]".to_owned()));
@@ -1439,7 +1323,7 @@ mod tests {
         let mut bytes = 5u32.to_be_bytes().to_vec();
         bytes.extend(u32::MAX.to_be_bytes());
         sink(SocketEvent::Data(bytes));
-        rig.core.run();
+        rig.core.run_all();
         assert_eq!(
             *socket.destroyed_with.lock().unwrap(),
             Some(Some("Zotero integration payload is too large".to_owned()))
@@ -1454,15 +1338,7 @@ mod tests {
         feed(&rig, &sink, &[(8, r#"["Document_complete",[]]"#)]);
         assert!(!socket.ended.load(Ordering::SeqCst));
         let id = asked(&rig, 1)[0].0.clone();
-        respond(
-            &rig,
-            1,
-            obj(&[
-                ("requestId", text(&id)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", IpcValue::Null),
-            ]),
-        );
+        respond_ok(&rig, 1, &id, Some(IpcValue::Null));
         assert_eq!(socket.frames()[1], (8, "null".to_owned()));
         assert!(socket.ended.load(Ordering::SeqCst));
     }
@@ -1485,11 +1361,7 @@ mod tests {
             (6, "ERR:Timed out handling Document_displayAlert".to_owned())
         );
         // the late answer finds nothing
-        respond(
-            &rig,
-            1,
-            obj(&[("requestId", text(&id)), ("ok", IpcValue::Bool(true))]),
-        );
+        respond_ok(&rig, 1, &id, None);
         assert_eq!(socket.frames().len(), 2);
     }
 
@@ -1510,7 +1382,7 @@ mod tests {
             sink(SocketEvent::Connected(socket.clone()));
             (sink, socket)
         };
-        rig.core.run();
+        rig.core.run_all();
         feed(&rig, &sink1, &[(1, r#"["a",[]]"#)]);
         feed(&rig, &sink2, &[(1, r#"["a",[]]"#)]);
         let first = asked(&rig, 1)[0].0.clone();
@@ -1518,30 +1390,18 @@ mod tests {
 
         rig.port.view_destroyed(ViewId(1));
         assert!(socket1.destroyed());
-        assert_eq!(answered(&slot), obj(&[("ok", IpcValue::Bool(true))]));
+        assert_eq!(answered(&slot), ok_reply());
         // a response that still arrives finds no question; no frame is written
-        respond(
-            &rig,
-            1,
-            obj(&[("requestId", text(&first)), ("ok", IpcValue::Bool(true))]),
-        );
+        respond_ok(&rig, 1, &first, None);
         assert_eq!(socket1.frames().len(), 1);
         // the late events of the closed connection change nothing
         sink1(SocketEvent::Close);
-        rig.core.run();
+        rig.core.run_all();
 
         // the other view is untouched
         assert!(!socket2.destroyed());
         assert!(other.lock().unwrap().is_none());
-        respond(
-            &rig,
-            2,
-            obj(&[
-                ("requestId", text(&second)),
-                ("ok", IpcValue::Bool(true)),
-                ("result", text("ok")),
-            ]),
-        );
+        respond_ok(&rig, 2, &second, Some(text("ok")));
         assert_eq!(socket2.frames()[1], (1, r#""ok""#.to_owned()));
     }
 
@@ -1551,10 +1411,10 @@ mod tests {
         let slot = start(&rig, 1, "refresh");
         let sink = rig.connector.0.lock().unwrap()[0].2.clone();
         rig.port.view_destroyed(ViewId(1));
-        assert_eq!(answered(&slot), obj(&[("ok", IpcValue::Bool(true))]));
+        assert_eq!(answered(&slot), ok_reply());
         let socket = Arc::new(FakeSocket::default());
         sink(SocketEvent::Connected(socket.clone()));
-        rig.core.run();
+        rig.core.run_all();
         assert!(socket.destroyed());
         assert!(socket.frames().is_empty());
     }
@@ -1572,14 +1432,10 @@ mod tests {
         // the view navigated away: the invoke is cancelled
         cancel.cancel();
         sink(SocketEvent::Idle);
-        rig.core.run();
+        rig.core.run_all();
         assert!(socket.destroyed());
-        assert_eq!(answered(&slot), obj(&[("ok", IpcValue::Bool(true))]));
-        respond(
-            &rig,
-            1,
-            obj(&[("requestId", text(&id)), ("ok", IpcValue::Bool(true))]),
-        );
+        assert_eq!(answered(&slot), ok_reply());
+        respond_ok(&rig, 1, &id, None);
         assert_eq!(socket.frames().len(), 1);
     }
 
@@ -1593,22 +1449,11 @@ mod tests {
         // the socket is destroyed by the time `close` is raised
         socket.destroy(None);
         sink(SocketEvent::Close);
-        rig.core.run();
-        assert_eq!(answered(&slot), obj(&[("ok", IpcValue::Bool(true))]));
-        respond(
-            &rig,
-            1,
-            obj(&[("requestId", text(&id)), ("ok", IpcValue::Bool(true))]),
-        );
+        rig.core.run_all();
+        assert_eq!(answered(&slot), ok_reply());
+        respond_ok(&rig, 1, &id, None);
         assert_eq!(socket.frames().len(), 1);
         assert!(rig.port.inner.state.lock().unwrap().pending.is_empty());
-    }
-
-    struct Threads;
-    impl Workers for Threads {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            std::thread::spawn(job);
-        }
     }
 
     fn collect(connector: &TcpConnector, port: u16) -> mpsc::Receiver<SocketEvent> {
@@ -1643,7 +1488,7 @@ mod tests {
             stream.read_exact(&mut answer).unwrap();
             String::from_utf8(body).unwrap()
         });
-        let connector = TcpConnector::new(Arc::new(Threads));
+        let connector = TcpConnector::new(Arc::new(BackgroundWorkers));
         let events = collect(&connector, port);
         let SocketEvent::Connected(socket) = events.recv().unwrap() else {
             panic!("connected first")
@@ -1686,7 +1531,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let connector = TcpConnector::new(Arc::new(Threads));
+        let connector = TcpConnector::new(Arc::new(BackgroundWorkers));
         let events = collect(&connector, port);
         match events.recv().unwrap() {
             SocketEvent::ConnectFailed(message) => {
@@ -1736,11 +1581,11 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
 
         // the core thread still takes jobs
-        let core = Core::default();
+        let core = CondvarQueue::always_current();
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
         core.post(Box::new(move || flag.store(true, Ordering::SeqCst)));
-        core.run();
+        core.run_all();
         assert!(ran.load(Ordering::SeqCst));
 
         // destroying ends the stalled writer and the reader with it

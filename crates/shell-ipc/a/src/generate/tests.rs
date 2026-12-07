@@ -2,346 +2,47 @@
 //! and host calls it causes, and the steps that wait (the editor's save, the
 //! recheck timer, the file picker) answering only when their answer arrives.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use jscompat::JsonValue;
 use main_core::packages::electron_utils::generate_handoff::{GenerateHandoff, HandoffStore};
 use main_core::packages::i18n::Lang;
 use main_core::shell::app_routing::DocumentTabKind;
 use main_core::shell::document_links_shell::GenerateWindowRequest;
-use main_core::shell::generate::convert::{ConvertedDocument, OpOutcome, XmindTopic};
 use main_core::shell::generate::generate_window::{
     GenerateText, GenerateWindowOptions, NewDocumentOpener,
 };
 use main_core::shell::generate::materials::ParsedFile;
 use main_core::shell::generate::open_materials::{OpenDocumentTab, SaveAnswer, SaveNeed};
 use main_core::shell::title_bar_overlay::TitleBarOverlay;
-use shell_contract::hosts::{
-    Dialogs, FileDialog, Hosts, MainWindow, MessageBox, MessageBoxAnswer, OsShell,
-};
-use shell_contract::ipc::{
-    CallContext, EventSink, NativeContext, Reply, Responder, Sender, Target,
-};
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
+use shell_contract::hosts::Hosts;
+use shell_contract::ipc::{CallContext, NativeContext, Reply, Responder, Sender, Target};
+use shell_contract::runtime::{CancelToken, Services, Workers};
 use shell_contract::{IpcValue, Surface, ViewId, WindowId};
 
 use super::host::{
-    GenerateAuthority, GenerateCommittedOpen, GenerateCommittedTarget, GenerateOpenRequest,
-    GenerateOpenResult, GenerateOrigin, GenerateShell, GenerateWindowCleanup, GenerateWindowEvent,
-    TabContents,
+    GenerateAuthority, GenerateCommittedOpen, GenerateOpenRequest, GenerateOpenResult,
+    GenerateOrigin, GenerateShell, GenerateWindowCleanup, GenerateWindowEvent,
+    ModeledCommittedTarget, TabContents, synthetic_generate_shell_stubs,
 };
 use super::{BoundGenerateWindowEvents, GenerateWindowPort};
 use crate::ports::GenerateWindow as Channels;
-use main_core::shell::generate::generate_api::GenerateWindowState;
-use shell_contract::hosts::{DialogsHost, OsShellHost};
+use crate::testkit::{
+    CondvarQueue, FakeEvents, FakeMainWindow, FakeOsShell, FlatPaths, InlineThread, InlineWorkers,
+    Job, NoViews, RecordingDialogs, call_context, capture_reply, field_of, s, temp_dir,
+};
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// the core thread: jobs wait until the test runs them
-#[derive(Default)]
-struct Core(Mutex<VecDeque<Job>>);
-
-impl Core {
-    fn run(&self) {
-        loop {
-            let job = self.0.lock().unwrap().pop_front();
-            match job {
-                Some(job) => job(),
-                None => break,
-            }
-        }
-    }
-}
-
-impl Thread for Core {
-    fn post(&self, job: Job) {
-        self.0.lock().unwrap().push_back(job);
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-
-impl Workers for Core {
-    fn spawn(&self, job: Job) {
-        self.post(job);
-    }
-}
-
-/// threads that run a job where it is posted (the UI thread, the workers)
-struct Inline;
-
-impl Thread for Inline {
-    fn post(&self, job: Job) {
-        job()
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-
-impl Workers for Inline {
-    fn spawn(&self, job: Job) {
-        job()
-    }
-}
-
-impl Views for Inline {
-    fn sender_of(&self, _: ViewId) -> Option<Sender> {
-        None
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        _: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        None
-    }
-    fn on_renderer_replaced(
-        &self,
-        _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-    }
-}
-
-struct Dir(PathBuf);
-
-impl AppPaths for Dir {
-    fn path(&self, _: PathName) -> PathBuf {
-        self.0.clone()
-    }
-}
-
-#[derive(Default)]
-struct Events(Mutex<Vec<(Target, &'static str, Vec<IpcValue>)>>);
-
-impl EventSink for Events {
-    fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-        self.0.lock().unwrap().push((target, channel, args));
-    }
-}
-
-impl Events {
-    /// the states pushed to a view, oldest first
-    fn states(&self, view: u32) -> Vec<IpcValue> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(t, c, _)| *t == Target::View(ViewId(view)) && *c == "generate:state")
-            .map(|(_, _, args)| args[0].clone())
-            .collect()
-    }
-}
-
-#[derive(Default)]
-struct FakeDialogs {
-    /// the answers of `showOpenDialog`, in order; cancelled when they run out
-    opens: Mutex<VecDeque<Vec<PathBuf>>>,
-    asked: Mutex<Vec<(Option<WindowId>, FileDialog)>>,
-}
-
-fn synthetic_owned_dialog_admit(
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
-) -> Result<(), String> {
-    let source = origin
-        .context
-        .renderer()
-        .ok_or("synthetic dialog source is unbound")?;
-    let target = destination
-        .context
-        .renderer()
-        .ok_or("synthetic dialog destination is unbound")?;
-    let source_loss = origin.loss_token();
-    let target_loss = destination.loss_token();
-    source
-        .with_active_pair(target, || {
-            shell_contract::runtime::CancelToken::with_active_all(
-                [
-                    Some(cancel),
-                    Some(pending),
-                    source_loss.as_ref(),
-                    target_loss.as_ref(),
-                ],
-                || (),
-            )
-        })
-        .flatten()
-        .ok_or_else(|| "Renderer document is no longer available.".into())
-}
-
-impl Dialogs for FakeDialogs {
-    shell_contract::synthetic_recovery_dialog_methods!();
-    fn message_prepared(
-        &self,
-        parent: Option<shell_contract::WindowId>,
-        options: shell_contract::hosts::MessageBox,
-        target: shell_contract::ipc::RecoveryOpenTarget,
-        snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-        done: Box<dyn FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + Send>,
-    ) {
-        done(shell_contract::hosts::synthetic::recovery_dialog(
-            &target,
-            &snapshot,
-            || self.message(parent, &options),
-        ));
-    }
-    fn save_prepared(
-        &self,
-        parent: Option<shell_contract::WindowId>,
-        options: shell_contract::hosts::FileDialog,
-        target: shell_contract::ipc::RecoveryOpenTarget,
-        snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-        done: Box<
-            dyn FnOnce(Result<Option<shell_contract::ipc::RecoveryPreparedDestination>, String>)
-                + Send,
-        >,
-    ) {
-        done(shell_contract::hosts::synthetic::recovery_save(
-            &target,
-            &snapshot,
-            || self.save(parent, &options),
-        ));
-    }
-    fn open_owned(
-        &self,
-        parent: Option<WindowId>,
-        options: FileDialog,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<Vec<std::path::PathBuf>>, String>) + Send>,
-    ) {
-        done(
-            synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                .map(|()| self.open(parent, &options)),
-        );
-    }
-    fn save_owned(
-        &self,
-        parent: Option<WindowId>,
-        options: FileDialog,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-    ) {
-        done(
-            synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                .map(|()| self.save(parent, &options)),
-        );
-    }
-    fn message_owned(
-        &self,
-        parent: Option<WindowId>,
-        options: MessageBox,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-    ) {
-        done(
-            synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                .map(|()| self.message(parent, &options)),
-        );
-    }
-    fn save_owned_many(
-        &self,
-        parent: Option<WindowId>,
-        options: FileDialog,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-    ) {
-        done(shell_contract::hosts::synthetic::admit_many(
-            &origin,
-            &participants,
-            &cancel,
-            &pending,
-            || self.save(parent, &options),
-        ));
-    }
-    fn message_owned_many(
-        &self,
-        parent: Option<WindowId>,
-        options: MessageBox,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-    ) {
-        done(shell_contract::hosts::synthetic::admit_many(
-            &origin,
-            &participants,
-            &cancel,
-            &pending,
-            || self.message(parent, &options),
-        ));
-    }
-    fn open(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<Vec<PathBuf>> {
-        self.asked.lock().unwrap().push((parent, options.clone()));
-        self.opens.lock().unwrap().pop_front()
-    }
-    fn save(&self, _: Option<WindowId>, _: &FileDialog) -> Option<PathBuf> {
-        None
-    }
-    fn message(&self, _: Option<WindowId>, _: &MessageBox) -> MessageBoxAnswer {
-        MessageBoxAnswer {
-            response: 0,
-            checkbox_checked: false,
-        }
-    }
-    fn error(&self, _: &str, _: &str) {}
-}
-
-#[derive(Default)]
-struct FakeOs(Mutex<Vec<String>>);
-
-impl OsShell for FakeOs {
-    fn open_external(&self, url: &str) -> Result<(), String> {
-        self.0.lock().unwrap().push(url.to_owned());
-        Ok(())
-    }
-    fn open_path(&self, _: &std::path::Path) -> String {
-        String::new()
-    }
-    fn show_item_in_folder(&self, _: &std::path::Path) {}
-    fn trash_item(&self, _: &std::path::Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn trash_item_authorized(
-        &self,
-        path: &std::path::Path,
-        admit: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        admit(&mut || self.trash_item(path))
-    }
-}
-
-struct Main;
-
-impl MainWindow for Main {
-    fn view(&self) -> Option<ViewId> {
-        Some(ViewId(1))
-    }
-    fn window(&self) -> Option<WindowId> {
-        Some(WindowId(1))
-    }
+/// the states pushed to a view, oldest first
+fn generate_states(events: &FakeEvents, view: u32) -> Vec<IpcValue> {
+    events
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, c, _)| *t == Target::View(ViewId(view)) && *c == "generate:state")
+        .map(|(_, _, args)| args[0].clone())
+        .collect()
 }
 
 /// the window the generate window opens as, and its page
@@ -380,30 +81,6 @@ struct World {
 #[derive(Default)]
 struct FakeShell(Arc<Mutex<World>>);
 
-struct ModeledCommittedTarget(shell_contract::runtime::RendererGeneration, CancelToken);
-
-impl GenerateCommittedTarget for ModeledCommittedTarget {
-    fn created(&self) -> &shell_contract::runtime::RendererGeneration {
-        &self.0
-    }
-    fn validate_target(&self) -> Result<(), String> {
-        if self.0.is_active() && !self.1.is_cancelled() {
-            Ok(())
-        } else {
-            Err("modeled generated target was replaced".into())
-        }
-    }
-    fn with_terminal_commit(
-        &self,
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.0
-            .with_active(|| self.1.with_active(effect))
-            .flatten()
-            .ok_or("modeled generated target was replaced")?
-    }
-}
-
 impl FakeShell {
     fn note(&self, line: impl Into<String>) {
         self.0.lock().unwrap().log.push(line.into());
@@ -414,7 +91,20 @@ impl FakeShell {
     }
 }
 
+macro_rules! note_window_ops {
+    ($($method:ident => $label:expr,)*) => {
+        $(
+            fn $method(&self, _: &GenerateAuthority, _: WindowId) -> Result<(), String> {
+                self.note($label);
+                Ok(())
+            }
+        )*
+    };
+}
+
 impl GenerateShell for FakeShell {
+    synthetic_generate_shell_stubs!("no engine");
+
     fn check_authority(&self, authority: &GenerateAuthority) -> Result<(), String> {
         // The fake models cancellation explicitly; it does not grant native access.
         authority.check_cancelled()?;
@@ -428,41 +118,6 @@ impl GenerateShell for FakeShell {
             return Err("model native event origin does not match its bound document".into());
         }
         self.0.lock().unwrap().authorities.push(authority.clone());
-        Ok(())
-    }
-    fn show_open_dialog(
-        &self,
-        authority: &GenerateAuthority,
-        dialogs: DialogsHost,
-        parent: WindowId,
-        options: &FileDialog,
-    ) -> Result<Option<Vec<PathBuf>>, String> {
-        self.check_authority(authority)?;
-        Ok(dialogs.open(Some(parent), options))
-    }
-    fn open_external(
-        &self,
-        authority: &GenerateAuthority,
-        os: OsShellHost,
-        url: &str,
-    ) -> Result<(), String> {
-        self.check_authority(authority)?;
-        os.open_external(url)
-    }
-    fn send_state(
-        &self,
-        authority: &GenerateAuthority,
-        events: Arc<dyn EventSink>,
-        view: ViewId,
-        state: &GenerateWindowState,
-    ) -> Result<(), String> {
-        self.check_authority(authority)?;
-        let value = serde_json::to_value(state).map_err(|error| error.to_string())?;
-        events.emit(
-            Target::View(view),
-            "generate:state",
-            vec![super::ipc_of(&value)],
-        );
         Ok(())
     }
     fn create_window(
@@ -506,18 +161,6 @@ impl GenerateShell for FakeShell {
     ) -> Result<bool, String> {
         Ok(false)
     }
-    fn window_restore(&self, _authority: &GenerateAuthority, _: WindowId) -> Result<(), String> {
-        self.note("restore");
-        Ok(())
-    }
-    fn window_show(&self, _authority: &GenerateAuthority, _: WindowId) -> Result<(), String> {
-        self.note("show");
-        Ok(())
-    }
-    fn window_focus(&self, _authority: &GenerateAuthority, _: WindowId) -> Result<(), String> {
-        self.note("focus");
-        Ok(())
-    }
     fn window_close(
         &self,
         _authority: &GenerateAuthority,
@@ -550,14 +193,6 @@ impl GenerateShell for FakeShell {
         self.note(format!("overlay {}", o.color));
         Ok(())
     }
-    fn watch_theme(&self, _authority: &GenerateAuthority, _: WindowId) -> Result<(), String> {
-        self.note("watch");
-        Ok(())
-    }
-    fn unwatch_theme(&self, _authority: &GenerateAuthority, _: WindowId) -> Result<(), String> {
-        self.note("unwatch");
-        Ok(())
-    }
     fn renderer_url(&self) -> Option<String> {
         None
     }
@@ -570,13 +205,13 @@ impl GenerateShell for FakeShell {
         self.note(format!("loadURL {url}"));
         Ok(())
     }
-    fn window_load_generate_page(
-        &self,
-        _authority: &GenerateAuthority,
-        _: WindowId,
-    ) -> Result<(), String> {
-        self.note("loadFile");
-        Ok(())
+    note_window_ops! {
+        window_restore => "restore",
+        window_show => "show",
+        window_focus => "focus",
+        watch_theme => "watch",
+        unwatch_theme => "unwatch",
+        window_load_generate_page => "loadFile",
     }
     fn should_use_dark_colors(&self, _authority: &GenerateAuthority) -> Result<bool, String> {
         Ok(false)
@@ -657,19 +292,6 @@ impl GenerateShell for FakeShell {
         };
         finish(result)
     }
-    fn can_open_converted(&self) -> bool {
-        false
-    }
-    fn open_converted_tab(
-        &self,
-        _authority: &GenerateAuthority,
-        _: ConvertedDocument,
-        _: Option<NewDocumentOpener>,
-        _: GenerateOpenRequest,
-        then: Box<dyn FnOnce(GenerateOpenResult) + Send>,
-    ) {
-        then(Err("no conversions here".to_owned()))
-    }
     fn open_documents(
         &self,
         _authority: &GenerateAuthority,
@@ -749,75 +371,39 @@ impl GenerateShell for FakeShell {
             text: Some(text),
         })
     }
-    fn not_topic_marks(&self) -> [String; 2] {
-        ["(boundary)".to_owned(), "(relationship)".to_owned()]
-    }
-    fn first_sheet_root(
-        &self,
-        _authority: &GenerateAuthority,
-        _: &str,
-        _: &str,
-    ) -> Result<XmindTopic, String> {
-        Err("no engine".to_owned())
-    }
-    fn create_xmind_document_from_outline(
-        &self,
-        _authority: &GenerateAuthority,
-        _: &str,
-        _: &str,
-    ) -> Result<(), String> {
-        Err("no engine".to_owned())
-    }
-    fn open_blank_deck(&self, _authority: &GenerateAuthority) -> Result<u64, String> {
-        Err("no engine".to_owned())
-    }
-    fn apply_deck_op(
-        &self,
-        _authority: &GenerateAuthority,
-        _: u64,
-        _: &JsonValue,
-    ) -> Result<OpOutcome, String> {
-        Err("no engine".to_owned())
-    }
-    fn save_deck(&self, _authority: &GenerateAuthority, _: u64) -> Result<Vec<u8>, String> {
-        Err("no engine".to_owned())
-    }
     fn release_conversion_resources(&self, _: &GenerateAuthority) {
         self.0.lock().unwrap().conversion_cleanups += 1;
     }
 }
 
 struct Rig {
-    core: Arc<Core>,
-    events: Arc<Events>,
+    core: Arc<CondvarQueue>,
+    events: Arc<FakeEvents>,
     shell: Arc<FakeShell>,
-    dialogs: Arc<FakeDialogs>,
-    os: Arc<FakeOs>,
+    dialogs: Arc<RecordingDialogs>,
+    os: Arc<FakeOsShell>,
     port: GenerateWindowPort,
     dir: PathBuf,
 }
 
 fn rig(name: &str) -> Rig {
-    rig_with_workers(name, Arc::new(Inline))
+    rig_with_workers(name, Arc::new(InlineWorkers))
 }
 
 fn rig_with_workers(name: &str, workers: Arc<dyn Workers>) -> Rig {
-    let dir = std::env::temp_dir().join(format!("generate-port-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let core = Arc::new(Core::default());
-    let events = Arc::new(Events::default());
+    let dir = temp_dir("generate-port", name);
+    let core = Arc::new(CondvarQueue::non_current());
+    let events = Arc::new(FakeEvents::untracked());
     let shell = Arc::new(FakeShell::default());
-    let dialogs = Arc::new(FakeDialogs::default());
-    let os = Arc::new(FakeOs::default());
-    let inline = Arc::new(Inline);
+    let dialogs = Arc::new(RecordingDialogs::default());
+    let os = Arc::new(FakeOsShell::default());
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-        ui: inline.clone(),
+        ui: Arc::new(InlineThread::non_current()),
         core: core.clone(),
         workers,
         events: events.clone(),
-        views: inline,
-        paths: Arc::new(Dir(dir.clone())),
+        views: Arc::new(NoViews),
+        paths: Arc::new(FlatPaths(dir.clone())),
         hosts: Arc::new(Hosts::default()),
     });
     let port = GenerateWindowPort::new(
@@ -825,7 +411,7 @@ fn rig_with_workers(name: &str, workers: Arc<dyn Workers>) -> Rig {
         shell.clone(),
         dialogs.clone(),
         os.clone(),
-        Arc::new(Main),
+        Arc::new(FakeMainWindow::fixed(ViewId(1), WindowId(1))),
         Rc::new(std::cell::RefCell::new(HandoffStore::new(false))),
     );
     Rig {
@@ -854,25 +440,15 @@ impl Rig {
         view: u32,
         f: impl FnOnce(&GenerateWindowPort, &CallContext, Responder),
     ) -> Slot {
-        let slot: Slot = Arc::default();
-        let out = slot.clone();
-        let cx = CallContext {
-            sender: Sender {
-                view: ViewId(view),
-                window: WindowId(view),
-                surface: Surface::Shell,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        };
-        f(
-            &self.port,
-            &cx,
-            Responder::new(move |r| *out.lock().unwrap() = Some(r)),
-        );
-        self.core.run();
+        let (responder, slot) = capture_reply();
+        let cx = call_context(view, view, Surface::Shell);
+        f(&self.port, &cx, responder);
+        self.core.run_all();
         slot
+    }
+
+    fn states(&self, view: u32) -> Vec<IpcValue> {
+        generate_states(&self.events, view)
     }
 
     /// Home asks for the window with these files
@@ -889,23 +465,12 @@ impl Rig {
     }
 }
 
-fn s(text: &str) -> IpcValue {
-    IpcValue::String(text.to_owned())
-}
-
 fn answer(slot: &Slot) -> Reply {
     slot.lock().unwrap().clone().expect("answered")
 }
 
 fn field(value: &IpcValue, key: &str) -> IpcValue {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| panic!("no {key} in {value:?}")),
-        other => panic!("{other:?} is not an object"),
-    }
+    field_of(value, key).unwrap_or_else(|| panic!("no {key} in {value:?}"))
 }
 
 fn items(value: IpcValue) -> Vec<IpcValue> {
@@ -941,7 +506,7 @@ fn home_opens_the_window_over_the_shell_window_and_the_page_gets_its_state() {
     );
     assert!(log.contains(&"loadFile".to_owned()));
     // the state is pushed to the window's page, ending with the rows read
-    let states = r.events.states(GEN_VIEW);
+    let states = r.states(GEN_VIEW);
     let last = states.last().expect("a state was pushed");
     assert_eq!(field(last, "readyCount"), IpcValue::Number(1.0));
     assert_eq!(field(last, "canMake"), IpcValue::Bool(true));
@@ -1022,10 +587,10 @@ fn the_pages_questions_are_answered_only_for_the_window_itself() {
     assert_eq!(state(1), Ok(IpcValue::Null));
     assert_ne!(state(GEN_VIEW), Ok(IpcValue::Null));
     // an outsider changes nothing
-    let pushed = r.events.states(GEN_VIEW).len();
+    let pushed = r.states(GEN_VIEW).len();
     let slot = r.call(1, |p, cx, re| p.generate_set_kind(cx, vec![s("html")], re));
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
-    assert_eq!(r.events.states(GEN_VIEW).len(), pushed);
+    assert_eq!(r.states(GEN_VIEW).len(), pushed);
 }
 
 // ---- the window's own channels ----
@@ -1051,17 +616,14 @@ fn kind_and_removal_change_the_state_and_push_it() {
     });
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
     assert_eq!(field(&r.state(), "kind"), s("html"));
-    assert_eq!(
-        field(r.events.states(GEN_VIEW).last().unwrap(), "kind"),
-        s("html")
-    );
+    assert_eq!(field(r.states(GEN_VIEW).last().unwrap(), "kind"), s("html"));
 
     // a kind that is not one is ignored
-    let pushed = r.events.states(GEN_VIEW).len();
+    let pushed = r.states(GEN_VIEW).len();
     r.call(GEN_VIEW, |p, cx, re| {
         p.generate_set_kind(cx, vec![s("nope")], re)
     });
-    assert_eq!(r.events.states(GEN_VIEW).len(), pushed);
+    assert_eq!(r.states(GEN_VIEW).len(), pushed);
 
     let key = field(&items(field(&r.state(), "materials"))[0], "key");
     r.call(GEN_VIEW, |p, cx, re| {
@@ -1161,13 +723,13 @@ fn the_picker_runs_off_the_core_thread_and_its_files_join_the_list() {
         .opens
         .lock()
         .unwrap()
-        .push_back(vec![PathBuf::from(&b)]);
+        .push_back(Some(vec![PathBuf::from(&b)]));
     let slot = r.call(GEN_VIEW, |p, cx, re| {
         p.generate_add_materials(cx, vec![], re)
     });
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
     assert_eq!(items(field(&r.state(), "materials")).len(), 2);
-    let asked = r.dialogs.asked.lock().unwrap().clone();
+    let asked = r.dialogs.seen_open.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].0, Some(GEN_WINDOW));
     assert_eq!(asked[0].1.properties, vec!["openFile", "multiSelections"]);
@@ -1187,7 +749,7 @@ fn the_picker_runs_off_the_core_thread_and_its_files_join_the_list() {
 
     // another sender never reaches the picker
     r.call(1, |p, cx, re| p.generate_add_materials(cx, vec![], re));
-    assert_eq!(r.dialogs.asked.lock().unwrap().len(), 2);
+    assert_eq!(r.dialogs.seen_open.lock().unwrap().len(), 2);
 }
 
 // ---- steps that wait ----
@@ -1239,7 +801,7 @@ fn save_waits_for_the_editor_then_reads_the_row_again() {
         }
     );
     assert_eq!(
-        field(r.events.states(GEN_VIEW).last().unwrap(), "saving"),
+        field(r.states(GEN_VIEW).last().unwrap(), "saving"),
         IpcValue::Array(vec![s(&path)])
     );
     // other calls are answered while the save waits
@@ -1248,7 +810,7 @@ fn save_waits_for_the_editor_then_reads_the_row_again() {
     // the editor saved: its tab is clean, and the call answers
     r.shell.0.lock().unwrap().tabs[0].dirty = false;
     then(SaveAnswer::ToPath(Ok(())));
-    r.core.run();
+    r.core.run_all();
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
     let state = r.state();
     assert_eq!(field(&state, "saving"), IpcValue::Array(Vec::new()));
@@ -1271,7 +833,7 @@ fn a_save_that_fails_is_reported_in_the_state() {
     then(SaveAnswer::ToPath(Err(
         main_core::shell::renderer_disposal::Failure("disk full".to_owned()),
     )));
-    r.core.run();
+    r.core.run_all();
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
     assert_eq!(field(&r.state(), "failure"), s("save"));
 }
@@ -1338,25 +900,25 @@ fn focus_rereads_and_closed_unwatches_through_the_listeners() {
     let events = r.shell.0.lock().unwrap().events.clone().unwrap();
     fs::remove_file(&a).unwrap();
     events.focus();
-    r.core.run();
+    r.core.run_all();
     assert_eq!(field(&r.state(), "readyCount"), IpcValue::Number(0.0));
 
     events.theme_updated();
-    r.core.run();
+    r.core.run_all();
     // macOS draws the native frame itself: only the other platforms set the overlay
     let set = r.shell.log().iter().any(|l| l.starts_with("overlay "));
     assert_eq!(set, crate::secrets::PLATFORM != "darwin");
 
     events.open_link(events.identity.clone(), "https://example.com/a".to_owned());
     events.open_link(events.identity.clone(), "javascript:alert(1)".to_owned());
-    r.core.run();
+    r.core.run_all();
     assert_eq!(
-        *r.os.0.lock().unwrap(),
+        *r.os.opened_external.lock().unwrap(),
         vec!["https://example.com/a".to_owned()]
     );
 
     events.closed();
-    r.core.run();
+    r.core.run_all();
     assert!(r.shell.log().contains(&"unwatch".to_owned()));
     assert_eq!(
         answer(&r.call(GEN_VIEW, |p, cx, re| p.generate_get_state(cx, vec![], re))),
@@ -1380,7 +942,7 @@ fn an_editors_menu_opens_the_window_with_its_document_and_the_new_tab_follows_it
             CancelToken::default(),
         ),
     );
-    r.core.run();
+    r.core.run_all();
     let log = r.shell.log();
     assert!(log[0].ends_with("parent=Some(3)"), "{log:?}");
     let state = r.state();
@@ -1449,14 +1011,14 @@ fn a_tab_still_dirty_after_its_save_is_looked_at_again_when_the_timer_fires() {
         .expect("a save command");
     // the editor answered, but its tab still reports the changes
     then(SaveAnswer::ToPath(Ok(())));
-    r.core.run();
+    r.core.run_all();
     assert!(slot.lock().unwrap().is_none());
     let (ms, timer) = r.shell.0.lock().unwrap().timers.pop().expect("a timer");
     assert_eq!(ms, 600.0);
 
     r.shell.0.lock().unwrap().tabs[0].dirty = false;
     timer();
-    r.core.run();
+    r.core.run_all();
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
     let rows = items(field(&r.state(), "materials"));
     assert_eq!(field(&rows[0], "state"), s("ready"));
@@ -1472,12 +1034,12 @@ fn the_factory_needs_its_hosts_and_provides_the_one_store() {
 
     let make = |hosts: Hosts| {
         shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-            ui: Arc::new(Inline),
-            core: Arc::new(Core::default()),
-            workers: Arc::new(Inline),
-            events: Arc::new(Events::default()),
-            views: Arc::new(Inline),
-            paths: Arc::new(Dir(std::env::temp_dir())),
+            ui: Arc::new(InlineThread::non_current()),
+            core: Arc::new(CondvarQueue::non_current()),
+            workers: Arc::new(InlineWorkers),
+            events: Arc::new(FakeEvents::untracked()),
+            views: Arc::new(NoViews),
+            paths: Arc::new(FlatPaths(std::env::temp_dir())),
             hosts: Arc::new(hosts),
         })
     };
@@ -1491,9 +1053,9 @@ fn the_factory_needs_its_hosts_and_provides_the_one_store() {
 
     let mut hosts = Hosts::default();
     hosts.insert::<GenerateShellHost>(Arc::new(FakeShell::default()));
-    hosts.insert::<DialogsHost>(Arc::new(FakeDialogs::default()));
-    hosts.insert::<OsShellHost>(Arc::new(FakeOs::default()));
-    hosts.insert::<MainWindowHost>(Arc::new(Main));
+    hosts.insert::<DialogsHost>(Arc::new(RecordingDialogs::default()));
+    hosts.insert::<OsShellHost>(Arc::new(FakeOsShell::default()));
+    hosts.insert::<MainWindowHost>(Arc::new(FakeMainWindow::fixed(ViewId(1), WindowId(1))));
     assert!((factory.0)(&make(hosts), &provided).is_ok());
     // the store and the make window entry are for the other batches to find
     assert_eq!(
@@ -1530,7 +1092,7 @@ fn captured_home_authority_survives_listing_and_cancellation_stops_creation() {
         Responder::new(move |reply| *result.lock().unwrap() = Some(reply)),
     );
     cancel.cancel();
-    r.core.run();
+    r.core.run_all();
     assert!(answer(&slot).is_err());
     let world = r.shell.0.lock().unwrap();
     assert!(!world.window_open);
@@ -1569,7 +1131,7 @@ fn owner_loss_without_request_cancel_stops_an_async_continuation() {
         Responder::new(move |reply| *result.lock().unwrap() = Some(reply)),
     );
     loss.cancel();
-    r.core.run();
+    r.core.run_all();
     assert!(answer(&slot).is_err());
     assert!(!r.shell.0.lock().unwrap().window_open);
 }
@@ -1608,7 +1170,7 @@ fn event_binding_cannot_rebind_or_revive_after_closed() {
             )
             .is_err()
     );
-    r.core.run();
+    r.core.run_all();
     assert!(
         !r.shell
             .log()
@@ -1625,16 +1187,16 @@ fn a_native_ready_event_cannot_substitute_another_document() {
     let events = r.shell.0.lock().unwrap().events.clone().unwrap();
     let before = r.shell.log();
     events.ready_to_show(NativeContext::new("different-document"));
-    r.core.run();
+    r.core.run_all();
     assert_eq!(r.shell.log(), before);
     events.ready_to_show(events.identity.clone());
-    r.core.run();
+    r.core.run_all();
     assert!(r.shell.log().contains(&"show".into()));
 }
 
 #[test]
 fn a_floating_inspection_never_runs_after_its_original_owner_is_lost() {
-    let workers = Arc::new(Core::default());
+    let workers = Arc::new(CondvarQueue::non_current());
     let r = rig_with_workers("cancel-inspection", workers.clone());
     let path = r.file("material.txt", "hello");
     let loss = CancelToken::default();
@@ -1659,14 +1221,14 @@ fn a_floating_inspection_never_runs_after_its_original_owner_is_lost() {
         vec![IpcValue::Array(vec![s(&path)])],
         Responder::new(move |reply| *result.lock().unwrap() = Some(reply)),
     );
-    r.core.run();
+    r.core.run_all();
     assert_eq!(answer(&slot), Ok(IpcValue::Undefined));
-    assert!(!workers.0.lock().unwrap().is_empty());
-    let before = r.events.states(GEN_VIEW);
+    assert!(workers.len() > 0);
+    let before = r.states(GEN_VIEW);
     loss.cancel();
-    workers.run();
-    r.core.run();
-    assert_eq!(r.events.states(GEN_VIEW), before);
+    workers.run_all();
+    r.core.run_all();
+    assert_eq!(r.states(GEN_VIEW), before);
     assert!(
         !r.shell
             .log()
@@ -1699,7 +1261,7 @@ fn committed_target_completion_survives_later_source_cancellation() {
         vec![s("make a deck")],
         Responder::new(move |reply| *result.lock().unwrap() = Some(reply)),
     );
-    r.core.run();
+    r.core.run_all();
     assert!(slot.lock().unwrap().is_none());
     let then = r
         .shell
@@ -1710,12 +1272,12 @@ fn committed_target_completion_survives_later_source_cancellation() {
         .pop()
         .expect("actual tab completion pending");
     cancel.cancel();
-    let before = r.events.states(GEN_VIEW);
+    let before = r.states(GEN_VIEW);
     then(Ok(()));
-    r.core.run();
+    r.core.run_all();
     assert_eq!(answer(&slot), Ok(IpcValue::Bool(true)));
     assert!(!r.shell.0.lock().unwrap().window_open);
-    assert_eq!(r.events.states(GEN_VIEW), before);
+    assert_eq!(r.states(GEN_VIEW), before);
 }
 
 #[test]
@@ -1739,7 +1301,7 @@ fn make_closes_only_after_the_target_tab_reports_success() {
         .expect("actual tab completion pending");
     then(Ok(()));
     assert!(slot.lock().unwrap().is_none());
-    r.core.run();
+    r.core.run_all();
     assert_eq!(answer(&slot), Ok(IpcValue::Bool(true)));
     assert!(!r.shell.0.lock().unwrap().window_open);
 }
@@ -1780,7 +1342,7 @@ fn a_successful_target_transfer_is_not_undone_by_normal_generate_close() {
         vec![s("make a deck")],
         Responder::new(move |reply| *result.lock().unwrap() = Some(reply)),
     );
-    r.core.run();
+    r.core.run_all();
     assert!(loss.is_cancelled());
     assert_eq!(answer(&slot), Ok(IpcValue::Bool(true)));
     assert!(!r.shell.0.lock().unwrap().window_open);
@@ -1805,7 +1367,7 @@ fn a_committed_target_replaced_before_terminal_apply_cannot_close_the_generate_w
     };
     then(Ok(()));
     target.revoke();
-    r.core.run();
+    r.core.run_all();
     assert!(answer(&slot).is_err());
     assert!(r.shell.0.lock().unwrap().window_open);
 }
@@ -1851,7 +1413,7 @@ fn material_reveal_waits_for_actual_focus_outcome() {
         } else {
             Ok(())
         });
-        r.core.run();
+        r.core.run_all();
         if failed {
             assert!(answer(&slot).is_err());
             assert!(!r.shell.log().iter().any(|line| line == "reveal md"));
@@ -1882,7 +1444,7 @@ fn native_target_loss_without_renderer_replacement_rejects_terminal_commit() {
     then(Ok(()));
     native_loss.cancel();
     assert!(generation.is_active());
-    r.core.run();
+    r.core.run_all();
     assert!(answer(&slot).is_err());
     assert!(r.shell.0.lock().unwrap().window_open);
 }

@@ -160,15 +160,7 @@ struct Core {
     state: RefCell<State>,
 }
 
-thread_local! {
-    static CORES: RefCell<Vec<Rc<Core>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with the core registered at `index`, on the core thread
-fn with_core<R>(index: usize, f: impl FnOnce(&Rc<Core>) -> R) -> Option<R> {
-    let core = CORES.with(|cores| cores.borrow().get(index).cloned())?;
-    Some(f(&core))
-}
+crate::core_table!(Core);
 
 /// `Date.now()`
 fn now_ms() -> f64 {
@@ -562,29 +554,24 @@ impl AppAiImagePort {
     }
 }
 
+macro_rules! forward_app_image {
+    ($($method:ident => $app:ident),* $(,)?) => {
+        $(
+            fn $method(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
+                self.generate(App::$app, cx, &args, reply)
+            }
+        )*
+    };
+}
+
 impl AppAiImage for AppAiImagePort {
-    fn docs_ai_generate_image(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.generate(App::Docs, cx, &args, reply)
-    }
-
-    fn html_ai_generate_image(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.generate(App::Html, cx, &args, reply)
-    }
-
-    fn hwp_ai_generate_image(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.generate(App::Hwp, cx, &args, reply)
-    }
-
-    fn markdown_ai_generate_image(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.generate(App::Markdown, cx, &args, reply)
-    }
-
-    fn mindmap_ai_generate_image(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.generate(App::Mindmap, cx, &args, reply)
-    }
-
-    fn sheets_ai_generate_image(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.generate(App::Sheets, cx, &args, reply)
+    forward_app_image! {
+        docs_ai_generate_image => Docs,
+        html_ai_generate_image => Html,
+        hwp_ai_generate_image => Hwp,
+        markdown_ai_generate_image => Markdown,
+        mindmap_ai_generate_image => Mindmap,
+        sheets_ai_generate_image => Sheets,
     }
 }
 

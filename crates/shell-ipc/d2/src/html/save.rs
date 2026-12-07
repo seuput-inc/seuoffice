@@ -12,12 +12,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use jscompat::node_path::host::{basename, dirname, extname, join, resolve};
+use jscompat::node_path::host::{dirname, extname, join, resolve};
 use main_core::html::asset_lifecycle::{
-    copy_image_into_owned_assets, extract_html_asset_references, pending_owned_assets_for_document,
-    prepare_assets_for_save_as, reconcile_owned_assets, resolve_safe_relative_image_path,
-    resolve_source_pending_after_save_as, rollback_prepared_save_as_assets,
-    write_image_into_owned_assets,
+    copy_image_into_owned_assets, pending_owned_assets_for_document,
+    resolve_safe_relative_image_path, write_image_into_owned_assets,
 };
 use main_core::html::asset_mime::{ASSET_SNIFF_BYTES, editable_image_mime};
 use main_core::html::marked_html::{
@@ -27,7 +25,6 @@ use main_core::html::preview_document::{asset_base_href, build_preview_document}
 use main_core::html::single_file_html::{
     inline_images_for_single_file, single_file_export_base_name,
 };
-use main_core::packages::electron_utils::atomic_write::atomic_write_file;
 use main_core::packages::electron_utils::fetch_image_bytes::fetch_image_bytes;
 use shell_contract::hosts::OsShellHost;
 use shell_contract::ipc::{RegisterError, Responder};
@@ -415,13 +412,7 @@ impl From<MarksLeft> for PlanError {
     }
 }
 
-/// `resolveSaveTarget`'s answer
-enum SaveTarget {
-    DefaultDirectory,
-    Canceled,
-    Path(String),
-    Dialog(jscompat::JsObject<jscompat::JsonValue>),
-}
+use super::text_doc::owned_write::{self, ResolvedSaveTarget, SaveDialogSpec};
 
 /// `exportHtmlOfSaveText(text)`: the renderer's `serializeDocText` undone
 fn export_html_of_save_text(text: &str) -> String {
@@ -455,109 +446,34 @@ impl Exporter {
         suggested: Option<&str>,
         default_name: Option<&str>,
         owned: Option<&OwnedSave>,
-    ) -> Result<SaveTarget, shell_contract::IpcError> {
-        let docs = &self.e.docs;
-        let current = docs.save_path(view);
-        if !save_as && let Some(current) = &current {
-            return Ok(SaveTarget::Path(current.clone()));
-        }
-        // AI auto-naming: silent first save of an untitled document
-        if !save_as
-            && current.is_none()
-            && let Some(suggested) = suggested
-        {
-            let base = file_name_base(suggested);
-            if !base.is_empty() {
-                let dir = match owned {
-                    Some(owner) => match owner.default_directory() {
-                        Some(path) => path.to_owned(),
-                        None => return Ok(SaveTarget::DefaultDirectory),
-                    },
-                    None => docs.default_save_dir()?,
-                };
-                let mut target = join(&[&dir, &format!("{base}.html")]);
-                let mut n = 1;
-                while Path::new(&target).exists() {
-                    target = join(&[&dir, &format!("{base}-{n}.html")]);
-                    n += 1;
-                }
-                return Ok(SaveTarget::Path(target));
-            }
-        }
-        let offer_exports = save_as;
+    ) -> Result<ResolvedSaveTarget, shell_contract::IpcError> {
         let lang = self.lang();
-        // an untitled page starts in the folder a recovered copy came from,
-        // else in its panel's project, else in the default save folder
-        let recovered = if current.is_some() {
-            None
-        } else {
-            docs.recovery().save_as_default_path(view)
-        };
-        let folder = match (&current, &recovered) {
-            (Some(current), _) => dirname(current),
-            (None, Some(recovered)) => dirname(recovered),
-            (None, None) => match self.e.shell.new_document_dir(view) {
-                Some(dir) => dir.to_string_lossy().into_owned(),
-                None => match owned {
-                    Some(owner) => match owner.default_directory() {
-                        Some(path) => path.to_owned(),
-                        None => return Ok(SaveTarget::DefaultDirectory),
-                    },
-                    None => docs.default_save_dir()?,
-                },
-            },
-        };
-        let proposed = default_name.map(file_name_base).unwrap_or_default();
-        let default_path = if !proposed.is_empty() {
-            let ext = current
-                .as_deref()
-                .map_or_else(|| ".html".to_owned(), extname);
-            join(&[&folder, &format!("{proposed}{ext}")])
-        } else if let Some(current) = &current {
-            join(&[&dirname(current), &basename(current, None)])
-        } else {
-            recovered.unwrap_or_else(|| {
-                join(&[
-                    &folder,
-                    &format!("{}.html", tr(&lang, "Untitled", "제목 없음")),
-                ])
-            })
-        };
         let mut filters = vec![(
             tr(&lang, "HTML Documents", "HTML 문서"),
             vec!["html", "htm"],
         )];
-        if offer_exports {
+        if save_as {
             filters.push((tr(&lang, "PDF Document", "PDF 문서"), vec!["pdf"]));
             filters.push((tr(&lang, "Word Document", "Word 문서"), vec!["docx"]));
             filters.push((odt_filter_name(&lang), vec!["odt"]));
         }
-        let options = dialog_options(
-            Some(tr(&lang, "Save HTML Document", "HTML 문서 저장")),
-            Some(if offer_exports {
-                strip_html_ext(&default_path)
-            } else {
-                default_path
-            }),
-            &filters,
-            &[],
-        );
-        if owned.is_some() {
-            return Ok(SaveTarget::Dialog(options));
-        }
-        let picked = docs.save_dialog(view, options, None);
-        let Some(picked) = picked else {
-            return Ok(SaveTarget::Canceled);
-        };
-        // a dialog that does not add the chosen type's extension leaves a
-        // bare name: the default type is HTML
-        Ok(SaveTarget::Path(
-            if offer_exports && extname(&picked).is_empty() {
-                format!("{picked}.html")
-            } else {
-                picked
+        owned_write::resolve_save_target(
+            &self.e.docs,
+            || self.e.shell.new_document_dir(view),
+            view,
+            save_as,
+            suggested,
+            default_name,
+            owned,
+            SaveDialogSpec {
+                default_ext: ".html",
+                offer_exports: save_as,
+                append_ext_when_bare: save_as,
+                strip_ext: strip_html_ext,
+                dialog_title: tr(&lang, "Save HTML Document", "HTML 문서 저장"),
+                filters,
             },
-        ))
+        )
     }
 
     /// `html:save`
@@ -743,8 +659,8 @@ impl Exporter {
                     owned.as_ref(),
                 ) {
                     Err(error) => return done(failure(error.message)),
-                    Ok(SaveTarget::Canceled) => return done(canceled()),
-                    Ok(SaveTarget::DefaultDirectory) => {
+                    Ok(ResolvedSaveTarget::Picked(None)) => return done(canceled()),
+                    Ok(ResolvedSaveTarget::DefaultDirectory) => {
                         let owner = owned.clone().expect("owned default directory");
                         let me = Rc::clone(self);
                         let input = request.clone();
@@ -764,7 +680,7 @@ impl Exporter {
                             }
                         });
                     }
-                    Ok(SaveTarget::Dialog(options)) => {
+                    Ok(ResolvedSaveTarget::Dialog(options)) => {
                         let me = Rc::clone(self);
                         let input = request.clone();
                         let cancel = cancel.clone();
@@ -793,10 +709,10 @@ impl Exporter {
                             }
                         });
                     }
-                    Ok(SaveTarget::Path(p)) if p.is_empty() => {
+                    Ok(ResolvedSaveTarget::Picked(Some(p))) if p.is_empty() => {
                         return done(failure("html: no save target"));
                     }
-                    Ok(SaveTarget::Path(p)) => p,
+                    Ok(ResolvedSaveTarget::Picked(Some(p))) => p,
                 },
             };
         let export_as = if save_as {
@@ -848,206 +764,77 @@ impl Exporter {
                 ),
             };
         }
+        let placed_flag = resolved.as_ref().is_some_and(|(_, placed)| *placed) || placed.is_some();
         if let Some(owner) = owned.take() {
-            let input = super::text_doc::owned_write::Input {
+            let input = owned_write::Input {
                 html: true,
                 view,
                 text: text.clone(),
                 image_sources,
-                current: path_at_request.clone(),
-                target: target.clone(),
-                placed: resolved.as_ref().is_some_and(|(_, placed)| *placed) || placed.is_some(),
+                current: path_at_request,
+                target,
+                placed: placed_flag,
                 save_as,
                 pending: pending_at_request,
             };
             let shell = self.e.shell.clone();
-            let changed = path_at_request.as_deref() != Some(target.as_str());
-            let finish = owner.clone();
-            let acknowledged = Rc::clone(docs);
-            return docs.write_owned(input, recovery_at_request, owner, move |result| {
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => return done(failure(error)),
-                };
-                if changed {
-                    let authority = finish.authority().clone();
-                    let selected = match finish.native_destination() {
-                        Ok(selected) => selected,
-                        Err(error) => return done(failure(error)),
-                    };
-                    let participants = finish.captured_participants();
-                    let additional = finish.callback_cancels();
-                    let cancel = finish.cancel();
-                    let pending = finish.pending();
-                    let effects = finish.effects().clone();
-                    let destination = finish.destination().clone();
-                    let callback: Box<
-                        dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>),
-                    > = Box::new(move |saved| match saved {
-                        Err(error) => done(failure(error)),
-                        Ok(saved) => acknowledged.finish_saved_owned(
-                            view,
-                            saved,
-                            &finish,
-                            move |published| match published {
-                                Err(error) => done(failure(error)),
-                                Ok(path) => {
-                                    let mut result = result;
-                                    if let IpcValue::Object(entries) = &mut result
-                                        && let Some((_, value)) =
-                                            entries.iter_mut().find(|(key, _)| key == "path")
-                                    {
-                                        *value = path.to_string_lossy().into_owned().into_ipc();
-                                    }
-                                    done(result)
-                                }
-                            },
-                        ),
-                    });
-                    return match authority {
-                        super::text_doc::SaveAuthority::Renderer(origin) => shell.file_saved_owned(
-                            origin,
-                            destination,
+            return owned_write::commit_owned_save(
+                docs,
+                input,
+                recovery_at_request,
+                owner,
+                move |authority,
+                      selected,
+                      participants,
+                      additional,
+                      cancel,
+                      pending,
+                      effects,
+                      destination,
+                      path,
+                      callback| match authority {
+                    super::text_doc::SaveAuthority::Renderer(origin) => shell.file_saved_owned(
+                        origin,
+                        destination,
+                        participants,
+                        cancel,
+                        pending,
+                        additional,
+                        effects,
+                        path,
+                        callback,
+                    ),
+                    super::text_doc::SaveAuthority::Native(_) => match selected {
+                        Some(selected) => shell.file_saved_native(
+                            selected,
                             participants,
                             cancel,
                             pending,
                             additional,
                             effects,
-                            target.into(),
                             callback,
                         ),
-                        super::text_doc::SaveAuthority::Native(_) => match selected {
-                            Some(selected) => shell.file_saved_native(
-                                selected,
-                                participants,
-                                cancel,
-                                pending,
-                                additional,
-                                effects,
-                                callback,
-                            ),
-                            None => {
-                                callback(Err("native save destination was not selected".into()))
-                            }
-                        },
-                    };
-                }
-                done(result)
-            });
+                        None => callback(Err("native save destination was not selected".into())),
+                    },
+                },
+                done,
+            );
         }
-        let result = self.write_save(
+        let result = owned_write::write_save_plain(
+            true,
+            docs,
             view,
             text,
             image_sources,
             &path_at_request,
             &target,
-            resolved.as_ref().is_some_and(|(_, placed)| *placed) || placed.is_some(),
+            placed_flag,
             save_as,
             &pending_at_request,
             recovery_at_request.as_ref(),
+            |path| self.e.shell.file_saved(view, path),
         );
         done(result)
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the TypeScript's locals of one handler"
-    )]
-    fn write_save(
-        &self,
-        view: ViewId,
-        text: &str,
-        mut image_sources: Vec<String>,
-        current: &Option<String>,
-        target: &str,
-        placed: bool,
-        save_as: bool,
-        pending_at_request: &[String],
-        recovery_before: Option<
-            &main_core::packages::electron_utils::recovery_store::RecoveryIdentity,
-        >,
-    ) -> IpcValue {
-        let docs = &self.e.docs;
-        let references = match extract_html_asset_references(text) {
-            Ok(r) => r,
-            Err(e) => return failure(format!("{e:?}")),
-        };
-        for source in references {
-            if !image_sources.contains(&source) {
-                image_sources.push(source);
-            }
-        }
-        let prepared = match current {
-            Some(current) if resolve(&[&dirname(current)]) != resolve(&[&dirname(target)]) => {
-                match prepare_assets_for_save_as(current, target, text, &image_sources) {
-                    Ok(p) => Some(p),
-                    Err(e) => return failure(e.message),
-                }
-            }
-            _ => None,
-        };
-        let text_to_write = prepared.as_ref().map_or(text, |p| p.text.as_str());
-        let saved_sources = prepared
-            .as_ref()
-            .map_or_else(|| image_sources.clone(), |p| p.image_sources.clone());
-        // a page placed in the project was written by the project's write guard
-        if !placed && let Err(error) = atomic_write_file(target, text_to_write.as_bytes()) {
-            if let Some(plan) = &prepared {
-                let _ = rollback_prepared_save_as_assets(plan);
-            }
-            return failure(error.message);
-        }
-        docs.saved_to(view, current.as_deref(), target, recovery_before);
-        let pending_names: Vec<String> = match (&prepared, current) {
-            (Some(p), _) => p.created.iter().map(|r| r.name.clone()).collect(),
-            (None, Some(current)) if resolve(&[current]) == resolve(&[target]) => {
-                pending_at_request.to_vec()
-            }
-            _ => Vec::new(),
-        };
-        let reconciled = reconcile_owned_assets(target, &saved_sources, Some(&pending_names));
-        if !reconciled.errors.is_empty() {
-            eprintln!(
-                "[html] asset reconciliation incomplete: {:?}",
-                reconciled.errors
-            );
-        }
-        if save_as
-            && let Some(current) = current
-            && resolve(&[current]) != resolve(&[target])
-        {
-            let resolved = resolve_source_pending_after_save_as(current, pending_at_request);
-            if !resolved.errors.is_empty() {
-                eprintln!(
-                    "[html] source asset reconciliation incomplete: {:?}",
-                    resolved.errors
-                );
-            }
-        }
-        if current.as_deref() != Some(target) {
-            self.e.shell.file_saved(view, Path::new(target));
-        }
-        match prepared.filter(|p| !p.rewrites.is_empty()) {
-            Some(p) => obj([
-                ("ok", true.into_ipc()),
-                ("path", target.into_ipc()),
-                (
-                    "imageRewrites",
-                    IpcValue::Array(
-                        p.rewrites
-                            .iter()
-                            .map(|r| {
-                                obj([
-                                    ("from", r.from.as_str().into_ipc()),
-                                    ("to", r.to.as_str().into_ipc()),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ]),
-            None => saved_at(target),
-        }
     }
 }
 
@@ -1067,12 +854,8 @@ pub(super) fn entries(
         os,
         services: services.clone(),
     });
-    let mut out = Vec::new();
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:save",
-        move |cx, args, responder| {
+    Ok(shell_ipc_common::ipc_routes!(x, {
+        later "html:save" => |ex, cx, args, responder| {
             let view = cx.sender.view;
             let owned = match ex.e.docs.take_owned_save_from_call(cx) {
                 Ok(owner) => owner,
@@ -1090,38 +873,31 @@ pub(super) fn entries(
                 .map_or_else(|| cx.cancel.clone(), OwnedSave::cancel);
             ex.save(view, cancel, args.get(0), owned, None, false, false, done)
         },
-    ));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke("html:pick-image", move |cx, _| {
-        let view = cx.sender.view;
-        let Some(doc) = ex.e.docs.save_path(view) else {
-            return Ok(IpcValue::Null);
-        };
-        let lang = ex.lang();
-        let picked = ex.e.docs.open_dialog(
-            view,
-            dialog_options(
-                Some(tr(&lang, "Choose an Image", "이미지 선택")),
+        invoke "html:pick-image" => |ex, cx, _| {
+            let view = cx.sender.view;
+            let Some(doc) = ex.e.docs.save_path(view) else {
+                return Ok(IpcValue::Null);
+            };
+            let lang = ex.lang();
+            let picked = ex.e.docs.open_dialog(
+                view,
+                dialog_options(
+                    Some(tr(&lang, "Choose an Image", "이미지 선택")),
+                    None,
+                    // only formats readImage and the DOCX export can round-trip
+                    &[(tr(&lang, "Images", "이미지"), EDITABLE_IMAGE_EXTS.to_vec())],
+                    &["openFile"],
+                ),
                 None,
-                // only formats readImage and the DOCX export can round-trip
-                &[(tr(&lang, "Images", "이미지"), EDITABLE_IMAGE_EXTS.to_vec())],
-                &["openFile"],
-            ),
-            None,
-        );
-        let Some(source) = picked.and_then(|p| p.into_iter().next()) else {
-            return Ok(IpcValue::Null);
-        };
-        copy_image_into_owned_assets(&doc, &source)
-            .map(IntoIpc::into_ipc)
-            .map_err(|e| kit::error(e.message))
-    }));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:save-image",
-        move |cx, args, responder| {
+            );
+            let Some(source) = picked.and_then(|p| p.into_iter().next()) else {
+                return Ok(IpcValue::Null);
+            };
+            copy_image_into_owned_assets(&doc, &source)
+                .map(IntoIpc::into_ipc)
+                .map_err(|e| kit::error(e.message))
+        },
+        later "html:save-image" => |ex, cx, args, responder| {
             let data = args.get(0);
             let doc = ex.e.docs.save_path(cx.sender.view);
             let ext = match field(data, "ext") {
@@ -1155,12 +931,7 @@ pub(super) fn entries(
                 },
             );
         },
-    ));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:read-image",
-        move |cx, args, responder| {
+        later "html:read-image" => |ex, cx, args, responder| {
             let doc = ex.e.docs.save_path(cx.sender.view);
             let (Some(doc), Some(src)) = (doc, args.str(0)) else {
                 return responder.reply(Ok(IpcValue::Null));
@@ -1175,14 +946,9 @@ pub(super) fn entries(
                 move |image| responder.reply(Ok(image)),
             );
         },
-    ));
-
-    // remote pictures are downloaded here: the frame's fetch is CORS-bound,
-    // and fetchImageBytes gates both the download and the generated store
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:fetch-image",
-        move |_, args, responder| {
+        // remote pictures are downloaded here: the frame's fetch is CORS-bound,
+        // and fetchImageBytes gates both the download and the generated store
+        later "html:fetch-image" => |ex, _, args, responder| {
             let url = args.str(0).map(str::to_owned);
             let engine = ex.engine.clone();
             // `fetchImageBytes` finds the generated-image store under `os.tmpdir()`
@@ -1204,12 +970,7 @@ pub(super) fn entries(
                 },
             );
         },
-    ));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:export-docx",
-        move |cx, args, responder| {
+        later "html:export-docx" => |ex, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             let IpcValue::String(html) = field(request, "html") else {
@@ -1247,12 +1008,7 @@ pub(super) fn entries(
                 ),
             }
         },
-    ));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:export-odt",
-        move |cx, args, responder| {
+        later "html:export-odt" => |ex, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0).clone();
             let IpcValue::String(html) = field(&request, "html").clone() else {
@@ -1264,7 +1020,7 @@ pub(super) fn entries(
                 _ => None,
             };
             let skip = headless_path.is_some();
-            let picker = Rc::clone(&ex);
+            let picker = Rc::clone(ex);
             let pick: Box<dyn FnOnce() -> Option<String>> = Box::new(move || {
                 if let Some(path) = headless_path {
                     return Some(path);
@@ -1294,12 +1050,7 @@ pub(super) fn entries(
                 reply_with(responder),
             )
         },
-    ));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:export-pdf",
-        move |cx, args, responder| {
+        later "html:export-pdf" => |ex, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             let IpcValue::String(html) = field(request, "html") else {
@@ -1336,12 +1087,7 @@ pub(super) fn entries(
                 ),
             }
         },
-    ));
-
-    let ex = Rc::clone(&x);
-    out.push(kit::invoke_later(
-        "html:export-html",
-        move |cx, args, responder| {
+        later "html:export-html" => |ex, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             let IpcValue::String(html) = field(request, "html") else {
@@ -1367,7 +1113,7 @@ pub(super) fn entries(
                     "single-file export cannot overwrite the open document",
                 )));
             }
-            let (html, me) = (html.clone(), Rc::clone(&ex));
+            let (html, me) = (html.clone(), Rc::clone(ex));
             let to = target.clone();
             kit::on_worker(
                 &ex.services,
@@ -1398,8 +1144,7 @@ pub(super) fn entries(
                 },
             );
         },
-    ));
-    Ok(out)
+    }))
 }
 
 /// `/^[a-z][a-z0-9+.-]*:/i`

@@ -2,65 +2,104 @@
 mod close;
 mod native_rename;
 mod publication;
-use super::*;
-pub(crate) use native_rename::NativeRenameScope;
-use shell_contract::hosts::OwnedEffectsHost;
-use shell_contract::ipc::{NativeContext, NativeRequestOwner};
-use shell_contract::runtime::{CancelSubscription, CancelToken};
+
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use main_core::node_fs::NodeError;
+use main_core::packages::electron_utils::default_save_dir::configured_default_save_dir_owned;
+use main_core::packages::electron_utils::dialog_memory::{
+    prepare_dialog_options, remember_save_path,
+};
+use main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason;
+use main_core::packages::electron_utils::save_conflict::is_modified_since;
+use main_core::packages::electron_utils::save_conflict_labels::save_conflict_labels;
+use shell_contract::hosts::{MessageBox, MessageBoxAnswer, OwnedEffectsHost, SavedFile};
+use shell_contract::ipc::{
+    CallContext, NativeContext, NativeEditorCommand, NativeExistingDocumentBinding,
+    NativeInvocationSelection, NativeRequestOwner, NativeSaveDestination, NativeSaveFormat,
+    NativeSaveRevisionAuthority, NativeSaveRevisionSnapshot, NativeSaveSelection,
+    RecoveryOpenContext, RecoverySeedReceipt, RecoveryWorkTicket,
+};
+use shell_contract::runtime::{CancelSubscription, CancelToken};
+
+use super::*;
+pub(crate) use crate::owned_authority::SaveAuthority;
+use crate::owned_authority::{
+    PickedDestination, RenameAuthority, RenameScope, lock_unpoisoned, owned_effects,
+    subscribe_losses,
+};
+pub(crate) use native_rename::NativeRenameScope;
 
 #[derive(Clone)]
 pub(crate) struct RecoveryRenameScope {
-    pub(crate) receipt: shell_contract::ipc::RecoverySeedReceipt,
+    pub(crate) receipt: RecoverySeedReceipt,
     pub(crate) receiver: NativeRequestOwner,
     pub(crate) destination: NativeRequestOwner,
     pub(crate) participants: Vec<NativeRequestOwner>,
     pub(crate) cancel: CancelToken,
     pub(crate) pending: CancelToken,
     pub(crate) effects: OwnedEffectsHost,
-    pub(crate) work: shell_contract::ipc::RecoveryWorkTicket,
+    pub(crate) work: RecoveryWorkTicket,
 }
 
 impl RecoveryRenameScope {
+    pub(crate) fn as_rename_scope(
+        &self,
+        participants: &[NativeRequestOwner],
+        extra_cancel: Option<&CancelToken>,
+    ) -> RenameScope {
+        RenameScope {
+            authority: RenameAuthority::Recovery {
+                receipt: self.receipt.clone(),
+                receiver: self.receiver.clone(),
+            },
+            participants: participants.to_vec(),
+            cancel: self.cancel.clone(),
+            pending: self.pending.clone(),
+            additional: extra_cancel.into_iter().cloned().collect(),
+            effects: self.effects.clone(),
+        }
+    }
+
     pub(crate) fn effect<T>(
         &self,
         effect: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut effect = Some(effect);
-        let mut result = None;
-        self.effects.with_recovery_open_effect_many(
-            &self.receipt,
-            &self.receiver,
-            &self.participants,
-            &self.cancel,
-            &self.pending,
-            &mut || {
-                result = Some(effect.take().ok_or("recovery rename effect repeated")?()?);
-                Ok(())
-            },
-        )?;
-        result.ok_or_else(|| "recovery rename effect was not admitted".into())
+        self.as_rename_scope(&self.participants, None)
+            .effect("", effect)
     }
 
     pub(crate) fn admit_file(
         &self,
-        effect: &mut dyn FnMut() -> Result<(), main_core::node_fs::NodeError>,
-    ) -> Result<(), main_core::node_fs::NodeError> {
-        let mut result = None;
-        self.effect(|| {
-            result = Some(effect());
-            Ok(())
-        })
-        .map_err(|message| main_core::node_fs::NodeError {
-            code: None,
-            message,
-        })?;
-        result.unwrap_or_else(|| {
-            Err(main_core::node_fs::NodeError {
-                code: None,
-                message: "recovery rename effect was not admitted".into(),
-            })
-        })
+        effect: &mut dyn FnMut() -> Result<(), NodeError>,
+    ) -> Result<(), NodeError> {
+        self.as_rename_scope(&self.participants, None)
+            .admit_file_result("", effect)
+    }
+
+    fn wait_tokens(&self) -> Result<Vec<CancelToken>, String> {
+        let mut tokens = vec![
+            self.cancel.clone(),
+            self.pending.clone(),
+            self.receipt.target().created().loss_token(),
+        ];
+        for owner in std::iter::once(&self.receiver).chain(self.participants.iter()) {
+            tokens.push(
+                owner
+                    .loss_token()
+                    .ok_or("a recovery rename owner lifetime is unavailable")?,
+            );
+        }
+        if let RecoveryOpenContext::NativeStartup(operation) = self.receipt.target().context() {
+            tokens.extend([
+                operation.cancel().clone(),
+                operation.shutdown().clone(),
+                operation.loss_token(),
+            ]);
+        }
+        Ok(tokens)
     }
 }
 
@@ -68,36 +107,79 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     static WAITING: RefCell<HashMap<u64, (Weak<TextDocs>, ViewId)>> = RefCell::new(HashMap::new());
 }
+
+fn next_save_id() -> u64 {
+    NEXT.with(|next| {
+        let id = next.get();
+        next.set(id.checked_add(1).expect("text save identities exhausted"));
+        id
+    })
+}
+
+fn finish_save_to_path(then: Then<()>) -> Then<bool> {
+    Box::new(move |result| {
+        then(result.and_then(|ok| {
+            if ok {
+                Ok(())
+            } else {
+                Err(kit::error("could not save the document"))
+            }
+        }))
+    })
+}
+
+fn catch_worker<T>(
+    panic_msg: &'static str,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(panic_msg.into()))
+}
+
+#[allow(clippy::type_complexity)]
+fn rename_assets_authorized(
+    html: bool,
+    from: &str,
+    to: &str,
+    admit: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), NodeError>) -> Result<(), NodeError>,
+) -> Result<(), NodeError> {
+    if html {
+        main_core::html::asset_lifecycle::rename_owned_asset_document_authorized(from, to, admit)
+    } else {
+        main_core::markdown::asset_lifecycle::rename_owned_asset_document_authorized(
+            from, to, admit,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct OwnedSave(Arc<Request>);
-#[derive(Clone)]
-pub(crate) enum SaveAuthority {
-    Renderer(NativeRequestOwner),
-    Native(shell_contract::ipc::NativeExistingDocumentBinding),
-}
+
 struct SelectedState {
-    snapshot: std::sync::Mutex<shell_contract::ipc::NativeSaveRevisionSnapshot>,
+    snapshot: Mutex<NativeSaveRevisionSnapshot>,
 }
+
 impl SelectedState {
     fn new(
-        destination: shell_contract::ipc::NativeSaveDestination,
+        destination: NativeSaveDestination,
         aliases: Vec<NativeRequestOwner>,
     ) -> Result<Self, String> {
-        let revision = shell_contract::ipc::NativeSaveRevisionAuthority::new(destination, aliases);
-        let snapshot = revision.snapshot()?;
+        let revision = NativeSaveRevisionAuthority::new(destination, aliases);
         Ok(Self {
-            snapshot: std::sync::Mutex::new(snapshot),
+            snapshot: Mutex::new(revision.snapshot()?),
         })
     }
-    fn snapshot(&self) -> Result<shell_contract::ipc::NativeSaveRevisionSnapshot, String> {
+
+    fn snapshot(&self) -> Result<NativeSaveRevisionSnapshot, String> {
         self.snapshot
             .lock()
             .map(|snapshot| snapshot.clone())
             .map_err(|_| "the captured native save snapshot is unavailable".into())
     }
 }
+
 struct Request {
-    default_dir: std::sync::OnceLock<String>,
+    default_dir: OnceLock<String>,
     id: u64,
     authority: SaveAuthority,
     destination: NativeRequestOwner,
@@ -108,14 +190,15 @@ struct Request {
     additional: Vec<CancelToken>,
     mode: SaveMode,
     closing: bool,
-    claimed: std::sync::atomic::AtomicBool,
-    callback: std::sync::OnceLock<(NativeRequestOwner, CancelToken)>,
-    selected: std::sync::OnceLock<SelectedState>,
+    claimed: AtomicBool,
+    callback: OnceLock<(NativeRequestOwner, CancelToken)>,
+    selected: OnceLock<SelectedState>,
     target: Option<PathBuf>,
     original_save: Option<String>,
     original_open: Option<String>,
     _subscriptions: Vec<CancelSubscription>,
 }
+
 impl OwnedSave {
     pub(crate) fn is_save_as(&self) -> bool {
         self.0.mode == SaveMode::SaveAs
@@ -139,10 +222,7 @@ impl OwnedSave {
         &self.0.authority
     }
     pub(crate) fn origin(&self) -> Option<&NativeRequestOwner> {
-        match &self.0.authority {
-            SaveAuthority::Renderer(origin) => Some(origin),
-            SaveAuthority::Native(_) => None,
-        }
+        self.0.authority.origin()
     }
     pub(crate) fn destination(&self) -> &NativeRequestOwner {
         &self.0.destination
@@ -157,6 +237,7 @@ impl OwnedSave {
     pub(crate) fn effects(&self) -> &OwnedEffectsHost {
         &self.0.effects
     }
+
     pub(crate) fn check_document(&self, docs: &TextDocs, view: ViewId) -> Result<(), String> {
         self.effect(docs, || Ok(()))?;
         if docs.save_path(view) != self.0.original_save
@@ -166,58 +247,38 @@ impl OwnedSave {
         }
         Ok(())
     }
+
     pub(crate) fn admit(
         &self,
         effect: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
-        match &self.0.authority {
-            SaveAuthority::Renderer(origin) => {
-                let participants = self.captured_participants();
-                let extra = self.callback_cancels();
-                let extra = extra.iter().collect::<Vec<_>>();
-                self.0.effects.with_owned_effect_many_extra(
-                    origin,
-                    &participants,
-                    &self.0.cancel,
-                    &self.0.pending,
-                    &extra,
-                    effect,
-                )
-            }
-            SaveAuthority::Native(binding) => {
-                let callback = self.0.callback.get();
-                let mut participants = self.participants().to_vec();
-                if let Some((owner, _)) = callback {
-                    participants.push(owner.clone());
-                }
-                let extra = self.callback_cancels();
-                let extra = extra.iter().collect::<Vec<_>>();
-                if let Some(selected) = self.0.selected.get() {
-                    let snapshot = selected.snapshot()?;
-                    self.0.effects.with_native_save_revision_snapshot_effect(
-                        &snapshot,
-                        &participants,
-                        &self.0.cancel,
-                        &self.0.pending,
-                        &extra,
-                        effect,
-                    )
-                } else {
-                    self.0.effects.with_existing_document_save_effect_extra(
-                        binding,
-                        &participants,
-                        &self.0.cancel,
-                        &self.0.pending,
-                        &extra,
-                        effect,
-                    )
-                }
-            }
+        let participants = self.captured_participants();
+        let extra_owned = self.callback_cancels();
+        let extra: Vec<_> = extra_owned.iter().collect();
+        if matches!(&self.0.authority, SaveAuthority::Native(_))
+            && let Some(selected) = self.0.selected.get()
+        {
+            let snapshot = selected.snapshot()?;
+            return self.0.effects.with_native_save_revision_snapshot_effect(
+                &snapshot,
+                &participants,
+                &self.0.cancel,
+                &self.0.pending,
+                &extra,
+                effect,
+            );
         }
+        self.0.authority.with_effect(
+            &self.0.effects,
+            &participants,
+            &self.0.cancel,
+            &self.0.pending,
+            &extra,
+            effect,
+        )
     }
-    pub(crate) fn native_destination(
-        &self,
-    ) -> Result<Option<shell_contract::ipc::NativeSaveDestination>, String> {
+
+    pub(crate) fn native_destination(&self) -> Result<Option<NativeSaveDestination>, String> {
         self.0
             .selected
             .get()
@@ -228,6 +289,7 @@ impl OwnedSave {
             })
             .transpose()
     }
+
     pub(crate) fn captured_participants(&self) -> Vec<NativeRequestOwner> {
         let mut participants = self.participants().to_vec();
         if let Some((owner, _)) = self.0.callback.get() {
@@ -235,6 +297,7 @@ impl OwnedSave {
         }
         participants
     }
+
     pub(crate) fn callback_cancels(&self) -> Vec<CancelToken> {
         let mut extra = self.0.additional.clone();
         if let Some((_, cancel)) = self.0.callback.get() {
@@ -242,39 +305,24 @@ impl OwnedSave {
         }
         extra
     }
+
     pub(crate) fn worker_cancel(&self) -> (CancelToken, Vec<CancelSubscription>) {
         let worker = CancelToken::default();
         let mut tokens = vec![self.cancel(), self.pending()];
         tokens.extend(self.callback_cancels());
-        for owner in self.captured_participants() {
-            if let Some(loss) = owner.loss_token() {
-                tokens.push(loss);
-            }
-        }
-        match self.authority() {
-            SaveAuthority::Renderer(origin) => {
-                if let Some(loss) = origin.loss_token() {
-                    tokens.push(loss)
-                }
-            }
-            SaveAuthority::Native(binding) => tokens.extend([
-                binding.operation().cancel().clone(),
-                binding.operation().shutdown().clone(),
-                binding.operation().loss_token(),
-            ]),
-        }
-        let subscriptions = tokens
-            .into_iter()
-            .map(|token| {
-                let worker = worker.clone();
-                token.on_cancel(move || worker.cancel())
-            })
-            .collect();
+        tokens.extend(
+            self.captured_participants()
+                .into_iter()
+                .filter_map(|owner| owner.loss_token()),
+        );
+        tokens.extend(self.authority().loss_tokens());
+        let subscriptions = subscribe_losses(tokens, &worker);
         (worker, subscriptions)
     }
+
     pub(crate) fn select_native_destination(
         &self,
-        destination: shell_contract::ipc::NativeSaveDestination,
+        destination: NativeSaveDestination,
     ) -> Result<(), String> {
         let SaveAuthority::Native(binding) = self.authority() else {
             return Err("the save is not a native operation".into());
@@ -297,19 +345,19 @@ impl OwnedSave {
                 .map_err(|_| "the save destination was already selected".into())
         })
     }
+
     /// A native save whose first file the project writer placed at `path`
     /// selects exactly that file; a renderer save has no selection to make.
     pub(crate) fn select_project_destination(&self, path: &Path) -> Result<(), String> {
         let SaveAuthority::Native(binding) = self.authority() else {
             return Ok(());
         };
-        self.select_native_destination(
-            shell_contract::ipc::NativeSaveDestination::from_project_document(
-                binding.clone(),
-                path.to_owned(),
-            )?,
-        )
+        self.select_native_destination(NativeSaveDestination::from_project_document(
+            binding.clone(),
+            path.to_owned(),
+        )?)
     }
+
     pub(crate) fn check_target(&self, path: &Path) -> Result<(), String> {
         if matches!(self.authority(), SaveAuthority::Native(_)) {
             let selected = self
@@ -321,6 +369,7 @@ impl OwnedSave {
         }
         self.admit(&mut || Ok(()))
     }
+
     pub(crate) fn effect<T>(
         &self,
         _docs: &TextDocs,
@@ -337,6 +386,7 @@ impl OwnedSave {
         })?;
         result.ok_or_else(|| "save effect was not admitted".into())
     }
+
     pub(crate) fn matches(&self, native: Option<&NativeContext>) -> bool {
         native
             .and_then(NativeContext::renderer)
@@ -344,6 +394,7 @@ impl OwnedSave {
             .is_some_and(|(a, b)| a.same_generation(b))
     }
 }
+
 impl TextDocs {
     pub(crate) fn capture_document_owner(
         &self,
@@ -386,6 +437,7 @@ impl TextDocs {
         }
         Ok(native)
     }
+
     /// The owner a pending owned save captured for its document: the native
     /// identity its renderer's callbacks arrive under.
     #[cfg(test)]
@@ -395,6 +447,7 @@ impl TextDocs {
             .get(&view)
             .map(|save| save.destination().clone())
     }
+
     #[cfg(test)]
     pub(crate) fn take_owned_save(
         &self,
@@ -407,28 +460,20 @@ impl TextDocs {
                 return Err("save response belongs to another renderer lifetime".into());
             }
             pending.check_document(self, view)?;
-            if pending
-                .0
-                .claimed
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
+            if pending.0.claimed.swap(true, Ordering::SeqCst) {
                 return Err("a save response is already being applied".into());
             }
         }
         Ok(pending)
     }
-    pub(crate) fn take_owned_save_from_call(
+
+    fn admit_renderer_callback(
         &self,
-        cx: &shell_contract::ipc::CallContext,
-    ) -> Result<Option<OwnedSave>, String> {
+        cx: &CallContext,
+        request: &OwnedSave,
+        effect: impl FnOnce(NativeRequestOwner) -> Result<(), String>,
+    ) -> Result<(), String> {
         let view = cx.sender.view;
-        let Some(request) = self.owned_saves.borrow().get(&view).cloned() else {
-            return Ok(None);
-        };
-        if !request.matches(cx.native.as_ref()) {
-            return Err("save response belongs to another renderer lifetime".into());
-        }
-        request.check_document(self, view)?;
         let native = cx
             .native
             .clone()
@@ -447,20 +492,12 @@ impl TextDocs {
         if let Some(origin) = request.origin() {
             participants.push(origin.clone());
         }
-        let mut claim = || {
-            if request
-                .0
-                .claimed
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err("a save response is already being applied".into());
-            }
-            request
-                .0
-                .callback
-                .set((actual.clone(), cx.cancel.clone()))
-                .map_err(|_| "save callback was already captured".to_owned())?;
-            Ok(())
+        let mut effect = Some(effect);
+        let mut run = || {
+            let f = effect
+                .take()
+                .ok_or("save callback was admitted more than once")?;
+            f(actual.clone())
         };
         match request.authority() {
             SaveAuthority::Renderer(_) => request.effects().with_same_native_origin_effect(
@@ -470,8 +507,8 @@ impl TextDocs {
                 &request.cancel(),
                 &request.pending(),
                 &[&cx.cancel],
-                &mut claim,
-            )?,
+                &mut run,
+            ),
             SaveAuthority::Native(binding) => {
                 request.effects().with_existing_document_save_effect_extra(
                     binding,
@@ -479,117 +516,73 @@ impl TextDocs {
                     &request.cancel(),
                     &request.pending(),
                     &[&cx.cancel],
-                    &mut claim,
-                )?
+                    &mut run,
+                )
             }
         }
+    }
+
+    pub(crate) fn take_owned_save_from_call(
+        &self,
+        cx: &CallContext,
+    ) -> Result<Option<OwnedSave>, String> {
+        let view = cx.sender.view;
+        let Some(request) = self.owned_saves.borrow().get(&view).cloned() else {
+            return Ok(None);
+        };
+        if !request.matches(cx.native.as_ref()) {
+            return Err("save response belongs to another renderer lifetime".into());
+        }
+        request.check_document(self, view)?;
+        self.admit_renderer_callback(cx, &request, |actual| {
+            if request.0.claimed.swap(true, Ordering::SeqCst) {
+                return Err("a save response is already being applied".into());
+            }
+            request
+                .0
+                .callback
+                .set((actual, cx.cancel.clone()))
+                .map_err(|_| "save callback was already captured".to_owned())
+        })?;
         Ok(Some(request))
     }
-    #[allow(clippy::too_many_arguments)]
-    fn begin_owned(
-        self: &Rc<Self>,
-        view: ViewId,
-        mode: SaveMode,
-        target: Option<PathBuf>,
-        origin: NativeRequestOwner,
-        cancel: CancelToken,
-        captured: Option<NativeRequestOwner>,
-        closing: bool,
-        then: Then<bool>,
-    ) {
-        if self.is_destroyed(view) {
-            return then(Err(kit::error("the document is no longer open")));
-        }
-        if self.save_waiters.borrow().contains_key(&view)
-            || self.owned_saves.borrow().contains_key(&view)
-        {
-            return then(Err(kit::error("a document save is already pending")));
-        }
-        let Some(expected) = self.services.views.renderer_generation(view) else {
-            return then(Err(kit::error(
-                "the destination renderer lifetime is unavailable",
-            )));
-        };
-        let Some(effects) = self.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-            return then(Err(kit::error("owned save effects are unavailable")));
-        };
-        let destination = match captured {
-            Some(owner) => owner,
-            None => match effects.capture_owner(view, &expected) {
-                Ok(owner) => owner,
-                Err(error) => return then(Err(kit::error(error))),
-            },
-        };
-        let destination = match self.capture_document_owner(view, destination) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
-        let Some(origin_loss) = origin.loss_token() else {
-            return then(Err(kit::error(
-                "the originating request lifetime is unavailable",
-            )));
-        };
-        let combined = CancelToken::default();
-        let mut subscriptions = Vec::new();
-        let Some(destination_loss) = destination.loss_token() else {
-            return then(Err(kit::error(
-                "the destination native lifetime is unavailable",
-            )));
-        };
-        for token in [cancel.clone(), origin_loss, destination_loss] {
-            let combined = combined.clone();
-            subscriptions.push(token.on_cancel(move || combined.cancel()));
-        }
-        let id = NEXT.with(|next| {
-            let id = next.get();
-            next.set(id.checked_add(1).expect("text save identities exhausted"));
-            id
-        });
+
+    fn watch_pending_save(
+        &self,
+        id: u64,
+        signal: &CancelToken,
+        only_unclaimed: bool,
+    ) -> CancelSubscription {
         let core = self.services.core.clone();
-        subscriptions.push(combined.on_cancel(move || {
+        signal.on_cancel(move || {
             core.post(Box::new(move || {
                 let waiting = WAITING.with(|waiting| waiting.borrow().get(&id).cloned());
                 if let Some((docs, view)) = waiting
                     && let Some(docs) = docs.upgrade()
                 {
-                    let active = docs
-                        .owned_saves
-                        .borrow()
-                        .get(&view)
-                        .is_some_and(|request| request.0.id == id);
+                    let active = docs.owned_saves.borrow().get(&view).is_some_and(|request| {
+                        request.0.id == id
+                            && (!only_unclaimed || !request.0.claimed.load(Ordering::Acquire))
+                    });
                     if active {
                         docs.owned_saves.borrow_mut().remove(&view);
-                        let waiter = docs.save_waiters.borrow_mut().remove(&view);
-                        if let Some(waiter) = waiter {
+                        if let Some(waiter) = docs.save_waiters.borrow_mut().remove(&view) {
                             waiter(false);
                         }
                     }
                 }
             }))
-        }));
-        let request = OwnedSave(Arc::new(Request {
-            default_dir: std::sync::OnceLock::new(),
-            id,
-            authority: SaveAuthority::Renderer(origin),
-            destination,
-            participants: Vec::new(),
-            effects,
-            pending: combined,
-            cancel,
-            additional: Vec::new(),
-            mode,
-            closing,
-            claimed: std::sync::atomic::AtomicBool::new(false),
-            callback: std::sync::OnceLock::new(),
-            selected: std::sync::OnceLock::new(),
-            target,
-            original_save: self.save_path(view),
-            original_open: self.open_path(view),
-            _subscriptions: subscriptions,
-        }));
-        if let Err(error) = request.check_document(self, view) {
-            return then(Err(kit::error(error)));
-        }
+        })
+    }
+
+    fn arm_and_emit_save(
+        self: &Rc<Self>,
+        view: ViewId,
+        request: OwnedSave,
+        mode: SaveMode,
+        closing: bool,
+        then: Then<bool>,
+    ) {
         if (self.hooks.presenting)(view)
             || (request.target().is_none()
                 && mode == SaveMode::Save
@@ -598,6 +591,7 @@ impl TextDocs {
         {
             return then(Ok(true));
         }
+        let id = request.0.id;
         WAITING.with(|waiting| {
             waiting.borrow_mut().insert(id, (Rc::downgrade(self), view));
         });
@@ -621,19 +615,27 @@ impl TextDocs {
                 WAITING.with(|waiting| {
                     waiting.borrow_mut().remove(&id);
                 });
-                let cancelled =
-                    finished.cancel().is_cancelled() || finished.pending().is_cancelled();
-                if !matches!(&result, Ok(true)) {
-                    finished.pending().cancel();
-                }
-                if cancelled {
-                    then(Err(kit::error("document save request was cancelled")))
-                } else {
-                    then(result)
+                match finished.authority() {
+                    SaveAuthority::Renderer(_) => {
+                        let cancelled =
+                            finished.cancel().is_cancelled() || finished.pending().is_cancelled();
+                        if !matches!(&result, Ok(true)) {
+                            finished.pending().cancel();
+                        }
+                        if cancelled {
+                            then(Err(kit::error("document save request was cancelled")))
+                        } else {
+                            then(result)
+                        }
+                    }
+                    SaveAuthority::Native(_) => match finished.admit(&mut || Ok(())) {
+                        Err(error) => then(Err(kit::error(error))),
+                        Ok(()) => then(result),
+                    },
                 }
             }),
         );
-        let mode = if mode == SaveMode::SaveAs {
+        let mode_str = if mode == SaveMode::SaveAs {
             "saveAs"
         } else {
             "save"
@@ -641,22 +643,119 @@ impl TextDocs {
         let (channel, args) = if closing {
             (self.ch.close_save_request, Vec::new())
         } else {
-            (self.ch.save_request, vec![mode.into_ipc()])
+            (self.ch.save_request, vec![mode_str.into_ipc()])
         };
-        if request
-            .effect(self, || {
+        let emitted = match request.authority() {
+            SaveAuthority::Renderer(_) => request.effect(self, || {
                 self.services.events.emit(Target::View(view), channel, args);
                 Ok(())
-            })
-            .is_err()
-        {
+            }),
+            SaveAuthority::Native(binding) => request.effects().emit_existing_document_save_many(
+                binding,
+                request.participants(),
+                0,
+                &request.cancel(),
+                &request.pending(),
+                channel,
+                args,
+            ),
+        };
+        if emitted.is_err() {
             self.owned_saves.borrow_mut().remove(&view);
-            let waiter = self.save_waiters.borrow_mut().remove(&view);
-            if let Some(waiter) = waiter {
+            if let Some(waiter) = self.save_waiters.borrow_mut().remove(&view) {
                 waiter(false);
             }
         }
     }
+
+    fn check_save_slot(&self, view: ViewId) -> Result<(), IpcError> {
+        if self.is_destroyed(view) {
+            return Err(kit::error("the document is no longer open"));
+        }
+        if self.save_waiters.borrow().contains_key(&view)
+            || self.owned_saves.borrow().contains_key(&view)
+        {
+            return Err(kit::error("a document save is already pending"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_owned(
+        self: &Rc<Self>,
+        view: ViewId,
+        mode: SaveMode,
+        target: Option<PathBuf>,
+        origin: NativeRequestOwner,
+        cancel: CancelToken,
+        captured: Option<NativeRequestOwner>,
+        closing: bool,
+        then: Then<bool>,
+    ) {
+        if let Err(error) = self.check_save_slot(view) {
+            return then(Err(error));
+        }
+        let Some(expected) = self.services.views.renderer_generation(view) else {
+            return then(Err(kit::error(
+                "the destination renderer lifetime is unavailable",
+            )));
+        };
+        let effects = match owned_effects(&self.services, "owned save effects are unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return then(Err(kit::error(error))),
+        };
+        let destination = match captured {
+            Some(owner) => owner,
+            None => match effects.capture_owner(view, &expected) {
+                Ok(owner) => owner,
+                Err(error) => return then(Err(kit::error(error))),
+            },
+        };
+        let destination = match self.capture_document_owner(view, destination) {
+            Ok(owner) => owner,
+            Err(error) => return then(Err(error)),
+        };
+        let Some(origin_loss) = origin.loss_token() else {
+            return then(Err(kit::error(
+                "the originating request lifetime is unavailable",
+            )));
+        };
+        let Some(destination_loss) = destination.loss_token() else {
+            return then(Err(kit::error(
+                "the destination native lifetime is unavailable",
+            )));
+        };
+        let combined = CancelToken::default();
+        let mut subscriptions =
+            subscribe_losses([cancel.clone(), origin_loss, destination_loss], &combined);
+        let id = next_save_id();
+        subscriptions.push(self.watch_pending_save(id, &combined, false));
+        let request = OwnedSave(Arc::new(Request {
+            default_dir: OnceLock::new(),
+            id,
+            authority: SaveAuthority::Renderer(origin),
+            destination,
+            participants: Vec::new(),
+            effects,
+            pending: combined,
+            cancel,
+            additional: Vec::new(),
+            mode,
+            closing,
+            claimed: AtomicBool::new(false),
+            callback: OnceLock::new(),
+            selected: OnceLock::new(),
+            target,
+            original_save: self.save_path(view),
+            original_open: self.open_path(view),
+            _subscriptions: subscriptions,
+        }));
+        if let Err(error) = request.check_document(self, view) {
+            return then(Err(kit::error(error)));
+        }
+        self.arm_and_emit_save(view, request, mode, closing, then);
+    }
+
     pub(crate) fn request_save_owned(
         self: &Rc<Self>,
         view: ViewId,
@@ -667,24 +766,20 @@ impl TextDocs {
     ) {
         self.begin_owned(view, mode, None, origin, cancel, None, false, then)
     }
+
     #[allow(clippy::too_many_arguments)]
     fn begin_native(
         self: &Rc<Self>,
         view: ViewId,
         mode: SaveMode,
         target: Option<PathBuf>,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
+        binding: NativeExistingDocumentBinding,
         cancel: CancelToken,
         pending: CancelToken,
         then: Then<bool>,
     ) {
-        if self.is_destroyed(view) {
-            return then(Err(kit::error("the document is no longer open")));
-        }
-        if self.save_waiters.borrow().contains_key(&view)
-            || self.owned_saves.borrow().contains_key(&view)
-        {
-            return then(Err(kit::error("a document save is already pending")));
+        if let Err(error) = self.check_save_slot(view) {
+            return then(Err(error));
         }
         if binding.owner().view != view {
             return then(Err(kit::error(
@@ -696,27 +791,20 @@ impl TextDocs {
         } else {
             shell_contract::Surface::Markdown
         };
-        let selection_matches = match binding.operation().selection() {
-            shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-                shell_contract::ipc::NativeEditorCommand::SaveDocument {
-                    surface: actual,
-                    view: actual_view,
-                    selection,
-                },
-            ) if *actual == surface && *actual_view == view => {
-                match (selection, target.as_deref()) {
-                    (shell_contract::ipc::NativeSaveSelection::Mode(selected), None) => {
-                        *selected == mode
-                    }
-                    (
-                        shell_contract::ipc::NativeSaveSelection::ExactPath(selected),
-                        Some(target),
-                    ) => selected == target,
+        let selection_matches = matches!(
+            binding.operation().selection(),
+            NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
+                surface: actual,
+                view: actual_view,
+                selection,
+            }) if *actual == surface
+                && *actual_view == view
+                && match (selection, target.as_deref()) {
+                    (NativeSaveSelection::Mode(selected), None) => *selected == mode,
+                    (NativeSaveSelection::ExactPath(selected), Some(target)) => selected == target,
                     _ => false,
                 }
-            }
-            _ => false,
-        };
+        );
         if !selection_matches {
             return then(Err(kit::error(
                 "the native save request differs from its selected operation",
@@ -726,55 +814,31 @@ impl TextDocs {
             Ok(owner) => owner,
             Err(error) => return then(Err(error)),
         };
-        let Some(effects) = self.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-            return then(Err(kit::error("owned save effects are unavailable")));
+        let effects = match owned_effects(&self.services, "owned save effects are unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return then(Err(kit::error(error))),
         };
         let Some(loss) = destination.loss_token() else {
             return then(Err(kit::error(
                 "the destination native lifetime is unavailable",
             )));
         };
-        let id = NEXT.with(|next| {
-            let id = next.get();
-            next.set(id.checked_add(1).expect("text save identities exhausted"));
-            id
-        });
+        let id = next_save_id();
         let signal = CancelToken::default();
-        let mut subscriptions = Vec::new();
-        for token in [
-            cancel.clone(),
-            pending.clone(),
-            loss,
-            binding.operation().cancel().clone(),
-            binding.operation().shutdown().clone(),
-            binding.operation().loss_token(),
-        ] {
-            let signal = signal.clone();
-            subscriptions.push(token.on_cancel(move || signal.cancel()));
-        }
-        let core = self.services.core.clone();
-        subscriptions.push(signal.on_cancel(move || {
-            core.post(Box::new(move || {
-                let waiting = WAITING.with(|waiting| waiting.borrow().get(&id).cloned());
-                if let Some((docs, view)) = waiting
-                    && let Some(docs) = docs.upgrade()
-                {
-                    let active = docs.owned_saves.borrow().get(&view).is_some_and(|request| {
-                        request.0.id == id
-                            && !request.0.claimed.load(std::sync::atomic::Ordering::Acquire)
-                    });
-                    if active {
-                        docs.owned_saves.borrow_mut().remove(&view);
-                        let waiter = docs.save_waiters.borrow_mut().remove(&view);
-                        if let Some(waiter) = waiter {
-                            waiter(false);
-                        }
-                    }
-                }
-            }))
-        }));
+        let mut subscriptions = subscribe_losses(
+            [
+                cancel.clone(),
+                pending.clone(),
+                loss,
+                binding.operation().cancel().clone(),
+                binding.operation().shutdown().clone(),
+                binding.operation().loss_token(),
+            ],
+            &signal,
+        );
+        subscriptions.push(self.watch_pending_save(id, &signal, true));
         let request = OwnedSave(Arc::new(Request {
-            default_dir: std::sync::OnceLock::new(),
+            default_dir: OnceLock::new(),
             id,
             authority: SaveAuthority::Native(binding),
             destination,
@@ -785,9 +849,9 @@ impl TextDocs {
             additional: Vec::new(),
             mode,
             closing: false,
-            claimed: std::sync::atomic::AtomicBool::new(false),
-            callback: std::sync::OnceLock::new(),
-            selected: std::sync::OnceLock::new(),
+            claimed: AtomicBool::new(false),
+            callback: OnceLock::new(),
+            selected: OnceLock::new(),
             target,
             original_save: self.save_path(view),
             original_open: self.open_path(view),
@@ -801,9 +865,7 @@ impl TextDocs {
         };
         let selection = request.effect(self, || {
             let selected = if let Some(target) = request.target() {
-                let selected = shell_contract::ipc::NativeSaveDestination::from_exact_selection(
-                    binding.clone(),
-                )?;
+                let selected = NativeSaveDestination::from_exact_selection(binding.clone())?;
                 if selected.path() != target {
                     return Err("the requested path does not match the native selection".into());
                 }
@@ -812,7 +874,7 @@ impl TextDocs {
                 self.save_path(view)
                     .filter(|path| !path.is_empty())
                     .map(|path| {
-                        shell_contract::ipc::NativeSaveDestination::from_current_document(
+                        NativeSaveDestination::from_current_document(
                             binding.clone(),
                             PathBuf::from(path),
                         )
@@ -836,85 +898,26 @@ impl TextDocs {
         if let Err(error) = selection {
             return then(Err(kit::error(error)));
         }
-        if (self.hooks.presenting)(view)
-            || (request.target().is_none()
-                && mode == SaveMode::Save
-                && !self.is_dirty(view)
-                && self.save_path(view).is_some())
-        {
-            return then(Ok(true));
-        }
-        WAITING.with(|waiting| {
-            waiting.borrow_mut().insert(id, (Rc::downgrade(self), view));
-        });
-        self.owned_saves.borrow_mut().insert(view, request.clone());
-        let docs = Rc::downgrade(self);
-        let finished = request.clone();
-        self.arm(
-            &self.save_waiters,
-            view,
-            Box::new(move |result| {
-                if let Some(docs) = docs.upgrade() {
-                    let same = docs
-                        .owned_saves
-                        .borrow()
-                        .get(&view)
-                        .is_some_and(|r| r.0.id == id);
-                    if same {
-                        docs.owned_saves.borrow_mut().remove(&view);
-                    }
-                }
-                WAITING.with(|waiting| {
-                    waiting.borrow_mut().remove(&id);
-                });
-                match finished.admit(&mut || Ok(())) {
-                    Err(error) => then(Err(kit::error(error))),
-                    Ok(()) => then(result),
-                }
-            }),
-        );
-        let mode = if mode == SaveMode::SaveAs {
-            "saveAs"
-        } else {
-            "save"
-        };
-        if let SaveAuthority::Native(binding) = request.authority()
-            && request
-                .effects()
-                .emit_existing_document_save_many(
-                    binding,
-                    request.participants(),
-                    0,
-                    &request.cancel(),
-                    &request.pending(),
-                    self.ch.save_request,
-                    vec![mode.into_ipc()],
-                )
-                .is_err()
-        {
-            self.owned_saves.borrow_mut().remove(&view);
-            let waiter = self.save_waiters.borrow_mut().remove(&view);
-            if let Some(waiter) = waiter {
-                waiter(false);
-            }
-        }
+        self.arm_and_emit_save(view, request, mode, false, then);
     }
+
     pub(crate) fn request_save_native(
         self: &Rc<Self>,
         view: ViewId,
         mode: SaveMode,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
+        binding: NativeExistingDocumentBinding,
         cancel: CancelToken,
         pending: CancelToken,
         then: Then<bool>,
     ) {
         self.begin_native(view, mode, None, binding, cancel, pending, then)
     }
+
     pub(crate) fn save_to_path_native(
         self: &Rc<Self>,
         view: ViewId,
         path: PathBuf,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
+        binding: NativeExistingDocumentBinding,
         cancel: CancelToken,
         pending: CancelToken,
         then: Then<()>,
@@ -926,17 +929,10 @@ impl TextDocs {
             binding,
             cancel,
             pending,
-            Box::new(move |result| {
-                then(result.and_then(|ok| {
-                    if ok {
-                        Ok(())
-                    } else {
-                        Err(kit::error("could not save the document"))
-                    }
-                }))
-            }),
+            finish_save_to_path(then),
         );
     }
+
     pub(crate) fn save_to_path_owned(
         self: &Rc<Self>,
         view: ViewId,
@@ -953,20 +949,10 @@ impl TextDocs {
             cancel,
             None,
             false,
-            Box::new(move |result| {
-                then(result.and_then(|ok| {
-                    if ok {
-                        Ok(())
-                    } else {
-                        Err(kit::error("could not save the document"))
-                    }
-                }))
-            }),
+            finish_save_to_path(then),
         );
     }
-}
 
-impl TextDocs {
     pub(crate) fn save_dialog_owned(
         self: &Rc<Self>,
         view: ViewId,
@@ -974,24 +960,23 @@ impl TextDocs {
         request: OwnedSave,
         then: impl FnOnce(Result<Option<String>, String>) + 'static,
     ) {
-        use main_core::packages::electron_utils::dialog_memory::{
-            prepare_dialog_options, remember_save_path,
-        };
         let prepared = prepare_dialog_options(&self.remembered(), &options, None);
         let parent = self.window_of(view);
-        match request.authority() {
-            SaveAuthority::Renderer(origin) => {
-                let docs = Rc::clone(self);
-                let guard = request.clone();
-                let done = kit::back_on_core(
-                    &self.services,
-                    move |result: Result<Option<PathBuf>, String>| {
-                        let picked = match result {
-                            Ok(p) => p,
-                            Err(error) => return then(Err(error)),
-                        };
-                        if let Some(path) =
-                            picked.as_ref().filter(|path| !path.as_os_str().is_empty())
+        let docs = Rc::clone(self);
+        let guard = request.clone();
+        let html = self.ch.app == "html";
+        let save_as = request.is_save_as();
+        let done = kit::back_on_core(
+            &self.services,
+            move |result: Result<Option<PickedDestination>, String>| {
+                let picked = match result {
+                    Ok(Some(picked)) => picked,
+                    Ok(None) => return then(Ok(None)),
+                    Err(error) => return then(Err(error)),
+                };
+                match picked {
+                    PickedDestination::Renderer(path) => {
+                        if !path.as_os_str().is_empty()
                             && let Err(error) = guard.effect(&docs, || {
                                 remember_save_path(&mut docs.remembered(), &path.to_string_lossy());
                                 Ok(())
@@ -999,40 +984,14 @@ impl TextDocs {
                         {
                             return then(Err(error));
                         }
-                        then(Ok(picked.map(|p| p.to_string_lossy().into_owned())));
-                    },
-                );
-                self.dialogs.save_owned(
-                    parent,
-                    crate::text_recovery::ui::file_dialog(&prepared),
-                    origin.clone(),
-                    request.destination().clone(),
-                    request.cancel(),
-                    request.pending(),
-                    done,
-                )
-            }
-            SaveAuthority::Native(binding) => {
-                let docs = Rc::clone(self);
-                let guard = request.clone();
-                let html = self.ch.app == "html";
-                let save_as = request.is_save_as();
-                let done = kit::back_on_core(
-                    &self.services,
-                    move |result: Result<
-                        Option<shell_contract::ipc::NativeSaveDestination>,
-                        String,
-                    >| {
-                        let selected = match result {
-                            Err(error) => return then(Err(error)),
-                            Ok(None) => return then(Ok(None)),
-                            Ok(Some(selected)) => selected,
-                        };
+                        then(Ok(Some(path.to_string_lossy().into_owned())))
+                    }
+                    PickedDestination::Native(selected) => {
                         let selected = if !html || save_as {
                             let format = if html {
-                                shell_contract::ipc::NativeSaveFormat::Html
+                                NativeSaveFormat::Html
                             } else {
-                                shell_contract::ipc::NativeSaveFormat::Markdown
+                                NativeSaveFormat::Markdown
                             };
                             match selected.normalize_dialog_format(format) {
                                 Ok(selected) => selected,
@@ -1053,24 +1012,70 @@ impl TextDocs {
                             return then(Err(error));
                         }
                         then(Ok(Some(path)))
+                    }
+                }
+            },
+        );
+        let participants = request.captured_participants();
+        let additional = request.callback_cancels();
+        request.authority().save_dialog(
+            &self.dialogs,
+            parent,
+            crate::text_recovery::ui::file_dialog(&prepared),
+            request.destination(),
+            &participants,
+            &request.cancel(),
+            &request.pending(),
+            &additional,
+            done,
+        );
+    }
+
+    fn drive_asset_stage(
+        self: &Rc<Self>,
+        mut stage: super::super::RecoveryAssetStage,
+        wait_panic_msg: &'static str,
+        mut try_commit: impl FnMut(&mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String>
+        + 'static,
+        wait_tokens: impl Fn() -> Result<Vec<CancelToken>, String> + 'static,
+        keep_work: Option<RecoveryWorkTicket>,
+        then: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        let waiter = (stage.subscribe)();
+        match try_commit(&mut *stage.commit) {
+            Err(error) => then(Err(error)),
+            Ok(true) => then(Ok(())),
+            Ok(false) => {
+                let tokens = match wait_tokens() {
+                    Ok(tokens) => tokens,
+                    Err(error) => return then(Err(error)),
+                };
+                let docs = Rc::clone(self);
+                let worker_work = keep_work.clone();
+                kit::on_worker(
+                    &self.services,
+                    move || {
+                        let _work = worker_work;
+                        catch_worker(wait_panic_msg, || waiter(tokens))
+                    },
+                    move |result| {
+                        if let Err(error) = result {
+                            return then(Err(error));
+                        }
+                        docs.drive_asset_stage(
+                            stage,
+                            wait_panic_msg,
+                            try_commit,
+                            wait_tokens,
+                            keep_work,
+                            then,
+                        );
                     },
                 );
-                self.dialogs.save_existing_document(
-                    parent,
-                    crate::text_recovery::ui::file_dialog(&prepared),
-                    binding.clone(),
-                    request.captured_participants(),
-                    request.cancel(),
-                    request.pending(),
-                    request.callback_cancels(),
-                    done,
-                )
             }
         }
     }
-}
 
-impl TextDocs {
     fn saved_to_owned(
         &self,
         view: ViewId,
@@ -1092,6 +1097,7 @@ impl TextDocs {
         let tracked = self.read_view(view, |state| state.tracked).unwrap_or(false);
         (self.hooks.asset_paths_owned)(request, tracked, Some(target), Some(target))
     }
+
     fn saved_to_native(
         self: &Rc<Self>,
         view: ViewId,
@@ -1115,89 +1121,74 @@ impl TextDocs {
         kit::on_worker(
             &self.services,
             move || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                catch_worker("native save asset preparation panicked", || {
                     prepare(
                         &destination,
                         tracked,
                         Some(&worker_target),
                         Some(&worker_target),
                     )
-                }))
-                .unwrap_or_else(|_| Err("native save asset preparation panicked".into()))
+                })
             },
-            move |stage| match stage {
-                Err(error) => then(Err(error)),
-                Ok(stage) => docs.commit_native_save_paths(view, target, request, stage, then),
+            move |stage| {
+                let stage = match stage {
+                    Err(error) => return then(Err(error)),
+                    Ok(stage) => stage,
+                };
+                let commit_docs = Rc::clone(&docs);
+                let commit_req = request.clone();
+                let wait_req = request.clone();
+                docs.drive_asset_stage(
+                    stage,
+                    "native save asset wait panicked",
+                    move |commit| {
+                        commit_req.effect(&commit_docs, || {
+                            let mut views = commit_docs.views.borrow_mut();
+                            let state = views
+                                .get_mut(&view)
+                                .ok_or("the document is no longer open")?;
+                            if !state.tracked
+                                || state.save != commit_req.0.original_save
+                                || state.open != commit_req.0.original_open
+                            {
+                                return Err(
+                                    "the document changed while its save was prepared".into()
+                                );
+                            }
+                            if !commit()? {
+                                return Ok(false);
+                            }
+                            state.save = Some(target.clone());
+                            state.open = Some(target.clone());
+                            state.allowed.insert(target.clone());
+                            state.dirty = false;
+                            Ok(true)
+                        })
+                    },
+                    move || {
+                        let SaveAuthority::Native(binding) = wait_req.authority() else {
+                            return Err("native save binding is unavailable".into());
+                        };
+                        let loss = wait_req
+                            .destination()
+                            .loss_token()
+                            .ok_or("the native save destination lifetime is unavailable")?;
+                        Ok(vec![
+                            wait_req.cancel(),
+                            wait_req.pending(),
+                            loss,
+                            binding.operation().cancel().clone(),
+                            binding.operation().shutdown().clone(),
+                            binding.operation().loss_token(),
+                        ])
+                    },
+                    None,
+                    then,
+                );
             },
         );
     }
 
-    fn commit_native_save_paths(
-        self: &Rc<Self>,
-        view: ViewId,
-        target: String,
-        request: OwnedSave,
-        mut stage: super::super::RecoveryAssetStage,
-        then: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        let waiter = (stage.subscribe)();
-        let applied = request.effect(self, || {
-            let mut views = self.views.borrow_mut();
-            let state = views
-                .get_mut(&view)
-                .ok_or("the document is no longer open")?;
-            if !state.tracked
-                || state.save != request.0.original_save
-                || state.open != request.0.original_open
-            {
-                return Err("the document changed while its save was prepared".into());
-            }
-            if !(stage.commit)()? {
-                return Ok(false);
-            }
-            state.save = Some(target.clone());
-            state.open = Some(target.clone());
-            state.allowed.insert(target.clone());
-            state.dirty = false;
-            Ok(true)
-        });
-        match applied {
-            Err(error) => then(Err(error)),
-            Ok(true) => then(Ok(())),
-            Ok(false) => {
-                let SaveAuthority::Native(binding) = request.authority() else {
-                    return then(Err("native save binding is unavailable".into()));
-                };
-                let Some(loss) = request.destination().loss_token() else {
-                    return then(Err(
-                        "the native save destination lifetime is unavailable".into()
-                    ));
-                };
-                let tokens = vec![
-                    request.cancel(),
-                    request.pending(),
-                    loss,
-                    binding.operation().cancel().clone(),
-                    binding.operation().shutdown().clone(),
-                    binding.operation().loss_token(),
-                ];
-                let docs = Rc::clone(self);
-                kit::on_worker(
-                    &self.services,
-                    move || {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter(tokens)))
-                            .unwrap_or_else(|_| Err("native save asset wait panicked".into()))
-                    },
-                    move |result| {
-                        if let Err(error) = result {
-                            return then(Err(error));
-                        }
-                        docs.commit_native_save_paths(view, target, request, stage, then);
-                    },
-                );
-            }
-        }
-    }
     pub(crate) fn write_owned(
         self: &Rc<Self>,
         input: super::owned_write::Input,
@@ -1232,16 +1223,35 @@ impl TextDocs {
                     let services = docs.services.clone();
                     let recovery = docs.recovery.clone();
                     let cleanup = request.clone();
-                    recovery.finish_owned(view,before,main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason::Saved,cleanup,move|cleaned|{
-                    if let Err(error)=cleaned{return then(Err(error))}
-                    let disk=committed.disk.take();
-                    if let Err(error)=request.effect(&docs,||{
-                        let mut views=docs.views.borrow_mut();let state=views.get_mut(&view).ok_or("the document is no longer open")?;
-                        if let Some(disk)=disk{state.disk.insert(target.clone(),disk);}
-                        if let Some(current)=current.filter(|current|current!=&target){state.disk.remove(&current);}Ok(())
-                    }){return then(Err(error))}
-                    kit::on_worker(&services,move||committed.reconcile(&request),then);
-                });
+                    recovery.finish_owned(
+                        view,
+                        before,
+                        RecoveryDeleteReason::Saved,
+                        cleanup,
+                        move |cleaned| {
+                            if let Err(error) = cleaned {
+                                return then(Err(error));
+                            }
+                            let disk = committed.disk.take();
+                            if let Err(error) = request.effect(&docs, || {
+                                let mut views = docs.views.borrow_mut();
+                                let state = views
+                                    .get_mut(&view)
+                                    .ok_or("the document is no longer open")?;
+                                if let Some(disk) = disk {
+                                    state.disk.insert(target.clone(), disk);
+                                }
+                                if let Some(current) = current.filter(|current| current != &target)
+                                {
+                                    state.disk.remove(&current);
+                                }
+                                Ok(())
+                            }) {
+                                return then(Err(error));
+                            }
+                            kit::on_worker(&services, move || committed.reconcile(&request), then);
+                        },
+                    );
                 });
                 if native {
                     state_docs.saved_to_native(view, state_target, state_request, continuation)
@@ -1252,16 +1262,73 @@ impl TextDocs {
             },
         );
     }
-}
 
-impl TextDocs {
+    fn require_captured_destination(
+        &self,
+        view: ViewId,
+        destination: &NativeRequestOwner,
+    ) -> Result<NativeRequestOwner, IpcError> {
+        if destination.context.document_lease().is_none() {
+            return Err(kit::error(
+                "the destination document owner was not captured before its move",
+            ));
+        }
+        self.capture_document_owner(view, destination.clone())
+    }
+
+    fn snapshot_rename_before(
+        &self,
+        view: ViewId,
+        old: &str,
+    ) -> Result<(bool, Option<String>, Option<String>), String> {
+        let views = self.views.borrow();
+        let state = views.get(&view).ok_or("the document is no longer open")?;
+        if state.save.as_deref() != Some(old) {
+            return Err("the saved document changed before its move".into());
+        }
+        Ok((state.tracked, state.open.clone(), state.save.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_rename_paths(
+        &self,
+        view: ViewId,
+        old: &str,
+        new: &str,
+        before: &(bool, Option<String>, Option<String>),
+        next_open: &Option<String>,
+        next_save: &Option<String>,
+        changed_msg: &str,
+        commit: &mut dyn FnMut() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let mut views = self.views.borrow_mut();
+        let state = views
+            .get_mut(&view)
+            .ok_or("the document is no longer open")?;
+        if state.tracked != before.0 || state.open != before.1 || state.save != before.2 {
+            return Err(changed_msg.into());
+        }
+        if !commit()? {
+            return Ok(false);
+        }
+        state.save = next_save.clone();
+        state.open = next_open.clone();
+        if state.allowed.contains(old) {
+            state.allowed.insert(new.to_owned());
+        }
+        if let Some(recorded) = state.disk.remove(old) {
+            state.disk.insert(new.to_owned(), recorded);
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn file_renamed_recovery(
         self: &Rc<Self>,
         view: ViewId,
         old_path: &Path,
         new_path: &Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
+        receipt: &RecoverySeedReceipt,
         receiver: &NativeRequestOwner,
         destination: &NativeRequestOwner,
         participants: &[NativeRequestOwner],
@@ -1269,12 +1336,7 @@ impl TextDocs {
         pending: &CancelToken,
         then: Then<()>,
     ) {
-        if destination.context.document_lease().is_none() {
-            return then(Err(kit::error(
-                "the destination document owner was not captured before its move",
-            )));
-        }
-        let destination = match self.capture_document_owner(view, destination.clone()) {
+        let destination = match self.require_captured_destination(view, destination) {
             Ok(owner) => owner,
             Err(error) => return then(Err(error)),
         };
@@ -1297,8 +1359,10 @@ impl TextDocs {
                 )));
             }
         }
-        let Some(effects) = self.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-            return then(Err(kit::error("recovery rename effects are unavailable")));
+        let effects = match owned_effects(&self.services, "recovery rename effects are unavailable")
+        {
+            Ok(effects) => effects,
+            Err(error) => return then(Err(kit::error(error))),
         };
         let work = match receipt.begin_work() {
             Ok(work) => work,
@@ -1319,14 +1383,7 @@ impl TextDocs {
         };
         let old = old_path.to_string_lossy().into_owned();
         let new = new_path.to_string_lossy().into_owned();
-        let before = match scope.effect(|| {
-            let views = self.views.borrow();
-            let state = views.get(&view).ok_or("the document is no longer open")?;
-            if state.save.as_deref() != Some(old.as_str()) {
-                return Err("the saved document changed before its move".into());
-            }
-            Ok((state.tracked, state.open.clone(), state.save.clone()))
-        }) {
+        let before = match scope.effect(|| self.snapshot_rename_before(view, &old)) {
             Ok(value) => value,
             Err(error) => return then(Err(kit::error(error))),
         };
@@ -1346,153 +1403,93 @@ impl TextDocs {
             &self.services,
             move || {
                 let _work = worker_scope.work.clone();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                catch_worker("the recovery asset preparation worker panicked", || {
                     prepare(
                         &worker_scope,
                         tracked,
                         worker_open.as_deref(),
                         worker_save.as_deref(),
                     )
-                }))
-                .unwrap_or_else(|_| Err("the recovery asset preparation worker panicked".into()))
+                })
             },
             move |prepared| {
                 let grant = match prepared {
                     Ok(grant) => grant,
                     Err(error) => return then(Err(kit::error(error))),
                 };
-                docs.commit_recovery_rename(
-                    view, old, new, before, next_open, next_save, scope, grant, then,
-                );
-            },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_recovery_rename(
-        self: &Rc<Self>,
-        view: ViewId,
-        old: String,
-        new: String,
-        before: (bool, Option<String>, Option<String>),
-        next_open: Option<String>,
-        next_save: Option<String>,
-        scope: RecoveryRenameScope,
-        mut grant: super::super::RecoveryAssetStage,
-        then: Then<()>,
-    ) {
-        let waiter = (grant.subscribe)();
-        let applied = scope.effect(|| {
-            let mut views = self.views.borrow_mut();
-            let state = views
-                .get_mut(&view)
-                .ok_or("the document is no longer open")?;
-            if state.tracked != before.0 || state.open != before.1 || state.save != before.2 {
-                return Err("the document changed while its recovery rename was prepared".into());
-            }
-            if !(grant.commit)()? {
-                return Ok(false);
-            }
-            state.save = next_save.clone();
-            state.open = next_open.clone();
-            if state.allowed.contains(&old) {
-                state.allowed.insert(new.clone());
-            }
-            if let Some(recorded) = state.disk.remove(&old) {
-                state.disk.insert(new.clone(), recorded);
-            }
-            Ok(true)
-        });
-        match applied {
-            Err(error) => return then(Err(kit::error(error))),
-            Ok(false) => {
-                let mut tokens = vec![
-                    scope.cancel.clone(),
-                    scope.pending.clone(),
-                    scope.receipt.target().created().loss_token(),
-                ];
-                for owner in std::iter::once(&scope.receiver).chain(scope.participants.iter()) {
-                    let Some(loss) = owner.loss_token() else {
-                        return then(Err(kit::error(
-                            "a recovery rename owner lifetime is unavailable",
-                        )));
-                    };
-                    tokens.push(loss);
-                }
-                if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation) =
-                    scope.receipt.target().context()
-                {
-                    tokens.extend([
-                        operation.cancel().clone(),
-                        operation.shutdown().clone(),
-                        operation.loss_token(),
-                    ]);
-                }
-                let docs = Rc::clone(self);
+                let commit_docs = Rc::clone(&docs);
+                let commit_scope = scope.clone();
+                let wait_scope = scope.clone();
+                let commit_old = old.clone();
+                let commit_new = new.clone();
+                let after_docs = Rc::clone(&docs);
                 let work = scope.work.clone();
-                return kit::on_worker(
-                    &self.services,
-                    move || {
-                        let _work = work;
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter(tokens)))
-                            .unwrap_or_else(|_| {
-                                Err("the recovery asset wait worker panicked".into())
-                            })
+                docs.drive_asset_stage(
+                    grant,
+                    "the recovery asset wait worker panicked",
+                    move |commit| {
+                        commit_scope.effect(|| {
+                            commit_docs.apply_rename_paths(
+                                view,
+                                &commit_old,
+                                &commit_new,
+                                &before,
+                                &next_open,
+                                &next_save,
+                                "the document changed while its recovery rename was prepared",
+                                commit,
+                            )
+                        })
                     },
-                    move |result| {
-                        if let Err(error) = result {
+                    move || wait_scope.wait_tokens(),
+                    Some(work),
+                    Box::new(move |staged| {
+                        if let Err(error) = staged {
                             return then(Err(kit::error(error)));
                         }
-                        docs.commit_recovery_rename(
-                            view, old, new, before, next_open, next_save, scope, grant, then,
+                        let html = after_docs.ch.app == "html";
+                        let worker = scope.clone();
+                        let (from, to) = (old.clone(), new.clone());
+                        let done_docs = Rc::clone(&after_docs);
+                        kit::on_worker(
+                            &after_docs.services,
+                            move || {
+                                let _work = worker.work.clone();
+                                catch_worker("the recovery asset rename worker panicked", || {
+                                    rename_assets_authorized(html, &from, &to, &mut |effect| {
+                                        worker.admit_file(effect)
+                                    })
+                                    .map_err(|error| error.message)
+                                })
+                            },
+                            move |result| {
+                                if let Err(error) = result {
+                                    return then(Err(kit::error(error)));
+                                }
+                                let recovery = done_docs.recovery.clone();
+                                let recovery_scope = scope.clone();
+                                let next = new.clone();
+                                recovery.renamed_recovery_async(
+                                    view,
+                                    &old,
+                                    &next,
+                                    recovery_scope,
+                                    Box::new(move |result| {
+                                        if let Err(error) = result {
+                                            return then(Err(kit::error(error)));
+                                        }
+                                        let emitted =
+                                            scope.as_rename_scope(&scope.participants, None).emit(
+                                                "",
+                                                done_docs.ch.file_renamed,
+                                                vec![new.into_ipc()],
+                                            );
+                                        then(emitted.map_err(kit::error));
+                                    }),
+                                );
+                            },
                         );
-                    },
-                );
-            }
-            Ok(true) => {}
-        }
-        let html = self.ch.app == "html";
-        let worker = scope.clone();
-        let (from, to) = (old.clone(), new.clone());
-        let docs = Rc::clone(self);
-        kit::on_worker(
-            &self.services,
-            move || {
-                let _work = worker.work.clone();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-                if html{main_core::html::asset_lifecycle::rename_owned_asset_document_authorized(&from,&to,&mut|effect|worker.admit_file(effect))}
-                else{main_core::markdown::asset_lifecycle::rename_owned_asset_document_authorized(&from,&to,&mut|effect|worker.admit_file(effect))}
-            })).map_err(|_|"the recovery asset rename worker panicked".to_owned())?.map_err(|error|error.message)
-            },
-            move |result| {
-                if let Err(error) = result {
-                    return then(Err(kit::error(error)));
-                }
-                let recovery = docs.recovery.clone();
-                let recovery_scope = scope.clone();
-                let next = new.clone();
-                let finished = move |result: Result<(), String>| {
-                    if let Err(error) = result {
-                        return then(Err(kit::error(error)));
-                    }
-                    let result = scope.effects.emit_recovery_open_many(
-                        &scope.receipt,
-                        &scope.receiver,
-                        &scope.participants,
-                        0,
-                        &scope.cancel,
-                        &scope.pending,
-                        docs.ch.file_renamed,
-                        vec![new.into_ipc()],
-                    );
-                    then(result.map_err(kit::error));
-                };
-                recovery.renamed_recovery_async(
-                    view,
-                    &old,
-                    &next,
-                    recovery_scope,
-                    Box::new(finished),
+                    }),
                 );
             },
         );
@@ -1538,12 +1535,7 @@ impl TextDocs {
         additional: &[CancelToken],
         then: Then<()>,
     ) {
-        if destination.context.document_lease().is_none() {
-            return then(Err(kit::error(
-                "the destination document owner was not captured before its move",
-            )));
-        }
-        let destination = match self.capture_document_owner(view, destination.clone()) {
+        let destination = match self.require_captured_destination(view, destination) {
             Ok(destination) => destination,
             Err(error) => return then(Err(error)),
         };
@@ -1562,8 +1554,9 @@ impl TextDocs {
                 "document rename conflicts with its pending save",
             )));
         }
-        let Some(effects) = self.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-            return then(Err(kit::error("owned rename effects are unavailable")));
+        let effects = match owned_effects(&self.services, "owned rename effects are unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return then(Err(kit::error(error))),
         };
         let participants = if participants.is_empty() {
             Vec::new()
@@ -1573,7 +1566,7 @@ impl TextDocs {
                 .collect()
         };
         let request = OwnedSave(Arc::new(Request {
-            default_dir: std::sync::OnceLock::new(),
+            default_dir: OnceLock::new(),
             id: 0,
             authority: SaveAuthority::Renderer(origin.clone()),
             destination,
@@ -1584,9 +1577,9 @@ impl TextDocs {
             additional: additional.to_vec(),
             mode: SaveMode::Save,
             closing: false,
-            claimed: std::sync::atomic::AtomicBool::new(true),
-            callback: std::sync::OnceLock::new(),
-            selected: std::sync::OnceLock::new(),
+            claimed: AtomicBool::new(true),
+            callback: OnceLock::new(),
+            selected: OnceLock::new(),
             target: None,
             original_save: self.save_path(view),
             original_open: self.open_path(view),
@@ -1640,19 +1633,9 @@ impl TextDocs {
         kit::on_worker(
             &self.services,
             move || {
-                if html {
-                    main_core::html::asset_lifecycle::rename_owned_asset_document_authorized(
-                        &from,
-                        &to,
-                        &mut |effect| super::owned_write::admit(&worker, effect),
-                    )
-                } else {
-                    main_core::markdown::asset_lifecycle::rename_owned_asset_document_authorized(
-                        &from,
-                        &to,
-                        &mut |effect| super::owned_write::admit(&worker, effect),
-                    )
-                }
+                rename_assets_authorized(html, &from, &to, &mut |effect| {
+                    super::owned_write::admit(&worker, effect)
+                })
             },
             move |renamed| {
                 if let Err(error) = renamed {
@@ -1666,13 +1649,10 @@ impl TextDocs {
                     if let Err(error) = result {
                         return then(Err(kit::error(error)));
                     }
-                    let Some(origin) = request.origin() else {
-                        return then(Err(kit::error("rename has no renderer origin")));
-                    };
-                    let extra = request.callback_cancels();
-                    let extra = extra.iter().collect::<Vec<_>>();
-                    let result = request.effects().emit_owned_many_extra(
-                        origin,
+                    let extra_owned = request.callback_cancels();
+                    let extra: Vec<_> = extra_owned.iter().collect();
+                    let result = request.authority().emit(
+                        request.effects(),
                         request.participants(),
                         0,
                         &request.cancel(),
@@ -1691,9 +1671,7 @@ impl TextDocs {
             },
         );
     }
-}
 
-impl TextDocs {
     pub(crate) fn conflict_stops_save_owned(
         self: &Rc<Self>,
         view: ViewId,
@@ -1714,12 +1692,7 @@ impl TextDocs {
         let docs = Rc::clone(self);
         kit::on_worker(
             &self.services,
-            move || {
-                main_core::packages::electron_utils::save_conflict::is_modified_since(
-                    recorded.as_ref(),
-                    &path,
-                )
-            },
+            move || is_modified_since(recorded.as_ref(), &path),
             move |conflict| {
                 if let Err(error) = request.check_document(&docs, view) {
                     return then(Err(error));
@@ -1730,10 +1703,7 @@ impl TextDocs {
                 if auto {
                     return then(Ok(true));
                 }
-                let labels =
-                    main_core::packages::electron_utils::save_conflict_labels::save_conflict_labels(
-                        &docs.lang(),
-                    );
+                let labels = save_conflict_labels(&docs.lang());
                 let options = MessageBoxOptions {
                     kind: "warning",
                     title: None,
@@ -1744,50 +1714,19 @@ impl TextDocs {
                     cancel_id: Some(1),
                     no_link: Some(true),
                 };
-                let checked = request.clone();
-                let completed = Rc::clone(&docs);
-                let done = kit::back_on_core(
-                    &docs.services,
-                    move |answer: Result<shell_contract::hosts::MessageBoxAnswer, String>| {
-                        if let Err(error) = checked.check_document(&completed, view) {
-                            return then(Err(error));
-                        }
-                        then(answer.map(|answer| answer.response != 0))
-                    },
-                );
-                match request.authority() {
-                    SaveAuthority::Renderer(origin) => docs.dialogs.message_owned(
-                        docs.window_of(view),
-                        message_box(&options),
-                        origin.clone(),
-                        request.destination().clone(),
-                        request.cancel(),
-                        request.pending(),
-                        done,
-                    ),
-                    SaveAuthority::Native(binding) => docs.dialogs.message_existing_document(
-                        docs.window_of(view),
-                        message_box(&options),
-                        binding.clone(),
-                        request.captured_participants(),
-                        request.cancel(),
-                        request.pending(),
-                        request.callback_cancels(),
-                        done,
-                    ),
-                }
+                docs.message_owned(view, message_box(&options), request, move |answer| {
+                    then(answer.map(|answer| answer.response != 0))
+                });
             },
         );
     }
-}
 
-impl TextDocs {
     pub(crate) fn message_owned(
         self: &Rc<Self>,
         view: ViewId,
-        options: shell_contract::hosts::MessageBox,
+        options: MessageBox,
         request: OwnedSave,
-        then: impl FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + 'static,
+        then: impl FnOnce(Result<MessageBoxAnswer, String>) + 'static,
     ) {
         if let Err(error) = request.check_document(self, view) {
             return then(Err(error));
@@ -1800,27 +1739,19 @@ impl TextDocs {
             }
             then(answer)
         });
-        match request.authority() {
-            SaveAuthority::Renderer(origin) => self.dialogs.message_owned(
-                self.window_of(view),
-                options,
-                origin.clone(),
-                request.destination().clone(),
-                request.cancel(),
-                request.pending(),
-                done,
-            ),
-            SaveAuthority::Native(binding) => self.dialogs.message_existing_document(
-                self.window_of(view),
-                options,
-                binding.clone(),
-                request.captured_participants(),
-                request.cancel(),
-                request.pending(),
-                request.callback_cancels(),
-                done,
-            ),
-        }
+        let participants = request.captured_participants();
+        let additional = request.callback_cancels();
+        request.authority().message(
+            &self.dialogs,
+            self.window_of(view),
+            options,
+            request.destination(),
+            &participants,
+            &request.cancel(),
+            &request.pending(),
+            &additional,
+            done,
+        );
     }
 
     /// Stages the export beside its target on a worker and publishes it on this
@@ -1861,9 +1792,7 @@ impl TextDocs {
             },
         );
     }
-}
 
-impl TextDocs {
     pub(crate) fn prepare_default_directory_owned(
         self: &Rc<Self>,
         request: OwnedSave,
@@ -1878,14 +1807,16 @@ impl TextDocs {
         kit::on_worker(
             &self.services,
             move || {
-                let before = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
+                let before = lock_unpoisoned(&state).clone();
                 let mut resolved = before.clone();
-                main_core::packages::electron_utils::default_save_dir::configured_default_save_dir_owned(
-                &AppPathProvider(paths.as_ref()),&mut resolved,now,admission,
-            ).map(|path|(path,before,resolved)).map_err(|error|error.0)
+                configured_default_save_dir_owned(
+                    &AppPathProvider(paths.as_ref()),
+                    &mut resolved,
+                    now,
+                    admission,
+                )
+                .map(|path| (path, before, resolved))
+                .map_err(|error| error.0)
             },
             move |result| {
                 then(result.and_then(|(path, before, resolved)| {
@@ -1900,81 +1831,36 @@ impl TextDocs {
             },
         );
     }
-}
 
-impl TextDocs {
-    pub(crate) fn handle_owned_save_ack(
-        &self,
-        cx: &shell_contract::ipc::CallContext,
-        success: bool,
-    ) -> bool {
+    pub(crate) fn handle_owned_save_ack(&self, cx: &CallContext, success: bool) -> bool {
         let view = cx.sender.view;
         let Some(request) = self.owned_saves.borrow().get(&view).cloned() else {
             return false;
         };
         if !success
             && request.matches(cx.native.as_ref())
-            && !request.0.claimed.load(std::sync::atomic::Ordering::SeqCst)
+            && !request.0.claimed.load(Ordering::SeqCst)
         {
-            let Some(native) = cx.native.clone() else {
-                return true;
-            };
-            let Ok(actual) = self.capture_document_owner(
-                view,
-                NativeRequestOwner {
-                    view,
-                    context: native,
-                },
-            ) else {
-                return true;
-            };
-            let mut participants = request.participants().to_vec();
-            participants.push(actual.clone());
             let mut accepted = false;
-            let mut effect = || {
-                accepted = true;
-                Ok(())
-            };
-            let admitted = match request.authority() {
-                SaveAuthority::Renderer(origin) => {
-                    participants.push(origin.clone());
-                    request.effects().with_same_native_origin_effect(
-                        request.destination(),
-                        &actual,
-                        &participants,
-                        &request.cancel(),
-                        &request.pending(),
-                        &[&cx.cancel],
-                        &mut effect,
-                    )
-                }
-                SaveAuthority::Native(binding) => {
-                    request.effects().with_existing_document_save_effect_extra(
-                        binding,
-                        &participants,
-                        &request.cancel(),
-                        &request.pending(),
-                        &[&cx.cancel],
-                        &mut effect,
-                    )
-                }
-            };
-            if admitted.is_ok() && accepted {
-                let waiter = self.save_waiters.borrow_mut().remove(&view);
-                if let Some(waiter) = waiter {
-                    waiter(false)
-                }
+            if self
+                .admit_renderer_callback(cx, &request, |_| {
+                    accepted = true;
+                    Ok(())
+                })
+                .is_ok()
+                && accepted
+                && let Some(waiter) = self.save_waiters.borrow_mut().remove(&view)
+            {
+                waiter(false);
             }
         }
         true
     }
-}
 
-impl TextDocs {
     pub(crate) fn finish_saved_owned(
         &self,
         view: ViewId,
-        saved: shell_contract::hosts::SavedFile<PathBuf>,
+        saved: SavedFile<PathBuf>,
         request: &OwnedSave,
         then: impl FnOnce(Result<PathBuf, String>) + 'static,
     ) {
@@ -1991,13 +1877,16 @@ impl TextDocs {
                     && state.open.as_deref() == Some(path.as_ref())
             })
             .unwrap_or(false);
-        let same_recovery = matches!(self.recovery.identity_of(view),Some(RecoveryIdentity::File(identity)) if identity.file_path==path.as_ref());
+        let same_recovery = matches!(
+            self.recovery.identity_of(view),
+            Some(RecoveryIdentity::File(identity)) if identity.file_path == path.as_ref()
+        );
         if request.cancel().is_cancelled() || !same_document || !same_recovery {
             return then(Err(
                 "the saved document did not acknowledge its final path".into()
             ));
         }
-        let shell_contract::hosts::SavedFile { path, session } = saved;
+        let SavedFile { path, session } = saved;
         session.finalize(Box::new(move |published| then(published.map(|()| path))));
     }
 }

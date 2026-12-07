@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,69 +15,20 @@ use main_core::packages::ai_provider::free_connect::{
     CodeWait, FetchRequest, FetchResponse, FreeConnectNet, OpenRouterHost,
 };
 use shell_contract::hosts::{Hosts, OsShell};
-use shell_contract::ipc::{CallContext, EventSink, Sender, Target};
+use shell_contract::ipc::CallContext;
 use shell_contract::provided::Provided;
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
-use shell_contract::{IpcError, Surface, ViewId, WindowId};
+use shell_contract::runtime::{CancelToken, Services};
+use shell_contract::{IpcError, Surface, ViewId};
 
 use super::*;
+use crate::testkit::{
+    FakeEvents, FlatPaths, InlineThread, InlineWorkers, NoViews, call_context, capture_reply,
+};
 
 const VIEW: ViewId = ViewId(5);
 
 thread_local! {
     static PORT: RefCell<Option<Rc<dyn FreeAi>>> = const { RefCell::new(None) };
-}
-
-struct Inline;
-
-impl Thread for Inline {
-    fn post(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-
-impl Workers for Inline {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-}
-
-impl Views for Inline {
-    fn sender_of(&self, _: ViewId) -> Option<Sender> {
-        None
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        _: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        None
-    }
-    fn on_renderer_replaced(
-        &self,
-        _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-    }
-}
-
-struct NoPaths;
-
-impl AppPaths for NoPaths {
-    fn path(&self, _: PathName) -> PathBuf {
-        std::env::temp_dir()
-    }
-}
-
-struct NoEvents;
-
-impl EventSink for NoEvents {
-    fn emit(&self, _: Target, _: &'static str, _: Vec<IpcValue>) {}
 }
 
 #[derive(Default)]
@@ -278,14 +229,13 @@ fn rig() -> Rig {
     hosts.insert(handle);
     let os_host: OsShellHost = os.clone();
     hosts.insert(os_host);
-    let inline = Arc::new(Inline);
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-        ui: inline.clone(),
-        core: inline.clone(),
-        workers: inline.clone(),
-        events: Arc::new(NoEvents),
-        views: inline,
-        paths: Arc::new(NoPaths),
+        ui: Arc::new(InlineThread::non_current()),
+        core: Arc::new(InlineThread::non_current()),
+        workers: Arc::new(InlineWorkers),
+        events: Arc::new(FakeEvents::untracked()),
+        views: Arc::new(NoViews),
+        paths: Arc::new(FlatPaths(std::env::temp_dir())),
         hosts: Arc::new(hosts),
     });
     let port = (factory().0)(&services, &Rc::new(Provided::default())).unwrap();
@@ -294,25 +244,12 @@ fn rig() -> Rig {
 }
 
 fn context() -> CallContext {
-    CallContext {
-        sender: Sender {
-            view: VIEW,
-            window: WindowId(2),
-            surface: Surface::Docs,
-        },
-        request: None,
-        cancel: CancelToken::default(),
-        native: None,
-    }
+    call_context(VIEW.0, 2, Surface::Docs)
 }
 
 fn call(f: impl FnOnce(&CallContext, Responder)) -> Result<IpcValue, IpcError> {
-    let out = Arc::new(Mutex::new(None));
-    let slot = out.clone();
-    f(
-        &context(),
-        Responder::new(move |r| *slot.lock().unwrap() = Some(r)),
-    );
+    let (responder, out) = capture_reply();
+    f(&context(), responder);
     out.lock().unwrap().take().expect("answered")
 }
 

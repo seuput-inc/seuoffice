@@ -53,3 +53,34 @@ pub trait SlidesAiHost: Send + Sync {
 }
 
 pub type SlidesAiHostHandle = Arc<dyn SlidesAiHost>;
+
+/// Stand-in `nativeImage` decoder for unit tests and probe cases: bytes are the PNG,
+/// and the first two bytes give its `(width, height)`.
+#[cfg(any(test, feature = "probe"))]
+pub(crate) struct FakeImageDecoder;
+
+#[cfg(any(test, feature = "probe"))]
+struct FakeNativeImage(Vec<u8>);
+
+#[cfg(any(test, feature = "probe"))]
+impl main_core::slides::ai_ipc::NativeImage for FakeNativeImage {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn to_png(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+    fn size(&self) -> (f64, f64) {
+        (
+            f64::from(self.0.first().copied().unwrap_or(0)),
+            f64::from(self.0.get(1).copied().unwrap_or(0)),
+        )
+    }
+}
+
+#[cfg(any(test, feature = "probe"))]
+impl ImageDecoder for FakeImageDecoder {
+    fn create_from_buffer(&self, bytes: &[u8]) -> Box<dyn main_core::slides::ai_ipc::NativeImage> {
+        Box::new(FakeNativeImage(bytes.to_vec()))
+    }
+}

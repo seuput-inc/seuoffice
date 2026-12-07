@@ -166,8 +166,7 @@ mod tests {
     const T1: &str = "2026-01-02T00:00:00Z";
 
     fn dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("shell-a-attach-{name}-{}", std::process::id()));
+        let dir = crate::testkit::temp_dir("shell-a-attach", name);
         let _ = fs::remove_dir_all(&dir);
         dir
     }

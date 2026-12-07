@@ -260,15 +260,7 @@ struct Core {
     media: RefCell<MediaState>,
 }
 
-thread_local! {
-    static CORES: RefCell<Vec<Rc<Core>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with the core registered at `index`, on the core thread
-fn with_core<R>(index: usize, f: impl FnOnce(&Rc<Core>) -> R) -> Option<R> {
-    let core = CORES.with(|cores| cores.borrow().get(index).cloned())?;
-    Some(f(&core))
-}
+crate::core_table!(Core);
 
 impl Core {
     fn build(
@@ -422,7 +414,25 @@ impl AiCorePort {
         AiCorePort { core, index }
     }
 
-    /// A call that waits on a worker: `work` runs there, `then` on the core thread
+    /// Runs an async model-discovery IPC query with the first argument and replies with JSON.
+    fn run_fx_json<F, Fut>(&self, args: Vec<IpcValue>, reply: Responder, run: F)
+    where
+        F: FnOnce(
+                main_core::packages::ai_provider::task::Rt,
+                main_core::packages::ai_provider::stream::Providers,
+                JsonValue,
+            ) -> Fut
+            + 'static,
+        Fut: std::future::Future<Output = JsonValue> + 'static,
+    {
+        let input = arg(&args, 0).unwrap_or(JsonValue::Null);
+        let rt = self.core.driver.rt();
+        let providers = self.core.driver.providers();
+        self.core.driver.run(
+            async move { run(rt, providers, input).await },
+            move |json| reply.reply(Ok(from_json(&json))),
+        );
+    }
     fn worker<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -572,17 +582,11 @@ impl AiCore for AiCorePort {
     }
 
     fn ai_custom_models(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let input = arg(&args, 0).unwrap_or(JsonValue::Null);
-        let rt = self.core.driver.rt();
-        let providers = self.core.driver.providers();
-        self.core.driver.run(
-            async move {
-                list_custom_models_for_ipc(&rt, &providers.fx, &input)
-                    .await
-                    .to_json()
-            },
-            move |json| reply.reply(Ok(from_json(&json))),
-        );
+        self.run_fx_json(args, reply, |rt, providers, input| async move {
+            list_custom_models_for_ipc(&rt, &providers.fx, &input)
+                .await
+                .to_json()
+        });
     }
 
     fn ai_fetch_image(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
@@ -622,31 +626,19 @@ impl AiCore for AiCorePort {
     }
 
     fn ai_local_inspect(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let input = arg(&args, 0).unwrap_or(JsonValue::Null);
-        let rt = self.core.driver.rt();
-        let providers = self.core.driver.providers();
-        self.core.driver.run(
-            async move {
-                inspect_local_model_for_ipc(&rt, &providers.fx, &input)
-                    .await
-                    .to_json()
-            },
-            move |json| reply.reply(Ok(from_json(&json))),
-        );
+        self.run_fx_json(args, reply, |rt, providers, input| async move {
+            inspect_local_model_for_ipc(&rt, &providers.fx, &input)
+                .await
+                .to_json()
+        });
     }
 
     fn ai_local_models(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let input = arg(&args, 0).unwrap_or(JsonValue::Null);
-        let rt = self.core.driver.rt();
-        let providers = self.core.driver.providers();
-        self.core.driver.run(
-            async move {
-                list_local_models_for_ipc(&rt, &providers.fx, &input)
-                    .await
-                    .to_json()
-            },
-            move |json| reply.reply(Ok(from_json(&json))),
-        );
+        self.run_fx_json(args, reply, |rt, providers, input| async move {
+            list_local_models_for_ipc(&rt, &providers.fx, &input)
+                .await
+                .to_json()
+        });
     }
 
     fn ai_local_test(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {

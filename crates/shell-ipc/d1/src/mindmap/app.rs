@@ -13,13 +13,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use main_core::packages::electron_utils::message_box::{
-    MessageBox as MessageBoxTrait, MessageBoxOptions, ParentWindow,
-};
 use main_core::packages::electron_utils::recovery_store::{RecoveryIdentity, SharedRecoveryState};
 use main_core::packages::electron_utils::save_conflict::{SaveDiskState, record_disk_state};
 use main_core::packages::i18n::Lang;
-use shell_contract::hosts::{Dialogs, MessageBox};
+use shell_contract::hosts::MessageBox;
 use shell_contract::ipc::RegisterError;
 use shell_contract::ipc::Target;
 use shell_contract::runtime::{PathName, Services};
@@ -177,13 +174,9 @@ pub(super) struct State {
     pub documents: HashMap<ViewId, shell_contract::runtime::RendererGeneration>,
     pub revisions: HashMap<ViewId, u64>,
     pub owned_saves: HashMap<u64, super::owned_save::PendingSave>,
-    pub owned_seeds: HashMap<ViewId, super::owned_seed::OwnedSeed>,
-    pub owned_seed_versions: HashMap<ViewId, std::rc::Rc<()>>,
-    pub recovery_preparing: HashMap<ViewId, super::recovery_open::PendingRecovery>,
-    pub recovery_seeds: HashMap<ViewId, super::recovery_open::RecoverySeed>,
-    pub recovery_applying: HashMap<ViewId, super::recovery_open::RecoveryApplying>,
-    pub saved_loads: HashMap<ViewId, super::saved_open::SavedLoad>,
-    pub saved_reservations: usize,
+    pub owned_seeds: crate::owned_seed::OwnedSeedSlot<Seed>,
+    pub recovery_open:
+        crate::owned_recovery::RecoveryOpenBook<super::recovery_open::PreparedRecovery, u64>,
     pub owned_renames: HashMap<u64, shell_contract::editors::Then<()>>,
     pub owned_closes: HashMap<u64, super::owned_save::PendingClose>,
     pub owned_holds: HashMap<u64, shell_contract::ipc::NativeRequestOwner>,
@@ -198,7 +191,7 @@ pub(super) struct State {
     pub taken_handoff: HashMap<ViewId, String>,
     pub asks: HashMap<(Ask, ViewId), PendingAsk>,
     /// text already read, by path, oldest first
-    pub text_cache: Vec<(String, (String, String))>,
+    pub text_cache: crate::attachments::TextCache,
     pub pasted_seq: u32,
     pub pasted_pruned: bool,
     pub timers: Vec<(Instant, TimerJob)>,
@@ -225,6 +218,7 @@ pub(super) struct Inner {
     pub renderer: PageRendererHost,
     pub shell: MindmapShellHost,
     pub state: RefCell<State>,
+    pub saved: shell_ipc_common::saved_slots::SavedSlots<Inner>,
     wake: Option<mpsc::Sender<Instant>>,
 }
 
@@ -252,43 +246,6 @@ pub(super) fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-/// the parent of a message box, as the recovery and conflict prompts take it
-pub(super) struct Win(pub WindowId);
-
-impl ParentWindow for Win {
-    fn is_destroyed(&self) -> bool {
-        false
-    }
-}
-
-/// Electron's `dialog.showMessageBox` over the shell's host
-pub(super) struct HostBox<'a>(pub &'a dyn Dialogs);
-
-fn message_box(options: &MessageBoxOptions) -> MessageBox {
-    MessageBox {
-        kind: Some(options.kind.to_owned()),
-        title: options.title.clone(),
-        message: options.message.clone(),
-        detail: options.detail.clone(),
-        buttons: options.buttons.clone(),
-        default_id: Some(options.default_id as usize),
-        cancel_id: options.cancel_id.map(|id| id as usize),
-        checkbox_label: None,
-    }
-}
-
-impl MessageBoxTrait<Win> for HostBox<'_> {
-    fn show_message_box_over(&self, parent: &Win, options: &MessageBoxOptions) -> f64 {
-        self.0
-            .message(Some(parent.0), &message_box(options))
-            .response as f64
-    }
-
-    fn show_message_box(&self, options: &MessageBoxOptions) -> f64 {
-        self.0.message(None, &message_box(options)).response as f64
-    }
-}
-
 impl MindmapApp {
     pub(super) fn new(services: &Services) -> Result<MindmapApp, RegisterError> {
         let hosts = &services.hosts;
@@ -307,6 +264,7 @@ impl MindmapApp {
             renderer: hosts.need::<PageRendererHost>(Batch::D1)?,
             shell: hosts.need::<MindmapShellHost>(Batch::D1)?,
             state: RefCell::new(State::default()),
+            saved: shell_ipc_common::saved_slots::SavedSlots::default(),
             wake,
         })))
     }
@@ -900,17 +858,7 @@ impl MindmapApp {
     /// the view's end (`wc.once('destroyed')`)
     pub(super) fn view_gone(&self, view: ViewId) {
         self.cancel_recovery_open(view);
-        let saved_target = self
-            .0
-            .state
-            .borrow()
-            .saved_loads
-            .get(&view)
-            .map(|slot| slot.target.clone());
-        if let Some(target) = saved_target {
-            super::saved_open::fail(self, &target, "The mindmap view was closed");
-        }
-        self.0.state.borrow_mut().saved_loads.remove(&view);
+        self.0.saved.release_view(view);
         let dirty = self.is_dirty(view);
         self.recovery_view_gone(view, dirty);
         self.0.state.borrow_mut().live.remove(&view);
@@ -935,11 +883,7 @@ impl MindmapApp {
             state.dirty.remove(&view);
             state.disk_states.remove(&view);
             state.seeds.remove(&view);
-            let version = std::rc::Rc::new(());
-            if let Some(seed) = state.owned_seeds.remove(&view) {
-                *seed.removed_version.borrow_mut() = Some(version.clone());
-            }
-            state.owned_seed_versions.insert(view, version);
+            state.owned_seeds.on_view_gone(view);
             state.revisions.remove(&view);
         }
         let close = self.0.state.borrow_mut().close_waiters.take(view);

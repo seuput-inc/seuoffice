@@ -144,301 +144,12 @@ fn stage_and_write(
     }
     let bytes = std::fs::read(staged).map_err(|error| error.to_string())?;
     StagedOutput::prepare(Path::new(path), bytes, PublicationMode::Replace)
-        .map_err(|error| error.message)
 }
 
-type GeneratedResult = Result<shell_contract::hosts::GeneratedPathOutcome, String>;
-type GeneratedConsumer = Box<dyn FnOnce(&App, &GeneratedResult) -> Box<dyn FnOnce()>>;
-
-struct GeneratedInbox {
-    delivery: std::sync::Mutex<Option<shell_contract::hosts::GeneratedTerminalDelivery>>,
-    core: std::sync::Arc<dyn shell_contract::runtime::Thread>,
-    index: usize,
-    id: String,
-}
-impl GeneratedInbox {
-    fn send(
-        self: &std::sync::Arc<Self>,
-        delivery: shell_contract::hosts::GeneratedTerminalDelivery,
-    ) {
-        let mut delivery = Some(delivery);
-        let mut slot = self
-            .delivery
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if slot.is_none() {
-            *slot = delivery.take();
-        }
-        drop(slot);
-        drop(delivery);
-        self.wake();
-    }
-    fn wake(self: &std::sync::Arc<Self>) {
-        let id = self.id.clone();
-        let index = self.index;
-        self.core.post(Box::new(move || {
-            super::super::with_app(index, |app| resume_generated_publication(app, &id));
-        }));
-    }
-}
-
-pub(in crate::slides) struct PendingGeneratedPublication {
-    inbox: std::sync::Arc<GeneratedInbox>,
-    consumer: Option<GeneratedConsumer>,
-    task: Option<std::sync::Arc<dyn shell_contract::hosts::GeneratedPathPending>>,
-    prepared: Option<Box<dyn shell_contract::hosts::PreparedGeneratedPath>>,
-    observer: Option<(
-        shell_contract::hosts::GeneratedPathObserver,
-        shell_contract::hosts::GeneratedPathWake,
-    )>,
-    failure: Option<String>,
-    settled: bool,
-    acknowledging: bool,
-}
-
-fn begin_generated_publication(
-    app: &App,
-    consumer: GeneratedConsumer,
-) -> Result<(String, shell_contract::hosts::GeneratedPathWake), GeneratedConsumer> {
-    let id = app.shell.random_uuid();
-    let mut state = app.state.borrow_mut();
-    if state.generated_publications.contains_key(&id)
-        || state.generated_publications.try_reserve(1).is_err()
-    {
-        return Err(consumer);
-    }
-    let inbox = std::sync::Arc::new(GeneratedInbox {
-        delivery: std::sync::Mutex::new(None),
-        core: app.services.core.clone(),
-        index: app.registry_index,
-        id: id.clone(),
-    });
-    state.generated_publications.insert(
-        id.clone(),
-        PendingGeneratedPublication {
-            inbox: inbox.clone(),
-            consumer: Some(consumer),
-            task: None,
-            prepared: None,
-            observer: None,
-            failure: None,
-            settled: false,
-            acknowledging: false,
-        },
-    );
-    drop(state);
-    let wake = std::sync::Arc::new(move || inbox.wake());
-    Ok((id, wake))
-}
-
-fn fail_generated_preparation(app: &App, id: &str, error: String) {
-    let entry = app.state.borrow_mut().generated_publications.remove(id);
-    if let Some(mut entry) = entry
-        && let Some(consumer) = entry.consumer.take()
-    {
-        consumer(app, &Err(error))();
-    }
-}
-
-fn install_generated_publication(
-    app: &App,
-    id: &str,
-    prepared: Box<dyn shell_contract::hosts::PreparedGeneratedPath>,
-    wake: shell_contract::hosts::GeneratedPathWake,
-) {
-    let task = prepared.task();
-    let inbox = {
-        let mut state = app.state.borrow_mut();
-        let Some(entry) = state.generated_publications.get_mut(id) else {
-            return;
-        };
-        entry.task = Some(task.clone());
-        entry.prepared = Some(prepared);
-        entry.inbox.clone()
-    };
-    let observer: shell_contract::hosts::GeneratedPathObserver =
-        Box::new(move |delivery| inbox.send(delivery));
-    if let Err(failure) = task.observe(observer, wake) {
-        if let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id) {
-            entry.failure = Some(failure.error);
-            entry.observer = Some((failure.observer, failure.wake));
-        }
-        return;
-    }
-    start_generated_publication(app, id);
-}
-
-fn start_generated_publication(app: &App, id: &str) {
-    let prepared = app
-        .state
-        .borrow_mut()
-        .generated_publications
-        .get_mut(id)
-        .and_then(|entry| entry.prepared.take());
-    let Some(prepared) = prepared else { return };
-    if let Err(failure) = prepared.start()
-        && let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id)
-    {
-        entry.failure = Some(failure.error);
-        entry.prepared = Some(failure.prepared);
-    }
-}
-
-fn dispatch_generated_publication(app: &App, id: &str) {
-    let inbox = match app.state.borrow().generated_publications.get(id) {
-        Some(entry) => entry.inbox.clone(),
-        None => return,
-    };
-    let reply = {
-        let delivery = inbox
-            .delivery
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(delivery) = delivery.as_ref() else {
-            return;
-        };
-        if matches!(
-            delivery.result(),
-            Ok(shell_contract::hosts::GeneratedPathOutcome::CleanupPending(
-                _
-            ))
-        ) {
-            return;
-        }
-        let consumer = app
-            .state
-            .borrow_mut()
-            .generated_publications
-            .get_mut(id)
-            .and_then(|entry| entry.consumer.take());
-        consumer.map(|consumer| consumer(app, delivery.result()))
-    };
-    if let Some(reply) = reply {
-        reply();
-        if let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id) {
-            entry.settled = true;
-        }
-    }
-    finish_generated_publication(app, id);
-}
-
-fn finish_generated_publication(app: &App, id: &str) {
-    let inbox = {
-        let mut state = app.state.borrow_mut();
-        let Some(entry) = state
-            .generated_publications
-            .get_mut(id)
-            .filter(|entry| entry.settled && !entry.acknowledging)
-        else {
-            return;
-        };
-        entry.acknowledging = true;
-        entry.inbox.clone()
-    };
-    let delivery = inbox
-        .delivery
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    let Some(mut delivery) = delivery else {
-        if let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id) {
-            entry.acknowledging = false;
-        }
-        return;
-    };
-    match delivery.acknowledge() {
-        Ok(()) => {
-            app.state.borrow_mut().generated_publications.remove(id);
-        }
-        Err(error) => {
-            *inbox
-                .delivery
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(delivery);
-            if let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id) {
-                entry.failure = Some(error);
-                entry.acknowledging = false;
-            }
-        }
-    }
-}
-
-fn resume_generated_publication(app: &App, id: &str) {
-    let (task, observer, inbox, settled) = {
-        let mut state = app.state.borrow_mut();
-        let Some(entry) = state.generated_publications.get_mut(id) else {
-            return;
-        };
-        (
-            entry.task.clone(),
-            entry.observer.take(),
-            entry.inbox.clone(),
-            entry.settled,
-        )
-    };
-    if settled {
-        finish_generated_publication(app, id);
-        return;
-    }
-    if let (Some(task), Some((observer, wake))) = (task.as_ref(), observer) {
-        match task.observe(observer, wake) {
-            Ok(()) if !task.is_cancelling() => start_generated_publication(app, id),
-            Ok(()) => {}
-            Err(failure) => {
-                if let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id) {
-                    entry.failure = Some(failure.error);
-                    entry.observer = Some((failure.observer, failure.wake));
-                }
-            }
-        }
-    }
-    if task.as_ref().is_some_and(|task| task.is_cancelling()) {
-        let prepared = app
-            .state
-            .borrow_mut()
-            .generated_publications
-            .get_mut(id)
-            .and_then(|entry| entry.prepared.take());
-        drop(prepared);
-    }
-    let empty = inbox
-        .delivery
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .is_none();
-    if empty && let Some(task) = task.as_ref() {
-        match task.take_redelivery() {
-            Ok(Some(delivery)) => {
-                let mut slot = inbox
-                    .delivery
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if slot.is_none() {
-                    *slot = Some(delivery);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if let Some(entry) = app.state.borrow_mut().generated_publications.get_mut(id) {
-                    entry.failure = Some(error);
-                }
-            }
-        }
-    }
-    dispatch_generated_publication(app, id);
-}
+use crate::generated_pub::{GeneratedComplete, GeneratedResult};
 
 pub(in crate::slides) fn wake_generated_publications(app: &App) {
-    let ids: Vec<_> = app
-        .state
-        .borrow()
-        .generated_publications
-        .keys()
-        .cloned()
-        .collect();
-    for id in ids {
-        resume_generated_publication(app, &id);
-    }
+    app.state.borrow().generated_publications.clone().wake_all();
 }
 
 impl App {
@@ -564,7 +275,9 @@ impl App {
                 Err(_) => pending.cancel(),
             }
         });
-        let consumer: GeneratedConsumer = Box::new(move |app: &App, answer: &GeneratedResult| {
+        let app_handle = self.clone();
+        let complete: GeneratedComplete = Box::new(move |answer: &GeneratedResult, finish| {
+            let app = &app_handle;
             let result = answer
                 .as_ref()
                 .map_err(|error| thrown(error.clone()))
@@ -623,15 +336,43 @@ impl App {
                         ("path", string(reply_path)),
                     ]))
                 });
-            Box::new(move || responder.reply(result))
+            responder.reply(result);
+            finish();
         });
-        let (id, wake) = match begin_generated_publication(self, consumer) {
-            Ok(value) => value,
-            Err(consumer) => {
-                return consumer(
-                    self,
+        let pubs = self.state.borrow().generated_publications.clone();
+        let id = self.shell.random_uuid();
+        let core_wake = self.services.core.clone();
+        let core_finish = self.services.core.clone();
+        let index = self.registry_index;
+        let wake = match pubs.reserve(
+            id.clone(),
+            move |id| {
+                core_wake.post(Box::new(move || {
+                    super::super::with_app(index, |app| {
+                        app.state.borrow().generated_publications.clone().wake(&id)
+                    });
+                }));
+            },
+            move |id| {
+                core_finish.post(Box::new(move || {
+                    super::super::with_app(index, |app| {
+                        app.state
+                            .borrow()
+                            .generated_publications
+                            .clone()
+                            .finish(&id)
+                    });
+                }));
+            },
+            complete,
+        ) {
+            Ok(wake) => wake,
+            Err(complete) => {
+                complete(
                     &Err("The PDF completion could not be reserved".into()),
-                )();
+                    Box::new(|| {}),
+                );
+                return;
             }
         };
         match self.shell.prepare_reveal_export(
@@ -645,8 +386,10 @@ impl App {
             on_accepted,
             wake.clone(),
         ) {
-            Ok(prepared) => install_generated_publication(self, &id, prepared, wake),
-            Err(error) => fail_generated_preparation(self, &id, error),
+            Ok(prepared) => {
+                let _ = pubs.install(&id, prepared, wake);
+            }
+            Err(error) => pubs.fail(&id, error),
         }
     }
 }

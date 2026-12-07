@@ -81,30 +81,16 @@ impl RenameAuthorization {
             Self::Owned(request) => {
                 let extra = request.callback_cancels();
                 let extra = extra.iter().collect::<Vec<_>>();
-                match request.authority() {
-                    SaveAuthority::Renderer(origin) => request.effects().emit_owned_many_extra(
-                        origin,
-                        request.participants(),
-                        0,
-                        &request.cancel(),
-                        &request.pending(),
-                        &extra,
-                        channel,
-                        args,
-                    ),
-                    SaveAuthority::Native(binding) => {
-                        request.effects().emit_existing_document_save_many_extra(
-                            binding,
-                            request.participants(),
-                            0,
-                            &request.cancel(),
-                            &request.pending(),
-                            &extra,
-                            channel,
-                            args,
-                        )
-                    }
-                }
+                request.authority().emit(
+                    request.effects(),
+                    request.participants(),
+                    0,
+                    &request.cancel(),
+                    &request.pending(),
+                    &extra,
+                    channel,
+                    args,
+                )
             }
             Self::Recovery(scope) => scope.effects.emit_recovery_open_many(
                 &scope.receipt,
@@ -171,35 +157,12 @@ impl ReplyScope {
                     }
                 }
             }
-            RenameAuthorization::Recovery(scope) => {
-                scope.effects.with_recovery_open_effect_many_extra(
-                    &scope.receipt,
-                    &scope.receiver,
-                    &self.participants,
-                    &scope.cancel,
-                    &scope.pending,
-                    &[&self.cancel],
-                    effect,
-                )
-            }
-            RenameAuthorization::Native(scope) => {
-                let mut tokens = scope.additional.clone();
-                tokens.push(self.cancel.clone());
-                let extra = tokens.iter().collect::<Vec<_>>();
-                scope.effects.with_native_save_revision_snapshot_effect(
-                    &scope.snapshot,
-                    &self.participants,
-                    &scope.cancel,
-                    &scope.pending,
-                    &extra,
-                    &mut || {
-                        if scope.snapshot.selection().path() != scope.expected_path.as_path() {
-                            return Err("the native save selection path changed".into());
-                        }
-                        effect()
-                    },
-                )
-            }
+            RenameAuthorization::Recovery(scope) => scope
+                .as_rename_scope(&self.participants, Some(&self.cancel))
+                .admit("", effect),
+            RenameAuthorization::Native(scope) => scope
+                .as_rename_scope(&self.participants, Some(&self.cancel))
+                .admit("the native save selection path changed", effect),
         }
     }
 }
@@ -219,27 +182,18 @@ fn try_reply_store<R>(
     let mut action = Some(action);
     let mut output = None;
     scope.effect(&mut || {
-        let shared = match recovery.shared.try_lock() {
-            Ok(shared) => shared,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-        };
-        let directory = || data.clone();
-        let clock = || now;
-        let uuid = jscompat::random_uuid;
-        let store = create_recovery_store(
-            RecoveryStoreOptions {
-                user_data_dir: &directory,
-                now_ms: &clock,
-                random_uuid: &uuid,
+        output = crate::owned_authority::try_with_recovery_store(
+            &recovery.shared,
+            &data,
+            now,
+            |store| {
+                action
+                    .take()
+                    .ok_or("the recovery store action was admitted twice")
+                    .map(|run| run(store))
             },
-            &shared,
-        );
-        output = Some(action
-            .take()
-            .ok_or("the recovery store action was admitted twice")?(
-            &store
-        ));
+        )
+        .transpose()?;
         Ok(())
     })?;
     Ok(output)
@@ -258,35 +212,24 @@ fn ticket_admission(
             let mut output = None;
             scope
                 .effect(&mut || {
-                    let state = match shared.try_lock() {
-                        Ok(state) => state,
-                        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-                        Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-                    };
-                    let directory = || user_data.clone();
-                    let clock = || now;
-                    let uuid = jscompat::random_uuid;
-                    let store = create_recovery_store(
-                        RecoveryStoreOptions {
-                            user_data_dir: &directory,
-                            now_ms: &clock,
-                            random_uuid: &uuid,
+                    output = crate::owned_authority::try_with_recovery_store(
+                        &shared,
+                        &user_data,
+                        now,
+                        |store| -> Result<_, String> {
+                            if !store.write_ticket_is_current(&ticket) {
+                                return Err("the recovery copy was superseded".into());
+                            }
+                            Ok(effect
+                                .take()
+                                .ok_or("the recovery file effect was admitted twice")?(
+                            ))
                         },
-                        &state,
-                    );
-                    if !store.write_ticket_is_current(&ticket) {
-                        return Err("the recovery copy was superseded".into());
-                    }
-                    output = Some(effect
-                        .take()
-                        .ok_or("the recovery file effect was admitted twice")?(
-                    ));
+                    )
+                    .transpose()?;
                     Ok(())
                 })
-                .map_err(|message| main_core::node_fs::NodeError {
-                    code: None,
-                    message,
-                })?;
+                .map_err(crate::owned_authority::node_error)?;
             if let Some(output) = output {
                 return Ok(output);
             }

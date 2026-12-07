@@ -209,16 +209,6 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
     ) -> Result<shell_contract::slides::OwnedTemplateMove, String> {
         let mut targets = participants.to_vec();
         targets.push(destination.clone());
-        effects.with_owned_effect_many_extra(
-            origin,
-            &targets,
-            cancel,
-            pending,
-            &additional.iter().collect::<Vec<_>>(),
-            &mut || Ok(()),
-        )?;
-        let plan = self.memory().borrow().store.move_plan();
-        let clock = self.clock.clone();
         let (origin, cancel, pending, additional, effects) = (
             origin.clone(),
             cancel.clone(),
@@ -226,62 +216,18 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
             additional.to_vec(),
             effects.clone(),
         );
-        Ok(Box::new(move |old, new, done| {
-            let path = plan.file_path().to_owned();
-            main_core::shell::recent_files::metadata::submit(
-                &path,
-                move || {
-                    let mut refusal = None;
-                    let mut admit = |effect: &mut dyn FnMut()| {
-                        effects
-                            .with_owned_effect_many_extra(
-                                &origin,
-                                &targets,
-                                &cancel,
-                                &pending,
-                                &additional.iter().collect::<Vec<_>>(),
-                                &mut || {
-                                    effect();
-                                    Ok(())
-                                },
-                            )
-                            .map_err(|error| {
-                                refusal = Some(error.clone());
-                                main_core::node_fs::NodeError {
-                                    code: None,
-                                    message: error,
-                                }
-                            })
-                    };
-                    let mut write = |path: &str, value: &JsonValue| {
-                        main_core::packages::electron_utils::atomic_write::write_json_atomic_authorized(path,value,&mut admit)
-                    };
-                    let now = clock.map(|RuntimeClock(clock)| {
-                        Box::new(move || clock()) as Box<dyn Fn() -> f64>
-                    });
-                    let result = plan.apply(&old, &new, now, &mut write);
-                    if let Some(error) = refusal {
-                        return Ok(Err(error));
-                    }
-                    if let Err(error) = result {
-                        // The original guarded memory does not fail a save for lost template metadata.
-                        eprintln!(
-                            "[slides] template selection did not move: {}",
-                            error.message
-                        );
-                    }
-                    Ok(Ok(()))
-                },
-                move |result| {
-                    done(
-                        result
-                            .map_err(|error| error.message)
-                            .and_then(|result| result),
-                    )
-                },
-            );
-        }))
+        self.prepare_moved_with(move |effect| {
+            effects.with_owned_effect_many_extra(
+                &origin,
+                &targets,
+                &cancel,
+                &pending,
+                &additional.iter().collect::<Vec<_>>(),
+                effect,
+            )
+        })
     }
+
     fn prepare_moved_recovery(
         &self,
         receipt: &shell_contract::ipc::RecoverySeedReceipt,
@@ -295,81 +241,21 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
     ) -> Result<shell_contract::slides::OwnedTemplateMove, String> {
         let mut targets = participants.to_vec();
         targets.push(destination.clone());
-        let snapshot = snapshot.clone();
-        effects.with_recovery_open_snapshot(
-            receipt,
-            &snapshot,
-            receiver,
-            &targets,
-            cancel,
-            pending,
-            &mut || Ok(()),
-        )?;
-        let plan = self.memory().borrow().store.move_plan();
-        let clock = self.clock.clone();
-        let (receipt, receiver, cancel, pending, effects) = (
+        let (receipt, snapshot, receiver, cancel, pending, effects) = (
             receipt.clone(),
+            snapshot.clone(),
             receiver.clone(),
             cancel.clone(),
             pending.clone(),
             effects.clone(),
         );
-        Ok(Box::new(move |old, new, done| {
-            let path = plan.file_path().to_owned();
-            main_core::shell::recent_files::metadata::submit(
-                &path,
-                move || {
-                    let mut refusal = None;
-                    let mut admit = |effect: &mut dyn FnMut()| {
-                        effects
-                            .with_recovery_open_snapshot(
-                                &receipt,
-                                &snapshot,
-                                &receiver,
-                                &targets,
-                                &cancel,
-                                &pending,
-                                &mut || {
-                                    effect();
-                                    Ok(())
-                                },
-                            )
-                            .map_err(|error| {
-                                refusal = Some(error.clone());
-                                main_core::node_fs::NodeError {
-                                    code: None,
-                                    message: error,
-                                }
-                            })
-                    };
-                    let mut write = |path: &str, value: &JsonValue| {
-                        main_core::packages::electron_utils::atomic_write::write_json_atomic_authorized(path, value, &mut admit)
-                    };
-                    let now = clock.map(|RuntimeClock(clock)| {
-                        Box::new(move || clock()) as Box<dyn Fn() -> f64>
-                    });
-                    let result = plan.apply(&old, &new, now, &mut write);
-                    if let Some(error) = refusal {
-                        return Ok(Err(error));
-                    }
-                    if let Err(error) = result {
-                        eprintln!(
-                            "[slides] template selection did not move: {}",
-                            error.message
-                        );
-                    }
-                    Ok(Ok(()))
-                },
-                move |result| {
-                    done(
-                        result
-                            .map_err(|error| error.message)
-                            .and_then(|result| result),
-                    )
-                },
-            );
-        }))
+        self.prepare_moved_with(move |effect| {
+            effects.with_recovery_open_snapshot(
+                &receipt, &snapshot, &receiver, &targets, &cancel, &pending, effect,
+            )
+        })
     }
+
     fn prepare_moved_existing_document(
         &self,
         binding: &shell_contract::ipc::NativeExistingDocumentBinding,
@@ -379,16 +265,6 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
         additional: &[shell_contract::runtime::CancelToken],
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<shell_contract::slides::OwnedTemplateMove, String> {
-        effects.with_existing_document_save_effect_extra(
-            binding,
-            participants,
-            cancel,
-            pending,
-            &additional.iter().collect::<Vec<_>>(),
-            &mut || Ok(()),
-        )?;
-        let plan = self.memory().borrow().store.move_plan();
-        let clock = self.clock.clone();
         let (binding, participants, cancel, pending, additional, effects) = (
             binding.clone(),
             participants.to_vec(),
@@ -397,6 +273,27 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
             additional.to_vec(),
             effects.clone(),
         );
+        self.prepare_moved_with(move |effect| {
+            effects.with_existing_document_save_effect_extra(
+                &binding,
+                &participants,
+                &cancel,
+                &pending,
+                &additional.iter().collect::<Vec<_>>(),
+                effect,
+            )
+        })
+    }
+}
+
+impl SlidesTemplateSelectionPort {
+    fn prepare_moved_with(
+        &self,
+        gate: impl Fn(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String> + Send + 'static,
+    ) -> Result<shell_contract::slides::OwnedTemplateMove, String> {
+        gate(&mut || Ok(()))?;
+        let plan = self.memory().borrow().store.move_plan();
+        let clock = self.clock.clone();
         Ok(Box::new(move |old, new, done| {
             let path = plan.file_path().to_owned();
             main_core::shell::recent_files::metadata::submit(
@@ -404,28 +301,24 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
                 move || {
                     let mut refusal = None;
                     let mut admit = |effect: &mut dyn FnMut()| {
-                        effects
-                            .with_existing_document_save_effect_extra(
-                                &binding,
-                                &participants,
-                                &cancel,
-                                &pending,
-                                &additional.iter().collect::<Vec<_>>(),
-                                &mut || {
-                                    effect();
-                                    Ok(())
-                                },
-                            )
-                            .map_err(|error| {
-                                refusal = Some(error.clone());
-                                main_core::node_fs::NodeError {
-                                    code: None,
-                                    message: error,
-                                }
-                            })
+                        gate(&mut || {
+                            effect();
+                            Ok(())
+                        })
+                        .map_err(|error| {
+                            refusal = Some(error.clone());
+                            main_core::node_fs::NodeError {
+                                code: None,
+                                message: error,
+                            }
+                        })
                     };
                     let mut write = |path: &str, value: &JsonValue| {
-                        main_core::packages::electron_utils::atomic_write::write_json_atomic_authorized(path, value, &mut admit)
+                        main_core::packages::electron_utils::atomic_write::write_json_atomic_authorized(
+                            path,
+                            value,
+                            &mut admit,
+                        )
                     };
                     let now = clock.map(|RuntimeClock(clock)| {
                         Box::new(move || clock()) as Box<dyn Fn() -> f64>
@@ -435,6 +328,7 @@ impl SlidesTemplateSelectionHooks for SlidesTemplateSelectionPort {
                         return Ok(Err(error));
                     }
                     if let Err(error) = result {
+                        // The original guarded memory does not fail a save for lost template metadata.
                         eprintln!(
                             "[slides] template selection did not move: {}",
                             error.message
@@ -474,18 +368,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use shell_contract::ipc::Sender;
-    use shell_contract::runtime::CancelToken;
-    use shell_contract::{IpcError, Surface, WindowId};
+    use shell_contract::{IpcError, Surface};
 
     use super::*;
-
-    struct Dir(PathBuf);
-    impl AppPaths for Dir {
-        fn path(&self, _: PathName) -> PathBuf {
-            self.0.clone()
-        }
-    }
+    use crate::testkit::{FlatPaths, call_context, capture_reply, temp_dir};
 
     #[derive(Default)]
     struct Sessions(Mutex<HashMap<u32, SlidesDocument>>);
@@ -496,38 +382,19 @@ mod tests {
     }
 
     fn user_data(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "shell-a-template-selection-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        temp_dir("shell-a-template-selection", name)
     }
 
     fn port(dir: &Path, sessions: &Rc<Sessions>) -> SlidesTemplateSelectionPort {
         let provided = Rc::new(Provided::default());
         provided.add::<dyn SlidesDocuments>(sessions.clone());
-        SlidesTemplateSelectionPort::new(Arc::new(Dir(dir.to_path_buf())), provided, None)
+        SlidesTemplateSelectionPort::new(Arc::new(FlatPaths(dir.to_path_buf())), provided, None)
     }
 
     fn call(view: u32, f: impl FnOnce(&CallContext, Responder)) -> Result<IpcValue, IpcError> {
-        let cx = CallContext {
-            sender: Sender {
-                view: ViewId(view),
-                window: WindowId(1),
-                surface: Surface::Slides,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        };
-        let out = Arc::new(Mutex::new(None));
-        let slot = out.clone();
-        f(
-            &cx,
-            Responder::new(move |r| *slot.lock().unwrap() = Some(r)),
-        );
+        let cx = call_context(view, 1, Surface::Slides);
+        let (responder, out) = capture_reply();
+        f(&cx, responder);
         out.lock().unwrap().take().expect("answered")
     }
 
@@ -678,7 +545,7 @@ mod tests {
     #[test]
     fn the_factory_provides_the_hooks() {
         let provided = Rc::new(Provided::default());
-        let paths: Arc<dyn AppPaths> = Arc::new(Dir(user_data("factory")));
+        let paths: Arc<dyn AppPaths> = Arc::new(FlatPaths(user_data("factory")));
         let port = Rc::new(SlidesTemplateSelectionPort::new(
             paths,
             provided.clone(),

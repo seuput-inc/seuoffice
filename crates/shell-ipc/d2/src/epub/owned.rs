@@ -9,16 +9,10 @@ use shell_contract::runtime::{CancelSubscription, CancelToken, RendererGeneratio
 
 pub(super) mod close;
 
-#[derive(Clone)]
-enum SaveAuthority {
-    Renderer(NativeRequestOwner),
-    Native(shell_contract::ipc::NativeExistingDocumentBinding),
-}
-
-enum BookDestination {
-    Renderer(PathBuf),
-    Native(shell_contract::ipc::NativeSaveDestination),
-}
+use crate::owned_authority::{
+    PickedDestination as BookDestination, RenameAuthority, RenameScope, SaveAuthority, node_error,
+    owner_is_live,
+};
 
 #[derive(Clone)]
 pub(super) struct Scope {
@@ -52,17 +46,13 @@ impl Scope {
                 return Err("The native save operation was released".into());
             }
         }
-        let origin = match &self.authority {
-            SaveAuthority::Renderer(owner) => Some(owner),
-            SaveAuthority::Native(_) => None,
-        };
-        for owner in origin.into_iter().chain(std::iter::once(&self.destination)) {
-            if !owner
-                .context
-                .renderer()
-                .is_some_and(RendererGeneration::is_active)
-                || !owner.loss_token().is_some_and(|loss| !loss.is_cancelled())
-            {
+        for owner in self
+            .authority
+            .origin()
+            .into_iter()
+            .chain(std::iter::once(&self.destination))
+        {
+            if !owner_is_live(owner) {
                 return Err("The save owner was released".into());
             }
         }
@@ -90,28 +80,16 @@ impl Scope {
         additional.push(cx.cancel.clone());
         let refs = additional.iter().collect::<Vec<_>>();
         let mut admit = || Ok(());
-        match &self.authority {
-            SaveAuthority::Renderer(_) => self.effects.with_same_native_origin_effect(
-                &self.destination,
-                &actual,
-                &[],
-                &self.cancel,
-                &self.pending,
-                &refs,
-                &mut admit,
-            ),
-            SaveAuthority::Native(binding) => {
-                self.effects.with_existing_document_same_origin_effect(
-                    binding,
-                    &actual,
-                    &[],
-                    &self.cancel,
-                    &self.pending,
-                    &refs,
-                    &mut admit,
-                )
-            }
-        }?;
+        self.authority.with_same_origin(
+            &self.effects,
+            &self.destination,
+            &actual,
+            &[],
+            &self.cancel,
+            &self.pending,
+            &refs,
+            &mut admit,
+        )?;
         let mut captured = self.clone();
         captured.callback_owner = Some(actual);
         captured.additional = additional;
@@ -134,26 +112,14 @@ impl Scope {
         };
         let participants = self.participants();
         let additional = self.additional.iter().collect::<Vec<_>>();
-        match &self.authority {
-            SaveAuthority::Renderer(origin) => self.effects.with_owned_effect_many_extra(
-                origin,
-                &participants,
-                &self.cancel,
-                &self.pending,
-                &additional,
-                &mut effect,
-            ),
-            SaveAuthority::Native(binding) => {
-                self.effects.with_existing_document_save_effect_extra(
-                    binding,
-                    &participants,
-                    &self.cancel,
-                    &self.pending,
-                    &additional,
-                    &mut effect,
-                )
-            }
-        }?;
+        self.authority.with_effect(
+            &self.effects,
+            &participants,
+            &self.cancel,
+            &self.pending,
+            &additional,
+            &mut effect,
+        )?;
         output.ok_or_else(|| "The native save effect did not execute".into())
     }
 
@@ -167,126 +133,12 @@ impl Scope {
                         _ => Err("The book save destination was released or belongs to another operation".into()),
                     }
                 }
-            }.map_err(|message| NodeError { code: None, message })
+            }.map_err(node_error)
         }).map_err(|error| error.message)
     }
 }
 
-#[derive(Clone)]
-enum RenameAuthority {
-    Owned(NativeRequestOwner),
-    Native(shell_contract::ipc::NativeSaveRevisionSnapshot, PathBuf),
-    Recovery {
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
-        receiver: NativeRequestOwner,
-    },
-}
-
-#[derive(Clone)]
-struct RenameScope {
-    authority: RenameAuthority,
-    destinations: Vec<NativeRequestOwner>,
-    cancel: CancelToken,
-    pending: CancelToken,
-    additional: Vec<CancelToken>,
-    effects: OwnedEffectsHost,
-}
-
-impl RenameScope {
-    fn effect<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let mut action = Some(action);
-        let mut output = None;
-        let mut effect = || {
-            if let RenameAuthority::Native(snapshot, expected) = &self.authority
-                && snapshot.selection().path() != expected
-            {
-                return Err("The native save destination changed".into());
-            }
-            let run = action
-                .take()
-                .ok_or("The rename effect was already consumed")?;
-            output = Some(run()?);
-            Ok(())
-        };
-        match &self.authority {
-            RenameAuthority::Owned(origin) => self.effects.with_owned_effect_many_extra(
-                origin,
-                &self.destinations,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                &mut effect,
-            ),
-            RenameAuthority::Native(snapshot, _) => {
-                self.effects.with_native_save_revision_snapshot_effect(
-                    snapshot,
-                    &self.destinations,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    &mut effect,
-                )
-            }
-            RenameAuthority::Recovery { receipt, receiver } => {
-                self.effects.with_recovery_open_effect_many(
-                    receipt,
-                    receiver,
-                    &self.destinations,
-                    &self.cancel,
-                    &self.pending,
-                    &mut effect,
-                )
-            }
-        }?;
-        output.ok_or_else(|| "The native rename effect did not run".into())
-    }
-
-    fn check(&self) -> Result<(), String> {
-        self.effect(|| Ok(()))
-    }
-
-    fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), String> {
-        match &self.authority {
-            RenameAuthority::Owned(origin) => self.effects.emit_owned_many_extra(
-                origin,
-                &self.destinations,
-                0,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                channel,
-                args,
-            ),
-            RenameAuthority::Native(snapshot, expected)
-                if snapshot.selection().path() == expected =>
-            {
-                self.effects.emit_native_save_revision_snapshot(
-                    snapshot,
-                    &self.destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    channel,
-                    args,
-                )
-            }
-            RenameAuthority::Native(_, _) => Err("The native save destination changed".into()),
-            RenameAuthority::Recovery { receipt, receiver } => {
-                self.effects.emit_recovery_open_many(
-                    receipt,
-                    receiver,
-                    &self.destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    channel,
-                    args,
-                )
-            }
-        }
-    }
-}
+const RENAME_PATH_CHANGED: &str = "The native save destination changed";
 
 pub(super) struct Pending {
     scope: Scope,
@@ -1291,18 +1143,18 @@ impl Epub {
                 .hosts
                 .need::<OwnedEffectsHost>(Batch::D2)
                 .map_err(|_| "Native save effects are unavailable")?;
-            let mut destinations = Vec::with_capacity(participants.len() + 1);
-            destinations.push(destination.clone());
-            destinations.extend_from_slice(participants);
+            let mut participants_all = Vec::with_capacity(participants.len() + 1);
+            participants_all.push(destination.clone());
+            participants_all.extend_from_slice(participants);
             let scope = RenameScope {
                 authority,
-                destinations,
+                participants: participants_all,
                 cancel: cancel.clone(),
                 pending: pending.clone(),
                 additional: additional.to_vec(),
                 effects,
             };
-            scope.effect(|| {
+            scope.effect(RENAME_PATH_CHANGED, || {
                 self.with_view(view, |entry| {
                     if entry.save_path.as_deref() == Some(old) {
                         entry.save_path = Some(new.to_owned());
@@ -1319,21 +1171,14 @@ impl Epub {
                 });
                 Ok(())
             })?;
-            let reading_revision = scope.effect(|| Ok(self.begin_reading_change()))?;
+            let reading_revision =
+                scope.effect(RENAME_PATH_CHANGED, || Ok(self.begin_reading_change()))?;
             let reading = self.reading(|reading| {
                 reading.prepare_move_position_guarded(old, new, &mut |effect| {
-                    scope
-                        .effect(|| {
-                            effect();
-                            Ok(())
-                        })
-                        .map_err(|message| NodeError {
-                            code: None,
-                            message,
-                        })
+                    scope.admit_file(None, RENAME_PATH_CHANGED, effect)
                 })
             });
-            scope.check()?;
+            scope.check(RENAME_PATH_CHANGED)?;
             Ok((scope, reading.ok(), reading_revision, new.to_owned()))
         })();
         let (scope, reading, reading_revision, new) = match prepared {
@@ -1346,16 +1191,21 @@ impl Epub {
             move || {
                 if let Some((path, text)) = reading {
                     let _ = main_core::packages::electron_utils::atomic_write::atomic_write_file_authorized(&path, text.as_bytes(), &mut |effect| {
-                    reading_revision.with_active(|| work_scope.effect(|| { effect(); Ok(()) }))
-                        .ok_or_else(|| NodeError { code: None, message: "The reading state changed".into() })?
-                        .map_err(|message| NodeError { code: None, message })
+                    reading_revision.with_active(|| work_scope.effect(RENAME_PATH_CHANGED, || { effect(); Ok(()) }))
+                        .ok_or_else(|| node_error("The reading state changed".into()))?
+                        .map_err(node_error)
                 });
                 }
-                work_scope.check()
+                work_scope.check(RENAME_PATH_CHANGED)
             },
             move |result| {
-                let result =
-                    result.and_then(|()| scope.emit("epub:file-renamed", vec![new.into_ipc()]));
+                let result = result.and_then(|()| {
+                    scope.emit(
+                        RENAME_PATH_CHANGED,
+                        "epub:file-renamed",
+                        vec![new.into_ipc()],
+                    )
+                });
                 then(result.map_err(kit::error));
             },
         );

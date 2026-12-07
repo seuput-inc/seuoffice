@@ -10,12 +10,47 @@ use shell_contract::{IpcError, ViewId, WindowId};
 
 use super::DiagramViews;
 use crate::host::path_string;
+use crate::owned_rename::{EditorRenameKind, delegate_editor_renames, require_saved};
 use crate::value::thrown;
 
 pub(super) struct DiagramEditors(pub DiagramViews);
 
 fn rejected(message: String) -> IpcError {
     thrown(message)
+}
+
+impl DiagramEditors {
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_rename(
+        &self,
+        view: ViewId,
+        old_path: &Path,
+        new_path: &Path,
+        kind: EditorRenameKind<'_>,
+        destination: &shell_contract::ipc::NativeRequestOwner,
+        participants: &[shell_contract::ipc::NativeRequestOwner],
+        cancel: &shell_contract::runtime::CancelToken,
+        pending: &shell_contract::runtime::CancelToken,
+        additional: &[shell_contract::runtime::CancelToken],
+        then: Then<()>,
+    ) {
+        let authority = match kind.into_authority(false) {
+            Ok(authority) => authority,
+            Err(error) => return then(Err(error)),
+        };
+        self.0.rename_diagram(
+            view,
+            old_path,
+            new_path,
+            authority,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+            then,
+        );
+    }
 }
 
 impl DocumentEditors for DiagramEditors {
@@ -121,15 +156,7 @@ impl DocumentEditors for DiagramEditors {
             Some(path),
             origin,
             cancel,
-            Box::new(move |result| {
-                then(result.and_then(|saved| {
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(thrown("could not save the diagram"))
-                    }
-                }));
-            }),
+            require_saved("could not save the diagram", then),
         );
     }
 
@@ -149,15 +176,7 @@ impl DocumentEditors for DiagramEditors {
             binding,
             cancel,
             pending,
-            Box::new(move |result| {
-                then(result.and_then(|saved| {
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(thrown("could not save the diagram"))
-                    }
-                }));
-            }),
+            require_saved("could not save the diagram", then),
         );
     }
 
@@ -170,117 +189,7 @@ impl DocumentEditors for DiagramEditors {
         );
     }
 
-    fn file_renamed_owned(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        then: Then<()>,
-    ) {
-        self.0.rename_owned_diagram(
-            view,
-            old_path,
-            new_path,
-            origin,
-            destination,
-            &[],
-            cancel,
-            pending,
-            &[],
-            then,
-        );
-    }
-
-    fn file_renamed_many_owned_extra(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        then: Then<()>,
-    ) {
-        self.0.rename_owned_diagram(
-            view,
-            old_path,
-            new_path,
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    fn file_renamed_existing_document(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        authority: &shell_contract::ipc::NativeSaveRevisionAuthority,
-        expected_path: &Path,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        then: Then<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>,
-    ) {
-        let snapshot = match authority.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => return then(Err(thrown(error))),
-        };
-        self.0.rename_native_diagram(
-            view,
-            old_path,
-            new_path,
-            &snapshot,
-            expected_path,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            Box::new(move |result| then(result.map(|()| None))),
-        );
-    }
-
-    fn file_renamed_recovery(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        then: Then<()>,
-    ) {
-        self.0.rename_recovery_diagram(
-            view,
-            old_path,
-            new_path,
-            receipt,
-            receiver,
-            destination,
-            participants,
-            cancel,
-            pending,
-            then,
-        );
-    }
+    delegate_editor_renames!();
 
     fn capture_document_owner(
         &self,

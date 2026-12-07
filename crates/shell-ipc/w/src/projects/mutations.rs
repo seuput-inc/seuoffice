@@ -6,33 +6,12 @@ use main_core::shell::projects::project_guide::{
 
 impl Projects {
     pub(super) fn mutation(&self, request: MutationRequest, reply: Responder) {
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let core = self.core.clone();
+        let (token, _, _, path, core) = self.enqueue_settings(reply);
         main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
             core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS.with(|pending| {
-                    pending
-                        .borrow()
-                        .get(&token)
-                        .and_then(|(projects, _)| projects.upgrade())
-                });
-                let Some(projects) = projects else {
-                    PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
+                let Some((projects, completion)) =
+                    upgrade_pending_settings(token, completion, true)
+                else {
                     return;
                 };
                 let live = PENDING_SETTINGS.with(|pending| {
@@ -81,12 +60,7 @@ impl Projects {
         write: MutationWrite,
         completion: Completion,
     ) {
-        let owner = PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow()
-                .get(&token)
-                .and_then(|(_, reply)| reply.owner.clone())
-        });
+        let owner = pending_settings_owner(token);
         let host = self.shell.host.clone();
         let path = self.shell.settings_path();
         let core = self.core.clone();
@@ -99,15 +73,9 @@ impl Projects {
                 )
                 .map_err(|error| error.message());
             core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS.with(|pending| {
-                    pending
-                        .borrow()
-                        .get(&token)
-                        .and_then(|(projects, _)| projects.upgrade())
-                });
-                let Some(projects) = projects else {
-                    PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
+                let Some((projects, completion)) =
+                    upgrade_pending_settings(token, completion, true)
+                else {
                     return;
                 };
                 match result {

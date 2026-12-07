@@ -370,11 +370,7 @@ mod fake {
         });
     }
 
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    /// The case's host log (ipc-probe's `ProbeLog`)
-    pub(crate) type Log = Arc<Mutex<Vec<Value>>>;
+    pub(crate) use crate::fake_support::ProbeLog as Log;
 
     use main_core::epub::store_handlers::{StoreError, StoredTranslation};
     use main_core::packages::electron_utils::unsaved_files::OpenFileState;
@@ -387,35 +383,20 @@ mod fake {
         BlockEdits, Bytes, ChapterMap, DecodedText, EpubEngine, EpubShell, OpenedBook, Replacement,
         SavedBytes, Translated, TranslatedRequest,
     };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
     use crate::epub::session::{apply_replacements, diff_replacement, len16, slice16};
 
-    /// `case[name]`: an array is a queue of answers, one per call (wrap a
-    /// list answer in an array: `[["en"]]`), past its end the default;
-    /// anything else answers every call
-    struct Answers {
-        case: Value,
-        used: Mutex<HashMap<&'static str, usize>>,
-    }
+    struct Answers(crate::fake_support::CaseAnswers);
 
     impl Answers {
         fn new(case: &Value) -> Self {
-            Answers {
-                case: case.clone(),
-                used: Mutex::default(),
-            }
+            Answers(crate::fake_support::CaseAnswers::new(case, None))
         }
 
         fn next(&self, name: &'static str) -> Option<Value> {
-            match self.case.get(name)? {
-                Value::Array(queue) => {
-                    let mut used = self.used.lock().unwrap();
-                    let i = used.entry(name).or_insert(0);
-                    let answer = queue.get(*i).cloned();
-                    *i += 1;
-                    answer
-                }
-                other => Some(other.clone()),
-            }
+            self.0.next_once(name)
         }
     }
 
@@ -589,11 +570,7 @@ mod fake {
         }
 
         fn read_text(&self, _bytes: Bytes, path: &str) -> Option<DecodedText> {
-            let known = self
-                .0
-                .case
-                .get("readText")
-                .and_then(|texts| texts.get(path));
+            let known = self.0.0.raw("readText").and_then(|texts| texts.get(path));
             match known {
                 None => Some(DecodedText {
                     text: format!("<p>{path}</p>"),

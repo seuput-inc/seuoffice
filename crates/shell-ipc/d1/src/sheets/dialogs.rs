@@ -50,7 +50,7 @@ pub fn json_filter(name: &str, extensions: &[&str]) -> JsonValue {
 
 /// `openFileDialog(event, options)`
 pub fn open_dialog(env: &Env, parent: Option<WindowId>, options: &JsObject<JsonValue>) -> Picked {
-    let mut dialog = HostDialog(&*env.dialogs);
+    let mut dialog = HostDialog::new(&*env.dialogs);
     let mut memory = env
         .shared
         .dialog_memory
@@ -86,9 +86,13 @@ pub struct Saved {
     pub destination: Option<shell_contract::ipc::NativeSaveDestination>,
 }
 
-/// `saveFileDialog(event, options)`: bare names anchor in the default save folder
-pub fn save_dialog(env: &Env, parent: Option<WindowId>, options: &JsObject<JsonValue>) -> Saved {
-    let mut dialog = HostDialog(&*env.dialogs);
+fn save_dialog_unowned(
+    env: &Env,
+    parent: Option<WindowId>,
+    options: &JsObject<JsonValue>,
+    fallback: bool,
+) -> Saved {
+    let mut dialog = HostDialog::new(&*env.dialogs);
     let mut memory = env
         .shared
         .dialog_memory
@@ -99,12 +103,13 @@ pub fn save_dialog(env: &Env, parent: Option<WindowId>, options: &JsObject<JsonV
             .map(Some)
             .map_err(|e| main_core::packages::electron_utils::default_save_dir::Thrown(e.message))
     };
+    let fallback_dir = FallbackDir::Resolve(&resolve);
     let answer = show_save_dialog_with_memory(
         &mut memory,
         &mut dialog,
         parent.as_ref(),
         options,
-        Some(&FallbackDir::Resolve(&resolve)),
+        fallback.then_some(&fallback_dir),
     );
     let get = |key: &str| match &answer {
         JsonValue::Object(object) => object.get(key).cloned(),
@@ -120,16 +125,6 @@ pub fn save_dialog(env: &Env, parent: Option<WindowId>, options: &JsObject<JsonV
     }
 }
 
-/// Worker-side wait for an asynchronously admitted native save dialog.
-pub fn save_dialog_owned(
-    env: &Env,
-    parent: Option<WindowId>,
-    options: &JsObject<JsonValue>,
-    scope: &crate::owned_save::OwnedSave,
-) -> Result<Saved, IpcError> {
-    save_dialog_owned_with_fallback(env, parent, options, scope, true)
-}
-
 pub fn save_dialog_scoped(
     env: &Env,
     parent: Option<WindowId>,
@@ -139,8 +134,7 @@ pub fn save_dialog_scoped(
 ) -> Result<Saved, IpcError> {
     match scope {
         Some(scope) => save_dialog_owned_with_fallback(env, parent, options, scope, fallback),
-        None if fallback => Ok(save_dialog(env, parent, options)),
-        None => Ok(save_dialog_plain(env, parent, options)),
+        None => Ok(save_dialog_unowned(env, parent, options, fallback)),
     }
 }
 
@@ -240,6 +234,18 @@ pub fn ask_owned(
     Ok(answer)
 }
 
+pub fn ask_scoped(
+    env: &Env,
+    parent: Option<WindowId>,
+    options: &MessageBox,
+    scope: Option<&crate::owned_save::OwnedSave>,
+) -> Result<usize, IpcError> {
+    match scope {
+        Some(scope) => ask_owned(env, parent, options, scope),
+        None => Ok(ask(env, parent, options)),
+    }
+}
+
 pub struct OwnedMessages<'a> {
     pub env: &'a Env,
     pub scope: &'a crate::owned_save::OwnedSave,
@@ -275,35 +281,6 @@ impl OwnedMessages<'_> {
                 options.cancel_id.map_or(-1.0, f64::from)
             }
         }
-    }
-}
-
-/// `showSaveDialogWithMemory(dialog, parent, options)` without a fallback folder
-/// (`exportPdf` of pdf-export.ts)
-pub fn save_dialog_plain(
-    env: &Env,
-    parent: Option<WindowId>,
-    options: &JsObject<JsonValue>,
-) -> Saved {
-    let mut dialog = HostDialog(&*env.dialogs);
-    let mut memory = env
-        .shared
-        .dialog_memory
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let answer =
-        show_save_dialog_with_memory(&mut memory, &mut dialog, parent.as_ref(), options, None);
-    let get = |key: &str| match &answer {
-        JsonValue::Object(object) => object.get(key).cloned(),
-        _ => None,
-    };
-    Saved {
-        canceled: matches!(get("canceled"), Some(JsonValue::Bool(true))),
-        path: match get("filePath") {
-            Some(JsonValue::String(path)) => Some(path),
-            _ => None,
-        },
-        destination: None,
     }
 }
 

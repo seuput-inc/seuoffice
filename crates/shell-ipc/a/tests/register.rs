@@ -4,109 +4,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use shell_contract::ipc::{
-    CallContext, ChannelKind, EventSink, Handler, RegisterError, Registry, Responder, Sender,
-    Target,
-};
-use shell_contract::provided::Provided;
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
+use shell_contract::ipc::{CallContext, ChannelKind, RegisterError, Responder, Sender};
+use shell_contract::runtime::{CancelToken, Services};
 use shell_contract::{Batch, CHANNELS, Hosts, IpcError, IpcValue, Surface, ViewId, WindowId};
-
-/// The rules of `Registry::register` as the contract states them
-#[derive(Default)]
-struct Checked {
-    handlers: BTreeMap<&'static str, (ChannelKind, Rc<dyn Handler>)>,
-    provided: Rc<Provided>,
-}
-
-impl Registry for Checked {
-    fn register(
-        &mut self,
-        by: Batch,
-        channel: &'static str,
-        kind: ChannelKind,
-        handler: Rc<dyn Handler>,
-    ) -> Result<(), RegisterError> {
-        let spec = CHANNELS
-            .iter()
-            .find(|s| s.name == channel)
-            .ok_or(RegisterError::Unknown(channel))?;
-        if spec.batch != by {
-            return Err(RegisterError::WrongBatch {
-                channel,
-                owner: spec.batch,
-                by,
-            });
-        }
-        if kind == ChannelKind::Event || !spec.kinds.contains(&kind) {
-            return Err(RegisterError::WrongKind { channel, kind });
-        }
-        if self.handlers.insert(channel, (kind, handler)).is_some() {
-            return Err(RegisterError::Twice(channel));
-        }
-        Ok(())
-    }
-
-    fn provided(&self) -> Rc<Provided> {
-        self.provided.clone()
-    }
-}
-
-struct Inline;
-impl Thread for Inline {
-    fn post(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-impl Workers for Inline {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-}
-impl EventSink for Inline {
-    fn emit(&self, _: Target, _: &'static str, _: Vec<IpcValue>) {}
-}
-impl Views for Inline {
-    fn sender_of(&self, _: ViewId) -> Option<Sender> {
-        None
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        _: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        None
-    }
-    fn on_renderer_replaced(
-        &self,
-        _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-    }
-}
-impl AppPaths for Inline {
-    fn path(&self, _: PathName) -> PathBuf {
-        PathBuf::new()
-    }
-}
+use shell_ipc_common::testkit::{
+    FakeEvents, FlatPaths, InlineThread, InlineWorkers, NoViews, TestRegistry,
+};
 
 fn services(hosts: Hosts) -> Services {
-    let inline = Arc::new(Inline);
     shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-        ui: inline.clone(),
-        core: inline.clone(),
-        workers: inline.clone(),
-        events: inline.clone(),
-        views: inline.clone(),
-        paths: inline,
+        ui: Arc::new(InlineThread::non_current()),
+        core: Arc::new(InlineThread::non_current()),
+        workers: Arc::new(InlineWorkers),
+        events: Arc::new(FakeEvents::untracked()),
+        views: Arc::new(NoViews),
+        paths: Arc::new(FlatPaths(PathBuf::new())),
         hosts: Arc::new(hosts),
     })
 }
@@ -135,14 +49,14 @@ fn echo_case() -> serde_json::Value {
     )
 }
 
-fn registered(case: &serde_json::Value) -> Checked {
+fn registered(case: &serde_json::Value) -> TestRegistry {
     let mut hosts = Hosts::default();
     shell_ipc_a::fake_ports(&mut hosts, case);
     // the one driver of the AI runtime the batch builds before its ports
     let net: shell_ipc_a::NetHost =
         shell_ipc_a::runtime::testing::FakeNet::new(&serde_json::Value::Null, None);
     hosts.insert(net);
-    let mut registry = Checked::default();
+    let mut registry = TestRegistry::default();
     shell_ipc_a::register(&mut registry, &services(hosts)).expect("batch A registers");
     registry
 }
@@ -235,7 +149,7 @@ fn a_thrown_answer_rejects_with_electron_text() {
 
 #[test]
 fn a_shell_without_a_port_does_not_start() {
-    let mut registry = Checked::default();
+    let mut registry = TestRegistry::default();
     let err = shell_ipc_a::register(&mut registry, &services(Hosts::default())).unwrap_err();
     match err {
         RegisterError::MissingHost { batch, host } => {
@@ -254,7 +168,7 @@ fn a_shell_with_some_ports_built_starts_and_the_others_say_not_built() {
     hosts.insert(net);
     hosts.insert(shell_ipc_a::template_selection::factory());
     shell_ipc_a::insert_unbuilt_ports(&mut hosts);
-    let mut registry = Checked::default();
+    let mut registry = TestRegistry::default();
     shell_ipc_a::register(&mut registry, &services(hosts)).expect("batch A registers");
     let cx = CallContext {
         sender: Sender {

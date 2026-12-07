@@ -17,6 +17,251 @@ use crate::{IpcValue, ViewId};
 
 const LOST: &str = "Synthetic document ownership is no longer available.";
 
+pub(super) struct GateInputs<'a> {
+    pub(super) generations: Vec<&'a RendererGeneration>,
+    pub(super) documents: Vec<&'a RendererGeneration>,
+    pub(super) pdf: Vec<&'a PdfDocumentLease>,
+    pub(super) losses: Vec<CancelToken>,
+    pub(super) controls: Vec<&'a CancelToken>,
+}
+
+impl<'a> GateInputs<'a> {
+    pub(super) fn new() -> Self {
+        Self {
+            generations: Vec::new(),
+            documents: Vec::new(),
+            pdf: Vec::new(),
+            losses: Vec::new(),
+            controls: Vec::new(),
+        }
+    }
+
+    pub(super) fn push_owner(&mut self, owner: &'a NativeRequestOwner) -> Result<(), String> {
+        self.push_owner_loss(owner, true)
+    }
+
+    pub(super) fn push_owner_loss(
+        &mut self,
+        owner: &'a NativeRequestOwner,
+        require_loss: bool,
+    ) -> Result<(), String> {
+        self.generations.push(owner.context.renderer().ok_or(LOST)?);
+        if let Some(document) = owner.context.document_lease() {
+            self.generations.push(document);
+            self.documents.push(document);
+        }
+        if let Some(document) = owner.pdf_document() {
+            self.pdf.push(document);
+        }
+        if let Some(revision) = owner.pdf_revision() {
+            self.pdf.push(revision);
+        }
+        match owner.loss_token() {
+            Some(loss) => self.losses.push(loss),
+            None if require_loss => return Err(LOST.into()),
+            None => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_owners(
+        &mut self,
+        owners: impl IntoIterator<Item = &'a NativeRequestOwner>,
+    ) -> Result<(), String> {
+        for owner in owners {
+            self.push_owner(owner)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_owners_checked(
+        &mut self,
+        model: &SyntheticOwnedEffects,
+        owners: impl IntoIterator<Item = &'a NativeRequestOwner>,
+        require_loss: bool,
+    ) -> Result<(), String> {
+        for owner in owners {
+            model.check_owner(owner)?;
+            self.push_owner_loss(owner, require_loss)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn run<R>(self, action: impl FnOnce() -> R) -> Result<R, String> {
+        let mut tokens = Vec::with_capacity(self.controls.len() + self.losses.len());
+        tokens.extend(self.controls);
+        tokens.extend(self.losses.iter());
+        let mut generations =
+            crate::runtime::RendererGenerationGatePlan::from_generations(self.generations);
+        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&self.pdf);
+        let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
+        generations
+            .with_active(|| pdf.with_live(|| tokens.with_active(action)))
+            .flatten()
+            .flatten()
+            .ok_or_else(|| LOST.to_owned())
+    }
+}
+
+pub(super) fn same_origin_and_renderer(a: &NativeRequestOwner, b: &NativeRequestOwner) -> bool {
+    same_native_origin(a, b)
+        && a.context
+            .renderer()
+            .zip(b.context.renderer())
+            .is_some_and(|(x, y)| x.same_generation(y))
+}
+
+fn validate_non_save_command(
+    operation: &crate::ipc::NativeInvocationOperation,
+    expected: &crate::ipc::NativeEditorCommand,
+) -> Result<(), String> {
+    if matches!(
+        expected,
+        crate::ipc::NativeEditorCommand::SaveDocument { .. }
+    ) || !operation.is_native_command()
+        || !matches!(
+            operation.selection(),
+            crate::ipc::NativeInvocationSelection::NativeCommand(command) if command == expected
+        )
+    {
+        return Err(LOST.into());
+    }
+    Ok(())
+}
+
+pub(super) fn push_recovery_constraints<'a>(
+    startup: Option<&'a crate::ipc::StartupRecoveryConstraint>,
+    command: Option<&'a crate::ipc::CommandRecoveryConstraint>,
+    owners: &mut Vec<&'a NativeRequestOwner>,
+    generations: &mut Vec<&'a RendererGeneration>,
+    controls: &mut Vec<&'a CancelToken>,
+) -> Result<(), String> {
+    if let Some(startup) = startup {
+        owners.push(&startup.shell);
+        owners.push(startup_fixture_root(&startup.startup, &startup.shell)?);
+        owners.extend(startup.participants.iter());
+        generations.push(startup.startup.authority_generation());
+        controls.extend([
+            startup.startup.cancel(),
+            startup.startup.shutdown(),
+            &startup.cancel,
+            &startup.pending,
+        ]);
+    }
+    if let Some(command) = command {
+        owners.extend(command.participants.iter());
+        generations.push(command.command.authority_generation());
+        controls.extend([
+            command.command.cancel(),
+            command.command.shutdown(),
+            &command.cancel,
+            &command.pending,
+        ]);
+    }
+    Ok(())
+}
+
+pub(super) fn collect_saved_publication_gates<'a>(
+    publication: &'a crate::ipc::SavedPublication,
+    generations: &mut Vec<&'a RendererGeneration>,
+    controls: &mut Vec<&'a CancelToken>,
+    mut push_owner: impl FnMut(&'a NativeRequestOwner),
+) {
+    match publication {
+        crate::ipc::SavedPublication::Native(output) => {
+            let operation = output.selection().binding().operation();
+            generations.push(operation.authority_generation());
+            controls.extend([
+                operation.cancel(),
+                operation.shutdown(),
+                output.cancel(),
+                output.pending(),
+            ]);
+            controls.extend(output.additional());
+            for owner in output.participants() {
+                push_owner(owner);
+            }
+        }
+        crate::ipc::SavedPublication::Renderer(output) => {
+            controls.extend([output.cancel(), output.pending()]);
+            controls.extend(output.additional());
+            push_owner(output.destination());
+            for owner in output.participants() {
+                push_owner(owner);
+            }
+        }
+    }
+}
+
+pub(super) fn preflight_saved_path(
+    path: &crate::ipc::NativeSavedPath,
+    publication: &crate::ipc::SavedPublication,
+    input: &crate::ipc::NativeSavedInput,
+) -> Result<(Option<Box<dyn crate::ipc::NativeDriveReopenSnapshot>>, bool), String> {
+    if matches!(path, crate::ipc::NativeSavedPath::Selected(_))
+        && !publication.commit().same_commit(input.source_commit())
+    {
+        return Err("Synthetic reload input does not match its publication".into());
+    }
+    match path {
+        crate::ipc::NativeSavedPath::Selected(_) => Ok((None, false)),
+        crate::ipc::NativeSavedPath::DriveMoved(receipt) => {
+            Ok((Some(receipt.preflight_reopen()?), true))
+        }
+        crate::ipc::NativeSavedPath::DriveFallback(receipt) => {
+            Ok((Some(receipt.preflight_reopen()?), false))
+        }
+    }
+}
+
+pub(super) fn resume_three_panics<T>(
+    result: std::thread::Result<T>,
+    second: std::thread::Result<()>,
+    third: std::thread::Result<()>,
+) -> T {
+    match (result, second, third) {
+        (Err(panic), _, _) | (Ok(_), Err(panic), _) | (Ok(_), Ok(()), Err(panic)) => {
+            std::panic::resume_unwind(panic)
+        }
+        (Ok(value), Ok(()), Ok(())) => value,
+    }
+}
+
+/// Fake-only admission of a dialog action against origin and destination lifetimes.
+pub fn admit_pair<R>(
+    origin: &NativeRequestOwner,
+    destination: &NativeRequestOwner,
+    cancel: &CancelToken,
+    pending: &CancelToken,
+    action: impl FnOnce() -> R,
+) -> Result<R, String> {
+    let source = origin
+        .context
+        .renderer()
+        .ok_or("synthetic dialog source is unbound")?;
+    let target = destination
+        .context
+        .renderer()
+        .ok_or("synthetic dialog destination is unbound")?;
+    let source_loss = origin.loss_token();
+    let target_loss = destination.loss_token();
+    source
+        .with_active_pair(target, || {
+            CancelToken::with_active_all(
+                [
+                    Some(cancel),
+                    Some(pending),
+                    source_loss.as_ref(),
+                    target_loss.as_ref(),
+                ],
+                || (),
+            )
+        })
+        .flatten()
+        .ok_or_else(|| "Renderer document is no longer available.".to_owned())?;
+    Ok(action())
+}
+
 /// Fake-only admission of an action against every captured lifetime.
 /// The action starts only after all admission gates are released.
 pub fn admit_many<R>(
@@ -26,35 +271,10 @@ pub fn admit_many<R>(
     pending: &CancelToken,
     action: impl FnOnce() -> R,
 ) -> Result<R, String> {
-    let count = participants.len() + 1;
-    let mut generations = Vec::with_capacity(count * 2);
-    let mut pdf = Vec::with_capacity(count * 2);
-    let mut losses = Vec::with_capacity(count);
-    for owner in std::iter::once(origin).chain(participants) {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = owner.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = Vec::with_capacity(losses.len() + 2);
-    tokens.push(cancel);
-    tokens.push(pending);
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    let accepted = generations
-        .with_active(|| pdf.with_live(|| tokens.with_active(|| action)))
-        .flatten()
-        .flatten()
-        .ok_or_else(|| LOST.to_owned())?;
+    let mut gates = GateInputs::new();
+    gates.push_owners(std::iter::once(origin).chain(participants))?;
+    gates.controls.extend([cancel, pending]);
+    let accepted = gates.run(|| action)?;
     Ok(accepted())
 }
 
@@ -65,38 +285,15 @@ pub fn register_native_invocation_fixture(
     owner: NativeRequestOwner,
 ) -> Result<crate::ipc::NativeInvocationDocument, String> {
     let operation = target.operation();
-    let mut generations = vec![
-        operation.authority_generation(),
-        target.created(),
-        owner.context.renderer().ok_or(LOST)?,
-    ];
-    if let Some(document) = owner.context.document_lease() {
-        generations.push(document);
-    }
-    let mut pdf = Vec::new();
-    if let Some(document) = owner.pdf_document() {
-        pdf.push(document);
-    }
-    if let Some(revision) = owner.pdf_revision() {
-        pdf.push(revision);
-    }
-    let loss = owner.loss_token().ok_or(LOST)?;
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::new(&[
-        operation.cancel(),
-        operation.shutdown(),
-        &loss,
-    ]);
-    generations
-        .with_active(|| {
-            pdf.with_live(|| {
-                tokens.with_active(|| target.register_from_native_admitted(owner.clone()))
-            })
-        })
-        .flatten()
-        .flatten()
-        .ok_or_else(|| LOST.to_owned())??;
+    let mut gates = GateInputs::new();
+    gates
+        .generations
+        .extend([operation.authority_generation(), target.created()]);
+    gates.push_owner(&owner)?;
+    gates
+        .controls
+        .extend([operation.cancel(), operation.shutdown()]);
+    gates.run(|| target.register_from_native_admitted(owner.clone()))??;
     target.registered_document()
 }
 
@@ -127,59 +324,23 @@ pub fn register_recovery_fixture(
     let invocation = target.invocation_target().ok_or(LOST)?;
     let operation = invocation.operation();
     validate_recovery_lineage(&snapshot, operation)?;
-    let mut generations = vec![operation.authority_generation(), target.created()];
+    let mut gates = GateInputs::new();
+    gates
+        .generations
+        .extend([operation.authority_generation(), target.created()]);
+    gates
+        .controls
+        .extend([operation.cancel(), operation.shutdown()]);
     let mut owners = vec![&owner];
-    let mut controls = vec![operation.cancel(), operation.shutdown()];
-    if let Some(startup) = &snapshot.startup {
-        owners.push(&startup.shell);
-        owners.push(startup_fixture_root(&startup.startup, &startup.shell)?);
-        owners.extend(startup.participants.iter());
-        generations.push(startup.startup.authority_generation());
-        controls.extend([
-            startup.startup.cancel(),
-            startup.startup.shutdown(),
-            &startup.cancel,
-            &startup.pending,
-        ]);
-    }
-    if let Some(command) = &snapshot.command {
-        owners.extend(command.participants.iter());
-        generations.push(command.command.authority_generation());
-        controls.extend([
-            command.command.cancel(),
-            command.command.shutdown(),
-            &command.cancel,
-            &command.pending,
-        ]);
-    }
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
-    for owner in owners {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = owner.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    controls.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut controls = crate::runtime::CancelTokenGatePlan::from_tokens(controls);
-    generations
-        .with_active(|| {
-            pdf.with_live(|| {
-                controls.with_active(|| snapshot.register_native_from_admitted(owner.clone()))
-            })
-        })
-        .flatten()
-        .flatten()
-        .ok_or_else(|| LOST.to_owned())?
+    push_recovery_constraints(
+        snapshot.startup.as_ref(),
+        snapshot.command.as_ref(),
+        &mut owners,
+        &mut gates.generations,
+        &mut gates.controls,
+    )?;
+    gates.push_owners(owners)?;
+    gates.run(|| snapshot.register_native_from_admitted(owner.clone()))?
 }
 
 /// Fake-only bounded admission of the exact invocation's registered target.
@@ -213,41 +374,17 @@ pub fn with_native_invocation_extra(
         return Err(LOST.into());
     }
     let operation = document.operation();
-    let count = participants.len() + 1;
-    let mut generations = Vec::with_capacity(count * 2 + 2);
-    let mut pdf = Vec::with_capacity(count * 2);
-    let mut losses = Vec::with_capacity(count);
-    generations.push(operation.authority_generation());
-    generations.push(document.created());
-    for owner in std::iter::once(origin).chain(participants) {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(lease) = owner.context.document_lease() {
-            generations.push(lease);
-        }
-        if let Some(lease) = owner.pdf_document() {
-            pdf.push(lease);
-        }
-        if let Some(lease) = owner.pdf_revision() {
-            pdf.push(lease);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = Vec::with_capacity(losses.len() + 4);
-    tokens.extend([cancel, pending, operation.cancel(), operation.shutdown()]);
-    tokens.extend_from_slice(additional);
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| {
-            pdf.with_live(|| {
-                tokens.with_active(|| document.target().with_registered_state(registered, effect))
-            })
-        })
-        .flatten()
-        .flatten()
-        .flatten()
+    let mut gates = GateInputs::new();
+    gates
+        .generations
+        .extend([operation.authority_generation(), document.created()]);
+    gates.push_owners(std::iter::once(origin).chain(participants))?;
+    gates
+        .controls
+        .extend([cancel, pending, operation.cancel(), operation.shutdown()]);
+    gates.controls.extend_from_slice(additional);
+    gates
+        .run(|| document.target().with_registered_state(registered, effect))?
         .ok_or_else(|| LOST.to_owned())?
 }
 
@@ -416,33 +553,12 @@ fn with_created_many_additional(
     additional: &[&CancelToken],
     effect: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut generations = vec![created];
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
-    for owner in std::iter::once(source).chain(participants) {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = owner.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = vec![cancel, pending];
-    tokens.extend_from_slice(additional);
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| pdf.with_live(|| tokens.with_active(effect)))
-        .flatten()
-        .flatten()
-        .ok_or_else(|| LOST.to_owned())?
+    let mut gates = GateInputs::new();
+    gates.generations.push(created);
+    gates.push_owners(std::iter::once(source).chain(participants))?;
+    gates.controls.extend([cancel, pending]);
+    gates.controls.extend_from_slice(additional);
+    gates.run(effect)?
 }
 
 pub fn with_created_many(
@@ -524,32 +640,23 @@ pub fn with_native_save_revision_transition(
         .chain(captured.iter())
         .collect();
     let operation = snapshot.selection().binding().operation();
-    let mut generations = vec![operation.authority_generation()];
-    let mut pdf = Vec::with_capacity(pairs.len() * 2 + owners.len() * 2);
+    let mut gates = GateInputs::new();
+    gates.generations.push(operation.authority_generation());
     for (old, new) in &pairs {
-        pdf.extend([old, new]);
+        gates.pdf.extend([old, new]);
     }
-    let mut losses = Vec::with_capacity(owners.len());
-    for owner in &owners {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(slot) = owner.pdf_document() {
-            pdf.push(slot);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    let mut controls = vec![cancel, pending, operation.cancel(), operation.shutdown()];
-    controls.extend(losses.iter());
-    controls.extend_from_slice(additional);
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
+    gates.push_owners(owners)?;
+    gates
+        .controls
+        .extend([cancel, pending, operation.cancel(), operation.shutdown()]);
+    gates.controls.extend_from_slice(additional);
+    let mut tokens = gates.controls;
+    tokens.extend(gates.losses.iter());
+    let mut generations =
+        crate::runtime::RendererGenerationGatePlan::from_generations(gates.generations);
+    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&gates.pdf);
     let mut retirement = pdf.prepare_revision_set(&pair_refs)?;
-    let mut controls = crate::runtime::CancelTokenGatePlan::from_tokens(controls);
+    let mut controls = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         generations
             .with_active(|| {
@@ -573,12 +680,7 @@ pub fn with_native_save_revision_transition(
     let notification =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.notify_replaced()));
     drop(retirement);
-    match (result, cleanup, notification) {
-        (Err(panic), _, _) | (Ok(_), Err(panic), _) | (Ok(_), Ok(()), Err(panic)) => {
-            std::panic::resume_unwind(panic)
-        }
-        (Ok(result), Ok(()), Ok(())) => result,
-    }
+    resume_three_panics(result, cleanup, notification)
 }
 
 /// Fake-only same-origin admission, including both current document lifetimes.
@@ -592,12 +694,7 @@ pub fn with_same_native_origin(
     effect: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let renderer = expected.context.renderer().ok_or(LOST)?;
-    if !same_native_origin(expected, actual)
-        || !actual
-            .context
-            .renderer()
-            .is_some_and(|other| other.same_generation(renderer))
-    {
+    if !same_origin_and_renderer(expected, actual) {
         return Err(LOST.into());
     }
     let mut owners = Vec::with_capacity(participants.len() + 1);
@@ -617,40 +714,16 @@ pub fn with_native_command_creation(
     pending: &CancelToken,
     effect: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    if matches!(
-        expected,
-        crate::ipc::NativeEditorCommand::SaveDocument { .. }
-    ) || !operation.is_native_command()
-        || !matches!(operation.selection(), crate::ipc::NativeInvocationSelection::NativeCommand(command) if command == expected)
-    {
-        return Err(LOST.into());
-    }
-    let mut generations = vec![operation.authority_generation(), created];
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
-    for participant in participants {
-        generations.push(participant.context.renderer().ok_or(LOST)?);
-        if let Some(document) = participant.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = participant.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = participant.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(participant.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = vec![cancel, pending, operation.cancel(), operation.shutdown()];
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| pdf.with_live(|| tokens.with_active(effect)))
-        .flatten()
-        .flatten()
-        .ok_or_else(|| LOST.to_owned())?
+    validate_non_save_command(operation, expected)?;
+    let mut gates = GateInputs::new();
+    gates
+        .generations
+        .extend([operation.authority_generation(), created]);
+    gates.push_owners(participants)?;
+    gates
+        .controls
+        .extend([cancel, pending, operation.cancel(), operation.shutdown()]);
+    gates.run(effect)?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -824,43 +897,22 @@ fn with_startup_child_creation(
     effect: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let root = startup_fixture_root(startup, shell)?;
-    let mut generations = vec![
+    let mut gates = GateInputs::new();
+    gates.generations.extend([
         startup.authority_generation(),
         child.authority_generation(),
         created,
-    ];
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
-    for owner in [shell, root].into_iter().chain(participants) {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = owner.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = vec![
+    ]);
+    gates.push_owners([shell, root].into_iter().chain(participants))?;
+    gates.controls.extend([
         cancel,
         pending,
         startup.cancel(),
         startup.shutdown(),
         child.cancel(),
         child.shutdown(),
-    ];
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| pdf.with_live(|| tokens.with_active(effect)))
-        .flatten()
-        .flatten()
-        .ok_or_else(|| LOST.to_owned())?
+    ]);
+    gates.run(effect)?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -874,13 +926,8 @@ pub fn with_startup_command_preparation(
     pending: &CancelToken,
     effect: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    if matches!(
-        expected,
-        crate::ipc::NativeEditorCommand::SaveDocument { .. }
-    ) || !child.is_child_of(startup)
-        || !child.is_native_command()
-        || !matches!(child.selection(), crate::ipc::NativeInvocationSelection::NativeCommand(command) if command == expected)
-    {
+    validate_non_save_command(child, expected)?;
+    if !child.is_child_of(startup) {
         return Err(LOST.into());
     }
     with_startup_child_creation(
@@ -998,48 +1045,24 @@ fn with_startup_document(
     if !operation.is_child_of(startup) {
         return Err(LOST.into());
     }
-    let mut generations = vec![
+    let mut gates = GateInputs::new();
+    gates.generations.extend([
         startup.authority_generation(),
         operation.authority_generation(),
         child.created(),
-    ];
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
-    for captured in [owner, shell, root].into_iter().chain(participants) {
-        generations.push(captured.context.renderer().ok_or(LOST)?);
-        if let Some(document) = captured.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = captured.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = captured.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(captured.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = vec![
+    ]);
+    gates.push_owners([owner, shell, root].into_iter().chain(participants))?;
+    gates.controls.extend([
         cancel,
         pending,
         startup.cancel(),
         startup.shutdown(),
         operation.cancel(),
         operation.shutdown(),
-    ];
-    tokens.extend_from_slice(additional);
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| {
-            pdf.with_live(|| {
-                tokens.with_active(|| child.target().with_registered_state(registered, effect))
-            })
-        })
-        .flatten()
-        .flatten()
-        .flatten()
+    ]);
+    gates.controls.extend_from_slice(additional);
+    gates
+        .run(|| child.target().with_registered_state(registered, effect))?
         .ok_or_else(|| LOST.to_owned())?
 }
 
@@ -1057,9 +1080,9 @@ fn recovery_pre_navigation<R>(
     if !snapshot.belongs_to(target) {
         return Err(LOST.into());
     }
-    let mut generations = vec![target.created()];
+    let mut gates = GateInputs::new();
+    gates.generations.push(target.created());
     let mut owners = Vec::new();
-    let mut tokens = Vec::new();
     if let Some((owner, generation, cancel, pending)) = dialog {
         if !owner
             .context
@@ -1069,49 +1092,33 @@ fn recovery_pre_navigation<R>(
             return Err(LOST.into());
         }
         owners.push(owner);
-        generations.push(generation);
-        tokens.extend([cancel, pending]);
+        gates.generations.push(generation);
+        gates.controls.extend([cancel, pending]);
     }
     if let Some(request) = &snapshot.request {
         owners.push(&request.source);
         owners.extend(request.participants.iter());
-        tokens.extend([&request.cancel, &request.pending]);
+        gates.controls.extend([&request.cancel, &request.pending]);
     }
-    if let Some(startup) = &snapshot.startup {
+    if snapshot.startup.is_some() || snapshot.command.is_some() {
         let crate::ipc::RecoveryOpenContext::NativeStartup(child) = &snapshot.context else {
             return Err(LOST.into());
         };
         validate_recovery_lineage(snapshot, child)?;
-        let root = startup_fixture_root(&startup.startup, &startup.shell)?;
-        owners.push(&startup.shell);
-        owners.push(root);
-        owners.extend(startup.participants.iter());
-        generations.push(startup.startup.authority_generation());
-        tokens.extend([
-            startup.startup.cancel(),
-            startup.startup.shutdown(),
-            &startup.cancel,
-            &startup.pending,
-        ]);
-    }
-    if let Some(command) = &snapshot.command {
-        let crate::ipc::RecoveryOpenContext::NativeStartup(child) = &snapshot.context else {
-            return Err(LOST.into());
-        };
-        validate_recovery_lineage(snapshot, child)?;
-        owners.extend(command.participants.iter());
-        generations.push(command.command.authority_generation());
-        tokens.extend([
-            command.command.cancel(),
-            command.command.shutdown(),
-            &command.cancel,
-            &command.pending,
-        ]);
+        push_recovery_constraints(
+            snapshot.startup.as_ref(),
+            snapshot.command.as_ref(),
+            &mut owners,
+            &mut gates.generations,
+            &mut gates.controls,
+        )?;
     }
     match &snapshot.context {
         crate::ipc::RecoveryOpenContext::NativeStartup(operation) => {
-            generations.push(operation.authority_generation());
-            tokens.extend([operation.cancel(), operation.shutdown()]);
+            gates.generations.push(operation.authority_generation());
+            gates
+                .controls
+                .extend([operation.cancel(), operation.shutdown()]);
         }
         crate::ipc::RecoveryOpenContext::Renderer {
             source,
@@ -1121,49 +1128,24 @@ fn recovery_pre_navigation<R>(
         } => {
             owners.push(source);
             owners.extend(participants.iter());
-            tokens.extend([cancel, pending]);
+            gates.controls.extend([cancel, pending]);
         }
     }
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
-    for owner in owners {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = owner.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| {
-            pdf.with_live(|| {
-                tokens.with_active(|| {
-                    snapshot.with_current(|| {
-                        if snapshot.registered.is_some() || target.is_seed_committed() {
-                            return None;
-                        }
-                        match &snapshot.context {
-                            crate::ipc::RecoveryOpenContext::NativeStartup(_) => {
-                                target.invocation_target()?.with_reserved_state(effect)
-                            }
-                            crate::ipc::RecoveryOpenContext::Renderer { .. } => Some(effect()),
-                        }
-                    })
-                })
+    gates.push_owners(owners)?;
+    gates
+        .run(|| {
+            snapshot.with_current(|| {
+                if snapshot.registered.is_some() || target.is_seed_committed() {
+                    return None;
+                }
+                match &snapshot.context {
+                    crate::ipc::RecoveryOpenContext::NativeStartup(_) => {
+                        target.invocation_target()?.with_reserved_state(effect)
+                    }
+                    crate::ipc::RecoveryOpenContext::Renderer { .. } => Some(effect()),
+                }
             })
-        })
-        .flatten()
-        .flatten()
-        .flatten()
+        })?
         .flatten()
         .ok_or_else(|| LOST.to_owned())
 }
@@ -1279,44 +1261,25 @@ fn with_command_recovery(
         None if root.is_root_native_command() => {}
         _ => return Err(LOST.into()),
     }
-    let mut generations = vec![
+    let mut gates = GateInputs::new();
+    gates.generations.extend([
         root.authority_generation(),
         child.authority_generation(),
         document.created(),
-    ];
-    let mut pdf = Vec::new();
-    let mut losses = Vec::new();
+    ]);
     let mut owners: Vec<&NativeRequestOwner> = std::iter::once(receiver)
         .chain(participants)
         .chain(command.participants.iter())
         .collect();
-    let mut extra_controls = Vec::new();
-    if let Some(startup) = startup {
-        owners.push(&startup.shell);
-        owners.push(startup_fixture_root(&startup.startup, &startup.shell)?);
-        owners.extend(startup.participants.iter());
-        generations.push(startup.startup.authority_generation());
-        extra_controls.extend([
-            startup.startup.cancel(),
-            startup.startup.shutdown(),
-            &startup.cancel,
-            &startup.pending,
-        ]);
-    }
-    for owner in owners {
-        generations.push(owner.context.renderer().ok_or(LOST)?);
-        if let Some(document) = owner.context.document_lease() {
-            generations.push(document);
-        }
-        if let Some(document) = owner.pdf_document() {
-            pdf.push(document);
-        }
-        if let Some(revision) = owner.pdf_revision() {
-            pdf.push(revision);
-        }
-        losses.push(owner.loss_token().ok_or(LOST)?);
-    }
-    let mut tokens = vec![
+    push_recovery_constraints(
+        startup,
+        None,
+        &mut owners,
+        &mut gates.generations,
+        &mut gates.controls,
+    )?;
+    gates.push_owners(owners)?;
+    gates.controls.extend([
         cancel,
         pending,
         &command.cancel,
@@ -1325,26 +1288,14 @@ fn with_command_recovery(
         root.shutdown(),
         child.cancel(),
         child.shutdown(),
-    ];
-    tokens.extend(extra_controls);
-    tokens.extend_from_slice(additional);
-    tokens.extend(losses.iter());
-    let mut generations = crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-    let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
-    let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
-    generations
-        .with_active(|| {
-            pdf.with_live(|| {
-                tokens.with_active(|| {
-                    document
-                        .target()
-                        .with_registered_state(document.owner(), effect)
-                })
-            })
-        })
-        .flatten()
-        .flatten()
-        .flatten()
+    ]);
+    gates.controls.extend_from_slice(additional);
+    gates
+        .run(|| {
+            document
+                .target()
+                .with_registered_state(document.owner(), effect)
+        })?
         .ok_or_else(|| LOST.to_owned())?
 }
 
@@ -1920,6 +1871,57 @@ pub struct SyntheticOwnedEffects {
     event_streams: Arc<SyntheticEventStreams>,
     browsers: Arc<Mutex<BrowserBindings>>,
     capture_origins: Arc<CaptureOrigins>,
+    check_views: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct StandaloneThread;
+#[cfg(any(test, feature = "test-support"))]
+impl Thread for StandaloneThread {
+    fn post(&self, job: Box<dyn FnOnce() + Send>) {
+        job();
+    }
+    fn is_current(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct StandaloneViews;
+#[cfg(any(test, feature = "test-support"))]
+impl Views for StandaloneViews {
+    fn sender_of(&self, _: ViewId) -> Option<crate::ipc::Sender> {
+        None
+    }
+    fn all(&self) -> Vec<crate::ipc::Sender> {
+        Vec::new()
+    }
+    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
+    fn renderer_generation(&self, _: ViewId) -> Option<RendererGeneration> {
+        None
+    }
+    fn on_renderer_replaced(&self, _: Box<dyn Fn(ViewId, RendererGeneration) + Send + Sync>) {}
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub type RecordedEvents = Arc<Mutex<Vec<(String, Vec<IpcValue>)>>>;
+
+#[cfg(any(test, feature = "test-support"))]
+struct StandaloneEvents(RecordedEvents);
+#[cfg(any(test, feature = "test-support"))]
+impl EventSink for StandaloneEvents {
+    fn emit(&self, _: crate::ipc::Target, channel: &'static str, args: Vec<IpcValue>) {
+        self.0.lock().unwrap().push((channel.to_owned(), args));
+    }
+    fn emit_to_owner_checked(
+        &self,
+        _: &NativeRequestOwner,
+        channel: &'static str,
+        args: Vec<IpcValue>,
+    ) -> Result<(), String> {
+        self.0.lock().unwrap().push((channel.to_owned(), args));
+        Ok(())
+    }
 }
 
 impl SyntheticOwnedEffects {
@@ -1932,7 +1934,21 @@ impl SyntheticOwnedEffects {
             event_streams: Arc::default(),
             browsers: Arc::default(),
             capture_origins: Arc::default(),
+            check_views: true,
         }
+    }
+
+    /// Standalone synthetic effects for unit tests without a full `Services` harness.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn standalone() -> (Arc<Self>, RecordedEvents) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut effects = Self::new(
+            Arc::new(StandaloneThread),
+            Arc::new(StandaloneViews),
+            Arc::new(StandaloneEvents(events.clone())),
+        );
+        effects.check_views = false;
+        (Arc::new(effects), events)
     }
 
     /// Makes every later `capture_owner` of one view and renderer generation
@@ -2250,10 +2266,114 @@ impl SyntheticOwnedEffects {
         Ok(owner)
     }
 
-    fn check_owner(&self, owner: &NativeRequestOwner) -> Result<(), String> {
+    pub(super) fn check_owner(&self, owner: &NativeRequestOwner) -> Result<(), String> {
         let generation = owner.context.renderer().ok_or(LOST)?;
+        if !self.check_views {
+            return if generation.is_active() {
+                Ok(())
+            } else {
+                Err(LOST.into())
+            };
+        }
         let current = self.views.renderer_generation(owner.view).ok_or(LOST)?;
         if self.views.sender_of(owner.view).is_none() || !current.same_generation(generation) {
+            return Err(LOST.into());
+        }
+        Ok(())
+    }
+
+    fn check_owners<'a>(
+        &self,
+        owners: impl IntoIterator<Item = &'a NativeRequestOwner>,
+    ) -> Result<(), String> {
+        for owner in owners {
+            self.check_owner(owner)?;
+        }
+        Ok(())
+    }
+
+    fn post_ui_admitted(
+        &self,
+        err_msg: &'static str,
+        action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+        done: Box<dyn FnOnce(Result<(), String>) + Send>,
+        admit: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>
+        + Send
+        + 'static,
+    ) {
+        self.ui.post(Box::new(move || {
+            let mut action = Some(action);
+            let mut accepted = None;
+            let admitted = admit(&mut || {
+                accepted = action.take();
+                Ok(())
+            });
+            done(admitted.and_then(|()| (accepted.ok_or_else(|| err_msg.to_owned())?)()));
+        }));
+    }
+
+    fn build_docs_media_successor(
+        &self,
+        owner: &NativeRequestOwner,
+        next_doc_id: u64,
+        renderer: &RendererGeneration,
+        generation: RendererGeneration,
+        loss: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> (Arc<DocsPublication>, NativeRequestOwner) {
+        let identity = owner
+            .context
+            .downcast_ref::<SyntheticIdentity>()
+            .expect("checked synthetic identity");
+        let parent = identity
+            .native_parent
+            .clone()
+            .unwrap_or_else(|| owner.context.as_arc());
+        let publication = Arc::new(DocsPublication {
+            view: owner.view,
+            renderer: renderer.clone(),
+            document_id: next_doc_id,
+            document: generation.clone(),
+        });
+        let binding = Arc::new(SyntheticDocsBinding {
+            publication: publication.clone(),
+            registry: Arc::downgrade(&self.docs),
+        });
+        let mut context = NativeContext::with_owner_loss(
+            SyntheticIdentity {
+                view: owner.view,
+                docs_document: Some(next_doc_id),
+                native_parent: Some(parent),
+                _binding: Some(binding),
+                _permit_loss: Some(loss),
+            },
+            renderer.clone(),
+            renderer.loss_token(),
+        )
+        .with_document_lease(generation);
+        if let Some(origin) = owner.context.authority_ref::<SyntheticNativeOrigin>() {
+            context = context.with_authority(origin.clone());
+        }
+        (
+            publication,
+            NativeRequestOwner {
+                view: owner.view,
+                context,
+            },
+        )
+    }
+
+    fn verify_current_docs_publication(
+        registry: &HashMap<ViewId, Weak<DocsPublication>>,
+        view: ViewId,
+        old_doc_id: u64,
+        renderer: &RendererGeneration,
+        previous: &RendererGeneration,
+    ) -> Result<(), String> {
+        let current = registry.get(&view).and_then(Weak::upgrade).ok_or(LOST)?;
+        if current.document_id != old_doc_id
+            || !current.renderer.same_generation(renderer)
+            || !current.document.same_generation(previous)
+        {
             return Err(LOST.into());
         }
         Ok(())
@@ -2350,12 +2470,14 @@ impl OwnedEffects for SyntheticOwnedEffects {
         view: ViewId,
         expected: &RendererGeneration,
     ) -> Result<NativeRequestOwner, String> {
-        let current = self.views.renderer_generation(view).ok_or(LOST)?;
-        if self.views.sender_of(view).is_none()
-            || !expected.is_active()
-            || !current.same_generation(expected)
-        {
+        if !expected.is_active() {
             return Err(LOST.into());
+        }
+        if self.check_views {
+            let current = self.views.renderer_generation(view).ok_or(LOST)?;
+            if self.views.sender_of(view).is_none() || !current.same_generation(expected) {
+                return Err(LOST.into());
+            }
         }
         let publication = self
             .docs
@@ -2505,25 +2627,17 @@ impl OwnedEffects for SyntheticOwnedEffects {
             return done(Err(error));
         }
         let model = self.clone();
-        self.ui.post(Box::new(move || {
+        self.post_ui_admitted(LOST, action, done, move |admit| {
             let controls: Vec<_> = additional.iter().collect();
-            let mut action = Some(action);
-            let mut accepted = None;
-            let result = model
-                .with_native_saved_document_input(
-                    &document,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &controls,
-                    &mut |_| {
-                        accepted = action.take();
-                        Ok(())
-                    },
-                )
-                .and_then(|()| accepted.ok_or_else(|| LOST.to_owned())?());
-            done(result);
-        }));
+            model.with_native_saved_document_input(
+                &document,
+                &participants,
+                &cancel,
+                &pending,
+                &controls,
+                &mut |_| admit(),
+            )
+        });
     }
 
     fn with_native_saved_document_same_origin(
@@ -2701,18 +2815,8 @@ impl OwnedEffects for SyntheticOwnedEffects {
         let owner = document.owner();
         let old = transition.old_identity();
         let next = transition.successor_identity();
-        if !same_native_origin(owner, actual)
-            || !same_native_origin(owner, original)
-            || !actual
-                .context
-                .renderer()
-                .zip(owner.context.renderer())
-                .is_some_and(|(a, b)| a.same_generation(b))
-            || !original
-                .context
-                .renderer()
-                .zip(owner.context.renderer())
-                .is_some_and(|(a, b)| a.same_generation(b))
+        if !same_origin_and_renderer(owner, actual)
+            || !same_origin_and_renderer(owner, original)
             || old.0 != owner.view
             || next.0 != owner.view
             || old == next
@@ -2722,44 +2826,13 @@ impl OwnedEffects for SyntheticOwnedEffects {
         }
         let renderer = original.context.renderer().ok_or(LOST)?.clone();
         let previous = original.context.document_lease().ok_or(LOST)?.clone();
-        let identity = original
+        original
             .context
             .downcast_ref::<SyntheticIdentity>()
             .ok_or(LOST)?;
-        let parent = identity
-            .native_parent
-            .clone()
-            .unwrap_or_else(|| original.context.as_arc());
         let (generation, loss) = transition.synthetic_successor()?;
-        let publication = Arc::new(DocsPublication {
-            view: owner.view,
-            renderer: renderer.clone(),
-            document_id: next.1,
-            document: generation.clone(),
-        });
-        let binding = Arc::new(SyntheticDocsBinding {
-            publication: publication.clone(),
-            registry: Arc::downgrade(&self.docs),
-        });
-        let mut context = NativeContext::with_owner_loss(
-            SyntheticIdentity {
-                view: owner.view,
-                docs_document: Some(next.1),
-                native_parent: Some(parent),
-                _binding: Some(binding),
-                _permit_loss: Some(loss),
-            },
-            renderer.clone(),
-            renderer.loss_token(),
-        )
-        .with_document_lease(generation);
-        if let Some(origin) = original.context.authority_ref::<SyntheticNativeOrigin>() {
-            context = context.with_authority(origin.clone());
-        }
-        let base = NativeRequestOwner {
-            view: owner.view,
-            context,
-        };
+        let (publication, base) =
+            self.build_docs_media_successor(original, next.1, &renderer, generation, loss);
         let fresh = |source: &NativeRequestOwner| -> Result<NativeRequestOwner, String> {
             match self.docs_document_identity(source) {
                 Some(id) if id == old => Ok(NativeRequestOwner {
@@ -2813,16 +2886,9 @@ impl OwnedEffects for SyntheticOwnedEffects {
                                     let mut guard = Some(prepared.validate_in_transition(browser)?);
                                     let mut registry =
                                         self.docs.lock().unwrap_or_else(|error| error.into_inner());
-                                    let current = registry
-                                        .get(&owner.view)
-                                        .and_then(Weak::upgrade)
-                                        .ok_or(LOST)?;
-                                    if current.document_id != old.1
-                                        || !current.renderer.same_generation(&renderer)
-                                        || !current.document.same_generation(&previous)
-                                    {
-                                        return Err(LOST.into());
-                                    }
+                                    Self::verify_current_docs_publication(
+                                        &registry, owner.view, old.1, &renderer, &previous,
+                                    )?;
                                     let mut committed = false;
                                     retain(&successor, &mut || {
                                         if committed {
@@ -2902,16 +2968,9 @@ impl OwnedEffects for SyntheticOwnedEffects {
         stage.synthetic_stage(&mut |commit| {
             let mut effect = || {
                 let registry = self.docs.lock().unwrap_or_else(|error| error.into_inner());
-                let current = registry
-                    .get(&owner.view)
-                    .and_then(Weak::upgrade)
-                    .ok_or(LOST)?;
-                if current.document_id != old.1
-                    || !current.renderer.same_generation(&renderer)
-                    || !current.document.same_generation(&document)
-                {
-                    return Err(LOST.into());
-                }
+                Self::verify_current_docs_publication(
+                    &registry, owner.view, old.1, &renderer, &document,
+                )?;
                 commit()
             };
             match recovery {
@@ -2958,47 +3017,16 @@ impl OwnedEffects for SyntheticOwnedEffects {
         }
         let renderer = owner.context.renderer().ok_or(LOST)?.clone();
         let previous_document = owner.context.document_lease().ok_or(LOST)?.clone();
-        let old_identity = owner
+        owner
             .context
             .downcast_ref::<SyntheticIdentity>()
             .ok_or(LOST)?;
-        let native_parent = old_identity
-            .native_parent
-            .clone()
-            .unwrap_or_else(|| owner.context.as_arc());
         let (document, loss) = transition.synthetic_successor()?;
         if !document.is_active() {
             return Err(LOST.into());
         }
-        let publication = Arc::new(DocsPublication {
-            view: owner.view,
-            renderer: renderer.clone(),
-            document_id: next.1,
-            document: document.clone(),
-        });
-        let binding = Arc::new(SyntheticDocsBinding {
-            publication: publication.clone(),
-            registry: Arc::downgrade(&self.docs),
-        });
-        let mut context = NativeContext::with_owner_loss(
-            SyntheticIdentity {
-                view: owner.view,
-                docs_document: Some(next.1),
-                native_parent: Some(native_parent),
-                _binding: Some(binding),
-                _permit_loss: Some(loss),
-            },
-            renderer.clone(),
-            renderer.loss_token(),
-        )
-        .with_document_lease(document);
-        if let Some(origin) = owner.context.authority_ref::<SyntheticNativeOrigin>() {
-            context = context.with_authority(origin.clone());
-        }
-        let successor = NativeRequestOwner {
-            view: owner.view,
-            context,
-        };
+        let (publication, successor) =
+            self.build_docs_media_successor(owner, next.1, &renderer, document, loss);
         {
             let mut registry = self.docs.lock().unwrap_or_else(|error| error.into_inner());
             registry.try_reserve(1).map_err(|error| error.to_string())?;
@@ -3009,16 +3037,13 @@ impl OwnedEffects for SyntheticOwnedEffects {
             &mut |commit| {
                 let mut effect = || {
                     let mut registry = self.docs.lock().unwrap_or_else(|error| error.into_inner());
-                    let current = registry
-                        .get(&owner.view)
-                        .and_then(Weak::upgrade)
-                        .ok_or(LOST)?;
-                    if current.document_id != old.1
-                        || !current.renderer.same_generation(&renderer)
-                        || !current.document.same_generation(&previous_document)
-                    {
-                        return Err(LOST.into());
-                    }
+                    Self::verify_current_docs_publication(
+                        &registry,
+                        owner.view,
+                        old.1,
+                        &renderer,
+                        &previous_document,
+                    )?;
                     let mut committed = false;
                     retain(&successor, &mut || {
                         if committed {
@@ -3266,78 +3291,56 @@ impl OwnedEffects for SyntheticOwnedEffects {
         ) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut owners = vec![publication.source_owner()];
-        let mut generations = Vec::new();
-        let mut controls = vec![cancel, pending];
-        match publication {
-            crate::ipc::SavedPublication::Native(output) => {
-                let operation = output.selection().binding().operation();
-                generations.push(operation.authority_generation());
-                controls.extend([operation.cancel(), operation.shutdown()]);
-                owners.extend(output.participants());
-                controls.extend([output.cancel(), output.pending()]);
-                controls.extend(output.additional());
-            }
-            crate::ipc::SavedPublication::Renderer(output) => {
-                owners.push(output.destination());
-                owners.extend(output.participants());
-                controls.extend([output.cancel(), output.pending()]);
-                controls.extend(output.additional());
-            }
-        }
+        let mut gates = GateInputs::new();
+        gates.controls.extend([cancel, pending]);
+        collect_saved_publication_gates(
+            publication,
+            &mut gates.generations,
+            &mut gates.controls,
+            |owner| owners.push(owner),
+        );
         owners.extend(participants);
-        let mut pdf = Vec::new();
-        let mut losses = Vec::new();
-        for owner in owners {
-            self.check_owner(owner)?;
-            generations.push(owner.context.renderer().ok_or(LOST)?);
-            if let Some(document) = owner.context.document_lease() {
-                generations.push(document);
-            }
-            if let Some(document) = owner.pdf_document() {
-                pdf.push(document);
-            }
-            if let Some(revision) = owner.pdf_revision() {
-                pdf.push(revision);
-            }
-            losses.push(owner.loss_token().ok_or(LOST)?);
-        }
-        controls.extend_from_slice(additional);
-        controls.extend(losses.iter());
+        gates.push_owners_checked(self, owners, true)?;
+        gates.controls.extend_from_slice(additional);
+        let mut controls = gates.controls;
+        controls.extend(gates.losses.iter());
         let mut generations =
-            crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
+            crate::runtime::RendererGenerationGatePlan::from_generations(gates.generations);
+        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&gates.pdf);
         let mut controls = crate::runtime::CancelTokenGatePlan::from_tokens(controls);
         let mut attempted = false;
         let mut admitted = false;
         let mut panic_payload = None;
-        let mut admit = |effect: &mut dyn FnMut() -> Result<(), String>| {
-            if attempted {
-                return Err("The synthetic saved publication plan was already consumed".into());
-            }
-            attempted = true;
-            let result = generations
-                .with_active(|| {
-                    pdf.with_live(|| {
-                        controls.with_active(|| {
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect)) {
-                                Ok(result) => result,
-                                Err(payload) => {
-                                    panic_payload = Some(payload);
-                                    Err("The synthetic saved publication effect panicked".into())
+        let result = {
+            let mut admit = |effect: &mut dyn FnMut() -> Result<(), String>| {
+                if attempted {
+                    return Err("The synthetic saved publication plan was already consumed".into());
+                }
+                attempted = true;
+                let result = generations
+                    .with_active(|| {
+                        pdf.with_live(|| {
+                            controls.with_active(|| {
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect))
+                                {
+                                    Ok(result) => result,
+                                    Err(payload) => {
+                                        panic_payload = Some(payload);
+                                        Err("The synthetic saved publication effect panicked"
+                                            .into())
+                                    }
                                 }
-                            }
+                            })
                         })
                     })
-                })
-                .flatten()
-                .flatten()
-                .ok_or_else(|| LOST.to_owned())?;
-            admitted = result.is_ok();
-            result
+                    .flatten()
+                    .flatten()
+                    .ok_or_else(|| LOST.to_owned())?;
+                admitted = result.is_ok();
+                result
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| use_plan(&mut admit)))
         };
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| use_plan(&mut admit)));
-        drop(admit);
         drop(controls);
         drop(pdf);
         drop(generations);
@@ -3400,19 +3403,12 @@ impl OwnedEffects for SyntheticOwnedEffects {
         effect: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         let expected = binding.owner();
-        for owner in std::iter::once(expected)
-            .chain(std::iter::once(actual))
-            .chain(participants)
-        {
-            self.check_owner(owner)?;
-        }
-        if !same_native_origin(expected, actual)
-            || !expected
-                .context
-                .renderer()
-                .zip(actual.context.renderer())
-                .is_some_and(|(a, b)| a.same_generation(b))
-        {
+        self.check_owners(
+            std::iter::once(expected)
+                .chain(std::iter::once(actual))
+                .chain(participants),
+        )?;
+        if !same_origin_and_renderer(expected, actual) {
             return Err(LOST.into());
         }
         let mut owners = Vec::with_capacity(participants.len() + 1);
@@ -3434,20 +3430,7 @@ impl OwnedEffects for SyntheticOwnedEffects {
         if !path.matches_publication(input.output()) {
             return Err("Synthetic reload path does not match its publication".into());
         }
-        if matches!(path, crate::ipc::NativeSavedPath::Selected(_))
-            && !input.output().commit().same_commit(input.source_commit())
-        {
-            return Err("Synthetic reload input does not match its publication".into());
-        }
-        let (drive, moved) = match path {
-            crate::ipc::NativeSavedPath::Selected(_) => (None, false),
-            crate::ipc::NativeSavedPath::DriveMoved(receipt) => {
-                (Some(receipt.preflight_reopen()?), true)
-            }
-            crate::ipc::NativeSavedPath::DriveFallback(receipt) => {
-                (Some(receipt.preflight_reopen()?), false)
-            }
-        };
+        let (drive, moved) = preflight_saved_path(path, input.output(), input)?;
         let mut owners = participants.to_vec();
         let mut controls = additional.to_vec();
         if let Some(snapshot) = &drive {
@@ -3482,78 +3465,40 @@ impl OwnedEffects for SyntheticOwnedEffects {
         ) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut participants = handoff.completion_participants(loaded)?;
-        let mut generations = Vec::new();
-        let mut publication_controls = Vec::new();
-        match handoff.publication() {
-            crate::ipc::SavedPublication::Native(value) => {
-                let operation = value.selection().binding().operation();
-                generations.push(operation.authority_generation());
-                publication_controls.extend([
-                    operation.cancel(),
-                    operation.shutdown(),
-                    value.cancel(),
-                    value.pending(),
-                ]);
-                publication_controls.extend(value.additional().iter());
-                participants.extend(value.participants().iter().map(|owner| {
-                    if handoff.retires(owner) {
-                        loaded.clone()
-                    } else {
-                        owner.clone()
-                    }
-                }));
-            }
-            crate::ipc::SavedPublication::Renderer(value) => {
-                publication_controls.extend([value.cancel(), value.pending()]);
-                publication_controls.extend(value.additional().iter());
-                participants.push(if handoff.retires(value.destination()) {
-                    loaded.clone()
-                } else {
-                    value.destination().clone()
-                });
-                participants.extend(value.participants().iter().map(|owner| {
-                    if handoff.retires(owner) {
-                        loaded.clone()
-                    } else {
-                        owner.clone()
-                    }
-                }));
-            }
-        }
-        let owners: Vec<_> = std::iter::once(loaded).chain(participants.iter()).collect();
-        for owner in &owners {
-            self.check_owner(owner)?;
-        }
-        let mut pdf = vec![
-            handoff.predecessor().pdf_document().ok_or(LOST)?,
-            handoff.predecessor().pdf_revision().ok_or(LOST)?,
-        ];
-        let mut losses = Vec::new();
-        for owner in &owners {
-            generations.push(owner.context.renderer().ok_or(LOST)?);
-            if let Some(document) = owner.context.document_lease() {
-                generations.push(document);
-            }
-            if let Some(slot) = owner.pdf_document() {
-                pdf.push(slot);
-            }
-            if let Some(revision) = owner.pdf_revision() {
-                pdf.push(revision);
-            }
-            losses.push(owner.loss_token().ok_or(LOST)?);
-        }
-        let mut controls = vec![
+        let mut gates = GateInputs::new();
+        gates.controls.extend([
             handoff.cancel(),
             handoff.pending(),
             handoff.browser_loss(),
             handoff.reservation_loss(),
-        ];
-        controls.extend(publication_controls);
-        controls.extend(losses.iter());
+        ]);
+        collect_saved_publication_gates(
+            handoff.publication(),
+            &mut gates.generations,
+            &mut gates.controls,
+            |owner| {
+                participants.push(if handoff.retires(owner) {
+                    loaded.clone()
+                } else {
+                    owner.clone()
+                });
+            },
+        );
+        gates.pdf.extend([
+            handoff.predecessor().pdf_document().ok_or(LOST)?,
+            handoff.predecessor().pdf_revision().ok_or(LOST)?,
+        ]);
+        gates.push_owners_checked(
+            self,
+            std::iter::once(loaded).chain(participants.iter()),
+            true,
+        )?;
+        let mut controls = gates.controls;
+        controls.extend(gates.losses.iter());
         controls.extend(handoff.additional().iter());
         let mut generations =
-            crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
+            crate::runtime::RendererGenerationGatePlan::from_generations(gates.generations);
+        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&gates.pdf);
         let mut retirement = pdf.prepare_reload_retirement(handoff.predecessor(), loaded)?;
         let mut controls = crate::runtime::CancelTokenGatePlan::from_tokens(controls);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3575,10 +3520,7 @@ impl OwnedEffects for SyntheticOwnedEffects {
         }));
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(before_notify));
         drop(retirement);
-        match (result, cleanup) {
-            (Err(panic), _) | (Ok(_), Err(panic)) => std::panic::resume_unwind(panic),
-            (Ok(result), Ok(())) => result,
-        }
+        resume_three_panics(result, cleanup, Ok(()))
     }
 
     fn with_native_save_reload_parser_effect(
@@ -3591,40 +3533,20 @@ impl OwnedEffects for SyntheticOwnedEffects {
         let registered = handoff
             .completed_owner()
             .ok_or("The synthetic reload successor is not registered")?;
-        if !same_native_origin(&registered, actual)
-            || !registered
-                .context
-                .renderer()
-                .zip(actual.context.renderer())
-                .is_some_and(|(expected, actual)| expected.same_generation(actual))
-        {
+        if !same_origin_and_renderer(&registered, actual) {
             return Err(LOST.into());
         }
         let mut owners = handoff.completion_participants(&registered)?;
         owners.push(actual.clone());
-        let mut controls = vec![
+        let mut gates = GateInputs::new();
+        gates.controls.extend([
             handoff.browser_loss(),
             handoff.reservation_loss(),
             handoff.pending(),
-        ];
-        controls.extend(handoff.additional().iter());
-        if matches!(handoff.path(), crate::ipc::NativeSavedPath::Selected(_))
-            && !handoff
-                .publication()
-                .commit()
-                .same_commit(handoff.input().source_commit())
-        {
-            return Err("Synthetic reload input does not match its publication".into());
-        }
-        let (drive, moved) = match handoff.path() {
-            crate::ipc::NativeSavedPath::Selected(_) => (None, false),
-            crate::ipc::NativeSavedPath::DriveMoved(receipt) => {
-                (Some(receipt.preflight_reopen()?), true)
-            }
-            crate::ipc::NativeSavedPath::DriveFallback(receipt) => {
-                (Some(receipt.preflight_reopen()?), false)
-            }
-        };
+        ]);
+        gates.controls.extend(handoff.additional().iter());
+        let (drive, moved) =
+            preflight_saved_path(handoff.path(), handoff.publication(), handoff.input())?;
         if let Some(snapshot) = &drive {
             owners.extend(snapshot.participants().iter().map(|owner| {
                 if handoff.retires(owner) {
@@ -3633,99 +3555,74 @@ impl OwnedEffects for SyntheticOwnedEffects {
                     owner.clone()
                 }
             }));
-            controls.extend(snapshot.controls());
+            gates.controls.extend(snapshot.controls());
         }
-        let generation = match handoff.publication() {
-            crate::ipc::SavedPublication::Native(value) => {
-                let operation = value.selection().binding().operation();
-                controls.extend([
-                    operation.cancel(),
-                    operation.shutdown(),
-                    value.cancel(),
-                    value.pending(),
-                ]);
-                controls.extend(value.additional().iter());
-                owners.extend(value.participants().iter().map(|owner| {
-                    if handoff.retires(owner) {
-                        registered.clone()
-                    } else {
-                        owner.clone()
-                    }
-                }));
-                operation.authority_generation()
-            }
-            crate::ipc::SavedPublication::Renderer(value) => {
-                controls.extend([value.cancel(), value.pending()]);
-                controls.extend(value.additional().iter());
-                owners.push(if handoff.retires(value.destination()) {
+        collect_saved_publication_gates(
+            handoff.publication(),
+            &mut gates.generations,
+            &mut gates.controls,
+            |owner| {
+                owners.push(if handoff.retires(owner) {
                     registered.clone()
                 } else {
-                    value.destination().clone()
+                    owner.clone()
                 });
-                owners.extend(value.participants().iter().map(|owner| {
-                    if handoff.retires(owner) {
-                        registered.clone()
-                    } else {
-                        owner.clone()
-                    }
-                }));
-                registered.context.renderer().ok_or(LOST)?
-            }
-        };
-        let mut generations = vec![generation];
-        let mut pdf = Vec::new();
-        let mut losses = Vec::new();
-        for owner in std::iter::once(&registered).chain(owners.iter()) {
-            self.check_owner(owner)?;
-            generations.push(owner.context.renderer().ok_or(LOST)?);
-            if let Some(document) = owner.context.document_lease() {
-                generations.push(document);
-            }
-            if let Some(document) = owner.pdf_document() {
-                pdf.push(document);
-            }
-            if let Some(revision) = owner.pdf_revision() {
-                pdf.push(revision);
-            }
-            losses.push(owner.loss_token().ok_or(LOST)?);
+            },
+        );
+        if matches!(
+            handoff.publication(),
+            crate::ipc::SavedPublication::Renderer(_)
+        ) {
+            gates
+                .generations
+                .push(registered.context.renderer().ok_or(LOST)?);
         }
-        controls.extend([actual_cancel, handoff.cancel()]);
-        controls.extend(losses.iter());
+        gates.push_owners_checked(
+            self,
+            std::iter::once(&registered).chain(owners.iter()),
+            true,
+        )?;
+        gates.controls.extend([actual_cancel, handoff.cancel()]);
+        let mut controls = gates.controls;
+        controls.extend(gates.losses.iter());
         let mut generations =
-            crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
+            crate::runtime::RendererGenerationGatePlan::from_generations(gates.generations);
+        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&gates.pdf);
         let mut controls = crate::runtime::CancelTokenGatePlan::from_tokens(controls);
         let mut panic_payload = None;
-        let mut enter = || {
-            generations
-                .with_active(|| {
-                    pdf.with_live(|| {
-                        controls.with_active(|| {
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                handoff.with_completed_owner(&registered, &mut || {
-                                    effect(handoff.input())
-                                })
-                            })) {
-                                Ok(result) => result,
-                                Err(payload) => {
-                                    panic_payload = Some(payload);
-                                    Err("Synthetic reload parser effect panicked".into())
+        let result = {
+            let mut enter = || {
+                generations
+                    .with_active(|| {
+                        pdf.with_live(|| {
+                            controls.with_active(|| {
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    handoff.with_completed_owner(&registered, &mut || {
+                                        effect(handoff.input())
+                                    })
+                                })) {
+                                    Ok(result) => result,
+                                    Err(payload) => {
+                                        panic_payload = Some(payload);
+                                        Err("Synthetic reload parser effect panicked".into())
+                                    }
                                 }
-                            }
+                            })
                         })
                     })
-                })
-                .flatten()
-                .flatten()
-                .ok_or_else(|| LOST.to_owned())?
+                    .flatten()
+                    .flatten()
+                    .ok_or_else(|| LOST.to_owned())?
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &drive {
+                Some(snapshot) => snapshot.with_committed_state(
+                    moved,
+                    handoff.input().source_commit(),
+                    &mut enter,
+                ),
+                None => enter(),
+            }))
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &drive {
-            Some(snapshot) => {
-                snapshot.with_committed_state(moved, handoff.input().source_commit(), &mut enter)
-            }
-            None => enter(),
-        }));
-        drop(enter);
         drop(controls);
         drop(pdf);
         drop(generations);
@@ -4760,36 +4657,15 @@ impl OwnedEffects for SyntheticOwnedEffects {
             &mut crate::runtime::AdmittedDocumentRetirement<'_>,
         ) -> Result<(), String>,
     ) -> Result<(), String> {
-        let count = destinations.len() + 1;
-        let mut generations = Vec::with_capacity(count * 2);
-        let mut documents = Vec::with_capacity(count);
-        let mut pdf = Vec::with_capacity(count * 2);
-        let mut losses = Vec::with_capacity(count);
-        for owner in std::iter::once(origin).chain(destinations) {
-            self.check_owner(owner)?;
-            generations.push(owner.context.renderer().ok_or(LOST)?);
-            if let Some(document) = owner.context.document_lease() {
-                generations.push(document);
-                documents.push(document);
-            }
-            if let Some(document) = owner.pdf_document() {
-                pdf.push(document);
-            }
-            if let Some(revision) = owner.pdf_revision() {
-                pdf.push(revision);
-            }
-            if let Some(loss) = owner.loss_token() {
-                losses.push(loss);
-            }
-        }
-        let mut tokens = Vec::with_capacity(losses.len() + 2);
-        tokens.push(cancel);
-        tokens.push(pending);
-        tokens.extend(losses.iter());
+        let mut gates = GateInputs::new();
+        gates.push_owners_checked(self, std::iter::once(origin).chain(destinations), false)?;
+        let mut tokens = Vec::with_capacity(gates.losses.len() + 2);
+        tokens.extend([cancel, pending]);
+        tokens.extend(gates.losses.iter());
         let mut generations =
-            crate::runtime::RendererGenerationGatePlan::from_generations(generations);
-        let mut retirement = generations.prepare_retirement(&documents)?;
-        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&pdf);
+            crate::runtime::RendererGenerationGatePlan::from_generations(gates.generations);
+        let mut retirement = generations.prepare_retirement(&gates.documents)?;
+        let mut pdf = crate::ipc::PdfDocumentGatePlan::new(&gates.pdf);
         let mut tokens = crate::runtime::CancelTokenGatePlan::from_tokens(tokens);
         generations
             .with_active_retiring(&mut retirement, |admitted| {
@@ -4872,26 +4748,21 @@ impl OwnedEffects for SyntheticOwnedEffects {
         action: Box<dyn FnOnce() -> Result<(), String> + Send>,
         done: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
-        self.ui.post(Box::new(move || {
-            let mut action = Some(action);
-            let mut accepted = None;
-            let admitted = with_recovery_open_many(
-                &receipt,
-                &receiver,
-                &participants,
-                &cancel,
-                &pending,
-                &mut || {
-                    accepted = action.take();
-                    Ok(())
-                },
-            );
-            done(admitted.and_then(|()| {
-                (accepted.ok_or_else(|| {
-                    "The synthetic recovery UI action was not admitted.".to_owned()
-                })?)()
-            }));
-        }));
+        self.post_ui_admitted(
+            "The synthetic recovery UI action was not admitted.",
+            action,
+            done,
+            move |admit| {
+                with_recovery_open_many(
+                    &receipt,
+                    &receiver,
+                    &participants,
+                    &cancel,
+                    &pending,
+                    admit,
+                )
+            },
+        );
     }
 
     fn post_ui_existing_document_save(
@@ -4925,27 +4796,22 @@ impl OwnedEffects for SyntheticOwnedEffects {
         done: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
         let model = self.clone();
-        self.ui.post(Box::new(move || {
-            let mut action = Some(action);
-            let mut accepted = None;
-            let extra = additional.iter().collect::<Vec<_>>();
-            let admitted = model.with_existing_document_save_effect_extra(
-                &binding,
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    accepted = action.take();
-                    Ok(())
-                },
-            );
-            done(admitted.and_then(|()| {
-                (accepted
-                    .ok_or_else(|| "The synthetic save UI action was not admitted.".to_owned())?)(
+        self.post_ui_admitted(
+            "The synthetic save UI action was not admitted.",
+            action,
+            done,
+            move |admit| {
+                let extra = additional.iter().collect::<Vec<_>>();
+                model.with_existing_document_save_effect_extra(
+                    &binding,
+                    &participants,
+                    &cancel,
+                    &pending,
+                    &extra,
+                    admit,
                 )
-            }));
-        }));
+            },
+        );
     }
 
     fn post_ui_native_save_revision_snapshot(
@@ -4959,27 +4825,22 @@ impl OwnedEffects for SyntheticOwnedEffects {
         done: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
         let model = self.clone();
-        self.ui.post(Box::new(move || {
-            let mut action = Some(action);
-            let mut accepted = None;
-            let extra = additional.iter().collect::<Vec<_>>();
-            let admitted = model.with_native_save_revision_snapshot_effect(
-                &snapshot,
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    accepted = action.take();
-                    Ok(())
-                },
-            );
-            done(admitted.and_then(|()| {
-                (accepted
-                    .ok_or_else(|| "The synthetic save UI action was not admitted.".to_owned())?)(
+        self.post_ui_admitted(
+            "The synthetic save UI action was not admitted.",
+            action,
+            done,
+            move |admit| {
+                let extra = additional.iter().collect::<Vec<_>>();
+                model.with_native_save_revision_snapshot_effect(
+                    &snapshot,
+                    &participants,
+                    &cancel,
+                    &pending,
+                    &extra,
+                    admit,
                 )
-            }));
-        }));
+            },
+        );
     }
 
     fn post_ui_owned(
@@ -5030,28 +4891,22 @@ impl OwnedEffects for SyntheticOwnedEffects {
         done: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
         let model = self.clone();
-        self.ui.post(Box::new(move || {
-            let mut action = Some(action);
-            let mut accepted = None;
-            let extra = additional.iter().collect::<Vec<_>>();
-            let admission = model.with_owned_effect_many_extra(
-                &origin,
-                &destinations,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    accepted = action.take();
-                    Ok(())
-                },
-            );
-            let result = admission.and_then(|()| {
-                let action = accepted
-                    .ok_or_else(|| "The synthetic UI action was not admitted.".to_owned())?;
-                action()
-            });
-            done(result);
-        }));
+        self.post_ui_admitted(
+            "The synthetic UI action was not admitted.",
+            action,
+            done,
+            move |admit| {
+                let extra = additional.iter().collect::<Vec<_>>();
+                model.with_owned_effect_many_extra(
+                    &origin,
+                    &destinations,
+                    &cancel,
+                    &pending,
+                    &extra,
+                    admit,
+                )
+            },
+        );
     }
 }
 

@@ -104,7 +104,7 @@ impl App {
     /// paths picked, none when cancelled
     pub fn pick_open(&self, options: &JsObject<JsonValue>) -> Vec<String> {
         let parent = self.shell.dialog_parent();
-        let mut dialog = HostDialog(&*self.dialogs);
+        let mut dialog = HostDialog::new(&*self.dialogs);
         let mut memory = self.shared.dialog_memory.lock().unwrap();
         let answer =
             show_open_dialog_with_memory(&mut memory, &mut dialog, parent.as_ref(), options, None);
@@ -140,7 +140,7 @@ impl App {
     pub fn pick_save(&self, options: &JsObject<JsonValue>) -> Result<Option<String>, IpcError> {
         let fallback = self.drafts_dir()?;
         let parent = self.shell.dialog_parent();
-        let mut dialog = HostDialog(&*self.dialogs);
+        let mut dialog = HostDialog::new(&*self.dialogs);
         let mut memory = self.shared.dialog_memory.lock().unwrap();
         let answer = show_save_dialog_with_memory(
             &mut memory,

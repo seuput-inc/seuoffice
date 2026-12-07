@@ -9,9 +9,11 @@ use shell_contract::hosts::MessageBox;
 use shell_contract::ipc::CallContext;
 use shell_contract::{IpcError, IpcValue};
 
-use super::engine::{Isolation, TxnRequest, TxnResult};
+use super::edits::scale_of;
+use super::engine::{Isolation, RenderOwner, TxnRequest, TxnResult};
 use super::session::{
-    EMU_PER_PX_96, Obj, js_round, js_string, null, number, op, prop, slide_index, target,
+    EMU_PER_PX_96, Obj, js_round, js_string, null, number, op, prop, render_owner, slide_index,
+    target,
 };
 use super::state::{App, SlideSession};
 use super::{Route, now_render as now};
@@ -27,6 +29,29 @@ fn with_group(o: Obj, op_value: &IpcValue) -> Obj {
     o.set_if(truthy(field(op_value, "groupId")), "group", || {
         p(op_value, "groupId")
     })
+}
+
+fn slide_count(app: &App, s: &SlideSession) -> Result<usize, IpcError> {
+    Ok(app
+        .engine
+        .slide_paths(s.deck())
+        .map_err(|e| thrown(e.0))?
+        .len())
+}
+
+fn first_error(r: &TxnResult) -> Option<String> {
+    r.failures
+        .as_ref()
+        .and_then(|f| f.first())
+        .map(|f| f.error.clone())
+}
+
+fn pick_fields(value: &IpcValue, keys: &[&str]) -> IpcValue {
+    let mut out = Obj::new();
+    for key in keys {
+        out = out.set(key, p(value, key));
+    }
+    out.build()
 }
 
 pub fn routes(app: &App) -> Vec<Route> {
@@ -67,26 +92,22 @@ pub fn routes(app: &App) -> Vec<Route> {
 fn autofit_both(
     app: &App,
     s: &SlideSession,
-    owner: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     slide: &IpcValue,
     id: &IpcValue,
     rendered: Option<IpcValue>,
 ) -> Result<Option<IpcValue>, IpcError> {
-    let len = app
-        .engine
-        .slide_paths(s.deck())
-        .map_err(|error| thrown(error.0))?
-        .len();
+    let len = slide_count(app, s)?;
     let (Some(index), Some(id)) = (slide_index(slide, len), as_str(id)) else {
         return Ok(rendered);
     };
     let resized = app
         .engine
         .autofit_resize(s.deck(), owner, index, id, rendered, s.fit_width_px)
-        .map_err(|error| thrown(error.0))?;
+        .map_err(|e| thrown(e.0))?;
     app.engine
         .sync_autofit_scale(s.deck(), owner, index, id, resized, s.fit_width_px)
-        .map_err(|error| thrown(error.0))
+        .map_err(|e| thrown(e.0))
 }
 
 fn level_dirty(result: &TxnResult) -> bool {
@@ -115,23 +136,20 @@ pub fn edit_text(app: &App, cx: &CallContext, args: Args) -> Reply {
             op_value,
         )
         .build();
-        let Some(r) = app.push_and_journal(
-            s,
-            &super::session::render_owner(cx)?,
-            OpSource::Edit,
-            &TxnRequest::atomic(vec![o]),
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) =
+            app.push_and_journal(s, &owner, OpSource::Edit, &TxnRequest::atomic(vec![o]))?
         else {
             return null();
         };
-        let rebuilt = app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?;
+        let rebuilt = app.rebuild_slide(s, &owner, slide)?;
         if truthy(field(op_value, "groupId")) || level_dirty(&r) {
             return Ok(or_null(rebuilt));
         }
         Ok(or_null(autofit_both(
             app,
             s,
-            &super::session::render_owner(cx)?,
+            &owner,
             slide,
             field(op_value, "sourceId"),
             rebuilt,
@@ -139,11 +157,65 @@ pub fn edit_text(app: &App, cx: &CallContext, args: Args) -> Reply {
     })
 }
 
-pub fn set_element_font(app: &App, cx: &CallContext, args: Args) -> Reply {
+fn per_op_autofit_shim(
+    app: &App,
+    cx: &CallContext,
+    args: &Args,
+    op_name: &str,
+    payload_key: &str,
+    keys: &[&str],
+    rematerialize_on_indent: bool,
+) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
-        let mut font = Obj::new();
-        for key in [
+        let payload = pick_fields(op_value, keys);
+        let slide = prop(op_value, "slideIndex")?;
+        let ids = ids_of(prop(op_value, "sourceIds")?);
+        let ops = ids
+            .iter()
+            .map(|id| {
+                with_group(
+                    op(op_name)
+                        .set("target", target(slide, Some(id)))
+                        .set(payload_key, payload.clone()),
+                    op_value,
+                )
+                .build()
+            })
+            .collect();
+        let owner = render_owner(cx)?;
+        // all non-text elements: nothing happened, the pushed history is popped
+        if app
+            .push_and_journal(s, &owner, OpSource::Edit, &TxnRequest::per_op(ops))?
+            .is_none()
+        {
+            return null();
+        }
+        if rematerialize_on_indent && truthy(field(op_value, "indentDelta")) {
+            // level changes affect inherited defaults; bake into bytes then reparse
+            if let Some(index) = slide_index(slide, slide_count(app, s)?) {
+                app.engine
+                    .materialize_slide(s.deck(), index)
+                    .map_err(|e| thrown(e.0))?;
+            }
+            return Ok(or_null(app.rebuild_slide(s, &owner, slide)?));
+        }
+        let mut rendered = app.rebuild_slide(s, &owner, slide)?;
+        for id in &ids {
+            rendered = autofit_both(app, s, &owner, slide, id, rendered)?;
+        }
+        Ok(or_null(rendered))
+    })
+}
+
+pub fn set_element_font(app: &App, cx: &CallContext, args: Args) -> Reply {
+    per_op_autofit_shim(
+        app,
+        cx,
+        &args,
+        "setFont",
+        "font",
+        &[
             "fontFamily",
             "fontSizePt",
             "fontSizeStep",
@@ -154,56 +226,19 @@ pub fn set_element_font(app: &App, cx: &CallContext, args: Args) -> Reply {
             "color",
             "highlight",
             "letterSpacingPt",
-        ] {
-            font = font.set(key, p(op_value, key));
-        }
-        let font = font.build();
-        let slide = prop(op_value, "slideIndex")?;
-        let ids = ids_of(prop(op_value, "sourceIds")?);
-        let ops = ids
-            .iter()
-            .map(|id| {
-                with_group(
-                    op("setFont")
-                        .set("target", target(slide, Some(id)))
-                        .set("font", font.clone()),
-                    op_value,
-                )
-                .build()
-            })
-            .collect();
-        // all non-text elements: nothing happened, the pushed history is popped
-        if app
-            .push_and_journal(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::per_op(ops),
-            )?
-            .is_none()
-        {
-            return null();
-        }
-        let mut rendered = app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?;
-        for id in &ids {
-            rendered = autofit_both(
-                app,
-                s,
-                &super::session::render_owner(cx)?,
-                slide,
-                id,
-                rendered,
-            )?;
-        }
-        Ok(or_null(rendered))
-    })
+        ],
+        false,
+    )
 }
 
 pub fn set_element_paragraph_format(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session(cx.sender.view, |app, s| {
-        let mut format = Obj::new();
-        for key in [
+    per_op_autofit_shim(
+        app,
+        cx,
+        &args,
+        "setParagraphFormat",
+        "format",
+        &[
             "bullet",
             "bulletChar",
             "bulletFont",
@@ -219,66 +254,9 @@ pub fn set_element_paragraph_format(app: &App, cx: &CallContext, args: Args) -> 
             "align",
             "rtl",
             "indentDelta",
-        ] {
-            format = format.set(key, p(op_value, key));
-        }
-        let format = format.build();
-        let slide = prop(op_value, "slideIndex")?;
-        let ids = ids_of(prop(op_value, "sourceIds")?);
-        let ops = ids
-            .iter()
-            .map(|id| {
-                with_group(
-                    op("setParagraphFormat")
-                        .set("target", target(slide, Some(id)))
-                        .set("format", format.clone()),
-                    op_value,
-                )
-                .build()
-            })
-            .collect();
-        if app
-            .push_and_journal(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::per_op(ops),
-            )?
-            .is_none()
-        {
-            return null();
-        }
-        if truthy(field(op_value, "indentDelta")) {
-            // level changes affect inherited defaults; bake into bytes then reparse
-            let len = app
-                .engine
-                .slide_paths(s.deck())
-                .map_err(|error| thrown(error.0))?
-                .len();
-            if let Some(index) = slide_index(slide, len) {
-                app.engine
-                    .materialize_slide(s.deck(), index)
-                    .map_err(|error| thrown(error.0))?;
-            }
-            return Ok(or_null(app.rebuild_slide(
-                s,
-                &super::session::render_owner(cx)?,
-                slide,
-            )?));
-        }
-        let mut rendered = app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?;
-        for id in &ids {
-            rendered = autofit_both(
-                app,
-                s,
-                &super::session::render_owner(cx)?,
-                slide,
-                id,
-                rendered,
-            )?;
-        }
-        Ok(or_null(rendered))
-    })
+        ],
+        true,
+    )
 }
 
 pub fn set_text_body_props(app: &App, cx: &CallContext, args: Args) -> Reply {
@@ -289,23 +267,19 @@ pub fn set_text_body_props(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("target", target(slide, Some(field(op_value, "sourceId"))))
             .set("props", p(op_value, "props"))
             .build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         // autofit must take effect immediately on toggle
-        let rebuilt = app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?;
+        let rebuilt = app.rebuild_slide(s, &owner, slide)?;
         Ok(or_null(autofit_both(
             app,
             s,
-            &super::session::render_owner(cx)?,
+            &owner,
             slide,
             field(op_value, "sourceId"),
             rebuilt,
@@ -324,12 +298,7 @@ fn transform_payload(
     fit: &IpcValue,
     item: &IpcValue,
 ) -> Result<Option<IpcValue>, IpcError> {
-    let len = app
-        .engine
-        .slide_paths(s.deck())
-        .map_err(|error| thrown(error.0))?
-        .len();
-    let Some(index) = slide_index(slide, len) else {
+    let Some(index) = slide_index(slide, slide_count(app, s)?) else {
         return Ok(None);
     };
     let group_id = field(item, "groupId");
@@ -342,7 +311,7 @@ fn transform_payload(
                 as_str(group_id).unwrap_or(""),
                 as_str(field(item, "sourceId")).unwrap_or(""),
             )
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
         else {
             return Ok(None);
         };
@@ -350,8 +319,7 @@ fn transform_payload(
     } else {
         None
     };
-    let size = app.engine.size(s.deck()).map_err(|error| thrown(error.0))?;
-    let scale = number(fit) / (size.cx / EMU_PER_PX_96);
+    let scale = scale_of(app, s, fit)?;
     let to_emu = |px: f64| js_round((px / scale) * EMU_PER_PX_96);
     let (x, y, w, h) = (
         number(field(item, "xPx")),
@@ -405,7 +373,7 @@ fn transform_payload(
 fn dry_fails(
     app: &App,
     s: &SlideSession,
-    owner: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     payload: &IpcValue,
 ) -> Result<bool, IpcError> {
     Ok(app
@@ -415,9 +383,67 @@ fn dry_fails(
             owner,
             &TxnRequest::atomic(vec![payload.clone()]).dry(),
         )
-        .map_err(|error| thrown(error.0))?
+        .map_err(|e| thrown(e.0))?
         .failure_count()
         > 0)
+}
+
+/// Shared gesture-undo runner for `edit_transform`, `set_shape_adjust`, and `set_shape_geometry`.
+fn gesture_step(
+    app: &App,
+    s: &mut SlideSession,
+    owner: &RenderOwner,
+    slide: &IpcValue,
+    payload: IpcValue,
+    preview: bool,
+    save_redo_and_defer_journal: bool,
+) -> Reply {
+    if dry_fails(app, s, owner, &payload)? {
+        return null();
+    }
+    let mut pushed = false;
+    if preview {
+        if !s.transform_preview {
+            let redo = save_redo_and_defer_journal.then(|| s.core.redo_stack.clone());
+            s.core.push_history().map_err(|e| thrown(e.0))?;
+            if let Some(redo) = redo {
+                s.preview_redo = Some(redo);
+            }
+            s.transform_preview = true;
+            pushed = true;
+        }
+    } else if s.transform_preview {
+        s.transform_preview = false;
+        if save_redo_and_defer_journal {
+            s.preview_redo = None;
+        }
+    } else {
+        s.core.push_history().map_err(|e| thrown(e.0))?;
+        pushed = true;
+    }
+    let request = TxnRequest::atomic(vec![payload]);
+    let applied = if preview && save_redo_and_defer_journal {
+        app.engine
+            .run_txn(s.deck(), owner, &request)
+            .map_err(|e| thrown(e.0))?
+            .applied
+    } else {
+        app.journaled_txn(s, owner, OpSource::Edit, &request)?
+            .applied
+    };
+    if !applied {
+        if pushed {
+            s.core.undo_stack.pop();
+            if preview {
+                s.transform_preview = false;
+                if save_redo_and_defer_journal && let Some(redo) = s.preview_redo.take() {
+                    s.core.redo_stack = redo;
+                }
+            }
+        }
+        return null();
+    }
+    Ok(or_null(app.rebuild_slide(s, owner, slide)?))
 }
 
 pub fn edit_transform(app: &App, cx: &CallContext, args: Args) -> Reply {
@@ -429,61 +455,16 @@ pub fn edit_transform(app: &App, cx: &CallContext, args: Args) -> Reply {
         else {
             return null();
         };
-        // validate BEFORE the preview bookkeeping
-        if dry_fails(app, s, &super::session::render_owner(cx)?, &payload)? {
-            return null();
-        }
-        let preview = truthy(field(op_value, "preview"));
-        // one whole drag = one undo step
-        let mut pushed = false;
-        if preview {
-            if !s.transform_preview {
-                let redo = s.core.redo_stack.clone();
-                s.core.push_history().map_err(|error| thrown(error.0))?;
-                s.preview_redo = Some(redo);
-                pushed = true;
-                s.transform_preview = true;
-            }
-        } else if s.transform_preview {
-            s.transform_preview = false;
-            s.preview_redo = None;
-        } else {
-            s.core.push_history().map_err(|error| thrown(error.0))?;
-            pushed = true;
-        }
-        let request = TxnRequest::atomic(vec![payload]);
-        // journal only the settled commit
-        let applied = if preview {
-            app.engine
-                .run_txn(s.deck(), &super::session::render_owner(cx)?, &request)
-                .map_err(|error| thrown(error.0))?
-                .applied
-        } else {
-            app.journaled_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &request,
-            )?
-            .applied
-        };
-        if !applied {
-            if pushed {
-                s.core.undo_stack.pop();
-                if preview {
-                    s.transform_preview = false;
-                    if let Some(redo) = s.preview_redo.take() {
-                        s.core.redo_stack = redo;
-                    }
-                }
-            }
-            return null();
-        }
-        Ok(or_null(app.rebuild_slide(
+        let owner = render_owner(cx)?;
+        gesture_step(
+            app,
             s,
-            &super::session::render_owner(cx)?,
+            &owner,
             slide,
-        )?))
+            payload,
+            truthy(field(op_value, "preview")),
+            true,
+        )
     })
 }
 
@@ -496,7 +477,7 @@ pub fn cancel_transform_preview(app: &App, cx: &CallContext, args: Args) -> Repl
         if let Some(snapshot) = s.core.undo_stack.last().cloned() {
             s.core
                 .restore_snapshot(&snapshot)
-                .map_err(|error| thrown(error.0))?;
+                .map_err(|e| thrown(e.0))?;
             s.core.undo_stack.pop();
         }
         s.transform_preview = false;
@@ -507,7 +488,7 @@ pub fn cancel_transform_preview(app: &App, cx: &CallContext, args: Args) -> Repl
         s.core.schedule_deck_broadcast();
         Ok(or_null(app.rebuild_slide(
             s,
-            &super::session::render_owner(cx)?,
+            &render_owner(cx)?,
             prop(op_value, "slideIndex")?,
         )?))
     })
@@ -527,23 +508,16 @@ pub fn edit_transform_multi(app: &App, cx: &CallContext, args: Args) -> Reply {
         if ops.is_empty() {
             return null();
         }
+        let owner = render_owner(cx)?;
         Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
+            match app.session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
                 None => IpcValue::Null,
             },
         )
     })
 }
 
-/// The gesture-undo contract shared by set-shape-adjust and set-shape-geometry
 fn gesture_edit(
     app: &App,
     cx: &CallContext,
@@ -554,43 +528,16 @@ fn gesture_edit(
     app.with_session(cx.sender.view, |app, s| {
         let payload = build(app, s, op_value)?;
         let slide = prop(op_value, "slideIndex")?;
-        if dry_fails(app, s, &super::session::render_owner(cx)?, &payload)? {
-            return null();
-        }
-        let preview = truthy(field(op_value, "preview"));
-        let mut pushed = false;
-        if preview {
-            if !s.transform_preview {
-                s.core.push_history().map_err(|error| thrown(error.0))?;
-                s.transform_preview = true;
-                pushed = true;
-            }
-        } else if s.transform_preview {
-            s.transform_preview = false;
-        } else {
-            s.core.push_history().map_err(|error| thrown(error.0))?;
-            pushed = true;
-        }
-        let r = app.journaled_txn(
+        let owner = render_owner(cx)?;
+        gesture_step(
+            app,
             s,
-            &super::session::render_owner(cx)?,
-            OpSource::Edit,
-            &TxnRequest::atomic(vec![payload]),
-        )?;
-        if !r.applied {
-            if pushed {
-                s.core.undo_stack.pop();
-                if preview {
-                    s.transform_preview = false;
-                }
-            }
-            return null();
-        }
-        Ok(or_null(app.rebuild_slide(
-            s,
-            &super::session::render_owner(cx)?,
+            &owner,
             slide,
-        )?))
+            payload,
+            truthy(field(op_value, "preview")),
+            false,
+        )
     })
 }
 
@@ -609,8 +556,7 @@ pub fn set_shape_adjust(app: &App, cx: &CallContext, args: Args) -> Reply {
 
 pub fn set_shape_geometry(app: &App, cx: &CallContext, args: Args) -> Reply {
     gesture_edit(app, cx, &args, |app, s, o| {
-        let size = app.engine.size(s.deck()).map_err(|error| thrown(error.0))?;
-        let scale = number(prop(o, "fitWidthPx")?) / (size.cx / EMU_PER_PX_96);
+        let scale = scale_of(app, s, prop(o, "fitWidthPx")?)?;
         let to_emu = |v: &IpcValue| num(js_round((number(v) / scale) * EMU_PER_PX_96));
         let slide = prop(o, "slideIndex")?;
         let path_px = prop(o, "pathPx")?;
@@ -663,14 +609,10 @@ fn compact(failures: &Option<Vec<super::engine::TxnFailure>>) -> IpcValue {
 }
 
 pub fn apply_txn(app: &App, cx: &CallContext, args: Args) -> Reply {
-    apply_txn_view(app, &super::session::render_owner(cx)?, args.get(0))
+    apply_txn_view(app, &render_owner(cx)?, args.get(0))
 }
 
-pub(super) fn apply_txn_view(
-    app: &App,
-    owner: &super::engine::RenderOwner,
-    req: &IpcValue,
-) -> Reply {
+pub(super) fn apply_txn_view(app: &App, owner: &RenderOwner, req: &IpcValue) -> Reply {
     app.with_session(owner.view, |app, s| {
         let ops = match field(req, "ops") {
             IpcValue::Array(ops) => ops.clone(),
@@ -707,24 +649,22 @@ pub(super) fn apply_txn_view(
             let r = app
                 .engine
                 .run_txn(s.deck(), owner, &request.dry())
-                .map_err(|error| thrown(error.0))?;
-            let mut o = Obj::new()
+                .map_err(|e| thrown(e.0))?;
+            let o = Obj::new()
                 .set("applied", IpcValue::Bool(false))
                 .set("dryRun", IpcValue::Bool(true))
                 .set(
                     "plan",
                     r.plan.clone().unwrap_or(IpcValue::Array(Vec::new())),
-                );
-            if r.failure_count() > 0 {
-                o = o.set("failures", compact(&r.failures));
-            }
+                )
+                .set_if(r.failure_count() > 0, "failures", || compact(&r.failures));
             return Ok(o.build());
         }
         // plan before pushing history (a no-op request must not clear the redo stack)
         let plan = app
             .engine
             .run_txn(s.deck(), owner, &request.dry())
-            .map_err(|error| thrown(error.0))?;
+            .map_err(|e| thrown(e.0))?;
         let invalid = plan.failure_count();
         let refused = match isolation {
             Isolation::Atomic => invalid > 0,
@@ -755,7 +695,7 @@ pub(super) fn apply_txn_view(
             let Some(index) = app
                 .engine
                 .slide_index_of_id(s.deck(), id)
-                .map_err(|error| thrown(error.0))?
+                .map_err(|e| thrown(e.0))?
             else {
                 continue;
             };
@@ -766,13 +706,11 @@ pub(super) fn apply_txn_view(
                 continue;
             }
             let el = field(field(&rec.op, "target"), "el");
-            if !truthy(el) || truthy(field(&rec.op, "group")) {
-                continue;
-            }
-            if !matches!(name, "setText" | "setFont" | "setParagraphFormat") {
-                continue;
-            }
-            if name == "setText" && truthy(field(&rec.after, "levelDirty")) {
+            if !truthy(el)
+                || truthy(field(&rec.op, "group"))
+                || !matches!(name, "setText" | "setFont" | "setParagraphFormat")
+                || (name == "setText" && truthy(field(&rec.after, "levelDirty")))
+            {
                 continue;
             }
             if name == "setParagraphFormat"
@@ -780,7 +718,7 @@ pub(super) fn apply_txn_view(
             {
                 app.engine
                     .materialize_slide(s.deck(), index)
-                    .map_err(|error| thrown(error.0))?;
+                    .map_err(|e| thrown(e.0))?;
                 rendered.retain(|(i, _)| *i != index);
                 continue;
             }
@@ -796,41 +734,68 @@ pub(super) fn apply_txn_view(
                 None => rendered.push((index, next)),
             }
         }
-        let mut o = Obj::new().set("applied", IpcValue::Bool(true)).set(
-            "records",
-            IpcValue::Array(
-                r.records
-                    .iter()
-                    .flatten()
-                    .map(|rec| {
-                        let t = field(&rec.op, "target");
-                        let mut record = Obj::new().set("op", p(&rec.op, "op"));
-                        if truthy(t) {
-                            let el = field(t, "el");
-                            let text = format!(
-                                "{}{}",
-                                js_string(field(t, "slide")),
-                                if truthy(el) {
-                                    format!("/{}", js_string(el))
-                                } else {
-                                    String::new()
-                                }
-                            );
-                            record = record.set("target", string(text));
+        let records = r
+            .records
+            .iter()
+            .flatten()
+            .map(|rec| {
+                let t = field(&rec.op, "target");
+                let mut record = Obj::new().set("op", p(&rec.op, "op"));
+                if truthy(t) {
+                    let el = field(t, "el");
+                    let text = format!(
+                        "{}{}",
+                        js_string(field(t, "slide")),
+                        if truthy(el) {
+                            format!("/{}", js_string(el))
+                        } else {
+                            String::new()
                         }
-                        if let Some(created) = &rec.created {
-                            record = record.set("created", IpcValue::Array(created.clone()));
-                        }
-                        record.build()
-                    })
-                    .collect(),
-            ),
-        );
-        if r.failure_count() > 0 {
-            o = o.set("failures", compact(&r.failures));
-        }
-        Ok(o.set("slides", app.render_all(s, owner)?).build())
+                    );
+                    record = record.set("target", string(text));
+                }
+                if let Some(created) = &rec.created {
+                    record = record.set("created", IpcValue::Array(created.clone()));
+                }
+                record.build()
+            })
+            .collect();
+        let o = Obj::new()
+            .set("applied", IpcValue::Bool(true))
+            .set("records", IpcValue::Array(records))
+            .set_if(r.failure_count() > 0, "failures", || compact(&r.failures))
+            .set("slides", app.render_all(s, owner)?);
+        Ok(o.build())
     })
+}
+
+/// Dry-run `ops`, then push + execute; returns `Ok(Ok(result))` or `Ok(Err(error_obj))`.
+fn plan_and_push_atomic(
+    app: &App,
+    s: &mut SlideSession,
+    owner: &RenderOwner,
+    source: OpSource,
+    ops: Vec<IpcValue>,
+    fallback_error: &str,
+) -> Result<Result<TxnResult, IpcValue>, IpcError> {
+    let plan = app
+        .engine
+        .run_txn(s.deck(), owner, &TxnRequest::atomic(ops.clone()).dry())
+        .map_err(|e| thrown(e.0))?;
+    if plan.failure_count() > 0 {
+        return Ok(Err(obj([(
+            "error",
+            string(first_error(&plan).unwrap_or_default()),
+        )])));
+    }
+    let r = app.pushed_txn(s, owner, source, &TxnRequest::atomic(ops))?;
+    if !r.applied {
+        return Ok(Err(obj([(
+            "error",
+            string(first_error(&r).unwrap_or_else(|| fallback_error.into())),
+        )])));
+    }
+    Ok(Ok(r))
 }
 
 pub fn apply_edit_script(app: &App, cx: &CallContext, args: Args) -> Reply {
@@ -839,47 +804,24 @@ pub fn apply_edit_script(app: &App, cx: &CallContext, args: Args) -> Reply {
         let ops = app
             .engine
             .map_script_ops(s.deck(), op_value)
-            .map_err(|error| thrown(error.0))?;
+            .map_err(|e| thrown(e.0))?;
         if ops.is_empty() {
             return null();
         }
-        let first_error = |r: &TxnResult| {
-            r.failures
-                .as_ref()
-                .and_then(|f| f.first())
-                .map(|f| f.error.clone())
-        };
-        let plan = app
-            .engine
-            .run_txn(
-                s.deck(),
-                &super::session::render_owner(cx)?,
-                &TxnRequest::atomic(ops.clone()).dry(),
-            )
-            .map_err(|error| thrown(error.0))?;
-        if plan.failure_count() > 0 {
-            return Ok(obj([(
-                "error",
-                string(first_error(&plan).unwrap_or_default()),
-            )]));
-        }
-        let r = app.pushed_txn(
+        let owner = render_owner(cx)?;
+        let r = match plan_and_push_atomic(
+            app,
             s,
-            &super::session::render_owner(cx)?,
+            &owner,
             OpSource::Script,
-            &TxnRequest::atomic(ops),
-        )?;
-        if !r.applied {
-            return Ok(obj([(
-                "error",
-                string(
-                    first_error(&r)
-                        .unwrap_or_else(|| "the transaction could not be applied".into()),
-                ),
-            )]));
-        }
+            ops,
+            "the transaction could not be applied",
+        )? {
+            Ok(r) => r,
+            Err(err_obj) => return Ok(err_obj),
+        };
         let slide = field(op_value, "slideIndex");
-        let mut rendered = app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?;
+        let mut rendered = app.rebuild_slide(s, &owner, slide)?;
         for rec in r.records.iter().flatten() {
             let o = &rec.op;
             let el = field(field(o, "target"), "el");
@@ -887,29 +829,9 @@ pub fn apply_edit_script(app: &App, cx: &CallContext, args: Args) -> Reply {
                 continue;
             }
             match as_str(field(o, "op")) {
-                Some("setText") => {
-                    // level changes rematerialized inside the op; autofit would fight the reparse
-                    if truthy(field(&rec.after, "levelDirty")) {
-                        continue;
-                    }
-                    rendered = autofit_both(
-                        app,
-                        s,
-                        &super::session::render_owner(cx)?,
-                        slide,
-                        el,
-                        rendered,
-                    )?;
-                }
-                Some("setFont" | "setParagraphFormat") => {
-                    rendered = autofit_both(
-                        app,
-                        s,
-                        &super::session::render_owner(cx)?,
-                        slide,
-                        el,
-                        rendered,
-                    )?;
+                Some("setText") if truthy(field(&rec.after, "levelDirty")) => continue,
+                Some("setText" | "setFont" | "setParagraphFormat") => {
+                    rendered = autofit_both(app, s, &owner, slide, el, rendered)?;
                 }
                 _ => {}
             }
@@ -934,39 +856,18 @@ pub fn apply_theme(app: &App, cx: &CallContext, args: Args) -> Reply {
                 p(op_value, "minorFont")
             })
             .build();
-        let first_error = |r: &TxnResult| {
-            r.failures
-                .as_ref()
-                .and_then(|f| f.first())
-                .map(|f| f.error.clone())
-        };
-        // plan first so an invalid request doesn't clear the redo stack
-        let plan = app
-            .engine
-            .run_txn(
-                s.deck(),
-                &super::session::render_owner(cx)?,
-                &TxnRequest::atomic(vec![payload.clone()]).dry(),
-            )
-            .map_err(|error| thrown(error.0))?;
-        if plan.failure_count() > 0 {
-            return Ok(obj([(
-                "error",
-                string(first_error(&plan).unwrap_or_default()),
-            )]));
-        }
-        let r = app.pushed_txn(
+        let owner = render_owner(cx)?;
+        let r = match plan_and_push_atomic(
+            app,
             s,
-            &super::session::render_owner(cx)?,
+            &owner,
             OpSource::Edit,
-            &TxnRequest::atomic(vec![payload]),
-        )?;
-        if !r.applied {
-            return Ok(obj([(
-                "error",
-                string(first_error(&r).unwrap_or_else(|| "applyTheme failed".into())),
-            )]));
-        }
+            vec![payload],
+            "applyTheme failed",
+        )? {
+            Ok(r) => r,
+            Err(err_obj) => return Ok(err_obj),
+        };
         let after = r
             .records
             .as_ref()
@@ -980,13 +881,11 @@ pub fn apply_theme(app: &App, cx: &CallContext, args: Args) -> Reply {
             return null();
         }
         // reparse so every element's resolved colors/fonts refresh
-        app.engine
-            .reparse_deck(s.deck())
-            .map_err(|error| thrown(error.0))?;
+        app.engine.reparse_deck(s.deck()).map_err(|e| thrown(e.0))?;
         // the session-level flag preserves the "unsaved" state (reset on save)
         s.core.mark_meta_dirty();
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        app.render_all(s, &super::session::render_owner(cx)?)
+        app.render_all(s, &owner)
     })
 }
 
@@ -1044,18 +943,13 @@ impl App {
 
 pub fn media_data(app: &App, cx: &CallContext, args: Args) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        let Some(index) = slide_index(args.get(0), len) else {
+        let Some(index) = slide_index(args.get(0), slide_count(app, s)?) else {
             return null();
         };
         let Some(media) = app
             .engine
             .picture_media(s.deck(), index, as_str(args.get(1)).unwrap_or(""))
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
         else {
             return null();
         };
@@ -1068,7 +962,7 @@ pub fn media_data(app: &App, cx: &CallContext, args: Args) -> Reply {
         let Some(bytes) = app
             .engine
             .read_part(s.deck(), &media.target)
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
         else {
             return null();
         };
@@ -1094,23 +988,18 @@ pub fn model3d_data(app: &App, cx: &CallContext, args: Args) -> Reply {
         let Some(s) = state.session(cx.sender.view) else {
             return null();
         };
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        let target = match slide_index(args.get(0), len) {
+        let target = match slide_index(args.get(0), slide_count(app, s)?) {
             Some(i) => app
                 .engine
                 .model3d_target(s.deck(), i, as_str(args.get(1)).unwrap_or(""))
-                .map_err(|error| thrown(error.0))?,
+                .map_err(|e| thrown(e.0))?,
             None => None,
         };
         let bytes = match target {
             Some(target) => app
                 .engine
                 .read_part(s.deck(), &target)
-                .map_err(|error| thrown(error.0))?,
+                .map_err(|e| thrown(e.0))?,
             None => None,
         };
         let oversized = bytes.as_ref().is_some_and(|b| b.len() > MEDIA_MAX_BYTES);
@@ -1136,7 +1025,7 @@ fn resolve_layout_path(
         Some(key) => Ok(app
             .engine
             .ensure_builtin_layout(s.deck(), key)
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
             .map(string)),
         None => Ok(match layout {
             IpcValue::Undefined | IpcValue::Null => None,
@@ -1150,13 +1039,11 @@ pub fn get_layouts(app: &App, cx: &CallContext, _args: Args) -> Reply {
         Ok(obj([
             (
                 "layouts",
-                app.engine
-                    .layouts(s.deck())
-                    .map_err(|error| thrown(error.0))?,
+                app.engine.layouts(s.deck()).map_err(|e| thrown(e.0))?,
             ),
             (
                 "size",
-                app.size_value(app.engine.size(s.deck()).map_err(|error| thrown(error.0))?),
+                app.size_value(app.engine.size(s.deck()).map_err(|e| thrown(e.0))?),
             ),
         ]))
     })
@@ -1165,11 +1052,8 @@ pub fn get_layouts(app: &App, cx: &CallContext, _args: Args) -> Reply {
 pub fn add_slide_with_layout(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
-        let owner = super::session::render_owner(cx)?;
-        let before = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?;
+        let owner = render_owner(cx)?;
+        let before = app.engine.slide_paths(s.deck()).map_err(|e| thrown(e.0))?;
         let source = field(op_value, "sourceIndex");
         // 'builtin:' resolution may inject a layout part: it runs inside the undo step
         let applied = app.history_step(s, |s| {
@@ -1201,7 +1085,7 @@ pub fn add_slide_with_layout(app: &App, cx: &CallContext, args: Args) -> Reply {
 pub fn set_slide_layout(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
-        let owner = super::session::render_owner(cx)?;
+        let owner = render_owner(cx)?;
         let slide = field(op_value, "slideIndex");
         let applied = app.history_step(s, |s| {
             let layout_value = prop(op_value, "layoutPath")?;
@@ -1233,16 +1117,33 @@ pub fn set_slide_layout(app: &App, cx: &CallContext, args: Args) -> Reply {
 
 // ---- tables and charts ----
 
+fn reparse_and_rebind(
+    app: &App,
+    s: &mut SlideSession,
+    owner: &RenderOwner,
+    slide: &IpcValue,
+    el_index: Option<usize>,
+) -> Reply {
+    let Some(rebuilt) = app.rebuild_slide_with_reparse(s, owner, slide)? else {
+        return null();
+    };
+    let new_id = slide_index(slide, slide_count(app, s)?)
+        .zip(el_index)
+        .map(|(i, e)| app.engine.element_id_at(s.deck(), i, e))
+        .transpose()
+        .map_err(|e| thrown(e.0))?
+        .flatten();
+    Ok(obj([
+        ("slide", rebuilt),
+        ("sourceId", new_id.map_or(IpcValue::Null, string)),
+    ]))
+}
+
 pub fn edit_table_style(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        let Some(index) = slide_index(slide, len) else {
+        let Some(index) = slide_index(slide, slide_count(app, s)?) else {
             return null();
         };
         // a reparse regenerates element ids: look up the new id by element index
@@ -1253,7 +1154,7 @@ pub fn edit_table_style(app: &App, cx: &CallContext, args: Args) -> Reply {
                 index,
                 as_str(field(op_value, "sourceId")).unwrap_or(""),
             )
-            .map_err(|error| thrown(error.0))?;
+            .map_err(|e| thrown(e.0))?;
         let mut o =
             op("setTableStyle").set("target", target(slide, Some(field(op_value, "sourceId"))));
         if let IpcValue::Object(entries) = op_value {
@@ -1263,10 +1164,11 @@ pub fn edit_table_style(app: &App, cx: &CallContext, args: Args) -> Reply {
                 }
             }
         }
+        let owner = render_owner(cx)?;
         if app
             .push_and_journal(
                 s,
-                &super::session::render_owner(cx)?,
+                &owner,
                 OpSource::Edit,
                 &TxnRequest::atomic(vec![o.build()]),
             )?
@@ -1274,21 +1176,7 @@ pub fn edit_table_style(app: &App, cx: &CallContext, args: Args) -> Reply {
         {
             return null();
         }
-        // the patch is written on the anchor; a reparse is needed before it shows in the model
-        let Some(rebuilt) =
-            app.rebuild_slide_with_reparse(s, &super::session::render_owner(cx)?, slide)?
-        else {
-            return null();
-        };
-        let new_id = el_index
-            .map(|i| app.engine.element_id_at(s.deck(), index, i))
-            .transpose()
-            .map_err(|error| thrown(error.0))?
-            .flatten();
-        Ok(obj([
-            ("slide", rebuilt),
-            ("sourceId", new_id.map_or(IpcValue::Null, string)),
-        ]))
+        reparse_and_rebind(app, s, &owner, slide, el_index)
     })
 }
 
@@ -1318,7 +1206,7 @@ fn color_schemes(
     let acc: Vec<String> = app
         .engine
         .theme_accents(s.deck())
-        .map_err(|error| thrown(error.0))?
+        .map_err(|e| thrown(e.0))?
         .unwrap_or_else(|| FALLBACK_ACCENTS.iter().map(|c| (*c).to_owned()).collect());
     let mut rot: Vec<String> = acc.iter().skip(3).cloned().collect();
     rot.extend(acc.iter().take(3).cloned());
@@ -1390,17 +1278,12 @@ pub fn chart_color_schemes(app: &App, cx: &CallContext, _args: Args) -> Reply {
 
 pub fn get_chart_data(app: &App, cx: &CallContext, args: Args) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        let Some(index) = slide_index(args.get(0), len) else {
+        let Some(index) = slide_index(args.get(0), slide_count(app, s)?) else {
             return null();
         };
         app.engine
             .chart_data(s.deck(), index, as_str(args.get(1)).unwrap_or(""))
-            .map_err(|error| thrown(error.0))
+            .map_err(|e| thrown(e.0))
     })
 }
 
@@ -1414,22 +1297,17 @@ pub fn edit_chart(app: &App, cx: &CallContext, args: Args) -> Reply {
             return null();
         };
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        let Some(index) = slide_index(slide, len) else {
+        let Some(index) = slide_index(slide, slide_count(app, s)?) else {
             return null();
         };
         let id = as_str(field(op_value, "sourceId")).unwrap_or("");
         (
             app.engine
                 .element_index(s.deck(), index, id)
-                .map_err(|error| thrown(error.0))?,
+                .map_err(|e| thrown(e.0))?,
             app.engine
                 .is_imported_chart(s.deck(), index, id)
-                .map_err(|error| thrown(error.0))?,
+                .map_err(|e| thrown(e.0))?,
             s.core.ai_run,
         )
     };
@@ -1456,11 +1334,11 @@ pub fn edit_chart(app: &App, cx: &CallContext, args: Args) -> Reply {
         let slide = field(op_value, "slideIndex");
         let kind = field(op_value, "kind");
         let bar_h = as_str(kind) == Some("barH");
-        let mut patch = Obj::new();
-        if truthy(kind) {
-            patch = patch.set("kind", if bar_h { string("bar") } else { kind.clone() });
-        }
-        patch = patch.set_if(bar_h, "barDir", || string("bar"));
+        let mut patch = Obj::new()
+            .set_if(truthy(kind), "kind", || {
+                if bar_h { string("bar") } else { kind.clone() }
+            })
+            .set_if(bar_h, "barDir", || string("bar"));
         for key in ["categories", "series"] {
             patch = patch.set_if(truthy(field(op_value, key)), key, || p(op_value, key));
         }
@@ -1500,51 +1378,29 @@ pub fn edit_chart(app: &App, cx: &CallContext, args: Args) -> Reply {
                 || p(op_value, key),
             );
         }
-        patch = patch.set_if(
-            truthy(field(op_value, "switchRowCol")),
-            "switchRowCol",
-            || IpcValue::Bool(true),
-        );
-        patch = patch.set_if(
-            truthy(field(op_value, "pointColors")),
-            "pointColors",
-            || p(op_value, "pointColors"),
-        );
+        let patch = patch
+            .set_if(
+                truthy(field(op_value, "switchRowCol")),
+                "switchRowCol",
+                || IpcValue::Bool(true),
+            )
+            .set_if(
+                truthy(field(op_value, "pointColors")),
+                "pointColors",
+                || p(op_value, "pointColors"),
+            )
+            .build();
         let o = op("setChart")
             .set("target", target(slide, Some(field(op_value, "sourceId"))))
-            .set("patch", patch.build())
+            .set("patch", patch)
             .build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
-        // the chart part XML is updated; reparse the whole page to refresh the model
-        let Some(rebuilt) =
-            app.rebuild_slide_with_reparse(s, &super::session::render_owner(cx)?, slide)?
-        else {
-            return null();
-        };
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        let new_id = slide_index(slide, len)
-            .zip(el_index)
-            .map(|(i, e)| app.engine.element_id_at(s.deck(), i, e))
-            .transpose()
-            .map_err(|error| thrown(error.0))?
-            .flatten();
-        Ok(obj([
-            ("slide", rebuilt),
-            ("sourceId", new_id.map_or(IpcValue::Null, string)),
-        ]))
+        reparse_and_rebind(app, s, &owner, slide, el_index)
     })
 }

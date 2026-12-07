@@ -1,0 +1,18 @@
+[package]
+name = "shell-ipc-common"
+description = "Shared IPC helpers, declarative macros, staging, slot barriers, attachments, and testkit for shell-ipc batches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+test-support = ["shell-contract/test-support"]
+
+[dependencies]
+shell-contract = { path = "../../shell-contract" }
+file-commit.workspace = true
+jscompat.workspace = true
+main-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

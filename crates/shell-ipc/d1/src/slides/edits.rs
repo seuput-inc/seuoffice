@@ -2,31 +2,21 @@
 //! transaction: the handler turns the renderer's operation into ops,
 //! `session_txn` wraps them in one undo step, and the answer is the rebuilt
 //! slide or a slide update. See [`super::session`] for the pattern.
-//!
-//! Channels not yet here (the next phase): edit-text, set-element-font,
-//! set-element-paragraph-format, edit-transform (+ cancel preview, multi),
-//! set-shape-adjust/geometry, set-text-body-props (autofit write-back),
-//! apply-txn, apply-edit-script, master-*, edit-background, edit-image-fill,
-//! pick-picture-file, insert-image/media, add-ink, add-image-bytes,
-//! replace-picture-bytes, add-media-bytes, add-model3d, pick-model3d,
-//! media-data, model3d-data, set-model3d-view, add-slide-with-layout,
-//! set-slide-layout, get-layouts, edit-table-style, edit-chart,
-//! chart-color-schemes, get-chart-data, set-link and the link/animation/
-//! notes/comment readers, save-recording, clear-narration, move-slides,
-//! remove-section-slides.
 
 use main_core::slides::session_state::OpSource;
 use shell_contract::ipc::CallContext;
 use shell_contract::{IpcError, IpcValue};
 
-use super::engine::TxnRequest;
+use super::engine::{RenderOwner, TxnRequest, TxnResult};
 use super::session::{
-    EMU_PER_PT, EMU_PER_PX_96, Obj, emu_box, js_round, null, number, op, prop, slide_index, target,
+    EMU_PER_PT, EMU_PER_PX_96, Obj, emu_box, js_round, null, number, op, prop, render_owner,
+    slide_index, target,
 };
 use super::state::{App, SlideSession};
 use super::{Route, now_render as now};
-use crate::value::or_null;
-use crate::value::{Args, as_num, as_str, field, is_nullish, num, obj, string, thrown, truthy};
+use crate::value::{
+    Args, as_num, as_str, field, is_nullish, num, obj, or_null, string, thrown, truthy,
+};
 
 type Reply = Result<IpcValue, IpcError>;
 
@@ -35,7 +25,7 @@ fn p(value: &IpcValue, key: &str) -> IpcValue {
 }
 
 /// `op.fitWidthPx / (deck.size.cx / EMU_PER_PX_96)`
-fn scale_of(app: &App, s: &SlideSession, fit: &IpcValue) -> Result<f64, IpcError> {
+pub(super) fn scale_of(app: &App, s: &SlideSession, fit: &IpcValue) -> Result<f64, IpcError> {
     Ok(number(fit) / (app.engine.size(s.deck()).map_err(|e| thrown(e.0))?.cx / EMU_PER_PX_96))
 }
 
@@ -46,8 +36,21 @@ fn with_group(o: Obj, op_value: &IpcValue) -> Obj {
     })
 }
 
-/// A shim of one atomic transaction answering the rebuilt slide of
-/// `op.slideIndex`: `session && sessionTxn(...) ? rebuildSlide : null`
+fn before_paths(app: &App, s: &SlideSession) -> Result<Vec<String>, IpcError> {
+    app.engine.slide_paths(s.deck()).map_err(|e| thrown(e.0))
+}
+
+fn first_created(r: &TxnResult) -> IpcValue {
+    r.records
+        .as_ref()
+        .and_then(|r| r.first())
+        .and_then(|r| r.created.as_ref())
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or(IpcValue::Undefined)
+}
+
+/// A shim of one atomic transaction answering the rebuilt slide of `op.slideIndex`.
 fn rebuild_shim(
     app: &App,
     cx: &CallContext,
@@ -58,46 +61,52 @@ fn rebuild_shim(
     app.with_session(cx.sender.view, |app, s| {
         let ops = build(app, s, op_value)?;
         let slide = prop(op_value, "slideIndex")?;
+        let owner = render_owner(cx)?;
         Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
+            match app.session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
                 None => IpcValue::Null,
             },
         )
     })
 }
 
-/// `{ slide, sourceId: r.records[0].created[0] }` of an insert
+/// Same as [`rebuild_shim`] but using `push_and_journal` instead of `session_txn`.
+fn journal_rebuild_shim(
+    app: &App,
+    cx: &CallContext,
+    args: &Args,
+    build: impl FnOnce(&IpcValue, &IpcValue) -> Result<IpcValue, IpcError>,
+) -> Reply {
+    let op_value = args.get(0);
+    app.with_session(cx.sender.view, |app, s| {
+        let slide = prop(op_value, "slideIndex")?;
+        let o = build(op_value, slide)?;
+        let owner = render_owner(cx)?;
+        Ok(
+            match app.push_and_journal(s, &owner, OpSource::Edit, &TxnRequest::atomic(vec![o]))? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
+                None => IpcValue::Null,
+            },
+        )
+    })
+}
+
+/// `{ slide, sourceId }` of an insert.
 fn inserted(
     app: &App,
     s: &SlideSession,
-    view: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     slide: &IpcValue,
-    created: Option<&Vec<IpcValue>>,
+    r: &TxnResult,
 ) -> Reply {
-    Ok(match app.rebuild_slide(s, view, slide)? {
-        Some(rebuilt) => obj([
-            ("slide", rebuilt),
-            (
-                "sourceId",
-                created
-                    .and_then(|c| c.first())
-                    .cloned()
-                    .unwrap_or(IpcValue::Undefined),
-            ),
-        ]),
+    Ok(match app.rebuild_slide(s, owner, slide)? {
+        Some(rebuilt) => obj([("slide", rebuilt), ("sourceId", first_created(r))]),
         None => IpcValue::Null,
     })
 }
 
-fn stroke_value(stroke: &IpcValue) -> IpcValue {
+pub(super) fn stroke_value(stroke: &IpcValue) -> IpcValue {
     obj([
         ("color", p(stroke, "color")),
         (
@@ -105,6 +114,34 @@ fn stroke_value(stroke: &IpcValue) -> IpcValue {
             num(js_round(number(field(stroke, "widthPt")) * EMU_PER_PT)),
         ),
     ])
+}
+
+/// Macro for simple single-op `rebuild_shim` handlers.
+macro_rules! simple_rebuild_shim {
+    // Element target (`target(slide, Some(sourceId))`), optional group wrapper, direct copied fields.
+    ($fn_name:ident, el $op_name:literal $(, $group:ident)? ; [$($dst:literal : $src:literal),* $(,)?]) => {
+        pub fn $fn_name(app: &App, cx: &CallContext, args: Args) -> Reply {
+            rebuild_shim(app, cx, &args, |_, _, o| {
+                let slide = prop(o, "slideIndex")?;
+                let built = op($op_name).set("target", target(slide, Some(field(o, "sourceId"))));
+                $(let built = built.set($dst, p(o, $src));)*
+                $(let built = $group(built, o);)?
+                Ok(vec![built.build()])
+            })
+        }
+    };
+    // Slide target (`target(slide, None)`), optional group wrapper, direct copied fields.
+    ($fn_name:ident, slide $op_name:literal $(, $group:ident)? ; [$($dst:literal : $src:literal),* $(,)?]) => {
+        pub fn $fn_name(app: &App, cx: &CallContext, args: Args) -> Reply {
+            rebuild_shim(app, cx, &args, |_, _, o| {
+                let slide = prop(o, "slideIndex")?;
+                let built = op($op_name).set("target", target(slide, None));
+                $(let built = built.set($dst, p(o, $src));)*
+                $(let built = $group(built, o);)?
+                Ok(vec![built.build()])
+            })
+        }
+    };
 }
 
 pub fn routes(app: &App) -> Vec<Route> {
@@ -213,44 +250,20 @@ pub fn add_element(app: &App, cx: &CallContext, args: Args) -> Reply {
                 p(op_value, "bodyPr")
             })
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return null();
         };
-        let created = r
-            .records
-            .as_ref()
-            .and_then(|r| r.first())
-            .and_then(|r| r.created.as_ref());
-        inserted(app, s, &super::session::render_owner(cx)?, slide, created)
+        inserted(app, s, &owner, slide, &r)
     })
 }
 
 pub fn delete_element(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session(cx.sender.view, |app, s| {
-        let slide = prop(op_value, "slideIndex")?;
-        let o = op("deleteElement")
-            .set("target", target(slide, Some(field(op_value, "sourceId"))))
-            .build();
-        Ok(
-            match app.push_and_journal(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::atomic(vec![o]),
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
-                None => IpcValue::Null,
-            },
-        )
+    journal_rebuild_shim(app, cx, &args, |o, slide| {
+        Ok(op("deleteElement")
+            .set("target", target(slide, Some(field(o, "sourceId"))))
+            .build())
     })
 }
 
@@ -273,16 +286,10 @@ pub fn delete_elements(app: &App, cx: &CallContext, args: Args) -> Reply {
                     .build()
             })
             .collect();
+        let owner = render_owner(cx)?;
         Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::per_op(ops),
-                OpSource::Edit,
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
+            match app.session_txn(s, &owner, TxnRequest::per_op(ops), OpSource::Edit)? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
                 None => IpcValue::Null,
             },
         )
@@ -290,8 +297,7 @@ pub fn delete_elements(app: &App, cx: &CallContext, args: Args) -> Reply {
 }
 
 pub fn edit_stroke(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session(cx.sender.view, |app, s| {
+    journal_rebuild_shim(app, cx, &args, |op_value, slide| {
         let stroke = field(op_value, "stroke");
         let patch = if truthy(stroke) {
             let mut o = Obj::new().set("color", p(stroke, "color")).set(
@@ -315,45 +321,17 @@ pub fn edit_stroke(app: &App, cx: &CallContext, args: Args) -> Reply {
         } else {
             IpcValue::Null
         };
-        let slide = prop(op_value, "slideIndex")?;
-        let o = with_group(
+        Ok(with_group(
             op("setStroke")
                 .set("target", target(slide, Some(field(op_value, "sourceId"))))
                 .set("stroke", patch),
             op_value,
         )
-        .build();
-        Ok(
-            match app.push_and_journal(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::atomic(vec![o]),
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
-                None => IpcValue::Null,
-            },
-        )
+        .build())
     })
 }
 
-pub fn flip_elements(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            with_group(
-                op("flipElements")
-                    .set("target", target(slide, None))
-                    .set("els", p(o, "sourceIds"))
-                    .set("axis", p(o, "axis")),
-                o,
-            )
-            .build(),
-        ])
-    })
-}
+simple_rebuild_shim!(flip_elements, slide "flipElements", with_group; ["els": "sourceIds", "axis": "axis"]);
 
 pub fn edit_picture_src_rect(app: &App, cx: &CallContext, args: Args) -> Reply {
     rebuild_shim(app, cx, &args, |app, s, o| {
@@ -390,49 +368,21 @@ pub fn group_elements(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("target", target(slide, None))
             .set("els", p(op_value, "sourceIds"))
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return null();
         };
-        Ok(
-            match app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)? {
-                Some(rendered) => obj([
-                    ("slide", rendered),
-                    (
-                        "groupId",
-                        r.records
-                            .as_ref()
-                            .and_then(|r| r.first())
-                            .and_then(|r| r.created.as_ref())
-                            .and_then(|c| c.first())
-                            .cloned()
-                            .unwrap_or(IpcValue::Undefined),
-                    ),
-                ]),
-                None => IpcValue::Null,
-            },
-        )
+        Ok(match app.rebuild_slide(s, &owner, slide)? {
+            Some(rendered) => obj([("slide", rendered), ("groupId", first_created(&r))]),
+            None => IpcValue::Null,
+        })
     })
 }
 
-pub fn ungroup_element(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("ungroupElement")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .build(),
-        ])
-    })
-}
+simple_rebuild_shim!(ungroup_element, el "ungroupElement"; []);
 
-/// IPC gradient to the engine's fill (`gradientStops`, `gradientPathKind`,
-/// `gradientFillTo`)
+/// IPC gradient to the engine's fill (`gradientStops`, `gradientPathKind`, `gradientFillTo`)
 pub fn fill_value(fill: &IpcValue) -> IpcValue {
     if let IpcValue::String(_) = fill {
         return fill.clone();
@@ -458,8 +408,7 @@ pub fn fill_value(fill: &IpcValue) -> IpcValue {
             let center = field(g, "center");
             o.set("path", path)
                 .set_if(truthy(center), "fillTo", || {
-                    let x = number(field(center, "x"));
-                    let y = number(field(center, "y"));
+                    let (x, y) = (number(field(center, "x")), number(field(center, "y")));
                     obj([
                         ("l", num(x)),
                         ("t", num(y)),
@@ -492,33 +441,17 @@ pub fn edit_fill(app: &App, cx: &CallContext, args: Args) -> Reply {
             op_value,
         )
         .build();
+        let owner = render_owner(cx)?;
         Ok(
-            match app.push_and_journal(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::atomic(vec![o]),
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
+            match app.push_and_journal(s, &owner, OpSource::Edit, &TxnRequest::atomic(vec![o]))? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
                 None => IpcValue::Null,
             },
         )
     })
 }
 
-pub fn edit_picture_opacity(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setPictureOpacity")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("opacity", p(o, "opacity"))
-                .build(),
-        ])
-    })
-}
+simple_rebuild_shim!(edit_picture_opacity, el "setPictureOpacity"; ["opacity": "opacity"]);
 
 /// the box of one item of a transform batch (`toEmu` of the px box)
 fn item_box(scale: f64, item: &IpcValue) -> IpcValue {
@@ -582,94 +515,15 @@ pub fn edit_connector_endpoints(app: &App, cx: &CallContext, args: Args) -> Repl
     })
 }
 
-pub fn reorder_element(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("reorderElement")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("dir", p(o, "dir"))
-                .build(),
-        ])
-    })
-}
-
-pub fn change_shape(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            with_group(
-                op("setShapeGeometry")
-                    .set("target", target(slide, Some(field(o, "sourceId"))))
-                    .set("prst", p(o, "prst")),
-                o,
-            )
-            .build(),
-        ])
-    })
-}
-
-pub fn set_text_anchor(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setTextAnchor")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("anchor", p(o, "anchor"))
-                .build(),
-        ])
-    })
-}
-
-pub fn set_effects(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setEffects")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("effects", p(o, "effects"))
-                .build(),
-        ])
-    })
-}
-
-pub fn set_element_hidden(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setElementHidden")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("hidden", p(o, "hidden"))
-                .build(),
-        ])
-    })
-}
-
-pub fn set_element_name(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("renameElement")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("name", p(o, "name"))
-                .build(),
-        ])
-    })
-}
-
-pub fn edit_table_cell(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setTableCell")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("row", p(o, "row"))
-                .set("col", p(o, "col"))
-                .set("paragraphs", p(o, "paragraphs"))
-                .build(),
-        ])
-    })
-}
+simple_rebuild_shim!(reorder_element, el "reorderElement"; ["dir": "dir"]);
+simple_rebuild_shim!(change_shape, el "setShapeGeometry", with_group; ["prst": "prst"]);
+simple_rebuild_shim!(set_text_anchor, el "setTextAnchor"; ["anchor": "anchor"]);
+simple_rebuild_shim!(set_effects, el "setEffects"; ["effects": "effects"]);
+simple_rebuild_shim!(set_element_hidden, el "setElementHidden"; ["hidden": "hidden"]);
+simple_rebuild_shim!(set_element_name, el "renameElement"; ["name": "name"]);
+simple_rebuild_shim!(edit_table_cell, el "setTableCell"; ["row": "row", "col": "col", "paragraphs": "paragraphs"]);
+simple_rebuild_shim!(set_table_cell_anchor, el "setTableCellAnchor"; ["row": "row", "col": "col", "anchor": "anchor"]);
+simple_rebuild_shim!(set_hidden, slide "setHidden"; ["hidden": "hidden"]);
 
 /// A table op answering `{ slide, sourceId: records[0].after.elementId }`
 fn table_shim(
@@ -682,30 +536,24 @@ fn table_shim(
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
         let o = build(op_value, slide);
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return null();
         };
-        Ok(
-            match app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)? {
-                Some(rebuilt) => obj([
-                    ("slide", rebuilt),
-                    (
-                        "sourceId",
-                        r.records
-                            .as_ref()
-                            .and_then(|r| r.first())
-                            .map_or(IpcValue::Undefined, |rec| p(&rec.after, "elementId")),
-                    ),
-                ]),
-                None => IpcValue::Null,
-            },
-        )
+        Ok(match app.rebuild_slide(s, &owner, slide)? {
+            Some(rebuilt) => obj([
+                ("slide", rebuilt),
+                (
+                    "sourceId",
+                    r.records
+                        .as_ref()
+                        .and_then(|r| r.first())
+                        .map_or(IpcValue::Undefined, |rec| p(&rec.after, "elementId")),
+                ),
+            ]),
+            None => IpcValue::Null,
+        })
     })
 }
 
@@ -733,52 +581,37 @@ pub fn table_structure(app: &App, cx: &CallContext, args: Args) -> Reply {
     })
 }
 
-pub fn set_table_row_height(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |app, s, o| {
+fn table_dim_shim(
+    app: &App,
+    cx: &CallContext,
+    args: &Args,
+    op_name: &str,
+    index_key: &str,
+    px_key: &str,
+    emu_key: &str,
+) -> Reply {
+    rebuild_shim(app, cx, args, |app, s, o| {
         let scale = scale_of(app, s, prop(o, "fitWidthPx")?)?;
         let slide = prop(o, "slideIndex")?;
         Ok(vec![
-            op("setTableRowHeight")
+            op(op_name)
                 .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("row", p(o, "row"))
+                .set(index_key, p(o, index_key))
                 .set(
-                    "hEmu",
-                    num((number(field(o, "hPx")) / scale) * EMU_PER_PX_96),
+                    emu_key,
+                    num((number(field(o, px_key)) / scale) * EMU_PER_PX_96),
                 )
                 .build(),
         ])
     })
 }
 
-pub fn set_table_cell_anchor(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setTableCellAnchor")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("row", p(o, "row"))
-                .set("col", p(o, "col"))
-                .set("anchor", p(o, "anchor"))
-                .build(),
-        ])
-    })
+pub fn set_table_row_height(app: &App, cx: &CallContext, args: Args) -> Reply {
+    table_dim_shim(app, cx, &args, "setTableRowHeight", "row", "hPx", "hEmu")
 }
 
 pub fn set_table_col_width(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |app, s, o| {
-        let scale = scale_of(app, s, prop(o, "fitWidthPx")?)?;
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setTableColWidth")
-                .set("target", target(slide, Some(field(o, "sourceId"))))
-                .set("col", p(o, "col"))
-                .set(
-                    "wEmu",
-                    num((number(field(o, "wPx")) / scale) * EMU_PER_PX_96),
-                )
-                .build(),
-        ])
-    })
+    table_dim_shim(app, cx, &args, "setTableColWidth", "col", "wPx", "wEmu")
 }
 
 /// An insert answering `{ slide, sourceId }` of the created element
@@ -786,43 +619,28 @@ fn insert_shim(
     app: &App,
     cx: &CallContext,
     args: &Args,
-    require_slide: bool,
     build: impl FnOnce(f64, &IpcValue, &IpcValue) -> IpcValue,
 ) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|e| thrown(e.0))?
-            .len();
-        if require_slide && slide_index(slide, len).is_none() {
+        if slide_index(slide, before_paths(app, s)?.len()).is_none() {
             return null();
         }
         let scale = scale_of(app, s, field(op_value, "fitWidthPx"))?;
         let o = build(scale, op_value, slide);
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return null();
         };
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        let created = r
-            .records
-            .as_ref()
-            .and_then(|r| r.first())
-            .and_then(|r| r.created.as_ref());
-        inserted(app, s, &super::session::render_owner(cx)?, slide, created)
+        inserted(app, s, &owner, slide, &r)
     })
 }
 
 pub fn add_table(app: &App, cx: &CallContext, args: Args) -> Reply {
-    insert_shim(app, cx, &args, true, |scale, o, slide| {
+    insert_shim(app, cx, &args, |scale, o, slide| {
         let to_emu = |px: &IpcValue| js_round((number(px) / scale) * EMU_PER_PX_96);
         let row_h = as_num(field(o, "rowHeightEmu"))
             .filter(|h| *h > 0.0)
@@ -856,7 +674,7 @@ pub fn add_table(app: &App, cx: &CallContext, args: Args) -> Reply {
 }
 
 pub fn add_chart(app: &App, cx: &CallContext, args: Args) -> Reply {
-    insert_shim(app, cx, &args, true, |scale, o, slide| {
+    insert_shim(app, cx, &args, |scale, o, slide| {
         let bar_h = as_str(field(o, "kind")) == Some("barH");
         op("addChart")
             .set("target", target(slide, None))
@@ -871,7 +689,7 @@ pub fn add_chart(app: &App, cx: &CallContext, args: Args) -> Reply {
 }
 
 pub fn add_smartart(app: &App, cx: &CallContext, args: Args) -> Reply {
-    insert_shim(app, cx, &args, true, |scale, o, slide| {
+    insert_shim(app, cx, &args, |scale, o, slide| {
         op("addSmartArt")
             .set("target", target(slide, None))
             .set("layout", p(o, "layout"))
@@ -883,46 +701,47 @@ pub fn add_smartart(app: &App, cx: &CallContext, args: Args) -> Reply {
 
 // ---- slides ----
 
-fn before_paths(app: &App, s: &SlideSession) -> Result<Vec<String>, IpcError> {
-    app.engine.slide_paths(s.deck()).map_err(|e| thrown(e.0))
-}
-
-pub fn add_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
+fn slide_update_with_index(
+    app: &App,
+    cx: &CallContext,
+    op_value: &IpcValue,
+    build: impl FnOnce(&[String], &IpcValue) -> Result<Option<(Vec<IpcValue>, f64)>, IpcError>,
+) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
         let before = before_paths(app, s)?;
-        let source = prop(op_value, "sourceIndex")?;
-        let o = op("duplicateSlide")
-            .set("target", target(source, None))
-            .set_if(truthy(field(op_value, "clearText")), "clearText", || {
-                IpcValue::Bool(true)
-            })
-            .build();
+        let Some((ops, index)) = build(&before, op_value)? else {
+            return null();
+        };
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
         s.core.mark_meta_dirty();
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
-        Ok(Obj::from_value(update)
-            .set("index", num(number(source) + 1.0))
-            .build())
+        let update = app.build_slide_update(s, &owner, &before, &[])?;
+        Ok(Obj::from_value(update).set("index", num(index)).build())
+    })
+}
+
+pub fn add_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
+    slide_update_with_index(app, cx, args.get(0), |_, o| {
+        let source = prop(o, "sourceIndex")?;
+        let step = op("duplicateSlide")
+            .set("target", target(source, None))
+            .set_if(truthy(field(o, "clearText")), "clearText", || {
+                IpcValue::Bool(true)
+            })
+            .build();
+        Ok(Some((vec![step], number(source) + 1.0)))
     })
 }
 
 pub fn add_blank_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session(cx.sender.view, |app, s| {
-        let before = before_paths(app, s)?;
-        let source = prop(op_value, "sourceIndex")?;
+    slide_update_with_index(app, cx, args.get(0), |_, o| {
+        let source = prop(o, "sourceIndex")?;
         let mut ops = vec![
             op("addBlankSlide")
                 .set("target", target(source, None))
@@ -930,7 +749,7 @@ pub fn add_blank_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
         ];
         // ops are validated against the pre-transaction deck, so move the existing
         // source slide down past the new one rather than targeting the new index
-        let before_flag = truthy(field(op_value, "before"));
+        let before_flag = truthy(field(o, "before"));
         if before_flag {
             ops.push(
                 op("moveSlide")
@@ -939,28 +758,12 @@ pub fn add_blank_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
                     .build(),
             );
         }
-        if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
-            .is_none()
-        {
-            return null();
-        }
-        s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        // the blank slide is parsed fresh, so neither structureDirty nor an
-        // element dirty flag is set and the insert would otherwise be unsaveable
-        s.core.mark_meta_dirty();
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
         let index = if before_flag {
             number(source)
         } else {
             number(source) + 1.0
         };
-        Ok(Obj::from_value(update).set("index", num(index)).build())
+        Ok(Some((ops, index)))
     })
 }
 
@@ -971,19 +774,15 @@ pub fn delete_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
         let o = op("deleteSlide")
             .set("target", target(&index, None))
             .build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.core.mark_meta_dirty();
-        app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])
+        app.build_slide_update(s, &owner, &before, &[])
     })
 }
 
@@ -1022,19 +821,15 @@ pub fn delete_slides(app: &App, cx: &CallContext, args: Args) -> Reply {
                     .build()
             })
             .collect();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.core.mark_meta_dirty();
-        app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])
+        app.build_slide_update(s, &owner, &before, &[])
     })
 }
 
@@ -1065,32 +860,14 @@ fn plan_slide_duplicates(selected: &[f64]) -> Vec<IpcValue> {
 }
 
 pub fn duplicate_slides(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session(cx.sender.view, |app, s| {
-        let indexes = numbers(prop(op_value, "slideIndexes")?);
+    slide_update_with_index(app, cx, args.get(0), |_, o| {
+        let indexes = numbers(prop(o, "slideIndexes")?);
         let steps = plan_slide_duplicates(&indexes);
         if steps.is_empty() {
-            return null();
+            return Ok(None);
         }
-        let before = before_paths(app, s)?;
-        if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(steps),
-                OpSource::Edit,
-            )?
-            .is_none()
-        {
-            return null();
-        }
-        s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        // a single duplicate is parsed fresh too and would otherwise leave the
-        // deck changed but reported clean
-        s.core.mark_meta_dirty();
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
         let max = indexes.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        Ok(Obj::from_value(update).set("index", num(max + 1.0)).build())
+        Ok(Some((steps, max + 1.0)))
     })
 }
 
@@ -1114,35 +891,14 @@ pub fn set_slides_hidden(app: &App, cx: &CallContext, args: Args) -> Reply {
                     .build()
             })
             .collect();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
-        app.build_slide_update(
-            s,
-            &super::session::render_owner(cx)?,
-            &before,
-            &numbers(&IpcValue::Array(indexes)),
-        )
-    })
-}
-
-pub fn set_hidden(app: &App, cx: &CallContext, args: Args) -> Reply {
-    rebuild_shim(app, cx, &args, |_, _, o| {
-        let slide = prop(o, "slideIndex")?;
-        Ok(vec![
-            op("setHidden")
-                .set("target", target(slide, None))
-                .set("hidden", p(o, "hidden"))
-                .build(),
-        ])
+        app.build_slide_update(s, &owner, &before, &numbers(&IpcValue::Array(indexes)))
     })
 }
 
@@ -1153,19 +909,15 @@ pub fn set_slide_size(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("cx", prop(op_value, "cx")?.clone())
             .set("cy", p(op_value, "cy"))
             .build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.core.mark_meta_dirty();
-        app.render_all(s, &super::session::render_owner(cx)?)
+        app.render_all(s, &owner)
     })
 }
 
@@ -1187,12 +939,8 @@ pub fn find_replace(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("slideIndex", p(op_value, "slideIndex"))
             .set("elementId", p(op_value, "elementId"))
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return Ok(obj([("count", num(0.0)), ("update", IpcValue::Null)]));
         };
@@ -1202,8 +950,7 @@ pub fn find_replace(app: &App, cx: &CallContext, args: Args) -> Reply {
             .and_then(|r| r.first())
             .map_or(IpcValue::Undefined, |r| r.after.clone());
         let changed = numbers(field(&after, "changedSlides"));
-        let update =
-            app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &changed)?;
+        let update = app.build_slide_update(s, &owner, &before, &changed)?;
         Ok(obj([("count", p(&after, "count")), ("update", update)]))
     })
 }
@@ -1230,31 +977,50 @@ pub fn apply_header_footer(app: &App, cx: &CallContext, args: Args) -> Reply {
             })
             .build();
         let o = op("applyHeaderFooter").set("settings", settings).build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        app.render_all(s, &super::session::render_owner(cx)?)
+        app.render_all(s, &owner)
+    })
+}
+
+fn bool_txn_shim(
+    app: &App,
+    cx: &CallContext,
+    args: &Args,
+    mark_meta_dirty: bool,
+    build: impl FnOnce(&App, &SlideSession, &IpcValue) -> Result<Vec<IpcValue>, IpcError>,
+) -> Reply {
+    let op_value = args.get(0);
+    app.with_session_or(cx.sender.view, IpcValue::Bool(false), |app, s| {
+        let ops = build(app, s, op_value)?;
+        if ops.is_empty() {
+            return Ok(IpcValue::Bool(false));
+        }
+        let applied = app
+            .session_txn(
+                s,
+                &render_owner(cx)?,
+                TxnRequest::atomic(ops),
+                OpSource::Edit,
+            )?
+            .is_some();
+        if applied && mark_meta_dirty {
+            s.core.mark_meta_dirty();
+        }
+        Ok(IpcValue::Bool(applied))
     })
 }
 
 pub fn set_transition(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session_or(cx.sender.view, IpcValue::Bool(false), |app, s| {
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|e| thrown(e.0))?
-            .len();
-        let slide = prop(op_value, "slideIndex")?;
+    bool_txn_shim(app, cx, &args, false, |app, s, o| {
+        let len = before_paths(app, s)?.len();
+        let slide = prop(o, "slideIndex")?;
         let indexes: Vec<f64> = if as_num(slide) == Some(-1.0) {
             (0..len).map(|i| i as f64).collect()
         } else if slide_index(slide, len).is_some() {
@@ -1262,108 +1028,59 @@ pub fn set_transition(app: &App, cx: &CallContext, args: Args) -> Reply {
         } else {
             Vec::new()
         };
-        if indexes.is_empty() {
-            return Ok(IpcValue::Bool(false));
-        }
-        let ops = indexes
+        Ok(indexes
             .iter()
             .map(|i| {
                 op("setTransition")
                     .set("target", target(&num(*i), None))
-                    .set("kind", p(op_value, "kind"))
+                    .set("kind", p(o, "kind"))
                     .build()
             })
-            .collect();
-        Ok(IpcValue::Bool(
-            app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
-            .is_some(),
-        ))
+            .collect())
     })
 }
 
 pub fn set_advance_times(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session_or(cx.sender.view, IpcValue::Bool(false), |app, s| {
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|e| thrown(e.0))?
-            .len();
-        let times = match prop(op_value, "times")? {
+    bool_txn_shim(app, cx, &args, false, |app, s, o| {
+        let len = before_paths(app, s)?.len();
+        let times = match prop(o, "times")? {
             IpcValue::Array(items) => items.clone(),
             _ => Vec::new(),
         };
-        let targets: Vec<&IpcValue> = times
+        Ok(times
             .iter()
             .filter(|t| slide_index(field(t, "slideIndex"), len).is_some())
-            .collect();
-        if targets.is_empty() {
-            return Ok(IpcValue::Bool(false));
-        }
-        let ops = targets
-            .iter()
             .map(|t| {
                 op("setAdvanceTime")
                     .set("target", target(field(t, "slideIndex"), None))
                     .set("ms", p(t, "ms"))
                     .build()
             })
-            .collect();
-        Ok(IpcValue::Bool(
-            app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
-            .is_some(),
-        ))
+            .collect())
     })
 }
 
 pub fn set_animations(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session_or(cx.sender.view, IpcValue::Bool(false), |app, s| {
-        let slide = prop(op_value, "slideIndex")?;
-        let o = op("setAnimations")
-            .set("target", target(slide, None))
-            .set("items", p(op_value, "items"))
-            .build();
-        Ok(IpcValue::Bool(
-            app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
-            .is_some(),
-        ))
+    bool_txn_shim(app, cx, &args, false, |_, _, o| {
+        let slide = prop(o, "slideIndex")?;
+        Ok(vec![
+            op("setAnimations")
+                .set("target", target(slide, None))
+                .set("items", p(o, "items"))
+                .build(),
+        ])
     })
 }
 
 pub fn set_notes(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    app.with_session_or(cx.sender.view, IpcValue::Bool(false), |app, s| {
-        let slide = prop(op_value, "slideIndex")?;
-        let o = op("setNotes")
-            .set("target", target(slide, None))
-            .set("text", p(op_value, "text"))
-            .build();
-        let r = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?;
-        if r.is_some() {
-            s.core.mark_meta_dirty();
-        }
-        Ok(IpcValue::Bool(r.is_some()))
+    bool_txn_shim(app, cx, &args, true, |_, _, o| {
+        let slide = prop(o, "slideIndex")?;
+        Ok(vec![
+            op("setNotes")
+                .set("target", target(slide, None))
+                .set("text", p(o, "text"))
+                .build(),
+        ])
     })
 }
 
@@ -1372,10 +1089,7 @@ pub fn set_notes(app: &App, cx: &CallContext, args: Args) -> Reply {
 pub fn get_sections(app: &App, cx: &CallContext, _args: Args) -> Reply {
     let state = app.state.borrow();
     Ok(match state.session(cx.sender.view) {
-        Some(s) => app
-            .engine
-            .sections(s.deck())
-            .map_err(|error| thrown(error.0))?,
+        Some(s) => app.engine.sections(s.deck()).map_err(|e| thrown(e.0))?,
         None => IpcValue::Array(Vec::new()),
     })
 }
@@ -1384,7 +1098,7 @@ pub fn get_sections(app: &App, cx: &CallContext, _args: Args) -> Reply {
 fn section_shim(
     app: &App,
     s: &mut SlideSession,
-    owner: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     o: IpcValue,
 ) -> Result<Option<IpcValue>, IpcError> {
     let Some(r) = app.session_txn(s, owner, TxnRequest::atomic(vec![o]), OpSource::Edit)? else {
@@ -1403,11 +1117,8 @@ pub fn set_sections(app: &App, cx: &CallContext, args: Args) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
         let o = op("setSections").set("sections", sections).build();
         // a falsy `after` (the op answers nothing) is a failure to the TypeScript
-        match section_shim(app, s, &super::session::render_owner(cx)?, o)?.filter(truthy) {
-            Some(_) => app
-                .engine
-                .sections(s.deck())
-                .map_err(|error| thrown(error.0)),
+        match section_shim(app, s, &render_owner(cx)?, o)?.filter(truthy) {
+            Some(_) => app.engine.sections(s.deck()).map_err(|e| thrown(e.0)),
             None => null(),
         }
     })
@@ -1415,44 +1126,28 @@ pub fn set_sections(app: &App, cx: &CallContext, args: Args) -> Reply {
 
 fn section_echo(app: &App, cx: &CallContext, o: IpcValue) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
-        Ok(section_shim(app, s, &super::session::render_owner(cx)?, o)?
+        Ok(section_shim(app, s, &render_owner(cx)?, o)?
             .filter(|v| !matches!(v, IpcValue::Undefined))
             .unwrap_or(IpcValue::Null))
     })
 }
 
-pub fn add_section(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let o = args.get(0);
-    // the TypeScript reads the op's fields before the session lookup
-    let atom = prop(o, "atSlideIndex")?.clone();
-    section_echo(
-        app,
-        cx,
-        op("addSection")
-            .set("atSlideIndex", atom)
-            .set("name", p(o, "name"))
-            .build(),
-    )
+macro_rules! section_echo_shim {
+    ($fn_name:ident, $op_name:literal, $req:literal $(, $extra:literal)*) => {
+        pub fn $fn_name(app: &App, cx: &CallContext, args: Args) -> Reply {
+            let o = args.get(0);
+            // the TypeScript reads the op's fields before the session lookup
+            let req = prop(o, $req)?.clone();
+            let built = op($op_name).set($req, req);
+            $(let built = built.set($extra, p(o, $extra));)*
+            section_echo(app, cx, built.build())
+        }
+    };
 }
 
-pub fn rename_section(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let o = args.get(0);
-    let id = prop(o, "id")?.clone();
-    section_echo(
-        app,
-        cx,
-        op("renameSection")
-            .set("id", id)
-            .set("name", p(o, "name"))
-            .build(),
-    )
-}
-
-pub fn remove_section(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let o = args.get(0);
-    let id = prop(o, "id")?.clone();
-    section_echo(app, cx, op("removeSection").set("id", id).build())
-}
+section_echo_shim!(add_section, "addSection", "atSlideIndex", "name");
+section_echo_shim!(rename_section, "renameSection", "id", "name");
+section_echo_shim!(remove_section, "removeSection", "id");
 
 pub fn move_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
@@ -1462,27 +1157,17 @@ pub fn move_slide(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("target", target(prop(op_value, "fromIndex")?, None))
             .set("to", p(op_value, "toIndex"))
             .build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.core.mark_meta_dirty();
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
-        Ok(Obj::from_value(update)
-            .set(
-                "sections",
-                app.engine
-                    .sections(s.deck())
-                    .map_err(|error| thrown(error.0))?,
-            )
-            .build())
+        let update = app.build_slide_update(s, &owner, &before, &[])?;
+        let sections = app.engine.sections(s.deck()).map_err(|e| thrown(e.0))?;
+        Ok(Obj::from_value(update).set("sections", sections).build())
     })
 }
 
@@ -1494,12 +1179,11 @@ pub fn move_section(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("id", prop(op_value, "id")?.clone())
             .set("dir", p(op_value, "dir"))
             .build();
-        let Some(sections) =
-            section_shim(app, s, &super::session::render_owner(cx)?, o)?.filter(truthy)
-        else {
+        let owner = render_owner(cx)?;
+        let Some(sections) = section_shim(app, s, &owner, o)?.filter(truthy) else {
             return null();
         };
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
+        let update = app.build_slide_update(s, &owner, &before, &[])?;
         Ok(Obj::from_value(update).set("sections", sections).build())
     })
 }

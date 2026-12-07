@@ -55,23 +55,7 @@ impl Setup {
     }
 
     fn copies(&self) -> Vec<PathBuf> {
-        let root = self.dir.join("userdata").join("diagram-autosave");
-        let mut found = Vec::new();
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if !path.to_string_lossy().ends_with(".meta.json") {
-                    found.push(path);
-                }
-            }
-        }
-        found
+        crate::testkit::collect_non_meta_files(&self.dir.join("userdata").join("diagram-autosave"))
     }
 }
 
@@ -95,24 +79,15 @@ fn request(entries: [(&str, IpcValue); 2]) -> IpcValue {
 }
 
 /// A continuation that remembers its outcome
-type Slot<T> = Rc<RefCell<Option<Result<T, IpcError>>>>;
+type Slot<T> = crate::testkit::TestSlot<T>;
 type Then<T> = Box<dyn FnOnce(Result<T, IpcError>)>;
 
 fn outcome<T: 'static>() -> (Slot<T>, Then<T>) {
-    let slot = Rc::new(RefCell::new(None));
-    let got = slot.clone();
-    (
-        slot,
-        Box::new(move |result| *got.borrow_mut() = Some(result)),
-    )
+    crate::testkit::outcome_slot()
 }
 
 fn emitted(kit: &Kit, channel: &str) -> Vec<Vec<IpcValue>> {
-    kit.take_events()
-        .into_iter()
-        .filter(|(_, name, _)| *name == channel)
-        .map(|(_, _, args)| args)
-        .collect()
+    crate::testkit::events_on(kit, channel)
 }
 
 #[test]
@@ -1240,24 +1215,15 @@ fn a_foreign_owned_save_id_cannot_write_or_retarget_a_diagram() {
     );
 }
 
-/// A diagram renderer: its view plus the native origin its calls carry
-struct Renderer {
-    tab: Sender,
-    origin: shell_contract::ipc::NativeRequestOwner,
-}
+struct Renderer(crate::testkit::TestRenderer);
 
 impl Renderer {
+    fn tab(&self) -> Sender {
+        self.0.sender
+    }
+
     fn call(&self, s: &Setup, channel: &str, args: Vec<IpcValue>) -> Result<IpcValue, IpcError> {
-        crate::testkit::start_with_owner(
-            &s.registry,
-            self.tab,
-            channel,
-            args,
-            &self.origin,
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .try_recv()
-        .unwrap()
+        self.0.call(&s.registry, channel, args)
     }
 
     fn acknowledge(&self, s: &Setup, token: &str, ok: bool) -> Result<IpcValue, IpcError> {
@@ -1282,22 +1248,7 @@ struct Recovering {
 
 impl Setup {
     fn renderer(&self, tab: Sender) -> Renderer {
-        let generation = self
-            .kit
-            .services
-            .views
-            .renderer_generation(tab.view)
-            .unwrap();
-        let origin = self
-            .kit
-            .host::<std::sync::Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .capture_invocation_root(
-                tab.view,
-                &generation,
-                &shell_contract::hosts::synthetic::SyntheticNativeOrigin::new(),
-            )
-            .unwrap();
-        Renderer { tab, origin }
+        Renderer(crate::testkit::TestRenderer::new(&self.kit, tab))
     }
 
     /// Diagram view `id` on a recovery file, and the target the host hands the editor for
@@ -1312,32 +1263,14 @@ impl Setup {
         shell_contract::ipc::NativeClosureIssuer,
         shell_contract::ipc::RecoveryOpenTarget,
     ) {
-        use shell_contract::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
-        use shell_contract::runtime::CancelToken;
         let (tab, path) = self.tab(id, Some((name, DIAGRAM)));
         let renderer = self.renderer(tab);
-        let generation = self
-            .kit
-            .services
-            .views
-            .renderer_generation(tab.view)
-            .unwrap();
-        let cancel = CancelToken::default();
-        let (issuer, closure, browser_owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(tab.view, generation.clone());
-        let target = RecoveryOpenTarget::bind(
-            RecoveryOpenContext::Renderer {
-                source: renderer.origin.clone(),
-                participants: vec![],
-                cancel: cancel.clone(),
-                pending: cancel,
-            },
+        let (issuer, target) = crate::testkit::bind_recovery_target(
+            &self.kit,
             tab.view,
-            generation,
-            closure,
-            browser_owner,
-        )
-        .unwrap();
+            renderer.0.origin.clone(),
+            vec![],
+        );
         (renderer, path.unwrap(), issuer, target)
     }
 
@@ -1346,8 +1279,7 @@ impl Setup {
         use main_core::packages::electron_utils::recovery_contract::{
             RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
         };
-        let done = Rc::new(RefCell::new(None));
-        let completed = done.clone();
+        let (done, completed) = crate::testkit::outcome_slot();
         views().unwrap().open_file_with_decision(
             &target.view(),
             &RecoveryOpenFileRequest {
@@ -1355,7 +1287,7 @@ impl Setup {
                 decision: RecoveryOpenDecision::Original,
             },
             target,
-            Box::new(move |result| *completed.borrow_mut() = Some(result)),
+            completed,
         );
         done.borrow_mut().take().unwrap().is_ok()
     }
@@ -1372,7 +1304,7 @@ impl Setup {
         assert!(self.start_recovery(&path, &target));
         let receipt = target.committed_seed().unwrap();
         target
-            .retain_native_registration(renderer.origin.clone())
+            .retain_native_registration(renderer.0.origin.clone())
             .unwrap();
         assert_eq!(
             renderer
@@ -1403,19 +1335,15 @@ impl Setup {
 fn a_recovery_is_staged_only_under_the_browser_owner_the_host_committed() {
     let s = setup("diagram-recovery-owner");
     let staged = |view: ViewId| {
-        views().unwrap().with_state(|state| {
-            state.views.get(&view).is_some_and(|entry| {
-                entry.recovery_preparing.is_some()
-                    || entry.recovery_seed.is_some()
-                    || entry.recovery_applying.is_some()
-            })
-        })
+        views()
+            .unwrap()
+            .with_state(|state| state.recovery_open.is_active(view))
     };
 
     let (renderer, path, _issuer, target) = s.recovery_target(411, "uncommitted.drawio");
     assert!(!s.start_recovery(&path, &target));
     assert!(target.committed_seed().is_none());
-    assert!(!staged(renderer.tab.view));
+    assert!(!staged(renderer.tab().view));
 
     let (renderer, path, _issuer, target) = s.recovery_target(412, "replaced.drawio");
     let reservation = target.closure_reservation();
@@ -1429,7 +1357,7 @@ fn a_recovery_is_staged_only_under_the_browser_owner_the_host_committed() {
         .unwrap();
     assert!(!s.start_recovery(&path, &target));
     assert!(target.committed_seed().is_none());
-    assert!(!staged(renderer.tab.view));
+    assert!(!staged(renderer.tab().view));
 
     // the same start under the owner the host committed is taken
     let committed = s.recover(413, "committed.drawio");
@@ -1575,20 +1503,10 @@ fn recovery_preparation_cancelled_before_worker_cannot_commit_seed() {
     use shell_contract::runtime::CancelToken;
     let s = setup("diagram-recovery-cancel");
     let (tab, path) = s.tab(402, Some(("diagram.drawio", DIAGRAM)));
-    let generation = s.kit.services.views.renderer_generation(tab.view).unwrap();
-    let synthetic = s
-        .kit
-        .host::<std::sync::Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>();
-    let origin = synthetic
-        .capture_invocation_root(
-            tab.view,
-            &generation,
-            &shell_contract::hosts::synthetic::SyntheticNativeOrigin::new(),
-        )
-        .unwrap();
+    let origin = crate::testkit::capture_root(&s.kit, tab.view);
     let cancel = CancelToken::default();
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(tab.view, generation.clone());
+    let (generation, _issuer, closure, browser_owner) =
+        crate::testkit::new_closure(&s.kit, tab.view);
     let target = RecoveryOpenTarget::bind(
         RecoveryOpenContext::Renderer {
             source: origin,
@@ -1607,8 +1525,7 @@ fn recovery_preparation_cancelled_before_worker_cannot_commit_seed() {
         .closure_reservation()
         .with_initial_owner(target.browser_owner(), |_| Ok(()))
         .unwrap();
-    let done = Rc::new(RefCell::new(None));
-    let completed = done.clone();
+    let (done, completed) = crate::testkit::outcome_slot();
     s.kit.hold_workers();
     views().unwrap().open_file_with_decision(
         &tab.view,
@@ -1617,7 +1534,7 @@ fn recovery_preparation_cancelled_before_worker_cannot_commit_seed() {
             decision: RecoveryOpenDecision::Original,
         },
         &target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        completed,
     );
     cancel.cancel();
     s.kit.release_workers();

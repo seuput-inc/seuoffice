@@ -2,104 +2,29 @@
 //! fake Codex generator. The core thread queues its jobs and the test thread
 //! runs them until the answer comes.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender as Chan};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use main_core::packages::ai_provider::media_protocols::bytes_to_base64;
 use main_core::packages::electron_utils::generated_images::read_generated_image;
 use serde_json::json;
 use shell_contract::hosts::Hosts;
-use shell_contract::ipc::{CallContext, EventSink, Responder, Sender, Target};
-use shell_contract::runtime::{AppPaths, Services, Thread, Views, Workers};
-use shell_contract::{IpcValue, Surface, ViewId, WindowId};
+use shell_contract::ipc::{CallContext, Responder};
+use shell_contract::runtime::{Services, Thread};
+use shell_contract::{Surface, ViewId, WindowId};
 
 use super::*;
 use crate::runtime::testing::FakeNet;
+use crate::testkit::{
+    BackgroundWorkers, ChannelThread, FakeEvents, FakeViews, JobPump, SubPaths, call_context,
+    temp_dir,
+};
 
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 1, 2, 3, 4];
 const VIEW: u32 = 7;
-
-type Job = Box<dyn FnOnce() + Send>;
-
-struct Core {
-    jobs: Chan<Job>,
-    owner: ThreadId,
-}
-
-impl Thread for Core {
-    fn post(&self, job: Job) {
-        let _ = self.jobs.send(job);
-    }
-    fn is_current(&self) -> bool {
-        thread::current().id() == self.owner
-    }
-}
-
-struct Threads;
-
-impl Workers for Threads {
-    fn spawn(&self, job: Job) {
-        thread::spawn(job);
-    }
-}
-
-struct Live(
-    Mutex<HashSet<u32>>,
-    Mutex<std::collections::HashMap<ViewId, shell_contract::runtime::RendererGeneration>>,
-    #[allow(clippy::type_complexity)]
-    Mutex<Vec<Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>>>,
-);
-
-impl Views for Live {
-    fn sender_of(&self, view: ViewId) -> Option<Sender> {
-        self.0.lock().unwrap().contains(&view.0).then_some(Sender {
-            view,
-            window: WindowId(1),
-            surface: Surface::Shell,
-        })
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        view: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        if !self.0.lock().unwrap().contains(&view.0) {
-            return None;
-        }
-        Some(self.1.lock().unwrap().entry(view).or_default().clone())
-    }
-    fn on_renderer_replaced(
-        &self,
-        listener: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-        self.2.lock().unwrap().push(listener);
-    }
-}
-
-struct Dir(PathBuf);
-
-impl AppPaths for Dir {
-    fn path(&self, name: PathName) -> PathBuf {
-        match name {
-            PathName::Temp => self.0.join("tmp"),
-            PathName::UserData => self.0.join("userData"),
-            _ => self.0.clone(),
-        }
-    }
-}
-
-struct NoEvents;
-
-impl EventSink for NoEvents {
-    fn emit(&self, _: Target, _: &'static str, _: Vec<IpcValue>) {}
-}
 
 /// What the Codex generator does
 enum Codex {
@@ -155,9 +80,9 @@ impl AppAiImageHost for FakeHost {
 
 struct Rig {
     dir: PathBuf,
-    views: Arc<Live>,
+    views: Arc<FakeViews>,
     host: Arc<FakeHost>,
-    jobs: Receiver<Job>,
+    jobs: JobPump,
     provided: Rc<Provided>,
     port: Rc<dyn AppAiImage>,
 }
@@ -180,22 +105,12 @@ fn rig(
     codex: Vec<Codex>,
     net: serde_json::Value,
 ) -> Rig {
-    let dir = std::env::temp_dir().join(format!(
-        "shell-a-app-ai-image-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_dir("shell-a-app-ai-image", name);
     std::fs::create_dir_all(dir.join("userData")).unwrap();
-    let (tx, jobs) = mpsc::channel();
-    let core: Arc<dyn Thread> = Arc::new(Core {
-        jobs: tx,
-        owner: thread::current().id(),
-    });
-    let views = Arc::new(Live(
-        Mutex::new(HashSet::from([VIEW])),
-        Mutex::default(),
-        Mutex::default(),
-    ));
+    let (core, jobs) = ChannelThread::pair();
+    let core: Arc<dyn Thread> = core;
+    let views = Arc::new(FakeViews::default());
+    views.add(ViewId(VIEW), WindowId(1), Surface::Shell);
     let host = Arc::new(FakeHost {
         statuses: statuses(codex_ready),
         route,
@@ -208,10 +123,10 @@ fn rig(
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
         ui: core.clone(),
         core,
-        workers: Arc::new(Threads),
-        events: Arc::new(NoEvents),
+        workers: Arc::new(BackgroundWorkers),
+        events: Arc::new(FakeEvents::untracked()),
         views: views.clone(),
-        paths: Arc::new(Dir(dir.clone())),
+        paths: Arc::new(SubPaths::tmp_user_data(dir.clone())),
         hosts: Arc::new(hosts),
     });
     let provided = Rc::new(Provided::default());
@@ -236,16 +151,7 @@ fn write_settings(rig: &Rig, settings: serde_json::Value) {
 }
 
 fn context(view: u32) -> CallContext {
-    CallContext {
-        sender: Sender {
-            view: ViewId(view),
-            window: WindowId(1),
-            surface: Surface::Shell,
-        },
-        request: None,
-        cancel: CancelToken::default(),
-        native: None,
-    }
+    call_context(view, 1, Surface::Shell)
 }
 
 type Answer = mpsc::Receiver<shell_contract::ipc::Reply>;
@@ -281,7 +187,7 @@ impl Rig {
                 return jscompat::json_value_to_serde(&crate::value::to_json(&value).unwrap());
             }
             assert!(Instant::now() < deadline, "no answer");
-            if let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
+            if let Some(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
                 job();
             }
         }
@@ -457,10 +363,7 @@ fn a_destroyed_window_starts_its_generation_aborted() {
         vec![Codex::UntilCancelled],
         json!({}),
     );
-    r.views.0.lock().unwrap().clear();
-    for (_, generation) in r.views.1.lock().unwrap().drain() {
-        generation.revoke();
-    }
+    r.views.destroy(ViewId(VIEW));
     let answer = r.call("sheets", json!({ "prompt": "owl" }));
     assert_eq!(answer["error"], "This operation was aborted");
 }

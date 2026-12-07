@@ -461,21 +461,17 @@ impl Window {
     }
 
     pub fn entries(&self) -> Vec<Entry> {
-        let mut out = Vec::new();
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:get-init", move |cx, _| {
-            if !me.sent_by_window(cx) {
-                return Ok(IpcValue::Null);
-            }
-            Ok(obj([
-                ("lang", me.ctx.shell.lang().into_ipc()),
-                ("theme", me.ctx.shell.theme().into_ipc()),
-            ]))
-        }));
-        let me = self.clone();
-        out.push(kit::invoke_later(
-            "pdf-tools:pick-inputs",
-            move |cx, args, r| {
+        shell_ipc_common::ipc_routes!(self.clone(), {
+            invoke "pdf-tools:get-init" => |me, cx, _| {
+                if !me.sent_by_window(cx) {
+                    return Ok(IpcValue::Null);
+                }
+                Ok(obj([
+                    ("lang", me.ctx.shell.lang().into_ipc()),
+                    ("theme", me.ctx.shell.theme().into_ipc()),
+                ]))
+            },
+            later "pdf-tools:pick-inputs" => |me, cx, args, r| {
                 if !me.sent_by_window(cx) {
                     return r.reply(Ok(empty_pick()));
                 }
@@ -491,114 +487,100 @@ impl Window {
                 };
                 me.pick_inputs(args.bool(0) == Some(true), kind, accept, r)
             },
-        ));
-        let me = self.clone();
-        out.push(kit::invoke_later("pdf-tools:run", move |cx, args, r| {
-            if !me.sent_by_window(cx) {
-                return r.reply(Ok(failed("failed")));
-            }
-            me.run(args.get(0), r)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:open-result", move |cx, args| {
-            if let Some(path) = me.result_path(cx, args.get(0)) {
-                me.ctx.shell.open_result(&path);
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:reveal-result", move |cx, args| {
-            if let Some(path) = me.result_path(cx, args.get(0)) {
-                me.ctx.os.show_item_in_folder(path.as_ref());
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:open-in-editor", move |cx, _| {
-            if me.sent_by_window(cx) {
-                let picked = me.ctx.show_open(
-                    me.ctx.window_of(cx.sender.view),
-                    options([
-                        ("filters", Some(js_filter(PDF.0, PDF.1))),
-                        ("properties", Some(js_strs(&["openFile"]))),
-                    ]),
-                    None,
-                );
-                if let Some(path) = picked
-                    .and_then(|p| p.into_iter().next())
-                    .filter(|p| !p.is_empty())
-                {
-                    me.ctx.shell.open_for_editing(&path);
+            later "pdf-tools:run" => |me, cx, args, r| {
+                if !me.sent_by_window(cx) {
+                    return r.reply(Ok(failed("failed")));
                 }
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke_later(
-            "pdf-tools:find-blank-pages",
-            move |cx, args, r| {
+                me.run(args.get(0), r)
+            },
+            invoke "pdf-tools:open-result" => |me, cx, args| {
+                if let Some(path) = me.result_path(cx, args.get(0)) {
+                    me.ctx.shell.open_result(&path);
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "pdf-tools:reveal-result" => |me, cx, args| {
+                if let Some(path) = me.result_path(cx, args.get(0)) {
+                    me.ctx.os.show_item_in_folder(path.as_ref());
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "pdf-tools:open-in-editor" => |me, cx, _| {
+                if me.sent_by_window(cx) {
+                    let picked = me.ctx.show_open(
+                        me.ctx.window_of(cx.sender.view),
+                        options([
+                            ("filters", Some(js_filter(PDF.0, PDF.1))),
+                            ("properties", Some(js_strs(&["openFile"]))),
+                        ]),
+                        None,
+                    );
+                    if let Some(path) = picked
+                        .and_then(|p| p.into_iter().next())
+                        .filter(|p| !p.is_empty())
+                    {
+                        me.ctx.shell.open_for_editing(&path);
+                    }
+                }
+                Ok(IpcValue::Undefined)
+            },
+            later "pdf-tools:find-blank-pages" => |me, cx, args, r| {
                 if !me.sent_by_window(cx) {
                     return r.reply(Ok(failed("failed")));
                 }
                 me.find_blank_pages(args.get(0), r)
             },
-        ));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:cancel-run", move |cx, _| {
-            if me.sent_by_window(cx) {
-                let (stop, job) = {
-                    let s = me.s.borrow();
-                    (s.run_stop.clone(), s.running_job.clone())
-                };
-                if let Some(stop) = stop {
-                    stop.cancel();
+            invoke "pdf-tools:cancel-run" => |me, cx, _| {
+                if me.sent_by_window(cx) {
+                    let (stop, job) = {
+                        let s = me.s.borrow();
+                        (s.run_stop.clone(), s.running_job.clone())
+                    };
+                    if let Some(stop) = stop {
+                        stop.cancel();
+                    }
+                    if let Some(job) = job {
+                        me.ctx.runner.cancel(cx.sender.view, &job);
+                    }
                 }
-                if let Some(job) = job {
+                Ok(IpcValue::Undefined)
+            },
+            invoke "pdf-tools:cancel-find" => |me, cx, _| {
+                let finding = me.s.borrow().finding.clone();
+                if me.sent_by_window(cx)
+                    && let Some(job) = finding
+                {
                     me.ctx.runner.cancel(cx.sender.view, &job);
                 }
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:cancel-find", move |cx, _| {
-            let finding = me.s.borrow().finding.clone();
-            if me.sent_by_window(cx)
-                && let Some(job) = finding
-            {
-                me.ctx.runner.cancel(cx.sender.view, &job);
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:take-start", move |cx, _| {
-            if !me.sent_by_window(cx) {
-                return Ok(IpcValue::Null);
-            }
-            Ok(me
-                .s
-                .borrow_mut()
-                .pending_start
-                .take()
-                .unwrap_or(IpcValue::Null))
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:close", move |cx, _| {
-            if me.sent_by_window(cx)
-                && let Some(window) = me.ctx.window_of(cx.sender.view)
-            {
-                me.ctx.contents.close_window(window);
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke("pdf-tools:open", move |cx, _| {
-            let parent = me.ctx.main_window.view().filter(|v| me.ctx.alive(*v));
-            if parent == Some(cx.sender.view) {
-                me.open_window();
-            }
-            Ok(IpcValue::Undefined)
-        }));
-        out
+                Ok(IpcValue::Undefined)
+            },
+            invoke "pdf-tools:take-start" => |me, cx, _| {
+                if !me.sent_by_window(cx) {
+                    return Ok(IpcValue::Null);
+                }
+                Ok(me
+                    .s
+                    .borrow_mut()
+                    .pending_start
+                    .take()
+                    .unwrap_or(IpcValue::Null))
+            },
+            invoke "pdf-tools:close" => |me, cx, _| {
+                if me.sent_by_window(cx)
+                    && let Some(window) = me.ctx.window_of(cx.sender.view)
+                {
+                    me.ctx.contents.close_window(window);
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "pdf-tools:open" => |me, cx, _| {
+                let parent = me.ctx.main_window.view().filter(|v| me.ctx.alive(*v));
+                if parent == Some(cx.sender.view) {
+                    me.open_window();
+                }
+                Ok(IpcValue::Undefined)
+            },
+        })
     }
 }
 

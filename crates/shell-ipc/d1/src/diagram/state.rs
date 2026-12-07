@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use main_core::packages::electron_utils::recovery_store::RecoveryIdentity;
 use main_core::packages::electron_utils::save_conflict::SaveDiskState;
 use shell_contract::{IpcValue, ViewId};
 
@@ -98,9 +97,6 @@ pub struct ViewState {
         crate::value::Args,
         shell_contract::ipc::Responder,
     )>,
-    pub recovery_preparing: Option<super::recovery_open::Preparing>,
-    pub recovery_seed: Option<super::recovery_open::Seed>,
-    pub recovery_applying: Option<super::recovery_open::Applying>,
     pub(super) saved_load: Option<super::saved_load::SavedLoad>,
     pub(super) saved_actor_identity: Option<std::rc::Rc<()>>,
     pub(super) browser_owner: Option<shell_contract::ipc::NativeBrowserOwner>,
@@ -120,32 +116,8 @@ impl ViewState {
 }
 
 /// `ViewRecovery` of `recovery-main.ts`
-#[derive(Default)]
-pub struct RecoveryView {
-    /// the copy an untitled view writes
-    pub untitled_copy: Option<RecoveryIdentity>,
-    /// this view's copies, by copy path
-    pub owned: HashMap<String, RecoveryIdentity>,
-    /// the first Save As suggestion of a restored diagram whose file is gone
-    pub save_as_default: Option<String>,
-    /// the tab title a restored untitled copy came with
-    pub title: Option<String>,
-    /// what the shell already decided for the file this view opens next
-    pub decision: Option<Decision>,
-    /// the renderer crashed: its copies outlive the view
-    pub crashed: bool,
-    /// "Don't Save" dropped the copies: none is taken until the hold ends
-    /// (the generation of the timer that ends it)
-    pub dropped: Option<u64>,
-    /// the copy left for the file could not be settled
-    pub blocked: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    Restore,
-    Original,
-}
+pub(crate) type RecoveryView = crate::view_recovery::ViewRecovery;
+pub type Decision = main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision;
 
 /// How a one-page read settles: the table text, and the values when the
 /// renderer sent a one-page table (`DiagramPageRead`)
@@ -188,6 +160,8 @@ pub struct HeadlessJob {
 #[derive(Default)]
 pub struct State {
     pub views: HashMap<ViewId, ViewState>,
+    pub recovery_open:
+        crate::owned_recovery::RecoveryOpenBook<super::recovery_open::Prepared, bool>,
     pub recovery: HashMap<ViewId, RecoveryView>,
     /// `readWaiters` by question id
     pub reads: HashMap<String, ReadWaiter>,

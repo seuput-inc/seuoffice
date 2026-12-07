@@ -391,7 +391,7 @@ pub(crate) mod fake {
     use super::*;
 
     /// ipc-probe's case log (its `ProbeLog`)
-    pub type ProbeLog = Arc<Mutex<Vec<Value>>>;
+    pub use crate::fake_support::ProbeLog;
     type PasswordOpen =
         Box<dyn FnOnce(Result<(ViewId, shell_contract::ipc::NativeRequestOwner), String>) + Send>;
     type PasswordSlot = Arc<Mutex<Option<PasswordOpen>>>;
@@ -442,9 +442,7 @@ pub(crate) mod fake {
 
         /// one line of the probe's log
         fn log(&self, line: Value) {
-            if let Some(log) = &self.log {
-                log.lock().unwrap().push(line)
-            }
+            crate::fake_support::push_log(&self.log, line);
         }
 
         /// answers `method` from now on as the case's `value` would

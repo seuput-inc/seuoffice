@@ -1,144 +1,32 @@
 use super::{Editor, recovery::RecoveryRename};
 use crate::kit::{self, IntoIpc};
+use crate::owned_authority::{RenameAuthority as SharedRenameAuthority, RenameScope};
 use shell_contract::{
     ViewId, editors::Then, hosts::OwnedEffectsHost, ipc::NativeRequestOwner, runtime::CancelToken,
 };
 use std::{path::Path, rc::Rc};
 
-#[derive(Clone)]
-enum RenameOrigin {
-    Renderer(NativeRequestOwner),
-    Native(
-        shell_contract::ipc::NativeSaveRevisionSnapshot,
-        std::path::PathBuf,
-    ),
-}
+const PDF_PATH_CHANGED: &str = "PDF native save destination changed";
 
 #[derive(Clone)]
-pub(super) struct RenameAuthority {
-    origin: RenameOrigin,
-    receipt: Option<shell_contract::ipc::RecoverySeedReceipt>,
-    participants: Vec<NativeRequestOwner>,
-    cancel: CancelToken,
-    pending: CancelToken,
-    additional: Vec<CancelToken>,
-    effects: OwnedEffectsHost,
-}
+pub(super) struct RenameAuthority(RenameScope);
+
 impl RenameAuthority {
     pub(super) fn effect(
         &self,
         action: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut used = false;
-        let mut admitted = || {
-            if let RenameOrigin::Native(snapshot, expected) = &self.origin
-                && snapshot.selection().path() != expected
-            {
-                return Err("PDF native save destination changed".into());
-            }
-            if used {
-                return Err("PDF rename effect was invoked more than once.".into());
-            }
-            used = true;
-            action()
-        };
-        let additional: Vec<_> = self.additional.iter().collect();
-        match (&self.receipt, &self.origin) {
-            (Some(receipt), RenameOrigin::Renderer(origin)) => {
-                self.effects.with_recovery_open_effect_many_extra(
-                    receipt,
-                    origin,
-                    &self.participants,
-                    &self.cancel,
-                    &self.pending,
-                    &additional,
-                    &mut admitted,
-                )?
-            }
-            (None, RenameOrigin::Renderer(origin)) => self.effects.with_owned_effect_many_extra(
-                origin,
-                &self.participants,
-                &self.cancel,
-                &self.pending,
-                &additional,
-                &mut admitted,
-            )?,
-            (None, RenameOrigin::Native(snapshot, _)) => {
-                self.effects.with_native_save_revision_snapshot_effect(
-                    snapshot,
-                    &self.participants,
-                    &self.cancel,
-                    &self.pending,
-                    &additional,
-                    &mut admitted,
-                )?
-            }
-            (Some(_), RenameOrigin::Native(_, _)) => {
-                return Err("PDF recovery rename requires its captured receiver".into());
-            }
-        }
-        if used {
-            Ok(())
-        } else {
-            Err("PDF rename effect was not admitted.".into())
-        }
+        self.0.admit(PDF_PATH_CHANGED, action)
     }
     fn emit(&self, channel: &str, args: Vec<shell_contract::IpcValue>) -> Result<(), String> {
-        match (&self.receipt, &self.origin) {
-            (Some(receipt), RenameOrigin::Renderer(origin)) => {
-                self.effects.emit_recovery_open_many(
-                    receipt,
-                    origin,
-                    &self.participants,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    channel,
-                    args,
-                )
-            }
-            (None, RenameOrigin::Renderer(origin)) => self.effects.emit_owned_many_extra(
-                origin,
-                &self.participants,
-                0,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                channel,
-                args,
-            ),
-            (None, RenameOrigin::Native(snapshot, expected))
-                if snapshot.selection().path() == expected =>
-            {
-                self.effects.emit_native_save_revision_snapshot(
-                    snapshot,
-                    &self.participants,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    channel,
-                    args,
-                )
-            }
-            (None, RenameOrigin::Native(_, _)) => Err("PDF native save destination changed".into()),
-            (Some(_), RenameOrigin::Native(_, _)) => {
-                Err("PDF recovery rename requires its captured receiver".into())
-            }
-        }
+        self.0.emit(PDF_PATH_CHANGED, channel, args)
     }
     pub(super) fn admit_file(
         &self,
         action: &mut dyn FnMut(),
     ) -> Result<(), main_core::node_fs::NodeError> {
-        self.effect(&mut || {
-            action();
-            Ok(())
-        })
-        .map_err(|message| main_core::node_fs::NodeError {
-            code: Some("ECANCELED"),
-            message,
-        })
+        self.0
+            .admit_file(Some("ECANCELED"), PDF_PATH_CHANGED, action)
     }
 }
 
@@ -157,18 +45,24 @@ pub(super) fn run(
     receipt: Option<&shell_contract::ipc::RecoverySeedReceipt>,
     then: Then<()>,
 ) {
+    let authority = match receipt {
+        Some(receipt) => SharedRenameAuthority::Recovery {
+            receipt: receipt.clone(),
+            receiver: origin.clone(),
+        },
+        None => SharedRenameAuthority::Owned(origin.clone()),
+    };
     run_impl(
         editor,
         view,
         old,
         new,
-        RenameOrigin::Renderer(origin.clone()),
+        authority,
         destination,
         participants,
         cancel,
         pending,
         additional,
-        receipt,
         Box::new(move |result| then(result.map(|_| ()))),
     );
 }
@@ -197,13 +91,12 @@ pub(super) fn run_native(
         view,
         old,
         new,
-        RenameOrigin::Native(snapshot, expected_path.to_path_buf()),
+        SharedRenameAuthority::Native(snapshot, expected_path.to_path_buf()),
         destination,
         participants,
         cancel,
         pending,
         additional,
-        None,
         then,
     );
 }
@@ -214,13 +107,12 @@ fn run_impl(
     view: ViewId,
     old: &Path,
     new: &Path,
-    origin: RenameOrigin,
+    origin: SharedRenameAuthority,
     destination: &NativeRequestOwner,
     participants: &[NativeRequestOwner],
     cancel: &CancelToken,
     pending: &CancelToken,
     additional: &[CancelToken],
-    receipt: Option<&shell_contract::ipc::RecoverySeedReceipt>,
     then: Then<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>,
 ) {
     let Some(effects) = editor.services.hosts.get::<OwnedEffectsHost>().cloned() else {
@@ -235,16 +127,23 @@ fn run_impl(
     let mut all = Vec::with_capacity(participants.len() + 1);
     all.push(destination.clone());
     all.extend_from_slice(participants);
-    let mut authority = RenameAuthority {
-        origin,
-        receipt: receipt.cloned(),
+    let receipt = match &origin {
+        SharedRenameAuthority::Recovery { receipt, .. } => Some(receipt.clone()),
+        _ => None,
+    };
+    let mut authority = RenameAuthority(RenameScope {
+        authority: origin,
         participants: all,
         cancel: cancel.clone(),
         pending: pending.clone(),
         additional: additional.to_vec(),
         effects,
-    };
-    let work = match receipt.map(|receipt| receipt.begin_work()).transpose() {
+    });
+    let work = match receipt
+        .as_ref()
+        .map(|receipt| receipt.begin_work())
+        .transpose()
+    {
         Ok(work) => work,
         Err(error) => return then(Err(kit::error(error))),
     };
@@ -269,7 +168,7 @@ fn run_impl(
         {
             return Err("pdf: document changed".into());
         }
-        alias = authority.receipt.as_ref().is_some_and(|receipt| {
+        alias = receipt.as_ref().is_some_and(|receipt| {
             slot.recovery_seed
                 .as_ref()
                 .and_then(super::recovery_open::PendingSeed::pending_target)
@@ -286,13 +185,14 @@ fn run_impl(
         return then(Err(kit::error(error)));
     }
     if alias {
-        let RenameOrigin::Renderer(origin) = &authority.origin else {
+        let SharedRenameAuthority::Recovery {
+            receipt,
+            receiver: origin,
+        } = &authority.0.authority
+        else {
             return then(Err(kit::error(
                 "PDF recovery rename requires its captured receiver",
             )));
-        };
-        let Some(receipt) = authority.receipt.as_ref() else {
-            return then(Err(kit::error("PDF recovery receipt is unavailable")));
         };
         let Some(old_revision) = destination.pdf_revision().cloned() else {
             return then(Err(kit::error("PDF recovery revision is unavailable")));
@@ -305,7 +205,7 @@ fn run_impl(
         ));
         let successor = handoff.borrow().successor().clone();
         let explicit: Vec<_> = std::iter::once(origin)
-            .chain(authority.participants.iter())
+            .chain(authority.0.participants.iter())
             .cloned()
             .collect();
         let snapshot = match receipt.target().authority_snapshot() {
@@ -328,12 +228,12 @@ fn run_impl(
                 recovery = editor.rec.borrow_mut().prepare_renamed(view, &old, &new);
                 Ok(())
             };
-        if let Err(error) = authority.effects.with_recovery_pdf_revision_transition(
+        if let Err(error) = authority.0.effects.with_recovery_pdf_revision_transition(
             receipt,
             origin,
-            &authority.participants,
-            &authority.cancel,
-            &authority.pending,
+            &authority.0.participants,
+            &authority.0.cancel,
+            &authority.0.pending,
             &old_revision,
             &successor,
             &mut renewal,
@@ -342,7 +242,7 @@ fn run_impl(
         ) {
             return then(Err(kit::error(error)));
         }
-        drop(transition);
+        let receipt_clone = receipt.clone();
         for (index, owner) in explicit.iter().enumerate() {
             if owner
                 .pdf_revision()
@@ -352,9 +252,12 @@ fn run_impl(
                     return then(Err(kit::error("PDF recovery successor was not admitted")));
                 };
                 if index == 0 {
-                    authority.origin = RenameOrigin::Renderer(owner);
+                    authority.0.authority = SharedRenameAuthority::Recovery {
+                        receipt: receipt_clone.clone(),
+                        receiver: owner,
+                    };
                 } else {
-                    authority.participants[index - 1] = owner;
+                    authority.0.participants[index - 1] = owner;
                 }
             }
         }
@@ -404,11 +307,11 @@ fn run_impl(
                 return then(Err(kit::error(error)));
             }
             if !alias {
-                if let RenameOrigin::Native(snapshot, expected) = &authority.origin {
+                if let SharedRenameAuthority::Native(snapshot, expected) = &authority.0.authority {
                     if snapshot.selection().path() != expected {
-                        return then(Err(kit::error("PDF native save destination changed")));
+                        return then(Err(kit::error(PDF_PATH_CHANGED)));
                     }
-                    let destination = &authority.participants[0];
+                    let destination = &authority.0.participants[0];
                     let Some(document) = destination.pdf_document().cloned() else {
                         return then(Err(kit::error("PDF document unavailable")));
                     };
@@ -418,7 +321,7 @@ fn run_impl(
                     let successor = shell_contract::ipc::PdfDocumentLease::new();
                     let mut prepared = match snapshot.prepare_with_request_aliases(
                         vec![(previous.clone(), successor.clone())],
-                        &authority.participants,
+                        &authority.0.participants,
                     ) {
                         Ok(prepared) => prepared,
                         Err(error) => return then(Err(kit::error(error))),
@@ -432,12 +335,12 @@ fn run_impl(
                             done(Ok(Some(receipt)));
                         }
                     };
-                    let additional: Vec<_> = authority.additional.iter().collect();
-                    let result = authority.effects.with_native_save_revision_transition(
+                    let additional: Vec<_> = authority.0.additional.iter().collect();
+                    let result = authority.0.effects.with_native_save_revision_transition(
                         &mut prepared,
-                        &authority.participants,
-                        &authority.cancel,
-                        &authority.pending,
+                        &authority.0.participants,
+                        &authority.0.cancel,
+                        &authority.0.pending,
                         &additional,
                         &mut before_notify,
                         &mut |admitted, prepared| {

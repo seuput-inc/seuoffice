@@ -8,21 +8,14 @@ use shell_contract::{
     Surface,
     hosts::{OwnedEffectsHost, SavedSessionReceipt},
     ipc::Responder,
-    runtime::{CancelToken, Workers},
+    runtime::CancelToken,
 };
+use shell_ipc_common::testkit::DeferredWorkers as Deferred;
 use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, Mutex},
 };
-
-#[derive(Default)]
-struct Deferred(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-impl Workers for Deferred {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        self.0.lock().unwrap().push(job);
-    }
-}
 
 #[test]
 fn adopted_pdf_publishes_only_after_actor_ack_and_never_after_cancellation() {

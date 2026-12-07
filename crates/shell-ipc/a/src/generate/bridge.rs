@@ -27,7 +27,7 @@ use main_core::shell::mcp::pptx_outline::{
 use main_core::shell::renderer_disposal::Failure;
 use main_core::shell::title_bar_overlay::TitleBarOverlay;
 use serde_json::Value;
-use shell_contract::hosts::{FileDialog, FileFilter};
+use shell_contract::hosts::FileDialog;
 use shell_contract::{ViewId, WindowId as ShellWindowId};
 
 use super::host::{GenerateAuthority, GenerateShell};
@@ -125,36 +125,9 @@ pub(super) fn real_stat(path: &str) -> Result<FileStat, Failure> {
 
 /// the dialog options the module built, as the shared host takes them
 pub(super) fn file_dialog(options: &Value) -> FileDialog {
-    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-    let list = |value: Option<&Value>| -> Vec<String> {
-        value
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    FileDialog {
-        title: text(options.get("title")),
-        default_path: text(options.get("defaultPath")).map(PathBuf::from),
-        button_label: text(options.get("buttonLabel")),
-        filters: options
-            .get("filters")
-            .and_then(Value::as_array)
-            .map(|filters| {
-                filters
-                    .iter()
-                    .map(|f| FileFilter {
-                        name: text(f.get("name")).unwrap_or_default(),
-                        extensions: list(f.get("extensions")),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        properties: list(options.get("properties")),
+    match jscompat::json_value_from_serde(options) {
+        JsonValue::Object(obj) => shell_ipc_common::adapters::file_dialog(&obj),
+        _ => FileDialog::default(),
     }
 }
 
@@ -327,6 +300,23 @@ impl NoticeHost for NoticeReads<'_> {
     }
 }
 
+macro_rules! forward_window {
+    (@ref $($method:ident -> $ret:ty),* $(,)?) => {
+        $(
+            fn $method(&self, window: WindowId) -> Result<$ret, Failure> {
+                self.shell().$method(self.authority, shell_window(window)).map_err(Failure)
+            }
+        )*
+    };
+    (@mut $($method:ident),* $(,)?) => {
+        $(
+            fn $method(&mut self, window: WindowId) -> Result<(), Failure> {
+                self.shell().$method(self.authority, shell_window(window)).map_err(Failure)
+            }
+        )*
+    };
+}
+
 impl GenerateWindowHost for Bridge<'_> {
     fn parent_window(&mut self) -> Result<Option<WindowId>, Failure> {
         self.check()?;
@@ -387,47 +377,21 @@ impl GenerateWindowHost for Bridge<'_> {
             .map_err(Failure)
     }
 
-    fn window_is_destroyed(&self, window: WindowId) -> Result<bool, Failure> {
-        self.shell()
-            .window_is_destroyed(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
+    forward_window!(@ref
+        window_is_destroyed -> bool,
+        window_is_minimized -> bool,
+    );
 
-    fn window_is_minimized(&self, window: WindowId) -> Result<bool, Failure> {
-        self.shell()
-            .window_is_minimized(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
-    fn window_restore(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .window_restore(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
-    fn window_show(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .window_show(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
-    fn window_focus(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .window_focus(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
-    fn window_close(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .window_close(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
-    fn window_remove_menu(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .window_remove_menu(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
+    forward_window!(@mut
+        window_restore,
+        window_show,
+        window_focus,
+        window_close,
+        window_remove_menu,
+        watch_theme,
+        unwatch_theme,
+        window_load_generate_page,
+    );
 
     fn window_web_contents_id(&self, window: WindowId) -> Result<f64, Failure> {
         self.view_of(window)?
@@ -463,27 +427,9 @@ impl GenerateWindowHost for Bridge<'_> {
             .map_err(Failure)
     }
 
-    fn watch_theme(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .watch_theme(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
-    fn unwatch_theme(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .unwatch_theme(self.authority, shell_window(window))
-            .map_err(Failure)
-    }
-
     fn window_load_url(&mut self, window: WindowId, url: &str) -> Result<(), Failure> {
         self.shell()
             .window_load_url(self.authority, shell_window(window), url)
-            .map_err(Failure)
-    }
-
-    fn window_load_generate_page(&mut self, window: WindowId) -> Result<(), Failure> {
-        self.shell()
-            .window_load_generate_page(self.authority, shell_window(window))
             .map_err(Failure)
     }
 

@@ -1,21 +1,105 @@
 use std::cell::RefMut;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use shell_contract::editors::{PreparedSavedDocument, SavedDocumentLoadOutcome, Then};
-use shell_contract::ipc::{
-    CallContext, NativeBrowserOwner, NativeBrowserTransition, NativeSavedDocument,
-    NativeSavedTarget, Responder,
+use main_core::docs::byte_handoff::{MediaPermit, MediaViewLease};
+use main_core::docs::doc_format::{DocFormat, doc_format_of_path, is_odt_package};
+use main_core::node_fs::NodeError;
+use main_core::packages::electron_utils::atomic_write::write_json_atomic_authorized;
+use main_core::packages::electron_utils::recovery_labels::recovery_prompt_labels;
+use main_core::packages::electron_utils::recovery_store::{
+    RecoveryCopyInfo, RecoveryCopyState, RecoveryDeleteReason, RecoveryPinnedRead,
+    RecoveryPinnedSnapshot, SavedRecoveryOpenResult,
 };
-use shell_contract::runtime::CancelSubscription;
+use shell_contract::editors::{
+    PreparedSavedDocument, SavedActorRegistration, SavedDocumentLoadOutcome, Then,
+};
+use shell_contract::hosts::{MessageBox, MessageBoxAnswer, OwnedEffectsHost};
+use shell_contract::ipc::{
+    CallContext, NativeBrowserOwner, NativeBrowserTransition, NativeRequestOwner,
+    NativeSavedDocument, NativeSavedTarget, Responder,
+};
+use shell_contract::runtime::{CancelSubscription, CancelToken};
 use shell_contract::{IpcError, IpcValue, Surface, ViewId};
 
 use super::Docs;
+use super::passwords::{OpenKind, docx_open_kind};
 use crate::kit;
+use crate::owned_authority::{lock_unpoisoned, node_error, owned_effects};
+
+const NO_EFFECTS: &str = "Native saved document effects are unavailable";
+
+fn saved_effects(docs: &Docs) -> Result<OwnedEffectsHost, String> {
+    owned_effects(&docs.services, NO_EFFECTS)
+}
+
+fn target_path_str(target: &NativeSavedTarget) -> Result<&str, String> {
+    target
+        .path()
+        .path()
+        .to_str()
+        .ok_or_else(|| "The saved document path is not valid Unicode".into())
+}
+
+fn slot_for_mut<'a>(
+    loads: &'a mut HashMap<ViewId, SavedLoad>,
+    target: &NativeSavedTarget,
+) -> Option<&'a mut SavedLoad> {
+    loads
+        .get_mut(&target.view())
+        .filter(|slot| slot.target.same_target(target))
+}
+
+fn subscribe_fail(
+    docs: &Rc<Docs>,
+    target: &NativeSavedTarget,
+    staged: Option<Arc<Mutex<Option<MediaPermit>>>>,
+    control: CancelToken,
+    reason: &'static str,
+) -> CancelSubscription {
+    let weak = Rc::downgrade(docs);
+    let captured = target.clone();
+    let notify = kit::back_on_core(&docs.services, move |()| {
+        if let Some(docs) = weak.upgrade() {
+            fail(&docs, &captured, reason);
+        }
+    });
+    control.on_cancel(move || {
+        if let Some(permit) = staged
+            .as_ref()
+            .and_then(|s| lock_unpoisoned(s).as_ref().cloned())
+        {
+            permit.revoke();
+        }
+        notify(());
+    })
+}
+
+fn admit_same_origin(
+    effects: &OwnedEffectsHost,
+    document: &NativeSavedDocument,
+    actual: &NativeRequestOwner,
+    request_cancel: &CancelToken,
+    action: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let target = document.target();
+    let extra: Vec<_> = target.additional().iter().collect();
+    effects.with_native_saved_document_same_origin(
+        document,
+        actual,
+        request_cancel,
+        &[],
+        target.cancel(),
+        target.pending(),
+        &extra,
+        &mut |_| action(),
+    )
+}
 
 pub(super) struct DecodedSaved {
-    pub format: main_core::docs::doc_format::DocFormat,
-    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub format: DocFormat,
+    pub bytes: Arc<Vec<u8>>,
     pub hash: String,
     pub password: Option<String>,
     pub encrypted: bool,
@@ -25,17 +109,11 @@ pub(super) fn decode_saved(
     document: &NativeSavedDocument,
     engine: &dyn super::hosts::DocsEngine,
     shell: &dyn super::hosts::DocsShell,
-    permit: main_core::docs::byte_handoff::MediaPermit,
-    cancel: shell_contract::runtime::CancelToken,
+    permit: MediaPermit,
+    cancel: CancelToken,
 ) -> Result<DecodedSaved, String> {
-    use super::passwords::{OpenKind, docx_open_kind};
-    use main_core::docs::doc_format::{DocFormat, doc_format_of_path};
     let target = document.target();
-    let path = target
-        .path()
-        .path()
-        .to_str()
-        .ok_or("The saved document path is not valid Unicode")?;
+    let path = target_path_str(target)?;
     let format = doc_format_of_path(path).ok_or("The saved document format is unavailable")?;
     let input = target.input();
     let bytes = input.bytes();
@@ -50,10 +128,8 @@ pub(super) fn decode_saved(
     } else {
         OpenKind::Plain
     };
-    if kind == OpenKind::Damaged {
-        return Err("The saved document is damaged".into());
-    }
     let (bytes, hash, password, encrypted) = match kind {
+        OpenKind::Damaged => return Err("The saved document is damaged".into()),
         OpenKind::Encrypted => {
             let hash = super::sha256_hex(bytes);
             let title = target
@@ -75,14 +151,13 @@ pub(super) fn decode_saved(
             }
         }
         OpenKind::Plain => (bytes.to_vec(), super::sha256_hex(bytes), None, false),
-        OpenKind::Damaged => return Err("The saved document is damaged".into()),
     };
     if cancel.is_cancelled() {
         return Err("The saved document operation was cancelled".into());
     }
     Ok(DecodedSaved {
         format,
-        bytes: std::sync::Arc::new(bytes),
+        bytes: Arc::new(bytes),
         hash,
         password,
         encrypted,
@@ -93,10 +168,7 @@ pub(super) struct SavedContent {
     pub bytes: Vec<u8>,
     pub recovered: bool,
     pub recovery_failed: bool,
-    pub recovery: Option<(
-        std::sync::Arc<main_core::packages::electron_utils::recovery_store::RecoveryPinnedSnapshot>,
-        Box<main_core::packages::electron_utils::recovery_store::RecoveryCopyInfo>,
-    )>,
+    pub recovery: Option<(Arc<RecoveryPinnedSnapshot>, Box<RecoveryCopyInfo>)>,
 }
 
 /// Runs on a worker after the saved-document admission. The recovery snapshot
@@ -105,14 +177,11 @@ pub(super) struct SavedContent {
 pub(super) fn prepare_content(
     document: &NativeSavedDocument,
     decoded: &DecodedSaved,
-    recovery: main_core::packages::electron_utils::recovery_store::SavedRecoveryOpenResult,
+    recovery: SavedRecoveryOpenResult,
     engine: &dyn super::hosts::DocsEngine,
-    permit: main_core::docs::byte_handoff::MediaPermit,
-    cancel: shell_contract::runtime::CancelToken,
+    permit: MediaPermit,
+    cancel: CancelToken,
 ) -> Result<SavedContent, String> {
-    use super::passwords::{OpenKind, docx_open_kind};
-    use main_core::docs::doc_format::{DocFormat, is_odt_package};
-    use main_core::packages::electron_utils::recovery_store::SavedRecoveryOpenResult;
     if cancel.is_cancelled() {
         return Err("The saved document operation was cancelled".into());
     }
@@ -144,12 +213,7 @@ pub(super) fn prepare_content(
         bytes = decoded.bytes.as_ref().clone();
     }
     if recovered && decoded.format == DocFormat::Docx {
-        let path = document
-            .target()
-            .path()
-            .path()
-            .to_str()
-            .ok_or("The saved document path is not valid Unicode")?;
+        let path = target_path_str(document.target())?;
         if decoded.encrypted {
             engine.adopt_lazy_decrypted(
                 &bytes,
@@ -178,7 +242,9 @@ pub(super) fn prepare_content(
         recovery,
     })
 }
+
 type PreparedSavedLoad = Result<(DecodedSaved, SavedContent, String, Option<(f64, f64)>), String>;
+
 pub(super) struct SavedLoad {
     pub(super) target: NativeSavedTarget,
     pub(super) document: Option<NativeSavedDocument>,
@@ -188,16 +254,14 @@ pub(super) struct SavedLoad {
     pub(super) started: bool,
     pub(super) applying: bool,
     pub(super) recovered: bool,
-    pub(super) recovery: Option<
-        std::sync::Arc<main_core::packages::electron_utils::recovery_store::RecoveryPinnedSnapshot>,
-    >,
-    pub(super) staged:
-        std::sync::Arc<std::sync::Mutex<Option<main_core::docs::byte_handoff::MediaPermit>>>,
+    pub(super) recovery: Option<Arc<RecoveryPinnedSnapshot>>,
+    pub(super) staged: Arc<Mutex<Option<MediaPermit>>>,
     pub(super) failure: Option<String>,
     pub(super) owner_loss: Option<CancelSubscription>,
-    pub(super) callbacks: HashMap<u64, std::sync::Arc<dyn SavedWake>>,
+    pub(super) callbacks: HashMap<u64, Arc<dyn SavedWake>>,
     pub(super) _losses: Vec<CancelSubscription>,
 }
+
 impl Drop for SavedLoad {
     fn drop(&mut self) {
         for callback in self.callbacks.values() {
@@ -210,36 +274,23 @@ pub(super) trait SavedWake: Send + Sync {
     fn wake(&self);
     fn cancel(&self);
 }
+
 struct SavedCallback<T> {
-    value: std::sync::Mutex<Option<T>>,
-    replay: std::sync::Mutex<Option<kit::CoreReplay>>,
+    value: Mutex<Option<T>>,
+    replay: Mutex<Option<kit::CoreReplay>>,
 }
+
 impl<T: Send> SavedWake for SavedCallback<T> {
     fn wake(&self) {
-        if self
-            .value
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_none()
-        {
+        if lock_unpoisoned(&self.value).is_none() {
             return;
         }
-        if let Some(replay) = self
-            .replay
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-        {
+        if let Some(replay) = lock_unpoisoned(&self.replay).clone() {
             replay.post(Box::new(|_| {}));
         }
     }
     fn cancel(&self) {
-        if let Some(replay) = self
-            .replay
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-        {
+        if let Some(replay) = lock_unpoisoned(&self.replay).as_ref() {
             replay.cancel();
         }
     }
@@ -251,28 +302,21 @@ pub(super) fn worker_callback<T: Send + 'static>(
     then: impl FnOnce(T) + 'static,
 ) -> Result<Box<dyn FnOnce(T) + Send>, String> {
     let id = kit::unique();
-    let callback = std::sync::Arc::new(SavedCallback {
-        value: std::sync::Mutex::new(None),
-        replay: std::sync::Mutex::new(None),
+    let callback = Arc::new(SavedCallback {
+        value: Mutex::new(None),
+        replay: Mutex::new(None),
     });
     let captured = callback.clone();
     let weak = Rc::downgrade(docs);
     let target_copy = target.clone();
     let replay = kit::replay_on_core(&docs.services, move || {
-        let value = captured
-            .value
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        let value = lock_unpoisoned(&captured.value).take();
         let Some(docs) = weak.upgrade() else {
             return;
         };
         let active = {
             let mut loads = docs.saved_loads.borrow_mut();
-            match loads
-                .get_mut(&target_copy.view())
-                .filter(|slot| slot.target.same_target(&target_copy))
-            {
+            match slot_for_mut(&mut loads, &target_copy) {
                 Some(slot) => {
                     slot.callbacks.remove(&id);
                     slot.failure.is_none()
@@ -284,16 +328,10 @@ pub(super) fn worker_callback<T: Send + 'static>(
             then(value);
         }
     });
-    *callback
-        .replay
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(replay);
+    *lock_unpoisoned(&callback.replay) = Some(replay);
     let inserted = {
         let mut loads = docs.saved_loads.borrow_mut();
-        match loads
-            .get_mut(&target.view())
-            .filter(|slot| slot.target.same_target(target) && slot.failure.is_none())
-        {
+        match slot_for_mut(&mut loads, target).filter(|slot| slot.failure.is_none()) {
             Some(slot) => {
                 slot.callbacks.insert(id, callback.clone());
                 true
@@ -306,10 +344,7 @@ pub(super) fn worker_callback<T: Send + 'static>(
         return Err("The saved document barrier was released".into());
     }
     Ok(Box::new(move |value| {
-        *callback
-            .value
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(value);
+        *lock_unpoisoned(&callback.value) = Some(value);
         callback.wake();
     }))
 }
@@ -331,8 +366,9 @@ struct Prepared {
     docs: Rc<Docs>,
     slot: Option<SavedLoad>,
     registration: Option<super::prepared_registration::DocsPreparedRegistration>,
-    receipt: Rc<dyn shell_contract::editors::SavedActorRegistration>,
+    receipt: Rc<dyn SavedActorRegistration>,
 }
+
 impl Drop for Prepared {
     fn drop(&mut self) {
         if self.slot.is_some() {
@@ -342,6 +378,7 @@ impl Drop for Prepared {
         }
     }
 }
+
 impl PreparedSavedDocument for Prepared {
     fn with_validated(
         &mut self,
@@ -365,12 +402,9 @@ impl PreparedSavedDocument for Prepared {
                 "A saved document is already pending for this view",
             ));
         }
-        let registration = match self.registration.as_mut() {
-            Some(registration) => registration,
-            None => {
-                self.slot = Some(slot);
-                return Err(kit::error("The saved document registration was released"));
-            }
+        let Some(registration) = self.registration.as_mut() else {
+            self.slot = Some(slot);
+            return Err(kit::error("The saved document registration was released"));
         };
         if let Err(error) = registration.with_saved_validated(transition, next) {
             self.slot = Some(slot);
@@ -384,7 +418,7 @@ impl PreparedSavedDocument for Prepared {
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Rc<dyn shell_contract::editors::SavedActorRegistration> {
+    fn finish(self: Box<Self>) -> Rc<dyn SavedActorRegistration> {
         self.receipt.clone()
     }
 }
@@ -397,11 +431,7 @@ pub(super) fn prepare(
     if target.surface() != Surface::Docs {
         return Err(kit::error("The saved target is not a Word document"));
     }
-    target
-        .path()
-        .path()
-        .to_str()
-        .ok_or_else(|| kit::error("The saved document path is not valid Unicode"))?;
+    target_path_str(&target).map_err(kit::error)?;
     let receipt = registration.saved_receipt().map_err(kit::error)?;
     let mut controls = vec![
         target.cancel().clone(),
@@ -417,35 +447,19 @@ pub(super) fn prepare(
                 .ok_or_else(|| kit::error("A saved document owner is unavailable"))?,
         );
     }
-    let staged: std::sync::Arc<
-        std::sync::Mutex<Option<main_core::docs::byte_handoff::MediaPermit>>,
-    > = Default::default();
-    let mut losses = Vec::with_capacity(controls.len() + 2);
-    for control in controls {
-        let weak = Rc::downgrade(docs);
-        let captured = target.clone();
-        let revoke = staged.clone();
-        let notify = kit::back_on_core(&docs.services, move |()| {
-            if let Some(docs) = weak.upgrade() {
-                fail(
-                    &docs,
-                    &captured,
-                    "The saved document operation was released",
-                );
-            }
-        });
-        losses.push(control.on_cancel(move || {
-            let permit = revoke
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_ref()
-                .cloned();
-            if let Some(permit) = permit {
-                permit.revoke();
-            }
-            notify(());
-        }));
-    }
+    let staged: Arc<Mutex<Option<MediaPermit>>> = Default::default();
+    let losses = controls
+        .into_iter()
+        .map(|control| {
+            subscribe_fail(
+                docs,
+                &target,
+                Some(staged.clone()),
+                control,
+                "The saved document operation was released",
+            )
+        })
+        .collect();
     let slot = SavedLoad {
         target,
         document: None,
@@ -481,6 +495,7 @@ pub(super) fn prepare(
 }
 
 pub(super) struct SavedLoadDisposal(SavedLoad);
+
 impl SavedLoadDisposal {
     pub(super) fn fail(mut self, reason: &str) {
         if let Some((_, waiter)) = self.0.waiter.take() {
@@ -491,15 +506,18 @@ impl SavedLoadDisposal {
         }
     }
 }
+
 pub(super) struct PreparedSavedDisposal<'a> {
     loads: RefMut<'a, HashMap<ViewId, SavedLoad>>,
     view: ViewId,
 }
+
 impl PreparedSavedDisposal<'_> {
     pub(super) fn commit(mut self) -> Option<SavedLoadDisposal> {
         self.loads.remove(&self.view).map(SavedLoadDisposal)
     }
 }
+
 pub(super) fn prepare_disposal<'a>(
     docs: &'a Docs,
     view: ViewId,
@@ -517,67 +535,43 @@ pub(super) fn prepare_disposal<'a>(
     }
     Ok(PreparedSavedDisposal { loads, view })
 }
+
 pub(super) fn queue_document(
     docs: &Rc<Docs>,
     document: NativeSavedDocument,
     done: Then<SavedDocumentLoadOutcome>,
 ) -> Result<bool, IpcError> {
     let target = document.target().clone();
-    let effects = match docs
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-    {
-        Some(effects) => effects,
-        None => {
-            let error = kit::error("Native saved document effects are unavailable");
-            done(Err(error.clone()));
-            return Err(error);
-        }
+    let fail_now = |done: Then<SavedDocumentLoadOutcome>, msg: &str| {
+        let error = kit::error(msg);
+        done(Err(error.clone()));
+        Err(error)
     };
-    let loss = match document.owner().loss_token() {
-        Some(loss) => loss,
-        None => {
-            let error = kit::error("The saved document owner lifetime is unavailable");
-            done(Err(error.clone()));
-            return Err(error);
-        }
+    let Ok(effects) = saved_effects(docs) else {
+        return fail_now(done, NO_EFFECTS);
     };
-    let staged = match docs
+    let Some(loss) = document.owner().loss_token() else {
+        return fail_now(done, "The saved document owner lifetime is unavailable");
+    };
+    let Some(staged) = docs
         .saved_loads
         .borrow()
         .get(&target.view())
         .filter(|slot| slot.target.same_target(&target))
-    {
-        Some(slot) => slot.staged.clone(),
-        None => {
-            let error = kit::error("The saved document barrier was released");
-            done(Err(error.clone()));
-            return Err(error);
-        }
+        .map(|slot| slot.staged.clone())
+    else {
+        return fail_now(done, "The saved document barrier was released");
     };
-    let weak = Rc::downgrade(docs);
-    let captured = target.clone();
-    let notify = kit::back_on_core(&docs.services, move |()| {
-        if let Some(docs) = weak.upgrade() {
-            fail(&docs, &captured, "The saved document owner was released");
-        }
-    });
-    let mut loss = Some(loss.on_cancel(move || {
-        let permit = staged
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .cloned();
-        if let Some(permit) = permit {
-            permit.revoke();
-        }
-        notify(());
-    }));
+    let mut loss = Some(subscribe_fail(
+        docs,
+        &target,
+        Some(staged),
+        loss,
+        "The saved document owner was released",
+    ));
     let mut done = Some(done);
     let mut ready = false;
-    let extra = target.additional().iter().collect::<Vec<_>>();
+    let extra: Vec<_> = target.additional().iter().collect();
     let admitted = effects.with_native_saved_document_input(
         &document,
         &[],
@@ -586,9 +580,7 @@ pub(super) fn queue_document(
         &extra,
         &mut |_| {
             let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get_mut(&target.view())
-                .filter(|slot| slot.target.same_target(&target))
+            let slot = slot_for_mut(&mut loads, &target)
                 .ok_or("The saved document barrier was released")?;
             if slot.failure.is_some() || slot.document.is_some() || slot.done.is_some() {
                 return Err("The saved document barrier cannot register another load".into());
@@ -620,14 +612,13 @@ pub(super) fn queue_consumer(
     cx: &CallContext,
     responder: Responder,
 ) -> Result<bool, Responder> {
-    let (target, staged) = match docs
+    let Some((target, staged)) = docs
         .saved_loads
         .borrow()
         .get(&cx.sender.view)
         .map(|slot| (slot.target.clone(), slot.staged.clone()))
-    {
-        Some(value) => value,
-        None => return Err(responder),
+    else {
+        return Err(responder);
     };
     if cx.sender.surface != Surface::Docs
         || !cx
@@ -641,41 +632,20 @@ pub(super) fn queue_consumer(
         )));
         return Ok(false);
     }
-    let effects = match docs
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-    {
-        Some(effects) => effects,
-        None => {
-            responder.reply(Err(kit::error(
-                "Native saved document effects are unavailable",
-            )));
-            return Ok(false);
-        }
+    let Ok(effects) = saved_effects(docs) else {
+        responder.reply(Err(kit::error(NO_EFFECTS)));
+        return Ok(false);
     };
-    let weak = Rc::downgrade(docs);
-    let captured = target.clone();
-    let notify = kit::back_on_core(&docs.services, move |()| {
-        if let Some(docs) = weak.upgrade() {
-            fail(&docs, &captured, "The saved document request was released");
-        }
-    });
-    let mut loss = Some(cx.cancel.on_cancel(move || {
-        let permit = staged
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .cloned();
-        if let Some(permit) = permit {
-            permit.revoke();
-        }
-        notify(());
-    }));
+    let mut loss = Some(subscribe_fail(
+        docs,
+        &target,
+        Some(staged),
+        cx.cancel.clone(),
+        "The saved document request was released",
+    ));
     let mut reply = Some(responder);
     let mut ready = false;
-    let mut extra = target.additional().iter().collect::<Vec<_>>();
+    let mut extra: Vec<_> = target.additional().iter().collect();
     extra.push(&cx.cancel);
     let admitted = effects.with_native_saved_target_seed(
         &target,
@@ -685,9 +655,7 @@ pub(super) fn queue_consumer(
         &extra,
         &mut |_| {
             let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get_mut(&target.view())
-                .filter(|slot| slot.target.same_target(&target))
+            let slot = slot_for_mut(&mut loads, &target)
                 .ok_or("The saved document barrier was released")?;
             if slot.failure.is_some() || slot.waiter.is_some() || slot.applying {
                 return Err("The saved document request cannot be consumed".into());
@@ -715,76 +683,54 @@ pub(super) fn queue_consumer(
 
 struct Loading {
     document: NativeSavedDocument,
-    actual: shell_contract::ipc::NativeRequestOwner,
-    original: shell_contract::ipc::NativeRequestOwner,
-    request_cancel: shell_contract::runtime::CancelToken,
-    lease: main_core::docs::byte_handoff::MediaViewLease,
-    old: main_core::docs::byte_handoff::MediaPermit,
-    permit: main_core::docs::byte_handoff::MediaPermit,
+    actual: NativeRequestOwner,
+    original: NativeRequestOwner,
+    request_cancel: CancelToken,
+    lease: MediaViewLease,
+    old: MediaPermit,
+    permit: MediaPermit,
 }
 
 impl Loading {
     fn admit(&self, docs: &Docs) -> Result<(), String> {
-        let target = self.document.target();
-        let effects = docs
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .ok_or("Native saved document effects are unavailable")?;
-        let extra = target.additional().iter().collect::<Vec<_>>();
-        effects.with_native_saved_document_same_origin(
+        let effects = saved_effects(docs)?;
+        admit_same_origin(
+            &effects,
             &self.document,
             &self.actual,
             &self.request_cancel,
-            &[],
-            target.cancel(),
-            target.pending(),
-            &extra,
-            &mut |_| Ok(()),
+            &mut || Ok(()),
         )
     }
+
     fn abort(&self, docs: &Docs, error: &str) {
         docs.abort_media_document(self.document.target().view(), &self.permit);
         fail(docs, self.document.target(), error);
     }
 }
 
-/// Worker results retain their exact target and can be redelivered after a
-/// discarded core post. No saved path is reopened for decoding.
-fn decode_on_worker(
+/// Spawn a worker step that delivers its `Result<T, String>` back through
+/// `worker_callback`, re-checking `loading.admit` before running `then`.
+fn spawn_admitted_worker<T: Send + 'static>(
     docs: &Rc<Docs>,
     loading: Loading,
-    then: impl FnOnce(Loading, DecodedSaved) + 'static,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    then: impl FnOnce(&Rc<Docs>, Loading, T) + 'static,
 ) -> Result<(), String> {
-    let document = loading.document.clone();
-    let engine = docs.engine.clone();
-    let shell = docs.shell.clone();
-    let permit = loading.permit.clone();
-    let cancel = loading.request_cancel.clone();
-    let target = document.target().clone();
-    let completed = docs.clone();
-    let deliver = worker_callback(
-        docs,
-        &target,
-        move |result: Result<DecodedSaved, String>| {
-            let decoded = match result {
-                Ok(decoded) => decoded,
-                Err(error) => return loading.abort(&completed, &error),
-            };
-            if let Err(error) = loading.admit(&completed) {
-                return loading.abort(&completed, &error);
-            }
-            then(loading, decoded);
-        },
-    )?;
+    let target = loading.document.target().clone();
+    let continued = docs.clone();
+    let deliver = worker_callback(docs, &target, move |result: Result<T, String>| {
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return loading.abort(&continued, &error),
+        };
+        if let Err(error) = loading.admit(&continued) {
+            return loading.abort(&continued, &error);
+        }
+        then(&continued, loading, value);
+    })?;
     docs.services.workers.spawn(Box::new(move || {
-        deliver(decode_saved(
-            &document,
-            engine.as_ref(),
-            shell.as_ref(),
-            permit,
-            cancel,
-        ));
+        deliver(work());
     }));
     Ok(())
 }
@@ -807,7 +753,7 @@ fn stage_load(docs: &Rc<Docs>, view: ViewId) -> Result<Loading, String> {
             .ok_or("The saved document request is unavailable")?;
         (document, cx)
     };
-    let actual = shell_contract::ipc::NativeRequestOwner {
+    let actual = NativeRequestOwner {
         view,
         context: cx
             .native
@@ -817,34 +763,18 @@ fn stage_load(docs: &Rc<Docs>, view: ViewId) -> Result<Loading, String> {
     let original = docs
         .checked_document_owner(view, actual.clone())
         .map_err(|error| error.message)?;
-    let effects = docs
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .ok_or("Native saved document effects are unavailable")?;
+    let effects = saved_effects(docs)?;
     let target = document.target();
-    let extra = target.additional().iter().collect::<Vec<_>>();
-    effects.with_native_saved_document_same_origin(
-        &document,
-        &actual,
-        &cx.cancel,
-        &[],
-        target.cancel(),
-        target.pending(),
-        &extra,
-        &mut |_| {
-            let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get_mut(&view)
-                .filter(|slot| slot.target.same_target(target))
-                .ok_or("The saved document barrier was released")?;
-            if slot.started || slot.failure.is_some() || slot.waiter.is_none() {
-                return Err("The saved document load already started".into());
-            }
-            slot.started = true;
-            Ok(())
-        },
-    )?;
+    admit_same_origin(&effects, &document, &actual, &cx.cancel, &mut || {
+        let mut loads = docs.saved_loads.borrow_mut();
+        let slot =
+            slot_for_mut(&mut loads, target).ok_or("The saved document barrier was released")?;
+        if slot.started || slot.failure.is_some() || slot.waiter.is_none() {
+            return Err("The saved document load already started".into());
+        }
+        slot.started = true;
+        Ok(())
+    })?;
     let lease = docs
         .media_views
         .borrow()
@@ -862,6 +792,7 @@ fn stage_load(docs: &Rc<Docs>, view: ViewId) -> Result<Loading, String> {
         prior: prior.clone(),
         candidate: candidate.clone(),
     };
+    let extra: Vec<_> = target.additional().iter().collect();
     if let Err(error) = effects.stage_saved_docs_media(
         &document,
         &actual,
@@ -877,27 +808,17 @@ fn stage_load(docs: &Rc<Docs>, view: ViewId) -> Result<Loading, String> {
         return Err(error);
     }
     let permit = candidate.permit().clone();
-    let stored = effects.with_native_saved_document_same_origin(
-        &document,
-        &actual,
-        &cx.cancel,
-        &[],
-        target.cancel(),
-        target.pending(),
-        &extra,
-        &mut |_| {
-            let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get_mut(&view)
-                .filter(|slot| slot.target.same_target(target) && slot.failure.is_none())
-                .ok_or("The saved document barrier was released")?;
-            *slot
-                .staged
-                .lock()
-                .map_err(|_| "The saved document stage is unavailable")? = Some(permit.clone());
-            Ok(())
-        },
-    );
+    let stored = admit_same_origin(&effects, &document, &actual, &cx.cancel, &mut || {
+        let mut loads = docs.saved_loads.borrow_mut();
+        let slot = slot_for_mut(&mut loads, target)
+            .filter(|slot| slot.failure.is_none())
+            .ok_or("The saved document barrier was released")?;
+        *slot
+            .staged
+            .lock()
+            .map_err(|_| "The saved document stage is unavailable")? = Some(permit.clone());
+        Ok(())
+    });
     if let Err(error) = stored {
         lease.abort_document(&permit);
         permit.revoke();
@@ -913,7 +834,7 @@ fn stage_load(docs: &Rc<Docs>, view: ViewId) -> Result<Loading, String> {
         request_cancel: cx.cancel,
         lease,
         old,
-        permit: candidate.permit().clone(),
+        permit,
     })
 }
 
@@ -929,25 +850,16 @@ fn publish_content(
 ) -> Result<(), String> {
     let target = loading.document.target().clone();
     let view = target.view();
-    let path = target
-        .path()
-        .path()
-        .to_str()
-        .ok_or("The saved document path is not valid Unicode")?
-        .to_owned();
-    let effects = docs
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .ok_or("Native saved document effects are unavailable")?;
-    let extra = target.additional().iter().collect::<Vec<_>>();
+    let path = target_path_str(&target)?.to_owned();
+    let effects = saved_effects(docs)?;
+    let extra: Vec<_> = target.additional().iter().collect();
     let transition = super::media_transition::DocsMediaTransitionAdapter {
         lease: loading.lease.clone(),
         old: loading.old.clone(),
         successor: loading.permit.clone(),
     };
     let candidate = super::disposal::candidate(docs, view)?;
-    let mut retain = |owner: &shell_contract::ipc::NativeRequestOwner,
+    let mut retain = |owner: &NativeRequestOwner,
                       commit: &mut dyn FnMut() -> Result<(), String>| {
         super::disposal::retain_successor(
             candidate.as_ref(),
@@ -958,33 +870,30 @@ fn publish_content(
             commit,
         )
     };
-    let mut before_notify =
-        |document: &NativeSavedDocument, _actual: &shell_contract::ipc::NativeRequestOwner| {
-            let loss = document
-                .owner()
-                .loss_token()
-                .ok_or("The successor document owner lifetime is unavailable")?;
-            let weak = Rc::downgrade(docs);
-            let captured = target.clone();
-            let notify = kit::back_on_core(&docs.services, move |()| {
-                if let Some(docs) = weak.upgrade() {
-                    fail(&docs, &captured, "The saved document owner was released");
-                }
-            });
-            let subscription = loss.on_cancel(move || notify(()));
-            let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get_mut(&view)
-                .filter(|slot| slot.target.same_target(&target) && slot.failure.is_none())
-                .ok_or("The saved document barrier was released")?;
-            slot.document = Some(document.clone());
-            slot.owner_loss = Some(subscription);
-            slot.staged
-                .lock()
-                .map_err(|_| "The saved document stage is unavailable")?
-                .take();
-            Ok(())
-        };
+    let mut before_notify = |document: &NativeSavedDocument, _actual: &NativeRequestOwner| {
+        let loss = document
+            .owner()
+            .loss_token()
+            .ok_or("The successor document owner lifetime is unavailable")?;
+        let subscription = subscribe_fail(
+            docs,
+            &target,
+            None,
+            loss,
+            "The saved document owner was released",
+        );
+        let mut loads = docs.saved_loads.borrow_mut();
+        let slot = slot_for_mut(&mut loads, &target)
+            .filter(|slot| slot.failure.is_none())
+            .ok_or("The saved document barrier was released")?;
+        slot.document = Some(document.clone());
+        slot.owner_loss = Some(subscription);
+        slot.staged
+            .lock()
+            .map_err(|_| "The saved document stage is unavailable")?
+            .take();
+        Ok(())
+    };
     let (successor, actual) = effects.transition_saved_docs_media(
         &loading.document,
         &loading.actual,
@@ -1026,19 +935,15 @@ fn publish_content(
         .done();
     let mut waiter = None;
     let mut recovery = content.recovery.map(|(snapshot, _)| snapshot);
-    effects.with_native_saved_document_same_origin(
+    admit_same_origin(
+        &effects,
         &successor,
         &actual,
         &loading.request_cancel,
-        &[],
-        target.cancel(),
-        target.pending(),
-        &extra,
-        &mut |_| {
+        &mut || {
             let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get_mut(&view)
-                .filter(|slot| slot.target.same_target(&target) && slot.failure.is_none())
+            let slot = slot_for_mut(&mut loads, &target)
+                .filter(|slot| slot.failure.is_none())
                 .ok_or("The saved document barrier was released")?;
             if !slot.started || slot.applying || slot.waiter.is_none() {
                 return Err("The saved document result cannot be published".into());
@@ -1086,7 +991,7 @@ pub(super) fn settle(
     if cx.sender.surface != Surface::Docs {
         return Err("The saved document receipt belongs to another surface".into());
     }
-    let actual = shell_contract::ipc::NativeRequestOwner {
+    let actual = NativeRequestOwner {
         view,
         context: cx
             .native
@@ -1094,37 +999,23 @@ pub(super) fn settle(
             .ok_or("The saved document receipt has no native owner")?,
     };
     let target = document.target();
-    let effects = docs
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .ok_or("Native saved document effects are unavailable")?;
-    let extra = target.additional().iter().collect::<Vec<_>>();
+    let effects = saved_effects(docs)?;
     let mut completed = None;
-    effects.with_native_saved_document_same_origin(
-        &document,
-        &actual,
-        &cx.cancel,
-        &[],
-        target.cancel(),
-        target.pending(),
-        &extra,
-        &mut |_| {
-            let mut loads = docs.saved_loads.borrow_mut();
-            let slot = loads
-                .get(&view)
-                .ok_or("The saved document barrier was released")?;
-            if !slot.target.same_target(target)
-                || slot.token != token
-                || !slot.applying
-                || slot.failure.is_some()
-            {
-                return Err("The saved document receipt was replaced".into());
-            }
-            completed = loads.remove(&view);
-            Ok(())
-        },
-    )?;
+    admit_same_origin(&effects, &document, &actual, &cx.cancel, &mut || {
+        let mut loads = docs.saved_loads.borrow_mut();
+        let slot = loads
+            .get(&view)
+            .ok_or("The saved document barrier was released")?;
+        if !slot.target.same_target(target)
+            || slot.token != token
+            || !slot.applying
+            || slot.failure.is_some()
+        {
+            return Err("The saved document receipt was replaced".into());
+        }
+        completed = loads.remove(&view);
+        Ok(())
+    })?;
     let mut slot = completed.ok_or("The saved document receipt was not committed")?;
     if let Some(done) = slot.done.take() {
         done(
@@ -1145,10 +1036,7 @@ pub(super) fn settle(
 fn fail(docs: &Docs, target: &NativeSavedTarget, reason: &str) {
     let (waiter, done, callbacks, staged) = {
         let mut loads = docs.saved_loads.borrow_mut();
-        let Some(slot) = loads
-            .get_mut(&target.view())
-            .filter(|slot| slot.target.same_target(target))
-        else {
+        let Some(slot) = slot_for_mut(&mut loads, target) else {
             return;
         };
         if slot.failure.is_some() {
@@ -1159,10 +1047,7 @@ fn fail(docs: &Docs, target: &NativeSavedTarget, reason: &str) {
             slot.waiter.take(),
             slot.done.take(),
             std::mem::take(&mut slot.callbacks),
-            slot.staged
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take(),
+            lock_unpoisoned(&slot.staged).take(),
         )
     };
     for callback in callbacks.values() {
@@ -1182,34 +1067,35 @@ fn fail(docs: &Docs, target: &NativeSavedTarget, reason: &str) {
 /// Runs the load once the retained document and the renderer's request are
 /// both in: stage the media successor, decode off the core, then publish.
 pub(super) fn start(docs: &Rc<Docs>, view: ViewId) {
-    let target = match docs
+    let Some(target) = docs
         .saved_loads
         .borrow()
         .get(&view)
         .map(|slot| slot.target.clone())
-    {
-        Some(target) => target,
-        None => return,
+    else {
+        return;
     };
     let loading = match stage_load(docs, view) {
         Ok(loading) => loading,
         Err(error) => return fail(docs, &target, &error),
     };
-    let continued = docs.clone();
-    if let Err(error) = decode_on_worker(docs, loading, move |loading, decoded| {
-        resolve_recovery(&continued, loading, decoded)
-    }) {
+    let document = loading.document.clone();
+    let engine = docs.engine.clone();
+    let shell = docs.shell.clone();
+    let permit = loading.permit.clone();
+    let cancel = loading.request_cancel.clone();
+    if let Err(error) = spawn_admitted_worker(
+        docs,
+        loading,
+        move || decode_saved(&document, engine.as_ref(), shell.as_ref(), permit, cancel),
+        resolve_recovery,
+    ) {
         fail(docs, &target, &error);
     }
 }
 
-pub(super) type Admit = std::sync::Arc<
-    dyn Fn(&mut dyn FnMut()) -> Result<(), main_core::node_fs::NodeError> + Send + Sync,
->;
-type CopySnapshot = (
-    std::sync::Arc<main_core::packages::electron_utils::recovery_store::RecoveryPinnedSnapshot>,
-    Box<main_core::packages::electron_utils::recovery_store::RecoveryCopyInfo>,
-);
+pub(super) type Admit = Arc<dyn Fn(&mut dyn FnMut()) -> Result<(), NodeError> + Send + Sync>;
+type CopySnapshot = (Arc<RecoveryPinnedSnapshot>, Box<RecoveryCopyInfo>);
 
 /// What the recovery store holds for the saved path, read without mutation.
 enum RecoveryPlan {
@@ -1221,43 +1107,20 @@ enum RecoveryPlan {
 /// Worker-side file effects of this load run under the saved document's own
 /// admission, never a free-standing write.
 fn saved_admit(docs: &Docs, loading: &Loading) -> Result<Admit, String> {
-    let effects = docs
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-        .ok_or("Native saved document effects are unavailable")?;
+    let effects = saved_effects(docs)?;
     let document = loading.document.clone();
     let actual = loading.actual.clone();
     let cancel = loading.request_cancel.clone();
-    Ok(std::sync::Arc::new(move |effect| {
-        let target = document.target();
-        let extra = target.additional().iter().collect::<Vec<_>>();
-        effects
-            .with_native_saved_document_same_origin(
-                &document,
-                &actual,
-                &cancel,
-                &[],
-                target.cancel(),
-                target.pending(),
-                &extra,
-                &mut |_| {
-                    effect();
-                    Ok(())
-                },
-            )
-            .map_err(|message| main_core::node_fs::NodeError {
-                code: None,
-                message,
-            })
+    Ok(Arc::new(move |effect| {
+        admit_same_origin(&effects, &document, &actual, &cancel, &mut || {
+            effect();
+            Ok(())
+        })
+        .map_err(node_error)
     }))
 }
 
 fn plan_recovery(root: &str, path: &str) -> RecoveryPlan {
-    use main_core::packages::electron_utils::recovery_store::{
-        RecoveryCopyState, RecoveryPinnedRead,
-    };
     let identity = super::recovery::file_identity(path);
     let Some(snapshot) = RecoveryPinnedRead::open_saved(root, &identity)
         .ok()
@@ -1270,7 +1133,7 @@ fn plan_recovery(root: &str, path: &str) -> RecoveryPlan {
         return RecoveryPlan::Original;
     };
     let chosen = copy.state == RecoveryCopyState::RestoreChosen;
-    let held = (std::sync::Arc::new(snapshot), Box::new(copy));
+    let held = (Arc::new(snapshot), Box::new(copy));
     if chosen {
         RecoveryPlan::Restore(held)
     } else {
@@ -1282,8 +1145,8 @@ fn plan_recovery(root: &str, path: &str) -> RecoveryPlan {
 /// into this document, `Later` when it could not be used (`restoreFailed`),
 /// so it waits for the next open instead of judging every quit abnormal.
 pub(super) fn write_copy_state(
-    snapshot: &main_core::packages::electron_utils::recovery_store::RecoveryPinnedSnapshot,
-    state: main_core::packages::electron_utils::recovery_store::RecoveryCopyState,
+    snapshot: &RecoveryPinnedSnapshot,
+    state: RecoveryCopyState,
     admit: &Admit,
 ) -> Result<(), String> {
     let Some(plan) = snapshot.prepare_copy_state(state) else {
@@ -1291,16 +1154,9 @@ pub(super) fn write_copy_state(
     };
     let mut denied = None;
     plan.write_via(&mut |path, value| {
-        let result =
-            main_core::packages::electron_utils::atomic_write::write_json_atomic_authorized(
-                path,
-                value,
-                &mut |effect| {
-                    admit(effect).inspect_err(|error| {
-                        denied = Some(error.message.clone());
-                    })
-                },
-            );
+        let result = write_json_atomic_authorized(path, value, &mut |effect| {
+            admit(effect).inspect_err(|error| denied = Some(error.message.clone()))
+        });
         if denied.is_some() {
             result.map(|()| true)
         } else {
@@ -1314,10 +1170,10 @@ pub(super) fn write_copy_state(
 /// `docsRecovery.resolveOpen` for a committed output: a recovery copy of the
 /// path is offered before the content loads, as the TypeScript open did.
 fn resolve_recovery(docs: &Rc<Docs>, loading: Loading, decoded: DecodedSaved) {
-    use main_core::packages::electron_utils::recovery_store::SavedRecoveryOpenResult;
     let target = loading.document.target().clone();
-    let Some(path) = target.path().path().to_str().map(str::to_owned) else {
-        return loading.abort(docs, "The saved document path is not valid Unicode");
+    let path = match target_path_str(&target) {
+        Ok(path) => path.to_owned(),
+        Err(error) => return loading.abort(docs, &error),
     };
     if docs.shell.is_headless() {
         return prepare_on_worker(docs, loading, decoded, SavedRecoveryOpenResult::Original);
@@ -1327,53 +1183,20 @@ fn resolve_recovery(docs: &Rc<Docs>, loading: Loading, decoded: DecodedSaved) {
         Err(error) => return loading.abort(docs, &error),
     };
     let root = docs.user_data(&[]);
-    let continued = docs.clone();
     let worker_admit = admit.clone();
     let shared = docs.recovery_shared.clone();
     let shell = docs.shell.clone();
-    let store_root = root.clone();
     let worker_path = path.clone();
-    let deliver = match worker_callback(
+    if let Err(error) = spawn_admitted_worker(
         docs,
-        &target,
-        move |result: Result<RecoveryPlan, String>| {
-            let plan = match result {
-                Ok(plan) => plan,
-                Err(error) => return loading.abort(&continued, &error),
-            };
-            if let Err(error) = loading.admit(&continued) {
-                return loading.abort(&continued, &error);
-            }
-            match plan {
-                RecoveryPlan::Original => prepare_on_worker(
-                    &continued,
-                    loading,
-                    decoded,
-                    SavedRecoveryOpenResult::Original,
-                ),
-                RecoveryPlan::Restore((snapshot, copy)) => prepare_on_worker(
-                    &continued,
-                    loading,
-                    decoded,
-                    SavedRecoveryOpenResult::Restore { snapshot, copy },
-                ),
-                RecoveryPlan::Ask(held) => {
-                    ask_recovery(&continued, loading, decoded, path, held, admit)
-                }
-            }
-        },
-    ) {
-        Ok(deliver) => deliver,
-        Err(error) => return fail(docs, &target, &error),
-    };
-    docs.services.workers.spawn(Box::new(move || {
-        deliver((|| {
+        loading,
+        move || {
             let identity = super::recovery::file_identity(&worker_path);
             let mut cleared = Ok(());
             // the file is being opened: what it shows from now on was not
             // thrown away by an earlier "Don't Save"
             worker_admit(&mut || {
-                cleared = super::recovery::with_store(&shared, &store_root, &shell, |store| {
+                cleared = super::recovery::with_store(&shared, &root, &shell, |store| {
                     store
                         .clear_discarded(&identity)
                         .map_err(|error| error.message)
@@ -1383,15 +1206,25 @@ fn resolve_recovery(docs: &Rc<Docs>, loading: Loading, decoded: DecodedSaved) {
             cleared?;
             let plan = plan_recovery(&root, &worker_path);
             if let RecoveryPlan::Restore((snapshot, _)) = &plan {
-                write_copy_state(
-                    snapshot,
-                    main_core::packages::electron_utils::recovery_store::RecoveryCopyState::Undecided,
-                    &worker_admit,
-                )?;
+                write_copy_state(snapshot, RecoveryCopyState::Undecided, &worker_admit)?;
             }
             Ok(plan)
-        })());
-    }));
+        },
+        move |docs, loading, plan| match plan {
+            RecoveryPlan::Original => {
+                prepare_on_worker(docs, loading, decoded, SavedRecoveryOpenResult::Original)
+            }
+            RecoveryPlan::Restore((snapshot, copy)) => prepare_on_worker(
+                docs,
+                loading,
+                decoded,
+                SavedRecoveryOpenResult::Restore { snapshot, copy },
+            ),
+            RecoveryPlan::Ask(held) => ask_recovery(docs, loading, decoded, path, held, admit),
+        },
+    ) {
+        fail(docs, &target, &error);
+    }
 }
 
 /// The named per-file prompt: Esc or close restores, and a file newer than
@@ -1404,18 +1237,14 @@ fn ask_recovery(
     held: CopySnapshot,
     admit: Admit,
 ) {
-    use main_core::packages::electron_utils::recovery_store::SavedRecoveryOpenResult;
     let target = loading.document.target().clone();
-    let labels = main_core::packages::electron_utils::recovery_labels::recovery_prompt_labels(
-        docs.lang().as_str(),
-        &super::hosts::basename(&path),
-    );
+    let labels = recovery_prompt_labels(docs.lang().as_str(), &super::hosts::basename(&path));
     let detail = if held.1.file_changed_after_copy {
         format!("{}\n\n{}", labels.detail, labels.file_changed)
     } else {
         labels.detail
     };
-    let options = shell_contract::hosts::MessageBox {
+    let options = MessageBox {
         kind: Some("question".into()),
         message: labels.message,
         detail: Some(detail),
@@ -1431,7 +1260,7 @@ fn ask_recovery(
     let continued = docs.clone();
     let answered = kit::back_on_core(
         &docs.services,
-        move |answer: Result<shell_contract::hosts::MessageBoxAnswer, String>| {
+        move |answer: Result<MessageBoxAnswer, String>| {
             let answer = match answer {
                 Ok(answer) => answer,
                 Err(error) => return loading.abort(&continued, &error),
@@ -1444,17 +1273,29 @@ fn ask_recovery(
             let shared = continued.recovery_shared.clone();
             let root = continued.user_data(&[]);
             let shell = continued.shell.clone();
-            let after = continued.clone();
             let (restored, copy) = held;
-            let marked = restored.clone();
-            let deliver =
-                match worker_callback(&continued, &target, move |result: Result<(), String>| {
-                    if let Err(error) = result {
-                        return loading.abort(&after, &error);
+            let snapshot = restored.clone();
+            let identity = super::recovery::file_identity(&path);
+            if let Err(error) = spawn_admitted_worker(
+                &continued,
+                loading,
+                move || {
+                    if discard {
+                        super::recovery::with_store(&shared, &root, &shell, |store| {
+                            store
+                                .delete_copy_authorized(
+                                    &identity,
+                                    RecoveryDeleteReason::Discarded,
+                                    &mut |effect| admit(effect),
+                                )
+                                .map_err(|error| error.message)
+                                .map(|_| ())
+                        })
+                    } else {
+                        write_copy_state(&snapshot, RecoveryCopyState::Undecided, &admit)
                     }
-                    if let Err(error) = loading.admit(&after) {
-                        return loading.abort(&after, &error);
-                    }
+                },
+                move |docs, loading, ()| {
                     let recovery = if discard {
                         SavedRecoveryOpenResult::Original
                     } else {
@@ -1463,33 +1304,11 @@ fn ask_recovery(
                             copy,
                         }
                     };
-                    prepare_on_worker(&after, loading, decoded, recovery)
-                }) {
-                    Ok(deliver) => deliver,
-                    Err(error) => return fail(&continued, &target, &error),
-                };
-            let identity = super::recovery::file_identity(&path);
-            let snapshot = marked;
-            continued.services.workers.spawn(Box::new(move || {
-                deliver(if discard {
-                    super::recovery::with_store(&shared, &root, &shell, |store| {
-                        store
-                            .delete_copy_authorized(
-                                &identity,
-                                main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason::Discarded,
-                                &mut |effect| admit(effect),
-                            )
-                            .map_err(|error| error.message)?;
-                        Ok::<(), String>(())
-                    })
-                } else {
-                    write_copy_state(
-                        &snapshot,
-                        main_core::packages::electron_utils::recovery_store::RecoveryCopyState::Undecided,
-                        &admit,
-                    )
-                });
-            }));
+                    prepare_on_worker(docs, loading, decoded, recovery);
+                },
+            ) {
+                fail(&continued, &target, &error);
+            }
         },
     );
     docs.dialogs.message_owned(
@@ -1509,36 +1328,21 @@ fn prepare_on_worker(
     docs: &Rc<Docs>,
     loading: Loading,
     decoded: DecodedSaved,
-    recovery: main_core::packages::electron_utils::recovery_store::SavedRecoveryOpenResult,
+    recovery: SavedRecoveryOpenResult,
 ) {
     let document = loading.document.clone();
     let target = document.target().clone();
     let engine = docs.engine.clone();
     let permit = loading.permit.clone();
     let cancel = loading.request_cancel.clone();
-    let continued = docs.clone();
     let admit = match saved_admit(docs, &loading) {
         Ok(admit) => admit,
         Err(error) => return loading.abort(docs, &error),
     };
-    let deliver = match worker_callback(docs, &target, move |result: PreparedSavedLoad| {
-        let (decoded, content, data_url, disk) = match result {
-            Ok(prepared) => prepared,
-            Err(error) => return loading.abort(&continued, &error),
-        };
-        if let Err(error) = loading.admit(&continued) {
-            return loading.abort(&continued, &error);
-        }
-        let target = loading.document.target().clone();
-        if let Err(error) = publish_content(&continued, loading, decoded, content, data_url, disk) {
-            fail(&continued, &target, &error);
-        }
-    }) {
-        Ok(deliver) => deliver,
-        Err(error) => return fail(docs, &target, &error),
-    };
-    docs.services.workers.spawn(Box::new(move || {
-        deliver((|| {
+    if let Err(error) = spawn_admitted_worker(
+        docs,
+        loading,
+        move || -> PreparedSavedLoad {
             let content = prepare_content(
                 &document,
                 &decoded,
@@ -1550,11 +1354,7 @@ fn prepare_on_worker(
             if content.recovery_failed
                 && let Some((snapshot, _)) = &content.recovery
             {
-                write_copy_state(
-                    snapshot,
-                    main_core::packages::electron_utils::recovery_store::RecoveryCopyState::Later,
-                    &admit,
-                )?;
+                write_copy_state(snapshot, RecoveryCopyState::Later, &admit)?;
             }
             let data_url = engine.hand_off_bytes(content.bytes.clone(), permit)?;
             let disk = document
@@ -1564,6 +1364,14 @@ fn prepare_on_worker(
                 .to_str()
                 .and_then(|path| super::stat(path).ok());
             Ok((decoded, content, data_url, disk))
-        })());
-    }));
+        },
+        move |docs, loading, (decoded, content, data_url, disk)| {
+            let target = loading.document.target().clone();
+            if let Err(error) = publish_content(docs, loading, decoded, content, data_url, disk) {
+                fail(docs, &target, &error);
+            }
+        },
+    ) {
+        fail(docs, &target, &error);
+    }
 }

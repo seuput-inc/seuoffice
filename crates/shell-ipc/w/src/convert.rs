@@ -7,10 +7,7 @@ use shell_contract::error::IpcError;
 
 /// A Node file error as the handler rethrew it: `Error: <message>`
 pub fn node_error(e: NodeError) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: e.message,
-    }
+    shell_ipc_common::value::thrown(e.message)
 }
 
 /// `obj[key]` of a value the renderer sent, `undefined` when absent

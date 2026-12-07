@@ -18,11 +18,21 @@
 //!   "familyInfo": [], "metrics": {}, "aliases": {}, "editFonts": [] }
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use main_core::packages::electron_utils::print_window::{ExecOutcome, PrintReport};
 use main_core::packages::electron_utils::printer_options::CommandOutcome;
 use serde_json::{Value, json};
+use shell_contract::hosts::{
+    GeneratedObserveFailure, GeneratedPathObserver, GeneratedPathOutcome, GeneratedPathPending,
+    GeneratedPathWake, GeneratedStartFailure, GeneratedTerminalAck, GeneratedTerminalDelivery,
+    OwnedEffectsHost, PdfReloadAccepted, PreparedGeneratedPath,
+};
+use shell_contract::ipc::{
+    NativeExistingDocumentBinding, NativeInvocationDocument, NativeRequestOwner, NativeSavedInput,
+    SavedPublication,
+};
+use shell_contract::runtime::CancelToken;
 use shell_contract::{Hosts, ViewId};
 
 use crate::hosts::{
@@ -34,61 +44,64 @@ use crate::state::{MState, MStateRef};
 /// The case's host log, shared with the other batches' fakes
 pub type ProbeLog = Arc<Mutex<Vec<Value>>>;
 
+type GeneratedResult = Result<GeneratedPathOutcome, String>;
+
+#[derive(Default)]
 struct SyntheticGeneratedState {
-    observer: Option<shell_contract::hosts::GeneratedPathObserver>,
-    wake: Option<shell_contract::hosts::GeneratedPathWake>,
-    restored: Option<Result<shell_contract::hosts::GeneratedPathOutcome, String>>,
+    observer: Option<GeneratedPathObserver>,
+    wake: Option<GeneratedPathWake>,
+    restored: Option<GeneratedResult>,
     observed: bool,
     acknowledged: bool,
     cancelling: bool,
 }
+
 struct SyntheticGeneratedTask {
-    this: std::sync::Weak<SyntheticGeneratedTask>,
+    this: Weak<SyntheticGeneratedTask>,
     state: Mutex<SyntheticGeneratedState>,
 }
+
 impl SyntheticGeneratedTask {
     fn new() -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
-            state: Mutex::new(SyntheticGeneratedState {
-                observer: None,
-                wake: None,
-                restored: None,
-                observed: false,
-                acknowledged: false,
-                cancelling: false,
-            }),
+            state: Mutex::default(),
         })
     }
-    fn deliver(&self, result: Result<shell_contract::hosts::GeneratedPathOutcome, String>) {
+
+    fn lock(&self) -> MutexGuard<'_, SyntheticGeneratedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn deliver(&self, result: GeneratedResult) {
         let (observer, wake) = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.lock();
             (state.observer.take(), state.wake.clone())
         };
         if let (Some(observer), Some(task)) = (observer, self.this.upgrade()) {
-            observer(shell_contract::hosts::GeneratedTerminalDelivery::new(
-                result, task,
-            ));
+            observer(GeneratedTerminalDelivery::new(result, task));
         } else {
-            shell_contract::hosts::GeneratedTerminalAck::restore(self, result);
+            GeneratedTerminalAck::restore(self, result);
         }
         if let Some(wake) = wake {
             wake();
         }
     }
 }
-impl shell_contract::hosts::GeneratedTerminalAck for SyntheticGeneratedTask {
+
+impl GeneratedTerminalAck for SyntheticGeneratedTask {
     fn complete(&self) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock();
         if state.acknowledged {
             return Err("The synthetic generated output was already acknowledged".into());
         }
         state.acknowledged = true;
         Ok(())
     }
-    fn restore(&self, result: Result<shell_contract::hosts::GeneratedPathOutcome, String>) {
+
+    fn restore(&self, result: GeneratedResult) {
         let wake = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.lock();
             state.restored = Some(result);
             state.wake.clone()
         };
@@ -97,15 +110,16 @@ impl shell_contract::hosts::GeneratedTerminalAck for SyntheticGeneratedTask {
         }
     }
 }
-impl shell_contract::hosts::GeneratedPathPending for SyntheticGeneratedTask {
+
+impl GeneratedPathPending for SyntheticGeneratedTask {
     fn observe(
         &self,
-        observer: shell_contract::hosts::GeneratedPathObserver,
-        wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<(), shell_contract::hosts::GeneratedObserveFailure> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        observer: GeneratedPathObserver,
+        wake: GeneratedPathWake,
+    ) -> Result<(), GeneratedObserveFailure> {
+        let mut state = self.lock();
         if state.observed {
-            return Err(shell_contract::hosts::GeneratedObserveFailure {
+            return Err(GeneratedObserveFailure {
                 error: "The synthetic observer is already installed".into(),
                 observer,
                 wake,
@@ -116,47 +130,37 @@ impl shell_contract::hosts::GeneratedPathPending for SyntheticGeneratedTask {
         state.wake = Some(wake);
         Ok(())
     }
+
     fn wake_observer(&self) -> Result<(), String> {
         let wake = self
-            .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
             .wake
             .clone()
             .ok_or("The synthetic observer is unavailable")?;
         wake();
         Ok(())
     }
-    fn take_redelivery(
-        &self,
-    ) -> Result<Option<shell_contract::hosts::GeneratedTerminalDelivery>, String> {
-        let result = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .restored
-            .take();
+
+    fn take_redelivery(&self) -> Result<Option<GeneratedTerminalDelivery>, String> {
+        let result = self.lock().restored.take();
         let task = self
             .this
             .upgrade()
             .ok_or("The synthetic task is unavailable")?;
-        Ok(
-            result
-                .map(|result| shell_contract::hosts::GeneratedTerminalDelivery::new(result, task)),
-        )
+        Ok(result.map(|result| GeneratedTerminalDelivery::new(result, task)))
     }
+
     fn is_cancelling(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .cancelling
+        self.lock().cancelling
     }
+
     fn retry(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
         done(Err("No synthetic retry is pending".into()));
     }
+
     fn cancel_and_drain(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
         let (wake, acknowledged) = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.lock();
             state.cancelling = true;
             (state.wake.clone(), state.acknowledged)
         };
@@ -170,24 +174,20 @@ impl shell_contract::hosts::GeneratedPathPending for SyntheticGeneratedTask {
         });
     }
 }
+
 struct SyntheticGeneratedPrepared {
     task: Arc<SyntheticGeneratedTask>,
-    action:
-        Option<Box<dyn FnOnce() -> Result<shell_contract::hosts::GeneratedPathOutcome, String>>>,
+    action: Option<Box<dyn FnOnce() -> GeneratedResult>>,
 }
-impl shell_contract::hosts::PreparedGeneratedPath for SyntheticGeneratedPrepared {
-    fn task(&self) -> Arc<dyn shell_contract::hosts::GeneratedPathPending> {
+
+impl PreparedGeneratedPath for SyntheticGeneratedPrepared {
+    fn task(&self) -> Arc<dyn GeneratedPathPending> {
         self.task.clone()
     }
-    fn start(mut self: Box<Self>) -> Result<(), shell_contract::hosts::GeneratedStartFailure> {
-        let observed = self
-            .task
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .observed;
-        if !observed {
-            return Err(shell_contract::hosts::GeneratedStartFailure {
+
+    fn start(mut self: Box<Self>) -> Result<(), GeneratedStartFailure> {
+        if !self.task.lock().observed {
+            return Err(GeneratedStartFailure {
                 error: "The synthetic observer is not installed".into(),
                 prepared: self,
             });
@@ -198,6 +198,7 @@ impl shell_contract::hosts::PreparedGeneratedPath for SyntheticGeneratedPrepared
         Ok(())
     }
 }
+
 impl Drop for SyntheticGeneratedPrepared {
     fn drop(&mut self) {
         if self.action.take().is_some() {
@@ -317,16 +318,16 @@ impl MHost for Fake {
     }
     fn prepare_generated_output(
         &self,
-        output: shell_contract::ipc::SavedPublication,
-        _input: Option<shell_contract::ipc::NativeSavedInput>,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        _accepted: shell_contract::hosts::PdfReloadAccepted,
-        _wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
+        output: SavedPublication,
+        _input: Option<NativeSavedInput>,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        _accepted: PdfReloadAccepted,
+        _wake: GeneratedPathWake,
+    ) -> Result<Box<dyn PreparedGeneratedPath>, String> {
         let log = self.log.clone();
         let should_open = self.bool_or("openGenerated", false);
         let task = SyntheticGeneratedTask::new();
@@ -346,7 +347,7 @@ impl MHost for Fake {
                 },
             )?;
             match opened {
-                Some(false) => Ok(shell_contract::hosts::GeneratedPathOutcome::NotOpened),
+                Some(false) => Ok(GeneratedPathOutcome::NotOpened),
                 Some(true) => Err("No generated-path native receipt was scripted".into()),
                 None => Err("Synthetic generated path was not admitted".into()),
             }
@@ -443,10 +444,10 @@ impl MHost for Fake {
     fn print_window_owned(
         &self,
         spec: &PrintWindowSpec,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> Result<Box<dyn PrintSurface>, String> {
         let source = origin
             .context
@@ -458,10 +459,9 @@ impl MHost for Fake {
             .ok_or("missing fake print destination")?;
         source
             .with_active_pair(target, || {
-                shell_contract::runtime::CancelToken::with_active_all(
-                    [Some(cancel), Some(pending)],
-                    || self.print_window(spec),
-                )
+                CancelToken::with_active_all([Some(cancel), Some(pending)], || {
+                    self.print_window(spec)
+                })
             })
             .flatten()
             .ok_or_else(|| "print request expired".into())
@@ -470,10 +470,10 @@ impl MHost for Fake {
     fn print_window_native_invocation(
         &self,
         _spec: &PrintWindowSpec,
-        _document: &shell_contract::ipc::NativeInvocationDocument,
-        _sender: &shell_contract::ipc::NativeRequestOwner,
-        _cancel: &shell_contract::runtime::CancelToken,
-        _pending: &shell_contract::runtime::CancelToken,
+        _document: &NativeInvocationDocument,
+        _sender: &NativeRequestOwner,
+        _cancel: &CancelToken,
+        _pending: &CancelToken,
     ) -> Result<Box<dyn PrintSurface>, String> {
         Err("No native invocation print surface was scripted".into())
     }
@@ -481,11 +481,11 @@ impl MHost for Fake {
     fn print_window_existing_document(
         &self,
         spec: &PrintWindowSpec,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
+        binding: &NativeExistingDocumentBinding,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
     ) -> Result<Box<dyn PrintSurface>, String> {
         let mut surface = None;
         shell_contract::hosts::synthetic::with_existing_document_save_extra(
@@ -529,11 +529,11 @@ impl MHost for Fake {
 
 struct SyntheticOwnedSurface {
     surface: Box<dyn PrintSurface>,
-    binding: shell_contract::ipc::NativeExistingDocumentBinding,
-    participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    additional: Vec<shell_contract::runtime::CancelToken>,
+    binding: NativeExistingDocumentBinding,
+    participants: Vec<NativeRequestOwner>,
+    cancel: CancelToken,
+    pending: CancelToken,
+    additional: Vec<CancelToken>,
 }
 
 impl SyntheticOwnedSurface {

@@ -13,13 +13,11 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use jscompat::node_path::host::{basename, dirname, extname, join, resolve};
+use jscompat::node_path::host::{extname, join};
 use jscompat::{JsObject, JsonValue};
 use main_core::markdown::asset_lifecycle::{
-    copy_image_into_owned_assets, extract_markdown_image_sources,
-    pending_owned_assets_for_document, prepare_assets_for_save_as, reconcile_owned_assets,
-    resolve_safe_relative_image_path, resolve_source_pending_after_save_as,
-    rollback_prepared_save_as_assets, write_image_into_owned_assets,
+    copy_image_into_owned_assets, pending_owned_assets_for_document,
+    resolve_safe_relative_image_path, write_image_into_owned_assets,
 };
 use main_core::markdown::conversion_lifecycle::{
     SessionOptions, create_markdown_conversion_session, write_markdown_conversion,
@@ -36,7 +34,6 @@ use main_core::packages::electron_utils::marked_odt::{
 };
 use main_core::packages::electron_utils::print_html_pdf::{PdfJob, PdfStep, PrintWindow};
 use main_core::packages::electron_utils::print_window::{JsError, WindowStep};
-use main_core::packages::electron_utils::recovery_store::RecoveryIdentity;
 use main_core::packages::electron_utils::remote_image::{
     MAX_REMOTE_IMAGE_BYTES, fetch_remote_image, read_body_capped,
 };
@@ -242,11 +239,7 @@ struct Md {
     /// `conversionSessionPromise`: made once per run; a failure stays, as the rejected promise did
     conversion: RefCell<Option<Result<String, String>>>,
 }
-enum ResolvedTarget {
-    DefaultDirectory,
-    Picked(Option<String>),
-    Dialog(JsObject<JsonValue>),
-}
+use crate::html::text_doc::owned_write::{self, ResolvedSaveTarget, SaveDialogSpec};
 
 impl Md {
     fn lang(&self) -> String {
@@ -358,71 +351,8 @@ impl Md {
         offer_exports: bool,
         default_name: Option<&str>,
         owned: Option<&crate::html::text_doc::OwnedSave>,
-    ) -> Result<ResolvedTarget, shell_contract::IpcError> {
-        let docs = &self.e.docs;
-        let current = docs.save_path(view);
-        if !save_as && let Some(current) = &current {
-            return Ok(ResolvedTarget::Picked(Some(current.clone())));
-        }
-        // AI auto-naming: silent first save of an untitled document
-        if !save_as
-            && current.is_none()
-            && let Some(suggested) = suggested
-        {
-            let base = file_name_base(suggested);
-            if !base.is_empty() {
-                let dir = match owned {
-                    Some(owner) => match owner.default_directory() {
-                        Some(path) => path.to_owned(),
-                        None => return Ok(ResolvedTarget::DefaultDirectory),
-                    },
-                    None => docs.default_save_dir()?,
-                };
-                let mut target = join(&[&dir, &format!("{base}.md")]);
-                let mut n = 1;
-                while Path::new(&target).exists() {
-                    target = join(&[&dir, &format!("{base}-{n}.md")]);
-                    n += 1;
-                }
-                return Ok(ResolvedTarget::Picked(Some(target)));
-            }
-        }
+    ) -> Result<ResolvedSaveTarget, shell_contract::IpcError> {
         let lang = self.lang();
-        let recovered = if current.is_some() {
-            None
-        } else {
-            docs.recovery().save_as_default_path(view)
-        };
-        let folder = match (&current, &recovered) {
-            (Some(current), _) => dirname(current),
-            (None, Some(recovered)) => dirname(recovered),
-            (None, None) => match self.shell.new_document_dir(view) {
-                Some(dir) => dir.to_string_lossy().into_owned(),
-                None => match owned {
-                    Some(owner) => match owner.default_directory() {
-                        Some(path) => path.to_owned(),
-                        None => return Ok(ResolvedTarget::DefaultDirectory),
-                    },
-                    None => docs.default_save_dir()?,
-                },
-            },
-        };
-        let proposed = default_name.map(file_name_base).unwrap_or_default();
-        let default_path = if !proposed.is_empty() {
-            let ext = current.as_deref().map_or_else(|| ".md".to_owned(), extname);
-            join(&[&folder, &format!("{proposed}{ext}")])
-        } else if let Some(current) = &current {
-            join(&[&dirname(current), &basename(current, None)])
-        } else {
-            recovered.unwrap_or_else(|| join(&[&folder, &format!("{}.md", self.untitled())]))
-        };
-        // with the exports offered, the file type chosen in the dialog
-        // supplies the extension
-        let suggested_path = if offer_exports {
-            strip_markdown_ext(&default_path)
-        } else {
-            default_path
-        };
         let mut filters = vec![(
             tr(
                 &lang,
@@ -440,25 +370,23 @@ impl Md {
                 vec!["png"],
             ));
         }
-        let options = dialog_options(
-            Some(tr(&lang, "Save Markdown Document", "Markdown 문서 저장")),
-            Some(suggested_path),
-            &filters,
-            &[],
-        );
-        if owned.is_some() {
-            return Ok(ResolvedTarget::Dialog(options));
-        }
-        let picked = docs.save_dialog(view, options, None);
-        // a dialog that does not add the chosen type's extension leaves a
-        // bare name: the default type is Markdown
-        Ok(ResolvedTarget::Picked(picked.map(|p| {
-            if extname(&p).is_empty() {
-                format!("{p}.md")
-            } else {
-                p
-            }
-        })))
+        owned_write::resolve_save_target(
+            &self.e.docs,
+            || self.shell.new_document_dir(view),
+            view,
+            save_as,
+            suggested,
+            default_name,
+            owned,
+            SaveDialogSpec {
+                default_ext: ".md",
+                offer_exports,
+                append_ext_when_bare: true,
+                strip_ext: strip_markdown_ext,
+                dialog_title: tr(&lang, "Save Markdown Document", "Markdown 문서 저장"),
+                filters,
+            },
+        )
     }
 
     /// `markdown:save`
@@ -639,8 +567,8 @@ impl Md {
                 );
                 match resolved {
                     Err(error) => return done(failure(error.message)),
-                    Ok(ResolvedTarget::Picked(None)) => return done(canceled()),
-                    Ok(ResolvedTarget::DefaultDirectory) => {
+                    Ok(ResolvedSaveTarget::Picked(None)) => return done(canceled()),
+                    Ok(ResolvedSaveTarget::DefaultDirectory) => {
                         let owner = owned.clone().expect("owned default directory");
                         let me = Rc::clone(self);
                         let input = request.clone();
@@ -659,7 +587,7 @@ impl Md {
                             }
                         });
                     }
-                    Ok(ResolvedTarget::Dialog(options)) => {
+                    Ok(ResolvedSaveTarget::Dialog(options)) => {
                         let me = Rc::clone(self);
                         let input = request.clone();
                         let owner = owned.clone().expect("owned save dialog");
@@ -686,10 +614,10 @@ impl Md {
                             }
                         });
                     }
-                    Ok(ResolvedTarget::Picked(Some(p))) if p.is_empty() => {
+                    Ok(ResolvedSaveTarget::Picked(Some(p))) if p.is_empty() => {
                         return done(failure("markdown: no save target"));
                     }
-                    Ok(ResolvedTarget::Picked(Some(p))) => p,
+                    Ok(ResolvedSaveTarget::Picked(Some(p))) => p,
                 }
             }
         };
@@ -775,208 +703,78 @@ impl Md {
                 ]));
             }
         }
+        let placed_flag = resolved.as_ref().is_some_and(|(_, placed)| *placed) || placed.is_some();
         if let Some(owner) = owned.take() {
-            let input = crate::html::text_doc::owned_write::Input {
+            let input = owned_write::Input {
                 html: false,
                 view,
                 text: text.clone(),
                 image_sources,
-                current: path_at_request.clone(),
-                target: target.clone(),
-                placed: resolved.as_ref().is_some_and(|(_, placed)| *placed) || placed.is_some(),
+                current: path_at_request,
+                target,
+                placed: placed_flag,
                 save_as,
                 pending: pending_at_request,
             };
             let shell = self.shell.clone();
-            let changed = path_at_request.as_deref() != Some(target.as_str());
-            let finish = owner.clone();
-            let acknowledged = Rc::clone(docs);
-            return docs.write_owned(input, recovery_at_request, owner, move |result| {
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => return done(failure(error)),
-                };
-                if changed {
-                    let authority = finish.authority().clone();
-                    let selected = match finish.native_destination() {
-                        Ok(selected) => selected,
-                        Err(error) => return done(failure(error)),
-                    };
-                    let participants = finish.captured_participants();
-                    let additional = finish.callback_cancels();
-                    let cancel = finish.cancel();
-                    let pending = finish.pending();
-                    let effects = finish.effects().clone();
-                    let destination = finish.destination().clone();
-                    let callback: Box<
-                        dyn FnOnce(
-                            Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>,
+            return owned_write::commit_owned_save(
+                docs,
+                input,
+                recovery_at_request,
+                owner,
+                move |authority,
+                      selected,
+                      participants,
+                      additional,
+                      cancel,
+                      pending,
+                      effects,
+                      destination,
+                      path,
+                      callback| match authority {
+                    crate::html::text_doc::SaveAuthority::Renderer(origin) => shell
+                        .file_saved_owned(
+                            origin,
+                            destination,
+                            participants,
+                            cancel,
+                            pending,
+                            additional,
+                            effects,
+                            path,
+                            callback,
                         ),
-                    > = Box::new(move |saved| match saved {
-                        Err(error) => done(failure(error)),
-                        Ok(saved) => acknowledged.finish_saved_owned(
-                            view,
-                            saved,
-                            &finish,
-                            move |published| match published {
-                                Err(error) => done(failure(error)),
-                                Ok(path) => {
-                                    let mut result = result;
-                                    if let IpcValue::Object(entries) = &mut result
-                                        && let Some((_, value)) =
-                                            entries.iter_mut().find(|(key, _)| key == "path")
-                                    {
-                                        *value = path.to_string_lossy().into_owned().into_ipc();
-                                    }
-                                    done(result)
-                                }
-                            },
+                    crate::html::text_doc::SaveAuthority::Native(_) => match selected {
+                        Some(selected) => shell.file_saved_native(
+                            selected,
+                            participants,
+                            cancel,
+                            pending,
+                            additional,
+                            effects,
+                            callback,
                         ),
-                    });
-                    return match authority {
-                        crate::html::text_doc::SaveAuthority::Renderer(origin) => shell
-                            .file_saved_owned(
-                                origin,
-                                destination,
-                                participants,
-                                cancel,
-                                pending,
-                                additional,
-                                effects,
-                                target.into(),
-                                callback,
-                            ),
-                        crate::html::text_doc::SaveAuthority::Native(_) => match selected {
-                            Some(selected) => shell.file_saved_native(
-                                selected,
-                                participants,
-                                cancel,
-                                pending,
-                                additional,
-                                effects,
-                                callback,
-                            ),
-                            None => {
-                                callback(Err("native save destination was not selected".into()))
-                            }
-                        },
-                    };
-                }
-                done(result)
-            });
+                        None => callback(Err("native save destination was not selected".into())),
+                    },
+                },
+                done,
+            );
         }
-        let result = self.write_save(
+        let result = owned_write::write_save_plain(
+            false,
+            docs,
             view,
             text,
             image_sources,
             &path_at_request,
             &target,
-            resolved.as_ref().is_some_and(|(_, placed)| *placed) || placed.is_some(),
+            placed_flag,
             save_as,
             &pending_at_request,
             recovery_at_request.as_ref(),
+            |path| self.shell.file_saved(view, path),
         );
         done(result)
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the TypeScript's locals of one handler"
-    )]
-    fn write_save(
-        &self,
-        view: ViewId,
-        text: &str,
-        mut image_sources: Vec<String>,
-        current: &Option<String>,
-        target: &str,
-        placed: bool,
-        save_as: bool,
-        pending_at_request: &[String],
-        recovery_before: Option<&RecoveryIdentity>,
-    ) -> IpcValue {
-        let docs = &self.e.docs;
-        let references = match extract_markdown_image_sources(text) {
-            Ok(r) => r,
-            Err(e) => return failure(e.message),
-        };
-        for source in references {
-            if !image_sources.contains(&source) {
-                image_sources.push(source);
-            }
-        }
-        let prepared = match current {
-            Some(current) if resolve(&[&dirname(current)]) != resolve(&[&dirname(target)]) => {
-                match prepare_assets_for_save_as(current, target, text, &image_sources) {
-                    Ok(p) => Some(p),
-                    Err(e) => return failure(e.message),
-                }
-            }
-            _ => None,
-        };
-        let text_to_write = prepared.as_ref().map_or(text, |p| p.text.as_str());
-        let saved_sources = prepared
-            .as_ref()
-            .map_or_else(|| image_sources.clone(), |p| p.image_sources.clone());
-        // a note placed in the project was written by the project's write guard
-        if !placed && let Err(error) = atomic_write_file(target, text_to_write.as_bytes()) {
-            if let Some(plan) = &prepared {
-                let _ = rollback_prepared_save_as_assets(plan);
-            }
-            return failure(error.message);
-        }
-        docs.saved_to(view, current.as_deref(), target, recovery_before);
-        let pending_names: Vec<String> = match (&prepared, current) {
-            (Some(p), _) => p.created.iter().map(|r| r.name.clone()).collect(),
-            (None, Some(current)) if resolve(&[current]) == resolve(&[target]) => {
-                pending_at_request.to_vec()
-            }
-            _ => Vec::new(),
-        };
-        let reconciled = reconcile_owned_assets(target, &saved_sources, Some(&pending_names));
-        if !reconciled.errors.is_empty() {
-            eprintln!(
-                "[markdown] asset reconciliation incomplete: {:?}",
-                reconciled.errors
-            );
-        }
-        if save_as
-            && let Some(current) = current
-            && resolve(&[current]) != resolve(&[target])
-        {
-            let resolved = resolve_source_pending_after_save_as(current, pending_at_request);
-            if !resolved.errors.is_empty() {
-                eprintln!(
-                    "[markdown] source asset reconciliation incomplete: {:?}",
-                    resolved.errors
-                );
-            }
-        }
-        if current.as_deref() != Some(target) {
-            self.shell.file_saved(view, Path::new(target));
-        }
-        match prepared.filter(|p| !p.rewrites.is_empty()) {
-            Some(p) => obj([
-                ("ok", true.into_ipc()),
-                ("path", target.into_ipc()),
-                (
-                    "imageRewrites",
-                    IpcValue::Array(
-                        p.rewrites
-                            .iter()
-                            .map(|r| {
-                                obj([
-                                    ("from", r.from.as_str().into_ipc()),
-                                    ("to", r.to.as_str().into_ipc()),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                ("writtenText", p.text.into_ipc()),
-            ]),
-            None => saved_at(target),
-        }
     }
 
     /// `markdownConversionSession()`
@@ -1154,12 +952,8 @@ pub(super) fn entries(
             }
         });
     }
-    let mut out = Vec::new();
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:save",
-        move |cx, args, responder| {
+    Ok(shell_ipc_common::ipc_routes!(md, {
+        later "markdown:save" => |m, cx, args, responder| {
             let view = cx.sender.view;
             let owned = match m.e.docs.take_owned_save_from_call(cx) {
                 Ok(owner) => owner,
@@ -1171,7 +965,7 @@ pub(super) fn entries(
             } else {
                 m.e.docs.take_save_waiter(view)
             };
-            let completing = Rc::clone(&m);
+            let completing = Rc::clone(m);
             let done: Exported = Box::new(move |result| {
                 if is_owned {
                     if !matches!(field(&result, "exportAs"), IpcValue::String(_)) {
@@ -1184,37 +978,30 @@ pub(super) fn entries(
             });
             m.save(view, args.get(0), owned, None, false, false, done)
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke("markdown:pick-image", move |cx, _| {
-        let view = cx.sender.view;
-        let Some(doc) = m.e.docs.save_path(view) else {
-            return Ok(IpcValue::Null);
-        };
-        let lang = m.lang();
-        let picked = m.e.docs.open_dialog(
-            view,
-            dialog_options(
-                Some(tr(&lang, "Choose an Image", "이미지 선택")),
+        invoke "markdown:pick-image" => |m, cx, _| {
+            let view = cx.sender.view;
+            let Some(doc) = m.e.docs.save_path(view) else {
+                return Ok(IpcValue::Null);
+            };
+            let lang = m.lang();
+            let picked = m.e.docs.open_dialog(
+                view,
+                dialog_options(
+                    Some(tr(&lang, "Choose an Image", "이미지 선택")),
+                    None,
+                    &[(tr(&lang, "Images", "이미지"), export_image_exts())],
+                    &["openFile"],
+                ),
                 None,
-                &[(tr(&lang, "Images", "이미지"), export_image_exts())],
-                &["openFile"],
-            ),
-            None,
-        );
-        let Some(source) = picked.and_then(|p| p.into_iter().next()) else {
-            return Ok(IpcValue::Null);
-        };
-        copy_image_into_owned_assets(&doc, &source)
-            .map(IntoIpc::into_ipc)
-            .map_err(|e| kit::error(e.message))
-    }));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:save-image",
-        move |cx, args, responder| {
+            );
+            let Some(source) = picked.and_then(|p| p.into_iter().next()) else {
+                return Ok(IpcValue::Null);
+            };
+            copy_image_into_owned_assets(&doc, &source)
+                .map(IntoIpc::into_ipc)
+                .map_err(|e| kit::error(e.message))
+        },
+        later "markdown:save-image" => |m, cx, args, responder| {
             let data = args.get(0);
             let doc = m.e.docs.save_path(cx.sender.view);
             let ext = ext_of(data);
@@ -1235,47 +1022,31 @@ pub(super) fn entries(
                     write_image_into_owned_assets(&doc, &format!("image.{ext}"), &bytes)
                 },
                 move |written| {
-                    responder.reply(
-                        written
-                            .map(IntoIpc::into_ipc)
-                            .map_err(|e| kit::error(e.message)),
-                    )
+                    responder.reply(written.map(IntoIpc::into_ipc).map_err(|e| kit::error(e.message)))
                 },
             );
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke("markdown:get-image-host", move |_, _| {
-        Ok(m.image_host()
-            .map_or(IpcValue::Null, |c| kit::from_js_json(&c)))
-    }));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke("markdown:set-image-host", move |_, args| {
-        let config = args.get(0);
-        // null clears the host: pastes return to the local-assets behaviour
-        let raw = kit::to_js_json(config);
-        let normalized = normalize_image_host_config(raw.as_ref());
-        // an incomplete form is rejected without touching the stored host
-        if normalized.is_none() && !matches!(config, IpcValue::Null) {
-            return Ok(IpcValue::Null);
-        }
-        let normalized = normalized
-            .and_then(|c| serde_json::to_value(&c).ok())
-            .map_or(JsonValue::Null, |v| jscompat::json_value_from_serde(&v));
-        let mut file = m.read_settings().unwrap_or_default();
-        file.set("imageHost", normalized.clone());
-        let text = jscompat::json_stringify_pretty(&JsonValue::Object(file), 2);
-        atomic_write_file(&m.settings_path(), text.as_bytes())
-            .map_err(|e| kit::error(e.message))?;
-        Ok(kit::from_js_json(&normalized))
-    }));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:upload-image",
-        move |_, args, responder| {
+        invoke "markdown:get-image-host" => |m, _, _| {
+            Ok(m.image_host().map_or(IpcValue::Null, |c| kit::from_js_json(&c)))
+        },
+        invoke "markdown:set-image-host" => |m, _, args| {
+            let config = args.get(0);
+            let raw = kit::to_js_json(config);
+            let normalized = normalize_image_host_config(raw.as_ref());
+            if normalized.is_none() && !matches!(config, IpcValue::Null) {
+                return Ok(IpcValue::Null);
+            }
+            let normalized = normalized
+                .and_then(|c| serde_json::to_value(&c).ok())
+                .map_or(JsonValue::Null, |v| jscompat::json_value_from_serde(&v));
+            let mut file = m.read_settings().unwrap_or_default();
+            file.set("imageHost", normalized.clone());
+            let text = jscompat::json_stringify_pretty(&JsonValue::Object(file), 2);
+            atomic_write_file(&m.settings_path(), text.as_bytes())
+                .map_err(|e| kit::error(e.message))?;
+            Ok(kit::from_js_json(&normalized))
+        },
+        later "markdown:upload-image" => |m, _, args, responder| {
             let data = args.get(0);
             let ext = ext_of(data);
             let fail = |error: &str| obj([("ok", false.into_ipc()), ("error", error.into_ipc())]);
@@ -1298,8 +1069,7 @@ pub(super) fn entries(
                 &m.services,
                 move || {
                     let bytes = jscompat::buffer_from_base64(&base64);
-                    let mut fetch =
-                        |url: &str, init: &FetchInit<'_>| engine.upload_fetch(url, init);
+                    let mut fetch = |url: &str, init: &FetchInit<'_>| engine.upload_fetch(url, init);
                     let result = upload_image_to_host(
                         config.as_ref(),
                         &bytes,
@@ -1313,12 +1083,7 @@ pub(super) fn entries(
                 move |result| responder.reply(Ok(result)),
             );
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:save-image-as",
-        move |cx, args, responder| {
+        later "markdown:save-image-as" => |m, cx, args, responder| {
             let Some(src) = args.str(0).map(str::to_owned) else {
                 return responder.reply(Ok(obj([("ok", false.into_ipc())])));
             };
@@ -1333,10 +1098,7 @@ pub(super) fn entries(
             let cancel = cx.cancel.clone();
             let fetch_cancel = cancel.clone();
             let fetched = src.clone();
-            let m = Rc::clone(&m);
-            // the fetch runs on a worker; the dialog and the write run on the
-            // core thread, so the process-wide dialog memory is held only for
-            // the dialog
+            let m = Rc::clone(m);
             kit::on_worker(
                 &m.services.clone(),
                 move || {
@@ -1373,12 +1135,7 @@ pub(super) fn entries(
                 },
             );
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:read-image",
-        move |cx, args, responder| {
+        later "markdown:read-image" => |m, cx, args, responder| {
             let Some(src) = args.str(0).map(str::to_owned) else {
                 return responder.reply(Ok(IpcValue::Null));
             };
@@ -1400,12 +1157,7 @@ pub(super) fn entries(
                 move |image| responder.reply(Ok(image)),
             );
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:export-docx",
-        move |cx, args, responder| {
+        later "markdown:export-docx" => |m, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             if m.owned_approvals.get(view).is_some() {
@@ -1418,13 +1170,11 @@ pub(super) fn entries(
             let safe_name = export_name(field(request, "suggestedName"), &m.untitled());
             let bytes = jscompat::buffer_from_base64(&base64);
             if kit::as_str(field(request, "mode")) == Some("openInDocs") {
-                // each conversion gets an app-owned cache file; crash leftovers
-                // expire when the next session starts
                 let session = match m.conversion_session() {
                     Ok(dir) => dir,
                     Err(error) => return responder.reply(Ok(failure(error))),
                 };
-                let me = Rc::clone(&m);
+                let me = Rc::clone(m);
                 let shell = Arc::clone(&m.shell);
                 return kit::on_worker(
                     &m.services,
@@ -1445,7 +1195,6 @@ pub(super) fn entries(
                     },
                 );
             }
-            // Save As › Word already chose (and approved) the path: no second dialog
             let target = match m.take_save_as(view, "docx", field(request, "saveAsTarget")) {
                 Take::Refused => {
                     return responder.reply(Ok(failure("markdown: save target not approved")));
@@ -1475,12 +1224,7 @@ pub(super) fn entries(
                 },
             );
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:export-odt",
-        move |cx, args, responder| {
+        later "markdown:export-odt" => |m, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             if m.owned_approvals.get(view).is_some() {
@@ -1491,7 +1235,6 @@ pub(super) fn entries(
                 _ => return responder.reply(Ok(failure("markdown: bad export request"))),
             };
             let safe_name = export_name(field(request, "suggestedName"), &m.untitled());
-            // Save As › ODT already chose (and approved) the path: no second dialog
             let target = match m.take_save_as(view, "odt", field(request, "saveAsTarget")) {
                 Take::Refused => {
                     return responder.reply(Ok(failure("markdown: save target not approved")));
@@ -1506,7 +1249,7 @@ pub(super) fn entries(
                     }
                 }
             };
-            let (engine, me) = (m.engine.clone(), Rc::clone(&m));
+            let (engine, me) = (m.engine.clone(), Rc::clone(m));
             kit::on_worker(
                 &m.services,
                 move || engine.docx_to_odt(jscompat::buffer_from_base64(&base64)),
@@ -1516,11 +1259,7 @@ pub(super) fn entries(
                         Err(error) => return responder.reply(Ok(failure(error))),
                     };
                     if !report.is_empty()
-                        && me
-                            .e
-                            .docs
-                            .message(view, &odt_report_box(&report, &me.lang()))
-                            != 0
+                        && me.e.docs.message(view, &odt_report_box(&report, &me.lang())) != 0
                     {
                         return responder.reply(Ok(canceled()));
                     }
@@ -1538,14 +1277,7 @@ pub(super) fn entries(
                 },
             );
         },
-    ));
-
-    // a document with content hidden from AI is not written as ODT, PDF or page
-    // images: one box with the two ways out; the renderer carries the answer out
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:confirm-marked-export",
-        move |cx, args, responder| {
+        later "markdown:confirm-marked-export" => |m, cx, args, responder| {
             let format = match kit::as_str(args.get(0)) {
                 Some(f @ ("odt" | "pdf" | "png")) => f,
                 _ => return responder.reply(Ok("cancel".into_ipc())),
@@ -1553,7 +1285,6 @@ pub(super) fn entries(
             if m.owned_approvals.get(cx.sender.view).is_some() {
                 return m.confirm_owned(cx, format, responder);
             }
-            // a headless export has no one to ask: nothing is written
             if m.e.docs.is_headless() {
                 return responder.reply(Ok("cancel".into_ipc()));
             }
@@ -1564,12 +1295,7 @@ pub(super) fn entries(
             }
             .into_ipc()))
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:export-pdf",
-        move |cx, args, responder| {
+        later "markdown:export-pdf" => |m, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             if m.owned_approvals.get(view).is_some() {
@@ -1580,7 +1306,6 @@ pub(super) fn entries(
                 _ => return responder.reply(Ok(failure("markdown: bad export request"))),
             };
             let safe_name = export_name(field(request, "suggestedName"), &m.untitled());
-            // Save As › PDF already chose (and approved) the path: no second dialog
             let approved = match m.take_save_as(view, "pdf", field(request, "saveAsTarget")) {
                 Take::Refused => {
                     return responder.reply(Ok(failure("markdown: save target not approved")));
@@ -1588,7 +1313,6 @@ pub(super) fn entries(
                 Take::Approved(path) => Some(path),
                 Take::NotRequested => None,
             };
-            // headless export has no dialog to authorize a path; the CLI already chose one
             let target = match (approved, field(request, "outPath")) {
                 (Some(path), _) => path,
                 (None, IpcValue::String(out)) if m.e.docs.is_headless() && !out.is_empty() => {
@@ -1623,12 +1347,7 @@ pub(super) fn entries(
                 Ok(None) => m.write_pdf(html, target, reply_with(responder)),
             }
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:prepare-image-export",
-        move |cx, args, responder| {
+        later "markdown:prepare-image-export" => |m, cx, args, responder| {
             let view = cx.sender.view;
             let owner = f64::from(view.0);
             let request = args.get(0);
@@ -1639,7 +1358,6 @@ pub(super) fn entries(
                 IpcValue::String(h) if !h.is_empty() => h.clone(),
                 _ => return responder.reply(Ok(failure("Empty document"))),
             };
-            // `mkdtemp`'s six random characters, drawn from the same source
             let shell = Arc::clone(&m.shell);
             let random_uuid = move || shell.random_uuid();
             let mkdtemp_suffix = || {
@@ -1653,7 +1371,6 @@ pub(super) fn entries(
                 random_uuid: &random_uuid,
                 mkdtemp_suffix: &mkdtemp_suffix,
             };
-            // Save As › page images: the typed name, numbered per page beside it
             let started = match m.take_save_as(view, "png", field(request, "saveAsTarget")) {
                 Take::Refused => {
                     return responder.reply(Ok(failure("markdown: save target not approved")));
@@ -1692,7 +1409,7 @@ pub(super) fn entries(
                 Ok(id) => id,
                 Err(error) => return responder.reply(Ok(failure(error))),
             };
-            let me = Rc::clone(&m);
+            let me = Rc::clone(m);
             print_pdf(&m.services, &m.engine, &html, &m.temp(), move |printed| {
                 let printed = printed.and_then(|pdf| {
                     if me.e.docs.is_destroyed(view) {
@@ -1714,12 +1431,7 @@ pub(super) fn entries(
                 }))
             });
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:write-export-image",
-        move |cx, args, responder| {
+        later "markdown:write-export-image" => |m, cx, args, responder| {
             let id = args.str(0).unwrap_or_default();
             if m.owns_image(id) {
                 return m.write_image_owned(
@@ -1742,12 +1454,7 @@ pub(super) fn entries(
                 Err(error) => failure(error.message),
             }))
         },
-    ));
-
-    let m = Rc::clone(&md);
-    out.push(kit::invoke_later(
-        "markdown:finish-image-export",
-        move |cx, args, responder| {
+        later "markdown:finish-image-export" => |m, cx, args, responder| {
             let id = args.str(0).unwrap_or_default();
             if m.owns_image(id) {
                 return m.finish_image_owned(cx, id, args.bool(1) == Some(true), responder);
@@ -1768,8 +1475,7 @@ pub(super) fn entries(
                 Err(error) => failure(error.message),
             }))
         },
-    ));
-    Ok(out)
+    }))
 }
 
 /// `readRemoteImage(url)`: downloaded here, behind the SSRF guard

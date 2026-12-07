@@ -1,25 +1,26 @@
+//! Slides saved-document load barrier over [`crate::saved_actor`].
+
 use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use shell_contract::editors::{PreparedSavedDocument, SavedActorRegistration, Then};
+use shell_contract::editors::{PreparedSavedDocument, SavedDocumentLoadOutcome, Then};
 use shell_contract::ipc::{
-    CallContext, NativeBrowserSuperseded, NativeBrowserTransition, NativeClosureReceipt,
-    NativeSavedDocument, NativeSavedTarget, Responder,
+    CallContext, NativeRequestOwner, NativeSavedDocument, NativeSavedTarget, Responder,
 };
-use shell_contract::runtime::CancelSubscription;
-use shell_contract::{IpcError, Surface, ViewId};
+use shell_contract::runtime::{CancelSubscription, RendererGeneration};
+use shell_contract::{IpcError, IpcValue, Surface, ViewId};
 
 use super::state::App;
+use crate::saved_actor::{self, Phase, SavedActor};
 use crate::value::thrown;
 
 pub(super) struct SavedLoad {
     pub target: NativeSavedTarget,
     pub identity: Arc<()>,
-    pub initial_document: shell_contract::runtime::RendererGeneration,
+    pub initial_document: RendererGeneration,
     pub document: Option<NativeSavedDocument>,
     pub waiter: Option<(CallContext, f64, Responder)>,
-    pub done: Option<Then<shell_contract::editors::SavedDocumentLoadOutcome>>,
+    pub done: Option<Then<SavedDocumentLoadOutcome>>,
     pub started: bool,
     pub applying: Option<Applying>,
     pub _losses: Vec<CancelSubscription>,
@@ -28,82 +29,80 @@ pub(super) struct SavedLoad {
 pub(super) struct Applying {
     token: String,
     session: u64,
-    document: shell_contract::runtime::RendererGeneration,
-    owner: shell_contract::ipc::NativeRequestOwner,
+    document: RendererGeneration,
+    owner: NativeRequestOwner,
     _loss: CancelSubscription,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Prepared,
-    Committed,
-    Closed,
-    Superseded,
-    RolledBack,
-}
-
-struct Registration {
+struct SlidesSavedActor {
     app: App,
-    target: NativeSavedTarget,
     identity: Arc<()>,
-    phase: Cell<Phase>,
 }
 
-struct Prepared {
-    registration: Rc<Registration>,
-    slot: Option<SavedLoad>,
-}
+impl SavedActor for SlidesSavedActor {
+    type Staged = SavedLoad;
 
-impl Drop for Prepared {
-    fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            slot.initial_document.revoke();
-        }
-    }
-}
-
-impl PreparedSavedDocument for Prepared {
-    fn with_validated(
-        &mut self,
-        transition: &NativeBrowserTransition<'_>,
+    fn validate_and_commit(
+        &self,
+        staged: &mut Option<Self::Staged>,
+        target: &NativeSavedTarget,
         next: &mut dyn FnMut() -> Result<(), IpcError>,
     ) -> Result<(), IpcError> {
-        let registration = self.registration.clone();
-        let target = &registration.target;
-        if registration.phase.get() != Phase::Prepared {
-            return Err(thrown(
-                "The saved presentation actor was already committed or released",
-            ));
-        }
-        if !transition.matches(target.reservation())
-            || !(transition.matches_owner(target.browser())
-                || transition.proposes_owner(target.browser()))
-        {
-            return Err(thrown(
-                "The saved presentation belongs to another browser transition",
-            ));
-        }
-        let mut state = registration.app.state.borrow_mut();
+        let mut state = self.app.state.borrow_mut();
         if state.saved_loads.contains_key(&target.view()) {
             return Err(thrown(
                 "A saved presentation is already pending for this view",
             ));
         }
-        let pending = self
-            .slot
+        let pending = staged
             .take()
             .ok_or_else(|| thrown("The saved presentation barrier was already committed"))?;
         if let Err(error) = next() {
-            self.slot = Some(pending);
+            *staged = Some(pending);
             return Err(error);
         }
         state.saved_loads.insert(target.view(), pending);
-        registration.phase.set(Phase::Committed);
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Rc<dyn SavedActorRegistration> {
-        self.registration.clone()
+    fn on_drop_uncommitted(&self, staged: Self::Staged) {
+        staged.initial_document.revoke();
+    }
+
+    fn on_retire_closed(
+        &self,
+        target: &NativeSavedTarget,
+        first_close: bool,
+        phase: &Cell<Phase>,
+        then: Then<()>,
+    ) {
+        fail(
+            &self.app,
+            target.view(),
+            &self.identity,
+            "The presentation view was closed",
+        );
+        phase.set(Phase::Closed);
+        if first_close {
+            release_closed_actor(&self.app, target.view());
+        }
+        then(Ok(()));
+    }
+
+    fn on_retire_superseded(
+        &self,
+        target: &NativeSavedTarget,
+        phase: &Cell<Phase>,
+        then: Then<()>,
+    ) {
+        fail(
+            &self.app,
+            target.view(),
+            &self.identity,
+            "The saved presentation browser was replaced",
+        );
+        phase.set(Phase::Superseded);
+        then(Ok(()));
     }
 }
 
@@ -118,69 +117,10 @@ pub(super) fn release_closed_actor(app: &App, view: ViewId) {
         }
         state.pending_by_view.remove(&view);
         let binding = state.detach_view_retiring(view);
-        let seed = super::owned_seed::detach_seed_on_view_gone(&mut state, view);
+        let seed = state.owned_seeds.detach_unreferenced(view);
         (binding, seed)
     };
     drop(released);
-}
-
-impl SavedActorRegistration for Registration {
-    fn retire_closed(&self, proof: NativeClosureReceipt, then: Then<()>) {
-        if !matches!(self.phase.get(), Phase::Committed | Phase::Closed)
-            || !proof.matches(
-                self.target.reservation(),
-                self.target.view(),
-                self.target.created(),
-            )
-        {
-            return then(Err(thrown(
-                "The saved presentation close proof does not match",
-            )));
-        }
-        let first_close = self.phase.get() != Phase::Closed;
-        fail(
-            &self.app,
-            self.target.view(),
-            &self.identity,
-            "The presentation view was closed",
-        );
-        self.phase.set(Phase::Closed);
-        if first_close {
-            release_closed_actor(&self.app, self.target.view());
-        }
-        then(Ok(()));
-    }
-
-    fn retire_superseded(&self, proof: NativeBrowserSuperseded, then: Then<()>) {
-        if !matches!(self.phase.get(), Phase::Committed | Phase::Superseded)
-            || !proof.matches(self.target.reservation(), self.target.browser())
-        {
-            return then(Err(thrown(
-                "The saved presentation supersession proof does not match",
-            )));
-        }
-        fail(
-            &self.app,
-            self.target.view(),
-            &self.identity,
-            "The saved presentation browser was replaced",
-        );
-        self.phase.set(Phase::Superseded);
-        then(Ok(()));
-    }
-
-    fn rollback(&self, then: Then<()>) {
-        match self.phase.get() {
-            Phase::Prepared | Phase::RolledBack => {
-                self.phase.set(Phase::RolledBack);
-                then(Ok(()));
-            }
-            Phase::Closed | Phase::Superseded => then(Ok(())),
-            Phase::Committed => then(Err(thrown(
-                "The saved presentation actor lacks its exact close proof",
-            ))),
-        }
-    }
 }
 
 pub(super) fn prepare(
@@ -197,62 +137,32 @@ pub(super) fn prepare(
         .map_err(|_| thrown("The presentation barrier could not be allocated"))?;
     let view = target.view();
     let identity = Arc::new(());
-    let mut tokens = target.output().loss_tokens().map_err(thrown)?;
-    tokens.extend([
-        target.cancel().clone(),
-        target.pending().clone(),
-        target.created().loss_token(),
-    ]);
-    tokens.extend(target.additional().iter().cloned());
-    for owner in target.participants() {
-        tokens.push(
-            owner
-                .loss_token()
-                .ok_or_else(|| thrown("A saved presentation owner is unavailable"))?,
-        );
-    }
-    let mut losses: Vec<_> = tokens
-        .into_iter()
-        .map(|token| {
-            let core = app.services.core.clone();
-            let registry = app.registry_index;
-            let identity = identity.clone();
-            token.on_cancel(move || {
-                core.post(Box::new(move || {
-                    super::with_app(registry, |app| {
-                        fail_before_publication(
-                            app,
-                            view,
-                            &identity,
-                            "The saved presentation was released",
-                        )
-                    });
-                }))
-            })
-        })
-        .collect();
-    losses
-        .try_reserve(1)
-        .map_err(|_| thrown("The presentation lifetime could not be allocated"))?;
-    Ok(Box::new(Prepared {
-        registration: Rc::new(Registration {
+    let controls = saved_actor::target_controls(&target, false)?;
+    let registry = app.registry_index;
+    let loss_id = identity.clone();
+    let losses = saved_actor::watch_controls(&app.services, &controls, move || {
+        super::with_app(registry, |app| {
+            fail_before_publication(app, view, &loss_id, "The saved presentation was released")
+        });
+    })?;
+    Ok(saved_actor::prepared(
+        SlidesSavedActor {
             app: app.clone(),
-            target: target.clone(),
             identity: identity.clone(),
-            phase: Cell::new(Phase::Prepared),
-        }),
-        slot: Some(SavedLoad {
+        },
+        target.clone(),
+        SavedLoad {
             target,
             identity,
-            initial_document: shell_contract::runtime::RendererGeneration::new(),
+            initial_document: RendererGeneration::new(),
             document: None,
             waiter: None,
             done: None,
             started: false,
             applying: None,
             _losses: losses,
-        }),
-    }))
+        },
+    ))
 }
 
 pub(super) fn fail(app: &App, view: ViewId, identity: &Arc<()>, message: &str) {
@@ -308,11 +218,7 @@ pub(super) fn abandon(app: &App, view: ViewId) {
     }
 }
 
-pub(super) fn load(
-    app: &App,
-    document: NativeSavedDocument,
-    done: Then<shell_contract::editors::SavedDocumentLoadOutcome>,
-) {
+pub(super) fn load(app: &App, document: NativeSavedDocument, done: Then<SavedDocumentLoadOutcome>) {
     let view = document.target().view();
     let (identity, occupied) = {
         let state = app.state.borrow();
@@ -331,26 +237,15 @@ pub(super) fn load(
     if occupied {
         return done(Err(thrown("The saved presentation is already loading")));
     }
-    let effects = match app
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-    {
-        Some(effects) => effects,
-        None => {
-            if let Some(identity) = identity {
-                fail(
-                    app,
-                    view,
-                    &identity,
-                    "The saved presentation effect host is unavailable",
-                );
-            }
-            return done(Err(thrown(
-                "The saved presentation effect host is unavailable",
-            )));
+    let fail_early = |msg: String, done: Then<SavedDocumentLoadOutcome>| {
+        if let Some(id) = &identity {
+            fail(app, view, id, &msg);
         }
+        done(Err(thrown(msg)));
+    };
+    let effects = match saved_actor::effects(&app.services) {
+        Ok(effects) => effects,
+        Err(error) => return fail_early(error, done),
     };
     let target = document.target();
     let extra = target.additional().iter().collect::<Vec<_>>();
@@ -384,21 +279,10 @@ pub(super) fn load(
         },
     );
     if let Err(error) = result {
-        if let Some(identity) = identity {
-            fail(app, view, &identity, &error);
-        }
-        return done(Err(thrown(error)));
+        return fail_early(error, done);
     }
     if !queued {
-        if let Some(identity) = identity {
-            fail(
-                app,
-                view,
-                &identity,
-                "The saved presentation was not admitted",
-            );
-        }
-        return done(Err(thrown("The saved presentation was not admitted")));
+        return fail_early("The saved presentation was not admitted".into(), done);
     }
     let mut done = Some(done);
     let installed = {
@@ -425,15 +309,14 @@ pub(super) fn load(
 
 pub(super) fn consume(app: &App, cx: &CallContext, fit: f64, responder: Responder) {
     let view = cx.sender.view;
-    let (target, identity) = match app
+    let Some((target, identity)) = app
         .state
         .borrow()
         .saved_loads
         .get(&view)
         .map(|slot| (slot.target.clone(), slot.identity.clone()))
-    {
-        Some(target) => target,
-        None => return responder.reply(Err(thrown("The saved presentation barrier was released"))),
+    else {
+        return responder.reply(Err(thrown("The saved presentation barrier was released")));
     };
     if cx.sender.surface != Surface::Slides
         || !cx
@@ -446,31 +329,21 @@ pub(super) fn consume(app: &App, cx: &CallContext, fit: f64, responder: Responde
             "The saved presentation request belongs to another renderer",
         )));
     }
-    let effects = match app
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-    {
-        Some(effects) => effects,
-        None => {
-            return responder.reply(Err(thrown(
-                "The saved presentation effect host is unavailable",
-            )));
-        }
+    let effects = match saved_actor::effects(&app.services) {
+        Ok(effects) => effects,
+        Err(error) => return responder.reply(Err(thrown(error))),
     };
     let mut extra = target.additional().iter().collect::<Vec<_>>();
     extra.push(&cx.cancel);
     let core = app.services.core.clone();
     let registry = app.registry_index;
-    let loss_identity = identity.clone();
     let mut loss = Some(cx.cancel.on_cancel(move || {
         core.post(Box::new(move || {
             super::with_app(registry, |app| {
                 fail_before_publication(
                     app,
                     view,
-                    &loss_identity,
+                    &identity,
                     "The saved presentation request was released",
                 )
             });
@@ -531,21 +404,9 @@ fn start_if_ready(app: &App, view: ViewId) {
         Ok(owner) => owner,
         Err(error) => return fail(app, view, &identity, &error.message),
     };
-    let effects = match app
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-    {
-        Some(effects) => effects,
-        None => {
-            return fail(
-                app,
-                view,
-                &identity,
-                "The saved presentation effect host is unavailable",
-            );
-        }
+    let effects = match saved_actor::effects(&app.services) {
+        Ok(effects) => effects,
+        Err(error) => return fail(app, view, &identity, &error),
     };
     let target = document.target();
     let extra = target.additional().iter().collect::<Vec<_>>();
@@ -652,8 +513,8 @@ fn parse(
                 .and_then(|bytes| engine.open(&bytes))
         } else {
             engine.open(bytes)
-        };
-        let deck = deck.map(|deck| super::state::DeckHandle::new(deck, engine.clone()));
+        }
+        .map(|deck| super::state::DeckHandle::new(deck, engine.clone()));
         super::post_to(&services, registry, move |app| match deck {
             Ok(deck) => publish(app, view, identity, document, deck, password, disk),
             Err(error) => fail(app, view, &identity, &error.0),
@@ -670,15 +531,14 @@ fn publish(
     password: Option<String>,
     disk: main_core::packages::electron_utils::save_conflict::SaveDiskState,
 ) {
-    let waiting = {
-        let state = app.state.borrow();
-        state
-            .saved_loads
-            .get(&view)
-            .filter(|slot| Arc::ptr_eq(&slot.identity, &identity))
-            .and_then(|slot| slot.waiter.as_ref().map(|(cx, fit, _)| (cx.clone(), *fit)))
-    };
-    let Some((cx, fit)) = waiting else {
+    let Some((cx, fit)) = app
+        .state
+        .borrow()
+        .saved_loads
+        .get(&view)
+        .filter(|slot| Arc::ptr_eq(&slot.identity, &identity))
+        .and_then(|slot| slot.waiter.as_ref().map(|(cx, fit, _)| (cx.clone(), *fit)))
+    else {
         return fail(
             app,
             view,
@@ -686,15 +546,30 @@ fn publish(
             "The saved presentation renderer was released",
         );
     };
-    let result = (|| -> Result<(shell_contract::IpcValue, super::engine::RenderOwner, u64, String), IpcError> {
+    let result = (|| -> Result<(IpcValue, super::engine::RenderOwner, u64, String), IpcError> {
         let owner = super::session::render_owner(&cx)?;
-        let effects = app.services.hosts.get::<shell_contract::hosts::OwnedEffectsHost>().cloned().ok_or_else(|| thrown("The saved presentation effect host is unavailable"))?;
-        let target = document.target(); let extra = target.additional().iter().collect::<Vec<_>>();
-        effects.with_native_saved_document_same_origin(&document, &owner, &cx.cancel, &[], target.cancel(), target.pending(), &extra, &mut |_| Ok(())).map_err(thrown)?;
+        let effects = saved_actor::effects(&app.services).map_err(thrown)?;
+        let target = document.target();
+        let extra = target.additional().iter().collect::<Vec<_>>();
+        effects
+            .with_native_saved_document_same_origin(
+                &document,
+                &owner,
+                &cx.cancel,
+                &[],
+                target.cancel(),
+                target.pending(),
+                &extra,
+                &mut |_| Ok(()),
+            )
+            .map_err(thrown)?;
         let authority = if app.state.borrow().has_session(view) {
             super::open_authority::OpenAuthority::capture(app, &owner, cx.cancel.clone())?
         } else {
-            super::open_authority::OpenAuthority { source: document.owner().clone(), cancel: cx.cancel.clone() }
+            super::open_authority::OpenAuthority {
+                source: document.owner().clone(),
+                cancel: cx.cancel.clone(),
+            }
         };
         let path = target.path().path().to_string_lossy().into_owned();
         let mut session = super::state::SlideSession::new(&path, deck, fit);
@@ -702,13 +577,19 @@ fn publish(
         session.disk_state = Some(disk);
         session.core.schedule_history_notify();
         let session_id = session.id;
-        let staged = super::state::StagedBinding::new(app.engine.clone(), session.deck(), &authority.source).map_err(|error| thrown(error.0))?;
-        app.engine.adopt_embedded_fonts(session.deck(), &authority.source).map_err(|error| thrown(error.0))?;
+        let staged =
+            super::state::StagedBinding::new(app.engine.clone(), session.deck(), &authority.source)
+                .map_err(|error| thrown(error.0))?;
+        app.engine
+            .adopt_embedded_fonts(session.deck(), &authority.source)
+            .map_err(|error| thrown(error.0))?;
         let slides = app.render_all(&session, &authority.source)?;
         let mut result = app.open_result(&session, slides)?;
         let token = app.shell.random_uuid();
-        let shell_contract::IpcValue::Object(fields) = &mut result else { return Err(thrown("The presentation open result is invalid")); };
-        fields.push(("recoveryToken".into(), shell_contract::IpcValue::String(token.clone())));
+        let IpcValue::Object(fields) = &mut result else {
+            return Err(thrown("The presentation open result is invalid"));
+        };
+        fields.push(("recoveryToken".into(), IpcValue::String(token.clone())));
         let owner = authority.commit_saved(app, &owner, &document, session, staged)?;
         Ok((result, owner, session_id, token))
     })();
@@ -716,8 +597,7 @@ fn publish(
         Ok(result) => result,
         Err(error) => return fail(app, view, &identity, &error.message),
     };
-    let lease = owner.context.document_lease().cloned();
-    let Some(lease) = lease else {
+    let Some(lease) = owner.context.document_lease().cloned() else {
         return fail(
             app,
             view,
@@ -775,7 +655,7 @@ pub(super) fn initialized(
     app: &App,
     cx: &CallContext,
     args: &crate::value::Args,
-) -> Option<Result<shell_contract::IpcValue, IpcError>> {
+) -> Option<Result<IpcValue, IpcError>> {
     let token = args.str(0)?;
     let (identity, owner, document, session) = {
         let state = app.state.borrow();
@@ -795,17 +675,12 @@ pub(super) fn initialized(
         Ok(owner) => owner,
         Err(error) => return Some(Err(error)),
     };
-    let effects = match app
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-    {
-        Some(effects) => effects,
-        None => return Some(Err(thrown("The presentation effect host is unavailable"))),
+    let effects = match saved_actor::effects(&app.services) {
+        Ok(effects) => effects,
+        Err(error) => return Some(Err(thrown(error))),
     };
     let mut completed = None;
-    let result = effects
+    if let Err(error) = effects
         .with_same_native_origin_effect(
             &owner,
             &actual,
@@ -837,17 +712,16 @@ pub(super) fn initialized(
                 Ok(())
             },
         )
-        .map_err(thrown);
-    if let Err(error) = result {
+        .map_err(thrown)
+    {
         return Some(Err(error));
     }
-    let slot = completed;
-    let ok = matches!(args.get(1), shell_contract::IpcValue::Bool(true));
-    if let Some(mut slot) = slot
+    let ok = matches!(args.get(1), IpcValue::Bool(true));
+    if let Some(mut slot) = completed
         && let Some(done) = slot.done.take()
     {
         done(if ok {
-            Ok(shell_contract::editors::SavedDocumentLoadOutcome::Applied)
+            Ok(SavedDocumentLoadOutcome::Applied)
         } else {
             Err(thrown(
                 args.str(2)
@@ -855,5 +729,5 @@ pub(super) fn initialized(
             ))
         });
     }
-    Some(Ok(shell_contract::IpcValue::Null))
+    Some(Ok(IpcValue::Null))
 }

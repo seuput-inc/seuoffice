@@ -626,10 +626,38 @@ fn sender(cx: &CallContext) -> f64 {
     f64::from(cx.sender.view.0)
 }
 
+macro_rules! forward_hub {
+    ($($port_fn:ident => $ipc_fn:ident ($($idx:literal),*));* $(;)?) => {
+        $(
+            fn $port_fn(&self, cx: &CallContext, args: Args, reply: Responder) {
+                let id = sender(cx);
+                let _ = &args;
+                self.run(reply, |ipc, host| ipc.$ipc_fn(host, id $(, arg(&args, $idx).as_ref())*));
+            }
+        )*
+    };
+}
+
 impl McpHubPorts for McpHubPort {
-    fn mcp_servers_add(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| ipc.servers_add(host, id, a0.as_ref()));
+    forward_hub! {
+        mcp_servers_add => servers_add(0);
+        mcp_servers_approve_instructions => servers_approve_instructions(0);
+        mcp_servers_approve_launch => servers_approve_launch(0, 1);
+        mcp_servers_approve_tool => servers_approve_tool(0, 1);
+        mcp_servers_cancel_sign_in => servers_cancel_sign_in(0);
+        mcp_servers_edit => servers_edit(0, 1);
+        mcp_servers_list => servers_list();
+        mcp_servers_mark_tools_seen => servers_mark_tools_seen(0);
+        mcp_servers_parse_paste => servers_parse_paste(0);
+        mcp_servers_planned_launch => servers_planned_launch(0);
+        mcp_servers_remove => servers_remove(0);
+        mcp_servers_retry => servers_retry(0);
+        mcp_servers_set_enabled => servers_set_enabled(0, 1);
+        mcp_servers_set_keep_results_inside => servers_set_keep_results_inside(0, 1);
+        mcp_servers_set_tool_permission => servers_set_tool_permission(0, 1, 2);
+        mcp_servers_sign_in => servers_sign_in(0);
+        mcp_servers_test => servers_test(0);
+        mcp_tools_call => tools_call(0);
     }
 
     fn mcp_servers_answer_runtime_download(&self, cx: &CallContext, args: Args, reply: Responder) {
@@ -654,115 +682,6 @@ impl McpHubPorts for McpHubPort {
             return;
         }
         self.hub.finish(outcome, reply);
-    }
-
-    fn mcp_servers_approve_instructions(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| {
-            ipc.servers_approve_instructions(host, id, a0.as_ref())
-        });
-    }
-
-    fn mcp_servers_approve_launch(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0, a1) = (sender(cx), arg(&args, 0), arg(&args, 1));
-        self.run(reply, |ipc, host| {
-            ipc.servers_approve_launch(host, id, a0.as_ref(), a1.as_ref())
-        });
-    }
-
-    fn mcp_servers_approve_tool(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0, a1) = (sender(cx), arg(&args, 0), arg(&args, 1));
-        self.run(reply, |ipc, host| {
-            ipc.servers_approve_tool(host, id, a0.as_ref(), a1.as_ref())
-        });
-    }
-
-    fn mcp_servers_cancel_sign_in(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| {
-            ipc.servers_cancel_sign_in(host, id, a0.as_ref())
-        });
-    }
-
-    fn mcp_servers_edit(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0, a1) = (sender(cx), arg(&args, 0), arg(&args, 1));
-        self.run(reply, |ipc, host| {
-            ipc.servers_edit(host, id, a0.as_ref(), a1.as_ref())
-        });
-    }
-
-    fn mcp_servers_list(&self, cx: &CallContext, _args: Args, reply: Responder) {
-        let id = sender(cx);
-        self.run(reply, |ipc, host| ipc.servers_list(host, id));
-    }
-
-    fn mcp_servers_mark_tools_seen(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| {
-            ipc.servers_mark_tools_seen(host, id, a0.as_ref())
-        });
-    }
-
-    fn mcp_servers_parse_paste(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| {
-            ipc.servers_parse_paste(host, id, a0.as_ref())
-        });
-    }
-
-    fn mcp_servers_planned_launch(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| {
-            ipc.servers_planned_launch(host, id, a0.as_ref())
-        });
-    }
-
-    fn mcp_servers_remove(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| ipc.servers_remove(host, id, a0.as_ref()));
-    }
-
-    fn mcp_servers_retry(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| ipc.servers_retry(host, id, a0.as_ref()));
-    }
-
-    fn mcp_servers_set_enabled(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0, a1) = (sender(cx), arg(&args, 0), arg(&args, 1));
-        self.run(reply, |ipc, host| {
-            ipc.servers_set_enabled(host, id, a0.as_ref(), a1.as_ref())
-        });
-    }
-
-    fn mcp_servers_set_keep_results_inside(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0, a1) = (sender(cx), arg(&args, 0), arg(&args, 1));
-        self.run(reply, |ipc, host| {
-            ipc.servers_set_keep_results_inside(host, id, a0.as_ref(), a1.as_ref())
-        });
-    }
-
-    fn mcp_servers_set_tool_permission(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0, a1, a2) = (sender(cx), arg(&args, 0), arg(&args, 1), arg(&args, 2));
-        self.run(reply, |ipc, host| {
-            ipc.servers_set_tool_permission(host, id, a0.as_ref(), a1.as_ref(), a2.as_ref())
-        });
-    }
-
-    fn mcp_servers_sign_in(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| {
-            ipc.servers_sign_in(host, id, a0.as_ref())
-        });
-    }
-
-    fn mcp_servers_test(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| ipc.servers_test(host, id, a0.as_ref()));
-    }
-
-    fn mcp_tools_call(&self, cx: &CallContext, args: Args, reply: Responder) {
-        let (id, a0) = (sender(cx), arg(&args, 0));
-        self.run(reply, |ipc, host| ipc.tools_call(host, id, a0.as_ref()));
     }
 
     fn mcp_tools_cancel(&self, cx: &CallContext, args: Args, reply: Responder) {
@@ -841,15 +760,15 @@ mod tests {
         let net = ServerNet::new(&[("echo", "Echo it back")]);
         let rig = Rig::new(&[1, 2]);
         let os = Arc::new(Os::default());
-        let ui = Arc::new(Ui::default());
+        let ui = Arc::new(Ui::new("en"));
         let port = McpHubPort::new(
             &rig.services,
             net.clone(),
             Arc::new(Shell),
             os,
-            Arc::new(Window(Some(ViewId(1)))),
+            Arc::new(Window::fixed(ViewId(1), WindowId(1))),
             ui.clone(),
-            Arc::new(Storage),
+            Arc::new(Storage::default()),
         );
         Setup { rig, port, net, ui }
     }
@@ -1060,7 +979,7 @@ mod tests {
             unknown.map(|v| field(&v, "ok")),
             Ok(Some(IpcValue::Bool(false)))
         );
-        assert_eq!(*t.ui.0.lock().unwrap(), 1);
+        assert_eq!(*t.ui.shown.lock().unwrap(), 1);
         let events = t.rig.events();
         let named: Vec<&str> = events.iter().map(|(_, c, _)| *c).collect();
         assert!(named.contains(&"home:open-settings"), "{named:?}");

@@ -14,7 +14,6 @@
 mod probe;
 
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use main_core::packages::i18n::{Lang, product_name};
@@ -27,11 +26,11 @@ use main_core::shell::doc_picker::picker::paths_of;
 use shell_contract::error::IpcError;
 use shell_contract::hosts::ContentsHost;
 use shell_contract::ids::{ViewId, WindowId};
-use shell_contract::ipc::{CallContext, ChannelKind, Handler, RegisterError, Registry, Responder};
+use shell_contract::ipc::{RegisterError, Registry, Responder};
 use shell_contract::runtime::{Services, Workers};
 use shell_contract::{Batch, IpcValue};
-
-use crate::handle;
+use shell_ipc_common::ipc_routes;
+use shell_ipc_common::route::register_routes;
 
 /// What the shell knows that the picker lists: a [`DocListDeps`] and which
 /// editor a view is
@@ -310,106 +309,79 @@ impl DocPickerControl {
     }
 }
 
-/// `doc:pick-attachments`: answered when the window ends
-struct Pick {
-    control: DocPickerControl,
-    contents: ContentsHost,
-}
-
-impl Handler for Pick {
-    fn call(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        // a request whose sender is not a window cannot parent a modal picker
-        let Some(parent) = self.contents.window_of(cx.sender.view) else {
-            return reply.reply(Ok(failed("unavailable")));
+fn list_documents(control: DocPickerControl, mentions: bool, view: ViewId, reply: Responder) {
+    let workers = control.0.workers.clone();
+    workers.spawn(Box::new(move || {
+        let result = if mentions {
+            let mut asker = control.asker_of(view);
+            asker.web_contents_id = Some(view.0);
+            match doc_list(
+                control.0.sources.as_ref(),
+                &asker,
+                DocListOptions {
+                    project_files: true,
+                },
+            ) {
+                Ok(items) => {
+                    let items = to_mention_items(&items)
+                        .into_iter()
+                        .map(|item| {
+                            IpcValue::Object(vec![
+                                (
+                                    "path".into(),
+                                    item.path.map_or(IpcValue::Null, IpcValue::String),
+                                ),
+                                ("name".into(), IpcValue::String(item.name)),
+                                ("dir".into(), IpcValue::String(item.dir)),
+                                (
+                                    "group".into(),
+                                    IpcValue::String(item.group.as_str().to_owned()),
+                                ),
+                                (
+                                    "state".into(),
+                                    IpcValue::String(item.state.as_str().to_owned()),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    Ok(IpcValue::Object(vec![
+                        ("ok".into(), IpcValue::Bool(true)),
+                        ("items".into(), IpcValue::Array(items)),
+                    ]))
+                }
+                Err(_) => Ok(failed("unavailable")),
+            }
+        } else if !control.is_window_view(view) {
+            Ok(unavailable())
+        } else {
+            let asker = control.0.lock().asker.clone();
+            match doc_list(
+                control.0.sources.as_ref(),
+                &asker,
+                DocListOptions::default(),
+            ) {
+                Ok(items) => {
+                    let value = IpcValue::Object(vec![
+                        ("ok".into(), IpcValue::Bool(true)),
+                        (
+                            "items".into(),
+                            IpcValue::Array(items.iter().map(item_ipc).collect()),
+                        ),
+                    ]);
+                    let mut state = control.0.lock();
+                    if state.view == Some(view) {
+                        state.last_items = Some(items);
+                    }
+                    Ok(value)
+                }
+                Err(message) => Err(IpcError {
+                    name: Some("Error".into()),
+                    message,
+                }),
+            }
         };
-        let asker = self.control.asker_of(cx.sender.view);
-        self.control.open(Some(parent), asker, reply);
-    }
-}
-
-struct ListDocuments {
-    control: DocPickerControl,
-    mentions: bool,
-}
-
-impl Handler for ListDocuments {
-    fn call(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let view = cx.sender.view;
-        let control = self.control.clone();
-        let mentions = self.mentions;
-        let workers = control.0.workers.clone();
-        workers.spawn(Box::new(move || {
-            let result = if mentions {
-                let mut asker = control.asker_of(view);
-                asker.web_contents_id = Some(view.0);
-                match doc_list(
-                    control.0.sources.as_ref(),
-                    &asker,
-                    DocListOptions {
-                        project_files: true,
-                    },
-                ) {
-                    Ok(items) => {
-                        let items = to_mention_items(&items)
-                            .into_iter()
-                            .map(|item| {
-                                IpcValue::Object(vec![
-                                    (
-                                        "path".into(),
-                                        item.path.map_or(IpcValue::Null, IpcValue::String),
-                                    ),
-                                    ("name".into(), IpcValue::String(item.name)),
-                                    ("dir".into(), IpcValue::String(item.dir)),
-                                    (
-                                        "group".into(),
-                                        IpcValue::String(item.group.as_str().to_owned()),
-                                    ),
-                                    (
-                                        "state".into(),
-                                        IpcValue::String(item.state.as_str().to_owned()),
-                                    ),
-                                ])
-                            })
-                            .collect();
-                        Ok(IpcValue::Object(vec![
-                            ("ok".into(), IpcValue::Bool(true)),
-                            ("items".into(), IpcValue::Array(items)),
-                        ]))
-                    }
-                    Err(_) => Ok(failed("unavailable")),
-                }
-            } else if !control.is_window_view(view) {
-                Ok(unavailable())
-            } else {
-                let asker = control.0.lock().asker.clone();
-                match doc_list(
-                    control.0.sources.as_ref(),
-                    &asker,
-                    DocListOptions::default(),
-                ) {
-                    Ok(items) => {
-                        let value = IpcValue::Object(vec![
-                            ("ok".into(), IpcValue::Bool(true)),
-                            (
-                                "items".into(),
-                                IpcValue::Array(items.iter().map(item_ipc).collect()),
-                            ),
-                        ]);
-                        let mut state = control.0.lock();
-                        if state.view == Some(view) {
-                            state.last_items = Some(items);
-                        }
-                        Ok(value)
-                    }
-                    Err(message) => Err(IpcError {
-                        name: Some("Error".into()),
-                        message,
-                    }),
-                }
-            };
-            reply.reply(result);
-        }));
-    }
+        reply.reply(result);
+    }));
 }
 
 pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), RegisterError> {
@@ -426,125 +398,77 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
     }));
     window.attach(control.clone());
 
-    let c = control.clone();
-    handle(
+    let ctx = (control, contents);
+    register_routes(
         registry,
-        "doc-picker:get-init",
-        ChannelKind::Invoke,
-        move |cx, _| {
-            if !c.is_window_view(cx.sender.view) {
-                return Ok(IpcValue::Null);
-            }
-            Ok(IpcValue::Object(vec![
-                (
-                    "lang".into(),
-                    IpcValue::String(c.0.window.lang().as_str().to_owned()),
-                ),
-                ("theme".into(), IpcValue::String(c.0.window.theme())),
-                (
-                    "readyToken".into(),
-                    IpcValue::String(c.0.lock().generation.to_string()),
-                ),
-            ]))
-        },
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "doc-picker:ready",
-        ChannelKind::Invoke,
-        move |cx, args| {
-            let mut state = c.0.lock();
-            if state.view == Some(cx.sender.view)
-                && matches!(args.first(), Some(IpcValue::String(token)) if token == &state.generation.to_string())
-                && state.shown_generation != state.generation
-            {
-                state.shown_generation = state.generation;
-                c.0.window.renderer_ready(cx.sender.view);
-            }
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    registry.register(
         Batch::W,
-        "doc-picker:list",
-        ChannelKind::Invoke,
-        Rc::new(ListDocuments {
-            control: control.clone(),
-            mentions: false,
-        }),
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "doc-picker:choose",
-        ChannelKind::Invoke,
-        move |cx, args| {
-            if !c.is_window_view(cx.sender.view) {
-                return Ok(unavailable());
-            }
-            let raw: Option<Vec<Option<&str>>> = match args.first() {
-                Some(IpcValue::Array(ids)) => Some(
-                    ids.iter()
-                        .map(|id| match id {
-                            IpcValue::String(id) => Some(id.as_str()),
-                            _ => None,
-                        })
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let paths = paths_of(raw.as_deref(), c.0.lock().last_items.as_deref());
-            // nothing survived validation: treat it as the person cancelling
-            if paths.is_empty() {
-                c.finish(failed("cancelled"));
-            } else {
-                c.finish(picked(paths));
-            }
-            Ok(ok())
-        },
-    )?;
-
-    let c = control.clone();
-    handle(
-        registry,
-        "doc-picker:cancel",
-        ChannelKind::Invoke,
-        move |cx, _| {
-            if c.is_window_view(cx.sender.view) {
-                c.finish(failed("cancelled"));
-            }
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    handle(
-        registry,
-        "doc:attach-available",
-        ChannelKind::Invoke,
-        |_, _| Ok(IpcValue::Bool(true)),
-    )?;
-
-    registry.register(
-        Batch::W,
-        "doc:pick-attachments",
-        ChannelKind::Invoke,
-        Rc::new(Pick {
-            control: control.clone(),
-            contents,
-        }),
-    )?;
-
-    registry.register(
-        Batch::W,
-        "doc:attach-list",
-        ChannelKind::Invoke,
-        Rc::new(ListDocuments {
-            control,
-            mentions: true,
+        ipc_routes!(ctx, {
+            invoke "doc-picker:get-init" => |(c, _), cx, _| {
+                if !c.is_window_view(cx.sender.view) {
+                    return Ok(IpcValue::Null);
+                }
+                Ok(IpcValue::Object(vec![
+                    ("lang".into(), IpcValue::String(c.0.window.lang().as_str().to_owned())),
+                    ("theme".into(), IpcValue::String(c.0.window.theme())),
+                    ("readyToken".into(), IpcValue::String(c.0.lock().generation.to_string())),
+                ]))
+            },
+            invoke "doc-picker:ready" => |(c, _), cx, args| {
+                let mut state = c.0.lock();
+                if state.view == Some(cx.sender.view)
+                    && matches!(args.str(0), Some(token) if token == state.generation.to_string())
+                    && state.shown_generation != state.generation
+                {
+                    state.shown_generation = state.generation;
+                    c.0.window.renderer_ready(cx.sender.view);
+                }
+                Ok(IpcValue::Undefined)
+            },
+            later "doc-picker:list" => |(c, _), cx, _, reply| {
+                list_documents(c.clone(), false, cx.sender.view, reply);
+            },
+            invoke "doc-picker:choose" => |(c, _), cx, args| {
+                if !c.is_window_view(cx.sender.view) {
+                    return Ok(unavailable());
+                }
+                let raw: Option<Vec<Option<&str>>> = match args.0.first() {
+                    Some(IpcValue::Array(ids)) => Some(
+                        ids.iter()
+                            .map(|id| match id {
+                                IpcValue::String(id) => Some(id.as_str()),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                let paths = paths_of(raw.as_deref(), c.0.lock().last_items.as_deref());
+                // nothing survived validation: treat it as the person cancelling
+                if paths.is_empty() {
+                    c.finish(failed("cancelled"));
+                } else {
+                    c.finish(picked(paths));
+                }
+                Ok(ok())
+            },
+            invoke "doc-picker:cancel" => |(c, _), cx, _| {
+                if c.is_window_view(cx.sender.view) {
+                    c.finish(failed("cancelled"));
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "doc:attach-available" => |_, _, _| Ok(IpcValue::Bool(true)),
+            later "doc:pick-attachments" => |(c, contents), cx, _, reply| {
+                // a request whose sender is not a window cannot parent a modal picker
+                let Some(parent) = contents.window_of(cx.sender.view) else {
+                    return reply.reply(Ok(failed("unavailable")));
+                };
+                let asker = c.asker_of(cx.sender.view);
+                c.open(Some(parent), asker, reply);
+            },
+            later "doc:attach-list" => |(c, _), cx, _, reply| {
+                list_documents(c.clone(), true, cx.sender.view, reply);
+            },
         }),
     )
 }

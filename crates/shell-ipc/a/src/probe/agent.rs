@@ -56,23 +56,14 @@ use shell_contract::editors::Then;
 use shell_contract::runtime::{PathName, Services};
 use shell_contract::{IpcError, IpcValue, ViewId};
 
-use super::{Log, push};
+use super::{CaseView, Log, lang_str, push};
 use crate::agent::{
     AgentServices, AgentServicesHost, AgentWindowFrame, AgentWindowFrameHost, AppMcpStarted,
     ClaudeSession, Fault, RelayAsker, RelaysStarted, RunnerFault, SessionRef, SkillHooks,
 };
 
-/// the value, `{}` where the case gives none
-fn object_or_empty(value: &Value) -> JsonValue {
-    if value.is_null() {
-        json_value_from_serde(&json!({}))
-    } else {
-        json_value_from_serde(value)
-    }
-}
-
 fn text(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or_default().to_owned()
+    CaseView(value).get(key).str_or("")
 }
 
 /// the window's frame: the view the case says is open; making one logs and opens `window`'s view
@@ -184,27 +175,19 @@ impl AgentServices for Svc {
     }
 
     fn theme(&self) -> String {
-        self.world["theme"].as_str().unwrap_or("system").to_owned()
+        CaseView(&self.world).get("theme").str_or("system")
     }
 
     fn statuses(&self) -> JsonValue {
-        object_or_empty(&self.world["statuses"])
+        CaseView(&self.world).get("statuses").json_or_empty_obj()
     }
 
     fn ai_settings(&self) -> JsonValue {
-        object_or_empty(&self.world["settings"])
+        CaseView(&self.world).get("settings").json_or_empty_obj()
     }
 
     fn open_documents(&self) -> Vec<String> {
-        self.world["documents"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
+        CaseView(&self.world).get("documents").strings()
     }
 
     fn open_path(&self, path: &str) -> bool {
@@ -417,7 +400,7 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>)
     hosts.insert::<AgentServicesHost>(Arc::new(Svc {
         hooks,
         world: world.clone(),
-        lang: case["lang"].as_str().unwrap_or("ko").to_owned(),
+        lang: lang_str(case).to_owned(),
         log,
         uuids: AtomicU64::new(0),
     }));
@@ -429,10 +412,6 @@ thread_local! {
 }
 
 static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
-
-fn text_of(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or_default().to_owned()
-}
 
 /// `a/agent-settle`: a worker polls the case's `temp` folder until no session folder is left
 /// (at most five seconds), then the core answers
@@ -522,13 +501,13 @@ pub fn trigger(
         let input = &args[2];
         hooks.propose_skill(
             AgentSkillProposalInput {
-                title: text_of(input, "title"),
-                name: text_of(input, "name"),
-                description: text_of(input, "description"),
-                body: text_of(input, "body"),
+                title: text(input, "title"),
+                name: text(input, "name"),
+                description: text(input, "description"),
+                body: text(input, "body"),
                 wants_template: input["wantsTemplate"] == json!(true),
-                target_id: text_of(input, "targetId"),
-                suggested_template_path: text_of(input, "suggestedTemplatePath"),
+                target_id: text(input, "targetId"),
+                suggested_template_path: text(input, "suggestedTemplatePath"),
             },
             Vec::new(),
             done,

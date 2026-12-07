@@ -88,12 +88,7 @@ impl H {
     }
 
     fn events(&self, channel: &str) -> Vec<Vec<IpcValue>> {
-        self.kit
-            .take_events()
-            .into_iter()
-            .filter(|(_, name, _)| *name == channel)
-            .map(|(_, _, args)| args)
-            .collect()
+        crate::testkit::events_on(&self.kit, channel)
     }
 
     fn probe_log(&self) -> Vec<Value> {
@@ -113,22 +108,7 @@ impl H {
 
     /// recovery copies on disk, without their metadata
     fn copies(&self) -> Vec<PathBuf> {
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, out);
-                } else if !path.to_string_lossy().ends_with(".meta.json") {
-                    out.push(path);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(&self.userdata().join("mindmap-autosave"), &mut out);
-        out
+        crate::testkit::collect_non_meta_files(&self.userdata().join("mindmap-autosave"))
     }
 
     /// the mind map's own editor: another app's editor may own the same view id in this registry
@@ -163,16 +143,11 @@ fn error_of(value: &IpcValue) -> String {
     }
 }
 
-type Slot<T> = Rc<RefCell<Option<Result<T, IpcError>>>>;
+type Slot<T> = crate::testkit::TestSlot<T>;
 type Then<T> = Box<dyn FnOnce(Result<T, IpcError>)>;
 
 fn slot<T: 'static>() -> (Slot<T>, Then<T>) {
-    let slot: Slot<T> = Rc::default();
-    let keep = slot.clone();
-    (
-        slot,
-        Box::new(move |result| *keep.borrow_mut() = Some(result)),
-    )
+    crate::testkit::outcome_slot()
 }
 
 fn open_granted_file(h: &H, name: &str, content: &str) -> PathBuf {
@@ -1551,45 +1526,21 @@ fn renamed_files_keep_their_grants_and_tell_the_renderer() {
     )));
 }
 
-/// A mind map renderer: its view plus the native origin its calls carry
-struct Renderer {
-    sender: Sender,
-    origin: shell_contract::ipc::NativeRequestOwner,
-}
+struct Renderer(crate::testkit::TestRenderer);
 
 impl Renderer {
     fn new(h: &H, id: u32) -> Renderer {
         let sender = h.kit.view(id, Surface::Mindmap);
         h.app.create_view(sender.view, None);
-        let generation = h
-            .kit
-            .services
-            .views
-            .renderer_generation(sender.view)
-            .unwrap();
-        let origin = h
-            .kit
-            .host::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-            .capture_invocation_root(
-                sender.view,
-                &generation,
-                &shell_contract::hosts::synthetic::SyntheticNativeOrigin::new(),
-            )
-            .unwrap();
-        Renderer { sender, origin }
+        Renderer(crate::testkit::TestRenderer::new(&h.kit, sender))
+    }
+
+    fn sender(&self) -> Sender {
+        self.0.sender
     }
 
     fn call(&self, h: &H, channel: &str, args: Vec<IpcValue>) -> Result<IpcValue, IpcError> {
-        crate::testkit::start_with_owner(
-            &h.reg,
-            self.sender,
-            channel,
-            args,
-            &self.origin,
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .try_recv()
-        .unwrap()
+        self.0.call(&h.reg, channel, args)
     }
 
     fn acknowledge(&self, h: &H, token: &str, ok: bool) -> Result<IpcValue, IpcError> {
@@ -1624,29 +1575,15 @@ fn recovery_target(
     shell_contract::ipc::NativeClosureIssuer,
     shell_contract::ipc::RecoveryOpenTarget,
 ) {
-    use shell_contract::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
-    use shell_contract::runtime::CancelToken;
     let file = h.dir.join(name);
     fs::write(&file, "XMIND-1").unwrap();
     let renderer = Renderer::new(h, id);
-    let view = renderer.sender.view;
-    let generation = h.kit.services.views.renderer_generation(view).unwrap();
-    let cancel = CancelToken::default();
-    let (issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: renderer.origin.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        view,
-        generation,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
+    let (issuer, target) = crate::testkit::bind_recovery_target(
+        &h.kit,
+        renderer.sender().view,
+        renderer.0.origin.clone(),
+        vec![],
+    );
     (renderer, path_str(&file), issuer, target)
 }
 
@@ -1655,8 +1592,7 @@ fn start_recovery(h: &H, path: &str, target: &shell_contract::ipc::RecoveryOpenT
     use main_core::packages::electron_utils::recovery_contract::{
         RecoveryOpenDecision, RecoveryOpenFileRequest,
     };
-    let done = Rc::new(RefCell::new(None));
-    let completed = done.clone();
+    let (done, completed) = crate::testkit::outcome_slot();
     h.app.open_file_with_decision(
         target.view(),
         &RecoveryOpenFileRequest {
@@ -1664,7 +1600,7 @@ fn start_recovery(h: &H, path: &str, target: &shell_contract::ipc::RecoveryOpenT
             decision: RecoveryOpenDecision::Original,
         },
         target,
-        Box::new(move |result| *completed.borrow_mut() = Some(result)),
+        completed,
     );
     done.borrow_mut().take().unwrap().is_ok()
 }
@@ -1681,7 +1617,7 @@ fn recover(h: &H, id: u32, name: &str) -> Recovering {
     assert!(start_recovery(h, &path, &target));
     let receipt = target.committed_seed().unwrap();
     target
-        .retain_native_registration(renderer.origin.clone())
+        .retain_native_registration(renderer.0.origin.clone())
         .unwrap();
     assert_eq!(
         renderer.call(h, "mindmap:consume-pending", vec![]).unwrap(),
@@ -1712,14 +1648,14 @@ fn a_recovery_is_staged_only_under_the_browser_owner_the_host_committed() {
     let h = plain("mindmap-recovery-owner");
     let staged = |view: ViewId| {
         let state = h.app.0.state.borrow();
-        (state.recovery_preparing.contains_key(&view), state.next_gen)
+        (state.recovery_open.is_preparing(view), state.next_gen)
     };
 
     let (renderer, path, _issuer, target) = recovery_target(&h, 21, "uncommitted.xmind");
-    let before = staged(renderer.sender.view);
+    let before = staged(renderer.sender().view);
     assert!(!start_recovery(&h, &path, &target));
     assert!(target.committed_seed().is_none());
-    assert_eq!(staged(renderer.sender.view), before);
+    assert_eq!(staged(renderer.sender().view), before);
     assert!(!before.0);
 
     let (renderer, path, _issuer, target) = recovery_target(&h, 22, "replaced.xmind");
@@ -1732,10 +1668,10 @@ fn a_recovery_is_staged_only_under_the_browser_owner_the_host_committed() {
         .unwrap()
         .commit(|_, _| Ok(()))
         .unwrap();
-    let before = staged(renderer.sender.view);
+    let before = staged(renderer.sender().view);
     assert!(!start_recovery(&h, &path, &target));
     assert!(target.committed_seed().is_none());
-    assert_eq!(staged(renderer.sender.view), before);
+    assert_eq!(staged(renderer.sender().view), before);
     assert!(!before.0);
 
     // the same start under the owner the host committed is taken
@@ -1892,13 +1828,8 @@ fn native_evidence_mindmap_recovery_initialized_is_refused_to_other_surfaces() {
 #[cfg(unix)]
 #[test]
 fn a_saved_map_token_needs_the_view_created_in_the_editor() {
-    use shell_contract::hosts::OwnedEffectsHost;
-    use shell_contract::ipc::{
-        NativeClosureIssuer, NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection,
-        NativeSavedInput, NativeSavedPath, NativeSavedTarget,
-    };
+    use shell_contract::ipc::NativeSavedTarget;
     use shell_contract::runtime::CancelToken;
-    use std::ffi::CString;
 
     let h = plain("saved-token-needs-view");
     h.app.create_view(h.sender.view, None);
@@ -1909,66 +1840,22 @@ fn a_saved_map_token_needs_the_view_created_in_the_editor() {
         .into_iter()
         .find(|editor| editor.saved_surface() == Surface::Mindmap)
         .unwrap();
-    let effects = h.kit.host::<OwnedEffectsHost>();
-    let generation = h
-        .kit
-        .services
-        .views
-        .renderer_generation(h.sender.view)
-        .unwrap();
     let existing = editor
         .capture_document_owner(
             h.sender.view,
-            effects.capture_owner(h.sender.view, &generation).unwrap(),
+            crate::testkit::capture_owner(&h.kit, h.sender.view),
         )
         .unwrap();
     let path = h.dir.join("saved.xmind");
     fs::write(&path, b"old map").unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Mindmap,
-            existing.view,
-            NativeSaveSelection::ExactPath(path.clone()),
-            existing.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-    let parent = fs::File::open(path.parent().unwrap()).unwrap();
-    let directory = file_commit::PrivateDirectory::create(&parent).unwrap();
-    let stage = directory
-        .create_stage(0o600)
-        .unwrap()
-        .quarantine()
-        .ok()
-        .unwrap();
-    let stage = stage.write_owned(b"saved map".to_vec()).ok().unwrap();
-    let name = CString::new(path.file_name().unwrap().to_str().unwrap()).unwrap();
-    let stage = stage
-        .prepare(&parent, &name, &path, file_commit::PublicationMode::Replace)
-        .ok()
-        .unwrap();
-    let (publication, snapshot) = effects
-        .publish_native_staged_write(
-            &selection,
-            &[],
-            &CancelToken::default(),
-            &CancelToken::default(),
-            &[],
-            stage,
-        )
-        .ok()
-        .unwrap();
-    let input = NativeSavedInput::from_written_snapshot(publication.clone(), snapshot).unwrap();
+    let (input, saved_path) =
+        crate::testkit::saved_input(&h.kit, Surface::Mindmap, &existing, &path, b"saved map");
 
     let view = h.kit.view(2, Surface::Mindmap).view;
-    let generation = h.kit.services.views.renderer_generation(view).unwrap();
-    let (_issuer, reservation, browser) =
-        NativeClosureIssuer::new_with_owner(view, generation.clone());
+    let (generation, _issuer, reservation, browser) = crate::testkit::new_closure(&h.kit, view);
     let target = NativeSavedTarget::prepare(
         input,
-        NativeSavedPath::Selected(publication),
+        saved_path,
         Surface::Mindmap,
         view,
         generation,

@@ -556,250 +556,17 @@ pub fn factory() -> crate::Factory<dyn Integrations> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Mutex;
 
-    use shell_contract::hosts::{Clipboard, Dialogs, MainWindow, MessageBox, MessageBoxAnswer};
-    use shell_contract::ipc::Sender;
-    use shell_contract::runtime::CancelToken;
     use shell_contract::{Surface, ViewId, WindowId};
 
     use super::*;
+    use crate::testkit::{
+        ChannelThread, FakeClipboard, FakeMainWindow, InlineThread, RecordingDialogs, SubPaths,
+        call_context, field_of, obj, s, temp_dir,
+    };
 
     const SKILL: &str =
         "---\nname: seuoffice\nversion: 2.0.0\nmetadata:\n  cli: '>=1.4.0'\n---\nbody\n";
-
-    struct TestCore;
-    impl Thread for TestCore {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            job();
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-
-    struct ManualCore(std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>);
-    impl Thread for ManualCore {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            self.0.send(job).unwrap();
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-
-    struct Dir {
-        user_data: PathBuf,
-        downloads: PathBuf,
-    }
-    impl AppPaths for Dir {
-        fn path(&self, name: PathName) -> PathBuf {
-            match name {
-                PathName::Downloads => self.downloads.clone(),
-                _ => self.user_data.clone(),
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct Pc {
-        picks: Mutex<Vec<Option<PathBuf>>>,
-        save: Mutex<Option<PathBuf>>,
-        seen_open: Mutex<Vec<(Option<WindowId>, FileDialog)>>,
-        seen_save: Mutex<Vec<FileDialog>>,
-        clip: Mutex<Vec<String>>,
-    }
-    fn synthetic_owned_dialog_admit(
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<(), String> {
-        let source = origin
-            .context
-            .renderer()
-            .ok_or("synthetic dialog source is unbound")?;
-        let target = destination
-            .context
-            .renderer()
-            .ok_or("synthetic dialog destination is unbound")?;
-        let source_loss = origin.loss_token();
-        let target_loss = destination.loss_token();
-        source
-            .with_active_pair(target, || {
-                shell_contract::runtime::CancelToken::with_active_all(
-                    [
-                        Some(cancel),
-                        Some(pending),
-                        source_loss.as_ref(),
-                        target_loss.as_ref(),
-                    ],
-                    || (),
-                )
-            })
-            .flatten()
-            .ok_or_else(|| "Renderer document is no longer available.".into())
-    }
-
-    impl Dialogs for Pc {
-        shell_contract::synthetic_recovery_dialog_methods!();
-        fn message_prepared(
-            &self,
-            parent: Option<shell_contract::WindowId>,
-            options: shell_contract::hosts::MessageBox,
-            target: shell_contract::ipc::RecoveryOpenTarget,
-            snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-            done: Box<dyn FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::recovery_dialog(
-                &target,
-                &snapshot,
-                || self.message(parent, &options),
-            ));
-        }
-        fn save_prepared(
-            &self,
-            parent: Option<shell_contract::WindowId>,
-            options: shell_contract::hosts::FileDialog,
-            target: shell_contract::ipc::RecoveryOpenTarget,
-            snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-            done: Box<
-                dyn FnOnce(Result<Option<shell_contract::ipc::RecoveryPreparedDestination>, String>)
-                    + Send,
-            >,
-        ) {
-            done(shell_contract::hosts::synthetic::recovery_save(
-                &target,
-                &snapshot,
-                || self.save(parent, &options),
-            ));
-        }
-        fn open_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<Vec<std::path::PathBuf>>, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.open(parent, &options)),
-            );
-        }
-        fn save_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.save(parent, &options)),
-            );
-        }
-        fn message_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: MessageBox,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.message(parent, &options)),
-            );
-        }
-        fn save_owned_many(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::admit_many(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                || self.save(parent, &options),
-            ));
-        }
-        fn message_owned_many(
-            &self,
-            parent: Option<WindowId>,
-            options: MessageBox,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::admit_many(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                || self.message(parent, &options),
-            ));
-        }
-        fn open(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<Vec<PathBuf>> {
-            self.seen_open
-                .lock()
-                .unwrap()
-                .push((parent, options.clone()));
-            self.picks.lock().unwrap().remove(0).map(|p| vec![p])
-        }
-        fn save(&self, _: Option<WindowId>, options: &FileDialog) -> Option<PathBuf> {
-            self.seen_save.lock().unwrap().push(options.clone());
-            self.save.lock().unwrap().clone()
-        }
-        fn message(&self, _: Option<WindowId>, _: &MessageBox) -> MessageBoxAnswer {
-            unreachable!("integrations asks no question")
-        }
-        fn error(&self, _: &str, _: &str) {}
-    }
-    impl Clipboard for Pc {
-        fn read_text(&self) -> String {
-            String::new()
-        }
-        fn write_text(&self, text: &str) {
-            self.clip.lock().unwrap().push(text.to_owned());
-        }
-        fn read_html(&self) -> String {
-            String::new()
-        }
-        fn write_html(&self, _: &str, _: Option<&str>) {}
-        fn read_image_png(&self) -> Vec<u8> {
-            Vec::new()
-        }
-        fn write_image_png(&self, _: &[u8]) {}
-        fn available_formats(&self) -> Vec<String> {
-            Vec::new()
-        }
-    }
-
-    struct Main;
-    impl MainWindow for Main {
-        fn view(&self) -> Option<ViewId> {
-            Some(ViewId(1))
-        }
-        fn window(&self) -> Option<WindowId> {
-            Some(WindowId(1))
-        }
-    }
 
     /// The skill table over real folders: a SKILL.md this app wrote is in the
     /// ledger and equal to the bundled bytes (installed), in the ledger and
@@ -966,39 +733,39 @@ mod tests {
 
     struct Rig {
         dir: PathBuf,
-        pc: Arc<Pc>,
+        dialogs: Arc<RecordingDialogs>,
+        clip: Arc<FakeClipboard>,
         port: IntegrationsPort,
     }
 
     fn rig_with(name: &str, packaged: bool, resources: &str, skill: Option<&str>) -> Rig {
-        let dir = std::env::temp_dir().join(format!(
-            "shell-a-integrations-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp_dir("shell-a-integrations", name);
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::create_dir_all(dir.join("data")).unwrap();
         if let Some(skill) = skill {
             std::fs::write(dir.join("SKILL.md"), skill).unwrap();
         }
         std::fs::write(dir.join("package.json"), r#"{"version":"1.4.2"}"#).unwrap();
-        let pc = Arc::new(Pc::default());
+        let dialogs = Arc::new(RecordingDialogs::default());
+        let clip = Arc::new(FakeClipboard::default());
         let port = IntegrationsPort::new(
-            Arc::new(Dir {
-                user_data: dir.join("data"),
-                downloads: dir.join("downloads"),
-            }),
-            pc.clone(),
-            pc.clone(),
-            Arc::new(Main),
+            Arc::new(SubPaths::downloads(dir.join("data"), dir.join("downloads"))),
+            dialogs.clone(),
+            clip.clone(),
+            Arc::new(FakeMainWindow::fixed(ViewId(1), WindowId(1))),
             Arc::new(Skills {
                 root: dir.clone(),
                 packaged,
                 resources: resources.into(),
             }),
-            Arc::new(TestCore),
+            Arc::new(InlineThread::current()),
         );
-        Rig { dir, pc, port }
+        Rig {
+            dir,
+            dialogs,
+            clip,
+            port,
+        }
     }
 
     fn rig(name: &str) -> Rig {
@@ -1011,16 +778,7 @@ mod tests {
     }
 
     fn call(f: impl FnOnce(&CallContext, Responder)) -> Result<IpcValue, IpcError> {
-        let cx = CallContext {
-            sender: Sender {
-                view: ViewId(5),
-                window: WindowId(2),
-                surface: Surface::Docs,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        };
+        let cx = call_context(5, 2, Surface::Docs);
         let (send, receive) = std::sync::mpsc::channel();
         f(
             &cx,
@@ -1033,26 +791,9 @@ mod tests {
             .expect("answered")
     }
 
-    fn obj(entries: &[(&str, IpcValue)]) -> IpcValue {
-        IpcValue::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.clone()))
-                .collect(),
-        )
-    }
-
-    fn s(text: &str) -> IpcValue {
-        IpcValue::String(text.into())
-    }
-
     fn field(value: &IpcValue, key: &str) -> IpcValue {
         match value {
-            IpcValue::Object(entries) => entries
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-                .unwrap_or(IpcValue::Undefined),
+            IpcValue::Object(_) => field_of(value, key).unwrap_or(IpcValue::Undefined),
             other => panic!("not an object: {other:?}"),
         }
     }
@@ -1089,20 +830,12 @@ mod tests {
     #[test]
     fn install_holds_shared_settings_queue_through_core_reply() {
         let mut r = rig("install-queued");
-        let (post, core_jobs) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        r.port.core = Arc::new(ManualCore(post));
+        let (core, pump) = ChannelThread::pair();
+        let core_jobs = pump.0;
+        r.port.core = core;
         let settings_path = r.port.settings_path();
         let queue = main_core::shell::app_settings::queue::for_path(&settings_path);
-        let cx = CallContext {
-            sender: Sender {
-                view: ViewId(5),
-                window: WindowId(2),
-                surface: Surface::Docs,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        };
+        let cx = call_context(5, 2, Surface::Docs);
         let (answered, answer) = std::sync::mpsc::channel();
         r.port.integrations_install_skill(
             &cx,
@@ -1152,10 +885,7 @@ mod tests {
             let got = call(|cx, re| r.port.integrations_copy_text(cx, vec![text], re));
             assert_eq!(got, Ok(IpcValue::Undefined));
         }
-        assert_eq!(
-            *r.pc.clip.lock().unwrap(),
-            vec!["seuoffice --help".to_owned()]
-        );
+        assert_eq!(*r.clip.text.lock().unwrap(), "seuoffice --help");
     }
 
     #[test]
@@ -1307,7 +1037,11 @@ mod tests {
             message(install(&r, obj(&[("dir", s(&mine))]))),
             "unknown skill target"
         );
-        *r.pc.picks.lock().unwrap() = vec![Some(PathBuf::from(&mine)), None];
+        r.dialogs
+            .opens
+            .lock()
+            .unwrap()
+            .extend([Some(vec![PathBuf::from(&mine)]), None]);
         let picked = call(|cx, re| r.port.integrations_pick_skill_dir(cx, vec![s("Pick")], re));
         assert_eq!(picked, Ok(s(&mine)));
         let got = install(&r, obj(&[("dir", s(&mine))])).unwrap();
@@ -1327,14 +1061,14 @@ mod tests {
     #[test]
     fn the_folder_dialog_opens_over_the_shell_window_with_the_renderers_title() {
         let r = rig("pick-dialog");
-        *r.pc.picks.lock().unwrap() = vec![None, None];
+        r.dialogs.opens.lock().unwrap().extend([None, None]);
         call(|cx, re| {
             r.port
                 .integrations_pick_skill_dir(cx, vec![s("Choose a folder")], re)
         })
         .unwrap();
         call(|cx, re| r.port.integrations_pick_skill_dir(cx, vec![], re)).unwrap();
-        let seen = r.pc.seen_open.lock().unwrap();
+        let seen = r.dialogs.seen_open.lock().unwrap();
         assert_eq!(seen[0].0, Some(WindowId(1)));
         assert_eq!(seen[0].1.title.as_deref(), Some("Choose a folder"));
         assert_eq!(
@@ -1382,7 +1116,11 @@ mod tests {
     #[test]
     fn a_refused_write_rejects_with_its_message_and_leaves_the_ledger_alone() {
         let r = rig("refused");
-        *r.pc.picks.lock().unwrap() = vec![Some(r.dir.join("refused"))];
+        r.dialogs
+            .opens
+            .lock()
+            .unwrap()
+            .push_back(Some(vec![r.dir.join("refused")]));
         call(|cx, re| r.port.integrations_pick_skill_dir(cx, vec![s("t")], re)).unwrap();
         let dir = r.dir.join("refused").to_string_lossy().into_owned();
         let got = install(&r, obj(&[("dir", s(&dir))]));
@@ -1425,14 +1163,18 @@ mod tests {
     fn the_zip_is_saved_where_the_person_chose_and_nothing_is_written_on_cancel() {
         let r = rig("zip");
         let target = r.dir.join("out.zip");
-        *r.pc.save.lock().unwrap() = Some(target.clone());
+        r.dialogs
+            .saves
+            .lock()
+            .unwrap()
+            .push_back(Some(target.clone()));
         let got = call(|cx, re| r.port.integrations_save_skill_zip(cx, vec![s("Save")], re));
         assert_eq!(got, Ok(s(&target.to_string_lossy())));
         assert_eq!(
             std::fs::read(&target).unwrap(),
             [b"ZIP:".as_slice(), SKILL.as_bytes()].concat()
         );
-        let asked = r.pc.seen_save.lock().unwrap()[0].clone();
+        let asked = r.dialogs.seen_save.lock().unwrap()[0].1.clone();
         assert_eq!(asked.title.as_deref(), Some("Save"));
         assert_eq!(
             asked.default_path,
@@ -1458,11 +1200,20 @@ mod tests {
     #[test]
     fn a_zip_that_cannot_be_built_or_written_rejects() {
         let r = rig_with("zip-fail", false, "/r", Some("no version here"));
-        *r.pc.save.lock().unwrap() = Some(r.dir.join("out.zip"));
+        r.dialogs
+            .saves
+            .lock()
+            .unwrap()
+            .push_back(Some(r.dir.join("out.zip")));
         let got = call(|cx, re| r.port.integrations_save_skill_zip(cx, vec![s("Save")], re));
         assert_eq!(message(got), "zip failed");
         let unwritable = rig("zip-unwritable");
-        *unwritable.pc.save.lock().unwrap() = Some(unwritable.dir.join("missing-dir/out.zip"));
+        unwritable
+            .dialogs
+            .saves
+            .lock()
+            .unwrap()
+            .push_back(Some(unwritable.dir.join("missing-dir/out.zip")));
         let got = call(|cx, re| {
             unwritable
                 .port

@@ -264,14 +264,6 @@ pub struct StateRest<'a> {
     pub element_clipboard: &'a mut Option<ElementClipboard>,
 }
 
-pub(super) struct PendingRecoverySeed {
-    pub ticket: u64,
-    pub target: shell_contract::ipc::RecoveryOpenTarget,
-    pub snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-    pub done: main_core::packages::electron_utils::recovery_contract::RecoveryOpenDone,
-    pub subscriptions: Vec<shell_contract::runtime::CancelSubscription>,
-}
-
 struct Attachment {
     slot: usize,
     owner: super::engine::RenderOwner,
@@ -300,7 +292,8 @@ pub struct AppState {
     pub ai_window_lives: main_core::slides::ai_proposal::WindowLives,
     /// `pendingOpenPath`
     pub pending_open_path: Option<String>,
-    pub(super) owned_seeds: HashMap<ViewId, super::owned_seed::OwnedSeed>,
+    pub(super) owned_seeds:
+        crate::owned_seed::OwnedSeedSlot<main_core::slides::seed_queue::SeedEntry>,
     pub(super) saved_loads: HashMap<ViewId, super::saved_load::SavedLoad>,
     pub(super) native_actor_owners: HashMap<
         ViewId,
@@ -317,16 +310,8 @@ pub struct AppState {
         ViewId,
         main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest,
     >,
-    pub(super) pending_recovery_seeds: HashMap<ViewId, PendingRecoverySeed>,
-    pub(super) recovery_seeds: HashMap<
-        ViewId,
-        (
-            shell_contract::ipc::RecoveryOpenTarget,
-            Option<shell_contract::ipc::RecoverySeedReceipt>,
-            super::recovery::PreparedRecovery,
-        ),
-    >,
-    pub(super) recovery_applying: HashMap<ViewId, super::recovery::RecoveryApplying>,
+    pub(super) recovery_open:
+        crate::owned_recovery::RecoveryOpenBook<super::recovery::PreparedRecovery, u64>,
     pub slide_clipboard: Option<SlideClipboard>,
     pub last_slide_paste: HashMap<ViewId, LastSlidePaste>,
     pub element_clipboard: Option<ElementClipboard>,
@@ -342,8 +327,7 @@ pub struct AppState {
     pub save_as_waiters: HashMap<ViewId, SaveAsWaiter>,
     pub(super) owned_saves: HashMap<String, super::owned_save::PendingSave>,
     pub(super) owned_writes: HashMap<String, super::owned_save::PendingWrite>,
-    pub(super) generated_publications:
-        HashMap<String, super::export::owned::PendingGeneratedPublication>,
+    pub(super) generated_publications: crate::generated_pub::GeneratedPubMap,
     pub(super) owned_closes: HashMap<String, super::owned_close::PendingClose>,
     /// `autoSavePrefByWc`
     pub auto_save_pref: HashMap<ViewId, bool>,

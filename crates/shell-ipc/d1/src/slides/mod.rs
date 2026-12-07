@@ -501,6 +501,43 @@ struct SlidesEditors {
     app: App,
 }
 
+impl SlidesEditors {
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_rename(
+        &self,
+        view: ViewId,
+        old_path: &Path,
+        new_path: &Path,
+        kind: crate::owned_rename::EditorRenameKind<'_>,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        then: Then<()>,
+    ) {
+        let is_recovery = matches!(kind, crate::owned_rename::EditorRenameKind::Recovery(..));
+        let authority = match kind.into_authority(true) {
+            Ok(authority) => authority,
+            Err(error) => return then(Err(error)),
+        };
+        self.app.rename_path_with(
+            view,
+            &old_path.to_string_lossy(),
+            &new_path.to_string_lossy(),
+            authority,
+            destination.clone(),
+            participants,
+            cancel,
+            pending,
+            additional,
+            is_recovery,
+            then,
+        );
+        self.app.pump();
+    }
+}
+
 impl DocumentEditors for SlidesEditors {
     fn saved_surface(&self) -> shell_contract::Surface {
         shell_contract::Surface::Slides
@@ -653,114 +690,7 @@ impl DocumentEditors for SlidesEditors {
         );
     }
 
-    fn file_renamed_owned(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        self.app.rename_path_owned(
-            view,
-            &old_path.to_string_lossy(),
-            &new_path.to_string_lossy(),
-            origin,
-            destination,
-            cancel,
-            pending,
-            then,
-        );
-        self.app.pump();
-    }
-    fn file_renamed_many_owned_extra(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        self.app.rename_path_many_owned_extra(
-            view,
-            &old_path.to_string_lossy(),
-            &new_path.to_string_lossy(),
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-        self.app.pump();
-    }
-
-    fn file_renamed_existing_document(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        authority: &shell_contract::ipc::NativeSaveRevisionAuthority,
-        expected_path: &Path,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>,
-    ) {
-        self.app.rename_path_revision(
-            view,
-            &old_path.to_string_lossy(),
-            &new_path.to_string_lossy(),
-            authority,
-            expected_path,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            Box::new(move |result| then(result.map(|()| None))),
-        );
-        self.app.pump();
-    }
-
-    fn file_renamed_recovery(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        self.app.rename_path_recovery(
-            view,
-            &old_path.to_string_lossy(),
-            &new_path.to_string_lossy(),
-            receipt,
-            receiver,
-            destination,
-            participants,
-            cancel,
-            pending,
-            then,
-        );
-        self.app.pump();
-    }
+    crate::owned_rename::delegate_editor_renames!();
 
     /// The File menu's `slides:menu` command: `pdf`, `png` and `jpg` are the
     /// menu's export-pdf, export-images and export-images-jpg
@@ -789,25 +719,24 @@ impl SlidesDocuments for SlidesDocs {
 impl shell_contract::slides::SlidesRecentFiles for SlidesDocs {
     fn prepare_moved_owned(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
         cancel: &CancelToken,
         pending: &CancelToken,
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<shell_contract::slides::OwnedRecentMove, String> {
-        self.app
-            .prepare_recent_move(origin, destination, &[], cancel, pending, &[], effects)
+        self.prepare_moved_many_owned_extra(origin, destination, &[], cancel, pending, &[], effects)
     }
     fn prepare_moved_many_owned(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
         cancel: &CancelToken,
         pending: &CancelToken,
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<shell_contract::slides::OwnedRecentMove, String> {
-        self.app.prepare_recent_move(
+        self.prepare_moved_many_owned_extra(
             origin,
             destination,
             participants,
@@ -827,10 +756,11 @@ impl shell_contract::slides::SlidesRecentFiles for SlidesDocs {
         additional: &[CancelToken],
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<shell_contract::slides::OwnedRecentMove, String> {
-        self.app.prepare_recent_move(
-            origin,
-            destination,
-            participants,
+        let mut targets = participants.to_vec();
+        targets.push(destination.clone());
+        self.app.prepare_recent_move_with(
+            crate::owned_rename::RenameAuthority::Owned(origin.clone()),
+            targets,
             cancel,
             pending,
             additional,
@@ -848,14 +778,18 @@ impl shell_contract::slides::SlidesRecentFiles for SlidesDocs {
         pending: &CancelToken,
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<shell_contract::slides::OwnedRecentMove, String> {
-        self.app.prepare_recent_move_recovery(
-            receipt,
-            snapshot,
-            receiver,
-            destination,
-            participants,
+        let mut targets = participants.to_vec();
+        targets.push(destination.clone());
+        self.app.prepare_recent_move_with(
+            crate::owned_rename::RenameAuthority::RecoverySnapshot {
+                receipt: receipt.clone(),
+                snapshot: snapshot.clone(),
+                receiver: receiver.clone(),
+            },
+            targets,
             cancel,
             pending,
+            &[],
             effects,
         )
     }
@@ -868,9 +802,9 @@ impl shell_contract::slides::SlidesRecentFiles for SlidesDocs {
         additional: &[CancelToken],
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<shell_contract::slides::OwnedRecentMove, String> {
-        self.app.prepare_recent_move_existing(
-            binding,
-            participants,
+        self.app.prepare_recent_move_with(
+            crate::owned_rename::RenameAuthority::Native(binding.clone()),
+            participants.to_vec(),
             cancel,
             pending,
             additional,
@@ -926,12 +860,6 @@ impl App {
             return;
         }
         saved_load::abandon(self, view);
-        let pending = self.state.borrow_mut().pending_recovery_seeds.remove(&view);
-        if let Some(pending) = pending {
-            (pending.done)(Err(main_core::shell::renderer_disposal::Failure(
-                "The presentation view was closed".into(),
-            )));
-        }
         recovery::abandon_recovery(self, view);
         self.close_narration_microphone(view);
         self.release_recovery(view);
@@ -948,7 +876,7 @@ impl App {
             state.last_slide_paste.remove(&view);
             state.auto_save_pref.remove(&view);
             state.seeds.forget(f64::from(view.0));
-            owned_seed::forget_seed_on_view_gone(&mut state, view);
+            state.owned_seeds.forget_unreferenced(view);
             state.headless_targets.remove(&view);
             let at = state.close_waiters.iter().rposition(|w| w.0 == view);
             at.map(|at| state.close_waiters.remove(at).2)
@@ -1017,168 +945,81 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
     on_view_gone(services, move |view| gone.view_gone(view));
     app.schedule_recovery_tick();
 
-    let mut routes = vec![
+    macro_rules! app_routes {
+        ($($kind:ident $ch:literal => $handler:path),* $(,)?) => {
+            vec![$($kind(&app, $ch, $handler)),*]
+        };
+    }
+    let mut routes = app_routes!(
         // lifecycle
-        later(&app, "slides:open", lifecycle::open),
-        later(&app, "slides:open-path", lifecycle::open_path),
-        later(
-            &app,
-            "slides:consume-pending-open",
-            lifecycle::consume_pending_open,
-        ),
-        now(
-            &app,
-            "slides:recovery-initialized",
-            recovery::recovery_initialized,
-        ),
-        now(&app, "slides:new-blank", lifecycle::new_blank),
-        later(&app, "slides:recent", lifecycle::recent),
-        later(&app, "slides:save", owned_save::save),
-        later(&app, "slides:save-as", owned_save::save_as),
-        later(
-            &app,
-            "slides:save-into-project",
-            owned_save::save_into_project,
-        ),
-        now(&app, "slides:is-dirty", lifecycle::is_dirty),
-        on(&app, "slides:autosave-pref", lifecycle::autosave_pref),
-        on(
-            &app,
-            "slides:close-save-result",
-            lifecycle::close_save_result,
-        ),
-        now(&app, "slides:undo", lifecycle::undo),
-        now(&app, "slides:redo", lifecycle::redo),
-        now(
-            &app,
-            "slides:history-batch-begin",
-            lifecycle::history_batch_begin,
-        ),
-        now(
-            &app,
-            "slides:history-batch-end",
-            lifecycle::history_batch_end,
-        ),
-        now(
-            &app,
-            "slides:get-render-slides",
-            lifecycle::get_render_slides,
-        ),
+        later "slides:open" => lifecycle::open,
+        later "slides:open-path" => lifecycle::open_path,
+        later "slides:consume-pending-open" => lifecycle::consume_pending_open,
+        now "slides:recovery-initialized" => recovery::recovery_initialized,
+        now "slides:new-blank" => lifecycle::new_blank,
+        later "slides:recent" => lifecycle::recent,
+        later "slides:save" => owned_save::save,
+        later "slides:save-as" => owned_save::save_as,
+        later "slides:save-into-project" => owned_save::save_into_project,
+        now "slides:is-dirty" => lifecycle::is_dirty,
+        on "slides:autosave-pref" => lifecycle::autosave_pref,
+        on "slides:close-save-result" => lifecycle::close_save_result,
+        now "slides:undo" => lifecycle::undo,
+        now "slides:redo" => lifecycle::redo,
+        now "slides:history-batch-begin" => lifecycle::history_batch_begin,
+        now "slides:history-batch-end" => lifecycle::history_batch_end,
+        now "slides:get-render-slides" => lifecycle::get_render_slides,
         // export and pickers
-        now(&app, "slides:pick-export-dir", export::pick_export_dir),
-        now(
-            &app,
-            "slides:pick-export-pdf-path",
-            export::pick_export_pdf_path,
-        ),
-        later(&app, "slides:export-images", export::export_images),
-        now(
-            &app,
-            "slides:ask-withheld-export",
-            export::ask_withheld_export,
-        ),
-        later(&app, "slides:export-pdf", export::export_pdf),
-        now(&app, "slides:save-picture", export::save_picture),
-        now(
-            &app,
-            "slides:consume-headless-export",
-            export::consume_headless_export,
-        ),
-        on(
-            &app,
-            "slides:headless-export-done",
-            export::headless_export_done,
-        ),
+        now "slides:pick-export-dir" => export::pick_export_dir,
+        now "slides:pick-export-pdf-path" => export::pick_export_pdf_path,
+        later "slides:export-images" => export::export_images,
+        now "slides:ask-withheld-export" => export::ask_withheld_export,
+        later "slides:export-pdf" => export::export_pdf,
+        now "slides:save-picture" => export::save_picture,
+        now "slides:consume-headless-export" => export::consume_headless_export,
+        on "slides:headless-export-done" => export::headless_export_done,
         // fonts, templates, hand-off
-        now(
-            &app,
-            "slides:font-install-local",
-            export::font_install_local,
-        ),
-        now(
-            &app,
-            "slides:private-font-faces",
-            export::private_font_faces,
-        ),
-        now(&app, "slides:private-font-data", export::private_font_data),
-        now(&app, "slides:template-bytes", export::template_bytes),
-        later(
-            &app,
-            "slides:template-cover-render",
-            export::template_cover_render,
-        ),
-        now(&app, "slides:handoff-take", export::handoff_take),
-        now(
-            &app,
-            "slides:handoff-run-started",
-            export::handoff_run_started,
-        ),
+        now "slides:font-install-local" => export::font_install_local,
+        now "slides:private-font-faces" => export::private_font_faces,
+        now "slides:private-font-data" => export::private_font_data,
+        now "slides:template-bytes" => export::template_bytes,
+        later "slides:template-cover-render" => export::template_cover_render,
+        now "slides:handoff-take" => export::handoff_take,
+        now "slides:handoff-run-started" => export::handoff_run_started,
         // narration microphone
-        later(&app, "slides:microphone-access", export::microphone_access),
-        on(
-            &app,
-            "slides:microphone-release",
-            export::microphone_release,
-        ),
+        later "slides:microphone-access" => export::microphone_access,
+        on "slides:microphone-release" => export::microphone_release,
         // generated pages
-        later(
-            &app,
-            "slides:local-page-generate",
-            export::local_page_generate,
-        ),
-        now(
-            &app,
-            "slides:land-generated-pages",
-            generate::land_generated_pages,
-        ),
+        later "slides:local-page-generate" => export::local_page_generate,
+        now "slides:land-generated-pages" => generate::land_generated_pages,
         // attachments
-        now(&app, "slides:files-pick", files::files_pick),
-        now(&app, "slides:files-add", files::files_add),
-        now(
-            &app,
-            "slides:files-add-pasted-image",
-            files::files_add_pasted_image,
-        ),
-        later(&app, "slides:files-read", files::files_read),
-        now(&app, "slides:files-read-image", files::files_read_image),
+        now "slides:files-pick" => files::files_pick,
+        now "slides:files-add" => files::files_add,
+        now "slides:files-add-pasted-image" => files::files_add_pasted_image,
+        later "slides:files-read" => files::files_read,
+        now "slides:files-read-image" => files::files_read_image,
         // presenter and show
-        later(&app, "slides:presenter-start", presenter::presenter_start),
-        on(&app, "slides:presenter-sync", presenter::presenter_sync),
-        on(&app, "slides:presenter-ink", presenter::presenter_ink),
-        later(&app, "slides:presenter-swap", presenter::presenter_swap),
-        now(&app, "slides:presenter-end", presenter::presenter_end),
-        now(&app, "slides:audience-ready", presenter::audience_ready),
-        on(&app, "slides:audience-nav", presenter::audience_nav),
-        later(&app, "slides:show-fullscreen", presenter::show_fullscreen),
+        later "slides:presenter-start" => presenter::presenter_start,
+        on "slides:presenter-sync" => presenter::presenter_sync,
+        on "slides:presenter-ink" => presenter::presenter_ink,
+        later "slides:presenter-swap" => presenter::presenter_swap,
+        now "slides:presenter-end" => presenter::presenter_end,
+        now "slides:audience-ready" => presenter::audience_ready,
+        on "slides:audience-nav" => presenter::audience_nav,
+        later "slides:show-fullscreen" => presenter::show_fullscreen,
         // clipboards
-        now(
-            &app,
-            "slides:has-slide-clipboard",
-            clipboard::has_slide_clipboard,
-        ),
-        now(&app, "slides:copy-slides", clipboard::copy_slides),
-        now(&app, "slides:paste-slide", clipboard::paste_slide),
-        now(&app, "slides:repaste-slide", clipboard::repaste_slide),
-        now(
-            &app,
-            "slides:clipboard-external",
-            clipboard::clipboard_external,
-        ),
-        now(&app, "slides:clipboard-probe", clipboard::clipboard_probe),
-        now(&app, "slides:copy-elements", clipboard::copy_elements),
-        now(
-            &app,
-            "slides:copy-elements-image",
-            clipboard::copy_elements_image,
-        ),
-        now(&app, "slides:paste-elements", clipboard::paste_elements),
-        now(
-            &app,
-            "slides:duplicate-elements",
-            clipboard::duplicate_elements,
-        ),
-        now(&app, "slides:native-clipboard", clipboard::native_clipboard),
-    ];
+        now "slides:has-slide-clipboard" => clipboard::has_slide_clipboard,
+        now "slides:copy-slides" => clipboard::copy_slides,
+        now "slides:paste-slide" => clipboard::paste_slide,
+        now "slides:repaste-slide" => clipboard::repaste_slide,
+        now "slides:clipboard-external" => clipboard::clipboard_external,
+        now "slides:clipboard-probe" => clipboard::clipboard_probe,
+        now "slides:copy-elements" => clipboard::copy_elements,
+        now "slides:copy-elements-image" => clipboard::copy_elements_image,
+        now "slides:paste-elements" => clipboard::paste_elements,
+        now "slides:duplicate-elements" => clipboard::duplicate_elements,
+        now "slides:native-clipboard" => clipboard::native_clipboard,
+    );
     routes.extend(edits::routes(&app));
     routes.extend(edit_ops::routes(&app));
     routes.extend(reads::routes(&app));

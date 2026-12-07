@@ -150,104 +150,72 @@ impl FamilyHost {
     }
 }
 
-impl DocsBridgeHost for FamilyHost {
-    fn web_contents_alive(&mut self, wc_id: i64) -> bool {
-        self.alive(wc_id)
-    }
+macro_rules! impl_bridge_host {
+    ($trait:ident, $cmd:ty, $authorize:ident, $abandon:ident) => {
+        impl $trait for FamilyHost {
+            fn web_contents_alive(&mut self, wc_id: i64) -> bool {
+                self.alive(wc_id)
+            }
 
-    /// `wc.once('destroyed', ..)`: the views' destruction is listened to once, for every tab
-    fn watch_destroyed(&mut self, _wc_id: i64) {}
+            // `wc.once('destroyed', ..)`: views' destruction is listened to once for every tab.
+            fn watch_destroyed(&mut self, _wc_id: i64) {}
 
-    fn send_command(
-        &mut self,
-        wc_id: i64,
-        request_id: &str,
-        command: McpEditorCommandName,
-        payload: Option<&JsonValue>,
-    ) {
-        self.send(wc_id, request_id, command.as_str(), payload);
-    }
+            fn send_command(
+                &mut self,
+                wc_id: i64,
+                request_id: &str,
+                command: $cmd,
+                payload: Option<&JsonValue>,
+            ) {
+                self.send(wc_id, request_id, command.as_str(), payload);
+            }
 
-    fn set_timeout(&mut self, ms: f64) -> u64 {
-        FamilyHost::set_timeout(self, ms)
-    }
+            fn set_timeout(&mut self, ms: f64) -> u64 {
+                FamilyHost::set_timeout(self, ms)
+            }
 
-    fn clear_timeout(&mut self, timer: u64) {
-        self.common.clock.clear(timer);
-    }
+            fn clear_timeout(&mut self, timer: u64) {
+                self.common.clock.clear(timer);
+            }
 
-    fn settle(&mut self, op: u64, outcome: Settled) {
-        self.common
-            .settled
-            .borrow_mut()
-            .push((self.kind, op, outcome));
-    }
+            fn settle(&mut self, op: u64, outcome: Settled) {
+                self.common
+                    .settled
+                    .borrow_mut()
+                    .push((self.kind, op, outcome));
+            }
 
-    fn exists_sync(&mut self, path: &str) -> bool {
-        std::path::Path::new(path).exists()
-    }
+            fn exists_sync(&mut self, path: &str) -> bool {
+                std::path::Path::new(path).exists()
+            }
 
-    fn authorize_save(&mut self, wc_id: i64, file_path: &str) {
-        if let Some(view) = view_of(wc_id) {
-            self.common.tabs.authorize_docs_save(view, file_path);
+            fn authorize_save(&mut self, wc_id: i64, file_path: &str) {
+                if let Some(view) = view_of(wc_id) {
+                    self.common.tabs.$authorize(view, file_path);
+                }
+            }
+
+            fn abandon_blank_tab(&mut self, wc_id: i64) {
+                if let Some(view) = view_of(wc_id) {
+                    self.common.tabs.$abandon(view);
+                }
+            }
         }
-    }
-
-    fn abandon_blank_tab(&mut self, wc_id: i64) {
-        if let Some(view) = view_of(wc_id) {
-            self.common.tabs.abandon_blank_docs_tab(view);
-        }
-    }
+    };
 }
 
-impl SheetsBridgeHost for FamilyHost {
-    fn web_contents_alive(&mut self, wc_id: i64) -> bool {
-        self.alive(wc_id)
-    }
-
-    fn watch_destroyed(&mut self, _wc_id: i64) {}
-
-    fn send_command(
-        &mut self,
-        wc_id: i64,
-        request_id: &str,
-        command: SheetsCommandName,
-        payload: Option<&JsonValue>,
-    ) {
-        self.send(wc_id, request_id, command.as_str(), payload);
-    }
-
-    fn set_timeout(&mut self, ms: f64) -> u64 {
-        FamilyHost::set_timeout(self, ms)
-    }
-
-    fn clear_timeout(&mut self, timer: u64) {
-        self.common.clock.clear(timer);
-    }
-
-    fn settle(&mut self, op: u64, outcome: Settled) {
-        self.common
-            .settled
-            .borrow_mut()
-            .push((self.kind, op, outcome));
-    }
-
-    fn exists_sync(&mut self, path: &str) -> bool {
-        std::path::Path::new(path).exists()
-    }
-
-    fn authorize_save(&mut self, wc_id: i64, file_path: &str) {
-        if let Some(view) = view_of(wc_id) {
-            self.common.tabs.authorize_sheets_save(view, file_path);
-        }
-    }
-
-    fn abandon_blank_tab(&mut self, wc_id: i64) {
-        if let Some(view) = view_of(wc_id) {
-            self.common.tabs.abandon_blank_sheets_tab(view);
-        }
-    }
-}
+impl_bridge_host!(
+    DocsBridgeHost,
+    McpEditorCommandName,
+    authorize_docs_save,
+    abandon_blank_docs_tab
+);
+impl_bridge_host!(
+    SheetsBridgeHost,
+    SheetsCommandName,
+    authorize_sheets_save,
+    abandon_blank_sheets_tab
+);
 
 fn rejection(message: String) -> IpcError {
     IpcError {
@@ -505,13 +473,19 @@ mod tests {
     use super::*;
     use crate::mcp::testing::{Rig, call_cx, obj};
 
+    #[derive(Default)]
     struct Tabs {
         log: Mutex<Vec<String>>,
         open: Mutex<Vec<ViewId>>,
+        defer_docs: bool,
     }
 
     impl McpTabs for Tabs {
         fn open_blank_docs_tab(&self, done: Box<dyn FnOnce(Result<ViewId, String>)>) {
+            if self.defer_docs {
+                PENDING_OPEN.with(|slot| *slot.borrow_mut() = Some(done));
+                return;
+            }
             self.log.lock().unwrap().push("open docs".into());
             let mut open = self.open.lock().unwrap();
             let result = if open.is_empty() {
@@ -582,35 +556,13 @@ mod tests {
         static PENDING_OPEN: RefCell<Option<Box<dyn FnOnce(Result<ViewId, String>)>>> = RefCell::new(None);
     }
 
-    struct DeferredTabs(Tabs);
-    impl McpTabs for DeferredTabs {
-        fn open_blank_docs_tab(&self, done: Box<dyn FnOnce(Result<ViewId, String>)>) {
-            PENDING_OPEN.with(|slot| *slot.borrow_mut() = Some(done));
-        }
-        fn open_blank_sheets_tab(&self, done: Box<dyn FnOnce(Result<ViewId, String>)>) {
-            self.0.open_blank_sheets_tab(done);
-        }
-        fn authorize_docs_save(&self, view: ViewId, path: &str) {
-            self.0.authorize_docs_save(view, path);
-        }
-        fn abandon_blank_docs_tab(&self, view: ViewId) {
-            self.0.abandon_blank_docs_tab(view);
-        }
-        fn authorize_sheets_save(&self, view: ViewId, path: &str) {
-            self.0.authorize_sheets_save(view, path);
-        }
-        fn abandon_blank_sheets_tab(&self, view: ViewId) {
-            self.0.abandon_blank_sheets_tab(view);
-        }
-    }
-
     #[test]
     fn blank_open_waits_for_attached_and_renderer_ready() {
         let rig = Rig::new(&[7]);
-        let tabs = Arc::new(DeferredTabs(Tabs {
-            log: Mutex::default(),
-            open: Mutex::default(),
-        }));
+        let tabs = Arc::new(Tabs {
+            defer_docs: true,
+            ..Tabs::default()
+        });
         let port = BridgesPort::new(&rig.services, tabs);
         let (results, then) = collect();
         port.docs_open_blank_tab(then());
@@ -625,10 +577,10 @@ mod tests {
     #[test]
     fn blank_open_propagates_creation_failure() {
         let rig = Rig::new(&[7]);
-        let tabs = Arc::new(DeferredTabs(Tabs {
-            log: Mutex::default(),
-            open: Mutex::default(),
-        }));
+        let tabs = Arc::new(Tabs {
+            defer_docs: true,
+            ..Tabs::default()
+        });
         let port = BridgesPort::new(&rig.services, tabs);
         let (results, then) = collect();
         port.docs_open_blank_tab(then());
@@ -643,10 +595,7 @@ mod tests {
     #[test]
     fn a_command_goes_out_when_the_tab_is_ready_and_resolves_with_its_result() {
         let rig = Rig::new(&[7]);
-        let tabs = Arc::new(Tabs {
-            log: Mutex::default(),
-            open: Mutex::default(),
-        });
+        let tabs = Arc::new(Tabs::default());
         let port = BridgesPort::new(&rig.services, tabs.clone());
         let (results, then) = collect();
         port.docs_run_command(
@@ -691,10 +640,7 @@ mod tests {
     #[test]
     fn a_result_from_another_tab_or_for_no_command_changes_nothing() {
         let rig = Rig::new(&[7, 8]);
-        let tabs = Arc::new(Tabs {
-            log: Mutex::default(),
-            open: Mutex::default(),
-        });
+        let tabs = Arc::new(Tabs::default());
         let port = BridgesPort::new(&rig.services, tabs);
         let (results, then) = collect();
         let (reply, _) = rig.responder();
@@ -739,10 +685,7 @@ mod tests {
     #[test]
     fn a_save_goes_through_the_save_checks_and_a_closed_tab_fails_its_waiters() {
         let rig = Rig::new(&[7]);
-        let tabs = Arc::new(Tabs {
-            log: Mutex::default(),
-            open: Mutex::default(),
-        });
+        let tabs = Arc::new(Tabs::default());
         let port = BridgesPort::new(&rig.services, tabs.clone());
         let (results, then) = collect();
         let (reply, _) = rig.responder();
@@ -793,10 +736,7 @@ mod tests {
     #[test]
     fn docs_blank_creation_failure_rejects_without_waiting() {
         let rig = Rig::new(&[]);
-        let tabs = Arc::new(Tabs {
-            log: Mutex::default(),
-            open: Mutex::default(),
-        });
+        let tabs = Arc::new(Tabs::default());
         let port = BridgesPort::new(&rig.services, tabs);
         let (results, then) = collect();
         port.docs_open_blank_tab(then());
@@ -811,8 +751,8 @@ mod tests {
     fn sheets_and_docs_keep_their_own_commands_and_blank_tabs() {
         let rig = Rig::new(&[4, 5]);
         let tabs = Arc::new(Tabs {
-            log: Mutex::default(),
             open: Mutex::new(vec![ViewId(4), ViewId(5)]),
+            ..Tabs::default()
         });
         let port = BridgesPort::new(&rig.services, tabs.clone());
         let (results, then) = collect();

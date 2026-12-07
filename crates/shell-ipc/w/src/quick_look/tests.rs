@@ -1,14 +1,11 @@
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 use main_core::packages::i18n::Lang;
 use main_core::shell::quick_look::{ParsedFile, QuickLookCache, QuickLookEngines, ZipArchive};
-use shell_contract::IpcValue;
-use shell_contract::hosts::OsShell;
 use shell_contract::ids::ViewId;
-use shell_contract::ipc::{EventSink, Target};
 use shell_contract::runtime::Workers;
+use shell_ipc_common::testkit::{FakeEvents, FakeOsShell};
 
 use super::*;
 
@@ -73,30 +70,6 @@ impl QuickLookEngines for Engine {
     }
 }
 
-struct Shell;
-impl OsShell for Shell {
-    fn open_external(&self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-    fn open_path(&self, _: &Path) -> String {
-        String::new()
-    }
-    fn show_item_in_folder(&self, _: &Path) {}
-    fn trash_item(&self, _: &Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn trash_item_authorized(
-        &self,
-        path: &std::path::Path,
-        admit: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        admit(&mut || self.trash_item(path))
-    }
-}
-struct Events;
-impl EventSink for Events {
-    fn emit(&self, _: Target, _: &'static str, _: Vec<IpcValue>) {}
-}
 struct TestWorkers(Mutex<Option<Arc<Barrier>>>);
 impl Workers for TestWorkers {
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
@@ -116,9 +89,9 @@ fn control(window: Arc<Window>, engine: Engine, gate: Option<Arc<Barrier>>) -> Q
         window,
         runtime: Arc::new(Runtime),
         engines: Arc::new(engine),
-        os_shell: Arc::new(Shell),
+        os_shell: Arc::new(FakeOsShell::default()),
         cache: Mutex::new(QuickLookCache::default()),
-        events: Arc::new(Events),
+        events: Arc::new(FakeEvents::default()),
         workers: Arc::new(TestWorkers(Mutex::new(gate))),
         pending: Pending::default(),
     }))

@@ -61,89 +61,34 @@ impl Drop for AgentWindowPort {
     }
 }
 
+macro_rules! forward_agent {
+    ($($method:ident => $op:ident),* $(,)?) => {
+        $(
+            fn $method(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
+                self.call(Op::$op, cx, args, reply)
+            }
+        )*
+    };
+}
+
 impl AgentWindow for AgentWindowPort {
-    fn agent_window_answer(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::Answer, cx, args, reply)
-    }
-
-    fn agent_window_get_init(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::GetInit, cx, args, reply)
-    }
-
-    fn agent_window_get_project_prefs(
-        &self,
-        cx: &CallContext,
-        args: Vec<IpcValue>,
-        reply: Responder,
-    ) {
-        self.call(Op::GetProjectPrefs, cx, args, reply)
-    }
-
-    fn agent_window_get_project_skills(
-        &self,
-        cx: &CallContext,
-        args: Vec<IpcValue>,
-        reply: Responder,
-    ) {
-        self.call(Op::GetProjectSkills, cx, args, reply)
-    }
-
-    fn agent_window_get_theme(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::GetTheme, cx, args, reply)
-    }
-
-    fn agent_window_open_file(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::OpenFile, cx, args, reply)
-    }
-
-    fn agent_window_pick_folder(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::PickFolder, cx, args, reply)
-    }
-
-    fn agent_window_send(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::Send, cx, args, reply)
-    }
-
-    fn agent_window_set_prefs(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::SetPrefs, cx, args, reply)
-    }
-
-    fn agent_window_set_project_prefs(
-        &self,
-        cx: &CallContext,
-        args: Vec<IpcValue>,
-        reply: Responder,
-    ) {
-        self.call(Op::SetProjectPrefs, cx, args, reply)
-    }
-
-    fn agent_window_set_project_skills(
-        &self,
-        cx: &CallContext,
-        args: Vec<IpcValue>,
-        reply: Responder,
-    ) {
-        self.call(Op::SetProjectSkills, cx, args, reply)
-    }
-
-    fn agent_window_start(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::Start, cx, args, reply)
-    }
-
-    fn agent_window_stop(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::Stop, cx, args, reply)
-    }
-
-    fn agent_window_template_as_is(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::TemplateAsIs, cx, args, reply)
-    }
-
-    fn agent_window_template_blank(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::TemplateBlank, cx, args, reply)
-    }
-
-    fn agent_window_template_check(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.call(Op::TemplateCheck, cx, args, reply)
+    forward_agent! {
+        agent_window_answer => Answer,
+        agent_window_get_init => GetInit,
+        agent_window_get_project_prefs => GetProjectPrefs,
+        agent_window_get_project_skills => GetProjectSkills,
+        agent_window_get_theme => GetTheme,
+        agent_window_open_file => OpenFile,
+        agent_window_pick_folder => PickFolder,
+        agent_window_send => Send,
+        agent_window_set_prefs => SetPrefs,
+        agent_window_set_project_prefs => SetProjectPrefs,
+        agent_window_set_project_skills => SetProjectSkills,
+        agent_window_start => Start,
+        agent_window_stop => Stop,
+        agent_window_template_as_is => TemplateAsIs,
+        agent_window_template_blank => TemplateBlank,
+        agent_window_template_check => TemplateCheck,
     }
 }
 

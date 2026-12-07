@@ -42,152 +42,45 @@ pub(crate) fn admit<T>(
         )?);
         Ok(())
     };
-    match authority {
-        TabActivationAuthority::Interactive(origin) => {
-            effects.with_owned_effect_many(origin, participants, cancel, pending, &mut apply)?
-        }
-        TabActivationAuthority::NativeInvocation { document, owner } => effects
-            .with_native_invocation_effect(
-                document,
-                owner,
-                participants,
-                cancel,
-                pending,
-                &mut apply,
-            )?,
-        TabActivationAuthority::NativeOperation { operation, owner } => effects
-            .with_native_operation_effect(
-                operation,
-                owner,
-                participants,
-                cancel,
-                pending,
-                &mut apply,
-            )?,
-        TabActivationAuthority::StartupRecovery {
-            startup,
-            shell,
-            child,
-            owner,
-        } => effects.with_startup_recovery_effect(
-            startup,
-            shell,
-            child,
-            owner,
-            participants,
-            cancel,
-            pending,
-            &mut apply,
-        )?,
-        TabActivationAuthority::NativeCommand {
-            operation,
-            expected,
-            owner,
-        } => {
-            let mut captured = Vec::with_capacity(participants.len() + 1);
-            captured.push(owner.clone());
-            captured.extend_from_slice(participants);
-            effects.with_native_command_preparation_effect(
-                operation, expected, &captured, cancel, pending, &mut apply,
-            )?;
-        }
-        TabActivationAuthority::NativeCommandTarget {
-            document,
-            expected,
-            owner,
-        } => effects.with_native_command_target_effect(
-            document.operation(),
-            expected,
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            &mut apply,
-        )?,
-        TabActivationAuthority::StartupCommand {
-            startup,
-            shell,
-            child,
-            expected,
-            owner,
-        } => {
-            let mut captured = Vec::with_capacity(participants.len() + 1);
-            captured.push(owner.clone());
-            captured.extend_from_slice(participants);
-            effects.with_startup_command_preparation_effect(
-                startup, shell, child, expected, &captured, cancel, pending, &mut apply,
-            )?;
-        }
-        TabActivationAuthority::StartupCommandTarget {
-            startup,
-            shell,
-            document,
-            expected,
-            owner,
-        } => effects.with_startup_command_target_effect(
-            startup,
-            shell,
-            document.operation(),
-            expected,
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            &mut apply,
-        )?,
-        TabActivationAuthority::CommandRecovery {
-            command,
-            child,
-            owner,
-        } => effects.with_command_recovery_target_effect(
-            command,
-            child,
-            owner,
-            participants,
-            cancel,
-            pending,
-            &mut apply,
-        )?,
-        TabActivationAuthority::ExistingDocumentSave {
-            path,
-            owner,
-            additional,
-        } => {
-            let mut captured = Vec::with_capacity(participants.len() + 1);
-            captured.push(owner.clone());
-            captured.extend_from_slice(participants);
-            path.with_effect(effects, &captured, cancel, pending, additional, &mut apply)?;
-        }
-        TabActivationAuthority::SavedDocument {
-            document,
-            owner,
-            additional,
-        } => {
-            let extra: Vec<_> = additional.iter().collect();
-            effects.with_native_saved_document_same_origin(
-                document,
-                owner,
-                cancel,
-                participants,
-                cancel,
-                pending,
-                &extra,
-                &mut |_| apply(),
-            )?;
-        }
-        TabActivationAuthority::NativeSaveReload { receipt, owner } => effects
-            .with_native_save_reload_many_effect(
-                receipt,
-                owner,
-                participants,
-                cancel,
-                pending,
-                &mut apply,
-            )?,
-    }
+    authority.with_effect(effects, participants, cancel, pending, &mut apply)?;
     result.ok_or_else(|| "The activation was not admitted".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_publication_tab_views(
+    state: &TabsState,
+    effects: &OwnedEffectsHost,
+    authority: &TabActivationAuthority,
+    skip_shell: Option<ViewId>,
+    session_detached: &[serde_json::Value],
+    tab_views: &mut Vec<(String, ViewId)>,
+    participants: &mut Vec<NativeRequestOwner>,
+    capture_missing: bool,
+) -> Result<(), String> {
+    for row in session_detached {
+        if let Some(id) = row.get("id").and_then(serde_json::Value::as_str)
+            && let Some(view) = state.tab_contents(id)
+        {
+            tab_views.push((id.to_owned(), view));
+        }
+    }
+    for (_, view) in tab_views.iter() {
+        if !participants.iter().any(|owner| owner.view == *view)
+            && authority.owner().view != *view
+            && skip_shell != Some(*view)
+        {
+            if !capture_missing {
+                return Err("The activation publication contains an uncaptured tab".into());
+            }
+            let generation = state
+                .services
+                .views
+                .renderer_generation(*view)
+                .ok_or("A captured tab renderer is unavailable")?;
+            participants.push(effects.capture_owner(*view, &generation)?);
+        }
+    }
+    Ok(())
 }
 
 fn validate_native_batch(
@@ -342,28 +235,16 @@ pub(in super::super) fn prepare_activation_presentation(
                 tab_views.push((tab.id.clone(), view));
             }
         }
-        for row in &session_detached {
-            if let Some(id) = row.get("id").and_then(serde_json::Value::as_str)
-                && let Some(view) = state.tab_contents(id)
-            {
-                tab_views.push((id.to_owned(), view));
-            }
-        }
-        for (_, view) in &tab_views {
-            if !participants.iter().any(|owner| owner.view == *view)
-                && authority.owner().view != *view
-            {
-                if !capture_missing {
-                    return Err("The activation publication contains an uncaptured tab".into());
-                }
-                let generation = state
-                    .services
-                    .views
-                    .renderer_generation(*view)
-                    .ok_or("A captured tab renderer is unavailable")?;
-                participants.push(effects_host.capture_owner(*view, &generation)?);
-            }
-        }
+        collect_publication_tab_views(
+            state,
+            &effects_host,
+            authority,
+            None,
+            &session_detached,
+            &mut tab_views,
+            &mut participants,
+            capture_missing,
+        )?;
         let snapshot = TabActivationPublicationSnapshot {
             changed,
             tab_views,
@@ -1046,6 +927,47 @@ fn start(
     }
 }
 
+macro_rules! plain_activation_wrappers {
+    ($($name:ident ($($arg:ident : $ty:ty),* => $plan:expr, $auth:expr);)*) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            pub fn $name(
+                &self,
+                $($arg: $ty,)*
+                target: NativeRequestOwner,
+                participants: Vec<NativeRequestOwner>,
+                cancel: CancelToken,
+                pending: CancelToken,
+                done: TabUiDone,
+            ) {
+                self.queue_plain_activation($plan, $auth, target, participants, cancel, pending, done);
+            }
+        )*
+    };
+}
+
+macro_rules! split_startup_wrappers {
+    ($($name:ident ($($arg:ident : $ty:ty),* => |$target:ident| $auth:expr);)*) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            pub fn $name(
+                &self,
+                $($arg: $ty,)*
+                a: (String, NativeRequestOwner),
+                b: (String, NativeRequestOwner),
+                orientation: main_core::shell::split_layout::SplitOrientation,
+                ratio: f64,
+                focus: main_core::shell::split_layout::Pane,
+                cancel: CancelToken,
+                pending: CancelToken,
+                done: TabUiDone,
+            ) {
+                self.queue_loaded_split(a, b, orientation, ratio, focus, cancel, pending, done, |$target| $auth);
+            }
+        )*
+    };
+}
+
 impl TabsState {
     #[allow(clippy::type_complexity)]
     pub(crate) fn enqueue_prepared_activation(
@@ -1245,216 +1167,20 @@ impl TabsState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn activate_loaded_owned_many(
+    fn queue_plain_activation(
         &self,
-        id: &str,
-        origin: NativeRequestOwner,
+        plan: Plan,
+        authority: TabActivationAuthority,
         target: NativeRequestOwner,
         participants: Vec<NativeRequestOwner>,
         cancel: CancelToken,
         pending: CancelToken,
         done: TabUiDone,
     ) {
-        self.queue_activation(
-            Plan::Activate(id.to_owned()),
-            TabActivationAuthority::Interactive(origin),
-            target,
-            participants,
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn activate_loaded_native_many(
-        &self,
-        id: &str,
-        document: shell_contract::ipc::NativeInvocationDocument,
-        owner: NativeRequestOwner,
-        target: NativeRequestOwner,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: TabUiDone,
-    ) {
-        self.queue_activation(
-            Plan::Activate(id.to_owned()),
-            TabActivationAuthority::NativeInvocation { document, owner },
-            target,
-            participants,
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn activate_loaded_native_operation_many(
-        &self,
-        id: &str,
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        owner: NativeRequestOwner,
-        target: NativeRequestOwner,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: TabUiDone,
-    ) {
-        self.queue_activation(
-            Plan::Activate(id.to_owned()),
-            TabActivationAuthority::NativeOperation { operation, owner },
-            target,
-            participants,
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn activate_loaded_startup_recovery_many(
-        &self,
-        id: &str,
-        startup: shell_contract::ipc::NativeInvocationOperation,
-        shell: NativeRequestOwner,
-        child: shell_contract::ipc::NativeInvocationDocument,
-        owner: NativeRequestOwner,
-        target: NativeRequestOwner,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: TabUiDone,
-    ) {
-        self.queue_activation(
-            Plan::Activate(id.to_owned()),
-            TabActivationAuthority::StartupRecovery {
-                startup,
-                shell,
-                child,
-                owner,
-            },
-            target,
-            participants,
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin_loaded_split_startup(
-        &self,
-        startup: shell_contract::ipc::NativeInvocationOperation,
-        shell: NativeRequestOwner,
-        a: (String, NativeRequestOwner),
-        b: (String, NativeRequestOwner),
-        orientation: main_core::shell::split_layout::SplitOrientation,
-        ratio: f64,
-        focus: main_core::shell::split_layout::Pane,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: TabUiDone,
-    ) {
-        let target = match focus {
-            main_core::shell::split_layout::Pane::A => a.1.clone(),
-            main_core::shell::split_layout::Pane::B => b.1.clone(),
-        };
-        let plan = Plan::Split {
-            a: a.0,
-            b: b.0,
-            a_view: a.1.view,
-            b_view: b.1.view,
-            orientation,
-            ratio,
-            focus,
-        };
-        self.queue_activation(
-            plan,
-            TabActivationAuthority::NativeOperation {
-                operation: startup,
-                owner: shell,
-            },
-            target,
-            vec![a.1, b.1],
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin_loaded_split_startup_command(
-        &self,
-        startup: shell_contract::ipc::NativeInvocationOperation,
-        shell: NativeRequestOwner,
-        child: shell_contract::ipc::NativeInvocationOperation,
-        expected: shell_contract::ipc::NativeEditorCommand,
-        a: (String, NativeRequestOwner),
-        b: (String, NativeRequestOwner),
-        orientation: main_core::shell::split_layout::SplitOrientation,
-        ratio: f64,
-        focus: main_core::shell::split_layout::Pane,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: TabUiDone,
-    ) {
-        let target = match focus {
-            main_core::shell::split_layout::Pane::A => a.1.clone(),
-            main_core::shell::split_layout::Pane::B => b.1.clone(),
-        };
-        let plan = Plan::Split {
-            a: a.0,
-            b: b.0,
-            a_view: a.1.view,
-            b_view: b.1.view,
-            orientation,
-            ratio,
-            focus,
-        };
-        let authority = TabActivationAuthority::StartupCommand {
-            startup,
-            shell,
-            child,
-            expected,
-            owner: target.clone(),
-        };
         self.queue_activation(
             plan,
             authority,
             target,
-            vec![a.1, b.1],
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
-    }
-
-    pub fn layout_owned_many(
-        &self,
-        origin: NativeRequestOwner,
-        target: NativeRequestOwner,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: TabUiDone,
-    ) {
-        self.queue_activation(
-            Plan::Layout,
-            TabActivationAuthority::Interactive(origin),
-            target,
             participants,
             cancel,
             pending,
@@ -1464,26 +1190,48 @@ impl TabsState {
         );
     }
 
-    pub fn restore_layout_owned_many(
+    #[allow(clippy::too_many_arguments)]
+    fn queue_loaded_split(
         &self,
-        origin: NativeRequestOwner,
-        target: NativeRequestOwner,
-        participants: Vec<NativeRequestOwner>,
+        a: (String, NativeRequestOwner),
+        b: (String, NativeRequestOwner),
+        orientation: main_core::shell::split_layout::SplitOrientation,
+        ratio: f64,
+        focus: main_core::shell::split_layout::Pane,
         cancel: CancelToken,
         pending: CancelToken,
         done: TabUiDone,
+        authority: impl FnOnce(&NativeRequestOwner) -> TabActivationAuthority,
     ) {
-        self.queue_activation(
-            Plan::Restore,
-            TabActivationAuthority::Interactive(origin),
-            target,
-            participants,
-            cancel,
-            pending,
-            done,
-            None,
-            None,
-        );
+        let target = match focus {
+            main_core::shell::split_layout::Pane::A => a.1.clone(),
+            main_core::shell::split_layout::Pane::B => b.1.clone(),
+        };
+        let auth = authority(&target);
+        let plan = Plan::Split {
+            a: a.0,
+            b: b.0,
+            a_view: a.1.view,
+            b_view: b.1.view,
+            orientation,
+            ratio,
+            focus,
+        };
+        self.queue_plain_activation(plan, auth, target, vec![a.1, b.1], cancel, pending, done);
+    }
+
+    plain_activation_wrappers! {
+        activate_loaded_owned_many(id: &str, origin: NativeRequestOwner => Plan::Activate(id.to_owned()), TabActivationAuthority::Interactive(origin));
+        activate_loaded_native_many(id: &str, document: shell_contract::ipc::NativeInvocationDocument, owner: NativeRequestOwner => Plan::Activate(id.to_owned()), TabActivationAuthority::NativeInvocation { document, owner });
+        activate_loaded_native_operation_many(id: &str, operation: shell_contract::ipc::NativeInvocationOperation, owner: NativeRequestOwner => Plan::Activate(id.to_owned()), TabActivationAuthority::NativeOperation { operation, owner });
+        activate_loaded_startup_recovery_many(id: &str, startup: shell_contract::ipc::NativeInvocationOperation, shell: NativeRequestOwner, child: shell_contract::ipc::NativeInvocationDocument, owner: NativeRequestOwner => Plan::Activate(id.to_owned()), TabActivationAuthority::StartupRecovery { startup, shell, child, owner });
+        layout_owned_many(origin: NativeRequestOwner => Plan::Layout, TabActivationAuthority::Interactive(origin));
+        restore_layout_owned_many(origin: NativeRequestOwner => Plan::Restore, TabActivationAuthority::Interactive(origin));
+    }
+
+    split_startup_wrappers! {
+        begin_loaded_split_startup(startup: shell_contract::ipc::NativeInvocationOperation, shell: NativeRequestOwner => |_t| TabActivationAuthority::NativeOperation { operation: startup, owner: shell });
+        begin_loaded_split_startup_command(startup: shell_contract::ipc::NativeInvocationOperation, shell: NativeRequestOwner, child: shell_contract::ipc::NativeInvocationOperation, expected: shell_contract::ipc::NativeEditorCommand => |target| TabActivationAuthority::StartupCommand { startup, shell, child, expected, owner: target.clone() });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1508,7 +1256,7 @@ impl TabsState {
             ));
         }
         let view = target.view;
-        self.queue_activation(
+        self.queue_plain_activation(
             Plan::Bleed { view, on },
             TabActivationAuthority::Interactive(origin),
             target,
@@ -1516,8 +1264,6 @@ impl TabsState {
             cancel,
             pending,
             done,
-            None,
-            None,
         );
     }
 
@@ -1600,26 +1346,16 @@ pub(crate) fn publish_startup_changed(
                 tab_views.push((tab.id.clone(), view));
             }
         }
-        for row in &session_detached {
-            if let Some(id) = row.get("id").and_then(serde_json::Value::as_str)
-                && let Some(view) = state.tab_contents(id)
-            {
-                tab_views.push((id.to_owned(), view));
-            }
-        }
-        for (_, view) in &tab_views {
-            if !participants.iter().any(|owner| owner.view == *view)
-                && authority.owner().view != *view
-                && native.shell.view != *view
-            {
-                let generation = state
-                    .services
-                    .views
-                    .renderer_generation(*view)
-                    .ok_or("A captured tab renderer is unavailable")?;
-                participants.push(effects.capture_owner(*view, &generation)?);
-            }
-        }
+        collect_publication_tab_views(
+            &state,
+            &effects,
+            &authority,
+            Some(native.shell.view),
+            &session_detached,
+            &mut tab_views,
+            &mut participants,
+            true,
+        )?;
         let snapshot = TabActivationPublicationSnapshot {
             changed,
             tab_views,

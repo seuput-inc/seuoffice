@@ -5,9 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use jscompat::JsonValue;
@@ -15,122 +13,21 @@ use main_core::packages::ai_provider::subscription_ipc::SubscriptionIpc;
 use main_core::packages::ai_provider::subscription_locate::SubscriptionProgram;
 use main_core::packages::ai_provider::subscription_status::SubscriptionDetection;
 use serde_json::{Value, json};
-use shell_contract::hosts::{Hosts, OsShell};
-use shell_contract::ids::{ViewId, WindowId};
-use shell_contract::ipc::{CallContext, EventSink, Responder, Sender, Target};
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
+use shell_contract::hosts::Hosts;
+use shell_contract::ipc::{CallContext, Responder, Target};
+use shell_contract::runtime::{Services, Thread};
 use shell_contract::{IpcError, IpcValue, Surface};
 
 use super::*;
 use crate::runtime::testing::{FakeNet, Log};
 use crate::secrets::{KeyPlace, OsSafeStorage, ShellSecretCodec};
+use crate::testkit::{
+    BackgroundWorkers, ChannelThread, FakeEvents, FakeOsShell, JobPump, NoViews, SubPaths,
+    call_context, events_on, temp_dir,
+};
 
-type Job = Box<dyn FnOnce() + Send>;
 type Reply = Result<IpcValue, IpcError>;
 type Method = fn(&SubscriptionPort, &CallContext, Vec<IpcValue>, Responder);
-
-struct Core {
-    jobs: mpsc::Sender<Job>,
-    owner: ThreadId,
-}
-
-impl Thread for Core {
-    fn post(&self, job: Job) {
-        let _ = self.jobs.send(job);
-    }
-    fn is_current(&self) -> bool {
-        thread::current().id() == self.owner
-    }
-}
-
-struct Threads;
-
-impl Workers for Threads {
-    fn spawn(&self, job: Job) {
-        thread::spawn(job);
-    }
-}
-
-struct NoViews;
-
-impl Views for NoViews {
-    fn sender_of(&self, _: ViewId) -> Option<Sender> {
-        None
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        _: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        None
-    }
-    fn on_renderer_replaced(
-        &self,
-        _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-    }
-}
-
-struct Dir(PathBuf);
-
-impl AppPaths for Dir {
-    fn path(&self, name: PathName) -> PathBuf {
-        match name {
-            PathName::Home => self.0.join("home"),
-            PathName::Temp => self.0.join("tmp"),
-            PathName::UserData => self.0.join("userData"),
-            _ => self.0.clone(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct Events(Mutex<Vec<(Target, &'static str, Vec<IpcValue>)>>);
-
-impl EventSink for Events {
-    fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-        self.0.lock().unwrap().push((target, channel, args));
-    }
-}
-
-impl Events {
-    fn on(&self, channel: &str) -> Vec<(Target, Vec<IpcValue>)> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, name, _)| *name == channel)
-            .map(|(target, _, args)| (*target, args.clone()))
-            .collect()
-    }
-}
-
-#[derive(Default)]
-struct FakeOs(Mutex<Vec<String>>);
-
-impl OsShell for FakeOs {
-    fn open_external(&self, url: &str) -> Result<(), String> {
-        self.0.lock().unwrap().push(url.to_owned());
-        Ok(())
-    }
-    fn open_path(&self, _: &std::path::Path) -> String {
-        String::new()
-    }
-    fn show_item_in_folder(&self, _: &std::path::Path) {}
-    fn trash_item(&self, _: &std::path::Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn trash_item_authorized(
-        &self,
-        path: &std::path::Path,
-        admit: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        admit(&mut || self.trash_item(path))
-    }
-}
 
 struct Shell;
 
@@ -194,10 +91,10 @@ fn detection(provider: &str, state: &str) -> SubscriptionDetection {
 }
 
 struct World {
-    jobs: Receiver<Job>,
+    jobs: JobPump,
     dir: PathBuf,
-    events: Arc<Events>,
-    os: Arc<FakeOs>,
+    events: Arc<FakeEvents>,
+    os: Arc<FakeOsShell>,
     stand: Arc<Stand>,
     net_log: Log,
     port: SubscriptionPort,
@@ -207,35 +104,28 @@ struct World {
 }
 
 fn world(name: &str, settings: Option<&str>, net: Value) -> World {
-    let dir = std::env::temp_dir().join(format!(
-        "seuoffice-subscription-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_dir("seuoffice-subscription", name);
     for sub in ["home", "tmp", "userData"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     if let Some(settings) = settings {
         std::fs::write(dir.join("userData").join("ai-settings.json"), settings).unwrap();
     }
-    let (tx, jobs) = mpsc::channel();
-    let core: Arc<dyn Thread> = Arc::new(Core {
-        jobs: tx,
-        owner: thread::current().id(),
-    });
-    let events = Arc::new(Events::default());
+    let (core, jobs) = ChannelThread::pair();
+    let core: Arc<dyn Thread> = core;
+    let events = Arc::new(FakeEvents::untracked());
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
         ui: core.clone(),
         core,
-        workers: Arc::new(Threads),
+        workers: Arc::new(BackgroundWorkers),
         events: events.clone(),
         views: Arc::new(NoViews),
-        paths: Arc::new(Dir(dir.clone())),
+        paths: Arc::new(SubPaths::home_tmp_user_data(dir.clone())),
         hosts: Arc::new(Hosts::default()),
     });
     let net_log: Log = Arc::default();
     let driver = Driver::new(&services, FakeNet::new(&net, Some(net_log.clone())));
-    let os = Arc::new(FakeOs::default());
+    let os = Arc::new(FakeOsShell::default());
     let stand = Arc::new(Stand::default());
     let shared = SubscriptionShared::build(Wiring {
         driver: driver.clone(),
@@ -267,16 +157,7 @@ fn world(name: &str, settings: Option<&str>, net: Value) -> World {
 }
 
 fn cx() -> CallContext {
-    CallContext {
-        sender: Sender {
-            view: ViewId(1),
-            window: WindowId(1),
-            surface: Surface::Shell,
-        },
-        request: None,
-        cancel: CancelToken::default(),
-        native: None,
-    }
+    call_context(1, 1, Surface::Shell)
 }
 
 fn text(s: &str) -> IpcValue {
@@ -308,14 +189,8 @@ fn state_of(statuses: &IpcValue, provider: &str) -> Option<String> {
 
 impl World {
     /// Runs the jobs posted to the core thread until `done` holds
-    fn pump_until(&self, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !done() {
-            assert!(Instant::now() < end, "timed out");
-            if let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
-                job();
-            }
-        }
+    fn pump_until(&self, done: impl FnMut() -> bool) {
+        self.jobs.run_until(Duration::from_secs(20), done);
     }
 
     /// Runs what is posted for a moment more (a check that was started and
@@ -323,10 +198,14 @@ impl World {
     fn settle(&self) {
         let end = Instant::now() + Duration::from_millis(300);
         while Instant::now() < end {
-            if let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
+            if let Some(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
                 job();
             }
         }
+    }
+
+    fn events_on(&self, channel: &str) -> Vec<(Target, Vec<IpcValue>)> {
+        events_on(&self.events, channel)
     }
 
     fn call(&self, method: Method, args: Vec<IpcValue>) -> Reply {
@@ -372,7 +251,7 @@ fn statuses_start_the_first_check_and_every_view_hears_the_result() {
     }
     // the check runs now, off to the side; the answer arrives as an event
     w.pump_until(|| {
-        w.events.on(CHANGED).iter().any(|(_, args)| {
+        w.events_on(CHANGED).iter().any(|(_, args)| {
             args.first().is_some_and(|s| {
                 ["claude-code", "codex", "chatgpt"]
                     .iter()
@@ -380,7 +259,7 @@ fn statuses_start_the_first_check_and_every_view_hears_the_result() {
             })
         })
     });
-    let heard = w.events.on(CHANGED);
+    let heard = w.events_on(CHANGED);
     assert!(heard.iter().all(|(target, _)| *target == Target::All));
     let again = w.ok(SubscriptionPort::ai_subscription_statuses, vec![]);
     assert_eq!(state_of(&again, "claude-code").as_deref(), Some("ready"));
@@ -459,7 +338,7 @@ fn metered_use_anyway_is_remembered_in_the_settings_file() {
         Some(&IpcValue::Bool(true))
     );
     assert_eq!(w.settings()["meteredAccepted"]["claude-code"], json!(true));
-    assert_eq!(w.events.on(SETTINGS_CHANGED).len(), 1);
+    assert_eq!(w.events_on(SETTINGS_CHANGED).len(), 1);
     // withdrawn again
     w.ok(
         SubscriptionPort::ai_subscription_metered,
@@ -604,7 +483,7 @@ fn a_login_that_ends_is_followed_by_a_check_of_its_own() {
     w.pump_until(|| {
         let statuses = w.shared.ipc.borrow().ipc().is_some();
         statuses
-            && w.events.on(CHANGED).iter().any(|(_, args)| {
+            && w.events_on(CHANGED).iter().any(|(_, args)| {
                 args.first()
                     .is_some_and(|s| state_of(s, "codex").as_deref() == Some("ready"))
             })
@@ -741,13 +620,13 @@ fn install_help_opens_the_vendor_page_and_only_for_a_known_provider() {
         ("chatgpt", Some("https://chatgpt.com/#settings/Usage")),
         ("bogus", None),
     ] {
-        w.os.0.lock().unwrap().clear();
+        w.os.opened_external.lock().unwrap().clear();
         let answer = w.ok(
             SubscriptionPort::home_open_subscription_install_help,
             vec![text(name)],
         );
         assert_eq!(answer, IpcValue::Undefined);
-        let opened = w.os.0.lock().unwrap().clone();
+        let opened = w.os.opened_external.lock().unwrap().clone();
         assert_eq!(
             opened,
             page.map(str::to_owned).into_iter().collect::<Vec<_>>(),
@@ -759,7 +638,7 @@ fn install_help_opens_the_vendor_page_and_only_for_a_known_provider() {
         vec![],
     );
     assert_eq!(none, IpcValue::Undefined);
-    assert!(w.os.0.lock().unwrap().is_empty());
+    assert!(w.os.opened_external.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -771,8 +650,8 @@ fn the_chatgpt_sign_in_listens_on_this_pc_and_opens_the_system_browser() {
     );
     let answer = w.ok(SubscriptionPort::ai_subscription_login, provider("chatgpt"));
     assert_eq!(field(&answer, "ok"), Some(&IpcValue::Bool(true)));
-    w.pump_until(|| !w.os.0.lock().unwrap().is_empty());
-    let opened = w.os.0.lock().unwrap().clone();
+    w.pump_until(|| !w.os.opened_external.lock().unwrap().is_empty());
+    let opened = w.os.opened_external.lock().unwrap().clone();
     assert!(opened[0].starts_with("https://"), "{opened:?}");
     assert!(opened[0].contains("43111"), "{opened:?}");
     let listened = w

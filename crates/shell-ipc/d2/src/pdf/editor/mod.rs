@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use jscompat::node_path::host;
 use main_core::packages::electron_utils::default_save_dir::{
-    PathProvider, SaveDirState, Thrown, configured_default_save_dir,
+    SaveDirState, configured_default_save_dir,
 };
 use main_core::packages::electron_utils::dialog_memory::DialogMemory;
 use main_core::packages::electron_utils::recovery_store::SharedRecoveryState;
@@ -219,21 +219,7 @@ pub(super) struct Editor {
     _destroyed: RefCell<Option<DestroyedHook>>,
 }
 
-/// `app.getPath` as `configuredDefaultSaveDir` reads it
-struct AppPaths<'a>(&'a Services);
-
-impl PathProvider for AppPaths<'_> {
-    fn get_path(&self, name: &str) -> Result<String, Thrown> {
-        let name = match name {
-            "userData" => PathName::UserData,
-            "documents" => PathName::Documents,
-            "home" => PathName::Home,
-            "temp" => PathName::Temp,
-            other => return Err(Thrown(format!("Failed to get '{other}' path"))),
-        };
-        Ok(self.0.paths.path(name).to_string_lossy().into_owned())
-    }
-}
+use shell_ipc_common::adapters::Paths as AppPaths;
 
 /// `{ ok: false, error }`
 fn failed(error: impl Into<String>) -> IpcValue {
@@ -551,7 +537,8 @@ impl Editor {
     fn default_save_dir(&self) -> Result<String, String> {
         let now = now_ms();
         let mut save_dir = self.save_dir.lock().unwrap_or_else(|e| e.into_inner());
-        configured_default_save_dir(&AppPaths(&self.services), &mut save_dir, now).map_err(|e| e.0)
+        configured_default_save_dir(&AppPaths(&*self.services.paths), &mut save_dir, now)
+            .map_err(|e| e.0)
     }
 
     /// `openGeneratedPdf(path)`: a new tab, else the file in its folder
