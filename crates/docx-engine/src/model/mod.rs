@@ -36,6 +36,8 @@
 //! other, read from `resolve-props.ts`; only fields declared `unknown` are
 //! held as JSON values.
 
+#[macro_use]
+mod macros;
 #[rustfmt::skip]
 mod generated;
 mod wire;
