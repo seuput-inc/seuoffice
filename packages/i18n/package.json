@@ -7,7 +7,12 @@
   "description": "Minimal typed i18n core shared by every app (no React/Electron dependency)",
   "exports": {
     ".": "./src/index.ts",
-    "./old-names-env": "./src/old-names-env.ts"
+    "./old-names-env": "./src/old-names-env.ts",
+    "./merge": "./src/merge.ts",
+    "./common-ui": "./src/common-ui.ts",
+    "./common-ai": "./src/common-ai.ts",
+    "./common-errors": "./src/common-errors.ts",
+    "./common-strings": "./src/common-strings.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
