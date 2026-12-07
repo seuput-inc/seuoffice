@@ -637,25 +637,7 @@ fn unit(result: Result<(), Failure>) -> Result<IpcValue, IpcError> {
 
 /// An IPC argument as the module takes it (`None` for `undefined`)
 fn json_of(value: &IpcValue) -> Option<Value> {
-    Some(match value {
-        IpcValue::Undefined | IpcValue::Bytes(..) | IpcValue::Date(_) => return None,
-        IpcValue::Null => Value::Null,
-        IpcValue::Bool(b) => Value::Bool(*b),
-        IpcValue::Number(n) => serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number),
-        IpcValue::String(s) => Value::String(s.clone()),
-        IpcValue::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| json_of(item).unwrap_or(Value::Null))
-                .collect(),
-        ),
-        IpcValue::Object(entries) => Value::Object(
-            entries
-                .iter()
-                .filter_map(|(k, v)| Some((k.clone(), json_of(v)?)))
-                .collect(),
-        ),
-    })
+    crate::value::to_json(value).map(|json| jscompat::json_value_to_serde(&json))
 }
 
 fn jarg(args: &[IpcValue], index: usize) -> Option<Value> {
@@ -664,16 +646,7 @@ fn jarg(args: &[IpcValue], index: usize) -> Option<Value> {
 
 /// What the module answered, as the renderer receives it
 pub fn ipc_of(value: &Value) -> IpcValue {
-    match value {
-        Value::Null => IpcValue::Null,
-        Value::Bool(b) => IpcValue::Bool(*b),
-        Value::Number(n) => IpcValue::Number(n.as_f64().unwrap_or(f64::NAN)),
-        Value::String(s) => IpcValue::String(s.clone()),
-        Value::Array(items) => IpcValue::Array(items.iter().map(ipc_of).collect()),
-        Value::Object(map) => {
-            IpcValue::Object(map.iter().map(|(k, v)| (k.clone(), ipc_of(v))).collect())
-        }
-    }
+    shell_ipc_common::value::from_serde(value)
 }
 
 /// `event.sender.id`
@@ -770,10 +743,42 @@ impl GenerateWindowPort {
                 inner.carry_step(authority.clone(), result.background, None);
             });
     }
-}
+    fn run_authorized<T>(
+        &self,
+        cx: &CallContext,
+        reply: Responder,
+        body: impl FnOnce(&mut WindowModule, &mut Bridge<'_>, f64) -> Result<T, Failure>,
+        encode: impl FnOnce(T) -> IpcValue,
+    ) {
+        let authority = match self.authority(cx) {
+            Ok(authority) => authority,
+            Err(error) => return reply.reply(Err(error)),
+        };
+        let sender = sender_of(cx);
+        let result = self.inner.run(&authority, |w, b| body(w, b, sender));
+        reply.reply(result.map(encode).map_err(|Failure(message)| IpcError {
+            name: Some("Error".into()),
+            message,
+        }));
+    }
 
-impl GenerateWindowChannels for GenerateWindowPort {
-    fn generate_add_materials(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
+    fn run_unit(
+        &self,
+        cx: &CallContext,
+        reply: Responder,
+        body: impl FnOnce(&mut WindowModule, &mut Bridge<'_>, f64) -> Result<(), Failure>,
+    ) {
+        self.run_authorized(cx, reply, body, |()| IpcValue::Undefined);
+    }
+
+    fn run_snapshot_step(
+        &self,
+        cx: &CallContext,
+        reply: Responder,
+        body: impl FnOnce(&mut WindowModule, &mut Bridge<'_>, &OpenSnapshot<'_>, f64) -> WindowStep
+        + Send
+        + 'static,
+    ) {
         let authority = match self.authority(cx) {
             Ok(authority) => authority,
             Err(error) => return reply.reply(Err(error)),
@@ -782,86 +787,52 @@ impl GenerateWindowChannels for GenerateWindowPort {
         self.inner
             .snapshot(authority, move |inner, authority, snap| match snap {
                 Ok(snap) => {
-                    let step = inner.run(authority, |w, b| w.handle_add_materials(b, snap, sender));
+                    let step = inner.run(authority, |w, b| body(w, b, snap, sender));
                     inner.carry_step(authority.clone(), step, Some(reply));
                 }
                 Err(error) => reply.reply(unit(Err(Failure(error)))),
             });
     }
+}
+
+impl GenerateWindowChannels for GenerateWindowPort {
+    fn generate_add_materials(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
+        self.run_snapshot_step(cx, reply, |w, b, snap, sender| {
+            w.handle_add_materials(b, snap, sender)
+        });
+    }
 
     fn generate_cancel(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
-        let result = self
-            .inner
-            .run(&authority, |w, b| w.handle_cancel(b, sender));
-        reply.reply(unit(result))
+        self.run_unit(cx, reply, |w, b, sender| w.handle_cancel(b, sender));
     }
 
     fn generate_get_state(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
-        let state = self
-            .inner
-            .run(&authority, |w, b| w.handle_get_state(b, sender));
-        reply.reply(
-            state
-                .map(|state| match state {
-                    Some(state) => {
-                        serde_json::to_value(&state).map_or(IpcValue::Null, |v| ipc_of(&v))
-                    }
-                    None => IpcValue::Null,
+        self.run_authorized(
+            cx,
+            reply,
+            |w, b, sender| w.handle_get_state(b, sender),
+            |state| {
+                state.map_or(IpcValue::Null, |state| {
+                    serde_json::to_value(&state).map_or(IpcValue::Null, |v| ipc_of(&v))
                 })
-                .map_err(|Failure(message)| IpcError {
-                    name: Some("Error".into()),
-                    message,
-                }),
-        )
+            },
+        );
     }
 
     fn generate_get_theme(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
-        let theme = self
-            .inner
-            .run(&authority, |w, b| w.handle_get_theme(&*b, sender));
-        reply.reply(
-            theme
-                .map(IpcValue::String)
-                .map_err(|Failure(message)| IpcError {
-                    name: Some("Error".into()),
-                    message,
-                }),
-        )
+        self.run_authorized(
+            cx,
+            reply,
+            |w, b, sender| w.handle_get_theme(&*b, sender),
+            IpcValue::String,
+        );
     }
 
     fn generate_make(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
         let text = jarg(&args, 0);
-        self.inner
-            .snapshot(authority, move |inner, authority, snap| {
-                let snap = match snap {
-                    Ok(snap) => snap,
-                    Err(error) => return reply.reply(unit(Err(Failure(error)))),
-                };
-                let step = inner.run(authority, |w, b| {
-                    w.handle_make(b, snap, sender, text.as_ref())
-                });
-                inner.carry_step(authority.clone(), step, Some(reply));
-            });
+        self.run_snapshot_step(cx, reply, move |w, b, snap, sender| {
+            w.handle_make(b, snap, sender, text.as_ref())
+        });
     }
 
     fn generate_open_with_group(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
@@ -879,79 +850,37 @@ impl GenerateWindowChannels for GenerateWindowPort {
     }
 
     fn generate_refresh(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
-        self.inner
-            .snapshot(authority, move |inner, authority, snap| {
-                let snap = match snap {
-                    Ok(snap) => snap,
-                    Err(error) => return reply.reply(unit(Err(Failure(error)))),
-                };
-                let step = inner.run(authority, |w, b| w.handle_refresh(b, snap, sender));
-                inner.carry_step(authority.clone(), step, Some(reply));
-            });
+        self.run_snapshot_step(cx, reply, |w, b, snap, sender| {
+            w.handle_refresh(b, snap, sender)
+        });
     }
 
     fn generate_remove_material(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
         let key = jarg(&args, 0);
-        let result = self.inner.run(&authority, |w, b| {
+        self.run_unit(cx, reply, |w, b, sender| {
             w.handle_remove_material(b, sender, key.as_ref())
         });
-        reply.reply(unit(result))
     }
 
     fn generate_save_material(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
         let key = jarg(&args, 0);
-        self.inner
-            .snapshot(authority, move |inner, authority, snap| {
-                let snap = match snap {
-                    Ok(snap) => snap,
-                    Err(error) => return reply.reply(unit(Err(Failure(error)))),
-                };
-                let step = inner.run(authority, |w, b| {
-                    w.handle_save_material(b, snap, sender, key.as_ref())
-                });
-                inner.carry_step(authority.clone(), step, Some(reply));
-            });
+        self.run_snapshot_step(cx, reply, move |w, b, snap, sender| {
+            w.handle_save_material(b, snap, sender, key.as_ref())
+        });
     }
 
     fn generate_set_convert(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
         let kind = jarg(&args, 0);
-        let result = self.inner.run(&authority, |w, b| {
+        self.run_unit(cx, reply, |w, b, sender| {
             w.handle_set_convert(b, sender, kind.as_ref())
         });
-        reply.reply(unit(result))
     }
 
     fn generate_set_kind(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let authority = match self.authority(cx) {
-            Ok(authority) => authority,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let sender = sender_of(cx);
         let kind = jarg(&args, 0);
-        let result = self.inner.run(&authority, |w, b| {
+        self.run_unit(cx, reply, |w, b, sender| {
             w.handle_set_kind(b, sender, kind.as_ref())
         });
-        reply.reply(unit(result))
     }
 }
 

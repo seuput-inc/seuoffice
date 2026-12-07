@@ -52,13 +52,9 @@ use main_core::shell::projects::project_ipc::{
     TRUST_RETURN_ARM_MS,
 };
 use main_core::shell::projects::project_tools::{ProjectReadStep, finish_project_read};
-use serde_json::Value;
 use shell_contract::error::IpcError;
 use shell_contract::ids::ViewId;
-use shell_contract::ipc::{
-    CallContext, ChannelKind, Handler, NativeRequestOwner, RegisterError, Registry,
-    Responder as RawResponder,
-};
+use shell_contract::ipc::{NativeRequestOwner, RegisterError, Registry, Responder as RawResponder};
 use shell_contract::runtime::{Services as ShellServices, Thread};
 use shell_contract::value::IpcValue;
 use shell_contract::{Batch, DialogsHost, OsShellHost};
@@ -88,6 +84,68 @@ enum AdoptDestination {
         main_core::shell::projects::project_ipc::ProjectWindow,
         String,
     ),
+}
+
+type SettingsEarly = Box<dyn FnOnce(&Rc<Projects>, Box<dyn FnOnce()>, Option<Responder>)>;
+
+enum PreparedSettings<W, C = ()> {
+    Work(W, C),
+    Error(Thrown),
+    Early(SettingsEarly),
+}
+
+fn next_settings_token() -> u64 {
+    NEXT_SETTINGS.with(|next| {
+        let token = next.get();
+        next.set(
+            token
+                .checked_add(1)
+                .expect("project settings token exhausted"),
+        );
+        token
+    })
+}
+
+fn request_owner_live(host: &ProjectsHostRef, owner: &Option<RequestOwner>) -> bool {
+    owner.as_ref().is_some_and(|owner| {
+        host.with_request_owner(&owner.native, &owner.cancel, &mut || Ok(()))
+            .is_ok()
+    })
+}
+
+fn pending_settings_owner(token: u64) -> Option<RequestOwner> {
+    PENDING_SETTINGS.with(|pending| {
+        pending
+            .borrow()
+            .get(&token)
+            .and_then(|(_, reply)| reply.owner.clone())
+    })
+}
+
+fn upgrade_pending_settings(
+    token: u64,
+    completion: main_core::shell::app_settings::queue::Completion,
+    remove_on_dead: bool,
+) -> Option<(
+    Rc<Projects>,
+    main_core::shell::app_settings::queue::Completion,
+)> {
+    let projects = PENDING_SETTINGS.with(|pending| {
+        pending
+            .borrow()
+            .get(&token)
+            .and_then(|(projects, _)| projects.upgrade())
+    });
+    match projects {
+        Some(projects) => Some((projects, completion)),
+        None => {
+            if remove_on_dead {
+                PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
+            }
+            drop(completion);
+            None
+        }
+    }
 }
 
 fn guarded_settings_commit(
@@ -200,21 +258,14 @@ impl Responder {
     fn reply(self, result: shell_contract::ipc::Reply) {
         self.raw.reply(result);
     }
+    fn fail(self, message: impl Into<String>) {
+        self.raw
+            .reply(Err(shell_ipc_common::value::thrown(message)));
+    }
 }
 
 /// A JSON value as the structured clone would carry it
-pub(crate) fn to_ipc(value: &Value) -> IpcValue {
-    match value {
-        Value::Null => IpcValue::Null,
-        Value::Bool(b) => IpcValue::Bool(*b),
-        Value::Number(n) => IpcValue::Number(n.as_f64().unwrap_or(f64::NAN)),
-        Value::String(s) => IpcValue::String(s.clone()),
-        Value::Array(items) => IpcValue::Array(items.iter().map(to_ipc).collect()),
-        Value::Object(map) => {
-            IpcValue::Object(map.iter().map(|(k, v)| (k.clone(), to_ipc(v))).collect())
-        }
-    }
-}
+pub(crate) use shell_ipc_common::value::from_serde as to_ipc;
 
 /// What an `unknown` the renderer sent is to a handler that reads it as JSON:
 /// `None` is `undefined`; an `undefined` member is a member that is not there
@@ -246,10 +297,27 @@ pub(crate) fn json_of(value: &IpcValue) -> Option<JsonValue> {
 }
 
 fn error_of(thrown: Thrown) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: thrown.0,
-    }
+    shell_ipc_common::value::thrown(thrown.0)
+}
+
+fn finish_pending_settings<G>(
+    token: u64,
+    completion: G,
+    finish: impl FnOnce(Rc<Projects>, Responder, Box<dyn FnOnce()>),
+) where
+    G: 'static,
+{
+    let Some((projects, reply)) =
+        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token))
+    else {
+        drop(completion);
+        return;
+    };
+    let Some(projects) = projects.upgrade() else {
+        drop(completion);
+        return reply.fail("project services are unavailable");
+    };
+    finish(projects, reply, Box::new(move || drop(completion)));
 }
 
 /// A request that waits for the person to come back to the page [view all]
@@ -367,6 +435,22 @@ impl Projects {
             .map_err(|error| Thrown(error.message))?;
         result.unwrap_or_else(|| Err(Thrown("project continuation did not run".into())))
     }
+    fn require_owner_and_tabs(
+        &self,
+        reply: &Responder,
+    ) -> Result<(RequestOwner, Rc<crate::tabs::TabsState>), Thrown> {
+        self.guarded_core(reply, || Ok(()))?;
+        let owner = reply
+            .owner
+            .clone()
+            .ok_or_else(|| Thrown("authenticated project request owner is unavailable".into()))?;
+        let tabs = self
+            .shell
+            .tabs()
+            .ok_or_else(|| Thrown("tab services are unavailable".into()))?;
+        Ok((owner, tabs))
+    }
+
     fn open_trust_files(
         &self,
         mut paths: std::vec::IntoIter<String>,
@@ -375,23 +459,10 @@ impl Projects {
         pending: main_core::shell::projects::project_ipc::AwaitingTrust<GuidePending>,
         reply: Responder,
     ) {
-        if let Err(error) = self.guarded_core(&reply, || Ok(())) {
-            return self.respond_guarded(reply, Err(error_of(error)));
-        }
         if let Some(path) = paths.next() {
-            let Some(owner) = reply.owner.clone() else {
-                return self.respond_guarded(
-                    reply,
-                    Err(error_of(Thrown(
-                        "authenticated project request owner is unavailable".into(),
-                    ))),
-                );
-            };
-            let Some(tabs) = self.shell.tabs() else {
-                return self.respond_guarded(
-                    reply,
-                    Err(error_of(Thrown("tab services are unavailable".into()))),
-                );
+            let (owner, tabs) = match self.require_owner_and_tabs(&reply) {
+                Ok(pair) => pair,
+                Err(error) => return self.respond_guarded(reply, Err(error_of(error))),
             };
             let weak = self.this.clone();
             tabs.route_document_path_owned(
@@ -400,9 +471,7 @@ impl Projects {
                 owner.cancel,
                 Box::new(move |result| {
                     let Some(projects) = weak.upgrade() else {
-                        return reply.reply(Err(error_of(Thrown(
-                            "project services are unavailable".into(),
-                        ))));
+                        return reply.fail("project services are unavailable");
                     };
                     match result {
                         Err(error) => projects.respond_guarded(reply, Err(error_of(Thrown(error)))),
@@ -423,52 +492,31 @@ impl Projects {
             );
             return;
         }
+        if let Err(error) = self.guarded_core(&reply, || Ok(())) {
+            return self.respond_guarded(reply, Err(error_of(error)));
+        }
         if let Some(path) = chats {
-            let mut accepted = None;
-            let result = self.guarded_core(&reply, || {
-                accepted = Some(path);
-                Ok(())
-            });
-            if let Err(error) = result {
-                return self.respond_guarded(reply, Err(error_of(error)));
-            }
-            if let Some(path) = accepted {
-                let _ = self.shell.os.open_path(std::path::Path::new(&path));
-            }
+            let _ = self.shell.os.open_path(std::path::Path::new(&path));
         }
         self.advance(Ok(pending.finish_view(opened)), reply);
     }
+
     fn open_chat_target(
         &self,
         path: Option<String>,
         chat_ref: main_core::packages::project_store::ProjectChatRef,
         reply: Responder,
     ) {
-        if let Err(error) = self.guarded_core(&reply, || Ok(())) {
-            return self.respond_guarded(reply, Err(error_of(error)));
-        }
-        let Some(owner) = reply.owner.clone() else {
-            return self.respond_guarded(
-                reply,
-                Err(error_of(Thrown(
-                    "authenticated project request owner is unavailable".into(),
-                ))),
-            );
-        };
-        let Some(tabs) = self.shell.tabs() else {
-            return self.respond_guarded(
-                reply,
-                Err(error_of(Thrown("tab services are unavailable".into()))),
-            );
+        let (owner, tabs) = match self.require_owner_and_tabs(&reply) {
+            Ok(pair) => pair,
+            Err(error) => return self.respond_guarded(reply, Err(error_of(error))),
         };
         let weak = self.this.clone();
         let done = crate::home_files::back_to_core(
             self.core.clone(),
             move |result: Result<Option<ViewId>, String>| {
                 let Some(projects) = weak.upgrade() else {
-                    return reply.reply(Err(error_of(Thrown(
-                        "project services are unavailable".into(),
-                    ))));
+                    return reply.fail("project services are unavailable");
                 };
                 // `openDocument` and `showHome` follow the page they show
                 if let Ok(Some(view)) = &result {
@@ -491,22 +539,9 @@ impl Projects {
         reply: &Responder,
         result: Result<String, String>,
     ) -> Result<String, String> {
-        let mut id = Some(result?);
-        let mut finished = None;
-        let owner = reply
-            .owner
-            .as_ref()
-            .ok_or_else(|| "authenticated project owner is unavailable".to_owned())?;
-        self.shell
-            .host
-            .with_request_owner(&owner.native, &owner.cancel, &mut || {
-                if let Some(id) = id.take() {
-                    finished = Some(self.guide().finish_install_id(id));
-                }
-                Ok(())
-            })
-            .map_err(|error| error.message)?;
-        finished.ok_or_else(|| "project owner guard did not run".to_owned())
+        let id = result?;
+        self.guarded_core(reply, || Ok(self.guide().finish_install_id(id)))
+            .map_err(|e| e.0)
     }
 
     fn queue_outside_writes(
@@ -526,15 +561,7 @@ impl Projects {
                     .map_err(|error| error.message())
             })
             .collect();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
+        let token = next_settings_token();
         PENDING_OUTSIDE.with(|pending| {
             pending
                 .borrow_mut()
@@ -563,9 +590,7 @@ impl Projects {
                 };
                 let Some(projects) = projects.upgrade() else {
                     drop(completion);
-                    return reply.reply(Err(error_of(Thrown(
-                        "project services are unavailable".into(),
-                    ))));
+                    return reply.fail("project services are unavailable");
                 };
                 {
                     let mut inner = projects.inner.borrow_mut();
@@ -582,160 +607,236 @@ impl Projects {
         });
     }
 
-    fn write_settings(&self, write: ProjectSettingsWrite, reply: Responder) {
+    fn enqueue_settings(
+        &self,
+        reply: Responder,
+    ) -> (
+        u64,
+        Option<RequestOwner>,
+        ProjectsHostRef,
+        String,
+        Arc<dyn Thread>,
+    ) {
         let commit_owner = reply.owner.clone();
         let commit_host = self.shell.host.clone();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
+        let token = next_settings_token();
         PENDING_SETTINGS.with(|pending| {
             pending
                 .borrow_mut()
                 .insert(token, (self.this.clone(), reply));
         });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
-            let result = write.execute_guarded(&path, |from, to| guarded_settings_commit(&commit_host, &commit_owner, from, to)).map_err(|error| Thrown(error.message()));
+        (
+            token,
+            commit_owner,
+            commit_host,
+            self.shell.settings_path(),
+            self.core.clone(),
+        )
+    }
+
+    fn run_queued_settings<R: Send + 'static>(
+        &self,
+        reply: Responder,
+        work: impl FnOnce(&str, &ProjectsHostRef, &Option<RequestOwner>) -> R + Send + 'static,
+        finish: impl FnOnce(Rc<Projects>, R, Responder, Box<dyn FnOnce()>) + Send + 'static,
+    ) {
+        let (token, commit_owner, commit_host, path, core) = self.enqueue_settings(reply);
+        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
+            let result = work(&path, &commit_host, &commit_owner);
             core.post(Box::new(move || {
-                let pending = PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                let Some((projects, reply)) = pending else {
-                    drop(completion);
-                    return;
-                };
-                let Some(projects) = projects.upgrade() else {
-                    drop(completion);
-                    return reply.reply(Err(error_of(Thrown("project services are unavailable".into()))));
-                };
-                let step = projects.guarded_core(&reply, || {
-                    if let (ProjectSettingsWrite::Remove { project_id }, Ok(main_core::shell::projects::project_guide::ProjectSettingsWriteResult::Removed)) = (&write, &result) {
-                        projects.guide().finish_remove_from_list(project_id);
-                    }
-                    projects.serve(|ipc, deps| ipc.finish_settings_write(deps, write, result))
+                finish_pending_settings(token, completion, move |projects, reply, release| {
+                    finish(projects, result, reply, release);
                 });
-                drop(completion);
-                projects.advance(step, reply);
-                projects.sync_touch_timer();
             }));
         });
     }
 
-    fn write_selection(&self, request: SelectionRequest, reply: Responder) {
-        let commit_owner = reply.owner.clone();
-        let commit_host = self.shell.host.clone();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
+    fn run_prepared_settings<W: Send + 'static, C: Send + 'static, R: Send + 'static>(
+        &self,
+        reply: Responder,
+        prepare: impl FnOnce(
+            &Rc<Projects>,
+            &ProjectsHostRef,
+            &Option<RequestOwner>,
+        ) -> PreparedSettings<W, C>
+        + Send
+        + 'static,
+        work: impl FnOnce(W, &str, &ProjectsHostRef, &Option<RequestOwner>) -> R + Send + 'static,
+        finish: impl FnOnce(Rc<Projects>, C, R, Responder, Box<dyn FnOnce()>) + Send + 'static,
+    ) {
+        let (token, commit_owner, commit_host, path, core) = self.enqueue_settings(reply);
+        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
             core.post(Box::new(move || {
-                let owner = PENDING_SETTINGS
-                    .with(|pending| pending.borrow().get(&token).map(|entry| entry.0.clone()));
-                let Some(projects) = owner.and_then(|owner| owner.upgrade()) else {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
+                let take_pending = || PENDING_SETTINGS.with(|p| p.borrow_mut().remove(&token));
+                let projects = PENDING_SETTINGS
+                    .with(|p| p.borrow().get(&token).map(|e| e.0.clone()))
+                    .and_then(|p| p.upgrade());
+                let Some(projects) = projects else {
+                    let pending = take_pending();
                     drop(completion);
                     if let Some((_, reply)) = pending {
-                        reply.reply(Err(error_of(Thrown(
-                            "project services are unavailable".into(),
-                        ))));
+                        reply.fail("project services are unavailable");
                     }
                     return;
                 };
-                let owner = projects.serve(|ipc, deps| ipc.selection_owner_current(deps, &request));
-                if !matches!(owner, Ok(true)) {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    projects.guide().restore_touch_timer();
-                    drop(completion);
-                    projects.sync_touch_timer();
-                    if let Some((_, reply)) = pending {
-                        let error = match owner {
-                            Err(error) => error,
-                            _ => Thrown("selection owner changed".into()),
-                        };
-                        reply.reply(Err(error_of(error)));
-                    }
-                    return;
-                }
-                let write = match projects
-                    .guide()
-                    .prepare_selection(&request.target, request.project_id.as_deref())
-                {
-                    Ok(write) => write,
-                    Err(error) => {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
+                let (prepared, carried) = match prepare(&projects, &commit_host, &commit_owner) {
+                    PreparedSettings::Work(work_item, carried) => (work_item, carried),
+                    PreparedSettings::Error(error) => {
+                        let pending = take_pending();
                         drop(completion);
                         if let Some((_, reply)) = pending {
-                            reply.reply(Err(error_of(Thrown(error.message()))));
+                            reply.reply(Err(error_of(error)));
                         }
+                        return;
+                    }
+                    PreparedSettings::Early(early) => {
+                        let pending = take_pending();
+                        early(
+                            &projects,
+                            Box::new(move || drop(completion)),
+                            pending.map(|(_, reply)| reply),
+                        );
                         return;
                     }
                 };
                 let workers = projects.shell.workers.clone();
                 let core = projects.core.clone();
                 workers.spawn(Box::new(move || {
-                    let result = write
-                        .execute_guarded(&path, |from, to| {
-                            guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                        })
-                        .map_err(|error| error.message());
+                    let result = work(prepared, &path, &commit_host, &commit_owner);
                     core.post(Box::new(move || {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        let Some((projects, reply)) = pending else {
-                            drop(completion);
-                            return;
-                        };
-                        let Some(projects) = projects.upgrade() else {
-                            drop(completion);
-                            return reply.reply(Err(error_of(Thrown(
-                                "project services are unavailable".into(),
-                            ))));
-                        };
-                        let guide = projects.guide();
-                        let step = projects.guarded_core(&reply, || {
-                            if !projects
-                                .serve(|ipc, deps| ipc.selection_owner_current(deps, &request))?
-                            {
-                                return Err(Thrown("selection owner changed".into()));
-                            }
-                            let result = result
-                                .map(|ack| guide.finish_selection(ack))
-                                .map_err(Thrown);
-                            projects.serve(|ipc, deps| ipc.finish_selection(deps, request, result))
-                        });
-                        if step.is_err() {
-                            guide.restore_touch_timer();
-                        }
-                        drop(completion);
-                        projects.advance(step, reply);
-                        projects.sync_touch_timer();
+                        finish_pending_settings(
+                            token,
+                            completion,
+                            move |projects, reply, release| {
+                                finish(projects, carried, result, reply, release);
+                            },
+                        );
                     }));
                 }));
             }));
         });
+    }
+
+    fn with_install_id(
+        &self,
+        reply: Responder,
+        next: impl FnOnce(&Projects, String, Responder) + Send + 'static,
+    ) {
+        match self.guide().prepare_install_id() {
+            InstallIdPreparation::Ready(id) => next(self, id, reply),
+            InstallIdPreparation::Write(write) => self.run_queued_settings(
+                reply,
+                move |path, host, owner| {
+                    write
+                        .execute_guarded(path, |from, to| {
+                            guarded_settings_commit(host, owner, from, to)
+                        })
+                        .map_err(|error| error.message())
+                },
+                move |projects, result, reply, release| {
+                    let result = projects.finish_guarded_install(&reply, result);
+                    release();
+                    match result {
+                        Ok(id) => next(&projects, id, reply),
+                        Err(error) => reply.fail(error),
+                    }
+                },
+            ),
+        }
+    }
+
+    fn finish_settings_step(
+        &self,
+        step: Result<IpcStep<GuidePending>, Thrown>,
+        restore_on_err: bool,
+        reply: Responder,
+        release: Box<dyn FnOnce()>,
+    ) {
+        if restore_on_err && step.is_err() {
+            self.guide().restore_touch_timer();
+        }
+        release();
+        self.advance(step, reply);
+        self.sync_touch_timer();
+    }
+
+    fn write_settings(&self, write: ProjectSettingsWrite, reply: Responder) {
+        self.run_queued_settings(
+            reply,
+            move |path, host, owner| {
+                let result = write
+                    .execute_guarded(path, |from, to| {
+                        guarded_settings_commit(host, owner, from, to)
+                    })
+                    .map_err(|error| Thrown(error.message()));
+                (write, result)
+            },
+            |projects, (write, result), reply, release| {
+                let step = projects.guarded_core(&reply, || {
+                    if let (
+                        ProjectSettingsWrite::Remove { project_id },
+                        Ok(
+                            main_core::shell::projects::project_guide::ProjectSettingsWriteResult::Removed,
+                        ),
+                    ) = (&write, &result)
+                    {
+                        projects.guide().finish_remove_from_list(project_id);
+                    }
+                    projects.serve(|ipc, deps| ipc.finish_settings_write(deps, write, result))
+                });
+                projects.finish_settings_step(step, false, reply, release);
+            },
+        );
+    }
+
+    fn write_selection(&self, request: SelectionRequest, reply: Responder) {
+        self.run_prepared_settings(
+            reply,
+            move |projects, _, _| {
+                let owner = projects.serve(|ipc, deps| ipc.selection_owner_current(deps, &request));
+                if !matches!(owner, Ok(true)) {
+                    let error = match owner {
+                        Err(error) => error,
+                        _ => Thrown("selection owner changed".into()),
+                    };
+                    return PreparedSettings::Early(Box::new(move |projects, release, reply| {
+                        projects.guide().restore_touch_timer();
+                        release();
+                        projects.sync_touch_timer();
+                        if let Some(reply) = reply {
+                            reply.reply(Err(error_of(error)));
+                        }
+                    }));
+                }
+                match projects
+                    .guide()
+                    .prepare_selection(&request.target, request.project_id.as_deref())
+                {
+                    Ok(write) => PreparedSettings::Work(write, request),
+                    Err(error) => PreparedSettings::Error(Thrown(error.message())),
+                }
+            },
+            |write, path, host, owner| {
+                write
+                    .execute_guarded(path, |from, to| {
+                        guarded_settings_commit(host, owner, from, to)
+                    })
+                    .map_err(|error| error.message())
+            },
+            move |projects, request, result, reply, release| {
+                let guide = projects.guide();
+                let step = projects.guarded_core(&reply, || {
+                    if !projects.serve(|ipc, deps| ipc.selection_owner_current(deps, &request))? {
+                        return Err(Thrown("selection owner changed".into()));
+                    }
+                    let result = result
+                        .map(|ack| guide.finish_selection(ack))
+                        .map_err(Thrown);
+                    projects.serve(|ipc, deps| ipc.finish_selection(deps, request, result))
+                });
+                projects.finish_settings_step(step, true, reply, release);
+            },
+        );
     }
 
     fn write_hint_selection(
@@ -757,165 +858,68 @@ impl Projects {
                 return self.advance(step, reply);
             }
         };
-        let commit_owner = reply.owner.clone();
-        let commit_host = self.shell.host.clone();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
-            core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS
-                    .with(|pending| pending.borrow().get(&token).map(|entry| entry.0.clone()));
-                let Some(projects) = projects.and_then(|projects| projects.upgrade()) else {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
-                    if let Some((_, reply)) = pending {
-                        reply.reply(Err(error_of(Thrown(
-                            "project services are unavailable".into(),
-                        ))));
-                    }
-                    return;
-                };
-                let native = commit_owner.as_ref().is_some_and(|owner| {
-                    commit_host
-                        .with_request_owner(&owner.native, &owner.cancel, &mut || Ok(()))
-                        .is_ok()
-                });
+        self.run_prepared_settings(
+            reply,
+            move |projects, commit_host, commit_owner| {
+                let native = request_owner_live(commit_host, commit_owner);
                 let current =
                     projects.serve(|ipc, deps| ipc.hint_owner_current(deps, owner, &window));
                 if !native || !current {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
-                    if let Some((_, reply)) = pending {
-                        reply.reply(Err(error_of(Thrown("hint owner changed".into()))));
-                    }
-                    return;
+                    return PreparedSettings::Error(Thrown("hint owner changed".into()));
                 }
                 let target = main_core::shell::projects::project_guide::SelectionTarget::Document {
                     path: doc_path,
                 };
-                let write = match projects
+                match projects
                     .guide()
                     .prepare_selection(&target, Some(&project_id))
                 {
-                    Ok(write) => write,
-                    Err(error) => {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        drop(completion);
-                        if let Some((_, reply)) = pending {
-                            reply.reply(Err(error_of(Thrown(error.message()))));
+                    Ok(write) => PreparedSettings::Work(write, window),
+                    Err(error) => PreparedSettings::Error(Thrown(error.message())),
+                }
+            },
+            |write, path, host, owner| {
+                write
+                    .execute_guarded(path, |from, to| {
+                        guarded_settings_commit(host, owner, from, to)
+                    })
+                    .map_err(|error| error.message())
+            },
+            move |projects, window, outcome, reply, release| {
+                let step = match outcome {
+                    Ok(ack) => projects.guarded_core(&reply, || {
+                        if !projects.serve(|ipc, deps| ipc.hint_owner_current(deps, owner, &window))
+                        {
+                            return Err(Thrown("hint owner changed".into()));
                         }
-                        return;
-                    }
+                        projects.guide().finish_selection(ack);
+                        projects.serve(|ipc, deps| ipc.finish_hint_selection(deps, result))
+                    }),
+                    Err(error) => Err(Thrown(error)),
                 };
-                let workers = projects.shell.workers.clone();
-                let core = projects.core.clone();
-                workers.spawn(Box::new(move || {
-                    let outcome = write
-                        .execute_guarded(&path, |from, to| {
-                            guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                        })
-                        .map_err(|error| error.message());
-                    core.post(Box::new(move || {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        let Some((projects, reply)) = pending else {
-                            drop(completion);
-                            return;
-                        };
-                        let Some(projects) = projects.upgrade() else {
-                            drop(completion);
-                            return reply.reply(Err(error_of(Thrown(
-                                "project services are unavailable".into(),
-                            ))));
-                        };
-                        let step = match outcome {
-                            Ok(ack) => projects.guarded_core(&reply, || {
-                                if !projects
-                                    .serve(|ipc, deps| ipc.hint_owner_current(deps, owner, &window))
-                                {
-                                    return Err(Thrown("hint owner changed".into()));
-                                }
-                                projects.guide().finish_selection(ack);
-                                projects.serve(|ipc, deps| ipc.finish_hint_selection(deps, result))
-                            }),
-                            Err(error) => Err(Thrown(error)),
-                        };
-                        if step.is_err() {
-                            projects.guide().restore_touch_timer();
-                        }
-                        drop(completion);
-                        projects.advance(step, reply);
-                        projects.sync_touch_timer();
-                    }));
-                }));
-            }));
-        });
+                projects.finish_settings_step(step, true, reply, release);
+            },
+        );
     }
 
     fn read_context(&self, project_id: String, reply: Responder) {
-        let commit_owner = reply.owner.clone();
-        let commit_host = self.shell.host.clone();
-        let prepared = self.guide().prepare_context(&project_id);
-        let write = match prepared {
+        let write = match self.guide().prepare_context(&project_id) {
             Ok(ContextPreparation::Done(result)) => {
                 return self.advance(ProjectIpc::finish_context_read(Ok(result)), reply);
             }
             Ok(ContextPreparation::Write(write)) => *write,
-            Err(error) => return reply.reply(Err(error_of(Thrown(error.message())))),
+            Err(error) => return reply.fail(error.message()),
         };
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
-            let result = write
-                .execute_guarded(&path, |from, to| {
-                    guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                })
-                .map_err(|error| error.message());
-            core.post(Box::new(move || {
-                let pending = PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                let Some((projects, reply)) = pending else {
-                    drop(completion);
-                    return;
-                };
-                let Some(projects) = projects.upgrade() else {
-                    drop(completion);
-                    return reply.reply(Err(error_of(Thrown(
-                        "project services are unavailable".into(),
-                    ))));
-                };
+        self.run_queued_settings(
+            reply,
+            move |path, host, owner| {
+                write
+                    .execute_guarded(path, |from, to| {
+                        guarded_settings_commit(host, owner, from, to)
+                    })
+                    .map_err(|error| error.message())
+            },
+            |projects, result, reply, release| {
                 let guide = projects.guide();
                 let step = projects.guarded_core(&reply, || {
                     let result = result.map_err(Thrown).and_then(|ack| {
@@ -925,14 +929,9 @@ impl Projects {
                     });
                     ProjectIpc::finish_context_read(result)
                 });
-                if step.is_err() {
-                    guide.restore_touch_timer();
-                }
-                drop(completion);
-                projects.advance(step, reply);
-                projects.sync_touch_timer();
-            }));
-        });
+                projects.finish_settings_step(step, true, reply, release);
+            },
+        );
     }
 
     fn trust_answer(
@@ -943,9 +942,7 @@ impl Projects {
         reply: Responder,
     ) {
         let GuidePending::DecideTrust(pending) = pending else {
-            return reply.reply(Err(error_of(Thrown(
-                "the trust answer belongs to another request".into(),
-            ))));
+            return reply.fail("the trust answer belongs to another request");
         };
         let write = match self.guide().prepare_trust_answer(pending, answer) {
             TrustPreparation::Done(result) => {
@@ -962,7 +959,7 @@ impl Projects {
     fn trust_without(&self, project_id: String, reply: Responder) {
         match self.guide().prepare_trust_without(&project_id) {
             Ok(write) => self.queue_trust_write(project_id, write, reply),
-            Err(error) => reply.reply(Err(error_of(Thrown(error.message())))),
+            Err(error) => reply.fail(error.message()),
         }
     }
 
@@ -977,7 +974,7 @@ impl Projects {
             .guide()
             .prepare_decide_trust_use(&project_id, install_id.as_deref())
         {
-            Err(error) => reply.reply(Err(error_of(Thrown(error.message())))),
+            Err(error) => reply.fail(error.message()),
             Ok(TrustUsePreparation::Done(result)) => {
                 let step = self.guarded_core(&reply, || {
                     self.serve(|ipc, deps| ipc.finish_trust_answer(deps, &project_id, Ok(result)))
@@ -996,100 +993,25 @@ impl Projects {
             Ok(TrustUsePreparation::Write(write)) => {
                 self.queue_trust_write(project_id, write, reply)
             }
-            Ok(TrustUsePreparation::NeedInstallId) => match self.guide().prepare_install_id() {
-                InstallIdPreparation::Ready(id) => {
-                    self.trust_use(project_id, sender, Some(id), reply)
-                }
-                InstallIdPreparation::Write(write) => {
-                    let commit_owner = reply.owner.clone();
-                    let commit_host = self.shell.host.clone();
-                    let token = NEXT_SETTINGS.with(|next| {
-                        let token = next.get();
-                        next.set(
-                            token
-                                .checked_add(1)
-                                .expect("project settings token exhausted"),
-                        );
-                        token
-                    });
-                    PENDING_SETTINGS.with(|pending| {
-                        pending
-                            .borrow_mut()
-                            .insert(token, (self.this.clone(), reply));
-                    });
-                    let path = self.shell.settings_path();
-                    let queue = main_core::shell::app_settings::queue::for_path(&path);
-                    let core = self.core.clone();
-                    queue.submit(move |completion| {
-                        let result = write
-                            .execute_guarded(&path, |from, to| {
-                                guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                            })
-                            .map_err(|error| error.message());
-                        core.post(Box::new(move || {
-                            let pending = PENDING_SETTINGS
-                                .with(|pending| pending.borrow_mut().remove(&token));
-                            let Some((projects, reply)) = pending else {
-                                drop(completion);
-                                return;
-                            };
-                            let Some(projects) = projects.upgrade() else {
-                                drop(completion);
-                                return reply.reply(Err(error_of(Thrown(
-                                    "project services are unavailable".into(),
-                                ))));
-                            };
-                            let result = projects.finish_guarded_install(&reply, result);
-                            drop(completion);
-                            match result {
-                                Ok(id) => projects.trust_use(project_id, sender, Some(id), reply),
-                                Err(error) => reply.reply(Err(error_of(Thrown(error)))),
-                            }
-                        }));
-                    });
-                }
-            },
+            Ok(TrustUsePreparation::NeedInstallId) => {
+                self.with_install_id(reply, move |projects, id, reply| {
+                    projects.trust_use(project_id, sender, Some(id), reply);
+                });
+            }
         }
     }
 
     fn queue_trust_write(&self, project_id: String, write: TrustWrite, reply: Responder) {
-        let commit_owner = reply.owner.clone();
-        let commit_host = self.shell.host.clone();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
-            let result = write
-                .execute_guarded(&path, |from, to| {
-                    guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                })
-                .map_err(|error| error.message());
-            core.post(Box::new(move || {
-                let pending = PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                let Some((projects, reply)) = pending else {
-                    drop(completion);
-                    return;
-                };
-                let Some(projects) = projects.upgrade() else {
-                    drop(completion);
-                    return reply.reply(Err(error_of(Thrown(
-                        "project services are unavailable".into(),
-                    ))));
-                };
+        self.run_queued_settings(
+            reply,
+            move |path, host, owner| {
+                write
+                    .execute_guarded(path, |from, to| {
+                        guarded_settings_commit(host, owner, from, to)
+                    })
+                    .map_err(|error| error.message())
+            },
+            move |projects, result, reply, release| {
                 let step = projects.guarded_core(&reply, || {
                     let result = result.map_err(Thrown).and_then(|ack| {
                         projects
@@ -1099,11 +1021,9 @@ impl Projects {
                     });
                     projects.serve(|ipc, deps| ipc.finish_trust_answer(deps, &project_id, result))
                 });
-                drop(completion);
-                projects.advance(step, reply);
-                projects.sync_touch_timer();
-            }));
-        });
+                projects.finish_settings_step(step, false, reply, release);
+            },
+        );
     }
 
     fn start_creation(
@@ -1114,7 +1034,7 @@ impl Projects {
         reply: Responder,
     ) {
         match self.guide().prepare_create(&request) {
-            Err(error) => reply.reply(Err(error_of(Thrown(error.message())))),
+            Err(error) => reply.fail(error.message()),
             Ok(CreatePreparation::Done(result)) => {
                 let step = self.guarded_core(&reply, || {
                     self.serve(|ipc, deps| {
@@ -1148,50 +1068,17 @@ impl Projects {
         target: String,
         reply: Responder,
     ) {
-        let commit_owner = reply.owner.clone();
-        let commit_host = self.shell.host.clone();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
-            core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS
-                    .with(|pending| pending.borrow().get(&token).map(|entry| entry.0.clone()));
-                let Some(projects) = projects.and_then(|projects| projects.upgrade()) else {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
-                    if let Some((_, reply)) = pending {
-                        reply.reply(Err(error_of(Thrown(
-                            "project services are unavailable".into(),
-                        ))));
-                    }
-                    return;
-                };
-                let write = match projects
-                    .guide()
-                    .prepare_new_project(&parent, &name, &target)
-                {
-                    Ok(CreateNew::Write(write)) => write,
-                    Ok(CreateNew::Done(result)) => {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        drop(completion);
-                        if let Some((_, reply)) = pending {
+        self.run_prepared_settings(
+            reply,
+            move |projects, _, _| match projects
+                .guide()
+                .prepare_new_project(&parent, &name, &target)
+            {
+                Ok(CreateNew::Write(write)) => PreparedSettings::Work(write, request),
+                Ok(CreateNew::Done(result)) => {
+                    PreparedSettings::Early(Box::new(move |projects, release, reply| {
+                        release();
+                        if let Some(reply) = reply {
                             let step = projects.guarded_core(&reply, || {
                                 projects.serve(|ipc, deps| {
                                     ipc.finish_create_answer(
@@ -1205,57 +1092,32 @@ impl Projects {
                             });
                             projects.advance(step, reply);
                         }
-                        return;
-                    }
-                    Err(error) => {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        drop(completion);
-                        if let Some((_, reply)) = pending {
-                            reply.reply(Err(error_of(Thrown(error.message()))));
-                        }
-                        return;
-                    }
-                };
-                let workers = projects.shell.workers.clone();
-                let core = projects.core.clone();
-                workers.spawn(Box::new(move || {
-                    let result = write
-                        .execute_authorized(
-                            &path,
-                            |effect| guarded_project_publish(&commit_host, &commit_owner, effect),
-                            |from, to| {
-                                guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                            },
-                        )
-                        .map_err(|error| error.message());
-                    core.post(Box::new(move || {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        let Some((projects, reply)) = pending else {
-                            drop(completion);
-                            return;
-                        };
-                        let Some(projects) = projects.upgrade() else {
-                            drop(completion);
-                            return reply.reply(Err(error_of(Thrown(
-                                "project services are unavailable".into(),
-                            ))));
-                        };
-                        let result = result
-                            .map(|execution| projects.guide().finish_create(execution))
-                            .map_err(Thrown);
-                        drop(completion);
-                        let step = projects.guarded_core(&reply, || {
-                            projects.serve(|ipc, deps| {
-                                ipc.finish_create_answer(deps, owner, request, second, result)
-                            })
-                        });
-                        projects.advance(step, reply);
-                    }));
-                }));
-            }));
-        });
+                    }))
+                }
+                Err(error) => PreparedSettings::Error(Thrown(error.message())),
+            },
+            |write, path, host, owner| {
+                write
+                    .execute_authorized(
+                        path,
+                        |effect| guarded_project_publish(host, owner, effect),
+                        |from, to| guarded_settings_commit(host, owner, from, to),
+                    )
+                    .map_err(|error| error.message())
+            },
+            move |projects, request, result, reply, release| {
+                let result = result
+                    .map(|execution| projects.guide().finish_create(execution))
+                    .map_err(Thrown);
+                release();
+                let step = projects.guarded_core(&reply, || {
+                    projects.serve(|ipc, deps| {
+                        ipc.finish_create_answer(deps, owner, request, second, result)
+                    })
+                });
+                projects.advance(step, reply);
+            },
+        );
     }
 
     fn finish_adopt_step(
@@ -1285,23 +1147,16 @@ impl Projects {
         start: Result<AdoptStart, main_core::shell::projects::project_guide::GuideError>,
         reply: Responder,
     ) {
-        if !reply.owner.as_ref().is_some_and(|owner| {
-            self.shell
-                .host
-                .with_request_owner(&owner.native, &owner.cancel, &mut || Ok(()))
-                .is_ok()
-        }) {
-            return reply.reply(Err(error_of(Thrown(
-                "adoption owner is no longer available".into(),
-            ))));
+        if !request_owner_live(&self.shell.host, &reply.owner) {
+            return reply.fail("adoption owner is no longer available");
         }
         if let AdoptDestination::Hint(window, _) = &destination
             && !self.serve(|ipc, deps| ipc.hint_owner_current(deps, owner, window))
         {
-            return reply.reply(Err(error_of(Thrown("hint owner changed".into()))));
+            return reply.fail("hint owner changed");
         }
         match start {
-            Err(error) => reply.reply(Err(error_of(Thrown(error.message())))),
+            Err(error) => reply.fail(error.message()),
             Ok(AdoptStart::Done(result)) => {
                 let step = self.finish_adopt_step(owner, destination, Ok(result), &reply);
                 self.advance(step, reply);
@@ -1335,78 +1190,13 @@ impl Projects {
         scan: AdoptScan,
         reply: Responder,
     ) {
-        match self.guide().prepare_install_id() {
-            InstallIdPreparation::Ready(id) => {
-                let start = self.guide().scan_adoption(scan, &id);
-                self.start_adoption(owner, destination, start, reply);
+        self.with_install_id(reply, move |projects, id, reply| {
+            if !request_owner_live(&projects.shell.host, &reply.owner) {
+                return reply.fail("adoption owner is no longer available");
             }
-            InstallIdPreparation::Write(write) => {
-                let commit_owner = reply.owner.clone();
-                let commit_host = self.shell.host.clone();
-                let token = NEXT_SETTINGS.with(|next| {
-                    let token = next.get();
-                    next.set(
-                        token
-                            .checked_add(1)
-                            .expect("project settings token exhausted"),
-                    );
-                    token
-                });
-                PENDING_SETTINGS.with(|pending| {
-                    pending
-                        .borrow_mut()
-                        .insert(token, (self.this.clone(), reply));
-                });
-                let path = self.shell.settings_path();
-                let queue = main_core::shell::app_settings::queue::for_path(&path);
-                let core = self.core.clone();
-                queue.submit(move |completion| {
-                    let result = write
-                        .execute_guarded(&path, |from, to| {
-                            guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                        })
-                        .map_err(|error| error.message());
-                    core.post(Box::new(move || {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        let Some((projects, reply)) = pending else {
-                            drop(completion);
-                            return;
-                        };
-                        let Some(projects) = projects.upgrade() else {
-                            drop(completion);
-                            return reply.reply(Err(error_of(Thrown(
-                                "project services are unavailable".into(),
-                            ))));
-                        };
-                        let result = projects.finish_guarded_install(&reply, result);
-                        drop(completion);
-                        match result {
-                            Ok(id) => {
-                                if !reply.owner.as_ref().is_some_and(|owner| {
-                                    projects
-                                        .shell
-                                        .host
-                                        .with_request_owner(
-                                            &owner.native,
-                                            &owner.cancel,
-                                            &mut || Ok(()),
-                                        )
-                                        .is_ok()
-                                }) {
-                                    return reply.reply(Err(error_of(Thrown(
-                                        "adoption owner is no longer available".into(),
-                                    ))));
-                                }
-                                let start = projects.guide().scan_adoption(scan, &id);
-                                projects.start_adoption(owner, destination, start, reply);
-                            }
-                            Err(error) => reply.reply(Err(error_of(Thrown(error)))),
-                        }
-                    }));
-                });
-            }
-        }
+            let start = projects.guide().scan_adoption(scan, &id);
+            projects.start_adoption(owner, destination, start, reply);
+        });
     }
 
     fn adopt_answer(
@@ -1418,9 +1208,7 @@ impl Projects {
         reply: Responder,
     ) {
         let GuidePending::Adopt(pending) = pending else {
-            return reply.reply(Err(error_of(Thrown(
-                "the trust answer belongs to another request".into(),
-            ))));
+            return reply.fail("the trust answer belongs to another request");
         };
         if answer.is_none() {
             let result = self
@@ -1452,60 +1240,20 @@ impl Projects {
         destination: AdoptDestination,
         reply: Responder,
     ) {
-        let commit_owner = reply.owner.clone();
-        let commit_host = self.shell.host.clone();
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let queue = main_core::shell::app_settings::queue::for_path(&path);
-        let core = self.core.clone();
-        queue.submit(move |completion| {
-            core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS
-                    .with(|pending| pending.borrow().get(&token).map(|entry| entry.0.clone()));
-                let Some(projects) = projects.and_then(|projects| projects.upgrade()) else {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
-                    if let Some((_, reply)) = pending {
-                        reply.reply(Err(error_of(Thrown(
-                            "project services are unavailable".into(),
-                        ))));
-                    }
-                    return;
-                };
-                let live = commit_owner.as_ref().is_some_and(|owner| {
-                    commit_host
-                        .with_request_owner(&owner.native, &owner.cancel, &mut || Ok(()))
-                        .is_ok()
-                }) && match &destination {
-                    AdoptDestination::Hint(window, _) => {
-                        projects.serve(|ipc, deps| ipc.hint_owner_current(deps, owner, window))
-                    }
-                    _ => true,
-                };
+        self.run_prepared_settings(
+            reply,
+            move |projects, commit_host, commit_owner| {
+                let live = request_owner_live(commit_host, commit_owner)
+                    && match &destination {
+                        AdoptDestination::Hint(window, _) => {
+                            projects.serve(|ipc, deps| ipc.hint_owner_current(deps, owner, window))
+                        }
+                        _ => true,
+                    };
                 if !live {
-                    let pending =
-                        PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
-                    if let Some((_, reply)) = pending {
-                        reply.reply(Err(error_of(Thrown(
-                            "adoption owner is no longer available".into(),
-                        ))));
-                    }
-                    return;
+                    return PreparedSettings::Error(Thrown(
+                        "adoption owner is no longer available".into(),
+                    ));
                 }
                 let preparation = match work {
                     AdoptWork::Plan(plan) => projects
@@ -1516,95 +1264,53 @@ impl Projects {
                         projects.guide().prepare_adopt_answer(pending, answer)
                     }
                 };
-                let write = match preparation {
-                    Ok(AdoptPreparation::Write(write)) => *write,
+                match preparation {
+                    Ok(AdoptPreparation::Write(write)) => {
+                        PreparedSettings::Work(*write, destination)
+                    }
                     Ok(AdoptPreparation::Done(result)) => {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        drop(completion);
-                        if let Some((_, reply)) = pending {
-                            let step =
-                                projects.finish_adopt_step(owner, destination, Ok(result), &reply);
-                            projects.advance(step, reply);
-                        }
-                        return;
+                        PreparedSettings::Early(Box::new(move |projects, release, reply| {
+                            release();
+                            if let Some(reply) = reply {
+                                let step = projects.finish_adopt_step(
+                                    owner,
+                                    destination,
+                                    Ok(result),
+                                    &reply,
+                                );
+                                projects.advance(step, reply);
+                            }
+                        }))
                     }
-                    Err(error) => {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        drop(completion);
-                        if let Some((_, reply)) = pending {
-                            reply.reply(Err(error_of(Thrown(error.message()))));
-                        }
-                        return;
-                    }
+                    Err(error) => PreparedSettings::Error(Thrown(error.message())),
+                }
+            },
+            |write, path, host, owner| {
+                write
+                    .execute_authorized(
+                        path,
+                        |effect| guarded_project_publish(host, owner, effect),
+                        |from, to| guarded_settings_commit(host, owner, from, to),
+                    )
+                    .map_err(|error| error.message())
+            },
+            move |projects, destination, result, reply, release| {
+                let prepared = result.map(|ack| projects.guide().prepare_adoption_ack(ack));
+                let settled = projects.guarded_core(&reply, || match prepared {
+                    Ok(ack) => Ok(projects.guide().finish_adoption_ack(ack)),
+                    Err(error) => Err(Thrown(error)),
+                });
+                let (result, warnings) = match settled {
+                    Ok((result, warnings)) => (Ok(result), warnings),
+                    Err(error) => (Err(error), Vec::new()),
                 };
-                let workers = projects.shell.workers.clone();
-                let core = projects.core.clone();
-                workers.spawn(Box::new(move || {
-                    let result = write
-                        .execute_authorized(
-                            &path,
-                            |effect| guarded_project_publish(&commit_host, &commit_owner, effect),
-                            |from, to| {
-                                guarded_settings_commit(&commit_host, &commit_owner, from, to)
-                            },
-                        )
-                        .map_err(|error| error.message());
-                    core.post(Box::new(move || {
-                        let pending =
-                            PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                        let Some((projects, reply)) = pending else {
-                            drop(completion);
-                            return;
-                        };
-                        let Some(projects) = projects.upgrade() else {
-                            drop(completion);
-                            return reply.reply(Err(error_of(Thrown(
-                                "project services are unavailable".into(),
-                            ))));
-                        };
-                        let mut result =
-                            Some(result.map(|ack| projects.guide().prepare_adoption_ack(ack)));
-                        let mut completed = None;
-                        let guarded = match reply.owner.as_ref() {
-                            Some(owner) => projects.shell.host.with_request_owner(
-                                &owner.native,
-                                &owner.cancel,
-                                &mut || {
-                                    let Some(result) = result.take() else {
-                                        return Ok(());
-                                    };
-                                    completed = Some(match result {
-                                        Ok(ack) => Ok(projects.guide().finish_adoption_ack(ack)),
-                                        Err(error) => Err(Thrown(error)),
-                                    });
-                                    Ok(())
-                                },
-                            ),
-                            None => Err(error_of(Thrown(
-                                "authenticated project request owner is unavailable".into(),
-                            ))),
-                        };
-                        let result = match guarded {
-                            Ok(()) => completed.unwrap_or_else(|| {
-                                Err(Thrown("adoption acknowledgement did not run".into()))
-                            }),
-                            Err(error) => Err(Thrown(error.message)),
-                        };
-                        let (result, warnings) = match result {
-                            Ok((result, warnings)) => (Ok(result), warnings),
-                            Err(error) => (Err(error), Vec::new()),
-                        };
-                        drop(completion);
-                        projects.guide().report_write_warnings(&warnings);
-                        let step = projects.finish_adopt_step(owner, destination, result, &reply);
-                        projects.advance(step, reply);
-                        projects.sync_touch_timer();
-                    }));
-                }));
-            }));
-        });
+                release();
+                projects.guide().report_write_warnings(&warnings);
+                let step = projects.finish_adopt_step(owner, destination, result, &reply);
+                projects.advance(step, reply);
+                projects.sync_touch_timer();
+            },
+        );
     }
 
     /// Calls `f` with the request layer and the services it is served with
@@ -1669,9 +1375,7 @@ impl Projects {
                     if let Some(projects) = projects.upgrade() {
                         projects.request_ready(name, sender, raw, reply, Some(open_files));
                     } else {
-                        reply.reply(Err(error_of(Thrown(
-                            "project services are unavailable".into(),
-                        ))));
+                        reply.fail("project services are unavailable");
                     }
                 }));
         } else {
@@ -1737,9 +1441,7 @@ impl Projects {
     /// The delivery re-checks the owner at the moment it queues the frame.
     fn respond_guarded(&self, reply: Responder, value: shell_contract::ipc::Reply) {
         let Some(owner) = reply.owner.clone() else {
-            return reply.reply(Err(error_of(Thrown(
-                "authenticated project request owner is unavailable".into(),
-            ))));
+            return reply.fail("authenticated project request owner is unavailable");
         };
         let admitted =
             self.shell
@@ -2168,15 +1870,7 @@ impl Projects {
 
     /// Flush before shutdown; the callback runs on core after the write.
     pub fn flush_touches(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
+        let token = next_settings_token();
         PENDING_TOUCHES.with(|pending| {
             pending
                 .borrow_mut()
@@ -2218,15 +1912,7 @@ impl Projects {
             }
             return;
         };
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
+        let token = next_settings_token();
         PENDING_TOUCHES.with(|pending| {
             pending
                 .borrow_mut()
@@ -2269,59 +1955,6 @@ impl Projects {
 }
 
 /// One `PROJECT_FOLDER_CHANNELS` request
-struct Request {
-    projects: Rc<Projects>,
-    name: &'static str,
-}
-
-impl Handler for Request {
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: RawResponder) {
-        let raw = args.first().and_then(json_of);
-        let Some(context) = cx.native.clone() else {
-            return reply.reply(Err(error_of(Thrown(
-                "authenticated project request owner is unavailable".into(),
-            ))));
-        };
-        let owner = NativeRequestOwner {
-            view: cx.sender.view,
-            context,
-        };
-        if let Err(error) =
-            self.projects
-                .shell
-                .host
-                .with_request_owner(&owner, &cx.cancel, &mut || Ok(()))
-        {
-            return reply.reply(Err(error));
-        }
-        self.projects.request(
-            self.name,
-            cx.sender.view,
-            raw,
-            Responder {
-                raw: reply,
-                owner: Some(RequestOwner {
-                    native: owner,
-                    cancel: cx.cancel.clone(),
-                }),
-            },
-        );
-    }
-}
-
-/// `ipcMain.on(PROJECT_FOLDER_LISTEN_CHANNEL)`
-struct Listen {
-    projects: Rc<Projects>,
-}
-
-impl Handler for Listen {
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: RawResponder) {
-        self.projects
-            .listen(cx.sender.view, args.first().and_then(json_of));
-        reply.reply(Ok(IpcValue::Undefined));
-    }
-}
-
 pub fn register(
     registry: &mut dyn Registry,
     services: &ShellServices,
@@ -2351,20 +1984,49 @@ pub fn register(
     CURRENT.with(|current| *current.borrow_mut() = Some(projects.clone()));
     registry.provided().add::<Projects>(projects.clone());
     for (name, channel) in PROJECT_FOLDER_CHANNELS {
-        registry.register(
+        let projects = projects.clone();
+        shell_ipc_common::route::register_invoke_later(
+            registry,
             Batch::W,
             channel,
-            ChannelKind::Invoke,
-            Rc::new(Request {
-                projects: projects.clone(),
-                name,
-            }),
+            move |cx, args, reply| {
+                let raw = args.first().and_then(json_of);
+                let Some(context) = cx.native.clone() else {
+                    return reply.reply(Err(error_of(Thrown(
+                        "authenticated project request owner is unavailable".into(),
+                    ))));
+                };
+                let owner = NativeRequestOwner {
+                    view: cx.sender.view,
+                    context,
+                };
+                if let Err(error) =
+                    projects
+                        .shell
+                        .host
+                        .with_request_owner(&owner, &cx.cancel, &mut || Ok(()))
+                {
+                    return reply.reply(Err(error));
+                }
+                projects.request(
+                    name,
+                    cx.sender.view,
+                    raw,
+                    Responder {
+                        raw: reply,
+                        owner: Some(RequestOwner {
+                            native: owner,
+                            cancel: cx.cancel.clone(),
+                        }),
+                    },
+                );
+            },
         )?;
     }
-    registry.register(
+    shell_ipc_common::route::register_send(
+        registry,
         Batch::W,
         PROJECT_FOLDER_LISTEN_CHANNEL,
-        ChannelKind::Send,
-        Rc::new(Listen { projects }),
+        move |cx, args| projects.listen(cx.sender.view, args.first().and_then(json_of)),
     )
 }

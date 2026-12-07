@@ -1,6 +1,6 @@
 //! Small JavaScript behaviors the handlers lean on.
 
-use jscompat::{js_regex, number_to_string, slice_utf16, to_number, trim};
+use jscompat::{js_regex, number_to_string, slice_utf16, trim};
 use shell_contract::IpcValue;
 
 /// `value.length` of a string: UTF-16 code units
@@ -23,17 +23,6 @@ pub fn file_name_base(name: Option<&str>) -> String {
 pub fn one_line(text: &str) -> String {
     let flat = js_regex!(r"\s+").replace_all(text, |_| " ".to_owned());
     trim(&flat).to_owned()
-}
-
-/// `Number(value)` of what a renderer may send
-pub fn js_number(value: &IpcValue) -> f64 {
-    match value {
-        IpcValue::Number(x) => *x,
-        IpcValue::Null => 0.0,
-        IpcValue::Bool(flag) => f64::from(u8::from(*flag)),
-        IpcValue::String(text) => to_number(text),
-        _ => f64::NAN,
-    }
 }
 
 /// `String(value)`

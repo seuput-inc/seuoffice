@@ -18,9 +18,7 @@ use std::sync::Arc;
 
 use jscompat::{JsMap, JsObject, JsonValue, base64, to_iso_string};
 use main_core::packages::ai_provider::agent_session_policy::process_platform;
-use main_core::packages::electron_utils::default_save_dir::{
-    PathProvider, Thrown, configured_default_save_dir,
-};
+use main_core::packages::electron_utils::default_save_dir::{Thrown, configured_default_save_dir};
 use main_core::packages::electron_utils::message_box::MessageBoxOptions;
 use main_core::packages::electron_utils::unsaved_files::{
     OpenFileState, OpenFilesHolder, OpenFilesSourceFailed,
@@ -78,6 +76,7 @@ use shell_contract::ipc::{EventSink, Target};
 use shell_contract::provided::Provided;
 use shell_contract::runtime::{AppPaths, PathName, Views};
 use shell_contract::{DialogsHost, OsShellHost};
+use shell_ipc_common::adapters::Paths;
 
 use super::Projects;
 use super::host::{LegacyProjectStoreHost, ProjectFilesHost, ProjectsHostRef};
@@ -230,20 +229,6 @@ impl IntlFormat for Intl<'_> {
 
     fn format_date_time(&self, at_ms: f64, lang: Lang) -> Result<String, Thrown> {
         self.0.format_date_time(at_ms, lang).map_err(Thrown)
-    }
-}
-
-/// `app.getPath` for the default save folder
-struct Paths<'a>(&'a dyn AppPaths);
-
-impl PathProvider for Paths<'_> {
-    fn get_path(&self, name: &str) -> Result<String, Thrown> {
-        let name = match name {
-            "home" => PathName::Home,
-            "documents" => PathName::Documents,
-            _ => PathName::UserData,
-        };
-        Ok(self.0.path(name).to_string_lossy().into_owned())
     }
 }
 

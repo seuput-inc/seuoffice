@@ -1,298 +1,172 @@
-use super::Docs;
-use crate::kit::ViewMap;
-use shell_contract::ViewId;
-use shell_contract::runtime::{RendererGeneration, Services};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Pending,
-    Consumed,
-    RolledBack,
-    Removed,
-    Replaced,
-}
-struct Entry {
-    generation: RendererGeneration,
-    identity: Rc<Cell<State>>,
-}
-impl Drop for Entry {
-    fn drop(&mut self) {
-        if self.identity.get() == State::Pending {
-            self.identity.set(State::Removed);
-        }
-    }
-}
-pub(super) struct BlankSeeds(ViewMap<Entry>);
+use shell_contract::ViewId;
+use shell_contract::ipc::{
+    NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition, NativeClosureReceipt,
+    NativeClosureReservation,
+};
+use shell_contract::runtime::{RendererGeneration, Services};
+use shell_ipc_common::prepared_slot::{PreparedSlot, QueuedSlotMap, SlotMessages, SlotReceipt};
+
+use super::Docs;
+
+const MESSAGES: SlotMessages = SlotMessages {
+    reservation_mismatch: "The close reservation does not match the document view.",
+    view_unavailable: "The document view is no longer available.",
+    owner_changed: "The blank seed browser owner changed.",
+    already_queued: "The blank seed was already committed.",
+    pending_changed: "The blank seed changed.",
+    not_queued: "The blank seed was not committed.",
+    owner_unavailable: "The blank seed browser owner is unavailable.",
+    close_mismatch: "The close receipt belongs to another document view.",
+    not_closed: "The adopted document was not closed.",
+    replaced: "The blank seed was replaced.",
+    unavailable: "The blank seed is no longer available.",
+    superseded_mismatch: "The blank seed belongs to another browser owner.",
+    superseded_not_retired: "The superseded blank seed is not yet retired.",
+    removed_without_close: "The blank seed was removed without an exact close receipt.",
+    renderer_replaced: "The document renderer was replaced.",
+};
+
+pub(super) struct BlankSeeds(QueuedSlotMap<RendererGeneration>);
+
 impl BlankSeeds {
     pub fn new(services: &Services) -> Self {
-        Self(ViewMap::new(services))
+        Self(QueuedSlotMap::new(services))
     }
     pub fn get(&self, view: ViewId) -> Option<RendererGeneration> {
-        self.0
-            .with(view, |entry| entry.map(|entry| entry.generation.clone()))
+        self.0.get(view)
     }
     pub fn remove(&self, view: ViewId) -> Option<RendererGeneration> {
-        self.0.remove(view).map(|entry| {
-            entry.identity.set(State::Consumed);
-            entry.generation.clone()
-        })
+        self.0.remove(view)
     }
 }
-pub struct DocsPreparedBlank {
-    docs: Rc<Docs>,
-    view: ViewId,
-    generation: RendererGeneration,
-    expected: Option<Rc<Cell<State>>>,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: Option<shell_contract::ipc::NativeBrowserOwner>,
-    identity: Rc<Cell<State>>,
-    entry: Option<Entry>,
-    displaced: Option<Entry>,
-    committed: bool,
-}
+
+pub struct DocsPreparedBlank(Option<PreparedSlot<RendererGeneration>>);
+
 pub struct DocsBlankReceipt {
-    docs: Rc<Docs>,
-    view: ViewId,
-    generation: RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    identity: Rc<Cell<State>>,
-    displaced: RefCell<Option<Entry>>,
-    closed: Cell<bool>,
+    inner: SlotReceipt<RendererGeneration>,
+    rolled_back: Cell<bool>,
 }
+
 pub struct DocsValidatedBlank<'a> {
-    prepared: &'a mut DocsPreparedBlank,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    _transition: std::marker::PhantomData<&'a shell_contract::ipc::NativeBrowserTransition<'a>>,
+    slot: Option<PreparedSlot<RendererGeneration>>,
+    back: &'a mut Option<PreparedSlot<RendererGeneration>>,
+    transition: &'a NativeBrowserTransition<'a>,
+    owner: NativeBrowserOwner,
+}
+
+impl Drop for DocsValidatedBlank<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            *self.back = Some(slot);
+        }
+    }
 }
 
 pub(super) fn prepare(
     docs: &Rc<Docs>,
     view: ViewId,
     generation: RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
+    reservation: &NativeClosureReservation,
 ) -> Result<DocsPreparedBlank, String> {
-    if !reservation.matches(view, &generation) {
-        return Err("The close reservation does not match the document view.".into());
-    }
-    if !docs
-        .services
-        .views
-        .renderer_generation(view)
-        .is_some_and(|actual| actual.same_generation(&generation) && actual.is_active())
-    {
-        return Err("The document view is no longer available.".into());
-    }
-    docs.owned_new_blank.0.reserve(1);
-    let expected = docs
-        .owned_new_blank
+    docs.owned_new_blank
         .0
-        .with(view, |entry| entry.map(|entry| Rc::clone(&entry.identity)));
-    let identity = Rc::new(Cell::new(State::Pending));
-    Ok(DocsPreparedBlank {
-        docs: Rc::clone(docs),
-        view,
-        generation: generation.clone(),
-        reservation: reservation.clone(),
-        owner: None,
-        expected,
-        identity: Rc::clone(&identity),
-        entry: Some(Entry {
+        .prepare(
+            docs.services.views.clone(),
+            view,
+            generation.clone(),
             generation,
-            identity,
-        }),
-        displaced: None,
-        committed: false,
-    })
+            reservation,
+            MESSAGES,
+        )
+        .map(|slot| DocsPreparedBlank(Some(slot)))
 }
+
 impl DocsPreparedBlank {
     pub fn validate_in_transition<'a>(
         &'a mut self,
-        transition: &'a shell_contract::ipc::NativeBrowserTransition<'a>,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
+        transition: &'a NativeBrowserTransition<'a>,
+        owner: &NativeBrowserOwner,
     ) -> Result<DocsValidatedBlank<'a>, String> {
-        if !transition.matches(&self.reservation)
-            || !(transition.matches_owner(owner) || transition.proposes_owner(owner))
-        {
-            return Err("The blank seed browser owner changed.".into());
-        }
-        if self.committed || self.entry.is_none() {
-            return Err("The blank seed was already committed.".into());
-        }
-        let current = self.docs.owned_new_blank.0.with(self.view, |entry| {
-            entry.map(|entry| Rc::clone(&entry.identity))
-        });
-        if !match (&current, &self.expected) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            _ => false,
-        } {
-            return Err("The blank seed changed.".into());
+        let mut slot = self.0.take().ok_or(MESSAGES.already_queued)?;
+        if let Err(error) = slot.validate_in_transition(transition, owner) {
+            self.0 = Some(slot);
+            return Err(error);
         }
         Ok(DocsValidatedBlank {
-            prepared: self,
+            slot: Some(slot),
+            back: &mut self.0,
+            transition,
             owner: owner.clone(),
-            _transition: std::marker::PhantomData,
         })
     }
+
     pub fn commit_admitted(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
+        transition: &NativeBrowserTransition<'_>,
+        owner: &NativeBrowserOwner,
     ) -> Result<(), String> {
         self.validate_in_transition(transition, owner)?.commit();
         Ok(())
     }
+
     pub fn finish(mut self) -> Result<DocsBlankReceipt, String> {
-        if !self.committed {
-            return Err("The blank seed was not committed.".into());
-        }
+        let slot = self.0.take().ok_or(MESSAGES.not_queued)?;
         Ok(DocsBlankReceipt {
-            docs: Rc::clone(&self.docs),
-            view: self.view,
-            generation: self.generation.clone(),
-            reservation: self.reservation.clone(),
-            owner: self
-                .owner
-                .take()
-                .ok_or("The blank seed browser owner is unavailable.")?,
-            identity: Rc::clone(&self.identity),
-            displaced: RefCell::new(self.displaced.take()),
-            closed: Cell::new(false),
+            inner: slot.finish()?,
+            rolled_back: Cell::new(false),
         })
     }
 }
+
 impl DocsValidatedBlank<'_> {
-    fn apply(prepared: &mut DocsPreparedBlank, owner: shell_contract::ipc::NativeBrowserOwner) {
-        prepared.displaced = prepared.docs.owned_new_blank.0.insert(
-            prepared.view,
-            prepared.entry.take().expect("validated blank seed"),
-        );
-        if let Some(previous) = &prepared.displaced {
-            previous.identity.set(State::Replaced);
-        }
-        prepared.owner = Some(owner);
-        prepared.committed = true;
+    pub fn commit(mut self) {
+        let mut slot = self.slot.take().expect("validated blank seed");
+        slot.commit_admitted(self.transition, &self.owner)
+            .expect("validated blank seed");
+        *self.back = Some(slot);
     }
-    pub fn commit(self) {
-        Self::apply(self.prepared, self.owner);
-    }
-    pub fn commit_with_receipt(self) -> DocsBlankReceipt {
-        let Self {
-            prepared, owner, ..
-        } = self;
-        Self::apply(prepared, owner.clone());
+
+    pub fn commit_with_receipt(mut self) -> DocsBlankReceipt {
+        let mut slot = self.slot.take().expect("validated blank seed");
+        slot.commit_admitted(self.transition, &self.owner)
+            .expect("validated blank seed");
         DocsBlankReceipt {
-            docs: Rc::clone(&prepared.docs),
-            view: prepared.view,
-            generation: prepared.generation.clone(),
-            reservation: prepared.reservation.clone(),
-            owner,
-            identity: Rc::clone(&prepared.identity),
-            displaced: RefCell::new(prepared.displaced.take()),
-            closed: Cell::new(false),
+            inner: slot.finish().expect("committed blank seed"),
+            rolled_back: Cell::new(false),
         }
     }
 }
+
 impl DocsBlankReceipt {
-    pub fn retire_closed(
-        &self,
-        receipt: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if !receipt.matches(&self.reservation, self.view, &self.generation) {
-            return Err("The close receipt belongs to another document view.".into());
-        }
-        self.closed.set(true);
-        Ok(())
+    pub fn retire_closed(&self, receipt: &NativeClosureReceipt) -> Result<(), String> {
+        self.inner.retire_closed(receipt)
     }
-    pub fn retire_adopted(
-        &self,
-        receipt: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        self.retire_closed(receipt)?;
-        if receipt.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
-            return Err("The adopted document was not closed.".into());
-        }
-        match self.identity.get() {
-            State::Consumed | State::RolledBack | State::Removed => return Ok(()),
-            State::Replaced => return Err("The blank seed was replaced.".into()),
-            State::Pending => {}
-        }
-        let same = self.docs.owned_new_blank.0.with(self.view, |entry| {
-            entry.is_some_and(|entry| Rc::ptr_eq(&entry.identity, &self.identity))
-        });
-        if !same {
-            return Err("The blank seed is no longer available.".into());
-        }
-        self.docs.owned_new_blank.remove(self.view);
-        Ok(())
+
+    pub fn retire_adopted(&self, receipt: &NativeClosureReceipt) -> Result<(), String> {
+        self.inner.retire_adopted(receipt)
     }
-    pub fn retire_superseded(
-        &self,
-        proof: &shell_contract::ipc::NativeBrowserSuperseded,
-    ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, &self.owner) {
-            return Err("The blank seed belongs to another browser owner.".into());
+
+    pub fn retire_superseded(&self, proof: &NativeBrowserSuperseded) -> Result<(), String> {
+        let result = self.inner.retire_superseded(proof);
+        if result.is_ok() && self.rolled_back.get() {
+            return Err(MESSAGES.superseded_not_retired.into());
         }
-        match self.identity.get() {
-            State::Consumed | State::Replaced => Ok(()),
-            _ => Err("The superseded blank seed is not yet retired.".into()),
-        }
+        result
     }
+
     pub fn was_consumed(&self) -> bool {
-        self.identity.get() == State::Consumed
+        !self.rolled_back.get() && self.inner.was_consumed()
     }
+
     pub fn rollback(&self) -> Result<(), String> {
-        match self.identity.get() {
-            State::Consumed | State::RolledBack => return Ok(()),
-            State::Removed if self.closed.get() => {
-                if self
-                    .docs
-                    .services
-                    .views
-                    .renderer_generation(self.view)
-                    .is_some_and(|actual| !actual.same_generation(&self.generation))
-                    || self.docs.owned_new_blank.0.contains(self.view)
-                {
-                    return Err("The blank seed was replaced.".into());
-                }
-                if let Some(previous) = self.displaced.borrow_mut().take() {
-                    previous.identity.set(State::Pending);
-                    self.docs.owned_new_blank.0.insert(self.view, previous);
-                }
-                self.identity.set(State::RolledBack);
-                return Ok(());
-            }
-            State::Removed => {
-                return Err("The blank seed was removed without an exact close receipt.".into());
-            }
-            State::Replaced => return Err("The blank seed was replaced.".into()),
-            State::Pending => {}
+        if self.rolled_back.get() {
+            return Ok(());
         }
-        if self
-            .docs
-            .services
-            .views
-            .renderer_generation(self.view)
-            .is_some_and(|actual| !actual.same_generation(&self.generation))
-        {
-            return Err("The document renderer was replaced.".into());
-        }
-        let same = self.docs.owned_new_blank.0.with(self.view, |entry| {
-            entry.is_some_and(|entry| Rc::ptr_eq(&entry.identity, &self.identity))
-        });
-        if !same {
-            return Err("The blank seed is no longer available.".into());
-        }
-        if let Some(previous) = self.displaced.borrow_mut().take() {
-            previous.identity.set(State::Pending);
-            self.docs.owned_new_blank.0.insert(self.view, previous);
-        } else {
-            self.docs.owned_new_blank.remove(self.view);
-        }
-        self.identity.set(State::RolledBack);
+        self.inner.discard()?;
+        self.rolled_back.set(true);
         Ok(())
     }
 }

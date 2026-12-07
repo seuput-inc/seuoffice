@@ -26,29 +26,20 @@ struct ReloadState {
 
 impl ReloadState {
     fn register(&self, pending: CancelToken) {
-        self.pendings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(pending);
+        lock_unpoisoned(&self.pendings).push(pending);
     }
 
     fn cancel_all(&self) {
-        let pendings = self
-            .pendings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        for pending in pendings {
+        for pending in lock_unpoisoned(&self.pendings).clone() {
             pending.cancel();
         }
     }
 }
 
-#[derive(Clone)]
-enum SaveAuthority {
-    Renderer(NativeRequestOwner),
-    Native(shell_contract::ipc::NativeExistingDocumentBinding),
-}
+use crate::owned_authority::{
+    PickedDestination, RenameAuthority, RenameScope, SaveAuthority, lock_unpoisoned, node_error,
+    owned_effects,
+};
 
 struct Authority {
     effects: OwnedEffectsHost,
@@ -75,18 +66,12 @@ impl Scope {
         &self.0.token
     }
     pub(super) fn origin(&self) -> Option<&NativeRequestOwner> {
-        match &self.0.authority {
-            SaveAuthority::Renderer(origin) => Some(origin),
-            SaveAuthority::Native(_) => None,
-        }
+        self.0.authority.origin()
     }
     pub(super) fn native_binding(
         &self,
     ) -> Option<&shell_contract::ipc::NativeExistingDocumentBinding> {
-        match &self.0.authority {
-            SaveAuthority::Native(binding) => Some(binding),
-            SaveAuthority::Renderer(_) => None,
-        }
+        self.0.authority.native_binding()
     }
     pub(super) fn additional_cancellation(&self) -> &[CancelToken] {
         &self.2
@@ -137,25 +122,15 @@ impl Scope {
         options: IpcValue,
     ) -> Result<Vec<u8>, String> {
         let participants = self.all_participants();
-        match &self.0.authority {
-            SaveAuthority::Renderer(origin) => contents.print_to_pdf_owned_many_extra(
-                origin,
-                self.destination(),
-                &participants,
-                self.cancel(),
-                self.pending(),
-                &self.2,
-                options,
-            ),
-            SaveAuthority::Native(binding) => contents.print_to_pdf_existing_document(
-                binding,
-                &participants,
-                self.cancel(),
-                self.pending(),
-                &self.2,
-                options,
-            ),
-        }
+        self.0.authority.print_to_pdf(
+            contents,
+            self.destination(),
+            &participants,
+            self.cancel(),
+            self.pending(),
+            &self.2,
+            options,
+        )
     }
     pub(super) fn stop(&self) {
         self.0.reload.cancel_all();
@@ -182,10 +157,7 @@ impl Scope {
                 },
                 None => None,
             };
-            let mut subscriptions = reload
-                .subscriptions
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut subscriptions = lock_unpoisoned(&reload.subscriptions);
             let tokens: Vec<_> = match losses.as_ref() {
                 Some(losses) => losses.tokens().cloned().collect(),
                 None => vec![
@@ -202,24 +174,14 @@ impl Scope {
                 }));
             }
             if let Some(losses) = losses {
-                *reload
-                    .cancellation
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(losses);
-                *reload
-                    .marker
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(marker);
+                *lock_unpoisoned(&reload.cancellation) = Some(losses);
+                *lock_unpoisoned(&reload.marker) = Some(marker);
             }
         })
     }
 
     pub(super) fn retires_expected_origin(&self, owner: &NativeRequestOwner) -> bool {
-        self.0
-            .reload
-            .marker
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        lock_unpoisoned(&self.0.reload.marker)
             .as_ref()
             .is_some_and(|marker| {
                 self.origin().is_some_and(|origin| marker.retires(origin)) && marker.retires(owner)
@@ -227,11 +189,7 @@ impl Scope {
     }
 
     pub(super) fn expected_dispatcher_cancel(&self) -> bool {
-        self.0
-            .reload
-            .cancellation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        lock_unpoisoned(&self.0.reload.cancellation)
             .as_ref()
             .is_some_and(|losses| {
                 !losses.cancel().same_token(&self.0.cancel) && !losses.cancel().is_cancelled()
@@ -242,12 +200,7 @@ impl Scope {
         &self,
         receipt: Arc<shell_contract::hosts::CommittedGeneratedPath>,
     ) -> Result<(), String> {
-        let mut current = self
-            .0
-            .reload
-            .receipt
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut current = lock_unpoisoned(&self.0.reload.receipt);
         if current.is_some() {
             return Err("The generated document was already completed".into());
         }
@@ -259,23 +212,14 @@ impl Scope {
         &self,
         effect: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
-        self.0
-            .reload
-            .receipt
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        lock_unpoisoned(&self.0.reload.receipt)
             .as_ref()
             .ok_or_else(|| "The generated document has no completed receipt".to_owned())?
             .with_terminal_commit(effect)
     }
 
     pub(super) fn has_generated_receipt(&self) -> bool {
-        self.0
-            .reload
-            .receipt
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
+        lock_unpoisoned(&self.0.reload.receipt).is_some()
     }
 
     pub(super) fn effect<T>(&self, effect: impl FnOnce() -> T) -> Result<T, String> {
@@ -290,26 +234,14 @@ impl Scope {
             output = Some(effect());
             Ok(())
         };
-        match &self.0.authority {
-            SaveAuthority::Renderer(origin) => self.0.effects.with_owned_effect_many_extra(
-                origin,
-                &participants,
-                &self.0.cancel,
-                &self.0.pending,
-                &additional,
-                &mut admitted,
-            ),
-            SaveAuthority::Native(binding) => {
-                self.0.effects.with_existing_document_save_effect_extra(
-                    binding,
-                    &participants,
-                    &self.0.cancel,
-                    &self.0.pending,
-                    &additional,
-                    &mut admitted,
-                )
-            }
-        }?;
+        self.0.authority.with_effect(
+            &self.0.effects,
+            &participants,
+            &self.0.cancel,
+            &self.0.pending,
+            &additional,
+            &mut admitted,
+        )?;
         output.ok_or_else(|| "save effect was not admitted".into())
     }
 
@@ -461,10 +393,7 @@ impl Scope {
     }
 
     pub(super) fn admit_file_effect(&self, effect: &mut dyn FnMut()) -> Result<(), NodeError> {
-        self.effect(effect).map_err(|message| NodeError {
-            code: None,
-            message,
-        })
+        self.effect(effect).map_err(node_error)
     }
 
     pub(super) fn ensure_directory(&self, directory: &std::path::Path) -> Result<(), String> {
@@ -513,68 +442,37 @@ impl Scope {
         };
         let mut additional = self.2.clone();
         additional.push(cx.cancel.clone());
-        let controls = additional.iter().collect::<Vec<_>>();
-        let mut effect = || Ok(());
-        match &self.0.authority {
-            SaveAuthority::Renderer(_) => self.0.effects.with_same_native_origin_effect(
-                self.destination(),
-                &actual,
-                self.participants(),
-                self.cancel(),
-                self.pending(),
-                &controls,
-                &mut effect,
-            ),
-            SaveAuthority::Native(binding) => {
-                self.0.effects.with_existing_document_same_origin_effect(
-                    binding,
-                    &actual,
-                    self.participants(),
-                    self.cancel(),
-                    self.pending(),
-                    &controls,
-                    &mut effect,
-                )
-            }
-        }?;
+        let controls: Vec<_> = additional.iter().collect();
+        self.0.authority.with_same_origin(
+            &self.0.effects,
+            self.destination(),
+            &actual,
+            self.participants(),
+            self.cancel(),
+            self.pending(),
+            &controls,
+            &mut || Ok(()),
+        )?;
         Ok(Self(self.0.clone(), Some(actual), additional))
     }
 
     pub(super) fn record_pick(&self, path: String) -> Result<(), String> {
-        let mut picked = self
-            .0
-            .picked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut picked = lock_unpoisoned(&self.0.picked);
         self.effect(|| *picked = Some(path))
     }
 
     pub(super) fn note_landed(&self, path: &str) -> Result<(), String> {
-        let mut landed = self
-            .0
-            .landed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut landed = lock_unpoisoned(&self.0.landed);
         self.effect(|| *landed = Some(path.into()))
     }
 
     fn saved_target(&self) -> bool {
-        self.target().is_none_or(|target| {
-            self.0
-                .landed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_deref()
-                == Some(target)
-        })
+        self.target()
+            .is_none_or(|target| lock_unpoisoned(&self.0.landed).as_deref() == Some(target))
     }
 
     pub(super) fn take_pick(&self, path: &str) -> Result<bool, String> {
-        let mut picked = self
-            .0
-            .picked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut picked = lock_unpoisoned(&self.0.picked);
         self.effect(|| {
             if picked.as_deref() == Some(path) {
                 picked.take();
@@ -990,29 +888,17 @@ fn enqueue(
     }
     let target = scope.participants().len() - 1;
     let participants = scope.all_participants();
-    let additional = scope.additional_cancellation().iter().collect::<Vec<_>>();
-    let result = match &scope.0.authority {
-        SaveAuthority::Renderer(origin) => effects.emit_owned_many_extra(
-            origin,
-            &participants,
-            target,
-            &cancel,
-            scope.pending(),
-            &additional,
-            "docs:close-save-request",
-            vec![IpcValue::Object(message)],
-        ),
-        SaveAuthority::Native(binding) => effects.emit_existing_document_save_many_extra(
-            binding,
-            &participants,
-            target,
-            &cancel,
-            scope.pending(),
-            &additional,
-            "docs:close-save-request",
-            vec![IpcValue::Object(message)],
-        ),
-    };
+    let additional: Vec<_> = scope.additional_cancellation().iter().collect();
+    let result = scope.0.authority.emit(
+        &effects,
+        &participants,
+        target,
+        &cancel,
+        scope.pending(),
+        &additional,
+        "docs:close-save-request",
+        vec![IpcValue::Object(message)],
+    );
     if let Err(error) = result {
         docs.close.finish_save(id, Err(kit::error(error)));
     }
@@ -1155,28 +1041,16 @@ pub(super) fn message(
             then(answer.and_then(|answer| completed_scope.check().map(|()| answer.response)));
         },
     );
-    match &scope.0.authority {
-        SaveAuthority::Renderer(origin) => docs.dialogs.message_owned_many_extra(
-            scope.parent(),
-            options,
-            origin.clone(),
-            scope.all_participants(),
-            scope.cancel().clone(),
-            scope.pending().clone(),
-            scope.2.clone(),
-            Box::new(done),
-        ),
-        SaveAuthority::Native(binding) => docs.dialogs.message_existing_document(
-            scope.parent(),
-            options,
-            binding.clone(),
-            scope.all_participants(),
-            scope.cancel().clone(),
-            scope.pending().clone(),
-            scope.2.clone(),
-            Box::new(done),
-        ),
-    }
+    scope.0.authority.message_many_extra(
+        &docs.dialogs,
+        scope.parent(),
+        options,
+        scope.all_participants(),
+        scope.cancel().clone(),
+        scope.pending().clone(),
+        scope.2.clone(),
+        Box::new(done),
+    );
 }
 
 pub(super) fn save_dialog(
@@ -1194,33 +1068,27 @@ pub(super) fn save_dialog(
             .map(Some)
             .map_err(main_core::packages::electron_utils::default_save_dir::Thrown)
     };
-    let prepared = {
-        let memory = docs
-            .memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prepare_dialog_options(&memory, &options, Some(&FallbackDir::Resolve(&resolve)))
-    };
+    let prepared = prepare_dialog_options(
+        &lock_unpoisoned(&docs.memory),
+        &options,
+        Some(&FallbackDir::Resolve(&resolve)),
+    );
     let memory = docs.memory.clone();
     let completed_scope = scope.clone();
-    enum Picked {
-        Renderer(PathBuf),
-        Native(shell_contract::ipc::NativeSaveDestination),
-    }
     let done = kit::back_on_core(
         &docs.services,
-        move |picked: Result<Option<Picked>, String>| {
+        move |picked: Result<Option<PickedDestination>, String>| {
             let result = picked.and_then(|picked| {
                 completed_scope.check()?;
                 let mut result = JsObject::new();
                 result.set("canceled", JsonValue::Bool(picked.is_none()));
                 if let Some(picked) = picked {
                     let (raw, path, native) = match picked {
-                        Picked::Renderer(path) => {
+                        PickedDestination::Renderer(path) => {
                             let path = path.to_string_lossy().into_owned();
                             (path.clone(), path, None)
                         }
-                        Picked::Native(destination) => {
+                        PickedDestination::Native(destination) => {
                             let raw = destination.path().to_string_lossy().into_owned();
                             let destination = match normalize {
                                 Some((main_core::docs::doc_format::DocFormat::Docx, exports)) => {
@@ -1246,17 +1114,11 @@ pub(super) fn save_dialog(
                             )
                         }
                     };
-                    let mut memory = memory
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut memory = lock_unpoisoned(&memory);
                     completed_scope.effect(|| remember_save_path(&mut memory, &raw))?;
                     drop(memory);
                     if let Some(native) = native {
-                        let mut selected = completed_scope
-                            .0
-                            .selected
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut selected = lock_unpoisoned(&completed_scope.0.selected);
                         completed_scope.effect(|| *selected = Some(native))?;
                     }
                     result.set("filePath", JsonValue::String(path));
@@ -1267,28 +1129,16 @@ pub(super) fn save_dialog(
         },
     );
     let options = super::adapters::file_dialog(&prepared);
-    match &scope.0.authority {
-        SaveAuthority::Renderer(origin) => docs.dialogs.save_owned_many_extra(
-            scope.parent(),
-            options,
-            origin.clone(),
-            scope.all_participants(),
-            scope.cancel().clone(),
-            scope.pending().clone(),
-            scope.2.clone(),
-            Box::new(move |result| done(result.map(|path| path.map(Picked::Renderer)))),
-        ),
-        SaveAuthority::Native(binding) => docs.dialogs.save_existing_document(
-            scope.parent(),
-            options,
-            binding.clone(),
-            scope.all_participants(),
-            scope.cancel().clone(),
-            scope.pending().clone(),
-            scope.2.clone(),
-            Box::new(move |result| done(result.map(|path| path.map(Picked::Native)))),
-        ),
-    }
+    scope.0.authority.save_dialog_many_extra(
+        &docs.dialogs,
+        scope.parent(),
+        options,
+        scope.all_participants(),
+        scope.cancel().clone(),
+        scope.pending().clone(),
+        scope.2.clone(),
+        Box::new(done),
+    );
 }
 
 fn cleanup_saved(
@@ -1566,6 +1416,88 @@ pub(super) fn after_write(
     );
 }
 
+const RENAME_PATH_CHANGED: &str = "the native save selection changed before relocation";
+
+#[allow(clippy::too_many_arguments)]
+fn file_renamed_scoped(
+    docs: &Rc<Docs>,
+    view: ViewId,
+    old: &std::path::Path,
+    new: &std::path::Path,
+    scope: RenameScope,
+    destination: NativeRequestOwner,
+    ui_emit: bool,
+    then: Then<()>,
+) {
+    let old = old.to_string_lossy().into_owned();
+    let new = new.to_string_lossy().into_owned();
+    let media_result = match scope.effect(RENAME_PATH_CHANGED, || {
+        if docs.open_doc.get(view).as_deref() != Some(old.as_str()) {
+            return Err("the Word document path changed before relocation".into());
+        }
+        Ok(docs.rename_document_state(view, &old, &new))
+    }) {
+        Ok(result) => result,
+        Err(error) => return then(Err(kit::error(error))),
+    };
+    let finish = move |docs: Rc<Docs>, scope: RenameScope, then: Then<()>| {
+        let Err(media_error) = media_result else {
+            return then(Ok(()));
+        };
+        if let Err(error) = scope.admit(RENAME_PATH_CHANGED, &mut || {
+            docs.torn_down.borrow_mut().insert(view);
+            docs.doc_writable.remove(view);
+            docs.pdf_writable.remove(view);
+            Ok(())
+        }) {
+            return then(Err(kit::error(error)));
+        }
+        let dialog = docs.dialogs.clone();
+        let title = docs.tm("dlgOpenDoc");
+        let detail =
+            format!("Document saving was disabled because the media service failed: {media_error}");
+        let dialog_done = kit::back_on_core(&docs.services, move |result: Result<(), String>| {
+            then(Err(kit::error(result.err().unwrap_or(media_error))));
+        });
+        scope.post_ui(
+            Box::new(move || {
+                dialog.error(&title, &detail);
+                Ok(())
+            }),
+            Box::new(dialog_done),
+        );
+    };
+    let payload = super::Obj::new()
+        .set("oldPath", old)
+        .set("newPath", new)
+        .done();
+    if ui_emit {
+        let events = docs.services.events.clone();
+        let completed = Rc::clone(docs);
+        let completed_scope = scope.clone();
+        let done = kit::back_on_core(&docs.services, move |result: Result<(), String>| {
+            if let Err(error) = result {
+                return then(Err(kit::error(error)));
+            }
+            finish(completed, completed_scope, then);
+        });
+        scope.post_ui(
+            Box::new(move || {
+                events.emit_to_owner_checked(&destination, "docs:renamed", vec![payload.clone()])
+            }),
+            Box::new(done),
+        );
+    } else {
+        let target = scope.participants.len() - 1;
+        if let Err(error) =
+            scope.emit_to(target, RENAME_PATH_CHANGED, "docs:renamed", vec![payload])
+        {
+            return then(Err(kit::error(error)));
+        }
+        finish(Rc::clone(docs), scope, then);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn file_renamed_many(
     docs: &Rc<Docs>,
@@ -1584,99 +1516,20 @@ pub(super) fn file_renamed_many(
         Ok(owner) => owner,
         Err(error) => return then(Err(error)),
     };
-    let Some(effects) = docs.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-        return then(Err(kit::error("native owned save effects are unavailable")));
+    let effects = match owned_effects(&docs.services, "native owned save effects are unavailable") {
+        Ok(effects) => effects,
+        Err(error) => return then(Err(kit::error(error))),
     };
     participants.push(destination.clone());
-    let old = old.to_string_lossy().into_owned();
-    let new = new.to_string_lossy().into_owned();
-    let mut moved = None;
-    let extra = additional.iter().collect::<Vec<_>>();
-    if let Err(error) = effects.with_owned_effect_many_extra(
-        &origin,
-        &participants,
-        &cancel,
-        &pending,
-        &extra,
-        &mut || {
-            if docs.open_doc.get(view).as_deref() != Some(old.as_str()) {
-                return Err("the Word document path changed before relocation".into());
-            }
-            moved = Some(docs.rename_document_state(view, &old, &new));
-            Ok(())
-        },
-    ) {
-        return then(Err(kit::error(error)));
-    }
-    let Some(media_result) = moved else {
-        return then(Err(kit::error("the Word relocation was not admitted")));
-    };
-    let events = docs.services.events.clone();
-    let target = destination.clone();
-    let completed = docs.clone();
-    let completed_origin = origin.clone();
-    let completed_participants = participants.clone();
-    let completed_cancel = cancel.clone();
-    let completed_pending = pending.clone();
-    let completed_additional = additional.clone();
-    let completed_effects = effects.clone();
-    let done = kit::back_on_core(&docs.services, move |result: Result<(), String>| {
-        if let Err(error) = result {
-            return then(Err(kit::error(error)));
-        }
-        let Err(media_error) = media_result else {
-            return then(Ok(()));
-        };
-        let extra = completed_additional.iter().collect::<Vec<_>>();
-        if let Err(error) = completed_effects.with_owned_effect_many_extra(
-            &completed_origin,
-            &completed_participants,
-            &completed_cancel,
-            &completed_pending,
-            &extra,
-            &mut || {
-                completed.torn_down.borrow_mut().insert(view);
-                completed.doc_writable.remove(view);
-                completed.pdf_writable.remove(view);
-                Ok(())
-            },
-        ) {
-            return then(Err(kit::error(error)));
-        }
-        let dialog = completed.dialogs.clone();
-        let title = completed.tm("dlgOpenDoc");
-        let detail =
-            format!("Document saving was disabled because the media service failed: {media_error}");
-        let dialog_done =
-            kit::back_on_core(&completed.services, move |result: Result<(), String>| {
-                then(Err(kit::error(result.err().unwrap_or(media_error))));
-            });
-        completed_effects.post_ui_owned_many_extra(
-            completed_origin,
-            completed_participants,
-            completed_cancel,
-            completed_pending,
-            completed_additional,
-            Box::new(move || {
-                dialog.error(&title, &detail);
-                Ok(())
-            }),
-            Box::new(dialog_done),
-        );
-    });
-    let payload = super::Obj::new()
-        .set("oldPath", old)
-        .set("newPath", new)
-        .done();
-    effects.post_ui_owned_many_extra(
-        origin,
+    let scope = RenameScope {
+        authority: RenameAuthority::Owned(origin),
         participants,
         cancel,
         pending,
         additional,
-        Box::new(move || events.emit_to_owner_checked(&target, "docs:renamed", vec![payload])),
-        Box::new(done),
-    );
+        effects,
+    };
+    file_renamed_scoped(docs, view, old, new, scope, destination, true, then);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1703,98 +1556,23 @@ pub(super) fn file_renamed_existing_document(
         Err(error) => return then(Err(kit::error(error))),
     };
     if snapshot.selection().path() != expected_path {
-        return then(Err(kit::error(
-            "the native save selection changed before relocation",
-        )));
+        return then(Err(kit::error(RENAME_PATH_CHANGED)));
     }
-    let Some(effects) = docs.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-        return then(Err(kit::error("native owned save effects are unavailable")));
+    let effects = match owned_effects(&docs.services, "native owned save effects are unavailable") {
+        Ok(effects) => effects,
+        Err(error) => return then(Err(kit::error(error))),
     };
     let mut captured = participants.to_vec();
-    captured.push(destination);
-    let target = captured.len() - 1;
-    let extra = additional.iter().collect::<Vec<_>>();
-    let old = old.to_string_lossy().into_owned();
-    let new = new.to_string_lossy().into_owned();
-    let mut moved = None;
-    if let Err(error) = effects.with_native_save_revision_snapshot_effect(
-        &snapshot,
-        &captured,
-        cancel,
-        pending,
-        &extra,
-        &mut || {
-            if snapshot.selection().path() != expected_path {
-                return Err("the native save selection changed before relocation".into());
-            }
-            if docs.open_doc.get(view).as_deref() != Some(old.as_str()) {
-                return Err("the Word document path changed before relocation".into());
-            }
-            moved = Some(docs.rename_document_state(view, &old, &new));
-            Ok(())
-        },
-    ) {
-        return then(Err(kit::error(error)));
-    }
-    let Some(media_result) = moved else {
-        return then(Err(kit::error("the Word relocation was not admitted")));
+    captured.push(destination.clone());
+    let scope = RenameScope {
+        authority: RenameAuthority::Native(snapshot, expected_path.to_path_buf()),
+        participants: captured,
+        cancel: cancel.clone(),
+        pending: pending.clone(),
+        additional: additional.to_vec(),
+        effects,
     };
-    let payload = super::Obj::new()
-        .set("oldPath", old)
-        .set("newPath", new)
-        .done();
-    if let Err(error) = effects.emit_native_save_revision_snapshot(
-        &snapshot,
-        &captured,
-        target,
-        cancel,
-        pending,
-        &extra,
-        "docs:renamed",
-        vec![payload],
-    ) {
-        return then(Err(kit::error(error)));
-    }
-    let Err(media_error) = media_result else {
-        return then(Ok(()));
-    };
-    if let Err(error) = effects.with_native_save_revision_snapshot_effect(
-        &snapshot,
-        &captured,
-        cancel,
-        pending,
-        &extra,
-        &mut || {
-            if snapshot.selection().path() != expected_path {
-                return Err("the native save selection changed before relocation".into());
-            }
-            docs.torn_down.borrow_mut().insert(view);
-            docs.doc_writable.remove(view);
-            docs.pdf_writable.remove(view);
-            Ok(())
-        },
-    ) {
-        return then(Err(kit::error(error)));
-    }
-    let dialog = docs.dialogs.clone();
-    let title = docs.tm("dlgOpenDoc");
-    let detail =
-        format!("Document saving was disabled because the media service failed: {media_error}");
-    let done = kit::back_on_core(&docs.services, move |result: Result<(), String>| {
-        then(Err(kit::error(result.err().unwrap_or(media_error))));
-    });
-    effects.post_ui_native_save_revision_snapshot(
-        snapshot,
-        captured,
-        cancel.clone(),
-        pending.clone(),
-        additional.to_vec(),
-        Box::new(move || {
-            dialog.error(&title, &detail);
-            Ok(())
-        }),
-        Box::new(done),
-    );
+    file_renamed_scoped(docs, view, old, new, scope, destination, false, then);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1815,86 +1593,22 @@ pub(super) fn file_renamed_recovery(
         Ok(owner) => owner,
         Err(error) => return then(Err(error)),
     };
-    let Some(effects) = docs.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-        return then(Err(kit::error("native recovery effects are unavailable")));
+    let effects = match owned_effects(&docs.services, "native recovery effects are unavailable") {
+        Ok(effects) => effects,
+        Err(error) => return then(Err(kit::error(error))),
     };
     let mut captured = participants.to_vec();
-    captured.push(destination);
-    let target = captured.len() - 1;
-    let old = old.to_string_lossy().into_owned();
-    let new = new.to_string_lossy().into_owned();
-    let mut moved = None;
-    if let Err(error) = effects.with_recovery_open_effect_many(
-        receipt,
-        receiver,
-        &captured,
-        cancel,
-        pending,
-        &mut || {
-            if docs.open_doc.get(view).as_deref() != Some(old.as_str()) {
-                return Err("the Word document path changed before relocation".into());
-            }
-            moved = Some(docs.rename_document_state(view, &old, &new));
-            Ok(())
+    captured.push(destination.clone());
+    let scope = RenameScope {
+        authority: RenameAuthority::Recovery {
+            receipt: receipt.clone(),
+            receiver: receiver.clone(),
         },
-    ) {
-        return then(Err(kit::error(error)));
-    }
-    let Some(media_result) = moved else {
-        return then(Err(kit::error("the Word relocation was not admitted")));
+        participants: captured,
+        cancel: cancel.clone(),
+        pending: pending.clone(),
+        additional: Vec::new(),
+        effects,
     };
-    let payload = super::Obj::new()
-        .set("oldPath", old)
-        .set("newPath", new)
-        .done();
-    if let Err(error) = effects.emit_recovery_open_many(
-        receipt,
-        receiver,
-        &captured,
-        target,
-        cancel,
-        pending,
-        "docs:renamed",
-        vec![payload],
-    ) {
-        return then(Err(kit::error(error)));
-    }
-    if let Err(error) = media_result {
-        if let Err(admission) = effects.with_recovery_open_effect_many(
-            receipt,
-            receiver,
-            &captured,
-            cancel,
-            pending,
-            &mut || {
-                docs.torn_down.borrow_mut().insert(view);
-                docs.doc_writable.remove(view);
-                docs.pdf_writable.remove(view);
-                Ok(())
-            },
-        ) {
-            return then(Err(kit::error(admission)));
-        }
-        let dialog = docs.dialogs.clone();
-        let title = docs.tm("dlgOpenDoc");
-        let detail =
-            format!("Document saving was disabled because the media service failed: {error}");
-        let done = kit::back_on_core(&docs.services, move |result: Result<(), String>| {
-            then(Err(kit::error(result.err().unwrap_or(error))));
-        });
-        effects.post_ui_recovery_open_many(
-            receipt.clone(),
-            receiver.clone(),
-            captured,
-            cancel.clone(),
-            pending.clone(),
-            Box::new(move || {
-                dialog.error(&title, &detail);
-                Ok(())
-            }),
-            Box::new(done),
-        );
-        return;
-    }
-    then(Ok(()));
+    file_renamed_scoped(docs, view, old, new, scope, destination, false, then);
 }

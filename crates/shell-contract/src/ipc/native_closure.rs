@@ -35,6 +35,12 @@ enum BrowserPhase {
     Closed(Option<Arc<BrowserOwnerIdentity>>),
 }
 
+impl BrowserPhase {
+    fn is_owned_by(&self, owner: &Arc<BrowserOwnerIdentity>) -> bool {
+        matches!(self, Self::Owned(current) if Arc::ptr_eq(current, owner))
+    }
+}
+
 struct BrowserOwnership {
     phase: BrowserPhase,
     successors: Option<Box<BrowserSuccessor>>,
@@ -71,7 +77,19 @@ pub struct NativeBrowserTransition<'a> {
     _guard: std::marker::PhantomData<&'a mut ()>,
 }
 
-impl NativeBrowserTransition<'_> {
+impl<'a> NativeBrowserTransition<'a> {
+    fn new(
+        reservation: &'a NativeClosureReservation,
+        owner: &'a Arc<BrowserOwnerIdentity>,
+        successor: Option<&'a Arc<BrowserOwnerIdentity>>,
+    ) -> Self {
+        Self {
+            reservation,
+            owner,
+            successor,
+            _guard: std::marker::PhantomData,
+        }
+    }
     pub fn matches(&self, reservation: &NativeClosureReservation) -> bool {
         self.reservation.same_reservation(reservation)
     }
@@ -174,30 +192,41 @@ impl NativeClosureReservation {
         self.0.view == view && self.0.created.same_generation(created)
     }
 
+    fn lock_ownership(&self) -> Result<std::sync::MutexGuard<'_, BrowserOwnership>, String> {
+        self.0
+            .ownership
+            .lock()
+            .map_err(|_| "The native browser arbiter is unavailable".into())
+    }
+
+    fn ensure_owner(&self, owner: &NativeBrowserOwner) -> Result<(), String> {
+        if owner.reservation.same_reservation(self) {
+            Ok(())
+        } else {
+            Err("The native browser owner does not match".into())
+        }
+    }
+
+    fn lock_for_owner(
+        &self,
+        owner: &NativeBrowserOwner,
+    ) -> Result<std::sync::MutexGuard<'_, BrowserOwnership>, String> {
+        self.ensure_owner(owner)?;
+        self.lock_ownership()
+    }
+
     /// Run the first actual actor/manager insertion in the same transition.
     pub fn with_initial_owner<T>(
         &self,
         owner: &NativeBrowserOwner,
         actor: impl FnOnce(&NativeBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        if !owner.reservation.same_reservation(self) {
-            return Err("The native browser owner does not match".into());
-        }
-        let mut state = self
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
+        let mut state = self.lock_for_owner(owner)?;
         if !matches!(&state.phase, BrowserPhase::Creating(current) if Arc::ptr_eq(current, &owner.identity))
         {
             return Err("The native browser is not available for initial adoption".into());
         }
-        let value = actor(&NativeBrowserTransition {
-            reservation: self,
-            owner: &owner.identity,
-            successor: None,
-            _guard: std::marker::PhantomData,
-        })?;
+        let value = actor(&NativeBrowserTransition::new(self, &owner.identity, None))?;
         state.phase = BrowserPhase::Owned(owner.identity.clone());
         Ok(value)
     }
@@ -208,24 +237,11 @@ impl NativeClosureReservation {
         owner: &NativeBrowserOwner,
         actor: impl FnOnce(&NativeBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        if !owner.reservation.same_reservation(self) {
-            return Err("The native browser owner does not match".into());
-        }
-        let state = self
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Owned(current) if Arc::ptr_eq(current, &owner.identity))
-        {
+        let state = self.lock_for_owner(owner)?;
+        if !state.phase.is_owned_by(&owner.identity) {
             return Err("The native browser owner is no longer current".into());
         }
-        actor(&NativeBrowserTransition {
-            reservation: self,
-            owner: &owner.identity,
-            successor: None,
-            _guard: std::marker::PhantomData,
-        })
+        actor(&NativeBrowserTransition::new(self, &owner.identity, None))
     }
 
     /// Admit one native placement operation under the original browser owner.
@@ -234,16 +250,8 @@ impl NativeClosureReservation {
         owner: &NativeBrowserOwner,
         prepare: impl FnOnce(&NativeBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<(NativeBrowserMovePermit, T), String> {
-        if !owner.reservation.same_reservation(self) {
-            return Err("The native browser owner does not match".into());
-        }
-        let mut state = self
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Owned(current) if Arc::ptr_eq(current, &owner.identity))
-        {
+        let mut state = self.lock_for_owner(owner)?;
+        if !state.phase.is_owned_by(&owner.identity) {
             return Err("The native browser cannot begin a placement move".into());
         }
         state
@@ -251,12 +259,7 @@ impl NativeClosureReservation {
             .try_reserve(1)
             .map_err(|_| "The native placement transition cannot be recorded")?;
         let (issuer, identity) = super::PlacementMoveIssuer::new();
-        let value = prepare(&NativeBrowserTransition {
-            reservation: self,
-            owner: &owner.identity,
-            successor: None,
-            _guard: std::marker::PhantomData,
-        })?;
+        let value = prepare(&NativeBrowserTransition::new(self, &owner.identity, None))?;
         state.phase = BrowserPhase::Moving {
             owner: owner.identity.clone(),
             identity: identity.clone(),
@@ -276,11 +279,7 @@ impl NativeClosureReservation {
         &self,
         identity: &super::PlacementMoveIdentity,
     ) -> Result<Option<super::PlacementSuperseded>, String> {
-        let state = self
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
+        let state = self.lock_ownership()?;
         Ok(state
             .placement_successors
             .iter()
@@ -293,9 +292,7 @@ impl NativeClosureReservation {
         &self,
         owner: &NativeBrowserOwner,
     ) -> Result<NativeBrowserReplacement, String> {
-        if !owner.reservation.same_reservation(self) {
-            return Err("The native browser owner does not match".into());
-        }
+        self.ensure_owner(owner)?;
         let successor = NativeBrowserOwner {
             reservation: self.clone(),
             identity: Arc::new(BrowserOwnerIdentity),
@@ -318,22 +315,10 @@ impl NativeClosureReservation {
         owner: &NativeBrowserOwner,
         actor: impl FnOnce(&NativeBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<NativeBrowserCloseClaim<T>, String> {
-        if !owner.reservation.same_reservation(self) {
-            return Err("The native browser owner does not match".into());
-        }
-        let mut state = self
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
+        let mut state = self.lock_for_owner(owner)?;
         if matches!(&state.phase, BrowserPhase::Creating(current) | BrowserPhase::Owned(current) if Arc::ptr_eq(current, &owner.identity))
         {
-            let value = actor(&NativeBrowserTransition {
-                reservation: self,
-                owner: &owner.identity,
-                successor: None,
-                _guard: std::marker::PhantomData,
-            })?;
+            let value = actor(&NativeBrowserTransition::new(self, &owner.identity, None))?;
             state.phase = BrowserPhase::Closing {
                 owner: owner.identity.clone(),
                 dispatching: false,
@@ -381,22 +366,16 @@ impl NativeBrowserReplacement {
             mut entry,
         } = self;
         let reservation = &original.reservation;
-        let mut state = reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Owned(current) if Arc::ptr_eq(current, &original.identity))
-        {
+        let mut state = reservation.lock_ownership()?;
+        if !state.phase.is_owned_by(&original.identity) {
             return Err("The native browser owner cannot be replaced".into());
         }
         let value = actor(
-            &NativeBrowserTransition {
+            &NativeBrowserTransition::new(
                 reservation,
-                owner: &original.identity,
-                successor: Some(&successor.identity),
-                _guard: std::marker::PhantomData,
-            },
+                &original.identity,
+                Some(&successor.identity),
+            ),
             &successor,
         )?;
         entry.previous = state.successors.take();
@@ -416,33 +395,32 @@ impl NativeBrowserMovePermit {
         &self.identity
     }
 
+    fn lock_moving(&self) -> Result<std::sync::MutexGuard<'_, BrowserOwnership>, String> {
+        let state = self.reservation.lock_ownership()?;
+        if !matches!(&state.phase, BrowserPhase::Moving { owner, identity } if Arc::ptr_eq(owner, &self.owner) && identity.same_move(&self.identity))
+        {
+            return Err("The native placement move is no longer active".into());
+        }
+        Ok(state)
+    }
+
     /// Commit the actual native placement and its metadata in one short transition.
     /// An error leaves the permit active for retry or a real inverse operation.
     pub fn commit<T>(
         &mut self,
         apply: impl FnOnce(&NativeBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Moving { owner, identity } if Arc::ptr_eq(owner, &self.owner) && identity.same_move(&self.identity))
-        {
-            return Err("The native placement move is no longer active".into());
-        }
+        let mut state = self.lock_moving()?;
         let superseded = state
             .placement
             .as_ref()
             .map(|issuer| issuer.clone().superseded(self.identity.clone()))
             .transpose()?;
-        let value = apply(&NativeBrowserTransition {
-            reservation: &self.reservation,
-            owner: &self.owner,
-            successor: None,
-            _guard: std::marker::PhantomData,
-        })?;
+        let value = apply(&NativeBrowserTransition::new(
+            &self.reservation,
+            &self.owner,
+            None,
+        ))?;
         if let Some(proof) = superseded {
             state.placement_successors.push(proof);
         }
@@ -456,23 +434,9 @@ impl NativeBrowserMovePermit {
         &mut self,
         apply: impl FnOnce(&NativeBrowserCompensationTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Moving { owner, identity } if Arc::ptr_eq(owner, &self.owner) && identity.same_move(&self.identity))
-        {
-            return Err("The native placement move is no longer active".into());
-        }
+        let mut state = self.lock_moving()?;
         let value = apply(&NativeBrowserCompensationTransition(
-            NativeBrowserTransition {
-                reservation: &self.reservation,
-                owner: &self.owner,
-                successor: None,
-                _guard: std::marker::PhantomData,
-            },
+            NativeBrowserTransition::new(&self.reservation, &self.owner, None),
         ))?;
         state.phase = BrowserPhase::Owned(self.owner.clone());
         Ok(value)
@@ -484,28 +448,46 @@ impl NativeBrowserClosePermit {
         &self.reservation
     }
 
+    fn with_closing_inner<T>(
+        &mut self,
+        error: &str,
+        effect: impl FnOnce(NativeBrowserTransition<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let state = self.reservation.lock_ownership()?;
+        if !matches!(&state.phase, BrowserPhase::Closing { owner, dispatching: false } if Arc::ptr_eq(owner, &self.owner))
+        {
+            return Err(error.into());
+        }
+        effect(NativeBrowserTransition::new(
+            &self.reservation,
+            &self.owner,
+            None,
+        ))
+    }
+
+    fn set_dispatching(&mut self, expected: bool, error: &str) -> Result<(), String> {
+        let mut state = self.reservation.lock_ownership()?;
+        match &mut state.phase {
+            BrowserPhase::Closing { owner, dispatching }
+                if Arc::ptr_eq(owner, &self.owner) && *dispatching == expected =>
+            {
+                *dispatching = !expected;
+                Ok(())
+            }
+            _ => Err(error.into()),
+        }
+    }
+
     /// Admit a bounded mutation for the same closing owner before native close dispatch.
     /// Retain this non-cloneable permit across any separately queued native work.
     pub fn with_closing<T>(
         &mut self,
         effect: impl FnOnce(&NativeBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Closing { owner, dispatching: false } if Arc::ptr_eq(owner, &self.owner))
-        {
-            return Err("The original browser is not available for closing placement".into());
-        }
-        effect(&NativeBrowserTransition {
-            reservation: &self.reservation,
-            owner: &self.owner,
-            successor: None,
-            _guard: std::marker::PhantomData,
-        })
+        self.with_closing_inner(
+            "The original browser is not available for closing placement",
+            |transition| effect(&transition),
+        )
     }
 
     /// Settle metadata only after the same closing operation's native inverse completed.
@@ -513,61 +495,25 @@ impl NativeBrowserClosePermit {
         &mut self,
         effect: impl FnOnce(&NativeBrowserCompensationTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Closing { owner, dispatching: false } if Arc::ptr_eq(owner, &self.owner))
-        {
-            return Err("The original browser is not available for closing compensation".into());
-        }
-        effect(&NativeBrowserCompensationTransition(
-            NativeBrowserTransition {
-                reservation: &self.reservation,
-                owner: &self.owner,
-                successor: None,
-                _guard: std::marker::PhantomData,
-            },
-        ))
+        self.with_closing_inner(
+            "The original browser is not available for closing compensation",
+            |transition| effect(&NativeBrowserCompensationTransition(transition)),
+        )
     }
 
     /// Claim one native dispatch. Call `dispatch_failed` only for its real failure.
     pub fn begin_dispatch(&mut self) -> Result<(), String> {
-        let mut state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        match &mut state.phase {
-            BrowserPhase::Closing { owner, dispatching }
-                if Arc::ptr_eq(owner, &self.owner) && !*dispatching =>
-            {
-                *dispatching = true;
-                Ok(())
-            }
-            _ => Err("The native browser close permit cannot be dispatched".into()),
-        }
+        self.set_dispatching(
+            false,
+            "The native browser close permit cannot be dispatched",
+        )
     }
 
     pub fn dispatch_failed(&mut self) -> Result<(), String> {
-        let mut state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        match &mut state.phase {
-            BrowserPhase::Closing { owner, dispatching }
-                if Arc::ptr_eq(owner, &self.owner) && *dispatching =>
-            {
-                *dispatching = false;
-                Ok(())
-            }
-            _ => Err("The native browser close dispatch is no longer retryable".into()),
-        }
+        self.set_dispatching(
+            true,
+            "The native browser close dispatch is no longer retryable",
+        )
     }
 }
 
@@ -633,38 +579,40 @@ impl NativeClosureIssuer {
         }
     }
 }
-/// Closed-phase actor retirement evidence. This is not live effect authority.
-pub struct NativeClosedBrowserTransition<'a> {
+struct ClosedBrowserIdentity<'a> {
     reservation: &'a NativeClosureReservation,
     owner: &'a Arc<BrowserOwnerIdentity>,
 }
-impl NativeClosedBrowserTransition<'_> {
-    pub fn matches(
-        &self,
-        reservation: &NativeClosureReservation,
-        owner: &NativeBrowserOwner,
-    ) -> bool {
+impl ClosedBrowserIdentity<'_> {
+    fn matches(&self, reservation: &NativeClosureReservation, owner: &NativeBrowserOwner) -> bool {
         self.reservation.same_reservation(reservation)
             && owner.reservation.same_reservation(reservation)
             && Arc::ptr_eq(self.owner, &owner.identity)
     }
 }
 
+/// Closed-phase actor retirement evidence. This is not live effect authority.
+pub struct NativeClosedBrowserTransition<'a>(ClosedBrowserIdentity<'a>);
+impl NativeClosedBrowserTransition<'_> {
+    pub fn matches(
+        &self,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+    ) -> bool {
+        self.0.matches(reservation, owner)
+    }
+}
+
 /// Terminal actor-retirement evidence for either actual closure or a proven
 /// uncreated browser. It does not admit native or live-owner effects.
-pub struct NativeTerminalBrowserTransition<'a> {
-    reservation: &'a NativeClosureReservation,
-    owner: &'a Arc<BrowserOwnerIdentity>,
-}
+pub struct NativeTerminalBrowserTransition<'a>(ClosedBrowserIdentity<'a>);
 impl NativeTerminalBrowserTransition<'_> {
     pub fn matches(
         &self,
         reservation: &NativeClosureReservation,
         owner: &NativeBrowserOwner,
     ) -> bool {
-        self.reservation.same_reservation(reservation)
-            && owner.reservation.same_reservation(reservation)
-            && Arc::ptr_eq(self.owner, &owner.identity)
+        self.0.matches(reservation, owner)
     }
 }
 
@@ -709,6 +657,30 @@ impl NativeClosureReceipt {
         })
     }
 
+    fn with_closed_phase<T>(
+        &self,
+        owner: &NativeBrowserOwner,
+        require_closed: bool,
+        mismatch_error: &str,
+        other_owner_error: &str,
+        actor: impl FnOnce(ClosedBrowserIdentity<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if (require_closed && self.outcome != NativeClosureOutcome::Closed)
+            || !owner.reservation.same_reservation(&self.reservation)
+        {
+            return Err(mismatch_error.into());
+        }
+        let state = self.reservation.lock_ownership()?;
+        if !matches!(&state.phase, BrowserPhase::Closed(Some(current)) if Arc::ptr_eq(current, &owner.identity))
+        {
+            return Err(other_owner_error.into());
+        }
+        actor(ClosedBrowserIdentity {
+            reservation: &self.reservation,
+            owner: &owner.identity,
+        })
+    }
+
     /// Retire this exact owner's actor after a terminal native observation.
     /// The actor must claim its own insertion once. The callback is a short
     /// state transition and must not perform IO, native calls, waits or callbacks.
@@ -717,23 +689,13 @@ impl NativeClosureReceipt {
         owner: &NativeBrowserOwner,
         actor: impl FnOnce(&NativeTerminalBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        if !owner.reservation.same_reservation(&self.reservation) {
-            return Err("The native browser terminal receipt does not match its owner".into());
-        }
-        let state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Closed(Some(current)) if Arc::ptr_eq(current, &owner.identity))
-        {
-            return Err("The terminal native browser belongs to another owner".into());
-        }
-        actor(&NativeTerminalBrowserTransition {
-            reservation: &self.reservation,
-            owner: &owner.identity,
-        })
+        self.with_closed_phase(
+            owner,
+            false,
+            "The native browser terminal receipt does not match its owner",
+            "The terminal native browser belongs to another owner",
+            |identity| actor(&NativeTerminalBrowserTransition(identity)),
+        )
     }
 
     /// Admit a short actor-only retirement after the original browser closed.
@@ -744,25 +706,13 @@ impl NativeClosureReceipt {
         owner: &NativeBrowserOwner,
         actor: impl FnOnce(&NativeClosedBrowserTransition<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        if self.outcome != NativeClosureOutcome::Closed
-            || !owner.reservation.same_reservation(&self.reservation)
-        {
-            return Err("The native browser closure does not match its owner".into());
-        }
-        let state = self
-            .reservation
-            .0
-            .ownership
-            .lock()
-            .map_err(|_| "The native browser arbiter is unavailable")?;
-        if !matches!(&state.phase, BrowserPhase::Closed(Some(current)) if Arc::ptr_eq(current, &owner.identity))
-        {
-            return Err("The closed native browser belongs to another owner".into());
-        }
-        actor(&NativeClosedBrowserTransition {
-            reservation: &self.reservation,
-            owner: &owner.identity,
-        })
+        self.with_closed_phase(
+            owner,
+            true,
+            "The native browser closure does not match its owner",
+            "The closed native browser belongs to another owner",
+            |identity| actor(&NativeClosedBrowserTransition(identity)),
+        )
     }
 }
 
@@ -770,11 +720,22 @@ impl NativeClosureReceipt {
 mod tests {
     use super::*;
 
+    fn adopted_owner(
+        view: u32,
+    ) -> (
+        NativeClosureIssuer,
+        NativeClosureReservation,
+        NativeBrowserOwner,
+    ) {
+        let (issuer, reservation, owner) =
+            NativeClosureIssuer::new_with_owner(ViewId(view), RendererGeneration::new());
+        reservation.with_initial_owner(&owner, |_| Ok(())).unwrap();
+        (issuer, reservation, owner)
+    }
+
     #[test]
     fn closed_transition_only_accepts_final_owner_and_not_not_created() {
-        let (issuer, reservation, first) =
-            NativeClosureIssuer::new_with_owner(ViewId(3), RendererGeneration::new());
-        reservation.with_initial_owner(&first, |_| Ok(())).unwrap();
+        let (issuer, reservation, first) = adopted_owner(3);
         let (last, _, ()) = reservation
             .prepare_replacement(&first)
             .unwrap()
@@ -874,9 +835,7 @@ mod tests {
 
     #[test]
     fn placement_fences_close_until_real_settlement_and_proves_only_committed_successor() {
-        let (_, reservation, owner) =
-            NativeClosureIssuer::new_with_owner(ViewId(10), RendererGeneration::new());
-        reservation.with_initial_owner(&owner, |_| Ok(())).unwrap();
+        let (_, reservation, owner) = adopted_owner(10);
         let (mut first, ()) = reservation.begin_move(&owner, |_| Ok(())).unwrap();
         let first_id = first.identity().clone();
         assert!(reservation.claim_close(&owner, |_| Ok(())).is_err());
@@ -921,9 +880,7 @@ mod tests {
 
     #[test]
     fn dropped_unsettled_placement_does_not_authorize_close() {
-        let (_, reservation, owner) =
-            NativeClosureIssuer::new_with_owner(ViewId(11), RendererGeneration::new());
-        reservation.with_initial_owner(&owner, |_| Ok(())).unwrap();
+        let (_, reservation, owner) = adopted_owner(11);
         let (permit, ()) = reservation.begin_move(&owner, |_| Ok(())).unwrap();
         drop(permit);
         assert!(reservation.claim_close(&owner, |_| Ok(())).is_err());
@@ -932,9 +889,7 @@ mod tests {
 
     #[test]
     fn close_winner_fences_replacement_and_retries_only_real_dispatch_failure() {
-        let (issuer, reservation, owner) =
-            NativeClosureIssuer::new_with_owner(ViewId(9), RendererGeneration::new());
-        reservation.with_initial_owner(&owner, |_| Ok(())).unwrap();
+        let (issuer, reservation, owner) = adopted_owner(9);
         let NativeBrowserCloseClaim::Won { mut permit, .. } =
             reservation.claim_close(&owner, |_| Ok(())).unwrap()
         else {

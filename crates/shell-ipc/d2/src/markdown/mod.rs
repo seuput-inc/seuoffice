@@ -39,7 +39,7 @@ use shell_contract::runtime::Services;
 use shell_contract::{Batch, DocumentEditors, IpcValue, Provided, ViewId};
 
 use crate::html::odt_export::OdtConversion;
-use crate::html::text_doc::{DocChannels, DocHooks, TextDocs, text_document_editors};
+use crate::html::text_doc::{DocChannels, TextDocs, text_document_editors};
 use crate::kit::{self, Entry, IntoIpc, ViewMap, field, obj};
 use crate::text_recovery::ui::now_ms;
 
@@ -817,67 +817,15 @@ pub(crate) fn entries(
     let shell = services.hosts.need::<MarkdownShellHost>(Batch::D2)?;
     let engine = services.hosts.need::<MarkdownEngineHost>(Batch::D2)?;
     let os = services.hosts.need::<OsShellHost>(Batch::D2)?;
-    let (s1, s2, s4, s5) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
-    let assets = shell.clone();
-    let owned_assets = shell.clone();
-    let native_assets = shell.clone();
-    let saved_assets = shell.clone();
-    let recovery_assets = shell.clone();
-    let rename_recovery_assets = shell.clone();
-    let cleanup_shell = shell.clone();
     let docs = TextDocs::new(
         services,
         CHANNELS,
-        DocHooks {
-            lang: Box::new(move || s1.ui_lang()),
-            is_headless: Box::new(move || s2.is_headless()),
-            now_ms: Box::new(move || s5.now_ms()),
-            open_elsewhere: Box::new(move |p| s4.is_path_open_elsewhere(p)),
-            discard_pending_assets: |path| discard_pending_owned_assets(path).errors,
-            rename_assets: |old, new| rename_owned_asset_document(old, new).map_err(|e| e.message),
-            asset_paths: Box::new(move |view, tracked, open, save| {
-                assets.asset_paths_changed(view, tracked, open, save)
-            }),
-            asset_paths_owned: Box::new(move |owner, tracked, open, save| {
-                owned_assets.asset_paths_changed_owned(
-                    owner.origin().ok_or("the save has no renderer origin")?,
-                    &owner.captured_participants(),
-                    &owner.cancel(),
-                    &owner.pending(),
-                    &owner.callback_cancels(),
-                    owner.effects(),
-                    tracked,
-                    open,
-                    save,
-                )
-            }),
-            native_save_asset_paths: Arc::new(move |binding, tracked, open, save| {
-                native_assets.prepare_native_save_asset_paths(binding, tracked, open, save)
-            }),
-            saved_asset_paths: Arc::new(move |binding, open, save| {
-                saved_assets.prepare_saved_document_asset_paths(binding, open, save)
-            }),
-            recovery_asset_paths: Box::new(move |target, tracked, open, save| {
-                recovery_assets.prepare_recovery_asset_paths(target, tracked, open, save)
-            }),
-            rename_recovery_asset_paths: Arc::new(move |scope, tracked, open, save| {
-                rename_recovery_assets.prepare_rename_asset_paths_recovery(
-                    &scope.receipt,
-                    &scope.receiver,
-                    &scope.destination,
-                    &scope.participants,
-                    &scope.cancel,
-                    &scope.pending,
-                    tracked,
-                    open,
-                    save,
-                )
-            }),
-            presenting: Box::new(|_| false),
-            register_cleanup: Box::new(move |wake| {
-                cleanup_shell.register_generated_actor_cleanup(wake)
-            }),
-        },
+        crate::html::text_doc::build_text_doc_hooks!(
+            shell,
+            discard_pending_owned_assets,
+            rename_owned_asset_document,
+            |_| false
+        ),
         ("Untitled", "제목 없음"),
     )?;
     let editors = Rc::new(MarkdownEditors {
@@ -899,11 +847,14 @@ pub(crate) fn entries(
     let index: SharedIndex = Arc::new(Mutex::new(WikiIndex::new()));
     let fragments: Rc<RefCell<WikiFragments>> = Rc::default();
     let mut out = docs.entries();
-
-    let (e, ix, sv) = (Rc::clone(&editors), Arc::clone(&index), services.clone());
-    out.push(kit::invoke_later(
-        "markdown:consume-pending",
-        move |cx, _, responder| {
+    let route_ctx = (
+        Rc::clone(&editors),
+        Arc::clone(&index),
+        Rc::clone(&fragments),
+        services.clone(),
+    );
+    out.extend(shell_ipc_common::ipc_routes!(route_ctx, {
+        later "markdown:consume-pending" => |(e, ix, _, sv), cx, _, responder| {
             let responder = match e.docs.consume_saved(cx, responder) {
                 Ok(()) => return,
                 Err(responder) => responder,
@@ -914,9 +865,9 @@ pub(crate) fn entries(
             if pending.is_some()
                 && let Ok(root) = e.docs.default_save_dir()
             {
-                let ix = Arc::clone(&ix);
+                let ix = Arc::clone(ix);
                 kit::on_worker(
-                    &sv,
+                    sv,
                     move || {
                         let mut fs = node_vault_fs(&now_ms);
                         lock(&ix).warm_wiki_index(&root, &mut fs)
@@ -926,91 +877,72 @@ pub(crate) fn entries(
             }
             responder.reply(Ok(pending.into_ipc()))
         },
-    ));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke(
-        "markdown:saved-input-applied",
-        move |cx, args| {
-            let result = args.get(0);
-            let text = |key: &str| {
-                kit::as_str(kit::field(result, key))
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            e.docs
-                .saved_input_applied(cx, &text("token"), &text("outcome"), &text("error"))?;
-            Ok(IpcValue::Undefined)
+        invoke "markdown:saved-input-applied" => |(e, _, _, _), cx, args| {
+            e.docs.handle_saved_input_applied(cx, args.get(0))
         },
-    ));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("markdown:seed-take", move |cx, _| {
-        let view = cx.sender.view;
-        if e.docs.open_path(view).is_some() {
-            return Ok(IpcValue::Null);
-        }
-        if let Some(seed) = e.owned_seeds.get(view) {
-            let matches = cx
-                .native
-                .as_ref()
-                .and_then(shell_contract::ipc::NativeContext::renderer)
-                .is_some_and(|renderer| renderer.same_generation(&seed.created));
+        invoke "markdown:seed-take" => |(e, _, _, _), cx, _| {
+            let view = cx.sender.view;
+            if e.docs.open_path(view).is_some() {
+                return Ok(IpcValue::Null);
+            }
+            if let Some(seed) = e.owned_seeds.get(view) {
+                let matches = cx
+                    .native
+                    .as_ref()
+                    .and_then(shell_contract::ipc::NativeContext::renderer)
+                    .is_some_and(|renderer| renderer.same_generation(&seed.created));
+                if !matches {
+                    return Ok(IpcValue::Null);
+                }
+                let Some(native) = cx.native.clone() else {
+                    return Ok(IpcValue::Null);
+                };
+                let destination = shell_contract::ipc::NativeRequestOwner {
+                    view,
+                    context: native,
+                };
+                let mut text = None;
+                let admitted = seed.effects.with_owned_effect(
+                    &destination,
+                    &destination,
+                    &cx.cancel,
+                    &cx.cancel,
+                    &mut || {
+                        if !e
+                            .owned_seeds
+                            .get(view)
+                            .is_some_and(|current| Rc::ptr_eq(&current.identity, &seed.identity))
+                        {
+                            return Err("the generated Markdown seed was replaced".into());
+                        }
+                        if let Some(current) = e.owned_seeds.remove(view) {
+                            current.outcome.set(SeedOutcome::Consumed);
+                            text = Some(current.text);
+                        }
+                        Ok(())
+                    },
+                );
+                if admitted.is_err() {
+                    return Ok(IpcValue::Null);
+                }
+                return Ok(text.into_ipc());
+            }
+            Ok(e.seeds.remove(view).into_ipc())
+        },
+        invoke "markdown:note-append-take" => |(e, _, _, _), cx, _| {
+            let view = cx.sender.view;
+            let document = e.docs.save_path(view);
+            let matches = match (e.notes.get(view), &document) {
+                (Some((path, _)), Some(doc)) => same_path(&path, doc),
+                _ => false,
+            };
             if !matches {
-                return Ok(IpcValue::Null);
+                return Ok(IpcValue::Array(Vec::new()));
             }
-            let Some(native) = cx.native.clone() else {
-                return Ok(IpcValue::Null);
-            };
-            let destination = shell_contract::ipc::NativeRequestOwner {
-                view,
-                context: native,
-            };
-            let mut text = None;
-            let admitted = seed.effects.with_owned_effect(
-                &destination,
-                &destination,
-                &cx.cancel,
-                &cx.cancel,
-                &mut || {
-                    if !e
-                        .owned_seeds
-                        .get(view)
-                        .is_some_and(|current| Rc::ptr_eq(&current.identity, &seed.identity))
-                    {
-                        return Err("the generated Markdown seed was replaced".into());
-                    }
-                    if let Some(current) = e.owned_seeds.remove(view) {
-                        current.outcome.set(SeedOutcome::Consumed);
-                        text = Some(current.text);
-                    }
-                    Ok(())
-                },
-            );
-            if admitted.is_err() {
-                return Ok(IpcValue::Null);
-            }
-            return Ok(text.into_ipc());
-        }
-        Ok(e.seeds.remove(view).into_ipc())
-    }));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("markdown:note-append-take", move |cx, _| {
-        let view = cx.sender.view;
-        let document = e.docs.save_path(view);
-        let matches = match (e.notes.get(view), &document) {
-            (Some((path, _)), Some(doc)) => same_path(&path, doc),
-            _ => false,
-        };
-        if !matches {
-            return Ok(IpcValue::Array(Vec::new()));
-        }
-        let texts = e.notes.remove(view).map(|(_, t)| t).unwrap_or_default();
-        Ok(texts.into_ipc())
-    }));
-
-    let (e, sv) = (Rc::clone(&editors), services.clone());
-    out.push(kit::invoke_later(
-        "markdown:resolve-wiki-links",
-        move |_, args, responder| {
+            let texts = e.notes.remove(view).map(|(_, t)| t).unwrap_or_default();
+            Ok(texts.into_ipc())
+        },
+        later "markdown:resolve-wiki-links" => |(e, _, _, sv), _, args, responder| {
             let request = args.get(0);
             let from_path = kit::as_str(field(request, "fromPath"))
                 .unwrap_or("")
@@ -1027,7 +959,7 @@ pub(crate) fn entries(
                 Err(error) => return responder.reply(Err(error)),
             };
             kit::on_worker(
-                &sv,
+                sv,
                 move || {
                     let mut fs = node_fs(&now_ms);
                     let resolved = resolve_wiki_links(
@@ -1058,46 +990,30 @@ pub(crate) fn entries(
                 move |resolved| responder.reply(Ok(resolved)),
             );
         },
-    ));
-    let fr = Rc::clone(&fragments);
-    out.push(kit::invoke(
-        "markdown:remember-wiki-fragment",
-        move |_, args| {
+        invoke "markdown:remember-wiki-fragment" => |(_, _, fr, _), _, args| {
             if let (Some(path), Some(fragment)) = (args.str(0), args.str(1)) {
                 fr.borrow_mut().remember_wiki_fragment(path, fragment);
             }
             Ok(IpcValue::Undefined)
         },
-    ));
-    let fr = Rc::clone(&fragments);
-    out.push(kit::invoke(
-        "markdown:take-wiki-fragment",
-        move |_, args| {
+        invoke "markdown:take-wiki-fragment" => |(_, _, fr, _), _, args| {
             Ok(match args.str(0) {
                 Some(path) => fr.borrow_mut().take_wiki_fragment(path).into_ipc(),
                 None => "".into_ipc(),
             })
         },
-    ));
-    let (e, sv) = (Rc::clone(&editors), services.clone());
-    out.push(kit::invoke_later(
-        "markdown:list-wiki-notes",
-        move |_, _, responder| {
+        later "markdown:list-wiki-notes" => |(e, _, _, sv), _, _, responder| {
             let root = match e.docs.default_save_dir() {
                 Ok(root) => root,
                 Err(error) => return responder.reply(Err(error)),
             };
             kit::on_worker(
-                &sv,
+                sv,
                 move || to_ipc(&list_wiki_notes(&root, &mut node_fs(&now_ms), MAX_NOTES)),
                 move |notes| responder.reply(Ok(notes)),
             );
         },
-    ));
-    let (e, sv) = (Rc::clone(&editors), services.clone());
-    out.push(kit::invoke_later(
-        "markdown:wiki-heads",
-        move |_, args, responder| {
+        later "markdown:wiki-heads" => |(e, _, _, sv), _, args, responder| {
             let request = args.get(0);
             let target = kit::as_str(field(request, "target"))
                 .unwrap_or("")
@@ -1110,7 +1026,7 @@ pub(crate) fn entries(
                 Err(error) => return responder.reply(Err(error)),
             };
             kit::on_worker(
-                &sv,
+                sv,
                 move || {
                     to_ipc(&wiki_heads(
                         &target,
@@ -1122,11 +1038,7 @@ pub(crate) fn entries(
                 move |heads| responder.reply(Ok(heads)),
             );
         },
-    ));
-    let (e, sv) = (Rc::clone(&editors), services.clone());
-    out.push(kit::invoke_later(
-        "markdown:create-wiki-note",
-        move |cx, args, responder| {
+        later "markdown:create-wiki-note" => |(e, _, _, sv), cx, args, responder| {
             let view = cx.sender.view;
             let target = kit::as_str(field(args.get(0), "target"))
                 .unwrap_or("")
@@ -1146,7 +1058,7 @@ pub(crate) fn entries(
                 Err(error) => return responder.reply(Err(error)),
             };
             kit::on_worker(
-                &sv,
+                sv,
                 move || {
                     let from_dir = if from_path.is_empty() {
                         String::new()
@@ -1174,7 +1086,7 @@ pub(crate) fn entries(
                 move |made| responder.reply(Ok(made)),
             );
         },
-    ));
+    }));
     for (channel, op) in [
         ("markdown:wiki-backlinks", WikiOp::Backlinks),
         ("markdown:wiki-graph", WikiOp::Graph),

@@ -86,19 +86,7 @@ impl World {
 
     /// Synthetic fixture authority, not evidence of native authentication.
     fn native_owner(&self, sender: Sender) -> shell_contract::ipc::NativeRequestOwner {
-        let generation = self
-            .kit
-            .services
-            .views
-            .renderer_generation(sender.view)
-            .unwrap();
-        self.kit
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(sender.view, &generation)
-            .unwrap()
+        crate::testkit::capture_owner(&self.kit, sender.view)
     }
 
     fn file(&self, name: &str, bytes: &[u8]) -> String {
@@ -150,24 +138,9 @@ fn recovery_open_decision_queues_the_requested_workbook_for_that_view() {
     };
     let w = world("sheets-recovery-contract", Value::Null);
     let tab = w.tab(1);
-    let generation = w.kit.services.views.renderer_generation(tab.view).unwrap();
     let source = w.native_owner(w.kit.view(44, Surface::Shell));
-    let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(tab.view, generation.clone());
-    let authority = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: source.clone(),
-            participants: vec![source],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        tab.view,
-        generation,
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
+    let (_issuer, authority) =
+        crate::testkit::bind_recovery_target(&w.kit, tab.view, source.clone(), vec![source]);
     let contract =
         w.registry
             .provided
@@ -178,8 +151,7 @@ fn recovery_open_decision_queues_the_requested_workbook_for_that_view() {
             .into_iter()
             .find(|editor| editor.kind() == "sheets")
             .unwrap();
-    let settled = Rc::new(RefCell::new(None));
-    let done = settled.clone();
+    let (settled, done) = crate::testkit::outcome_slot();
     contract.open_file_with_decision(
         &tab.view,
         &RecoveryOpenFileRequest {
@@ -187,7 +159,7 @@ fn recovery_open_decision_queues_the_requested_workbook_for_that_view() {
             decision: RecoveryOpenDecision::Restore,
         },
         &authority,
-        Box::new(move |result| *done.borrow_mut() = Some(result)),
+        done,
     );
     assert!(matches!(&*settled.borrow(), Some(Ok(()))));
     assert_eq!(
@@ -1484,38 +1456,20 @@ fn picking_a_range_in_another_workbook_relays_events_in_order() {
     );
 }
 
-type Outcome = Rc<RefCell<Option<Result<bool, IpcError>>>>;
-
+type Outcome = crate::testkit::TestSlot<bool>;
 fn outcome() -> (Outcome, shell_contract::editors::Then<bool>) {
-    let cell: Outcome = Rc::default();
-    let then = cell.clone();
-    (
-        cell,
-        Box::new(move |result| *then.borrow_mut() = Some(result)),
-    )
+    crate::testkit::outcome_slot()
 }
 
-type UnitOutcome = Rc<RefCell<Option<Result<(), IpcError>>>>;
-
+type UnitOutcome = crate::testkit::TestSlot<()>;
 fn unit_outcome() -> (UnitOutcome, shell_contract::editors::Then<()>) {
-    let cell: UnitOutcome = Rc::default();
-    let then = cell.clone();
-    (
-        cell,
-        Box::new(move |result| *then.borrow_mut() = Some(result)),
-    )
+    crate::testkit::outcome_slot()
 }
 
-type HeadlessOutcome = Rc<RefCell<Option<Result<(), String>>>>;
-
+type HeadlessOutcome = crate::testkit::TestSlot<(), String>;
 #[allow(clippy::type_complexity)]
 fn headless_outcome() -> (HeadlessOutcome, Box<dyn FnOnce(Result<(), String>)>) {
-    let cell: HeadlessOutcome = Rc::default();
-    let then = cell.clone();
-    (
-        cell,
-        Box::new(move |result| *then.borrow_mut() = Some(result)),
-    )
+    crate::testkit::outcome_slot()
 }
 
 #[test]
@@ -2022,14 +1976,7 @@ fn headless_export_uses_created_renderer_and_cleans_the_original_tab() {
 fn headless_close_waits_for_started_work_and_rejects_new_work() {
     let w = world("sheets-headless-drain", Value::Null);
     let sender = w.kit.view(1, Surface::Sheets);
-    let generation = w
-        .kit
-        .services
-        .views
-        .renderer_generation(sender.view)
-        .unwrap();
-    let (issuer, reservation, owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation);
+    let (_, issuer, reservation, owner) = crate::testkit::new_closure(&w.kit, sender.view);
     let sheets = views().unwrap();
     let registration = Rc::new(
         sheets
@@ -2066,14 +2013,7 @@ fn headless_close_waits_for_started_work_and_rejects_new_work() {
 fn unsubmitted_headless_reservation_cleans_its_registered_seed() {
     let w = world("sheets-headless-not-created", Value::Null);
     let sender = w.kit.view(1, Surface::Sheets);
-    let generation = w
-        .kit
-        .services
-        .views
-        .renderer_generation(sender.view)
-        .unwrap();
-    let (issuer, reservation, owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation);
+    let (_, issuer, reservation, owner) = crate::testkit::new_closure(&w.kit, sender.view);
     let sheets = views().unwrap();
     let registration = Rc::new(
         sheets
@@ -2106,14 +2046,7 @@ fn unsubmitted_headless_reservation_cleans_its_registered_seed() {
 fn headless_export_rejects_successor_renderer_and_stale_cleanup() {
     let w = world("sheets-headless-replaced", Value::Null);
     let original = w.kit.view(1, Surface::Sheets);
-    let created = w
-        .kit
-        .services
-        .views
-        .renderer_generation(original.view)
-        .unwrap();
-    let (_issuer, reservation, owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(original.view, created.clone());
+    let (created, _issuer, reservation, owner) = crate::testkit::new_closure(&w.kit, original.view);
     let sheets = views().unwrap();
     let registration = Rc::new(
         sheets
@@ -2624,7 +2557,6 @@ fn owned_rename_rejects_released_additional_participant_without_repointing() {
 #[test]
 fn recovery_rename_respects_cancellation_and_notifies_after_success() {
     use shell_contract::hosts::OwnedEffectsHost;
-    use shell_contract::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
     use shell_contract::runtime::CancelToken;
 
     let w = world("sheets-recovery-rename", Value::Null);
@@ -2635,35 +2567,13 @@ fn recovery_rename_respects_cancellation_and_notifies_after_success() {
     let source = w.kit.view(44, Surface::Shell);
     let source_owner = w.native_owner(source);
     let receiver = w.native_owner(sender);
-    let generation = w
-        .kit
-        .services
-        .views
-        .renderer_generation(sender.view)
-        .unwrap();
-    let (_issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let seed_cancel = CancelToken::default();
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: source_owner.clone(),
-            participants: vec![source_owner.clone()],
-            cancel: seed_cancel.clone(),
-            pending: seed_cancel,
-        },
+    let (_issuer, target) = crate::testkit::bind_recovery_target(
+        &w.kit,
         sender.view,
-        generation,
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
-    let effects = w
-        .kit
-        .services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .unwrap()
-        .clone();
+        source_owner.clone(),
+        vec![source_owner.clone()],
+    );
+    let effects = w.kit.host::<OwnedEffectsHost>();
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
@@ -2836,8 +2746,8 @@ mod saved_workbook {
     use shell_contract::hosts::OwnedEffectsHost;
     use shell_contract::hosts::synthetic::SyntheticOwnedEffects;
     use shell_contract::ipc::{
-        NativeClosureIssuer, NativeInvocationIssuer, NativeRequestOwner, NativeSaveDestination,
-        NativeSaveSelection, NativeSavedInput, NativeSavedPath, NativeSavedTarget,
+        NativeClosureIssuer, NativeRequestOwner, NativeSavedInput, NativeSavedPath,
+        NativeSavedTarget,
     };
     use shell_contract::runtime::CancelToken;
 
@@ -2870,46 +2780,7 @@ mod saved_workbook {
         existing: &NativeRequestOwner,
         path: &std::path::Path,
     ) -> (NativeSavedInput, NativeSavedPath) {
-        use std::ffi::CString;
-        let effects = w.kit.host::<OwnedEffectsHost>();
-        let issuer = NativeInvocationIssuer::new(CancelToken::default());
-        let binding = issuer
-            .issue_existing_document_save(
-                Surface::Sheets,
-                existing.view,
-                NativeSaveSelection::ExactPath(path.to_owned()),
-                existing.clone(),
-                CancelToken::default(),
-            )
-            .unwrap();
-        let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-        let parent = fs::File::open(path.parent().unwrap()).unwrap();
-        let directory = file_commit::PrivateDirectory::create(&parent).unwrap();
-        let stage = directory
-            .create_stage(0o600)
-            .unwrap()
-            .quarantine()
-            .ok()
-            .unwrap();
-        let stage = stage.write_owned(b"saved workbook".to_vec()).ok().unwrap();
-        let name = CString::new(path.file_name().unwrap().to_str().unwrap()).unwrap();
-        let stage = stage
-            .prepare(&parent, &name, path, file_commit::PublicationMode::Replace)
-            .ok()
-            .unwrap();
-        let (publication, snapshot) = effects
-            .publish_native_staged_write(
-                &selection,
-                &[],
-                &CancelToken::default(),
-                &CancelToken::default(),
-                &[],
-                stage,
-            )
-            .ok()
-            .unwrap();
-        let input = NativeSavedInput::from_written_snapshot(publication.clone(), snapshot).unwrap();
-        (input, NativeSavedPath::Selected(publication))
+        crate::testkit::saved_input(&w.kit, Surface::Sheets, existing, path, b"saved workbook")
     }
 
     /// Tab 1 saved `saved.xlsx`, and the shell made view 2 for what was written: the editor has

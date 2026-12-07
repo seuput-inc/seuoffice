@@ -21,7 +21,6 @@
 //! configuredPath]`, `["listModels", provider, configuredPath]`,
 //! `["locate", provider, configuredPath]`, `["signatureValid", alg]`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use jscompat::{JsonValue, json_value_from_serde};
@@ -29,8 +28,7 @@ use main_core::packages::ai_provider::subscription_locate::SubscriptionProgram;
 use main_core::packages::ai_provider::subscription_status::SubscriptionDetection;
 use serde_json::{Value, json};
 
-use super::{Log, push};
-use crate::secrets::{KeyPlace, OsSafeStorage, SecretCodecHost, ShellSecretCodec};
+use super::{CaseView, Log, ensure_secret_codec, lang_str, push};
 use crate::subscription::{
     SubscriptionShell, SubscriptionShellHost, SubscriptionStandIns, SubscriptionStandInsHost,
 };
@@ -81,10 +79,6 @@ struct FakeStandIns {
     log: Option<Log>,
 }
 
-fn text_of(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_owned)
-}
-
 impl SubscriptionStandIns for FakeStandIns {
     fn detect(
         &self,
@@ -92,21 +86,19 @@ impl SubscriptionStandIns for FakeStandIns {
         configured_path: Option<&str>,
     ) -> Result<SubscriptionDetection, String> {
         push(&self.log, json!(["detect", provider, configured_path]));
-        let given = &self.world["detections"][provider];
-        if let Some(message) = given["throws"].as_str() {
-            return Err(message.to_owned());
+        let given = CaseView(&self.world["detections"][provider]);
+        if let Some(message) = given.get("throws").opt_str() {
+            return Err(message);
         }
-        let mut detection = SubscriptionDetection::new(
-            provider,
-            given["state"].as_str().unwrap_or("not-installed"),
-        );
-        detection.version = text_of(&given["version"]);
-        detection.login_method = text_of(&given["loginMethod"]);
-        detection.plan_name = text_of(&given["planName"]);
-        detection.error = text_of(&given["error"]);
-        detection.program_path = text_of(&given["programPath"]);
-        detection.login_kind = text_of(&given["loginKind"]);
-        detection.account = text_of(&given["account"]);
+        let mut detection =
+            SubscriptionDetection::new(provider, &given.get("state").str_or("not-installed"));
+        detection.version = given.get("version").opt_str();
+        detection.login_method = given.get("loginMethod").opt_str();
+        detection.plan_name = given.get("planName").opt_str();
+        detection.error = given.get("error").opt_str();
+        detection.program_path = given.get("programPath").opt_str();
+        detection.login_kind = given.get("loginKind").opt_str();
+        detection.account = given.get("account").opt_str();
         Ok(detection)
     }
 
@@ -128,27 +120,20 @@ impl SubscriptionStandIns for FakeStandIns {
         configured_path: Option<&str>,
     ) -> Result<Option<SubscriptionProgram>, String> {
         push(&self.log, json!(["locate", provider, configured_path]));
-        let given = &self.world["programs"][provider];
-        let Some(command) = given["command"].as_str() else {
+        let given = CaseView(&self.world["programs"][provider]);
+        let Some(command) = given.get("command").opt_str() else {
             return Ok(None);
         };
         Ok(Some(SubscriptionProgram {
             provider: provider.to_owned(),
-            command: command.to_owned(),
-            prefix_args: given["prefixArgs"]
-                .as_array()
-                .map(|list| list.iter().filter_map(text_of).collect())
-                .unwrap_or_default(),
-            env: given["env"]
-                .as_object()
-                .map(|env| {
-                    env.iter()
-                        .filter_map(|(k, v)| Some((k.clone(), text_of(v)?)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            entry: text_of(&given["entry"]).unwrap_or_else(|| command.to_owned()),
-            source: text_of(&given["source"]).unwrap_or_else(|| "path".to_owned()),
+            prefix_args: given.get("prefixArgs").strings(),
+            env: given.get("env").string_pairs(),
+            entry: given
+                .get("entry")
+                .opt_str()
+                .unwrap_or_else(|| command.clone()),
+            source: given.get("source").str_or("path"),
+            command,
         }))
     }
 }
@@ -160,18 +145,9 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>)
     hosts.insert(crate::subscription::factory());
     hosts.insert::<SubscriptionShellHost>(Arc::new(FakeShell {
         world: world.clone(),
-        lang: case["lang"].as_str().unwrap_or("ko").to_owned(),
+        lang: lang_str(case).to_owned(),
         log: log.clone(),
     }));
     hosts.insert::<SubscriptionStandInsHost>(Arc::new(FakeStandIns { world, log }));
-    // the settings keys of a case are plain: the codec only opens sealed ones
-    if hosts.get::<SecretCodecHost>().is_none() {
-        let dir = PathBuf::from(case["dir"].as_str().unwrap_or("."));
-        hosts.insert::<SecretCodecHost>(Arc::new(ShellSecretCodec::new(Arc::new(
-            OsSafeStorage::new(KeyPlace {
-                app_name: "seuoffice".into(),
-                user_data: dir,
-            }),
-        ))));
-    }
+    ensure_secret_codec(hosts, case);
 }

@@ -19,6 +19,10 @@ use shell_contract::ipc::{NativeSavedInput, SavedPublication, StagedWriteError};
 
 use crate::value::thrown;
 
+/// What a published output hands to its follow-ups: the real publication and
+/// the bytes the writer actually wrote.
+pub type Published = (SavedPublication, NativeSavedInput);
+
 enum Retained {
     Pending(PendingStage),
     Owned(OwnedStage),
@@ -84,39 +88,33 @@ fn retry_retained() {
     }
 }
 
-fn failure(error: String, cleanup: io::Result<()>) -> IpcError {
+fn failure(error: String, cleanup: io::Result<()>) -> String {
     match cleanup {
-        Ok(()) => thrown(error),
-        Err(cleanup) => thrown(format!(
+        Ok(()) => error,
+        Err(cleanup) => format!(
             "{error}; the staged output could not be removed and is kept for retry: {cleanup}"
-        )),
+        ),
     }
 }
 
-/// Says on stderr which step of staging or publishing an output failed. The error the caller
-/// gets is the OS's text alone ("Access is denied"), which is the same for every step.
-fn note(path: &Path, step: &str, error: &dyn std::fmt::Display) {
-    eprintln!("[staged] {}: {step} failed: {error}", path.display());
-}
-
-pub(crate) struct StagedOutput {
+pub struct StagedOutput {
     directory: PrivateDirectory,
     commit: Option<OwnedWrittenCommit>,
     settled: bool,
 }
 
 #[cfg(unix)]
-fn create_pending(directory: &PrivateDirectory, name: &str) -> Result<PendingStage, IpcError> {
+fn create_pending(directory: &PrivateDirectory, name: &str) -> Result<PendingStage, String> {
     directory
         .create_stage_for(name, 0o666)
-        .map_err(|error| thrown(error.to_string()))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(windows)]
-fn create_pending(directory: &PrivateDirectory, name: &str) -> Result<PendingStage, IpcError> {
+fn create_pending(directory: &PrivateDirectory, name: &str) -> Result<PendingStage, String> {
     match directory
         .create_stage_for(name, 0o666)
-        .map_err(|error| thrown(error.to_string()))?
+        .map_err(|error| error.to_string())?
     {
         file_commit::CreatedStage::Movable(stage) => Ok(stage),
         file_commit::CreatedStage::RenameUnavailable(stage) => {
@@ -157,42 +155,31 @@ impl StagedOutput {
     /// Writes `bytes` to a private stage beside `path` and prepares its
     /// publication. `Exclusive` creates a new name and never replaces one;
     /// `Replace` is only for a destination the user already approved.
-    pub(crate) fn prepare(
-        path: &Path,
-        bytes: Vec<u8>,
-        mode: PublicationMode,
-    ) -> Result<Self, IpcError> {
+    pub fn prepare(path: &Path, bytes: Vec<u8>, mode: PublicationMode) -> Result<Self, String> {
         retry_retained();
         if !path.is_absolute() {
-            return Err(thrown("The output path must be absolute"));
+            return Err("The output path must be absolute".into());
         }
         let parent_path = path
             .parent()
-            .ok_or_else(|| thrown("The output path has no parent directory"))?;
+            .ok_or_else(|| "The output path has no parent directory".to_owned())?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| thrown("The output file name is not valid Unicode"))?;
-        let parent = file_commit::open_output_parent(parent_path).map_err(|error| {
-            note(path, "opening the destination's folder", &error);
-            thrown(error.to_string())
-        })?;
-        let directory = PrivateDirectory::create(&parent).map_err(|error| {
-            note(path, "creating the private staging directory", &error);
-            thrown(error.to_string())
-        })?;
+            .ok_or_else(|| "The output file name is not valid Unicode".to_owned())?;
+        let parent =
+            file_commit::open_output_parent(parent_path).map_err(|error| error.to_string())?;
+        let directory = PrivateDirectory::create(&parent).map_err(|error| error.to_string())?;
         let pending = match create_pending(&directory, name) {
             Ok(pending) => pending,
             Err(error) => {
-                note(path, "creating the stage", &error.message);
                 let cleanup = abandon(Retained::Directory(directory));
-                return Err(failure(error.message, cleanup));
+                return Err(failure(error, cleanup));
             }
         };
         let pending = match pending.write_owned(bytes) {
             Ok(pending) => pending,
             Err((error, stage, _)) => {
-                note(path, "writing the stage", &error);
                 let cleanup = abandon(Retained::Pending(stage));
                 return Err(failure(error.to_string(), cleanup));
             }
@@ -200,11 +187,6 @@ impl StagedOutput {
         let written = match pending.quarantine() {
             Ok(written) => written,
             Err((error, pending)) => {
-                note(
-                    path,
-                    "moving the written stage into its private directory",
-                    &error,
-                );
                 let (stage, _) = pending.into_parts();
                 let cleanup = abandon(Retained::Pending(stage));
                 return Err(failure(error.to_string(), cleanup));
@@ -218,7 +200,6 @@ impl StagedOutput {
                     | io::ErrorKind::InvalidInput
             );
             if !tolerated {
-                note(path, "flushing the stage", &error);
                 let (stage, _) = written.into_parts();
                 let cleanup = abandon(Retained::Owned(stage));
                 return Err(failure(error.to_string(), cleanup));
@@ -231,7 +212,6 @@ impl StagedOutput {
                 settled: false,
             }),
             Err((error, written)) => {
-                note(path, "preparing the publication", &error);
                 let (stage, _) = written.into_parts();
                 let cleanup = abandon(Retained::Owned(stage));
                 Err(failure(error.to_string(), cleanup))
@@ -239,22 +219,35 @@ impl StagedOutput {
         }
     }
 
-    pub(crate) fn take(&mut self) -> Result<OwnedWrittenCommit, IpcError> {
+    /// `prepare`, mapping any error to [`IpcError`].
+    pub fn prepare_ipc(
+        path: &Path,
+        bytes: Vec<u8>,
+        mode: PublicationMode,
+    ) -> Result<Self, IpcError> {
+        Self::prepare(path, bytes, mode).map_err(thrown)
+    }
+
+    pub fn take(&mut self) -> Result<OwnedWrittenCommit, String> {
         self.commit
             .take()
-            .ok_or_else(|| thrown("The staged output was already published"))
+            .ok_or_else(|| "The staged output was already published".to_owned())
+    }
+
+    pub fn take_ipc(&mut self) -> Result<OwnedWrittenCommit, IpcError> {
+        self.take().map_err(thrown)
     }
 
     /// Returns a commit that was taken but never handed to a publication.
-    pub(crate) fn restore(&mut self, commit: OwnedWrittenCommit) {
+    pub fn restore(&mut self, commit: OwnedWrittenCommit) {
         self.commit = Some(commit);
     }
 
     /// Runs the namespace operation itself, for a gate that has no staged
     /// publication service. Call only inside the caller's admission; no
     /// `SavedPublication` results, so it is for outputs that are never reopened.
-    pub(crate) fn publish_in_gate(&mut self) -> Result<(), IpcError> {
-        let commit = self.take()?;
+    pub fn publish_in_gate(&mut self) -> Result<(), IpcError> {
+        let commit = self.take_ipc()?;
         match commit.publish() {
             Ok(_) => Ok(()),
             Err(failed) => {
@@ -280,26 +273,23 @@ impl StagedOutput {
     /// which is removed with the original error reported next to any cleanup
     /// error. A committed one removes the private directory; if that fails the
     /// directory stays in the ledger and the published result still stands.
-    pub(crate) fn conclude(
+    pub fn conclude(
         mut self,
         result: Result<(SavedPublication, CommittedWriteSnapshot), StagedWriteError>,
-    ) -> Result<(SavedPublication, NativeSavedInput), IpcError> {
+    ) -> Result<Published, String> {
         match result {
             Ok((publication, snapshot)) => {
-                let input = NativeSavedInput::from_written_snapshot(publication.clone(), snapshot)
-                    .map_err(thrown)?;
+                let input = NativeSavedInput::from_written_snapshot(publication.clone(), snapshot)?;
                 // the output is published; a directory left behind is retried later
                 self.discard().ok();
                 Ok((publication, input))
             }
             Err(StagedWriteError::Admission { error, stage }) => {
-                eprintln!("[staged] the publication was not admitted: {error}");
                 self.commit = Some(*stage);
                 let cleanup = self.discard();
                 Err(failure(error, cleanup))
             }
             Err(StagedWriteError::Io { error, stage }) => {
-                eprintln!("[staged] publishing the staged output failed: {error}");
                 self.commit = Some(*stage);
                 let cleanup = self.discard();
                 Err(failure(error.to_string(), cleanup))
@@ -321,11 +311,19 @@ impl StagedOutput {
             }) => {
                 // the staged bytes may be the only copy: neither removed nor parked for removal
                 self.settled = true;
-                Err(thrown(format!(
+                Err(format!(
                     "{error}; the unsaved output was kept in a staging folder beside the destination"
-                )))
+                ))
             }
         }
+    }
+
+    /// `conclude`, mapping any error to [`IpcError`].
+    pub fn conclude_ipc(
+        self,
+        result: Result<(SavedPublication, CommittedWriteSnapshot), StagedWriteError>,
+    ) -> Result<Published, IpcError> {
+        self.conclude(result).map_err(thrown)
     }
 }
 

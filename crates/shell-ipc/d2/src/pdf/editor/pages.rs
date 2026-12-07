@@ -85,7 +85,7 @@ impl Editor {
         let parent = self.contents.window_of(view);
         let result = show_open_dialog_with_memory(
             &mut self.memory.lock().unwrap_or_else(|e| e.into_inner()),
-            &mut Files(&*self.dialogs),
+            &mut Files::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             None,
@@ -196,12 +196,8 @@ fn write_generated(
 }
 
 pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:extract-pages",
-        move |cx, mut args, reply| {
+    shell_ipc_common::ipc_routes!(ed.clone(), {
+        later "pdf:extract-pages" => |e, cx, mut args, reply| {
             let request = args.take(0);
             let pages = field(&request, "pages").clone();
             let path = e.granted(cx.sender.view, field(&request, "path"));
@@ -210,20 +206,9 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             };
             let engine = e.engine.clone();
             let suggested = field(&request, "suggestedName").clone();
-            e.generate(
-                path,
-                suggested,
-                "pages.pdf",
-                move |b| engine.extract_pages(&b, &pages),
-                reply,
-            );
+            e.generate(path, suggested, "pages.pdf", move |b| engine.extract_pages(&b, &pages), reply);
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:insert-pdf",
-        move |cx, mut args, reply| {
+        later "pdf:insert-pdf" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -254,13 +239,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    // the copied pages stay here, so a paste in any PDF view reads no path from the renderer
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:copy-pages",
-        move |cx, mut args, reply| {
+        later "pdf:copy-pages" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let source = field(&request, "source").clone();
@@ -286,9 +265,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                     if pdf_looks_encrypted(&bytes) {
                         return Ok(None);
                     }
-                    engine
-                        .copied_pages_of(&bytes, &source, &pages, &cancel)
-                        .map(Some)
+                    engine.copied_pages_of(&bytes, &source, &pages, &cancel).map(Some)
                 },
                 move |result| {
                     reply.reply(Ok(match result {
@@ -303,12 +280,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:paste-pages",
-        move |cx, mut args, reply| {
+        later "pdf:paste-pages" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -335,22 +307,15 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:copied-page-count", move |cx, _| {
-        let count = if e.registered(cx.sender.view) {
-            e.st.borrow().held.as_ref().map_or(0.0, |(_, n)| *n)
-        } else {
-            0.0
-        };
-        Ok(count.into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:insert-blank-page",
-        move |cx, mut args, reply| {
+        invoke "pdf:copied-page-count" => |e, cx, _| {
+            let count = if e.registered(cx.sender.view) {
+                e.st.borrow().held.as_ref().map_or(0.0, |(_, n)| *n)
+            } else {
+                0.0
+            };
+            Ok(count.into_ipc())
+        },
+        later "pdf:insert-blank-page" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -361,22 +326,12 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             e.rewrite(
                 view,
                 path,
-                move |b| {
-                    engine
-                        .insert_blank_page(&b, after)
-                        .map(|b| (b, ()))
-                        .map_err(Err)
-                },
+                move |b| engine.insert_blank_page(&b, after).map(|b| (b, ())).map_err(Err),
                 |()| obj([("ok", true.into_ipc())]),
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:split-pdf",
-        move |cx, mut args, reply| {
+        later "pdf:split-pdf" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -419,7 +374,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 move |result| {
                     reply.reply(Ok(match result {
                         Ok(count) => {
-                            // many files: no tabs, reveal them so success is never silent
                             os.show_item_in_folder(std::path::Path::new(&first));
                             obj([
                                 ("ok", true.into_ipc()),
@@ -432,12 +386,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:merge-pdf",
-        move |cx, mut args, reply| {
+        later "pdf:merge-pdf" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -480,12 +429,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:merge-pages",
-        move |cx, mut args, reply| {
+        later "pdf:merge-pages" => |e, cx, mut args, reply| {
             let request = args.take(0);
             let Some(path) = e.granted(cx.sender.view, field(&request, "path")) else {
                 return reply.reply(Ok(failed(NOT_GRANTED)));
@@ -507,12 +451,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:replace-pages",
-        move |cx, mut args, reply| {
+        later "pdf:replace-pages" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let pages = field(&request, "pages").clone();
@@ -554,12 +493,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:set-page-size",
-        move |cx, mut args, reply| {
+        later "pdf:set-page-size" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -573,22 +507,12 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             e.rewrite(
                 view,
                 path,
-                move |b| {
-                    engine
-                        .set_page_size(&b, width, height)
-                        .map(|b| (b, ()))
-                        .map_err(Err)
-                },
+                move |b| engine.set_page_size(&b, width, height).map(|b| (b, ())).map_err(Err),
                 |()| obj([("ok", true.into_ipc())]),
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:split-pages",
-        move |cx, mut args, reply| {
+        later "pdf:split-pages" => |e, cx, mut args, reply| {
             let request = args.take(0);
             let Some(path) = e.granted(cx.sender.view, field(&request, "path")) else {
                 return reply.reply(Ok(failed(NOT_GRANTED)));
@@ -608,12 +532,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:crop-pages",
-        move |cx, mut args, reply| {
+        later "pdf:crop-pages" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let pages = field(&request, "pages").clone();
@@ -627,23 +546,12 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             e.rewrite(
                 view,
                 path,
-                move |b| {
-                    engine
-                        .crop_pages(&b, &pages, &rect)
-                        .map(|b| (b, ()))
-                        .map_err(Err)
-                },
+                move |b| engine.crop_pages(&b, &pages, &rect).map(|b| (b, ())).map_err(Err),
                 |()| obj([("ok", true.into_ipc())]),
                 reply,
             );
         },
-    ));
-
-    // shrink a copy picked through the save dialog; the open document is untouched
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:reduce-file-size",
-        move |cx, args, reply| {
+        later "pdf:reduce-file-size" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Ok(refused(NOT_GRANTED)));
@@ -677,7 +585,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                     move || -> Result<_, String> {
                         let source = read_file(&path)?;
                         let shrunk = engine.shrink(&source, &cancel)?;
-                        // a run that does not come out smaller writes nothing
                         if shrunk.bytes.len() < source.len() {
                             if cancel.is_cancelled() {
                                 return Err("PDF save cancelled".into());
@@ -694,10 +601,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                             ("targetPath", target.into_ipc()),
                             ("bytesBefore", before.into_ipc()),
                             ("bytesAfter", (shrunk.bytes.len() as f64).into_ipc()),
-                            (
-                                "streamsRecompressed",
-                                shrunk.streams_recompressed.into_ipc(),
-                            ),
+                            ("streamsRecompressed", shrunk.streams_recompressed.into_ipc()),
                             ("imagesDownsampled", shrunk.images_downsampled.into_ipc()),
                         ]),
                         Err(m) => refused(m),
@@ -705,7 +609,5 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    all
+    })
 }

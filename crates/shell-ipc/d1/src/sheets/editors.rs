@@ -3,25 +3,51 @@
 //! `sendSheetsMenuAction`, `writeSheetsCopiesNow`, …) as [`DocumentEditors`],
 //! and the end of a view.
 
+use std::cell::{Cell, RefCell, RefMut};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use jscompat::JsonValue;
 use jscompat::node_path::host::{basename, dirname, join};
+use main_core::packages::electron_utils::recovery_contract::{
+    RecoveryEditorContract, RecoveryOpenDone, RecoveryOpenFileRequest, RecoveryOpenUntitledRequest,
+};
 use main_core::packages::electron_utils::recovery_store::{
-    RecoveryIdentity, RecoveryUntitledIdentity,
+    RecoveryDeleteReason, RecoveryIdentity, RecoveryPinnedRead, RecoveryUntitledIdentity,
 };
 use main_core::sheets::close_guard::{CloseGuardDecision, close_guard_decision};
 use main_core::sheets::session_rename::session_after_rename;
-use main_core::sheets::temp_files::cleanup_expired_pasted_files;
-use shell_contract::editors::{DocumentEditors, SaveMode, Then};
-use shell_contract::{IpcError, IpcValue, ViewId, WindowId};
+use main_core::sheets::temp_files::{cleanup_expired_pasted_files, cleanup_import_temp_directory};
+use main_core::shell::renderer_disposal::Failure;
+use shell_contract::editors::{
+    DocumentEditors, PreparedSavedDocument, SaveMode, SavedActorRegistration,
+    SavedDocumentLoadOutcome, Then,
+};
+use shell_contract::hosts::OwnedEffectsHost;
+use shell_contract::ipc::{
+    CallContext, NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition,
+    NativeClosureOutcome, NativeClosureReceipt, NativeClosureReservation,
+    NativeExistingDocumentBinding, NativeInvocationSelection, NativeInvocationTarget,
+    NativeRequestOwner, NativeSavedDocument, NativeSavedTarget, RecoveryOpenTarget, Responder,
+};
+use shell_contract::runtime::{CancelToken, RendererGeneration};
+use shell_contract::{IpcError, IpcValue, Surface, ViewId, WindowId};
 
-use super::core::{CloseWaiter, Core};
-use super::core::{PendingBlank, QueueOutcome, QueuedWorkbook, TabState, UnsavedNew};
+use super::core::{
+    AppState, CloseWaiter, Core, GeneratedTransition, HeadlessReport, HeadlessWork,
+    OwnedSaveWaiter, PendingBlank, QueueOutcome, QueuedWorkbook, RecoveryOpenWaiter, SavedLoad,
+    SavedSelection, TabState, UnsavedNew,
+};
 use super::dialogs::message_box;
 use super::open::cleanup_session;
 use super::session::SessionInfo;
-use crate::value::{string, thrown};
+use crate::owned_rename::{
+    EditorRenameKind, RenameAuthority, RenameScope, delegate_editor_renames,
+};
+use crate::owned_save::{OwnedSave, SaveAuthority};
+use crate::value::{field, string, thrown};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegistrationPhase {
@@ -33,10 +59,10 @@ enum RegistrationPhase {
 pub struct PreparedTabRegistration {
     core: Core,
     view: ViewId,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
     tab: Option<TabState>,
-    previous_active: std::rc::Rc<std::cell::Cell<Option<ViewId>>>,
+    previous_active: Rc<Cell<Option<ViewId>>>,
     committed: bool,
     receipt: RegisteredTab,
 }
@@ -45,68 +71,55 @@ pub struct PreparedTabRegistration {
 pub struct RegisteredTab {
     core: Core,
     view: ViewId,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    previous_active: std::rc::Rc<std::cell::Cell<Option<ViewId>>>,
-    retired: std::rc::Rc<std::cell::Cell<bool>>,
-    closed: std::rc::Rc<std::cell::Cell<bool>>,
-    superseded: std::rc::Rc<std::cell::Cell<bool>>,
-    phase: std::rc::Rc<std::cell::Cell<RegistrationPhase>>,
+    created: RendererGeneration,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
+    previous_active: Rc<Cell<Option<ViewId>>>,
+    retired: Rc<Cell<bool>>,
+    closed: Rc<Cell<bool>>,
+    superseded: Rc<Cell<bool>>,
+    phase: Rc<Cell<RegistrationPhase>>,
 }
 
 struct PreparedSavedWorkbook {
     registration: Option<PreparedTabRegistration>,
-    slot: std::rc::Rc<std::cell::RefCell<Option<super::core::SavedLoad>>>,
-    load: Option<super::core::SavedLoad>,
-    receipt: std::rc::Rc<SavedWorkbookReceipt>,
+    slot: Rc<RefCell<Option<SavedLoad>>>,
+    load: Option<SavedLoad>,
+    receipt: Rc<SavedWorkbookReceipt>,
 }
 
 struct SavedWorkbookReceipt {
-    actor: std::cell::RefCell<RegisteredTab>,
-    committed: std::cell::Cell<bool>,
-    cancelled: std::cell::Cell<bool>,
+    actor: RefCell<RegisteredTab>,
+    committed: Cell<bool>,
+    cancelled: Cell<bool>,
 }
 
-impl shell_contract::editors::SavedActorRegistration for SavedWorkbookReceipt {
-    fn retire_closed(&self, receipt: shell_contract::ipc::NativeClosureReceipt, then: Then<()>) {
+impl SavedActorRegistration for SavedWorkbookReceipt {
+    fn retire_closed(&self, receipt: NativeClosureReceipt, then: Then<()>) {
         if !self.committed.get() {
             return then(Err(thrown("The workbook registration was not committed")));
         }
-        let actor = self.actor.borrow().clone();
-        then(actor.retire_adopted(&receipt).map_err(thrown));
+        SavedActorRegistration::retire_closed(&self.actor.borrow().clone(), receipt, then);
     }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        then: Then<()>,
-    ) {
+    fn retire_superseded(&self, proof: NativeBrowserSuperseded, then: Then<()>) {
         if !self.committed.get() {
             return then(Err(thrown("The workbook registration was not committed")));
         }
-        let actor = self.actor.borrow().clone();
-        then(actor.retire_superseded(&proof).map_err(thrown));
+        SavedActorRegistration::retire_superseded(&self.actor.borrow().clone(), proof, then);
     }
     fn rollback(&self, then: Then<()>) {
         if !self.committed.get() {
             self.cancelled.set(true);
             return then(Ok(()));
         }
-        let actor = self.actor.borrow().clone();
-        then(actor.discard().map_err(thrown).and_then(|discarded| {
-            if discarded {
-                Ok(())
-            } else {
-                Err(thrown("The workbook registration cannot be rolled back"))
-            }
-        }));
+        SavedActorRegistration::rollback(&self.actor.borrow().clone(), then);
     }
 }
 
-impl shell_contract::editors::PreparedSavedDocument for PreparedSavedWorkbook {
+impl PreparedSavedDocument for PreparedSavedWorkbook {
     fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         next: &mut dyn FnMut() -> Result<(), IpcError>,
     ) -> Result<(), IpcError> {
         if self.receipt.cancelled.get() {
@@ -144,7 +157,7 @@ impl shell_contract::editors::PreparedSavedDocument for PreparedSavedWorkbook {
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> std::rc::Rc<dyn shell_contract::editors::SavedActorRegistration> {
+    fn finish(self: Box<Self>) -> Rc<dyn SavedActorRegistration> {
         if self.receipt.committed.get() {
             self.receipt.actor.borrow().core.start_pasted_temp_cleanup();
         }
@@ -154,15 +167,15 @@ impl shell_contract::editors::PreparedSavedDocument for PreparedSavedWorkbook {
 
 pub struct PreparedSavedWorkbookBarrier {
     original: RegisteredTab,
-    slot: std::rc::Rc<std::cell::RefCell<Option<super::core::SavedLoad>>>,
-    document: shell_contract::runtime::RendererGeneration,
-    load: Option<super::core::SavedLoad>,
+    slot: Rc<RefCell<Option<SavedLoad>>>,
+    document: RendererGeneration,
+    load: Option<SavedLoad>,
 }
 
 impl PreparedSavedWorkbookBarrier {
     pub fn with_validated(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         next: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         let load = self
@@ -181,17 +194,7 @@ impl PreparedSavedWorkbookBarrier {
             let tab = state
                 .tab(original.view)
                 .ok_or("The saved workbook tab was closed")?;
-            if original.closed.get()
-                || original.superseded.get()
-                || original.retired.get()
-                || tab.browser_closing
-                || !std::rc::Rc::ptr_eq(&tab.registration_retired, &original.retired)
-                || !tab.document.same_generation(&self.document)
-                || !tab
-                    .browser_owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.same_owner(&original.owner))
-            {
+            if !original.is_tab_live(tab) || !tab.document.same_generation(&self.document) {
                 return Err("The saved workbook registration changed".into());
             }
         }
@@ -209,13 +212,13 @@ impl PreparedSavedWorkbookBarrier {
 }
 
 pub struct ValidatedTabRegistration<'a> {
-    state: std::cell::RefMut<'a, super::core::AppState>,
+    state: RefMut<'a, AppState>,
     tab: &'a mut Option<TabState>,
-    previous_active: &'a std::cell::Cell<Option<ViewId>>,
+    previous_active: &'a Cell<Option<ViewId>>,
     committed: &'a mut bool,
     view: ViewId,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    phase: &'a std::cell::Cell<RegistrationPhase>,
+    owner: NativeBrowserOwner,
+    phase: &'a Cell<RegistrationPhase>,
 }
 
 impl ValidatedTabRegistration<'_> {
@@ -241,7 +244,7 @@ impl PreparedTabRegistration {
 
     pub fn validate_in_transition<'a>(
         &'a mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
     ) -> Result<ValidatedTabRegistration<'a>, String> {
         if !transition.matches(&self.reservation) || !transition.matches_owner(&self.owner) {
             return Err("The Sheets registration has another browser owner".into());
@@ -271,7 +274,7 @@ impl PreparedTabRegistration {
 
     pub fn commit_admitted(
         &mut self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
     ) -> Result<(), String> {
         self.validate_in_transition(transition)?.commit();
         Ok(())
@@ -296,26 +299,26 @@ impl Drop for PreparedTabRegistration {
 
 pub struct PreparedTabTransfer {
     original: RegisteredTab,
-    document: shell_contract::runtime::RendererGeneration,
-    successor_closed: std::rc::Rc<std::cell::Cell<bool>>,
-    successor_superseded: std::rc::Rc<std::cell::Cell<bool>>,
+    document: RendererGeneration,
+    successor_closed: Rc<Cell<bool>>,
+    successor_superseded: Rc<Cell<bool>>,
 }
 
 pub struct PreparedTabClose<'a> {
     original: &'a RegisteredTab,
-    document: shell_contract::runtime::RendererGeneration,
+    document: RendererGeneration,
 }
 
 pub struct ValidatedTabClose<'a, 'b, 'c> {
     prepared: PreparedTabClose<'a>,
     index: usize,
-    _transition: &'b shell_contract::ipc::NativeBrowserTransition<'c>,
+    _transition: &'b NativeBrowserTransition<'c>,
 }
 
 impl<'a> PreparedTabClose<'a> {
     pub fn validate_in_transition<'b, 'c>(
         self,
-        transition: &'b shell_contract::ipc::NativeBrowserTransition<'c>,
+        transition: &'b NativeBrowserTransition<'c>,
     ) -> Result<ValidatedTabClose<'a, 'b, 'c>, String> {
         let original = self.original;
         original.validate_close_transition(transition)?;
@@ -347,16 +350,16 @@ impl ValidatedTabClose<'_, '_, '_> {
 
 pub struct ValidatedTabTransfer<'b, 'c> {
     prepared: PreparedTabTransfer,
-    successor: &'b shell_contract::ipc::NativeBrowserOwner,
+    successor: &'b NativeBrowserOwner,
     index: usize,
-    _transition: &'b shell_contract::ipc::NativeBrowserTransition<'c>,
+    _transition: &'b NativeBrowserTransition<'c>,
 }
 
 impl PreparedTabTransfer {
     pub fn validate_in_transition<'b, 'c>(
         self,
-        transition: &'b shell_contract::ipc::NativeBrowserTransition<'c>,
-        successor: &'b shell_contract::ipc::NativeBrowserOwner,
+        transition: &'b NativeBrowserTransition<'c>,
+        successor: &'b NativeBrowserOwner,
     ) -> Result<ValidatedTabTransfer<'b, 'c>, String> {
         let original = &self.original;
         if !transition.matches(&original.reservation)
@@ -378,20 +381,12 @@ impl PreparedTabTransfer {
             .services
             .views
             .renderer_generation(original.view);
-        if original.retired.get()
-            || original.superseded.get()
-            || original.closed.get()
-            || tab.browser_closing
-            || !std::rc::Rc::ptr_eq(&tab.registration_retired, &original.retired)
+        if !original.is_tab_live(tab)
             || !tab.document.same_generation(&self.document)
             || !original.created.is_active()
             || !current
                 .as_ref()
                 .is_some_and(|generation| generation.same_generation(&original.created))
-            || !tab
-                .browser_owner
-                .as_ref()
-                .is_some_and(|owner| owner.same_owner(&original.owner))
         {
             return Err("The Sheets tab registration changed before transfer".into());
         }
@@ -413,30 +408,54 @@ impl ValidatedTabTransfer<'_, '_> {
             successor_superseded,
             ..
         } = self.prepared;
-        let mut state = original.core.state.borrow_mut();
-        state.tabs[self.index].1.browser_owner = Some(self.successor.clone());
-        drop(state);
+        original.core.state.borrow_mut().tabs[self.index]
+            .1
+            .browser_owner = Some(self.successor.clone());
         RegisteredTab {
-            core: original.core.clone(),
-            view: original.view,
-            created: original.created.clone(),
-            reservation: original.reservation.clone(),
             owner: self.successor.clone(),
-            previous_active: original.previous_active.clone(),
-            retired: original.retired.clone(),
             closed: successor_closed,
             superseded: successor_superseded,
-            phase: original.phase.clone(),
+            ..original
         }
     }
 }
 
 impl RegisteredTab {
+    fn matches_tab(&self, view: ViewId, tab: &TabState) -> bool {
+        view == self.view
+            && Rc::ptr_eq(&tab.registration_retired, &self.retired)
+            && tab
+                .browser_owner
+                .as_ref()
+                .is_some_and(|owner| owner.same_owner(&self.owner))
+    }
+
+    fn is_tab_live(&self, tab: &TabState) -> bool {
+        !self.retired.get()
+            && !self.superseded.get()
+            && !self.closed.get()
+            && !tab.browser_closing
+            && self.matches_tab(self.view, tab)
+    }
+
+    fn require_live_document(
+        &self,
+        closed_msg: &str,
+        changed_msg: &str,
+    ) -> Result<RendererGeneration, String> {
+        let state = self.core.state.borrow();
+        let tab = state.tab(self.view).ok_or(closed_msg)?;
+        if !self.is_tab_live(tab) {
+            return Err(changed_msg.into());
+        }
+        Ok(tab.document.clone())
+    }
+
     pub fn prepare_saved_barrier(
         &self,
-        target: shell_contract::ipc::NativeSavedTarget,
+        target: NativeSavedTarget,
     ) -> Result<PreparedSavedWorkbookBarrier, String> {
-        if target.surface() != shell_contract::Surface::Sheets
+        if target.surface() != Surface::Sheets
             || target.view() != self.view
             || !target.created().same_generation(&self.created)
             || !target.reservation().same_reservation(&self.reservation)
@@ -449,99 +468,56 @@ impl RegisteredTab {
         let tab = state
             .tab(self.view)
             .ok_or("The saved workbook tab was closed")?;
-        if self.closed.get()
-            || self.superseded.get()
-            || self.retired.get()
-            || tab.browser_closing
-            || !std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
-            || !tab
-                .browser_owner
-                .as_ref()
-                .is_some_and(|owner| owner.same_owner(&self.owner))
-            || tab.saved_load.borrow().is_some()
-        {
+        if !self.is_tab_live(tab) || tab.saved_load.borrow().is_some() {
             return Err("The saved workbook registration changed".into());
         }
         Ok(PreparedSavedWorkbookBarrier {
             original: self.clone(),
             slot: tab.saved_load.clone(),
             document: tab.document.clone(),
-            load: Some(super::core::SavedLoad::new(target, self.core.env.uuid())),
+            load: Some(SavedLoad::new(target, self.core.env.uuid())),
         })
     }
 
     pub fn prepare_transfer(&self) -> Result<PreparedTabTransfer, String> {
-        let state = self.core.state.borrow();
-        let tab = state.tab(self.view).ok_or("The Sheets tab was closed")?;
-        if self.retired.get()
-            || self.superseded.get()
-            || self.closed.get()
-            || tab.browser_closing
-            || !std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
-            || !tab
-                .browser_owner
-                .as_ref()
-                .is_some_and(|owner| owner.same_owner(&self.owner))
-        {
-            return Err("The Sheets tab registration changed before preparation".into());
-        }
+        let document = self.require_live_document(
+            "The Sheets tab was closed",
+            "The Sheets tab registration changed before preparation",
+        )?;
         Ok(PreparedTabTransfer {
             original: self.clone(),
-            document: tab.document.clone(),
-            successor_closed: std::rc::Rc::new(std::cell::Cell::new(false)),
-            successor_superseded: std::rc::Rc::new(std::cell::Cell::new(false)),
+            document,
+            successor_closed: Rc::new(Cell::new(false)),
+            successor_superseded: Rc::new(Cell::new(false)),
         })
     }
 
     pub fn prepare_close(&self) -> Result<PreparedTabClose<'_>, String> {
-        let state = self.core.state.borrow();
-        let tab = state.tab(self.view).ok_or("The Sheets tab was closed")?;
-        if self.retired.get()
-            || self.superseded.get()
-            || self.closed.get()
-            || tab.browser_closing
-            || !std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
-            || !tab
-                .browser_owner
-                .as_ref()
-                .is_some_and(|owner| owner.same_owner(&self.owner))
-        {
-            return Err("The Sheets registration changed before close preparation".into());
-        }
+        let document = self.require_live_document(
+            "The Sheets tab was closed",
+            "The Sheets registration changed before close preparation",
+        )?;
         Ok(PreparedTabClose {
             original: self,
-            document: tab.document.clone(),
+            document,
         })
     }
 
     pub fn validate_close_transition(
         &self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
     ) -> Result<(), String> {
         if !transition.matches(&self.reservation) || !transition.matches_owner(&self.owner) {
             return Err("The Sheets close belongs to another browser owner".into());
         }
-        let state = self.core.state.borrow();
-        let tab = state.tab(self.view).ok_or("The Sheets tab was closed")?;
-        if self.retired.get()
-            || self.superseded.get()
-            || self.closed.get()
-            || tab.browser_closing
-            || !std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
-            || !tab
-                .browser_owner
-                .as_ref()
-                .is_some_and(|owner| owner.same_owner(&self.owner))
-        {
-            return Err("The Sheets registration changed before close".into());
-        }
+        self.require_live_document(
+            "The Sheets tab was closed",
+            "The Sheets registration changed before close",
+        )?;
         Ok(())
     }
 
-    pub fn retire_superseded(
-        &self,
-        proof: &shell_contract::ipc::NativeBrowserSuperseded,
-    ) -> Result<(), String> {
+    pub fn retire_superseded(&self, proof: &NativeBrowserSuperseded) -> Result<(), String> {
         if self.phase.get() != RegistrationPhase::Committed {
             return Err("The Sheets registration was not committed".into());
         }
@@ -552,7 +528,7 @@ impl RegisteredTab {
         let tab = state
             .tab(self.view)
             .ok_or("The successor Sheets registration is unavailable")?;
-        if !std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
+        if !Rc::ptr_eq(&tab.registration_retired, &self.retired)
             || !tab
                 .browser_owner
                 .as_ref()
@@ -564,10 +540,7 @@ impl RegisteredTab {
         Ok(())
     }
 
-    pub fn retire_closed(
-        &self,
-        receipt: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
+    pub fn retire_closed(&self, receipt: &NativeClosureReceipt) -> Result<(), String> {
         if self.phase.get() != RegistrationPhase::Committed {
             return Err("The Sheets registration was not committed".into());
         }
@@ -578,20 +551,14 @@ impl RegisteredTab {
         Ok(())
     }
 
-    pub fn retire_adopted(
-        &self,
-        receipt: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if receipt.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
+    pub fn retire_adopted(&self, receipt: &NativeClosureReceipt) -> Result<(), String> {
+        if receipt.outcome() != NativeClosureOutcome::Closed {
             return Err("An adopted Sheets registration requires a closed browser".into());
         }
         self.retire_exact(receipt)
     }
 
-    fn retire_exact(
-        &self,
-        receipt: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
+    fn retire_exact(&self, receipt: &NativeClosureReceipt) -> Result<(), String> {
         if self.phase.get() != RegistrationPhase::Committed {
             return Err("The Sheets registration was not committed".into());
         }
@@ -601,31 +568,12 @@ impl RegisteredTab {
         if self.retired.get() {
             return Ok(());
         }
-        let (
-            mut tab,
-            recovery,
-            reported,
-            openings,
-            saves,
-            closes,
-            paths,
-            writes,
-            save_as,
-            close,
-            headless,
-        ) = {
+        let (mut tab, recovery, reported, drained, headless) = {
             let mut state = self.core.state.borrow_mut();
             let index = state
                 .tabs
                 .iter()
-                .position(|(view, tab)| {
-                    *view == self.view
-                        && std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
-                        && tab
-                            .browser_owner
-                            .as_ref()
-                            .is_some_and(|owner| owner.same_owner(&self.owner))
-                })
+                .position(|(view, tab)| self.matches_tab(*view, tab))
                 .ok_or("The Sheets registration was replaced before closure")?;
             let (_, tab) = state.tabs.remove(index);
             self.retired.set(true);
@@ -640,80 +588,17 @@ impl RegisteredTab {
             let recovery = state.tab_recovery.remove(&self.view);
             let reported = state.pending_edit_counts.remove(&self.view).unwrap_or(0.0);
             state.tracked_edit_senders.remove(&self.view);
-            if state
-                .pending_new_blank
-                .as_ref()
-                .and_then(|entry| entry.target.as_ref())
-                .is_some_and(|(view, generation)| {
-                    *view == self.view && generation.same_generation(&self.created)
-                })
-            {
-                if let Some(entry) = state.pending_new_blank.take() {
-                    entry.identity.set(QueueOutcome::Retired);
-                }
-                state.blank_revision = std::rc::Rc::new(());
-            }
+            clear_pending_blank_if(&mut state, |view, generation| {
+                view == self.view && generation.same_generation(&self.created)
+            });
             if let Some(entry) = state.remove_queued_workbook(self.view) {
                 entry.identity.set(QueueOutcome::Retired);
             }
             state.mcp_writable.remove(&self.view);
-            let opening_ids: Vec<_> = state
-                .recovery_open_waiters
-                .iter()
-                .filter_map(|(id, waiter)| (waiter.view == self.view).then_some(id.clone()))
-                .collect();
-            let openings: Vec<_> = opening_ids
-                .into_iter()
-                .filter_map(|id| state.recovery_open_waiters.remove(&id))
-                .collect();
-            let save_ids: Vec<_> = state
-                .owned_saves
-                .iter()
-                .filter_map(|(id, waiter)| {
-                    (waiter.scope.destination.view == self.view).then_some(id.clone())
-                })
-                .collect();
-            let saves: Vec<_> = save_ids
-                .into_iter()
-                .filter_map(|id| state.owned_saves.remove(&id))
-                .collect();
-            let close_ids: Vec<_> = state
-                .owned_closes
-                .iter()
-                .filter_map(|(id, waiter)| {
-                    (waiter.scope.destination.view == self.view).then_some(*id)
-                })
-                .collect();
-            let closes: Vec<_> = close_ids
-                .into_iter()
-                .filter_map(|id| state.owned_closes.remove(&id))
-                .collect();
-            let path_ids: Vec<_> = state
-                .path_save_waiters
-                .iter()
-                .filter_map(|(id, (view, _))| (*view == self.view).then_some(*id))
-                .collect();
-            let paths: Vec<_> = path_ids
-                .into_iter()
-                .filter_map(|id| state.path_save_waiters.remove(&id))
-                .collect();
-            let write_ids: Vec<_> = state
-                .write_now_waiters
-                .iter()
-                .filter_map(|(id, (view, _))| (*view == self.view).then_some(id.clone()))
-                .collect();
-            let writes: Vec<_> = write_ids
-                .into_iter()
-                .filter_map(|id| state.write_now_waiters.remove(&id))
-                .collect();
-            let save_as = state.save_as_waiters.remove(&self.view);
-            let close = state.close_waiters.remove(&self.view);
             state.headless_targets.remove(&self.view);
             let headless = state.headless_waiters.remove(&self.view);
-            (
-                tab, recovery, reported, openings, saves, closes, paths, writes, save_as, close,
-                headless,
-            )
+            let drained = drain_view_waiters(&mut state, self.view, true, true);
+            (tab, recovery, reported, drained, headless)
         };
         drop(headless);
         tab.document.revoke();
@@ -739,49 +624,16 @@ impl RegisteredTab {
             }
             for (key, identity) in &recovery.written {
                 if !recovery.keep.contains(key) {
-                    let _ = self.core.env.with_store(|store| store.delete_copy(identity,
-                        main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason::ClosedClean));
+                    let _ = self.core.env.with_store(|store| {
+                        store.delete_copy(identity, RecoveryDeleteReason::ClosedClean)
+                    });
                 }
             }
         }
         tab.save_transfers.dispose();
-        let sessions = std::mem::take(&mut tab.sessions);
-        let env = self.core.env.clone();
-        self.core.env.spawn(move || {
-            for (id, session) in sessions {
-                cleanup_session(&env, &id, &session, session.import_temp_dir.as_deref());
-            }
-        });
-        for waiter in openings {
-            drop(waiter.subscriptions);
-            (waiter.done)(Err(main_core::shell::renderer_disposal::Failure(
-                "The workbook view was closed".into(),
-            )));
-        }
-        for waiter in saves {
-            waiter.scope.pending.cancel();
-            drop(waiter.subscriptions);
-            (waiter.then)(Err(thrown("The target workbook was closed")));
-        }
-        for waiter in closes {
-            waiter.scope.pending.cancel();
-            drop(waiter.subscriptions);
-            (waiter.then)(Err(thrown("The target workbook was closed")));
-        }
-        for (_, then) in paths {
-            then(Err(thrown("the target workbook is no longer open")));
-        }
-        for (_, finish) in writes {
-            finish(Err(main_core::shell::renderer_disposal::Failure(
-                "The workbook view was closed".into(),
-            )));
-        }
-        if let Some(waiter) = save_as {
-            (waiter.resume)(false);
-        }
-        if let Some(waiter) = close {
-            (waiter.resume)(false);
-        }
+        self.core
+            .spawn_cleanup_sessions(std::mem::take(&mut tab.sessions));
+        fail_drained_waiters(drained);
         Ok(())
     }
 
@@ -790,13 +642,10 @@ impl RegisteredTab {
             self.phase.set(RegistrationPhase::Cancelled);
             return Ok(true);
         }
-        if self.phase.get() == RegistrationPhase::Cancelled {
-            return Ok(true);
-        }
-        if self.superseded.get() {
-            return Ok(true);
-        }
-        if self.retired.get() {
+        if self.phase.get() == RegistrationPhase::Cancelled
+            || self.superseded.get()
+            || self.retired.get()
+        {
             return Ok(true);
         }
         if !self.closed.get()
@@ -811,14 +660,11 @@ impl RegisteredTab {
             return Ok(false);
         }
         let mut state = self.core.state.borrow_mut();
-        let Some(index) = state.tabs.iter().position(|(view, tab)| {
-            *view == self.view
-                && std::rc::Rc::ptr_eq(&tab.registration_retired, &self.retired)
-                && tab
-                    .browser_owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.same_owner(&self.owner))
-        }) else {
+        let Some(index) = state
+            .tabs
+            .iter()
+            .position(|(view, tab)| self.matches_tab(*view, tab))
+        else {
             return Ok(self.closed.get());
         };
         let tab = &state.tabs[index].1;
@@ -843,16 +689,12 @@ impl RegisteredTab {
     }
 }
 
-impl shell_contract::editors::SavedActorRegistration for RegisteredTab {
-    fn retire_closed(&self, receipt: shell_contract::ipc::NativeClosureReceipt, then: Then<()>) {
+impl SavedActorRegistration for RegisteredTab {
+    fn retire_closed(&self, receipt: NativeClosureReceipt, then: Then<()>) {
         then(self.retire_adopted(&receipt).map_err(thrown));
     }
 
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        then: Then<()>,
-    ) {
+    fn retire_superseded(&self, proof: NativeBrowserSuperseded, then: Then<()>) {
         then(RegisteredTab::retire_superseded(self, &proof).map_err(thrown));
     }
 
@@ -867,6 +709,119 @@ impl shell_contract::editors::SavedActorRegistration for RegisteredTab {
     }
 }
 
+struct DrainedViewWaiters {
+    openings: Vec<RecoveryOpenWaiter>,
+    saves: Vec<OwnedSaveWaiter>,
+    closes: Vec<super::core::OwnedCloseWaiter>,
+    paths: Vec<(ViewId, Then<()>)>,
+    #[allow(clippy::type_complexity)]
+    writes: Vec<(ViewId, Box<dyn FnOnce(Result<(), Failure>)>)>,
+    save_as: Option<CloseWaiter>,
+    close: Option<CloseWaiter>,
+}
+
+fn clear_pending_blank_if(
+    state: &mut AppState,
+    matches: impl FnOnce(ViewId, &RendererGeneration) -> bool,
+) {
+    if state
+        .pending_new_blank
+        .as_ref()
+        .and_then(|entry| entry.target.as_ref())
+        .is_some_and(|(view, generation)| matches(*view, generation))
+    {
+        if let Some(entry) = state.pending_new_blank.take() {
+            entry.identity.set(QueueOutcome::Retired);
+        }
+        state.blank_revision = Rc::new(());
+    }
+}
+
+fn drain_view_waiters(
+    state: &mut AppState,
+    view: ViewId,
+    include_owned: bool,
+    force_close_waiter: bool,
+) -> DrainedViewWaiters {
+    DrainedViewWaiters {
+        openings: if include_owned {
+            state
+                .recovery_open_waiters
+                .extract_if(|_, waiter| waiter.view == view)
+                .map(|(_, waiter)| waiter)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        saves: if include_owned {
+            state
+                .owned_saves
+                .extract_if(|_, waiter| waiter.scope.destination.view == view)
+                .map(|(_, waiter)| waiter)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        closes: if include_owned {
+            state
+                .owned_closes
+                .extract_if(|_, waiter| waiter.scope.destination.view == view)
+                .map(|(_, waiter)| waiter)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        paths: state
+            .path_save_waiters
+            .extract_if(|_, (owner, _)| *owner == view)
+            .map(|(_, entry)| entry)
+            .collect(),
+        writes: state
+            .write_now_waiters
+            .extract_if(|_, (owner, _)| *owner == view)
+            .map(|(_, entry)| entry)
+            .collect(),
+        save_as: state.save_as_waiters.remove(&view),
+        close: if force_close_waiter {
+            state.close_waiters.remove(&view)
+        } else if state.tracked_edit_senders.remove(&view) {
+            state.pending_edit_counts.remove(&view);
+            state.close_waiters.remove(&view)
+        } else {
+            None
+        },
+    }
+}
+
+fn fail_drained_waiters(drained: DrainedViewWaiters) {
+    for waiter in drained.openings {
+        drop(waiter.subscriptions);
+        (waiter.done)(Err(Failure("The workbook view was closed".into())));
+    }
+    for waiter in drained.saves {
+        waiter.scope.pending.cancel();
+        drop(waiter.subscriptions);
+        (waiter.then)(Err(thrown("The target workbook was closed")));
+    }
+    for waiter in drained.closes {
+        waiter.scope.pending.cancel();
+        drop(waiter.subscriptions);
+        (waiter.then)(Err(thrown("The target workbook was closed")));
+    }
+    for (_, then) in drained.paths {
+        then(Err(thrown("the target workbook is no longer open")));
+    }
+    for (_, finish) in drained.writes {
+        finish(Err(Failure("The workbook view was closed".into())));
+    }
+    if let Some(waiter) = drained.save_as {
+        (waiter.resume)(false);
+    }
+    if let Some(waiter) = drained.close {
+        (waiter.resume)(false);
+    }
+}
+
 /// how long a close waits for the renderer's save to finish
 const CLOSE_SAVE_TIMEOUT_MS: u64 = 120_000;
 /// how long an OS shutdown waits for one tab's renderer to write its copy
@@ -878,6 +833,15 @@ fn shutting_down(core: &Core) -> bool {
 }
 
 impl Core {
+    fn spawn_cleanup_sessions(&self, sessions: Vec<(String, SessionInfo)>) {
+        let env = self.env.clone();
+        self.env.spawn(move || {
+            for (id, session) in sessions {
+                cleanup_session(&env, &id, &session, session.import_temp_dir.as_deref());
+            }
+        });
+    }
+
     pub(super) fn cancel_saved_open(&self, view: ViewId, id: &str, message: &str) {
         let (selection, complete, subscriptions, cleanup) = {
             let mut state = self.state.borrow_mut();
@@ -905,11 +869,8 @@ impl Core {
             )
         };
         drop(subscriptions);
-        if let Some((id, session)) = cleanup {
-            let env = self.env.clone();
-            self.env.spawn(move || {
-                cleanup_session(&env, &id, &session, session.import_temp_dir.as_deref())
-            });
+        if let Some(pair) = cleanup {
+            self.spawn_cleanup_sessions(vec![pair]);
         }
         if let Some(selection) = selection {
             selection.reply.reply(Err(thrown(message)));
@@ -928,7 +889,7 @@ impl Core {
             tab.saved_load
                 .borrow()
                 .as_ref()
-                .is_some_and(super::core::SavedLoad::awaits_selection)
+                .is_some_and(SavedLoad::awaits_selection)
         })
     }
 
@@ -942,9 +903,9 @@ impl Core {
     /// here the caller becomes the tab's renderer and the document stays.
     pub(super) fn claim_saved_selection(
         &self,
-        cx: &shell_contract::ipc::CallContext,
-        reply: shell_contract::ipc::Responder,
-    ) -> Option<shell_contract::ipc::Responder> {
+        cx: &CallContext,
+        reply: Responder,
+    ) -> Option<Responder> {
         let view = cx.sender.view;
         // A saved workbook that failed is all its view was made for, and that view is being
         // taken down: its page's selection gets the failure, never the file picker of an
@@ -959,9 +920,7 @@ impl Core {
             reply.reply(Err(thrown(failure)));
             return None;
         }
-        let Some(context) = cx.native.clone() else {
-            return Some(reply);
-        };
+        let context = cx.native.clone()?;
         {
             let mut state = self.state.borrow_mut();
             let Some(tab) = state.tab_mut(view) else {
@@ -972,9 +931,9 @@ impl Core {
             let Some(saved) = saved.as_mut().filter(|saved| saved.awaits_selection()) else {
                 return Some(reply);
             };
-            let owner = shell_contract::ipc::NativeRequestOwner { view, context };
+            let owner = NativeRequestOwner { view, context };
             tab.native_owner = Some(owner.clone());
-            saved.selection = Some(super::core::SavedSelection {
+            saved.selection = Some(SavedSelection {
                 owner,
                 cancel: cx.cancel.clone(),
                 reply,
@@ -999,10 +958,9 @@ impl Core {
             if saved.started || saved.failure.is_some() {
                 return;
             }
-            let Some(document) = saved.document.clone() else {
-                return;
-            };
-            let Some(selection) = saved.selection.as_ref() else {
+            let (Some(document), Some(selection)) =
+                (saved.document.clone(), saved.selection.as_ref())
+            else {
                 return;
             };
             let begun = (
@@ -1060,18 +1018,18 @@ impl Core {
 
     pub(super) fn saved_open_result(
         &self,
-        cx: &shell_contract::ipc::CallContext,
+        cx: &CallContext,
         input: &IpcValue,
     ) -> Result<IpcValue, IpcError> {
-        let id = match crate::value::field(input, "id") {
+        let id = match field(input, "id") {
             IpcValue::String(id) if !id.is_empty() => id,
             _ => return Err(thrown("The saved workbook acknowledgement has no identity")),
         };
-        let ok = match crate::value::field(input, "ok") {
+        let ok = match field(input, "ok") {
             IpcValue::Bool(ok) => *ok,
             _ => return Err(thrown("The saved workbook acknowledgement has no result")),
         };
-        let error = match crate::value::field(input, "error") {
+        let error = match field(input, "error") {
             IpcValue::Undefined if ok => None,
             IpcValue::String(message) if !ok => Some(if message.is_empty() {
                 "The workbook renderer failed to load".into()
@@ -1081,20 +1039,20 @@ impl Core {
             IpcValue::Undefined if !ok => Some("The workbook renderer failed to load".into()),
             _ => return Err(thrown("The saved workbook acknowledgement is invalid")),
         };
-        let actual = shell_contract::ipc::NativeRequestOwner {
+        let actual = NativeRequestOwner {
             view: cx.sender.view,
             context: cx
                 .native
                 .clone()
                 .ok_or_else(|| thrown("The saved workbook sender has no native authority"))?,
         };
-        let slot = {
-            let state = self.state.borrow();
-            let tab = state
-                .tab(cx.sender.view)
-                .ok_or_else(|| thrown("The saved workbook tab was closed"))?;
-            tab.saved_load.clone()
-        };
+        let slot = self
+            .state
+            .borrow()
+            .tab(cx.sender.view)
+            .ok_or_else(|| thrown("The saved workbook tab was closed"))?
+            .saved_load
+            .clone();
         let document = {
             let saved = slot.borrow();
             let saved = saved
@@ -1114,7 +1072,7 @@ impl Core {
             .env
             .services
             .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
+            .get::<OwnedEffectsHost>()
             .ok_or_else(|| thrown("The saved workbook effects are unavailable"))?;
         let target = document.target();
         let additional: Vec<_> = target.additional().iter().collect();
@@ -1135,7 +1093,7 @@ impl Core {
                         .tab_mut(cx.sender.view)
                         .ok_or("The saved workbook tab was closed")?;
                     if tab.browser_closing
-                        || !std::rc::Rc::ptr_eq(&tab.saved_load, &slot)
+                        || !Rc::ptr_eq(&tab.saved_load, &slot)
                         || !tab
                             .browser_owner
                             .as_ref()
@@ -1165,16 +1123,8 @@ impl Core {
                 },
             )
             .map_err(thrown)?;
-        if let Some((session_id, session)) = cleanup {
-            let env = self.env.clone();
-            self.env.spawn(move || {
-                cleanup_session(
-                    &env,
-                    &session_id,
-                    &session,
-                    session.import_temp_dir.as_deref(),
-                )
-            });
+        if let Some(pair) = cleanup {
+            self.spawn_cleanup_sessions(vec![pair]);
         }
         let mut finished = finished
             .ok_or_else(|| thrown("The saved workbook acknowledgement was not admitted"))?;
@@ -1182,32 +1132,26 @@ impl Core {
         if let Some(complete) = finished.completion.take() {
             complete(match error {
                 Some(error) => Err(thrown(error)),
-                None if finished.recovery_applied => {
-                    Ok(shell_contract::editors::SavedDocumentLoadOutcome::RecoveryApplied)
-                }
-                None => Ok(shell_contract::editors::SavedDocumentLoadOutcome::Applied),
+                None if finished.recovery_applied => Ok(SavedDocumentLoadOutcome::RecoveryApplied),
+                None => Ok(SavedDocumentLoadOutcome::Applied),
             });
         }
         Ok(IpcValue::Bool(true))
     }
 
     fn finish_recovery_open(&self, id: &str, result: Result<(), String>) {
-        let waiter = self.state.borrow_mut().recovery_open_waiters.remove(id);
-        if let Some(waiter) = waiter {
+        if let Some(waiter) = self.state.borrow_mut().recovery_open_waiters.remove(id) {
             drop(waiter.subscriptions);
-            (waiter.done)(result.map_err(main_core::shell::renderer_disposal::Failure));
+            (waiter.done)(result.map_err(Failure));
         }
     }
 
-    pub fn capture_owned_call(
-        &self,
-        cx: &shell_contract::ipc::CallContext,
-    ) -> Result<(crate::owned_save::OwnedSave, u64), IpcError> {
+    pub fn capture_owned_call(&self, cx: &CallContext) -> Result<(OwnedSave, u64), IpcError> {
         let context = cx
             .native
             .clone()
             .ok_or_else(|| thrown("Native save authority is unavailable"))?;
-        let origin = shell_contract::ipc::NativeRequestOwner {
+        let origin = NativeRequestOwner {
             view: cx.sender.view,
             context,
         };
@@ -1219,7 +1163,7 @@ impl Core {
             .env
             .services
             .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
+            .get::<OwnedEffectsHost>()
             .cloned()
             .ok_or_else(|| thrown("Native owned save effects are unavailable"))?;
         let destination = effects
@@ -1234,17 +1178,11 @@ impl Core {
                     .map(|revision| (tab.document.clone(), revision))
             })
             .ok_or_else(|| thrown("The workbook metadata is unavailable"))?;
-        let scope = crate::owned_save::OwnedSave::new(
-            origin,
-            destination,
-            cx.cancel.clone(),
-            document,
-            effects,
-        )?;
+        let scope = OwnedSave::new(origin, destination, cx.cancel.clone(), document, effects)?;
         Ok((scope, revision))
     }
 
-    pub fn bind_save_renderer(&self, cx: &shell_contract::ipc::CallContext) {
+    pub fn bind_save_renderer(&self, cx: &CallContext) {
         let view = cx.sender.view;
         self.cancel_owned_saves(view, "The destination workbook was replaced");
         let old = {
@@ -1255,11 +1193,8 @@ impl Core {
             tab.native_owner = cx
                 .native
                 .clone()
-                .map(|context| shell_contract::ipc::NativeRequestOwner { view, context });
-            std::mem::replace(
-                &mut tab.document,
-                shell_contract::runtime::RendererGeneration::new(),
-            )
+                .map(|context| NativeRequestOwner { view, context });
+            std::mem::replace(&mut tab.document, RendererGeneration::new())
         };
         old.revoke();
     }
@@ -1288,7 +1223,7 @@ impl Core {
 
     pub(super) fn complete_owned_save(
         &self,
-        waiter: super::core::OwnedSaveWaiter,
+        waiter: OwnedSaveWaiter,
         result: Result<bool, IpcError>,
     ) {
         waiter.scope.pending.cancel();
@@ -1306,26 +1241,26 @@ impl Core {
 
     pub fn owned_save_for(
         &self,
-        cx: &shell_contract::ipc::CallContext,
+        cx: &CallContext,
         token: &str,
         input: &IpcValue,
-    ) -> Result<crate::owned_save::OwnedSave, IpcError> {
+    ) -> Result<OwnedSave, IpcError> {
         let mut state = self.state.borrow_mut();
         let waiter = state
             .owned_saves
             .get_mut(token)
             .ok_or_else(|| thrown("The owned workbook save request is no longer pending"))?;
         waiter.scope.validate_sender(cx)?;
-        if matches!(crate::value::field(input, "quiet"), IpcValue::Bool(true)) {
+        if matches!(field(input, "quiet"), IpcValue::Bool(true)) {
             return Err(thrown("An owned workbook save is not an automatic save"));
         }
         if waiter.in_flight || waiter.writes >= 2 {
             return Err(thrown("The workbook save phase was already submitted"));
         }
-        if crate::value::field(input, "sessionId") != &string(waiter.session_id.clone()) {
+        if field(input, "sessionId") != &string(waiter.session_id.clone()) {
             return Err(thrown("The workbook save belongs to a replaced session"));
         }
-        let target = crate::value::field(input, "targetPath");
+        let target = field(input, "targetPath");
         if waiter.writes == 0 {
             match (&waiter.target, target) {
                 (Some(expected), IpcValue::String(actual)) if expected == actual => {}
@@ -1336,8 +1271,7 @@ impl Core {
                     ));
                 }
             }
-        } else if !matches!(target, IpcValue::Undefined)
-            || crate::value::field(input, "mode") != &string("save")
+        } else if !matches!(target, IpcValue::Undefined) || field(input, "mode") != &string("save")
         {
             return Err(thrown(
                 "The workbook save continuation is not an in-place phase",
@@ -1356,9 +1290,7 @@ impl Core {
         waiter.in_flight = false;
         waiter.failure = result.as_ref().err().cloned();
         if let Ok(value) = result {
-            if let IpcValue::String(session) =
-                crate::value::field(crate::value::field(value, "file"), "sessionId")
-            {
+            if let IpcValue::String(session) = field(field(value, "file"), "sessionId") {
                 waiter.session_id = session.clone();
                 waiter.writes += 1;
             }
@@ -1367,7 +1299,7 @@ impl Core {
                 ("ods", "odsSaveAsPath"),
                 ("pdf", "pdfSaveAsPath"),
             ] {
-                if let IpcValue::String(path) = crate::value::field(value, key) {
+                if let IpcValue::String(path) = field(value, key) {
                     waiter.export_target = Some((kind.to_owned(), path.clone()));
                 }
             }
@@ -1376,17 +1308,11 @@ impl Core {
 
     pub fn owned_export_for(
         &self,
-        cx: &shell_contract::ipc::CallContext,
+        cx: &CallContext,
         token: &str,
         kind: &str,
         path: &str,
-    ) -> Result<
-        (
-            crate::owned_save::OwnedSave,
-            super::core::GeneratedTransition,
-        ),
-        IpcError,
-    > {
+    ) -> Result<(OwnedSave, GeneratedTransition), IpcError> {
         let mut guard = self.state.borrow_mut();
         let state = &mut *guard;
         let waiter = state
@@ -1407,7 +1333,7 @@ impl Core {
             ));
         }
         let mut scope = waiter.scope.clone();
-        if matches!(scope.authority, crate::owned_save::SaveAuthority::Native(_)) {
+        if matches!(scope.authority, SaveAuthority::Native(_)) {
             let destination = state
                 .native_export_destinations
                 .remove(&(scope.destination.view, path.to_owned()))
@@ -1427,30 +1353,27 @@ impl Core {
         view: ViewId,
         mode: SaveMode,
         target: Option<String>,
-        authority: crate::owned_save::SaveAuthority,
-        cancel: shell_contract::runtime::CancelToken,
-        native_pending: Option<shell_contract::runtime::CancelToken>,
-        parent: Option<crate::owned_save::OwnedSave>,
+        authority: SaveAuthority,
+        cancel: CancelToken,
+        native_pending: Option<CancelToken>,
+        parent: Option<OwnedSave>,
         then: Then<bool>,
     ) {
-        let captured = {
-            let state = self.state.borrow();
-            state.tab(view).and_then(|tab| {
-                tab.native_owner.clone().and_then(|owner| {
-                    tab.sessions
-                        .iter()
-                        .find(|(_, session)| {
-                            tab.current_path.as_deref().is_some_and(|path| {
-                                session.path == path
-                                    || session.restore_target.as_deref() == Some(path)
-                                    || session.csv_source_path.as_deref() == Some(path)
-                                    || session.ods_source_path.as_deref() == Some(path)
-                            })
+        let captured = self.state.borrow().tab(view).and_then(|tab| {
+            tab.native_owner.clone().and_then(|owner| {
+                tab.sessions
+                    .iter()
+                    .find(|(_, session)| {
+                        tab.current_path.as_deref().is_some_and(|path| {
+                            session.path == path
+                                || session.restore_target.as_deref() == Some(path)
+                                || session.csv_source_path.as_deref() == Some(path)
+                                || session.ods_source_path.as_deref() == Some(path)
                         })
-                        .map(|(id, _)| (owner, tab.document.clone(), id.clone()))
-                })
+                    })
+                    .map(|(id, _)| (owner, tab.document.clone(), id.clone()))
             })
-        };
+        });
         let Some((destination, document, session_id)) = captured else {
             return then(Err(thrown("The workbook has no captured native renderer")));
         };
@@ -1469,7 +1392,7 @@ impl Core {
                     Ok(origin) => origin.clone(),
                     Err(error) => return then(Err(error)),
                 };
-                crate::owned_save::OwnedSave::new(
+                OwnedSave::new(
                     origin,
                     parent.destination.clone(),
                     parent.pending.clone(),
@@ -1478,17 +1401,12 @@ impl Core {
                 )
             }
             None => {
-                let Some(effects) = self
-                    .env
-                    .services
-                    .hosts
-                    .get::<shell_contract::hosts::OwnedEffectsHost>()
-                    .cloned()
+                let Some(effects) = self.env.services.hosts.get::<OwnedEffectsHost>().cloned()
                 else {
                     return then(Err(thrown("Native owned save effects are unavailable")));
                 };
                 match authority {
-                    crate::owned_save::SaveAuthority::Renderer(origin) => {
+                    SaveAuthority::Renderer(origin) => {
                         let destination = match destination
                             .context
                             .renderer()
@@ -1498,15 +1416,9 @@ impl Core {
                             Ok(owner) => owner,
                             Err(error) => return then(Err(thrown(error))),
                         };
-                        crate::owned_save::OwnedSave::new(
-                            origin,
-                            destination,
-                            cancel,
-                            document,
-                            effects,
-                        )
+                        OwnedSave::new(origin, destination, cancel, document, effects)
                     }
-                    crate::owned_save::SaveAuthority::Native(binding) => {
+                    SaveAuthority::Native(binding) => {
                         if binding.owner().view != view
                             || !binding
                                 .owner()
@@ -1522,9 +1434,7 @@ impl Core {
                                 "The native workbook request has no pending lifetime",
                             )));
                         };
-                        crate::owned_save::OwnedSave::new_native(
-                            binding, cancel, pending, document, effects,
-                        )
+                        OwnedSave::new_native(binding, cancel, pending, document, effects)
                     }
                 }
             }
@@ -1538,49 +1448,49 @@ impl Core {
         let loss_env = self.env.clone();
         let loss_key = token.clone();
         let loss_pending = scope.pending.clone();
-        let transition = super::core::GeneratedTransition::new(move || {
+        let transition = GeneratedTransition::new(move || {
             loss_pending.cancel();
             let key = loss_key.clone();
             loss_env.post(move |core| {
                 core.finish_owned_save(&key, Err(thrown("The generated document was released")))
             });
         });
-        let mut subscriptions = Vec::new();
         let losses = [
             (scope.authority.loss_token(), true),
             (scope.destination.loss_token(), false),
             (Some(scope.cancel.clone()), false),
         ];
-        for (loss, is_origin) in losses
+        let subscriptions = losses
             .into_iter()
             .filter_map(|(loss, is_origin)| loss.map(|loss| (loss, is_origin)))
-        {
-            let env = self.env.clone();
-            let key = token.clone();
-            let pending = scope.pending.clone();
-            let transition = transition.clone();
-            let is_request_cancel = loss.same_token(&scope.cancel);
-            let original_cancel = scope.cancel.clone();
-            subscriptions.push(loss.on_cancel(move || {
-                if is_origin && transition.retired_origin() {
-                    return;
-                }
-                if is_request_cancel && transition.expected_dispatcher_cancel(&original_cancel) {
-                    return;
-                }
-                pending.cancel();
-                env.post(move |core| {
-                    core.finish_owned_save(
-                        &key,
-                        Err(thrown("The workbook save owner was released")),
-                    );
-                });
-            }));
-        }
+            .map(|(loss, is_origin)| {
+                let env = self.env.clone();
+                let key = token.clone();
+                let pending = scope.pending.clone();
+                let transition = transition.clone();
+                let is_request_cancel = loss.same_token(&scope.cancel);
+                let original_cancel = scope.cancel.clone();
+                loss.on_cancel(move || {
+                    if (is_origin && transition.retired_origin())
+                        || (is_request_cancel
+                            && transition.expected_dispatcher_cancel(&original_cancel))
+                    {
+                        return;
+                    }
+                    pending.cancel();
+                    env.post(move |core| {
+                        core.finish_owned_save(
+                            &key,
+                            Err(thrown("The workbook save owner was released")),
+                        );
+                    });
+                })
+            })
+            .collect();
         let require_write = mode == SaveMode::SaveAs || self.pending_edit_count(view) > 0.0;
         self.state.borrow_mut().owned_saves.insert(
             token.clone(),
-            super::core::OwnedSaveWaiter {
+            OwnedSaveWaiter {
                 scope: scope.clone(),
                 target: target.clone(),
                 then,
@@ -1728,62 +1638,41 @@ impl Core {
         self.await_save(view, then);
     }
 
-    /// Asks the renderer to run its journal save and resumes `then` with the
-    /// outcome, or `false` after two minutes
-    pub fn await_save(&self, view: ViewId, then: Then<bool>) {
-        let token = {
-            let mut state = self.state.borrow_mut();
-            state.next_token += 1;
-            let token = state.next_token;
-            state.close_waiters.insert(
-                view,
-                CloseWaiter {
-                    token,
-                    resume: Box::new(move |ok| then(Ok(ok))),
-                },
-            );
-            token
+    fn take_waiter_if_token(&self, save_as: bool, view: ViewId, token: u64) -> Option<CloseWaiter> {
+        let mut state = self.state.borrow_mut();
+        let map = if save_as {
+            &mut state.save_as_waiters
+        } else {
+            &mut state.close_waiters
         };
-        let env = self.env.clone();
-        self.env.shell.after(
-            CLOSE_SAVE_TIMEOUT_MS,
-            Box::new(move || {
-                env.post(move |core| {
-                    let expired = {
-                        let mut state = core.state.borrow_mut();
-                        match state.close_waiters.get(&view) {
-                            Some(waiter) if waiter.token == token => {
-                                state.close_waiters.remove(&view)
-                            }
-                            _ => None,
-                        }
-                    };
-                    if let Some(waiter) = expired {
-                        (waiter.resume)(false);
-                    }
-                })
-            }),
-        );
-        self.send(view, "workbook:close-save-request", Vec::new());
+        match map.get(&view) {
+            Some(waiter) if waiter.token == token => map.remove(&view),
+            _ => None,
+        }
     }
 
-    /// A Save As the shell asked for: the renderer is told with `menu:action`
-    /// (`sendSheetsMenuAction('save-as')`) and runs its Save As, whose own
-    /// `workbook:save` of mode `save-as` resumes `then` ([`Core::save_as_finished`]).
-    /// A newer request replaces an older one (the older is not saved), and
-    /// two minutes without a request from the renderer end it as not saved.
-    pub fn await_save_as(&self, view: ViewId, then: Then<bool>) {
+    fn start_close_or_save_as_waiter(
+        &self,
+        save_as: bool,
+        view: ViewId,
+        then: Then<bool>,
+        channel: &'static str,
+        args: Vec<IpcValue>,
+    ) {
         let (token, older) = {
             let mut state = self.state.borrow_mut();
             state.next_token += 1;
             let token = state.next_token;
-            let older = state.save_as_waiters.insert(
-                view,
-                CloseWaiter {
-                    token,
-                    resume: Box::new(move |ok| then(Ok(ok))),
-                },
-            );
+            let waiter = CloseWaiter {
+                token,
+                resume: Box::new(move |ok| then(Ok(ok))),
+            };
+            let older = if save_as {
+                state.save_as_waiters.insert(view, waiter)
+            } else {
+                state.close_waiters.insert(view, waiter);
+                None
+            };
             (token, older)
         };
         if let Some(older) = older {
@@ -1792,25 +1681,42 @@ impl Core {
         let env = self.env.clone();
         self.env.shell.after(
             CLOSE_SAVE_TIMEOUT_MS,
-            Box::new(move || env.post(move |core| core.save_as_expired(view, token))),
+            Box::new(move || {
+                env.post(move |core| {
+                    if let Some(waiter) = core.take_waiter_if_token(save_as, view, token) {
+                        (waiter.resume)(false);
+                    }
+                })
+            }),
         );
-        self.send(view, "menu:action", vec![string("save-as")]);
+        self.send(view, channel, args);
     }
 
-    /// The two minutes of Save As `token` are over; a Save As already
-    /// answered (or replaced, or ended with its view) has no timer left to
-    /// act, so only the waiter this timer was set for is dropped.
-    fn save_as_expired(&self, view: ViewId, token: u64) {
-        let expired = {
-            let mut state = self.state.borrow_mut();
-            match state.save_as_waiters.get(&view) {
-                Some(waiter) if waiter.token == token => state.save_as_waiters.remove(&view),
-                _ => None,
-            }
-        };
-        if let Some(waiter) = expired {
-            (waiter.resume)(false);
-        }
+    /// Asks the renderer to run its journal save and resumes `then` with the
+    /// outcome, or `false` after two minutes
+    pub fn await_save(&self, view: ViewId, then: Then<bool>) {
+        self.start_close_or_save_as_waiter(
+            false,
+            view,
+            then,
+            "workbook:close-save-request",
+            Vec::new(),
+        );
+    }
+
+    /// A Save As the shell asked for: the renderer is told with `menu:action`
+    /// (`sendSheetsMenuAction('save-as')`) and runs its Save As, whose own
+    /// `workbook:save` of mode `save-as` resumes `then` ([`Core::save_as_finished`]).
+    /// A newer request replaces an older one (the older is not saved), and
+    /// two minutes without a request from the renderer end it as not saved.
+    pub fn await_save_as(&self, view: ViewId, then: Then<bool>) {
+        self.start_close_or_save_as_waiter(
+            true,
+            view,
+            then,
+            "menu:action",
+            vec![string("save-as")],
+        );
     }
 
     /// The Save As the view waits for now, as a `workbook:save` of mode
@@ -1830,24 +1736,14 @@ impl Core {
     /// request, its view) is not answered again, and a newer one is left
     /// waiting for its own save.
     pub fn save_as_finished(&self, view: ViewId, token: u64, saved: bool) {
-        let waiter = {
-            let mut state = self.state.borrow_mut();
-            match state.save_as_waiters.get(&view) {
-                Some(waiter) if waiter.token == token => state.save_as_waiters.remove(&view),
-                _ => None,
-            }
-        };
-        if let Some(waiter) = waiter {
+        if let Some(waiter) = self.take_waiter_if_token(true, view, token) {
             (waiter.resume)(saved);
         }
     }
 
     /// `writeSheetsCopiesNow`: every live tab's renderer writes its copy now;
     /// `done` runs once all answered or timed out
-    pub fn write_copies_now(
-        &self,
-        done: Box<dyn FnOnce(Result<(), main_core::shell::renderer_disposal::Failure>)>,
-    ) {
+    pub fn write_copies_now(&self, done: Box<dyn FnOnce(Result<(), Failure>)>) {
         let mut unavailable = false;
         let views: Vec<ViewId> = self
             .tab_views()
@@ -1864,21 +1760,18 @@ impl Core {
                 ready
             })
             .collect();
-        let initial_failure = unavailable.then(|| {
-            main_core::shell::renderer_disposal::Failure("A workbook view is unavailable".into())
-        });
+        let initial_failure = unavailable.then(|| Failure("A workbook view is unavailable".into()));
         if views.is_empty() {
             return done(initial_failure.map_or(Ok(()), Err));
         }
-        let remaining = std::rc::Rc::new(std::cell::Cell::new(views.len()));
-        let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let failure = std::rc::Rc::new(std::cell::RefCell::new(initial_failure));
+        let remaining = Rc::new(Cell::new(views.len()));
+        let done = Rc::new(RefCell::new(Some(done)));
+        let failure = Rc::new(RefCell::new(initial_failure));
         for view in views {
             let nonce = self.env.uuid();
             let settle = {
-                let (remaining, done) = (remaining.clone(), done.clone());
-                let failure = failure.clone();
-                move |result: Result<(), main_core::shell::renderer_disposal::Failure>| {
+                let (remaining, done, failure) = (remaining.clone(), done.clone(), failure.clone());
+                move |result: Result<(), Failure>| {
                     if let Err(error) = result {
                         let mut first = failure.borrow_mut();
                         if first.is_none() {
@@ -1895,14 +1788,10 @@ impl Core {
                     }
                 }
             };
-            let once = std::rc::Rc::new(std::cell::RefCell::new(Some(settle)));
-            let on_answer = {
-                let once = once.clone();
-                move |result| {
-                    let callback = once.borrow_mut().take();
-                    if let Some(settle) = callback {
-                        settle(result);
-                    }
+            let once = Rc::new(RefCell::new(Some(settle)));
+            let on_answer = move |result| {
+                if let Some(settle) = once.borrow_mut().take() {
+                    settle(result);
                 }
             };
             self.state
@@ -1914,9 +1803,10 @@ impl Core {
                 RECOVERY_WRITE_NOW_TIMEOUT_MS,
                 Box::new(move || {
                     env.post(move |core| {
-                        let waiter = core.state.borrow_mut().write_now_waiters.remove(&key);
-                        if let Some((_, answer)) = waiter {
-                            answer(Err(main_core::shell::renderer_disposal::Failure(
+                        if let Some((_, answer)) =
+                            core.state.borrow_mut().write_now_waiters.remove(&key)
+                        {
+                            answer(Err(Failure(
                                 "Timed out writing the workbook recovery copy".into(),
                             )));
                         }
@@ -1943,7 +1833,7 @@ impl Core {
         view: ViewId,
         old_path: &str,
         new_path: &str,
-        existing: Option<&std::collections::HashSet<String>>,
+        existing: Option<&HashSet<String>>,
     ) -> bool {
         // A user-chosen name always wins: the file no longer qualifies for auto-rename
         let stem = |p: &str| {
@@ -2023,7 +1913,7 @@ impl Core {
         view: ViewId,
         old_path: &str,
         new_path: &str,
-    ) -> std::collections::HashSet<String> {
+    ) -> HashSet<String> {
         let candidates: Vec<String> =
             self.state
                 .borrow()
@@ -2078,20 +1968,7 @@ impl Core {
         if let Some(document) = document {
             document.revoke();
         }
-        {
-            let mut state = self.state.borrow_mut();
-            if state
-                .pending_new_blank
-                .as_ref()
-                .and_then(|entry| entry.target.as_ref())
-                .is_some_and(|(target, _)| *target == view)
-            {
-                if let Some(entry) = state.pending_new_blank.take() {
-                    entry.identity.set(QueueOutcome::Retired);
-                }
-                state.blank_revision = std::rc::Rc::new(());
-            }
-        }
+        clear_pending_blank_if(&mut self.state.borrow_mut(), |target, _| target == view);
         // registerSheetsSession's 'destroyed'
         let has_tab = self.state.borrow().tab(view).is_some();
         if has_tab {
@@ -2102,28 +1979,23 @@ impl Core {
             self.settle_tab_recovery_on_close(view);
             let tab = {
                 let mut state = self.state.borrow_mut();
-                let at = state.tabs.iter().position(|(id, _)| *id == view);
-                at.map(|at| state.tabs.remove(at).1)
+                state
+                    .tabs
+                    .iter()
+                    .position(|(id, _)| *id == view)
+                    .map(|at| state.tabs.remove(at).1)
             };
             if let Some(mut tab) = tab {
                 // Free pending chunked-save uploads with the tab
                 tab.save_transfers.dispose();
-                let sessions = std::mem::take(&mut tab.sessions);
-                let env = self.env.clone();
-                self.env.spawn(move || {
-                    for (id, session) in sessions {
-                        cleanup_session(&env, &id, &session, session.import_temp_dir.as_deref());
-                    }
-                });
+                self.spawn_cleanup_sessions(std::mem::take(&mut tab.sessions));
             }
         } else {
-            self.state.borrow_mut().tab_recovery.remove(&view);
-            self.state
-                .borrow_mut()
-                .save_as_export_targets
-                .forget(f64::from(view.0));
+            let mut state = self.state.borrow_mut();
+            state.tab_recovery.remove(&view);
+            state.save_as_export_targets.forget(f64::from(view.0));
         }
-        {
+        let drained = {
             let mut state = self.state.borrow_mut();
             if state.active_view == Some(view) {
                 state.active_view = None;
@@ -2132,53 +2004,9 @@ impl Core {
                 entry.identity.set(QueueOutcome::Retired);
             }
             state.mcp_writable.remove(&view);
-        }
-        let path_saves = {
-            let mut state = self.state.borrow_mut();
-            let tokens: Vec<_> = state
-                .path_save_waiters
-                .iter()
-                .filter_map(|(token, (owner, _))| (*owner == view).then_some(*token))
-                .collect();
-            tokens
-                .into_iter()
-                .filter_map(|token| state.path_save_waiters.remove(&token))
-                .collect::<Vec<_>>()
+            drain_view_waiters(&mut state, view, false, false)
         };
-        for (_, then) in path_saves {
-            then(Err(thrown("the target workbook is no longer open")));
-        }
-        let recovery_waiters = {
-            let mut state = self.state.borrow_mut();
-            let nonces: Vec<_> = state
-                .write_now_waiters
-                .iter()
-                .filter_map(|(nonce, (owner, _))| (*owner == view).then_some(nonce.clone()))
-                .collect();
-            nonces
-                .into_iter()
-                .filter_map(|nonce| state.write_now_waiters.remove(&nonce))
-                .collect::<Vec<_>>()
-        };
-        for (_, finish) in recovery_waiters {
-            finish(Err(main_core::shell::renderer_disposal::Failure(
-                "The workbook view was closed".into(),
-            )));
-        }
-        // a Save As the shell asked for ends with its view
-        let save_as = self.state.borrow_mut().save_as_waiters.remove(&view);
-        if let Some(waiter) = save_as {
-            (waiter.resume)(false);
-        }
-        // the pending-edits tracker's 'destroyed'
-        let tracked = self.state.borrow_mut().tracked_edit_senders.remove(&view);
-        if tracked {
-            self.state.borrow_mut().pending_edit_counts.remove(&view);
-            let waiter = self.state.borrow_mut().close_waiters.remove(&view);
-            if let Some(waiter) = waiter {
-                (waiter.resume)(false);
-            }
-        }
+        fail_drained_waiters(drained);
     }
 
     /// The first tab of a process starts the sweep of old pasted images
@@ -2193,25 +2021,127 @@ impl Core {
 /// The sheets editors of every view, as other batches see them
 pub struct SheetsEditors {
     pub core: Core,
-    pub provided: std::rc::Weak<shell_contract::provided::Provided>,
+    pub provided: Weak<shell_contract::provided::Provided>,
 }
 
 fn unsupported(what: &str) -> IpcError {
     thrown(format!("The sheets editor has no {what}."))
 }
 
+impl SheetsEditors {
+    #[allow(clippy::too_many_arguments)]
+    fn rename_with_authority(
+        &self,
+        view: ViewId,
+        old_path: &Path,
+        new_path: &Path,
+        authority: RenameAuthority,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+    ) -> Result<(), IpcError> {
+        let destination = self.capture_document_owner(view, destination.clone())?;
+        let scope = RenameScope::new(
+            &self.core.env.services,
+            authority,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+        )?;
+        let old = old_path
+            .to_str()
+            .ok_or_else(|| thrown("The old workbook path is not UTF-8"))?;
+        let new = new_path
+            .to_str()
+            .ok_or_else(|| thrown("The new workbook path is not UTF-8"))?;
+        let existing = self.core.rename_existing_paths(view, old, new);
+        let changed =
+            scope.effect(|| Ok(self.core.rename_sessions(view, old, new, Some(&existing))))?;
+        if changed {
+            scope.emit("workbook:renamed", vec![string(basename(new, None))])?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_rename(
+        &self,
+        view: ViewId,
+        old_path: &Path,
+        new_path: &Path,
+        kind: EditorRenameKind<'_>,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        then: Then<()>,
+    ) {
+        if matches!(
+            kind,
+            EditorRenameKind::Owned(_) | EditorRenameKind::ManyOwned(_)
+        ) && destination.context.document_lease().is_none()
+        {
+            return then(Err(thrown("The rename has no captured workbook document")));
+        }
+        let authority = match kind.into_authority(false) {
+            Ok(authority) => authority,
+            Err(error) => return then(Err(error)),
+        };
+        then(self.rename_with_authority(
+            view,
+            old_path,
+            new_path,
+            authority,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+        ));
+    }
+
+    fn save_to_path_with(
+        &self,
+        view: ViewId,
+        path: PathBuf,
+        authority: SaveAuthority,
+        cancel: CancelToken,
+        pending: Option<CancelToken>,
+        then: Then<()>,
+    ) {
+        let Some(target) = path.to_str().filter(|_| path.is_absolute()) else {
+            return then(Err(thrown("save_sheet requires an absolute path")));
+        };
+        self.core.request_owned_save(
+            view,
+            SaveMode::SaveAs,
+            Some(target.to_owned()),
+            authority,
+            cancel,
+            pending,
+            None,
+            crate::owned_rename::require_saved("The workbook was not saved", then),
+        );
+    }
+}
+
 impl DocumentEditors for SheetsEditors {
-    fn saved_surface(&self) -> shell_contract::Surface {
-        shell_contract::Surface::Sheets
+    fn saved_surface(&self) -> Surface {
+        Surface::Sheets
     }
     fn owns(&self, view: ViewId) -> bool {
         self.core.state.borrow().tab(view).is_some()
     }
     fn prepare_saved_document(
         &self,
-        target: shell_contract::ipc::NativeSavedTarget,
-    ) -> Result<Box<dyn shell_contract::editors::PreparedSavedDocument>, IpcError> {
-        if target.surface() != shell_contract::Surface::Sheets {
+        target: NativeSavedTarget,
+    ) -> Result<Box<dyn PreparedSavedDocument>, IpcError> {
+        if target.surface() != Surface::Sheets {
             return Err(thrown("The saved target is not a workbook"));
         }
         let registration = SheetsViews(self.core.clone())
@@ -2228,22 +2158,22 @@ impl DocumentEditors for SheetsEditors {
             .ok_or_else(|| thrown("The workbook registration was consumed"))?
             .saved_load
             .clone();
-        let receipt = std::rc::Rc::new(SavedWorkbookReceipt {
-            actor: std::cell::RefCell::new(registration.prepare_receipt()),
-            committed: std::cell::Cell::new(false),
-            cancelled: std::cell::Cell::new(false),
+        let receipt = Rc::new(SavedWorkbookReceipt {
+            actor: RefCell::new(registration.prepare_receipt()),
+            committed: Cell::new(false),
+            cancelled: Cell::new(false),
         });
         Ok(Box::new(PreparedSavedWorkbook {
             registration: Some(registration),
             slot,
-            load: Some(super::core::SavedLoad::new(target, self.core.env.uuid())),
+            load: Some(SavedLoad::new(target, self.core.env.uuid())),
             receipt,
         }))
     }
     fn load_saved_document(
         &self,
-        document: shell_contract::ipc::NativeSavedDocument,
-        then: Then<shell_contract::editors::SavedDocumentLoadOutcome>,
+        document: NativeSavedDocument,
+        then: Then<SavedDocumentLoadOutcome>,
     ) {
         let view = document.target().view();
         let prepared = (|| -> Result<_, IpcError> {
@@ -2302,13 +2232,7 @@ impl DocumentEditors for SheetsEditors {
                 })
             })
             .collect();
-        let Some(effects) = self
-            .core
-            .env
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
+        let Some(effects) = self.core.env.services.hosts.get::<OwnedEffectsHost>() else {
             return then(Err(thrown("The saved workbook effects are unavailable")));
         };
         let extra: Vec<_> = target.additional().iter().collect();
@@ -2324,7 +2248,7 @@ impl DocumentEditors for SheetsEditors {
                 let state = self.core.state.borrow();
                 let tab = state.tab(view).ok_or("The workbook tab was closed")?;
                 if tab.browser_closing
-                    || !std::rc::Rc::ptr_eq(&tab.saved_load, &slot)
+                    || !Rc::ptr_eq(&tab.saved_load, &slot)
                     || !tab
                         .browser_owner
                         .as_ref()
@@ -2370,8 +2294,7 @@ impl DocumentEditors for SheetsEditors {
         // started, before this one existed; it is nudged as for an ordinary queued workbook. A
         // page that is still loading asks by itself once it is up.
         if self.core.awaits_saved_selection(view) {
-            self.core
-                .send(view, "menu:action", vec![IpcValue::String("open".into())]);
+            self.core.send(view, "menu:action", vec![string("open")]);
         }
         self.core.start_saved_open(view);
     }
@@ -2379,8 +2302,8 @@ impl DocumentEditors for SheetsEditors {
     fn capture_document_owner(
         &self,
         view: ViewId,
-        mut native: shell_contract::ipc::NativeRequestOwner,
-    ) -> Result<shell_contract::ipc::NativeRequestOwner, IpcError> {
+        mut native: NativeRequestOwner,
+    ) -> Result<NativeRequestOwner, IpcError> {
         let state = self.core.state.borrow();
         let tab = state
             .tab(view)
@@ -2438,15 +2361,15 @@ impl DocumentEditors for SheetsEditors {
         &self,
         view: ViewId,
         mode: SaveMode,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
+        owner: NativeRequestOwner,
+        cancel: CancelToken,
         then: Then<bool>,
     ) {
         self.core.request_owned_save(
             view,
             mode,
             None,
-            crate::owned_save::SaveAuthority::Renderer(owner),
+            SaveAuthority::Renderer(owner),
             cancel,
             None,
             None,
@@ -2458,24 +2381,26 @@ impl DocumentEditors for SheetsEditors {
         &self,
         view: ViewId,
         mode: SaveMode,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        binding: NativeExistingDocumentBinding,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Then<bool>,
     ) {
-        if !matches!(binding.operation().selection(), shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-            shell_contract::ipc::NativeEditorCommand::SaveDocument {
-                surface: shell_contract::Surface::Sheets, view: selected,
-                selection: shell_contract::ipc::NativeSaveSelection::Mode(selected_mode),
-            }) if *selected == view && *selected_mode == mode)
-        {
-            return then(Err(thrown("The native workbook save selection changed")));
+        if let Err(error) = OwnedSave::check_native_save_selection(
+            &binding,
+            Surface::Sheets,
+            view,
+            mode,
+            None,
+            "The native workbook save selection changed",
+        ) {
+            return then(Err(error));
         }
         self.core.request_owned_save(
             view,
             mode,
             None,
-            crate::owned_save::SaveAuthority::Native(binding),
+            SaveAuthority::Native(binding),
             cancel,
             Some(pending),
             None,
@@ -2487,30 +2412,17 @@ impl DocumentEditors for SheetsEditors {
         &self,
         view: ViewId,
         path: PathBuf,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
+        owner: NativeRequestOwner,
+        cancel: CancelToken,
         then: Then<()>,
     ) {
-        let Some(target) = path.to_str().filter(|_| path.is_absolute()) else {
-            return then(Err(thrown("save_sheet requires an absolute path")));
-        };
-        self.core.request_owned_save(
+        self.save_to_path_with(
             view,
-            SaveMode::SaveAs,
-            Some(target.to_owned()),
-            crate::owned_save::SaveAuthority::Renderer(owner),
+            path,
+            SaveAuthority::Renderer(owner),
             cancel,
             None,
-            None,
-            Box::new(move |result| {
-                then(result.and_then(|saved| {
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(thrown("The workbook was not saved"))
-                    }
-                }))
-            }),
+            then,
         );
     }
 
@@ -2518,39 +2430,31 @@ impl DocumentEditors for SheetsEditors {
         &self,
         view: ViewId,
         path: PathBuf,
-        binding: shell_contract::ipc::NativeExistingDocumentBinding,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        binding: NativeExistingDocumentBinding,
+        cancel: CancelToken,
+        pending: CancelToken,
         then: Then<()>,
     ) {
-        let Some(target) = path.to_str().filter(|_| path.is_absolute()) else {
-            return then(Err(thrown("save_sheet requires an absolute path")));
-        };
-        if !matches!(binding.operation().selection(), shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-            shell_contract::ipc::NativeEditorCommand::SaveDocument {
-                surface: shell_contract::Surface::Sheets, view: selected,
-                selection: shell_contract::ipc::NativeSaveSelection::ExactPath(selected_path),
-            }) if *selected == view && selected_path == &path)
-        {
-            return then(Err(thrown("The native workbook save selection changed")));
-        }
-        self.core.request_owned_save(
+        if let Err(error) = OwnedSave::check_native_save_selection(
+            &binding,
+            Surface::Sheets,
             view,
             SaveMode::SaveAs,
-            Some(target.to_owned()),
-            crate::owned_save::SaveAuthority::Native(binding),
+            Some(&path),
+            "The native workbook save selection changed",
+        ) {
+            if !path.is_absolute() || path.to_str().is_none() {
+                return then(Err(thrown("save_sheet requires an absolute path")));
+            }
+            return then(Err(error));
+        }
+        self.save_to_path_with(
+            view,
+            path,
+            SaveAuthority::Native(binding),
             cancel,
             Some(pending),
-            None,
-            Box::new(move |result| {
-                then(result.and_then(|saved| {
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(thrown("The workbook was not saved"))
-                    }
-                }))
-            }),
+            then,
         );
     }
 
@@ -2562,8 +2466,8 @@ impl DocumentEditors for SheetsEditors {
         &self,
         view: ViewId,
         parent: Option<WindowId>,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
+        origin: NativeRequestOwner,
+        cancel: CancelToken,
         then: Then<bool>,
     ) {
         self.core
@@ -2660,256 +2564,14 @@ impl DocumentEditors for SheetsEditors {
         );
     }
 
-    fn file_renamed_owned(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        then: Then<()>,
-    ) {
-        self.file_renamed_many_owned_extra(
-            view,
-            old_path,
-            new_path,
-            origin,
-            destination,
-            &[],
-            cancel,
-            pending,
-            &[],
-            then,
-        );
-    }
-
-    fn file_renamed_many_owned_extra(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        then: Then<()>,
-    ) {
-        let capture = (|| {
-            let document = destination
-                .context
-                .document_lease()
-                .cloned()
-                .ok_or_else(|| thrown("The rename has no captured workbook document"))?;
-            let destination = self.capture_document_owner(view, destination.clone())?;
-            let effects = self
-                .core
-                .env
-                .services
-                .hosts
-                .get::<shell_contract::hosts::OwnedEffectsHost>()
-                .cloned()
-                .ok_or_else(|| thrown("Native owned save effects are unavailable"))?;
-            let scope = crate::owned_save::OwnedSave {
-                authority: crate::owned_save::SaveAuthority::Renderer(origin.clone()),
-                destination,
-                cancel: cancel.clone(),
-                pending: pending.clone(),
-                document,
-                effects,
-                additional: additional.to_vec(),
-                callback_owner: None,
-                prior_callback_owners: Vec::new(),
-                revision: None,
-                revision_snapshot: None,
-            };
-            let old = old_path
-                .to_str()
-                .ok_or_else(|| thrown("The old workbook path is not UTF-8"))?;
-            let new = new_path
-                .to_str()
-                .ok_or_else(|| thrown("The new workbook path is not UTF-8"))?;
-            let existing = self.core.rename_existing_paths(view, old, new);
-            let changed = scope.effect_many(participants, || {
-                Ok(self.core.rename_sessions(view, old, new, Some(&existing)))
-            })?;
-            Ok((scope, changed, basename(new, None)))
-        })();
-        let (scope, changed, name) = match capture {
-            Ok(capture) => capture,
-            Err(error) => return then(Err(error)),
-        };
-        if !changed {
-            return then(Ok(()));
-        }
-        let mut destinations = participants.to_vec();
-        let target = destinations.len();
-        destinations.push(scope.destination.clone());
-        let extra = additional.iter().collect::<Vec<_>>();
-        then(
-            scope
-                .effects
-                .emit_owned_many_extra(
-                    origin,
-                    &destinations,
-                    target,
-                    &scope.cancel,
-                    &scope.pending,
-                    &extra,
-                    "workbook:renamed",
-                    vec![string(name)],
-                )
-                .map_err(thrown),
-        );
-    }
-
-    fn file_renamed_existing_document(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        authority: &shell_contract::ipc::NativeSaveRevisionAuthority,
-        expected_path: &Path,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        then: Then<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>,
-    ) {
-        let result = (|| -> Result<(), IpcError> {
-            let snapshot = authority.snapshot().map_err(thrown)?;
-            if snapshot.selection().path() != expected_path {
-                return Err(thrown("The native save path changed"));
-            }
-            let destination = self.capture_document_owner(view, destination.clone())?;
-            let effects = self
-                .core
-                .env
-                .services
-                .hosts
-                .get::<shell_contract::hosts::OwnedEffectsHost>()
-                .cloned()
-                .ok_or_else(|| thrown("Native save effects are unavailable"))?;
-            let old = old_path
-                .to_str()
-                .ok_or_else(|| thrown("The old workbook path is not UTF-8"))?;
-            let new = new_path
-                .to_str()
-                .ok_or_else(|| thrown("The new workbook path is not UTF-8"))?;
-            let existing = self.core.rename_existing_paths(view, old, new);
-            let mut owners = participants.to_vec();
-            let target = owners.len();
-            owners.push(destination);
-            let mut changed = false;
-            let additional = additional.iter().collect::<Vec<_>>();
-            effects
-                .with_native_save_revision_snapshot_effect(
-                    &snapshot,
-                    &owners,
-                    cancel,
-                    pending,
-                    &additional,
-                    &mut || {
-                        changed = self.core.rename_sessions(view, old, new, Some(&existing));
-                        Ok(())
-                    },
-                )
-                .map_err(thrown)?;
-            if changed {
-                effects
-                    .emit_native_save_revision_snapshot(
-                        &snapshot,
-                        &owners,
-                        target,
-                        cancel,
-                        pending,
-                        &additional,
-                        "workbook:renamed",
-                        vec![string(basename(new, None))],
-                    )
-                    .map_err(thrown)?;
-            }
-            Ok(())
-        })();
-        then(result.map(|()| None));
-    }
-
-    fn file_renamed_recovery(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        then: Then<()>,
-    ) {
-        let result = (|| -> Result<(), IpcError> {
-            let destination = self.capture_document_owner(view, destination.clone())?;
-            let effects = self
-                .core
-                .env
-                .services
-                .hosts
-                .get::<shell_contract::hosts::OwnedEffectsHost>()
-                .cloned()
-                .ok_or_else(|| thrown("Native recovery effects are unavailable"))?;
-            let old = old_path
-                .to_str()
-                .ok_or_else(|| thrown("The old workbook path is not UTF-8"))?;
-            let new = new_path
-                .to_str()
-                .ok_or_else(|| thrown("The new workbook path is not UTF-8"))?;
-            let existing = self.core.rename_existing_paths(view, old, new);
-            let mut owners = participants.to_vec();
-            let target = owners.len();
-            owners.push(destination);
-            let mut changed = false;
-            effects
-                .with_recovery_open_effect_many(
-                    receipt,
-                    receiver,
-                    &owners,
-                    cancel,
-                    pending,
-                    &mut || {
-                        changed = self.core.rename_sessions(view, old, new, Some(&existing));
-                        Ok(())
-                    },
-                )
-                .map_err(thrown)?;
-            if changed {
-                effects
-                    .emit_recovery_open_many(
-                        receipt,
-                        receiver,
-                        &owners,
-                        target,
-                        cancel,
-                        pending,
-                        "workbook:renamed",
-                        vec![string(basename(new, None))],
-                    )
-                    .map_err(thrown)?;
-            }
-            Ok(())
-        })();
-        then(result);
-    }
+    delegate_editor_renames!();
 
     /// `sendSheetsMenuAction`: `menu:action` with `export-<format>`
     fn export_request(&self, view: ViewId, format: &str) {
         self.core.send(
             view,
             "menu:action",
-            vec![IpcValue::String(format!("export-{format}"))],
+            vec![string(format!("export-{format}"))],
         );
     }
 
@@ -2925,7 +2587,7 @@ impl DocumentEditors for SheetsEditors {
 }
 
 thread_local! {
-    static VIEWS: std::cell::RefCell<Option<SheetsViews>> = const { std::cell::RefCell::new(None) };
+    static VIEWS: RefCell<Option<SheetsViews>> = const { RefCell::new(None) };
 }
 
 /// What the shell asks of the sheets tabs besides the renderer's own
@@ -2937,66 +2599,201 @@ thread_local! {
 #[derive(Clone)]
 pub struct SheetsViews(pub(super) Core);
 
-pub struct PreparedWorkbookQueue {
+trait QueueSlot: Sized {
+    type Entry;
+    const OWNER_CHANGED: &'static str;
+    const CHANGED_BEFORE_PUB: &'static str;
+    const REMOVED_BEFORE_ROLLBACK: &'static str;
+    const REPLACED_BEFORE_ROLLBACK: &'static str;
+
+    fn identity(entry: &Self::Entry) -> &Rc<Cell<QueueOutcome>>;
+    fn current_revision(state: &AppState, tab: &TabState) -> Rc<()>;
+    fn is_current(state: &AppState, view: ViewId, inserted: &Rc<Cell<QueueOutcome>>) -> bool;
+    fn replace(
+        state: &mut AppState,
+        view: ViewId,
+        entry: Option<Self::Entry>,
+        revision: Rc<()>,
+    ) -> Option<Self::Entry>;
+}
+
+struct WorkbookQueueSlot;
+impl QueueSlot for WorkbookQueueSlot {
+    type Entry = QueuedWorkbook;
+    const OWNER_CHANGED: &'static str = "The workbook queue browser owner changed";
+    const CHANGED_BEFORE_PUB: &'static str = "The workbook queue changed before publication";
+    const REMOVED_BEFORE_ROLLBACK: &'static str = "The workbook queue was removed before rollback";
+    const REPLACED_BEFORE_ROLLBACK: &'static str =
+        "The workbook queue was replaced before rollback";
+
+    fn identity(entry: &QueuedWorkbook) -> &Rc<Cell<QueueOutcome>> {
+        &entry.identity
+    }
+    fn current_revision(_state: &AppState, tab: &TabState) -> Rc<()> {
+        tab.queue_revision.clone()
+    }
+    fn is_current(state: &AppState, view: ViewId, inserted: &Rc<Cell<QueueOutcome>>) -> bool {
+        state
+            .queued_workbooks
+            .get(&view)
+            .is_some_and(|entry| Rc::ptr_eq(&entry.identity, inserted))
+    }
+    fn replace(
+        state: &mut AppState,
+        view: ViewId,
+        entry: Option<QueuedWorkbook>,
+        revision: Rc<()>,
+    ) -> Option<QueuedWorkbook> {
+        state.set_queued_workbook_prepared(view, entry, revision)
+    }
+}
+
+struct BlankSeedSlot;
+impl QueueSlot for BlankSeedSlot {
+    type Entry = PendingBlank;
+    const OWNER_CHANGED: &'static str = "The workbook blank browser owner changed";
+    const CHANGED_BEFORE_PUB: &'static str = "The workbook blank seed changed before publication";
+    const REMOVED_BEFORE_ROLLBACK: &'static str =
+        "The workbook blank seed was removed before rollback";
+    const REPLACED_BEFORE_ROLLBACK: &'static str =
+        "The workbook blank seed was replaced before rollback";
+
+    fn identity(entry: &PendingBlank) -> &Rc<Cell<QueueOutcome>> {
+        &entry.identity
+    }
+    fn current_revision(state: &AppState, _tab: &TabState) -> Rc<()> {
+        state.blank_revision.clone()
+    }
+    fn is_current(state: &AppState, _view: ViewId, inserted: &Rc<Cell<QueueOutcome>>) -> bool {
+        state
+            .pending_new_blank
+            .as_ref()
+            .is_some_and(|entry| Rc::ptr_eq(&entry.identity, inserted))
+    }
+    fn replace(
+        state: &mut AppState,
+        _view: ViewId,
+        entry: Option<PendingBlank>,
+        revision: Rc<()>,
+    ) -> Option<PendingBlank> {
+        let previous = std::mem::replace(&mut state.pending_new_blank, entry);
+        state.blank_revision = revision;
+        previous
+    }
+}
+
+struct PreparedQueuedSlot<S: QueueSlot> {
     core: Core,
     view: ViewId,
-    entry: QueuedWorkbook,
-    commit_revision: std::rc::Rc<()>,
-    rollback_revision: std::rc::Rc<()>,
-    revision: std::rc::Rc<()>,
-    document: shell_contract::runtime::RendererGeneration,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
+    entry: S::Entry,
+    commit_revision: Rc<()>,
+    rollback_revision: Rc<()>,
+    revision: Rc<()>,
+    document: RendererGeneration,
+    created: RendererGeneration,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
 }
 
-pub struct ValidatedWorkbookQueue<'a, 'b> {
-    prepared: PreparedWorkbookQueue,
-    successor: &'a shell_contract::ipc::NativeBrowserOwner,
-    _transition: &'a shell_contract::ipc::NativeBrowserTransition<'b>,
+struct ValidatedQueuedSlot<'a, 'b, S: QueueSlot> {
+    prepared: PreparedQueuedSlot<S>,
+    successor: &'a NativeBrowserOwner,
+    _transition: &'a NativeBrowserTransition<'b>,
 }
 
-pub struct WorkbookQueueReceipt {
+struct QueuedSlotReceipt<S: QueueSlot> {
     core: Core,
     view: ViewId,
-    document: shell_contract::runtime::RendererGeneration,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    inserted: std::rc::Rc<std::cell::Cell<QueueOutcome>>,
-    previous: std::cell::RefCell<Option<QueuedWorkbook>>,
-    rollback_revision: std::rc::Rc<()>,
-    closed: std::cell::Cell<bool>,
-    completed: std::cell::Cell<bool>,
+    document: RendererGeneration,
+    created: RendererGeneration,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
+    inserted: Rc<Cell<QueueOutcome>>,
+    previous: RefCell<Option<S::Entry>>,
+    rollback_revision: Rc<()>,
+    closed: Cell<bool>,
+    completed: Cell<bool>,
 }
 
-impl PreparedWorkbookQueue {
+macro_rules! queued_slot_wrappers {
+    ($prepared:ident, $validated:ident, $receipt:ident, $slot:ty) => {
+        pub struct $prepared(PreparedQueuedSlot<$slot>);
+        pub struct $validated<'a, 'b>(ValidatedQueuedSlot<'a, 'b, $slot>);
+        pub struct $receipt(QueuedSlotReceipt<$slot>);
+
+        impl $prepared {
+            pub fn validate_in_transition<'a, 'b>(
+                self,
+                transition: &'a NativeBrowserTransition<'b>,
+                successor: &'a NativeBrowserOwner,
+            ) -> Result<$validated<'a, 'b>, String> {
+                self.0
+                    .validate_in_transition(transition, successor)
+                    .map($validated)
+            }
+        }
+        impl $validated<'_, '_> {
+            pub fn commit_in_transition(self) -> $receipt {
+                $receipt(self.0.commit_in_transition())
+            }
+        }
+        impl $receipt {
+            pub fn retire_closed(&self, proof: &NativeClosureReceipt) -> Result<(), String> {
+                self.0.retire_closed(proof)
+            }
+            pub fn retire_adopted(&self, proof: &NativeClosureReceipt) -> Result<(), String> {
+                self.0.retire_adopted(proof)
+            }
+            pub fn retire_superseded(&self, proof: &NativeBrowserSuperseded) -> Result<(), String> {
+                self.0.retire_superseded(proof)
+            }
+            pub fn rollback(&self) -> Result<(), String> {
+                self.0.rollback()
+            }
+        }
+    };
+}
+
+queued_slot_wrappers!(
+    PreparedWorkbookQueue,
+    ValidatedWorkbookQueue,
+    WorkbookQueueReceipt,
+    WorkbookQueueSlot
+);
+queued_slot_wrappers!(
+    PreparedBlankSeed,
+    ValidatedBlankSeed,
+    BlankSeedReceipt,
+    BlankSeedSlot
+);
+
+impl<S: QueueSlot> PreparedQueuedSlot<S> {
     pub fn validate_in_transition<'a, 'b>(
         self,
-        transition: &'a shell_contract::ipc::NativeBrowserTransition<'b>,
-        successor: &'a shell_contract::ipc::NativeBrowserOwner,
-    ) -> Result<ValidatedWorkbookQueue<'a, 'b>, String> {
+        transition: &'a NativeBrowserTransition<'b>,
+        successor: &'a NativeBrowserOwner,
+    ) -> Result<ValidatedQueuedSlot<'a, 'b, S>, String> {
         if !transition.matches(&self.reservation)
             || !transition.matches_owner(&self.owner)
             || !(transition.matches_owner(successor) || transition.proposes_owner(successor))
         {
-            return Err("The workbook queue browser owner changed".into());
+            return Err(S::OWNER_CHANGED.into());
         }
         let state = self.core.state.borrow();
         let tab = state.tab(self.view).ok_or("The workbook tab was closed")?;
         let current = self.core.env.services.views.renderer_generation(self.view);
         if tab.browser_closing
             || !tab.document.same_generation(&self.document)
-            || !std::rc::Rc::ptr_eq(&tab.queue_revision, &self.revision)
+            || !Rc::ptr_eq(&S::current_revision(&state, tab), &self.revision)
             || !self.created.is_active()
             || !current
                 .as_ref()
                 .is_some_and(|current| current.same_generation(&self.created))
         {
-            return Err("The workbook queue changed before publication".into());
+            return Err(S::CHANGED_BEFORE_PUB.into());
         }
         drop(state);
-        Ok(ValidatedWorkbookQueue {
+        Ok(ValidatedQueuedSlot {
             prepared: self,
             successor,
             _transition: transition,
@@ -3004,14 +2801,14 @@ impl PreparedWorkbookQueue {
     }
 }
 
-impl ValidatedWorkbookQueue<'_, '_> {
-    pub fn commit_in_transition(self) -> WorkbookQueueReceipt {
+impl<S: QueueSlot> ValidatedQueuedSlot<'_, '_, S> {
+    pub fn commit_in_transition(self) -> QueuedSlotReceipt<S> {
         let Self {
             prepared,
             successor,
             ..
         } = self;
-        let PreparedWorkbookQueue {
+        let PreparedQueuedSlot {
             core,
             view,
             entry,
@@ -3023,10 +2820,10 @@ impl ValidatedWorkbookQueue<'_, '_> {
             ..
         } = prepared;
         let mut state = core.state.borrow_mut();
-        let inserted = entry.identity.clone();
-        let previous = state.set_queued_workbook_prepared(view, Some(entry), commit_revision);
+        let inserted = S::identity(&entry).clone();
+        let previous = S::replace(&mut state, view, Some(entry), commit_revision);
         drop(state);
-        WorkbookQueueReceipt {
+        QueuedSlotReceipt {
             core,
             view,
             document,
@@ -3034,19 +2831,29 @@ impl ValidatedWorkbookQueue<'_, '_> {
             reservation,
             owner: successor.clone(),
             inserted,
-            previous: std::cell::RefCell::new(previous),
+            previous: RefCell::new(previous),
             rollback_revision,
-            completed: std::cell::Cell::new(false),
-            closed: std::cell::Cell::new(false),
+            completed: Cell::new(false),
+            closed: Cell::new(false),
         }
     }
 }
 
-impl WorkbookQueueReceipt {
-    pub fn retire_closed(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
+impl<S: QueueSlot> QueuedSlotReceipt<S> {
+    fn retire_if_pending(&self) {
+        if self.completed.get() {
+            return;
+        }
+        let mut state = self.core.state.borrow_mut();
+        if S::is_current(&state, self.view, &self.inserted) {
+            S::replace(&mut state, self.view, None, self.rollback_revision.clone());
+            self.inserted.set(QueueOutcome::Retired);
+        }
+        self.previous.borrow_mut().take();
+        self.completed.set(true);
+    }
+
+    pub fn retire_closed(&self, proof: &NativeClosureReceipt) -> Result<(), String> {
         if !proof.matches(&self.reservation, self.view, &self.created) {
             return Err("The close receipt belongs to another workbook".into());
         }
@@ -3054,54 +2861,22 @@ impl WorkbookQueueReceipt {
         Ok(())
     }
 
-    pub fn retire_adopted(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
+    pub fn retire_adopted(&self, proof: &NativeClosureReceipt) -> Result<(), String> {
         if !proof.matches(&self.reservation, self.view, &self.created) {
             return Err("The close receipt belongs to another workbook".into());
         }
-        if proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
+        if proof.outcome() != NativeClosureOutcome::Closed {
             return Err("An adopted workbook requires a closed browser".into());
         }
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut state = self.core.state.borrow_mut();
-        if state
-            .queued_workbooks
-            .get(&self.view)
-            .is_some_and(|entry| std::rc::Rc::ptr_eq(&entry.identity, &self.inserted))
-        {
-            state.set_queued_workbook_prepared(self.view, None, self.rollback_revision.clone());
-            self.inserted.set(QueueOutcome::Retired);
-        }
-        self.previous.borrow_mut().take();
-        self.completed.set(true);
+        self.retire_if_pending();
         Ok(())
     }
 
-    pub fn retire_superseded(
-        &self,
-        proof: &shell_contract::ipc::NativeBrowserSuperseded,
-    ) -> Result<(), String> {
+    pub fn retire_superseded(&self, proof: &NativeBrowserSuperseded) -> Result<(), String> {
         if !proof.matches(&self.reservation, &self.owner) {
             return Err("The browser replacement belongs to another workbook".into());
         }
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut state = self.core.state.borrow_mut();
-        if state
-            .queued_workbooks
-            .get(&self.view)
-            .is_some_and(|entry| std::rc::Rc::ptr_eq(&entry.identity, &self.inserted))
-        {
-            state.set_queued_workbook_prepared(self.view, None, self.rollback_revision.clone());
-            self.inserted.set(QueueOutcome::Retired);
-        }
-        self.previous.borrow_mut().take();
-        self.completed.set(true);
+        self.retire_if_pending();
         Ok(())
     }
 
@@ -3111,7 +2886,7 @@ impl WorkbookQueueReceipt {
         }
         let mut state = self.core.state.borrow_mut();
         if self.inserted.get() == QueueOutcome::Retired {
-            return Err("The workbook queue was removed before rollback".into());
+            return Err(S::REMOVED_BEFORE_ROLLBACK.into());
         }
         if self.inserted.get() == QueueOutcome::Consumed {
             self.previous.borrow_mut().take();
@@ -3131,226 +2906,16 @@ impl WorkbookQueueReceipt {
         {
             return Err("The workbook renderer changed before rollback".into());
         }
-        let same = state
-            .queued_workbooks
-            .get(&self.view)
-            .is_some_and(|entry| std::rc::Rc::ptr_eq(&entry.identity, &self.inserted));
-        if !same {
-            return Err("The workbook queue was replaced before rollback".into());
+        if !S::is_current(&state, self.view, &self.inserted) {
+            return Err(S::REPLACED_BEFORE_ROLLBACK.into());
         }
         let previous = self.previous.borrow_mut().take();
-        state.set_queued_workbook_prepared(self.view, previous, self.rollback_revision.clone());
-        self.completed.set(true);
-        Ok(())
-    }
-}
-
-pub struct PreparedBlankSeed {
-    core: Core,
-    view: ViewId,
-    document: shell_contract::runtime::RendererGeneration,
-    created: shell_contract::runtime::RendererGeneration,
-    revision: std::rc::Rc<()>,
-    commit_revision: std::rc::Rc<()>,
-    rollback_revision: std::rc::Rc<()>,
-    entry: PendingBlank,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-}
-
-pub struct ValidatedBlankSeed<'a, 'b> {
-    prepared: PreparedBlankSeed,
-    successor: &'a shell_contract::ipc::NativeBrowserOwner,
-    _transition: &'a shell_contract::ipc::NativeBrowserTransition<'b>,
-}
-
-pub struct BlankSeedReceipt {
-    core: Core,
-    view: ViewId,
-    document: shell_contract::runtime::RendererGeneration,
-    created: shell_contract::runtime::RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    inserted: std::rc::Rc<std::cell::Cell<QueueOutcome>>,
-    previous: std::cell::RefCell<Option<PendingBlank>>,
-    rollback_revision: std::rc::Rc<()>,
-    closed: std::cell::Cell<bool>,
-    completed: std::cell::Cell<bool>,
-}
-
-impl PreparedBlankSeed {
-    pub fn validate_in_transition<'a, 'b>(
-        self,
-        transition: &'a shell_contract::ipc::NativeBrowserTransition<'b>,
-        successor: &'a shell_contract::ipc::NativeBrowserOwner,
-    ) -> Result<ValidatedBlankSeed<'a, 'b>, String> {
-        if !transition.matches(&self.reservation)
-            || !transition.matches_owner(&self.owner)
-            || !(transition.matches_owner(successor) || transition.proposes_owner(successor))
-        {
-            return Err("The workbook blank browser owner changed".into());
-        }
-        let state = self.core.state.borrow();
-        let tab = state.tab(self.view).ok_or("The workbook tab was closed")?;
-        let current = self.core.env.services.views.renderer_generation(self.view);
-        if tab.browser_closing
-            || !tab.document.same_generation(&self.document)
-            || !std::rc::Rc::ptr_eq(&state.blank_revision, &self.revision)
-            || !self.created.is_active()
-            || !current
-                .as_ref()
-                .is_some_and(|current| current.same_generation(&self.created))
-        {
-            return Err("The workbook blank seed changed before publication".into());
-        }
-        drop(state);
-        Ok(ValidatedBlankSeed {
-            prepared: self,
-            successor,
-            _transition: transition,
-        })
-    }
-}
-
-impl ValidatedBlankSeed<'_, '_> {
-    pub fn commit_in_transition(self) -> BlankSeedReceipt {
-        let Self {
-            prepared,
-            successor,
-            ..
-        } = self;
-        let PreparedBlankSeed {
-            core,
-            view,
-            entry,
-            commit_revision,
-            rollback_revision,
-            document,
-            created,
-            reservation,
-            ..
-        } = prepared;
-        let mut state = core.state.borrow_mut();
-        let inserted = entry.identity.clone();
-        let previous = state.pending_new_blank.replace(entry);
-        state.blank_revision = commit_revision;
-        drop(state);
-        BlankSeedReceipt {
-            core,
-            view,
-            document,
-            created,
-            reservation,
-            owner: successor.clone(),
-            inserted,
-            previous: std::cell::RefCell::new(previous),
-            rollback_revision,
-            completed: std::cell::Cell::new(false),
-            closed: std::cell::Cell::new(false),
-        }
-    }
-}
-
-impl BlankSeedReceipt {
-    pub fn retire_closed(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, self.view, &self.created) {
-            return Err("The close receipt belongs to another workbook".into());
-        }
-        self.closed.set(true);
-        Ok(())
-    }
-
-    pub fn retire_adopted(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, self.view, &self.created) {
-            return Err("The close receipt belongs to another workbook".into());
-        }
-        if proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed {
-            return Err("An adopted workbook requires a closed browser".into());
-        }
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut state = self.core.state.borrow_mut();
-        if state
-            .pending_new_blank
-            .as_ref()
-            .is_some_and(|entry| std::rc::Rc::ptr_eq(&entry.identity, &self.inserted))
-        {
-            state.pending_new_blank = None;
-            state.blank_revision = self.rollback_revision.clone();
-            self.inserted.set(QueueOutcome::Retired);
-        }
-        self.previous.borrow_mut().take();
-        self.completed.set(true);
-        Ok(())
-    }
-
-    pub fn retire_superseded(
-        &self,
-        proof: &shell_contract::ipc::NativeBrowserSuperseded,
-    ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, &self.owner) {
-            return Err("The browser replacement belongs to another workbook".into());
-        }
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut state = self.core.state.borrow_mut();
-        if state
-            .pending_new_blank
-            .as_ref()
-            .is_some_and(|entry| std::rc::Rc::ptr_eq(&entry.identity, &self.inserted))
-        {
-            state.pending_new_blank = None;
-            state.blank_revision = self.rollback_revision.clone();
-            self.inserted.set(QueueOutcome::Retired);
-        }
-        self.previous.borrow_mut().take();
-        self.completed.set(true);
-        Ok(())
-    }
-
-    pub fn rollback(&self) -> Result<(), String> {
-        if self.completed.get() {
-            return Ok(());
-        }
-        let mut state = self.core.state.borrow_mut();
-        if self.inserted.get() == QueueOutcome::Retired {
-            return Err("The workbook blank seed was removed before rollback".into());
-        }
-        if self.inserted.get() == QueueOutcome::Consumed {
-            self.previous.borrow_mut().take();
-            self.completed.set(true);
-            return Ok(());
-        }
-        let tab = state
-            .tab(self.view)
-            .ok_or("The workbook tab was closed before rollback")?;
-        let current = self.core.env.services.views.renderer_generation(self.view);
-        if !tab.document.same_generation(&self.document)
-            || (!self.closed.get()
-                && (!self.created.is_active()
-                    || !current
-                        .as_ref()
-                        .is_some_and(|current| current.same_generation(&self.created))))
-        {
-            return Err("The workbook renderer changed before rollback".into());
-        }
-        if !state
-            .pending_new_blank
-            .as_ref()
-            .is_some_and(|entry| std::rc::Rc::ptr_eq(&entry.identity, &self.inserted))
-        {
-            return Err("The workbook blank seed was replaced before rollback".into());
-        }
-        state.pending_new_blank = self.previous.borrow_mut().take();
-        state.blank_revision = self.rollback_revision.clone();
+        S::replace(
+            &mut state,
+            self.view,
+            previous,
+            self.rollback_revision.clone(),
+        );
         self.completed.set(true);
         Ok(())
     }
@@ -3385,7 +2950,7 @@ fn schedule_workbook_nudge(core: &Core, generation: u64, started: f64) {
                     })
                 };
                 if let Some(view) = active {
-                    core.send(view, "menu:action", vec![IpcValue::String("open".into())]);
+                    core.send(view, "menu:action", vec![string("open")]);
                     schedule_workbook_nudge(core, generation, started);
                 }
             });
@@ -3398,17 +2963,16 @@ impl SheetsViews {
     pub fn begin_headless_export(
         &self,
         view: ViewId,
-        target: shell_contract::ipc::NativeInvocationTarget,
+        target: NativeInvocationTarget,
         input: &str,
         out_path: &str,
-        settle: Box<dyn FnOnce(super::core::HeadlessReport)>,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
+        settle: Box<dyn FnOnce(HeadlessReport)>,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
     ) -> Result<RegisteredTab, String> {
-        use shell_contract::ipc::NativeInvocationSelection;
         if target.view() != view
             || !matches!(target.operation().selection(),
-            NativeInvocationSelection::HeadlessExport { surface: shell_contract::Surface::Sheets, input: selected_input, output, format, .. }
+            NativeInvocationSelection::HeadlessExport { surface: Surface::Sheets, input: selected_input, output, format, .. }
                 if selected_input == Path::new(input) && output == Path::new(out_path) && format == "pdf")
         {
             return Err(
@@ -3435,8 +2999,7 @@ impl SheetsViews {
                         .tab_mut(view)
                         .ok_or("The headless workbook registration disappeared")?;
                     tab.headless_target = Some(captured);
-                    tab.headless_work =
-                        Some(std::sync::Arc::new(super::core::HeadlessWork::default()));
+                    tab.headless_work = Some(Arc::new(HeadlessWork::default()));
                     state.replace_queued_workbook(view, QueuedWorkbook::new(input.to_owned()));
                     state.headless_targets.insert(view, out_path.to_owned());
                     state.headless_waiters.insert(view, settle);
@@ -3449,11 +3012,11 @@ impl SheetsViews {
 
     pub fn finish_headless_export(
         &self,
-        registration: std::rc::Rc<RegisteredTab>,
-        receipt: shell_contract::ipc::NativeClosureReceipt,
+        registration: Rc<RegisteredTab>,
+        receipt: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        if !std::rc::Rc::ptr_eq(&self.0.state, &registration.core.state)
+        if !Rc::ptr_eq(&self.0.state, &registration.core.state)
             || !receipt.matches(
                 &registration.reservation,
                 registration.view,
@@ -3465,21 +3028,22 @@ impl SheetsViews {
             ));
         }
         let view = registration.view;
-        let prepared =
+        let prepared = {
+            let state = self.0.state.borrow();
+            match state
+                .tab(view)
+                .filter(|tab| Rc::ptr_eq(&tab.registration_retired, &registration.retired))
             {
-                let state = self.0.state.borrow();
-                match state.tab(view).filter(|tab| {
-                    std::rc::Rc::ptr_eq(&tab.registration_retired, &registration.retired)
-                }) {
-                    None => Err("The headless workbook was replaced".to_owned()),
-                    Some(tab) if tab.headless_drain.is_some() => {
-                        Err("The headless workbook is already closing".to_owned())
-                    }
-                    Some(tab) => tab.headless_work.clone().ok_or_else(|| {
-                        "The headless workbook work tracker is unavailable".to_owned()
-                    }),
+                None => Err("The headless workbook was replaced".to_owned()),
+                Some(tab) if tab.headless_drain.is_some() => {
+                    Err("The headless workbook is already closing".to_owned())
                 }
-            };
+                Some(tab) => tab
+                    .headless_work
+                    .clone()
+                    .ok_or_else(|| "The headless workbook work tracker is unavailable".to_owned()),
+            }
+        };
         let work = match prepared {
             Ok(work) => work,
             Err(error) => return done(Err(error)),
@@ -3504,45 +3068,39 @@ impl SheetsViews {
         let expected = work.clone();
         let result = work.drain(Box::new(move || {
             env.post(move |core| {
-                let finish = {
-                    let mut state = core.state.borrow_mut();
-                    state
-                        .tab_mut(view)
-                        .filter(|tab| {
-                            tab.headless_work
-                                .as_ref()
-                                .is_some_and(|work| std::sync::Arc::ptr_eq(work, &expected))
-                        })
-                        .and_then(|tab| tab.headless_drain.take())
-                };
+                let finish = core
+                    .state
+                    .borrow_mut()
+                    .tab_mut(view)
+                    .filter(|tab| {
+                        tab.headless_work
+                            .as_ref()
+                            .is_some_and(|work| Arc::ptr_eq(work, &expected))
+                    })
+                    .and_then(|tab| tab.headless_drain.take());
                 if let Some(finish) = finish {
                     finish(Ok(()));
                 }
             })
         }));
-        if let Err(error) = result {
-            let finish = self
+        if let Err(error) = result
+            && let Some(finish) = self
                 .0
                 .state
                 .borrow_mut()
                 .tab_mut(view)
-                .and_then(|tab| tab.headless_drain.take());
-            if let Some(finish) = finish {
-                finish(Err(error));
-            }
+                .and_then(|tab| tab.headless_drain.take())
+        {
+            finish(Err(error));
         }
     }
 
-    /// a tab the shell created: known to the picker and the close path before its first call
-    pub fn register_tab(&self, view: ViewId) {
-        self.0.register_tab(view);
-    }
     pub fn prepare_tab_registration(
         &self,
         view: ViewId,
-        created: shell_contract::runtime::RendererGeneration,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
+        created: RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
     ) -> Result<PreparedTabRegistration, String> {
         if !reservation.matches(view, &created) {
             return Err("The Sheets closure reservation does not match the view".into());
@@ -3564,7 +3122,7 @@ impl SheetsViews {
         if state.tab(view).is_some() {
             return Err("The Sheets tab is already registered".into());
         }
-        let previous_active = std::rc::Rc::new(std::cell::Cell::new(state.active_view));
+        let previous_active = Rc::new(Cell::new(state.active_view));
         state.tabs.reserve(1);
         drop(state);
         let tab = TabState::new();
@@ -3576,9 +3134,9 @@ impl SheetsViews {
             owner: owner.clone(),
             previous_active: previous_active.clone(),
             retired: tab.registration_retired.clone(),
-            closed: std::rc::Rc::new(std::cell::Cell::new(false)),
-            superseded: std::rc::Rc::new(std::cell::Cell::new(false)),
-            phase: std::rc::Rc::new(std::cell::Cell::new(RegistrationPhase::Prepared)),
+            closed: Rc::new(Cell::new(false)),
+            superseded: Rc::new(Cell::new(false)),
+            phase: Rc::new(Cell::new(RegistrationPhase::Prepared)),
         };
         Ok(PreparedTabRegistration {
             core: self.0.clone(),
@@ -3591,6 +3149,7 @@ impl SheetsViews {
             receipt,
         })
     }
+
     pub fn is_tab(&self, view: ViewId) -> bool {
         self.0.state.borrow().tab(view).is_some()
     }
@@ -3614,10 +3173,6 @@ impl SheetsViews {
         let session = self.0.session_of(view, id)?;
         let base = dirname(session.restore_target.as_deref().unwrap_or(&session.path));
         Some((session.path, base))
-    }
-
-    pub fn suggested_path_taken(&self, path: &str) -> bool {
-        self.0.suggested_path_taken(path)
     }
 
     pub fn mark_unsaved_new(&self, backing: &str, suggested: &str, temp_dir: &str) {
@@ -3649,66 +3204,18 @@ impl SheetsViews {
             .remove(backing);
     }
 
-    pub fn pending_edit_count(&self, view: ViewId) -> f64 {
-        self.0.pending_edit_count(view)
-    }
-
     pub fn nudge_queued_workbook(&self, view: ViewId) {
-        self.0
-            .send(view, "menu:action", vec![IpcValue::String("open".into())]);
+        self.0.send(view, "menu:action", vec![string("open")]);
     }
 
-    pub fn queue_workbook(&self, view: ViewId, path: &str) {
-        self.0.queue_workbook(view, path);
-    }
-
-    pub fn prepare_workbook_queue(
+    fn prepare_slot<S: QueueSlot>(
         &self,
         view: ViewId,
-        path: String,
-        created: shell_contract::runtime::RendererGeneration,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
-    ) -> Result<PreparedWorkbookQueue, String> {
-        let mut state = self.0.state.borrow_mut();
-        state
-            .queued_workbooks
-            .try_reserve(1)
-            .map_err(|error| error.to_string())?;
-        let tab = state
-            .tab(view)
-            .ok_or("The workbook tab is not registered")?;
-        let current = self.0.env.services.views.renderer_generation(view);
-        if tab.browser_closing
-            || !reservation.matches(view, &created)
-            || !owner.reservation().same_reservation(reservation)
-            || !created.is_active()
-            || !current
-                .as_ref()
-                .is_some_and(|current| current.same_generation(&created))
-        {
-            return Err("The workbook renderer changed before preparation".into());
-        }
-        Ok(PreparedWorkbookQueue {
-            core: self.0.clone(),
-            view,
-            entry: QueuedWorkbook::new(path),
-            commit_revision: std::rc::Rc::new(()),
-            rollback_revision: std::rc::Rc::new(()),
-            revision: tab.queue_revision.clone(),
-            document: tab.document.clone(),
-            created,
-            reservation: reservation.clone(),
-            owner: owner.clone(),
-        })
-    }
-    pub fn prepare_blank_seed(
-        &self,
-        view: ViewId,
-        created: shell_contract::runtime::RendererGeneration,
-        reservation: &shell_contract::ipc::NativeClosureReservation,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
-    ) -> Result<PreparedBlankSeed, String> {
+        entry: S::Entry,
+        created: RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+    ) -> Result<PreparedQueuedSlot<S>, String> {
         let state = self.0.state.borrow();
         let tab = state
             .tab(view)
@@ -3724,48 +3231,85 @@ impl SheetsViews {
         {
             return Err("The workbook renderer changed before preparation".into());
         }
-        Ok(PreparedBlankSeed {
+        Ok(PreparedQueuedSlot {
             core: self.0.clone(),
             view,
+            entry,
+            commit_revision: Rc::new(()),
+            rollback_revision: Rc::new(()),
+            revision: S::current_revision(&state, tab),
             document: tab.document.clone(),
-            created: created.clone(),
-            revision: state.blank_revision.clone(),
-            commit_revision: std::rc::Rc::new(()),
+            created,
             reservation: reservation.clone(),
             owner: owner.clone(),
-            rollback_revision: std::rc::Rc::new(()),
-            entry: PendingBlank::new(Some((view, created))),
         })
     }
 
+    pub fn prepare_workbook_queue(
+        &self,
+        view: ViewId,
+        path: String,
+        created: RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+    ) -> Result<PreparedWorkbookQueue, String> {
+        self.0
+            .state
+            .borrow_mut()
+            .queued_workbooks
+            .try_reserve(1)
+            .map_err(|error| error.to_string())?;
+        self.prepare_slot(view, QueuedWorkbook::new(path), created, reservation, owner)
+            .map(PreparedWorkbookQueue)
+    }
+
+    pub fn prepare_blank_seed(
+        &self,
+        view: ViewId,
+        created: RendererGeneration,
+        reservation: &NativeClosureReservation,
+        owner: &NativeBrowserOwner,
+    ) -> Result<PreparedBlankSeed, String> {
+        self.prepare_slot(
+            view,
+            PendingBlank::new(Some((view, created.clone()))),
+            created,
+            reservation,
+            owner,
+        )
+        .map(PreparedBlankSeed)
+    }
+
+    pub fn register_tab(&self, view: ViewId) {
+        self.0.register_tab(view);
+    }
+    pub fn suggested_path_taken(&self, path: &str) -> bool {
+        self.0.suggested_path_taken(path)
+    }
+    pub fn pending_edit_count(&self, view: ViewId) -> f64 {
+        self.0.pending_edit_count(view)
+    }
+    pub fn queue_workbook(&self, view: ViewId, path: &str) {
+        self.0.queue_workbook(view, path);
+    }
     pub fn set_new_blank(&self) {
         self.0.set_new_blank();
     }
-
     pub fn mark_untitled_path(&self, path: &str) {
         self.0.mark_untitled_path(path);
     }
-
     pub fn authorize_mcp_write(&self, view: ViewId, path: &str) {
         self.0.authorize_mcp_write(view, path);
     }
-
-    /// the OS is ending the session: every live tab writes its copy now
-    pub fn write_copies_now(
-        &self,
-        done: Box<dyn FnOnce(Result<(), main_core::shell::renderer_disposal::Failure>)>,
-    ) {
+    pub fn write_copies_now(&self, done: Box<dyn FnOnce(Result<(), Failure>)>) {
         self.0.write_copies_now(done);
     }
-
     pub fn mark_shutting_down(&self) {
         self.0.mark_shutting_down();
     }
-
     pub fn reset_shutting_down(&self) {
         self.0.reset_shutting_down();
     }
-
     pub fn discard_recovery(&self, view: ViewId) {
         self.0.discard_recovery(view);
     }
@@ -3785,22 +3329,16 @@ impl SheetsViews {
     /// `webContents.on('render-process-gone')`: its copies are what the shell reopens from
     pub fn render_process_gone(&self, view: ViewId) {
         self.0.state.borrow_mut().recovery_of(view).crashed = true;
-        let pending = {
-            let mut state = self.0.state.borrow_mut();
-            let nonces: Vec<_> = state
-                .write_now_waiters
-                .iter()
-                .filter_map(|(nonce, (owner, _))| (*owner == view).then_some(nonce.clone()))
-                .collect();
-            nonces
-                .into_iter()
-                .filter_map(|nonce| state.write_now_waiters.remove(&nonce))
-                .collect::<Vec<_>>()
-        };
+        let pending: Vec<_> = self
+            .0
+            .state
+            .borrow_mut()
+            .write_now_waiters
+            .extract_if(|_, (owner, _)| *owner == view)
+            .map(|(_, entry)| entry)
+            .collect();
         for (_, finish) in pending {
-            finish(Err(main_core::shell::renderer_disposal::Failure(
-                "The workbook renderer crashed".into(),
-            )));
+            finish(Err(Failure("The workbook renderer crashed".into())));
         }
     }
 
@@ -3809,7 +3347,7 @@ impl SheetsViews {
         &self,
         view: ViewId,
         out_path: &str,
-        settle: Box<dyn FnOnce(super::core::HeadlessReport)>,
+        settle: Box<dyn FnOnce(HeadlessReport)>,
     ) {
         let mut state = self.0.state.borrow_mut();
         state.headless_targets.insert(view, out_path.to_owned());
@@ -3817,62 +3355,37 @@ impl SheetsViews {
     }
 }
 
-impl
-    main_core::packages::electron_utils::recovery_contract::RecoveryEditorContract<
-        ViewId,
-        shell_contract::ipc::RecoveryOpenTarget,
-    > for SheetsViews
-{
+impl RecoveryEditorContract<ViewId, RecoveryOpenTarget> for SheetsViews {
     fn kind(&self) -> &str {
         "sheets"
     }
 
-    fn write_copies_now(
-        &self,
-        done: Box<dyn FnOnce(Result<(), main_core::shell::renderer_disposal::Failure>)>,
-    ) {
+    fn write_copies_now(&self, done: Box<dyn FnOnce(Result<(), Failure>)>) {
         SheetsViews::write_copies_now(self, done);
     }
 
     fn open_file_with_decision(
         &self,
         view: &ViewId,
-        request: &main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest,
-        authority: &shell_contract::ipc::RecoveryOpenTarget,
-        done: main_core::packages::electron_utils::recovery_contract::RecoveryOpenDone,
+        request: &RecoveryOpenFileRequest,
+        authority: &RecoveryOpenTarget,
+        done: RecoveryOpenDone,
     ) {
-        use shell_contract::ipc::{
-            NativeInvocationSelection, NativeRecoveryDecision, RecoveryOpenContext,
-        };
         let snapshot = match authority.authority_snapshot() {
             Ok(snapshot) => snapshot,
-            Err(error) => return done(Err(main_core::shell::renderer_disposal::Failure(error))),
+            Err(error) => return done(Err(Failure(error))),
         };
-        let valid = authority.view() == *view
-            && match &snapshot.context {
-                RecoveryOpenContext::Renderer { .. } => true,
-                RecoveryOpenContext::NativeStartup(operation) => matches!(operation.selection(),
-                NativeInvocationSelection::RecoveryFile { surface: shell_contract::Surface::Sheets, path, decision }
-                    if path == Path::new(&request.file_path)
-                        && matches!((decision, request.decision),
-                            (NativeRecoveryDecision::Restore, main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision::Restore)
-                            | (NativeRecoveryDecision::Original, main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision::Original))),
-            };
-        if !valid {
-            return done(Err(main_core::shell::renderer_disposal::Failure(
+        if authority.view() != *view
+            || crate::owned_recovery::check_selected_file(&snapshot, Surface::Sheets, request)
+                .is_err()
+        {
+            return done(Err(Failure(
                 "The recovery request does not match its captured target".into(),
             )));
         }
-        let Some(effects) = self
-            .0
-            .env
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-        else {
-            return done(Err(main_core::shell::renderer_disposal::Failure(
-                "Native recovery effects are unavailable".into(),
-            )));
+        let effects = match crate::owned_recovery::effects(&self.0.env.services) {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(Failure(error))),
         };
         let mut applied = false;
         let result = effects
@@ -3890,120 +3403,52 @@ impl
                 Ok(())
             })
             .and_then(|()| {
-                if applied {
-                    Ok(())
-                } else {
-                    Err("The recovery seed was not admitted".into())
-                }
+                applied
+                    .then_some(())
+                    .ok_or_else(|| "The recovery seed was not admitted".into())
             });
         if result.is_ok() {
             self.nudge_queued_workbook(*view);
         }
-        done(result.map_err(main_core::shell::renderer_disposal::Failure));
+        done(result.map_err(Failure));
     }
 
     fn open_untitled_copy(
         &self,
         view: &ViewId,
-        request: &main_core::packages::electron_utils::recovery_contract::RecoveryOpenUntitledRequest,
-        authority: &shell_contract::ipc::RecoveryOpenTarget,
-        done: main_core::packages::electron_utils::recovery_contract::RecoveryOpenDone,
+        request: &RecoveryOpenUntitledRequest,
+        authority: &RecoveryOpenTarget,
+        done: RecoveryOpenDone,
     ) {
-        use shell_contract::ipc::{
-            NativeInvocationSelection, NativeRecoveryCopy, RecoveryOpenContext,
-        };
         let snapshot = match authority.authority_snapshot() {
             Ok(snapshot) => snapshot,
-            Err(error) => return done(Err(main_core::shell::renderer_disposal::Failure(error))),
+            Err(error) => return done(Err(Failure(error))),
         };
         let view = *view;
-        let valid = authority.view() == view
-            && request.copy.kind() == "sheets"
-            && match &snapshot.context {
-                RecoveryOpenContext::Renderer { .. } => true,
-                RecoveryOpenContext::NativeStartup(operation) => match operation.selection() {
-                    NativeInvocationSelection::RecoveryCopy {
-                        surface: shell_contract::Surface::Sheets,
-                        copy,
-                        title,
-                        save_as_default,
-                    } => {
-                        let identity_matches = match (&request.copy, copy) {
-                            (RecoveryIdentity::File(a), NativeRecoveryCopy::File { path }) => {
-                                path == Path::new(&a.file_path)
-                            }
-                            (
-                                RecoveryIdentity::Untitled(a),
-                                NativeRecoveryCopy::Untitled { id, ext },
-                            ) => id == &a.untitled_id && ext == &a.ext,
-                            _ => false,
-                        };
-                        identity_matches
-                            && title == &request.title
-                            && save_as_default.as_deref()
-                                == request.save_as_default_path.as_deref().map(Path::new)
-                    }
-                    _ => false,
-                },
-            };
-        if !valid {
-            return done(Err(main_core::shell::renderer_disposal::Failure(
+        if authority.view() != view
+            || request.copy.kind() != "sheets"
+            || crate::owned_recovery::check_selected_copy(&snapshot, Surface::Sheets, request)
+                .is_err()
+        {
+            return done(Err(Failure(
                 "The recovery copy does not match its captured target".into(),
             )));
         }
-        let Some(effects) = self
-            .0
-            .env
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err(main_core::shell::renderer_disposal::Failure(
-                "Native recovery effects are unavailable".into(),
-            )));
+        let effects = match crate::owned_recovery::effects(&self.0.env.services) {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(Failure(error))),
         };
-        let mut losses = vec![
-            authority.created().loss_token(),
-            snapshot.revision_loss_token(),
-        ];
-        match &snapshot.context {
-            RecoveryOpenContext::Renderer {
-                source,
-                participants,
-                cancel,
-                pending,
-            } => {
-                losses.extend([cancel.clone(), pending.clone()]);
-                for owner in std::iter::once(source).chain(participants.iter()) {
-                    let Some(loss) = owner.loss_token() else {
-                        return done(Err(main_core::shell::renderer_disposal::Failure(
-                            "A recovery owner has no lifetime".into(),
-                        )));
-                    };
-                    losses.push(loss);
-                }
-            }
-            RecoveryOpenContext::NativeStartup(operation) => {
-                losses.extend([
-                    operation.loss_token(),
-                    operation.cancel().clone(),
-                    operation.shutdown().clone(),
-                ]);
-            }
-        }
+        let losses = crate::owned_recovery::recovery_losses(authority, &snapshot);
         let id = self.0.env.uuid();
         {
             let mut state = self.0.state.borrow_mut();
             if state.recovery_open_waiters.contains_key(&id) {
                 drop(state);
-                return done(Err(main_core::shell::renderer_disposal::Failure(
-                    "Duplicate recovery opening identity".into(),
-                )));
+                return done(Err(Failure("Duplicate recovery opening identity".into())));
             }
             state.recovery_open_waiters.insert(
                 id.clone(),
-                super::core::RecoveryOpenWaiter {
+                RecoveryOpenWaiter {
                     view,
                     done,
                     subscriptions: Vec::new(),
@@ -4036,7 +3481,6 @@ impl
         let worker = env.clone();
         env.spawn(move || {
             let result = (|| -> Result<_, String> {
-                use main_core::packages::electron_utils::recovery_store::RecoveryPinnedRead;
                 use std::io::Write;
                 let mut pinned = None;
                 effects.with_recovery_seed_snapshot(&authority, &snapshot, &mut || {
@@ -4108,10 +3552,7 @@ impl
                     });
                 if let Err(error) = staged {
                     if created {
-                        main_core::sheets::temp_files::cleanup_import_temp_directory(
-                            &worker.temp_dir(),
-                            &temp_dir,
-                        );
+                        cleanup_import_temp_directory(&worker.temp_dir(), &temp_dir);
                     }
                     return Err(error);
                 }
@@ -4119,10 +3560,7 @@ impl
                     .ok_or("The recovery staging file was not admitted")?
                     .write_all(&recovered.bytes)
                 {
-                    main_core::sheets::temp_files::cleanup_import_temp_directory(
-                        &worker.temp_dir(),
-                        &temp_dir,
-                    );
+                    cleanup_import_temp_directory(&worker.temp_dir(), &temp_dir);
                     return Err(error.to_string());
                 }
                 let ods = original
@@ -4135,12 +3573,8 @@ impl
                     restored: true,
                     original_path: original.clone(),
                     ods_converted: ods,
-                    formulas_dropped: if ods {
-                        Some(recovered.formulas_dropped.unwrap_or(0.0))
-                    } else {
-                        None
-                    },
-                    ods_source_path: if ods { original } else { None },
+                    formulas_dropped: ods.then(|| recovered.formulas_dropped.unwrap_or(0.0)),
+                    ods_source_path: ods.then_some(original).flatten(),
                 };
                 Ok((backing, temp_dir, mark))
             })();
@@ -4169,14 +3603,9 @@ impl
                     if result.is_err() {
                         let env = core.env.clone();
                         let root = env.temp_dir();
-                        env.spawn(move || {
-                            main_core::sheets::temp_files::cleanup_import_temp_directory(
-                                &root, &temp_dir,
-                            )
-                        });
-                    }
-                    if result.is_ok() {
-                        core.send(view, "menu:action", vec![IpcValue::String("open".into())]);
+                        env.spawn(move || cleanup_import_temp_directory(&root, &temp_dir));
+                    } else {
+                        core.send(view, "menu:action", vec![string("open")]);
                     }
                     core.finish_recovery_open(&id, result);
                 }

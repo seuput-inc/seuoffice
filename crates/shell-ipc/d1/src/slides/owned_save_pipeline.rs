@@ -113,345 +113,54 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::slides) fn rename_path_owned(
+    pub(in crate::slides) fn rename_path_with(
         &self,
         view: ViewId,
         old: &str,
         new: &str,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        self.rename_path_many_owned(
-            view,
-            old,
-            new,
-            origin,
-            destination,
-            &[],
-            cancel,
-            pending,
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::slides) fn rename_path_many_owned(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        self.rename_path_many_owned_extra(
-            view,
-            old,
-            new,
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            &[],
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::slides) fn rename_path_many_owned_extra(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
+        authority: crate::owned_rename::RenameAuthority,
+        destination: NativeRequestOwner,
         participants: &[NativeRequestOwner],
         cancel: &CancelToken,
         pending: &CancelToken,
         additional: &[CancelToken],
+        allow_no_session: bool,
         then: Then<()>,
     ) {
-        let destination = match self.capture_save_owner(view, destination.clone()) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
-        let effects = match self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        {
-            Some(host) => host,
-            None => return then(Err(thrown("The native effect host is unavailable"))),
-        };
-        let document = match destination.context.document_lease().cloned() {
-            Some(lease) => lease,
-            None => {
-                return then(Err(thrown(
-                    "The presentation document lease is unavailable",
-                )));
-            }
-        };
-        let request = OwnedSave {
-            authority: crate::owned_save::SaveAuthority::Renderer(origin.clone()),
-            document,
-            destination,
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-            callback_owner: None,
-            prior_callback_owners: Vec::new(),
-            revision: None,
-            revision_snapshot: None,
-            effects,
-        };
-        let result = request.effect_many(participants, || {
-            self.apply_renamed_path(view, old, new, pending)
-        });
-        let result = result.and_then(|()| {
-            let targets = participants
-                .iter()
-                .cloned()
-                .chain(std::iter::once(request.destination.clone()))
-                .collect::<Vec<_>>();
-            let index = targets.len() - 1;
-            request.emit_many(&targets, index, "slides:renamed", vec![string(new)])
-        });
-        then(result);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::slides) fn rename_path_recovery(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        if destination.view != view {
-            return then(Err(thrown(
-                "The presentation destination does not match the view",
-            )));
-        }
-        let had_session = self.state.borrow().has_session(view);
-        let destination = if had_session {
-            match self.capture_save_owner(view, destination.clone()) {
-                Ok(owner) => owner,
-                Err(error) => return then(Err(error)),
-            }
-        } else {
-            destination.clone()
-        };
-        let snapshot = match receipt.target().authority_snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => return then(Err(thrown(error))),
-        };
-        let effects = match self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        {
-            Some(host) => host,
-            None => return then(Err(thrown("The native effect host is unavailable"))),
-        };
-        let mut targets = participants.to_vec();
-        let destination_index = targets.len();
-        targets.push(destination);
-        let mut applied = None;
-        let result = effects
-            .with_recovery_open_snapshot(
-                receipt,
-                &snapshot,
-                receiver,
-                &targets,
+        let result = (|| -> Result<(), IpcError> {
+            let had_session = self.state.borrow().has_session(view);
+            let destination = if had_session || !allow_no_session {
+                self.capture_save_owner(view, destination)?
+            } else {
+                if destination.view != view {
+                    return Err(thrown(
+                        "The presentation destination does not match the view",
+                    ));
+                }
+                destination
+            };
+            let scope = crate::owned_rename::RenameScope::new(
+                &self.services,
+                authority,
+                destination,
+                participants,
                 cancel,
                 pending,
-                &mut || {
-                    applied = Some(if had_session {
-                        self.apply_renamed_path(view, old, new, pending)
-                    } else if self.state.borrow().has_session(view) {
-                        Err(thrown(
-                            "The presentation document changed during recovery rename",
-                        ))
-                    } else {
-                        Ok(())
-                    });
+                additional,
+            )?;
+            scope.effect(|| {
+                if had_session || !allow_no_session {
+                    self.apply_renamed_path(view, old, new, pending)
+                } else if self.state.borrow().has_session(view) {
+                    Err(thrown(
+                        "The presentation document changed during recovery rename",
+                    ))
+                } else {
                     Ok(())
-                },
-            )
-            .map_err(thrown)
-            .and_then(|()| {
-                applied.ok_or_else(|| thrown("The presentation rename was not admitted"))?
-            });
-        let result = result.and_then(|()| {
-            effects
-                .emit_recovery_open_snapshot(
-                    receipt,
-                    &snapshot,
-                    receiver,
-                    &targets,
-                    destination_index,
-                    cancel,
-                    pending,
-                    "slides:renamed",
-                    vec![string(new)],
-                )
-                .map_err(thrown)
-        });
-        then(result);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::slides) fn rename_path_existing(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        let destination = match self.capture_save_owner(view, destination.clone()) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
-        let effects = match self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        {
-            Some(host) => host,
-            None => return then(Err(thrown("The native effect host is unavailable"))),
-        };
-        let mut targets = participants.to_vec();
-        let index = targets.len();
-        targets.push(destination);
-        let mut applied = None;
-        let result = effects
-            .with_existing_document_save_effect_extra(
-                binding,
-                &targets,
-                cancel,
-                pending,
-                &additional.iter().collect::<Vec<_>>(),
-                &mut || {
-                    applied = Some(self.apply_renamed_path(view, old, new, pending));
-                    Ok(())
-                },
-            )
-            .map_err(thrown)
-            .and_then(|()| {
-                applied.ok_or_else(|| thrown("The presentation rename was not admitted"))?
-            });
-        let result = result.and_then(|()| {
-            effects
-                .emit_existing_document_save_many_extra(
-                    binding,
-                    &targets,
-                    index,
-                    cancel,
-                    pending,
-                    &additional.iter().collect::<Vec<_>>(),
-                    "slides:renamed",
-                    vec![string(new)],
-                )
-                .map_err(thrown)
-        });
-        then(result);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::slides) fn rename_path_revision(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        authority: &shell_contract::ipc::NativeSaveRevisionAuthority,
-        expected_path: &std::path::Path,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        let snapshot = match authority.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => return then(Err(thrown(error))),
-        };
-        let destination = match self.capture_save_owner(view, destination.clone()) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
-        let effects = match self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        {
-            Some(host) => host,
-            None => return then(Err(thrown("The native effect host is unavailable"))),
-        };
-        let mut targets = participants.to_vec();
-        let index = targets.len();
-        targets.push(destination);
-        let extra = additional.iter().collect::<Vec<_>>();
-        let mut applied = None;
-        let result = effects
-            .with_native_save_revision_snapshot_effect(
-                &snapshot,
-                &targets,
-                cancel,
-                pending,
-                &extra,
-                &mut || {
-                    if snapshot.selection().path() != expected_path {
-                        return Err("The native save destination changed".into());
-                    }
-                    applied = Some(self.apply_renamed_path(view, old, new, pending));
-                    Ok(())
-                },
-            )
-            .map_err(thrown)
-            .and_then(|()| {
-                applied.ok_or_else(|| thrown("The presentation rename was not admitted"))?
-            });
-        let result = result.and_then(|()| {
-            if snapshot.selection().path() != expected_path {
-                return Err(thrown("The native save destination changed"));
-            }
-            effects
-                .emit_native_save_revision_snapshot(
-                    &snapshot,
-                    &targets,
-                    index,
-                    cancel,
-                    pending,
-                    &extra,
-                    "slides:renamed",
-                    vec![string(new)],
-                )
-                .map_err(thrown)
-        });
+                }
+            })?;
+            scope.emit("slides:renamed", vec![string(new)])
+        })();
         then(result);
     }
 

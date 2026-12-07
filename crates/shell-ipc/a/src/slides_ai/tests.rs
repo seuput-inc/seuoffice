@@ -3,8 +3,8 @@
 //! tools and the download are asked, and when a call is aborted.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,20 +12,21 @@ use std::sync::{Arc, Mutex};
 use jscompat::{JsonValue, json_stringify};
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
 use main_core::packages::i18n::Lang;
-use main_core::slides::ai_ipc::{ImageDecoder, MediaToolOptions, NativeImage, PictureTicket};
+use main_core::slides::ai_ipc::{ImageDecoder, MediaToolOptions, PictureTicket};
 use main_core::slides::ai_proposal::{RunBeginTicket, RunBeginWake, SettleStep};
-use shell_contract::hosts::{Hosts, OsShell};
-use shell_contract::ipc::{CallContext, EventSink, Sender, Target};
+use shell_contract::hosts::Hosts;
+use shell_contract::ipc::{CallContext, Sender};
 use shell_contract::provided::Provided;
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
+use shell_contract::runtime::{CancelToken, Services, Thread, Views, Workers};
 use shell_contract::slides::{SlidesDocument, SlidesDocuments};
 use shell_contract::{IpcError, IpcValue, Surface, ViewId, WindowId};
 
+use super::host::FakeImageDecoder;
 use super::sessions::{SessionsBuilder, SlidesAiSessions};
 use super::world::World;
 use super::*;
 use crate::ports::{SlidesAi, SlidesAiProposal};
-use crate::shell_ai_prefs::ShellUi;
+use crate::testkit::{FakeEvents, FakeOsShell, FakeShellUi, OpenViews, SubPaths, temp_dir};
 
 const VIEW: ViewId = ViewId(5);
 const PNG: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
@@ -71,140 +72,6 @@ impl Workers for Inline {
     }
 }
 
-/// A callback told when a view is destroyed
-type ViewListener = Box<dyn Fn(ViewId) + Send + Sync>;
-
-#[derive(Default)]
-struct TestViews {
-    gone: Mutex<HashSet<u32>>,
-    listeners: Mutex<Vec<ViewListener>>,
-    generations: Mutex<HashMap<ViewId, shell_contract::runtime::RendererGeneration>>,
-    #[allow(clippy::type_complexity)]
-    replacements:
-        Mutex<Vec<Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>>>,
-}
-
-impl TestViews {
-    fn destroy(&self, view: ViewId) {
-        self.gone.lock().unwrap().insert(view.0);
-        if let Some(generation) = self.generations.lock().unwrap().remove(&view) {
-            generation.revoke();
-        }
-        for listener in self.listeners.lock().unwrap().iter() {
-            listener(view);
-        }
-    }
-}
-
-impl Views for TestViews {
-    fn sender_of(&self, view: ViewId) -> Option<Sender> {
-        (!self.gone.lock().unwrap().contains(&view.0)).then_some(Sender {
-            view,
-            window: WindowId(2),
-            surface: Surface::Slides,
-        })
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, listener: Box<dyn Fn(ViewId) + Send + Sync>) {
-        self.listeners.lock().unwrap().push(listener);
-    }
-    fn renderer_generation(
-        &self,
-        view: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        if self.gone.lock().unwrap().contains(&view.0) {
-            return None;
-        }
-        Some(
-            self.generations
-                .lock()
-                .unwrap()
-                .entry(view)
-                .or_default()
-                .clone(),
-        )
-    }
-    fn on_renderer_replaced(
-        &self,
-        listener: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-        self.replacements.lock().unwrap().push(listener);
-    }
-}
-
-struct Dir(PathBuf);
-
-impl AppPaths for Dir {
-    fn path(&self, name: PathName) -> PathBuf {
-        match name {
-            PathName::Temp => self.0.join("tmp"),
-            PathName::Home => self.0.join("home"),
-            _ => self.0.clone(),
-        }
-    }
-}
-
-struct NoEvents;
-
-impl EventSink for NoEvents {
-    fn emit(&self, _target: Target, _channel: &'static str, _args: Vec<IpcValue>) {}
-}
-
-struct Ui(Mutex<String>);
-
-impl ShellUi for Ui {
-    fn document_locale(&self) -> String {
-        self.0.lock().unwrap().clone()
-    }
-    fn show_home_tab(&self) {}
-}
-
-struct NoOs;
-
-impl OsShell for NoOs {
-    fn open_external(&self, _url: &str) -> Result<(), String> {
-        Ok(())
-    }
-    fn open_path(&self, _path: &Path) -> String {
-        String::new()
-    }
-    fn show_item_in_folder(&self, _path: &Path) {}
-    fn trash_item(&self, _path: &Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn trash_item_authorized(
-        &self,
-        path: &std::path::Path,
-        admit: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        admit(&mut || self.trash_item(path))
-    }
-}
-
-/// `nativeImage`: the bytes are the PNG; the size is the first two bytes
-struct Decoder;
-struct Img(Vec<u8>);
-
-impl NativeImage for Img {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    fn to_png(&self) -> Vec<u8> {
-        self.0.clone()
-    }
-    fn size(&self) -> (f64, f64) {
-        (f64::from(self.0[0]), f64::from(self.0[1]))
-    }
-}
-
-impl ImageDecoder for Decoder {
-    fn create_from_buffer(&self, bytes: &[u8]) -> Box<dyn NativeImage> {
-        Box::new(Img(bytes.to_vec()))
-    }
-}
-
 /// One call of `generateImageTool` / `analyzeMediaTool`
 #[derive(Debug, PartialEq)]
 struct ToolCall {
@@ -229,7 +96,7 @@ struct FakeHost {
     fetches: Mutex<Vec<String>>,
     fetch_answer: Mutex<Option<Vec<u8>>>,
     during_fetch: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    decoder: Decoder,
+    decoder: FakeImageDecoder,
 }
 
 impl FakeHost {
@@ -309,15 +176,15 @@ impl SlidesAiHost for FakeHost {
 struct Rig {
     dir: PathBuf,
     inline: Arc<Inline>,
-    views: Arc<TestViews>,
+    views: Arc<OpenViews>,
     host: Arc<FakeHost>,
-    ui: Arc<Ui>,
+    ui: Arc<FakeShellUi>,
     ai: Rc<dyn SlidesAi>,
     proposal: Rc<dyn SlidesAiProposal>,
 }
 
 thread_local! {
-    static ACTIVE_VIEWS: RefCell<Option<Arc<TestViews>>> = const { RefCell::new(None) };
+    static ACTIVE_VIEWS: RefCell<Option<Arc<OpenViews>>> = const { RefCell::new(None) };
 }
 
 fn rig(name: &str) -> Rig {
@@ -326,15 +193,14 @@ fn rig(name: &str) -> Rig {
 
 /// `sessions`: what D1 provides in place of the in-memory world
 fn rig_over(name: &str, sessions: Option<Rc<dyn SlidesAiSessions>>) -> Rig {
-    let dir = std::env::temp_dir().join(format!("shell-a-slides-ai-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_dir("shell-a-slides-ai", name);
     std::fs::create_dir_all(dir.join("tmp")).unwrap();
     // the world of this test thread starts empty
     for view in [5, 6] {
         world().close(ViewId(view));
     }
     let inline = Arc::new(Inline::default());
-    let views = Arc::new(TestViews::default());
+    let views = Arc::new(OpenViews::new(WindowId(2), Surface::Slides));
     ACTIVE_VIEWS.with(|active| *active.borrow_mut() = Some(views.clone()));
     let host = Arc::new(FakeHost {
         lang: Mutex::new(Lang::En),
@@ -346,23 +212,23 @@ fn rig_over(name: &str, sessions: Option<Rc<dyn SlidesAiSessions>>) -> Rig {
         fetches: Mutex::default(),
         fetch_answer: Mutex::new(Some(PNG.to_vec())),
         during_fetch: Mutex::default(),
-        decoder: Decoder,
+        decoder: FakeImageDecoder,
     });
-    let ui = Arc::new(Ui(Mutex::new("ko".into())));
+    let ui = Arc::new(FakeShellUi::new("ko"));
     let mut hosts = Hosts::default();
     let handle: SlidesAiHostHandle = host.clone();
     hosts.insert(handle);
     let ui_host: ShellUiHost = ui.clone();
     hosts.insert(ui_host);
-    let os: OsShellHost = Arc::new(NoOs);
+    let os: OsShellHost = Arc::new(FakeOsShell::default());
     hosts.insert(os);
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
         ui: inline.clone(),
         core: inline.clone(),
         workers: inline.clone(),
-        events: Arc::new(NoEvents),
+        events: Arc::new(FakeEvents::untracked()),
         views: views.clone(),
-        paths: Arc::new(Dir(dir.clone())),
+        paths: Arc::new(SubPaths::home_tmp(dir.clone())),
         hosts: Arc::new(hosts),
     });
     let provided = Rc::new(Provided::default());
@@ -876,7 +742,7 @@ fn the_style_sidecar_is_written_beside_a_saved_pptx() {
 fn default_fonts_are_the_stored_choice_or_the_document_languages() {
     let r = rig("fonts");
     let default = |locale: &str| {
-        *r.ui.0.lock().unwrap() = locale.to_owned();
+        *r.ui.locale.lock().unwrap() = locale.to_owned();
         sv(&invoke!(r.ai, slides_ai_default_fonts).unwrap())
     };
     // the faces cover Korean and English text only: elsewhere the model picks
@@ -1404,15 +1270,15 @@ fn the_shell_finds_the_sessions_d1_provides_when_a_handler_runs() {
         hosts.insert(handle);
         let ui: ShellUiHost = r.ui.clone();
         hosts.insert(ui);
-        let os: OsShellHost = Arc::new(NoOs);
+        let os: OsShellHost = Arc::new(FakeOsShell::default());
         hosts.insert(os);
         shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
             ui: inline.clone(),
             core: inline.clone(),
             workers: inline,
-            events: Arc::new(NoEvents),
+            events: Arc::new(FakeEvents::untracked()),
             views: r.views.clone(),
-            paths: Arc::new(Dir(r.dir.clone())),
+            paths: Arc::new(SubPaths::home_tmp(r.dir.clone())),
             hosts: Arc::new(hosts),
         })
     };

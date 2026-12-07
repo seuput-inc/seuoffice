@@ -176,27 +176,21 @@ fn valid_bytes(data: &IpcValue, format: &IpcValue) -> Option<(Vec<u8>, HwpFormat
 }
 
 pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let h = Rc::clone(hwp);
-    all.push(kit::invoke("hwp:recovery-begin", move |cx, _| {
-        let view = cx.sender.view;
-        Ok(
-            match h.with_recovery(|r, e, s| r.recovery_begin(e, s, wc(view))) {
-                RecoveryBeginResult::Refused => obj([("ok", false.into_ipc())]),
-                RecoveryBeginResult::Began(format) => obj([
-                    ("ok", true.into_ipc()),
-                    ("format", format.as_str().into_ipc()),
-                ]),
-            },
-        )
-    }));
-
-    // the tabs a copy's bytes leave without a width: as many as the file is long
-    let h = Rc::clone(hwp);
-    all.push(kit::invoke_later(
-        "hwp:recovery-new-tabs",
-        move |cx, args, reply| {
+    shell_ipc_common::ipc_routes!(hwp.clone(), {
+        invoke "hwp:recovery-begin" => |h, cx, _| {
+            let view = cx.sender.view;
+            Ok(
+                match h.with_recovery(|r, e, s| r.recovery_begin(e, s, wc(view))) {
+                    RecoveryBeginResult::Refused => obj([("ok", false.into_ipc())]),
+                    RecoveryBeginResult::Began(format) => obj([
+                        ("ok", true.into_ipc()),
+                        ("format", format.as_str().into_ipc()),
+                    ]),
+                },
+            )
+        },
+        // the tabs a copy's bytes leave without a width: as many as the file is long
+        later "hwp:recovery-new-tabs" => |h, cx, args, reply| {
             let view = cx.sender.view;
             if !h.recovery.borrow().has_turn(wc(view)) {
                 return reply.reply(Ok(IpcValue::Array(Vec::new())));
@@ -210,12 +204,7 @@ pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
                 move |spots| reply.reply(Ok(spots)),
             );
         },
-    ));
-
-    let h = Rc::clone(hwp);
-    all.push(kit::invoke_later(
-        "hwp:recovery-write",
-        move |cx, args, reply| {
+        later "hwp:recovery-write" => |h, cx, args, reply| {
             let view = cx.sender.view;
             let data = uint8(args.get(0)).map(<[u8]>::to_vec);
             let format = as_str(args.get(1)).map(str::to_owned);
@@ -237,7 +226,7 @@ pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
             };
             let data = data.unwrap_or_default();
             let (job_format, base) = (job.format, job.base.clone());
-            let hwp = Rc::clone(&h);
+            let hwp = Rc::clone(h);
             on_worker(
                 &h.services,
                 move || {
@@ -253,43 +242,38 @@ pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let h = Rc::clone(hwp);
-    all.push(kit::invoke("hwp:recovery-opened", move |cx, args| {
-        let view = cx.sender.view;
-        let protected = matches!(args.get(0), IpcValue::Bool(true));
-        let opened = h.with_recovery(|r, e, _| r.recovery_opened(e, wc(view), protected));
-        Ok(obj([
-            ("restored", opened.restored.into_ipc()),
-            ("notice", opened.notice.into_ipc()),
-        ]))
-    }));
-
-    let h = Rc::clone(hwp);
-    all.push(kit::send("hwp:recovery-flushed", move |cx, args| {
-        if let Some(token) = as_num(args.get(0)).filter(|n| {
-            n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= 9_007_199_254_740_991.0
-        }) {
-            let id = token as u64;
-            let owner = h.recovery_targets.borrow().get(&id).cloned();
-            let generation = cx.native.as_ref().and_then(|native| native.renderer());
-            let matches =
-                owner
-                    .as_ref()
-                    .zip(generation)
-                    .is_some_and(|((view, expected), actual)| {
-                        *view == cx.sender.view
-                            && expected.is_active()
-                            && expected.same_generation(actual)
-                    });
-            if matches && h.with_recovery(|r, e, _| r.recovery_flushed(e, token)) {
-                let result = as_str(args.get(1)).map_or(Ok(()), |message| Err(message.to_owned()));
-                h.finish_recovery_flush(id, result);
+        invoke "hwp:recovery-opened" => |h, cx, args| {
+            let view = cx.sender.view;
+            let protected = matches!(args.get(0), IpcValue::Bool(true));
+            let opened = h.with_recovery(|r, e, _| r.recovery_opened(e, wc(view), protected));
+            Ok(obj([
+                ("restored", opened.restored.into_ipc()),
+                ("notice", opened.notice.into_ipc()),
+            ]))
+        },
+        send "hwp:recovery-flushed" => |h, cx, args| {
+            if let Some(token) = as_num(args.get(0)).filter(|n| {
+                n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= 9_007_199_254_740_991.0
+            }) {
+                let id = token as u64;
+                let owner = h.recovery_targets.borrow().get(&id).cloned();
+                let generation = cx.native.as_ref().and_then(|native| native.renderer());
+                let matches =
+                    owner
+                        .as_ref()
+                        .zip(generation)
+                        .is_some_and(|((view, expected), actual)| {
+                            *view == cx.sender.view
+                                && expected.is_active()
+                                && expected.same_generation(actual)
+                        });
+                if matches && h.with_recovery(|r, e, _| r.recovery_flushed(e, token)) {
+                    let result =
+                        as_str(args.get(1)).map_or(Ok(()), |message| Err(message.to_owned()));
+                    h.finish_recovery_flush(id, result);
+                }
             }
-        }
-        Ok(())
-    }));
-
-    all
+            Ok(())
+        },
+    })
 }

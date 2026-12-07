@@ -4,6 +4,7 @@
 use super::{
     NativeBrowserOwner, NativeBrowserTransition, NativeClosureReservation, NativeRequestOwner,
     NativeSaveDestination, NativeSavedPath, SavedPublication,
+    native_invocation::owner_matches_reservation,
 };
 use crate::{
     Surface, ViewId,
@@ -78,26 +79,23 @@ impl SavedPublication {
         pending: &CancelToken,
         additional: &[CancelToken],
     ) -> std::io::Result<NativeSavedInput> {
-        let mut losses = self
-            .loss_tokens()
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Interrupted, error))?;
+        fn interrupted(
+            error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        ) -> std::io::Error {
+            std::io::Error::new(std::io::ErrorKind::Interrupted, error)
+        }
+        let mut losses = self.loss_tokens().map_err(interrupted)?;
         for owner in participants {
-            losses.push(owner.loss_token().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "saved-output owner is unavailable",
-                )
-            })?);
+            losses.push(
+                owner
+                    .loss_token()
+                    .ok_or_else(|| interrupted("saved-output owner is unavailable"))?,
+            );
             losses.push(
                 owner
                     .context
                     .renderer()
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "saved-output renderer is unavailable",
-                        )
-                    })?
+                    .ok_or_else(|| interrupted("saved-output renderer is unavailable"))?
                     .loss_token(),
             );
         }
@@ -237,6 +235,14 @@ struct TargetState {
     registered: Option<NativeRequestOwner>,
 }
 
+impl Target {
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, TargetState>, String> {
+        self.state
+            .lock()
+            .map_err(|_| "The saved target state is unavailable.".into())
+    }
+}
+
 /// A validated adoption remains inside the borrowed browser transition.
 pub struct NativeSavedAdoption<'a> {
     state: std::sync::MutexGuard<'a, TargetState>,
@@ -289,20 +295,13 @@ impl NativeSavedDocumentSuccessor {
         if !transition.matches(&target.reservation) || !transition.matches_owner(&target.browser) {
             return Err("The saved document browser transition is unavailable.".into());
         }
-        let state = target
-            .state
-            .lock()
-            .map_err(|_| "The saved target state is unavailable.")?;
+        let state = target.lock_state()?;
         let old = &self.previous.owner;
         if !state.adopted
-            || !state.registered.as_ref().is_some_and(|actual| {
-                actual.view == old.view
-                    && Arc::ptr_eq(&actual.context.as_arc(), &old.context.as_arc())
-                    && actual
-                        .loss_token()
-                        .zip(old.loss_token())
-                        .is_some_and(|(a, b)| a.same_token(&b))
-            })
+            || !state
+                .registered
+                .as_ref()
+                .is_some_and(|actual| actual.same_owner_identity(old))
         {
             return Err("The saved document owner was already replaced.".into());
         }
@@ -440,11 +439,7 @@ impl NativeSavedTarget {
         {
             return Err("The browser transition does not match the saved target.".into());
         }
-        let state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| "The saved target state is unavailable.")?;
+        let state = self.0.lock_state()?;
         if state.adopted {
             return Err("The saved target was already adopted.".into());
         }
@@ -466,20 +461,10 @@ impl NativeSavedTarget {
         &self,
         owner: NativeRequestOwner,
     ) -> Result<NativeSavedDocument, String> {
-        if owner.view != self.0.view
-            || owner.loss_token().is_none()
-            || !owner
-                .context
-                .renderer()
-                .is_some_and(|generation| generation.same_generation(&self.0.created))
-        {
+        if !owner_matches_reservation(&owner, self.0.view, &self.0.created, true) {
             return Err("The registered saved document does not match its reservation.".into());
         }
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| "The saved target state is unavailable.")?;
+        let mut state = self.0.lock_state()?;
         if !state.adopted || state.registered.is_some() {
             return Err("The saved target is not awaiting registration.".into());
         }
@@ -498,14 +483,10 @@ impl NativeSavedTarget {
         effect: impl FnOnce() -> T,
     ) -> Option<T> {
         let matches = self.0.state.lock().ok().is_some_and(|state| {
-            state.registered.as_ref().is_some_and(|actual| {
-                actual.view == owner.view
-                    && Arc::ptr_eq(&actual.context.as_arc(), &owner.context.as_arc())
-                    && actual
-                        .loss_token()
-                        .zip(owner.loss_token())
-                        .is_some_and(|(a, b)| a.same_token(&b))
-            })
+            state
+                .registered
+                .as_ref()
+                .is_some_and(|actual| actual.same_owner_identity(owner))
         });
         matches.then(effect)
     }
@@ -523,13 +504,7 @@ impl NativeSavedDocument {
         &self,
         owner: NativeRequestOwner,
     ) -> Result<NativeSavedDocumentSuccessor, String> {
-        if owner.view != self.target.view()
-            || owner.loss_token().is_none()
-            || !owner
-                .context
-                .renderer()
-                .is_some_and(|generation| generation.same_generation(self.target.created()))
-        {
+        if !owner_matches_reservation(&owner, self.target.view(), self.target.created(), true) {
             return Err("The saved document successor does not match its browser.".into());
         }
         Ok(NativeSavedDocumentSuccessor {
@@ -551,8 +526,44 @@ mod tests {
     use std::{
         ffi::CString,
         fs::{self, File},
+        path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    fn exact_selection(
+        issuer: &NativeInvocationIssuer,
+        view: ViewId,
+        path: PathBuf,
+        owner: NativeRequestOwner,
+    ) -> NativeSaveDestination {
+        let binding = issuer
+            .issue_existing_document_save(
+                Surface::Docs,
+                view,
+                NativeSaveSelection::ExactPath(path),
+                owner,
+                CancelToken::default(),
+            )
+            .unwrap();
+        NativeSaveDestination::from_exact_selection(binding).unwrap()
+    }
+
+    fn write_direct_snapshot(
+        parent: &File,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> file_commit::CommittedWriteSnapshot {
+        let direct = file_commit::prepare_direct(parent, path)
+            .unwrap()
+            .open()
+            .unwrap();
+        match direct.write_owned(bytes.to_vec()) {
+            file_commit::DirectOwnedWriteAttempt::Completed(
+                file_commit::DirectOwnedWriteOutcome::Committed(snapshot),
+            ) => snapshot,
+            _ => panic!("synthetic direct write lacked a receipt"),
+        }
+    }
 
     #[test]
     fn committed_output_requires_actual_publication_and_exact_creator_lineage() {
@@ -581,66 +592,44 @@ mod tests {
         .publish()
         .unwrap();
         let source_view = ViewId(1);
-        let source_generation = RendererGeneration::new();
         let source_owner = NativeRequestOwner {
             view: source_view,
-            context: NativeContext::with_owner_loss((), source_generation, CancelToken::default())
-                .with_document_lease(RendererGeneration::new()),
+            context: NativeContext::with_owner_loss(
+                (),
+                RendererGeneration::new(),
+                CancelToken::default(),
+            )
+            .with_document_lease(RendererGeneration::new()),
         };
         let issuer = NativeInvocationIssuer::new(CancelToken::default());
-        let binding = issuer
-            .issue_existing_document_save(
-                Surface::Docs,
-                source_view,
-                NativeSaveSelection::ExactPath(path.clone()),
-                source_owner,
-                CancelToken::default(),
-            )
-            .unwrap();
-        let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-        let other_owner = selection.binding().owner().clone();
-        let other_binding = issuer
-            .issue_existing_document_save(
-                Surface::Docs,
-                source_view,
-                NativeSaveSelection::ExactPath(dir.join("other.pdf")),
-                other_owner,
-                CancelToken::default(),
-            )
-            .unwrap();
-        let other_selection = NativeSaveDestination::from_exact_selection(other_binding).unwrap();
+        let selection = exact_selection(&issuer, source_view, path.clone(), source_owner);
+        let other_selection = exact_selection(
+            &issuer,
+            source_view,
+            dir.join("other.pdf"),
+            selection.binding().owner().clone(),
+        );
         let scope = Arc::new(NativeOutputScope {
             participants: vec![],
             cancel: CancelToken::default(),
             pending: CancelToken::default(),
             additional: vec![],
         });
-        assert!(
-            NativeCommittedOutput::from_publication_admitted(
-                other_selection,
-                commit.clone(),
-                scope.clone()
-            )
-            .is_err()
-        );
+        let admit = |sel, receipt| {
+            NativeCommittedOutput::from_publication_admitted(sel, receipt, scope.clone())
+        };
+        assert!(admit(other_selection, commit.clone()).is_err());
         fs::rename(&path, dir.join("moved.pdf")).unwrap();
         fs::write(&path, b"replacement").unwrap();
         let read = commit.read_bounded(1024, || false).unwrap();
         assert_eq!(read.bytes(), b"synthetic");
-        let output = SavedPublication::Native(
-            NativeCommittedOutput::from_publication_admitted(
-                selection.clone(),
-                commit,
-                scope.clone(),
-            )
-            .unwrap(),
-        );
+        let output = SavedPublication::Native(admit(selection.clone(), commit).unwrap());
         let cancelled = CancelToken::default();
         cancelled.cancel();
-        assert!(
-            matches!(output.read_input(1024, &[], &cancelled, &CancelToken::default(), &[]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted)
-        );
+        assert!(matches!(
+            output.read_input(1024, &[], &cancelled, &CancelToken::default(), &[]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted
+        ));
         assert_eq!(
             output
                 .read_input(
@@ -655,45 +644,17 @@ mod tests {
             b"synthetic"
         );
         let direct_path = dir.join("direct.pdf");
-        let direct = file_commit::prepare_direct(&parent, &direct_path)
-            .unwrap()
-            .open()
-            .unwrap();
-        let snapshot = match direct.write_owned(b"actually written".to_vec()) {
-            file_commit::DirectOwnedWriteAttempt::Completed(
-                file_commit::DirectOwnedWriteOutcome::Committed(snapshot),
-            ) => snapshot,
-            _ => panic!("synthetic direct write lacked a receipt"),
-        };
+        let snapshot = write_direct_snapshot(&parent, &direct_path, b"actually written");
         assert!(NativeSavedInput::from_written_snapshot(output.clone(), snapshot).is_err());
-        let direct = file_commit::prepare_direct(&parent, &direct_path)
-            .unwrap()
-            .open()
-            .unwrap();
-        let snapshot = match direct.write_owned(b"written snapshot".to_vec()) {
-            file_commit::DirectOwnedWriteAttempt::Completed(
-                file_commit::DirectOwnedWriteOutcome::Committed(snapshot),
-            ) => snapshot,
-            _ => panic!("synthetic direct write lacked a receipt"),
-        };
-        let direct_binding = issuer
-            .issue_existing_document_save(
-                Surface::Docs,
-                source_view,
-                NativeSaveSelection::ExactPath(direct_path),
-                selection.binding().owner().clone(),
-                CancelToken::default(),
-            )
-            .unwrap();
-        let direct_selection = NativeSaveDestination::from_exact_selection(direct_binding).unwrap();
-        let direct_output = SavedPublication::Native(
-            NativeCommittedOutput::from_publication_admitted(
-                direct_selection,
-                snapshot.receipt().clone(),
-                scope,
-            )
-            .unwrap(),
+        let snapshot = write_direct_snapshot(&parent, &direct_path, b"written snapshot");
+        let direct_selection = exact_selection(
+            &issuer,
+            source_view,
+            direct_path,
+            selection.binding().owner().clone(),
         );
+        let direct_output =
+            SavedPublication::Native(admit(direct_selection, snapshot.receipt().clone()).unwrap());
         let written = NativeSavedInput::from_written_snapshot(direct_output, snapshot).unwrap();
         assert_eq!(written.kind(), NativeSavedInputKind::WrittenSnapshot);
         assert_eq!(written.bytes(), b"written snapshot");
@@ -722,10 +683,11 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let owner = NativeRequestOwner {
+        let make_owner = |generation: RendererGeneration| NativeRequestOwner {
             view,
-            context: NativeContext::with_owner_loss((), created.clone(), CancelToken::default()),
+            context: NativeContext::with_owner_loss((), generation, CancelToken::default()),
         };
+        let owner = make_owner(created.clone());
         assert!(target.register_from_native_admitted(owner.clone()).is_err());
         reservation
             .with_initial_owner(&browser, |transition| {
@@ -733,27 +695,20 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let foreign = NativeRequestOwner {
-            view,
-            context: NativeContext::with_owner_loss(
-                (),
-                RendererGeneration::new(),
-                CancelToken::default(),
-            ),
-        };
-        assert!(target.register_from_native_admitted(foreign).is_err());
+        assert!(
+            target
+                .register_from_native_admitted(make_owner(RendererGeneration::new()))
+                .is_err()
+        );
         let document = target.register_from_native_admitted(owner.clone()).unwrap();
         assert!(target.register_from_native_admitted(owner.clone()).is_err());
         assert_eq!(
             document.target().with_registered_state(&owner, || 7),
             Some(7)
         );
-        let alias = NativeRequestOwner {
-            view,
-            context: NativeContext::with_owner_loss((), created.clone(), CancelToken::default()),
-        };
+        let alias = make_owner(created);
         assert_eq!(document.target().with_registered_state(&alias, || 7), None);
-        let renewal = document.prepare_owner_successor(alias.clone()).unwrap();
+        let renewal = document.prepare_owner_successor(alias).unwrap();
         let renewed = reservation
             .with_owner(&browser, |transition| {
                 Ok(renewal.validate_in_transition(transition)?.commit())
@@ -763,9 +718,9 @@ mod tests {
         assert_eq!(target.with_registered_state(renewed.owner(), || 7), Some(7));
         assert!(
             reservation
-                .with_owner(&browser, |transition| {
-                    renewal.validate_in_transition(transition).map(|_| ())
-                })
+                .with_owner(&browser, |transition| renewal
+                    .validate_in_transition(transition)
+                    .map(|_| ()))
                 .is_err()
         );
         let rejected = reservation.prepare_replacement(&browser).unwrap();
@@ -783,8 +738,7 @@ mod tests {
         let next = target.prepare_successor(&plan).unwrap();
         let (successor, superseded, ()) = plan
             .commit(|transition, _| {
-                let adoption = next.validate_in_transition(transition)?;
-                adoption.commit();
+                next.validate_in_transition(transition)?.commit();
                 Ok(())
             })
             .unwrap();

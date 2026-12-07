@@ -6,31 +6,18 @@
 //! what the handlers judge: the arguments, the sheets session lookup and the
 //! look-only mode of a headless export.
 
-use std::rc::Rc;
-
 use jscompat::{JsonValue, json_value_to_serde, number_to_string, to_primitive};
 use serde_json::{Map, Value, json};
 use shell_contract::Batch;
 use shell_contract::error::IpcError;
-use shell_contract::ipc::{CallContext, ChannelKind, Handler, RegisterError, Registry, Responder};
+use shell_contract::ipc::{CallContext, RegisterError, Registry};
 use shell_contract::value::IpcValue;
+use shell_ipc_common::route::register_routes;
+use shell_ipc_common::value::thrown as error;
 
 use super::host::LegacyProjectStoreHost;
 use super::{json_of, to_ipc};
 use crate::home_files::HomeFilesHost;
-
-/// `new Error(message)` thrown by a handler
-fn error(message: impl Into<String>) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: message.into(),
-    }
-}
-
-/// what an `Error` of the store says
-fn thrown(message: String) -> IpcError {
-    error(message)
-}
 
 /// `args.<key>` of the handler's one argument: a `TypeError` for `null` and
 /// `undefined`, as V8 words it
@@ -63,8 +50,8 @@ fn plain(value: Option<&JsonValue>) -> Value {
     value.map_or(Value::Null, json_value_to_serde)
 }
 
+#[derive(Clone)]
 struct Handle {
-    kind: &'static str,
     store: LegacyProjectStoreHost,
     home: HomeFilesHost,
 }
@@ -86,7 +73,7 @@ impl Handle {
         // trace of the file
         let look_only = self.store.headless();
         if !look_only {
-            self.store.ensure_default_project().map_err(thrown)?;
+            self.store.ensure_default_project().map_err(error)?;
         }
         let file_path = read(args, "filePath")?;
         let mut resolved: Option<JsonValue> = file_path.cloned();
@@ -113,7 +100,7 @@ impl Handle {
         } else {
             self.store.resolve_chat_for_file(&path)
         };
-        found.map(|value| to_ipc(&value)).map_err(thrown)
+        found.map(|value| to_ipc(&value)).map_err(error)
     }
 
     fn append_chat(&self, args: Option<&JsonValue>) -> Result<IpcValue, IpcError> {
@@ -163,7 +150,7 @@ impl Handle {
                 &plain(read(args, "chatId")?),
                 &Value::Object(message),
             )
-            .map_err(thrown)?;
+            .map_err(error)?;
         Ok(IpcValue::Undefined)
     }
 
@@ -177,7 +164,7 @@ impl Handle {
         self.store
             .load_chat(&project_id, &chat_id, &limit)
             .map(|messages| to_ipc(&messages))
-            .map_err(thrown)
+            .map_err(error)
     }
 
     fn rebind_chat(
@@ -201,13 +188,13 @@ impl Handle {
                 .store
                 .rebind_chat_to_file(&project_id, &temp, &plain(Some(&path)))
                 .map(|value| to_ipc(&value))
-                .map_err(thrown);
+                .map_err(error);
         }
         let new_chat = read(args, "newChatId")?;
         if truthy(new_chat) {
             self.store
                 .rebind_chat(&project_id, &temp, &plain(new_chat))
-                .map_err(thrown)?;
+                .map_err(error)?;
         }
         let chat = match new_chat {
             None | Some(JsonValue::Null) => read(args, "tempChatId")?,
@@ -228,40 +215,23 @@ fn field_ipc(value: Option<&JsonValue>) -> IpcValue {
     }
 }
 
-impl Handler for Handle {
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let args = args.first().and_then(json_of);
-        let args = args.as_ref();
-        reply.reply(match self.kind {
-            "resolveChat" => self.resolve_chat(cx, args),
-            "appendChat" => self.append_chat(args),
-            "loadChat" => self.load_chat(args),
-            _ => self.rebind_chat(cx, args),
-        })
-    }
-}
-
 pub(super) fn register(
     registry: &mut dyn Registry,
     store: &LegacyProjectStoreHost,
     home: &HomeFilesHost,
 ) -> Result<(), RegisterError> {
-    for (kind, channel) in [
-        ("resolveChat", "project:resolveChat"),
-        ("appendChat", "project:appendChat"),
-        ("loadChat", "project:loadChat"),
-        ("rebindChat", "project:rebindChat"),
-    ] {
-        registry.register(
-            Batch::W,
-            channel,
-            ChannelKind::Invoke,
-            Rc::new(Handle {
-                kind,
-                store: store.clone(),
-                home: home.clone(),
-            }),
-        )?;
-    }
-    Ok(())
+    let h = Handle {
+        store: store.clone(),
+        home: home.clone(),
+    };
+    register_routes(
+        registry,
+        Batch::W,
+        shell_ipc_common::ipc_routes!(h, {
+            invoke "project:resolveChat" => |h, cx, args| h.resolve_chat(cx, args.0.first().and_then(json_of).as_ref()),
+            invoke "project:appendChat" => |h, _, args| h.append_chat(args.0.first().and_then(json_of).as_ref()),
+            invoke "project:loadChat" => |h, _, args| h.load_chat(args.0.first().and_then(json_of).as_ref()),
+            invoke "project:rebindChat" => |h, cx, args| h.rebind_chat(cx, args.0.first().and_then(json_of).as_ref()),
+        }),
+    )
 }

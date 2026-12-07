@@ -124,15 +124,7 @@ struct MediaState {
     signals: Vec<(MediaCallId, CancelToken)>,
 }
 
-thread_local! {
-    static CORES: RefCell<Vec<Rc<Core>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with the core registered at `index`, on the core thread
-fn with_core<R>(index: usize, f: impl FnOnce(&Rc<Core>) -> R) -> Option<R> {
-    let core = CORES.with(|cores| cores.borrow().get(index).cloned())?;
-    Some(f(&core))
-}
+crate::core_table!(Core);
 
 impl Core {
     fn build(
@@ -666,21 +658,13 @@ impl SlidesAi for SlidesAiPort {
     }
 
     fn slides_ai_snapshot_restore(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let owner = match native_owner(cx) {
-            Ok(owner) => owner,
-            Err(error) => return reply.reply(Err(error)),
-        };
         let id = match args.first() {
             Some(IpcValue::Number(id)) => *id,
             _ => f64::NAN,
         };
-        let restored = self
-            .core
-            .sessions()
-            .map(|sessions| sessions.snapshot_restore(&owner, id))
-            .transpose()
-            .map(|value| value.flatten().unwrap_or(IpcValue::Null));
-        reply.reply(restored)
+        reply_with_native_session(&self.core, cx, reply, |sessions, owner| {
+            sessions.snapshot_restore(owner, id)
+        });
     }
 
     fn slides_ai_tool_capabilities(
@@ -692,6 +676,33 @@ impl SlidesAi for SlidesAiPort {
         let mut host = Ai::new(&self.core);
         reply.reply(Ok(from_json(&slides_ai_tool_capabilities(&mut host))))
     }
+}
+
+fn with_native_session<T>(
+    core: &Core,
+    cx: &CallContext,
+    run: impl FnOnce(
+        &dyn SlidesAiSessions,
+        &shell_contract::ipc::NativeRequestOwner,
+    ) -> Result<Option<T>, IpcError>,
+) -> Result<Option<T>, IpcError> {
+    let owner = native_owner(cx)?;
+    core.sessions()
+        .map(|sessions| run(sessions.as_ref(), &owner))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn reply_with_native_session(
+    core: &Core,
+    cx: &CallContext,
+    reply: Responder,
+    run: impl FnOnce(
+        &dyn SlidesAiSessions,
+        &shell_contract::ipc::NativeRequestOwner,
+    ) -> Result<Option<IpcValue>, IpcError>,
+) {
+    reply.reply(with_native_session(core, cx, run).map(|value| value.unwrap_or(IpcValue::Null)));
 }
 
 impl MediaCallAbort for SlidesAiPort {
@@ -726,16 +737,9 @@ pub struct SlidesAiProposalPort {
 
 impl SlidesAiProposal for SlidesAiProposalPort {
     fn slides_ai_proposal_accept(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let owner = match native_owner(cx) {
-            Ok(owner) => owner,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let accepted = self
-            .core
-            .sessions()
-            .map(|sessions| sessions.proposal_accept(&owner))
-            .transpose()
-            .map(|value| value.flatten());
+        let accepted = with_native_session(&self.core, cx, |sessions, owner| {
+            sessions.proposal_accept(owner)
+        });
         reply.reply(accepted.map(|accepted| match accepted {
             Some((slides, snapshot_id)) => IpcValue::Object(vec![
                 ("slides".into(), slides),
@@ -779,17 +783,9 @@ impl SlidesAiProposal for SlidesAiProposalPort {
     }
 
     fn slides_ai_run_hold(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let owner = match native_owner(cx) {
-            Ok(owner) => owner,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let held = self
-            .core
-            .sessions()
-            .map(|sessions| sessions.run_hold(&owner))
-            .transpose()
-            .map(|value| value.flatten().unwrap_or(IpcValue::Null));
-        reply.reply(held)
+        reply_with_native_session(&self.core, cx, reply, |sessions, owner| {
+            sessions.run_hold(owner)
+        });
     }
 }
 

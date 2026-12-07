@@ -354,7 +354,6 @@ impl DocsActorDisposal {
                 })
             }
         };
-        drop(detach);
         if !accepted {
             return done(DocsDisposalOutcome::NotRetired {
                 actor: Box::new(self),

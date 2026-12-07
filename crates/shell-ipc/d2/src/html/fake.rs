@@ -2,19 +2,17 @@
 //! TypeScript side of tools/ipc-diff (groups/d2/html-fakes.ts) answers the
 //! same case keys and writes the same log lines.
 
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use main_core::packages::electron_utils::safe_remote_url::{
-    FetchError, FetchInit, Fetcher, GlobalDispatcher, LookupAddress, Resolver, Response,
-};
+use main_core::packages::electron_utils::safe_remote_url::{Fetcher, Resolver};
 use main_core::packages::electron_utils::unsaved_files::UNSAVED_CHANGES_MESSAGE;
 use serde_json::{Value, json};
 use shell_contract::{ViewId, WindowId};
 
 use super::odt_export::{OdtConversion, ReportItem};
 use super::{Handoff, HtmlEngine, HtmlShell, ParsedFile};
+pub(crate) use crate::fake_support::{NoNetwork, ProbeLog, hex};
 
 #[cfg(test)]
 type PendingFileGuard = (Box<dyn FnOnce(Result<(), String>)>, Result<(), String>);
@@ -33,73 +31,40 @@ pub(super) fn finish_file_guard() {
     }
 }
 
-/// ipc-probe's call log (tools/ipc-diff/README.md, "Batch hosts")
-pub(crate) type ProbeLog = Arc<Mutex<Vec<Value>>>;
-
-/// Answers by method name from a case object: `case[<method>]` is the
-/// answer; an array is consumed one item per call (its last item repeats).
-/// Every call is recorded as `"<method> <argument>"` for the unit tests; the
-/// probe's log gets the lines a fake writes with [`Answers::log`].
+/// Answers by method name from a case object, recording calls for unit tests.
 pub(crate) struct Answers {
-    case: Value,
-    queued: Mutex<HashMap<String, VecDeque<Value>>>,
+    inner: crate::fake_support::CaseAnswers,
     pub calls: Mutex<Vec<String>>,
-    probe: Option<ProbeLog>,
 }
 
 impl Answers {
     pub(crate) fn new(case: &Value, probe: Option<ProbeLog>) -> Self {
-        let mut queued = HashMap::new();
-        if let Value::Object(map) = case {
-            for (k, v) in map {
-                let q: VecDeque<Value> = match v {
-                    Value::Array(items) => items.iter().cloned().collect(),
-                    other => VecDeque::from([other.clone()]),
-                };
-                queued.insert(k.clone(), q);
-            }
-        }
         Answers {
-            case: case.clone(),
-            queued: Mutex::new(queued),
+            inner: crate::fake_support::CaseAnswers::new(case, probe),
             calls: Mutex::new(Vec::new()),
-            probe,
         }
     }
 
-    /// one line of the probe's log
     pub(crate) fn log(&self, line: Value) {
-        if let Some(probe) = &self.probe {
-            probe.lock().unwrap().push(line)
-        }
+        self.inner.log(line);
     }
 
-    /// the case's key as written
     pub(crate) fn raw(&self, key: &str) -> Option<&Value> {
-        self.case.get(key)
+        self.inner.raw(key)
     }
 
     pub(crate) fn has(&self, key: &str) -> bool {
-        self.raw(key).is_some()
+        self.inner.has(key)
     }
 
-    /// whether `path` is in the case's list under `key`
     pub(crate) fn listed(&self, key: &str, path: &str) -> bool {
-        self.raw(key)
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|i| i.as_str() == Some(path)))
+        self.inner.listed(key, path)
     }
 
     /// the answer for `method`, recording the call
     pub(crate) fn answer(&self, method: &str, arg: impl std::fmt::Display) -> Option<Value> {
         self.calls.lock().unwrap().push(format!("{method} {arg}"));
-        let mut queued = self.queued.lock().unwrap();
-        let q = queued.get_mut(method)?;
-        if q.len() > 1 {
-            q.pop_front()
-        } else {
-            q.front().cloned()
-        }
+        self.inner.next_repeat(method)
     }
 
     pub(crate) fn bool(&self, method: &str, arg: impl std::fmt::Display, default: bool) -> bool {
@@ -185,43 +150,9 @@ pub(crate) fn odt_answer(answer: Option<Value>) -> Result<OdtConversion, String>
     }
 }
 
-/// the hex of bytes, as the log writes them
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// the text of a file the engine is handed, as the log writes it
 pub(crate) fn file_text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
-}
-
-/// A resolver and fetcher with no network: every lookup fails
-pub(crate) struct NoNetwork;
-
-impl Resolver for NoNetwork {
-    fn lookup_all(&mut self, host: &str) -> Result<Vec<LookupAddress>, FetchError> {
-        Err(FetchError(format!("getaddrinfo ENOTFOUND {host}")))
-    }
-}
-
-impl Fetcher for NoNetwork {
-    fn global_dispatcher(&mut self) -> GlobalDispatcher {
-        GlobalDispatcher::NotAnObject
-    }
-    fn fetch<'signal>(
-        &mut self,
-        url: &str,
-        _init: &FetchInit<'_, 'signal>,
-    ) -> Result<Box<dyn Response + 'signal>, FetchError> {
-        Err(FetchError(format!("fetch failed: {url}")))
-    }
-    fn close_dispatcher(&mut self) {}
-    fn sleep(
-        &mut self,
-        _ms: f64,
-        _: Option<&dyn main_core::packages::electron_utils::safe_remote_url::AbortSignal>,
-    ) {
-    }
 }
 
 /// The HTML editor's engine and shell hooks in one fake. Case keys, the
@@ -488,25 +419,344 @@ impl HtmlEngine for FakeHtml {
     }
 }
 
+pub(crate) fn fake_new_document_dir(
+    answers: &Answers,
+    view: ViewId,
+    file_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !answers.has("write_new_document") {
+        return Ok(None);
+    }
+    answers.log(json!(["writeNewDocument", view.0, file_name]));
+    match answers.answer("write_new_document", format!("{} {file_name}", view.0)) {
+        Some(Value::String(path)) => Ok(Some(PathBuf::from(path).join(file_name))),
+        Some(Value::Object(error)) => Err(error
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("failed")
+            .to_owned()),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn fake_asset_stage(
+    answers: &Arc<Answers>,
+    view: ViewId,
+    tracked: bool,
+    open: Option<&str>,
+    save: Option<&str>,
+    duplicate_err: &'static str,
+) -> super::RecoveryAssetStage {
+    let answers = answers.clone();
+    let open = open.map(str::to_owned);
+    let save = save.map(str::to_owned);
+    let mut once = Some(());
+    super::RecoveryAssetStage {
+        commit: Box::new(move || {
+            once.take().ok_or(duplicate_err)?;
+            answers.answer(
+                "asset_paths_changed",
+                format!("{} {tracked} {:?} {:?}", view.0, open, save),
+            );
+            Ok(true)
+        }),
+        subscribe: Box::new(|| Box::new(|_| Ok(()))),
+    }
+}
+
+macro_rules! fake_text_shell_methods {
+    () => {
+        fn is_headless(&self) -> bool {
+            self.answers.bool("is_headless", "", false)
+        }
+        fn ui_lang(&self) -> String {
+            self.answers
+                .string("ui_lang", "")
+                .unwrap_or_else(|| "en".into())
+        }
+        fn now_ms(&self) -> f64 {
+            self.answers.now_ms()
+        }
+        fn reload(&self, view: ViewId) {
+            self.answers.answer("reload", view.0);
+            self.answers.log(json!(["webContents.reload", view.0]));
+        }
+        fn is_path_open_elsewhere(&self, path: &str) -> bool {
+            self.answers.listed("open_elsewhere", path)
+        }
+        fn open_generated_path(&self, path: &Path) -> bool {
+            if !self.answers.has("open_generated_path") {
+                return false;
+            }
+            self.answers
+                .log(json!(["openGeneratedPath", path.to_string_lossy()]));
+            self.answers
+                .bool("open_generated_path", path.display(), false)
+        }
+        fn new_document_dir(&self, view: ViewId) -> Option<PathBuf> {
+            if !self.answers.has("new_document_dir") {
+                return None;
+            }
+            self.answers.log(json!(["newDocumentDir", view.0]));
+            self.answers
+                .string("new_document_dir", view.0)
+                .map(Into::into)
+        }
+        fn write_new_document(
+            &self,
+            view: ViewId,
+            file_name: &str,
+            bytes: &[u8],
+        ) -> Result<Option<PathBuf>, String> {
+            let Some(path) =
+                crate::html::fake::fake_new_document_dir(&self.answers, view, file_name)?
+            else {
+                return Ok(None);
+            };
+            std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+            Ok(Some(path))
+        }
+        fn write_new_document_owned(
+            &self,
+            _origin: &shell_contract::ipc::NativeRequestOwner,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            _cancel: &shell_contract::runtime::CancelToken,
+            _pending: &shell_contract::runtime::CancelToken,
+            _effects: &shell_contract::hosts::OwnedEffectsHost,
+            admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
+            file_name: &str,
+            bytes: &[u8],
+        ) -> Result<Option<PathBuf>, String> {
+            let Some(path) = crate::html::fake::fake_new_document_dir(
+                &self.answers,
+                destination.view,
+                file_name,
+            )?
+            else {
+                return Ok(None);
+            };
+            main_core::packages::electron_utils::atomic_write::owned::write_file(
+                &path.to_string_lossy(),
+                bytes,
+                admission,
+            )
+            .map_err(|error| error.message)?;
+            Ok(Some(path))
+        }
+        fn write_new_document_existing_document(
+            &self,
+            binding: &shell_contract::ipc::NativeExistingDocumentBinding,
+            _participants: &[shell_contract::ipc::NativeRequestOwner],
+            cancel: &shell_contract::runtime::CancelToken,
+            pending: &shell_contract::runtime::CancelToken,
+            _additional: &[shell_contract::runtime::CancelToken],
+            effects: &shell_contract::hosts::OwnedEffectsHost,
+            admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
+            file_name: &str,
+            bytes: &[u8],
+        ) -> Result<Option<PathBuf>, String> {
+            let owner = binding.owner();
+            self.write_new_document_owned(
+                owner, owner, cancel, pending, effects, admission, file_name, bytes,
+            )
+        }
+        fn asset_paths_changed(
+            &self,
+            view: ViewId,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<(), String> {
+            self.answers.answer(
+                "asset_paths_changed",
+                format!("{} {tracked} {:?} {:?}", view.0, open, save),
+            );
+            Ok(())
+        }
+        fn asset_paths_changed_owned(
+            &self,
+            origin: &shell_contract::ipc::NativeRequestOwner,
+            captured: &[shell_contract::ipc::NativeRequestOwner],
+            cancel: &shell_contract::runtime::CancelToken,
+            pending: &shell_contract::runtime::CancelToken,
+            additional: &[shell_contract::runtime::CancelToken],
+            effects: &shell_contract::hosts::OwnedEffectsHost,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<(), String> {
+            let destination = captured
+                .first()
+                .ok_or("the asset destination was not captured")?;
+            let extra = additional.iter().collect::<Vec<_>>();
+            effects.with_owned_effect_many_extra(
+                origin,
+                captured,
+                cancel,
+                pending,
+                &extra,
+                &mut || self.asset_paths_changed(destination.view, tracked, open, save),
+            )
+        }
+        fn prepare_native_save_asset_paths(
+            &self,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<crate::html::RecoveryAssetStage, String> {
+            Ok(crate::html::fake::fake_asset_stage(
+                &self.answers,
+                destination.view,
+                tracked,
+                open,
+                save,
+                "fake native save grant was already published",
+            ))
+        }
+        fn prepare_saved_document_asset_paths(
+            &self,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<crate::html::SavedAssetStage, String> {
+            let mut stage = self.prepare_native_save_asset_paths(destination, true, open, save)?;
+            let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let committed = published.clone();
+            let mut commit = stage.commit;
+            stage.commit = Box::new(move || {
+                let done = commit()?;
+                if done {
+                    committed.store(true, std::sync::atomic::Ordering::SeqCst)
+                }
+                Ok(done)
+            });
+            let answers = self.answers.clone();
+            let view = destination.view;
+            let revoke = Box::new(move || {
+                if !published.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("fake saved asset grant was not published".into());
+                }
+                answers.answer("saved_asset_revoke", view.0.to_string());
+                Ok(())
+            });
+            Ok(crate::html::SavedAssetStage { stage, revoke })
+        }
+        fn prepare_recovery_asset_paths(
+            &self,
+            target: &shell_contract::ipc::RecoveryOpenTarget,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<Box<dyn FnMut() -> Result<(), String> + Send>, String> {
+            let mut stage = crate::html::fake::fake_asset_stage(
+                &self.answers,
+                target.view(),
+                tracked,
+                open,
+                save,
+                "fake recovery asset grant was already published",
+            );
+            Ok(Box::new(move || (stage.commit)().map(|_| ())))
+        }
+        fn prepare_rename_asset_paths_recovery(
+            &self,
+            _receipt: &shell_contract::ipc::RecoverySeedReceipt,
+            _receiver: &shell_contract::ipc::NativeRequestOwner,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            _participants: &[shell_contract::ipc::NativeRequestOwner],
+            _cancel: &shell_contract::runtime::CancelToken,
+            _pending: &shell_contract::runtime::CancelToken,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<crate::html::RecoveryAssetStage, String> {
+            Ok(crate::html::fake::fake_asset_stage(
+                &self.answers,
+                destination.view,
+                tracked,
+                open,
+                save,
+                "fake recovery rename grant was already published",
+            ))
+        }
+        fn file_saved(&self, view: ViewId, path: &Path) {
+            self.answers
+                .answer("file_saved", format!("{} {}", view.0, path.display()));
+            self.answers
+                .log(json!(["fileSavedHook", view.0, path.to_string_lossy()]));
+        }
+        fn file_saved_owned(
+            &self,
+            origin: shell_contract::ipc::NativeRequestOwner,
+            destination: shell_contract::ipc::NativeRequestOwner,
+            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
+            cancel: shell_contract::runtime::CancelToken,
+            pending: shell_contract::runtime::CancelToken,
+            additional: Vec<shell_contract::runtime::CancelToken>,
+            effects: shell_contract::hosts::OwnedEffectsHost,
+            path: PathBuf,
+            then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
+        ) {
+            let extra = additional.iter().collect::<Vec<_>>();
+            let result = effects.with_owned_effect_many_extra(
+                &origin,
+                &participants,
+                &cancel,
+                &pending,
+                &extra,
+                &mut || {
+                    self.file_saved(destination.view, &path);
+                    Ok(())
+                },
+            );
+            then(result.map(|()| shell_contract::hosts::SavedFile {
+                path,
+                session: shell_contract::hosts::SavedSessionReceipt::NoPublication,
+            }));
+        }
+        fn file_saved_native(
+            &self,
+            destination: shell_contract::ipc::NativeSaveDestination,
+            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
+            cancel: shell_contract::runtime::CancelToken,
+            pending: shell_contract::runtime::CancelToken,
+            additional: Vec<shell_contract::runtime::CancelToken>,
+            effects: shell_contract::hosts::OwnedEffectsHost,
+            then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
+        ) {
+            let path = destination.path().to_path_buf();
+            let view = destination.binding().owner().view;
+            let extra = additional.iter().collect::<Vec<_>>();
+            let result = effects.with_existing_document_destination_effect(
+                &destination,
+                &path,
+                &participants,
+                &cancel,
+                &pending,
+                &extra,
+                &mut || {
+                    self.file_saved(view, &path);
+                    Ok(())
+                },
+            );
+            then(result.map(|()| shell_contract::hosts::SavedFile {
+                path,
+                session: shell_contract::hosts::SavedSessionReceipt::NoPublication,
+            }));
+        }
+        fn register_generated_actor_cleanup(
+            &self,
+            _wake: crate::docs::hosts::GeneratedActorWake,
+        ) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> {
+            Ok(Box::new(crate::docs::hosts::fake_generated::NoCleanup))
+        }
+    };
+}
+pub(crate) use fake_text_shell_methods;
+
 impl HtmlShell for FakeHtml {
-    fn is_headless(&self) -> bool {
-        self.answers.bool("is_headless", "", false)
-    }
-    fn ui_lang(&self) -> String {
-        self.answers
-            .string("ui_lang", "")
-            .unwrap_or_else(|| "en".into())
-    }
-    fn now_ms(&self) -> f64 {
-        self.answers.now_ms()
-    }
-    fn reload(&self, view: ViewId) {
-        self.answers.answer("reload", view.0);
-        self.answers.log(json!(["webContents.reload", view.0]));
-    }
-    fn is_path_open_elsewhere(&self, path: &str) -> bool {
-        self.answers.listed("open_elsewhere", path)
-    }
+    fake_text_shell_methods!();
     fn assert_file_saved(&self, path: &str, then: Box<dyn FnOnce(Result<(), String>)>) {
         let result = if self.answers.listed("unsaved_files", path) {
             Err(UNSAVED_CHANGES_MESSAGE.to_owned())
@@ -520,319 +770,12 @@ impl HtmlShell for FakeHtml {
         }
         then(result);
     }
-    fn open_generated_path(&self, path: &Path) -> bool {
-        if !self.answers.has("open_generated_path") {
-            return false;
-        }
-        self.answers
-            .log(json!(["openGeneratedPath", path.to_string_lossy()]));
-        self.answers
-            .bool("open_generated_path", path.display(), false)
-    }
-    fn new_document_dir(&self, view: ViewId) -> Option<PathBuf> {
-        if !self.answers.has("new_document_dir") {
-            return None;
-        }
-        self.answers.log(json!(["newDocumentDir", view.0]));
-        self.answers
-            .string("new_document_dir", view.0)
-            .map(Into::into)
-    }
-    fn write_new_document(
-        &self,
-        view: ViewId,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<Option<PathBuf>, String> {
-        if !self.answers.has("write_new_document") {
-            return Ok(None);
-        }
-        self.answers
-            .log(json!(["writeNewDocument", view.0, file_name]));
-        let answer = self
-            .answers
-            .answer("write_new_document", format!("{} {file_name}", view.0));
-        let dir: PathBuf = match answer {
-            Some(Value::String(path)) => path.into(),
-            Some(Value::Object(error)) => {
-                return Err(error
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed")
-                    .to_owned());
-            }
-            _ => return Ok(None),
-        };
-        let path = dir.join(file_name);
-        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-        Ok(Some(path))
-    }
-    fn write_new_document_owned(
-        &self,
-        _origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        _cancel: &shell_contract::runtime::CancelToken,
-        _pending: &shell_contract::runtime::CancelToken,
-        _effects: &shell_contract::hosts::OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<Option<PathBuf>, String> {
-        if !self.answers.has("write_new_document") {
-            return Ok(None);
-        }
-        self.answers
-            .log(json!(["writeNewDocument", destination.view.0, file_name]));
-        let answer = self.answers.answer(
-            "write_new_document",
-            format!("{} {file_name}", destination.view.0),
-        );
-        let dir: PathBuf = match answer {
-            Some(Value::String(path)) => path.into(),
-            Some(Value::Object(error)) => {
-                return Err(error
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed")
-                    .to_owned());
-            }
-            _ => return Ok(None),
-        };
-        let path = dir.join(file_name);
-        main_core::packages::electron_utils::atomic_write::owned::write_file(
-            &path.to_string_lossy(),
-            bytes,
-            admission,
-        )
-        .map_err(|error| error.message)?;
-        Ok(Some(path))
-    }
-    fn write_new_document_existing_document(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        _participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        _additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<Option<PathBuf>, String> {
-        let owner = binding.owner();
-        self.write_new_document_owned(
-            owner, owner, cancel, pending, effects, admission, file_name, bytes,
-        )
-    }
-    fn asset_paths_changed(
-        &self,
-        view: ViewId,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<(), String> {
-        self.answers.answer(
-            "asset_paths_changed",
-            format!("{} {tracked} {:?} {:?}", view.0, open, save),
-        );
-        Ok(())
-    }
-    fn asset_paths_changed_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        captured: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<(), String> {
-        let destination = captured
-            .first()
-            .ok_or("the asset destination was not captured")?;
-        let extra = additional.iter().collect::<Vec<_>>();
-        effects.with_owned_effect_many_extra(origin, captured, cancel, pending, &extra, &mut || {
-            self.asset_paths_changed(destination.view, tracked, open, save)
-        })
-    }
-    fn prepare_native_save_asset_paths(
-        &self,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<super::RecoveryAssetStage, String> {
-        let answers = self.answers.clone();
-        let view = destination.view;
-        let open = open.map(str::to_owned);
-        let save = save.map(str::to_owned);
-        let mut once = Some(());
-        Ok(super::RecoveryAssetStage {
-            commit: Box::new(move || {
-                once.take()
-                    .ok_or("fake native save grant was already published")?;
-                answers.answer(
-                    "asset_paths_changed",
-                    format!("{} {tracked} {:?} {:?}", view.0, open, save),
-                );
-                Ok(true)
-            }),
-            subscribe: Box::new(|| Box::new(|_| Ok(()))),
-        })
-    }
-    fn prepare_saved_document_asset_paths(
-        &self,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<super::SavedAssetStage, String> {
-        let mut stage = self.prepare_native_save_asset_paths(destination, true, open, save)?;
-        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let committed = published.clone();
-        let mut commit = stage.commit;
-        stage.commit = Box::new(move || {
-            let done = commit()?;
-            if done {
-                committed.store(true, std::sync::atomic::Ordering::SeqCst)
-            }
-            Ok(done)
-        });
-        let answers = self.answers.clone();
-        let view = destination.view;
-        let revoke = Box::new(move || {
-            if !published.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("fake saved asset grant was not published".into());
-            }
-            answers.answer("saved_asset_revoke", view.0.to_string());
-            Ok(())
-        });
-        Ok(super::SavedAssetStage { stage, revoke })
-    }
-    fn prepare_recovery_asset_paths(
-        &self,
-        target: &shell_contract::ipc::RecoveryOpenTarget,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<Box<dyn FnMut() -> Result<(), String> + Send>, String> {
-        let answers = self.answers.clone();
-        let view = target.view();
-        let open = open.map(str::to_owned);
-        let save = save.map(str::to_owned);
-        let mut once = Some(());
-        Ok(Box::new(move || {
-            once.take()
-                .ok_or("fake recovery asset grant was already published")?;
-            answers.answer(
-                "asset_paths_changed",
-                format!("{} {tracked} {:?} {:?}", view.0, open, save),
-            );
-            Ok(())
-        }))
-    }
-    fn prepare_rename_asset_paths_recovery(
-        &self,
-        _receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        _receiver: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        _participants: &[shell_contract::ipc::NativeRequestOwner],
-        _cancel: &shell_contract::runtime::CancelToken,
-        _pending: &shell_contract::runtime::CancelToken,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<super::RecoveryAssetStage, String> {
-        let answers = self.answers.clone();
-        let view = destination.view;
-        let open = open.map(str::to_owned);
-        let save = save.map(str::to_owned);
-        let mut once = Some(());
-        Ok(super::RecoveryAssetStage {
-            commit: Box::new(move || {
-                once.take()
-                    .ok_or("fake recovery rename grant was already published")?;
-                answers.answer(
-                    "asset_paths_changed",
-                    format!("{} {tracked} {:?} {:?}", view.0, open, save),
-                );
-                Ok(true)
-            }),
-            subscribe: Box::new(|| Box::new(|_| Ok(()))),
-        })
-    }
     fn asset_present_owner(&self, view: ViewId, owner: Option<ViewId>) -> Result<(), String> {
         self.answers.answer(
             "asset_present_owner",
             format!("{} {:?}", view.0, owner.map(|v| v.0)),
         );
         Ok(())
-    }
-    fn file_saved(&self, view: ViewId, path: &Path) {
-        self.answers
-            .answer("file_saved", format!("{} {}", view.0, path.display()));
-        self.answers
-            .log(json!(["fileSavedHook", view.0, path.to_string_lossy()]));
-    }
-    fn file_saved_owned(
-        &self,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        path: PathBuf,
-        then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
-    ) {
-        let extra = additional.iter().collect::<Vec<_>>();
-        let result = effects.with_owned_effect_many_extra(
-            &origin,
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || {
-                self.file_saved(destination.view, &path);
-                Ok(())
-            },
-        );
-        then(result.map(|()| shell_contract::hosts::SavedFile {
-            path,
-            session: shell_contract::hosts::SavedSessionReceipt::NoPublication,
-        }));
-    }
-    fn file_saved_native(
-        &self,
-        destination: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
-    ) {
-        let path = destination.path().to_path_buf();
-        let view = destination.binding().owner().view;
-        let extra = additional.iter().collect::<Vec<_>>();
-        let result = effects.with_existing_document_destination_effect(
-            &destination,
-            &path,
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            &mut || {
-                self.file_saved(view, &path);
-                Ok(())
-            },
-        );
-        then(result.map(|()| shell_contract::hosts::SavedFile {
-            path,
-            session: shell_contract::hosts::SavedSessionReceipt::NoPublication,
-        }));
     }
     fn provisional_title(&self, view: ViewId, title: &str) {
         self.answers
@@ -945,12 +888,6 @@ impl HtmlShell for FakeHtml {
             effects,
             move |path| Ok(generated_open(&answers, kind, path)),
         ))
-    }
-    fn register_generated_actor_cleanup(
-        &self,
-        _wake: crate::docs::hosts::GeneratedActorWake,
-    ) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> {
-        Ok(Box::new(crate::docs::hosts::fake_generated::NoCleanup))
     }
     fn take_generate_handoff_owned(
         &self,

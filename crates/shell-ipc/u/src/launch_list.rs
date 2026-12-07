@@ -13,11 +13,10 @@ use std::rc::Rc;
 use main_core::shell::launch_recovery::{
     GateGet, GateSubmit, LaunchListGate, RecoveryListItem, RecoveryListResult,
 };
-use shell_contract::ipc::{CallContext, ChannelKind, RegisterError, Registry, Reply, Responder};
+use shell_contract::ipc::{CallContext, RegisterError, Registry, Reply, Responder};
 use shell_contract::{Batch, IpcError, IpcValue, MainWindowHost};
-
-use crate::handler;
-use crate::value::to_js;
+use shell_ipc_common::route::register_invoke_later;
+use shell_ipc_common::value::to_js_typeof as to_js;
 
 pub const GET: &str = "recovery:get-launch-list";
 pub const SUBMIT: &str = "recovery:submit-launch-list";
@@ -273,21 +272,10 @@ pub(crate) fn register(registry: &mut dyn Registry, list: LaunchList) -> Result<
     CURRENT.with(|current| *current.borrow_mut() = Some(list.clone()));
 
     let l = list.clone();
-    registry.register(
-        Batch::U,
-        GET,
-        ChannelKind::Invoke,
-        handler(move |cx: &CallContext, _, reply: Responder| l.get(cx, reply)),
-    )?;
-    let l = list;
-    registry.register(
-        Batch::U,
-        SUBMIT,
-        ChannelKind::Invoke,
-        handler(
-            move |cx: &CallContext, args: Vec<IpcValue>, reply: Responder| {
-                l.submit(cx, args.first(), reply)
-            },
-        ),
-    )
+    register_invoke_later(registry, Batch::U, GET, move |cx, _, reply| {
+        l.get(cx, reply)
+    })?;
+    register_invoke_later(registry, Batch::U, SUBMIT, move |cx, args, reply| {
+        list.submit(cx, args.first(), reply)
+    })
 }

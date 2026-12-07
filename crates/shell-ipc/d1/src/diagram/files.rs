@@ -259,7 +259,7 @@ impl DiagramViews {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = show_save_dialog_with_memory(
             &mut memory,
-            &mut HostDialog(&*self.0.dialogs),
+            &mut HostDialog::new(&*self.0.dialogs),
             parent.as_ref(),
             options,
             None,

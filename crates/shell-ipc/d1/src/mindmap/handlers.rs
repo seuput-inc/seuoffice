@@ -50,7 +50,7 @@ pub(super) fn pick_save_path(
         .dialog_memory
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut dialog = HostDialog(&*app.0.dialogs);
+    let mut dialog = HostDialog::new(&*app.0.dialogs);
     let picked =
         show_save_dialog_with_memory(&mut memory, &mut dialog, parent.as_ref(), options, fallback);
     let JsonValue::Object(picked) = &picked else {
@@ -284,14 +284,11 @@ fn parse_reply(kind: Ask, reply: &IpcValue) -> Option<Result<Answer, String>> {
 }
 
 pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
-    let mut routes = Vec::new();
-
-    let a = app.clone();
-    routes.push(route::invoke_later(
-        "mindmap:consume-pending",
-        move |cx, _args, reply| {
+    let app = app.clone();
+    let mut routes = shell_ipc_common::ipc_routes!(app, {
+        later "mindmap:consume-pending" => |a, cx, _args, reply| {
             let reply = match super::saved_open::dispatch(
-                &a,
+                a,
                 cx,
                 super::saved_open::WaitKind::Pending,
                 reply,
@@ -307,20 +304,11 @@ pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
             });
             reply.reply(result);
         },
-    ));
-    let a = app.clone();
-    routes.push(route::invoke(
-        "mindmap:recovery-initialized",
-        move |cx, args| super::recovery_open::initialized(&a, cx, args),
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke_later(
-        "mindmap:open-file",
-        move |cx, args, reply| {
+        invoke "mindmap:recovery-initialized" => |a, cx, args| super::recovery_open::initialized(a, cx, args),
+        later "mindmap:open-file" => |a, cx, args, reply| {
             let path = args.str(0).unwrap_or("").to_owned();
             let reply = match super::saved_open::dispatch(
-                &a,
+                a,
                 cx,
                 super::saved_open::WaitKind::Open(path),
                 reply,
@@ -328,88 +316,51 @@ pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
                 Ok(()) => return,
                 Err(reply) => reply,
             };
-            reply.reply(open_file(&a, cx, args));
+            reply.reply(open_file(a, cx, args));
         },
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke_later(
-        "mindmap:save",
-        move |cx, args, responder| super::owned_save::save(&a, cx, args, responder),
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke_later(
-        "mindmap:save-into-project",
-        move |cx, args, responder| super::owned_save::save_into_project(&a, cx, args, responder),
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke("mindmap:open-link", move |_cx, args| {
-        open_link(&a, args)
-    }));
-
-    let a = app.clone();
-    routes.push(route::send("mindmap:dirty-changed", move |cx, args| {
-        let view = cx.sender.view;
-        let mut state = a.0.state.borrow_mut();
-        let revision = state.revisions.entry(view).or_default();
-        *revision = revision.saturating_add(1);
-        if matches!(args.get(0), IpcValue::Bool(true)) && !state.unopened.contains_key(&view) {
-            state.dirty.insert(view);
-        } else {
-            state.dirty.remove(&view);
-        }
-        Ok(())
-    }));
-
-    let a = app.clone();
-    routes.push(route::send("mindmap:close-save-result", move |cx, args| {
-        let waiter = a.0.state.borrow_mut().close_waiters.take(cx.sender.view);
-        if let Some(waiter) = waiter {
-            waiter(Wait::Answer(matches!(args.get(0), IpcValue::Bool(true))));
-        }
-        Ok(())
-    }));
-
-    // safety net for menu saves the renderer declined without invoking save()
-    // (still loading, or a file that did not open): the save handler itself
-    // resolves the normal path
-    let a = app.clone();
-    routes.push(route::send("mindmap:save-request-ack", move |cx, args| {
-        if let Some(id) = args.str(1) {
-            return a.save_ack_owned(
-                cx,
-                id,
-                matches!(args.get(0), IpcValue::Bool(true)),
-                args.str(2),
-            );
-        }
-        let waiter = a.0.state.borrow_mut().save_waiters.take(cx.sender.view);
-        if let Some(waiter) = waiter {
-            waiter(Wait::Answer(matches!(args.get(0), IpcValue::Bool(true))));
-        }
-        Ok(())
-    }));
-
-    let a = app.clone();
-    routes.push(route::send(
-        "mindmap:make-from-document",
-        move |cx, _args| {
+        later "mindmap:save" => |a, cx, args, responder| super::owned_save::save(a, cx, args, responder),
+        later "mindmap:save-into-project" => |a, cx, args, responder| super::owned_save::save_into_project(a, cx, args, responder),
+        invoke "mindmap:open-link" => |a, _cx, args| open_link(a, args),
+        send "mindmap:dirty-changed" => |a, cx, args| {
+            let view = cx.sender.view;
+            let mut state = a.0.state.borrow_mut();
+            let revision = state.revisions.entry(view).or_default();
+            *revision = revision.saturating_add(1);
+            if matches!(args.get(0), IpcValue::Bool(true)) && !state.unopened.contains_key(&view) {
+                state.dirty.insert(view);
+            } else {
+                state.dirty.remove(&view);
+            }
+            Ok(())
+        },
+        send "mindmap:close-save-result" => |a, cx, args| {
+            let waiter = a.0.state.borrow_mut().close_waiters.take(cx.sender.view);
+            if let Some(waiter) = waiter {
+                waiter(Wait::Answer(matches!(args.get(0), IpcValue::Bool(true))));
+            }
+            Ok(())
+        },
+        send "mindmap:save-request-ack" => |a, cx, args| {
+            if let Some(id) = args.str(1) {
+                return a.save_ack_owned(
+                    cx,
+                    id,
+                    matches!(args.get(0), IpcValue::Bool(true)),
+                    args.str(2),
+                );
+            }
+            let waiter = a.0.state.borrow_mut().save_waiters.take(cx.sender.view);
+            if let Some(waiter) = waiter {
+                waiter(Wait::Answer(matches!(args.get(0), IpcValue::Bool(true))));
+            }
+            Ok(())
+        },
+        send "mindmap:make-from-document" => |a, cx, _args| {
             a.0.shell.make_from_document(cx.clone());
             Ok(())
         },
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke("mindmap:recovery-copy", move |cx, args| {
-        recovery_copy(&a, cx, args)
-    }));
-
-    let a = app.clone();
-    routes.push(route::send(
-        "mindmap:recovery-copy-now-done",
-        move |cx, args| {
+        invoke "mindmap:recovery-copy" => |a, cx, args| recovery_copy(a, cx, args),
+        send "mindmap:recovery-copy-now-done" => |a, cx, args| {
             let Some(generation) = args.num(0) else {
                 return Ok(());
             };
@@ -426,46 +377,39 @@ pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
             a.finish_copy_now(cx.sender.view, Some(generation as u64), result);
             Ok(())
         },
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke("mindmap:handoff-take", move |cx, _args| {
-        let view = cx.sender.view;
-        if a.opens_file(view) {
-            return Ok(IpcValue::Null);
-        }
-        let consumer = super::owned_save::native_owner(cx)?;
-        let Some(handoff) =
-            a.0.shell
-                .take_generate_handoff_owned(&consumer, &cx.cancel)
-                .map_err(thrown)?
-        else {
-            return Ok(IpcValue::Null);
-        };
-        a.0.state
-            .borrow_mut()
-            .taken_handoff
-            .insert(view, handoff.id.clone());
-        Ok(obj([
-            ("id", string(handoff.id)),
-            (
-                "sourcePaths",
-                IpcValue::Array(
-                    handoff
-                        .materials
-                        .iter()
-                        .map(|m| string(m.path.clone()))
-                        .collect(),
+        invoke "mindmap:handoff-take" => |a, cx, _args| {
+            let view = cx.sender.view;
+            if a.opens_file(view) {
+                return Ok(IpcValue::Null);
+            }
+            let consumer = super::owned_save::native_owner(cx)?;
+            let Some(handoff) =
+                a.0.shell
+                    .take_generate_handoff_owned(&consumer, &cx.cancel)
+                    .map_err(thrown)?
+            else {
+                return Ok(IpcValue::Null);
+            };
+            a.0.state
+                .borrow_mut()
+                .taken_handoff
+                .insert(view, handoff.id.clone());
+            Ok(obj([
+                ("id", string(handoff.id)),
+                (
+                    "sourcePaths",
+                    IpcValue::Array(
+                        handoff
+                            .materials
+                            .iter()
+                            .map(|m| string(m.path.clone()))
+                            .collect(),
+                    ),
                 ),
-            ),
-            ("prompt", string(handoff.text)),
-        ]))
-    }));
-
-    let a = app.clone();
-    routes.push(route::send(
-        "mindmap:handoff-run-started",
-        move |cx, args| {
+                ("prompt", string(handoff.text)),
+            ]))
+        },
+        send "mindmap:handoff-run-started" => |a, cx, args| {
             let view = cx.sender.view;
             let Some((id, paths)) = reported_paths(args.get(0)) else {
                 return Ok(());
@@ -487,21 +431,18 @@ pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
             }
             Ok(())
         },
-    ));
-
-    let a = app.clone();
-    routes.push(route::invoke("mindmap:seed-take", move |cx, _args| {
-        if let Some(seed) = a.take_recovery_seed(cx)? {
-            return Ok(seed);
-        }
-        let view = cx.sender.view;
-        if a.opens_file(view) {
-            return Ok(IpcValue::Null);
-        }
-        Ok(a.take_seed_for(cx)?
-            .map_or(IpcValue::Null, |seed| seed.to_value()))
-    }));
-
+        invoke "mindmap:seed-take" => |a, cx, _args| {
+            if let Some(seed) = a.take_recovery_seed(cx)? {
+                return Ok(seed);
+            }
+            let view = cx.sender.view;
+            if a.opens_file(view) {
+                return Ok(IpcValue::Null);
+            }
+            Ok(a.take_seed_for(cx)?
+                .map_or(IpcValue::Null, |seed| seed.to_value()))
+        },
+    });
     for (channel, kind) in [
         ("mindmap:outline-result", Ask::Outline),
         ("mindmap:bytes-result", Ask::Bytes),
@@ -518,7 +459,6 @@ pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
             Ok(())
         }));
     }
-
     let _ = num;
     routes
 }

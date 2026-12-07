@@ -32,7 +32,7 @@ pub(super) fn owners(provided: &Provided) -> Rc<RefCell<Owners>> {
     owners
 }
 
-pub struct GenerateRollback {
+struct HandoffRollbackCore {
     view: ViewId,
     created: RendererGeneration,
     reservation: shell_contract::ipc::NativeClosureReservation,
@@ -40,34 +40,34 @@ pub struct GenerateRollback {
     identity: Rc<Cell<bool>>,
     owners: Rc<RefCell<Owners>>,
     store: Rc<RefCell<HandoffStore>>,
-    queue: RefCell<GenerateQueueReceipt>,
     displaced: RefCell<Option<Ownership>>,
     done: Cell<bool>,
     closed: Cell<bool>,
 }
-impl GenerateRollback {
-    pub fn rollback(&self) -> Result<(), String> {
-        if self.done.get() {
-            return Ok(());
-        }
-        if self.queue.borrow().was_consumed() {
-            self.done.set(true);
-            return Ok(());
-        }
-        if !self.created.is_active() && !self.closed.get() {
-            return Err("The generate handoff lacks an exact close proof".into());
-        }
-        let mut owners = self.owners.borrow_mut();
-        if !owners
+
+impl HandoffRollbackCore {
+    fn is_current(&self, owners: &Owners) -> bool {
+        owners
             .0
             .get(&self.view)
             .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.identity))
-        {
-            return Err("The generate handoff ownership was replaced before rollback".into());
+    }
+
+    fn rollback_with(
+        &self,
+        label: &str,
+        undo: impl FnOnce(&mut HandoffStore) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.created.is_active() && !self.closed.get() {
+            return Err(format!("The {label} handoff lacks an exact close proof"));
         }
-        self.store
-            .borrow_mut()
-            .rollback_generate_handoff(&mut self.queue.borrow_mut())?;
+        let mut owners = self.owners.borrow_mut();
+        if !self.is_current(&owners) {
+            return Err(format!(
+                "The {label} handoff ownership was replaced before rollback"
+            ));
+        }
+        undo(&mut self.store.borrow_mut())?;
         owners.0.remove(&self.view);
         if let Some(previous) = self
             .displaced
@@ -80,36 +80,37 @@ impl GenerateRollback {
         self.done.set(true);
         Ok(())
     }
-    pub fn retire_closed(
+
+    fn retire_closed(
         &self,
+        label: &str,
         proof: &shell_contract::ipc::NativeClosureReceipt,
     ) -> Result<(), String> {
         if !proof.matches(&self.reservation, self.view, &self.created) {
-            return Err("The generate handoff close proof does not match".into());
+            return Err(format!("The {label} handoff close proof does not match"));
         }
         self.closed.set(true);
         Ok(())
     }
-    pub fn retire_superseded(
+
+    fn retire_superseded_with(
         &self,
+        label: &str,
         proof: &shell_contract::ipc::NativeBrowserSuperseded,
+        on_store: impl FnOnce(&mut HandoffStore),
     ) -> Result<(), String> {
         if !self
             .browser
             .as_ref()
             .is_some_and(|browser| proof.matches(&self.reservation, browser))
         {
-            return Err("The generate handoff supersession proof does not match".into());
+            return Err(format!(
+                "The {label} handoff supersession proof does not match"
+            ));
         }
         let mut owners = self.owners.borrow_mut();
-        self.store
-            .borrow_mut()
-            .retire_superseded_handoff(&mut self.queue.borrow_mut());
-        if owners
-            .0
-            .get(&self.view)
-            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.identity))
-        {
+        on_store(&mut self.store.borrow_mut());
+        if self.is_current(&owners) {
             owners.0.remove(&self.view);
         }
         self.identity.set(false);
@@ -118,30 +119,28 @@ impl GenerateRollback {
         Ok(())
     }
 
-    pub fn retire_adopted(
+    fn retire_adopted_with(
         &self,
+        label: &str,
         proof: &shell_contract::ipc::NativeClosureReceipt,
+        consumed: bool,
+        skip_when_done: bool,
+        on_store: impl FnOnce(&mut HandoffStore) -> Result<(), String>,
     ) -> Result<(), String> {
         if !proof.matches(&self.reservation, self.view, &self.created)
             || proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed
         {
-            return Err("The adopted generate close proof does not match".into());
+            return Err(format!("The adopted {label} close proof does not match"));
         }
-        if self.done.get() && !self.queue.borrow().was_consumed() {
+        if skip_when_done && self.done.get() {
             return Ok(());
         }
-        let consumed = self.queue.borrow().was_consumed();
         let mut owners = self.owners.borrow_mut();
-        let current = owners
-            .0
-            .get(&self.view)
-            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.identity));
+        let current = self.is_current(&owners);
         if !current && !consumed {
-            return Err("The adopted generate ownership was replaced".into());
+            return Err(format!("The adopted {label} ownership was replaced"));
         }
-        self.store
-            .borrow_mut()
-            .retire_adopted_handoff(&mut self.queue.borrow_mut())?;
+        on_store(&mut self.store.borrow_mut())?;
         if current {
             owners.0.remove(&self.view);
         }
@@ -150,83 +149,149 @@ impl GenerateRollback {
     }
 }
 
-pub struct ConvertedRollback {
+struct PreparedCore {
     view: ViewId,
     created: RendererGeneration,
     reservation: shell_contract::ipc::NativeClosureReservation,
-    browser: Option<shell_contract::ipc::NativeBrowserOwner>,
+    browser: shell_contract::ipc::NativeBrowserOwner,
+    source: NativeRequestOwner,
+    effects: OwnedEffectsHost,
     identity: Rc<Cell<bool>>,
     owners: Rc<RefCell<Owners>>,
     store: Rc<RefCell<HandoffStore>>,
-    event: RefCell<ConvertedEventReceipt>,
-    displaced: RefCell<Option<Ownership>>,
-    done: Cell<bool>,
-    closed: Cell<bool>,
 }
-impl ConvertedRollback {
-    pub fn rollback(&self) -> Result<(), String> {
-        if self.done.get() {
-            return Ok(());
-        }
-        if !self.created.is_active() && !self.closed.get() {
-            return Err("The converted handoff lacks an exact close proof".into());
+
+impl PreparedCore {
+    fn commit_with<P, T>(
+        self,
+        label: &str,
+        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        initialize: &mut dyn FnMut() -> Result<(), String>,
+        payload: P,
+        can_commit: impl FnOnce(&HandoffStore, &P) -> bool,
+        commit_store: impl FnOnce(&mut HandoffStore, P) -> T,
+    ) -> Result<(HandoffRollbackCore, T), String> {
+        if !transition.matches(&self.reservation)
+            || !(transition.matches_owner(&self.browser)
+                || transition.proposes_owner(&self.browser))
+        {
+            return Err(format!(
+                "The {label} handoff browser transition does not match"
+            ));
         }
         let mut owners = self.owners.borrow_mut();
-        if !owners
-            .0
-            .get(&self.view)
-            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.identity))
+        let mut store = self.store.borrow_mut();
+        if (owners.0.capacity() == owners.0.len() && !owners.0.contains_key(&self.view))
+            || !can_commit(&store, &payload)
         {
-            return Err("The converted handoff ownership was replaced before rollback".into());
+            return Err(format!("The {label} handoff capacity was consumed"));
         }
-        self.store
-            .borrow_mut()
-            .rollback_generate_converted(&mut self.event.borrow_mut())?;
-        owners.0.remove(&self.view);
-        if let Some(previous) = self
-            .displaced
-            .borrow_mut()
-            .take()
-            .filter(|owner| owner.identity.get())
-        {
-            owners.0.insert(self.view, previous);
-        }
-        self.done.set(true);
-        Ok(())
+        initialize()?;
+        let committed = commit_store(&mut store, payload);
+        let displaced = owners.0.insert(
+            self.view,
+            Ownership {
+                identity: self.identity.clone(),
+                created: self.created.clone(),
+                effects: self.effects,
+                _source_provenance: self.source,
+            },
+        );
+        drop(store);
+        drop(owners);
+        Ok((
+            HandoffRollbackCore {
+                view: self.view,
+                created: self.created,
+                reservation: self.reservation,
+                browser: Some(self.browser),
+                identity: self.identity,
+                owners: self.owners,
+                store: self.store,
+                displaced: RefCell::new(displaced),
+                done: Cell::new(false),
+                closed: Cell::new(false),
+            },
+            committed,
+        ))
     }
+}
+
+pub struct GenerateRollback {
+    core: HandoffRollbackCore,
+    queue: RefCell<GenerateQueueReceipt>,
+}
+
+impl GenerateRollback {
+    pub fn rollback(&self) -> Result<(), String> {
+        if self.core.done.get() {
+            return Ok(());
+        }
+        if self.queue.borrow().was_consumed() {
+            self.core.done.set(true);
+            return Ok(());
+        }
+        self.core.rollback_with("generate", |store| {
+            store.rollback_generate_handoff(&mut self.queue.borrow_mut())
+        })
+    }
+
     pub fn retire_closed(
         &self,
         proof: &shell_contract::ipc::NativeClosureReceipt,
     ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, self.view, &self.created) {
-            return Err("The converted handoff close proof does not match".into());
-        }
-        self.closed.set(true);
-        Ok(())
+        self.core.retire_closed("generate", proof)
     }
+
     pub fn retire_superseded(
         &self,
         proof: &shell_contract::ipc::NativeBrowserSuperseded,
     ) -> Result<(), String> {
-        if !self
-            .browser
-            .as_ref()
-            .is_some_and(|browser| proof.matches(&self.reservation, browser))
-        {
-            return Err("The converted handoff supersession proof does not match".into());
+        self.core
+            .retire_superseded_with("generate", proof, |store| {
+                store.retire_superseded_handoff(&mut self.queue.borrow_mut());
+            })
+    }
+
+    pub fn retire_adopted(
+        &self,
+        proof: &shell_contract::ipc::NativeClosureReceipt,
+    ) -> Result<(), String> {
+        let consumed = self.queue.borrow().was_consumed();
+        self.core
+            .retire_adopted_with("generate", proof, consumed, !consumed, |store| {
+                store.retire_adopted_handoff(&mut self.queue.borrow_mut())
+            })
+    }
+}
+
+pub struct ConvertedRollback {
+    core: HandoffRollbackCore,
+    event: RefCell<ConvertedEventReceipt>,
+}
+
+impl ConvertedRollback {
+    pub fn rollback(&self) -> Result<(), String> {
+        if self.core.done.get() {
+            return Ok(());
         }
-        let mut owners = self.owners.borrow_mut();
-        if owners
-            .0
-            .get(&self.view)
-            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.identity))
-        {
-            owners.0.remove(&self.view);
-        }
-        self.identity.set(false);
-        self.displaced.borrow_mut().take();
-        self.done.set(true);
-        Ok(())
+        self.core.rollback_with("converted", |store| {
+            store.rollback_generate_converted(&mut self.event.borrow_mut())
+        })
+    }
+
+    pub fn retire_closed(
+        &self,
+        proof: &shell_contract::ipc::NativeClosureReceipt,
+    ) -> Result<(), String> {
+        self.core.retire_closed("converted", proof)
+    }
+
+    pub fn retire_superseded(
+        &self,
+        proof: &shell_contract::ipc::NativeBrowserSuperseded,
+    ) -> Result<(), String> {
+        self.core.retire_superseded_with("converted", proof, |_| {})
     }
 
     pub fn retire_adopted(
@@ -234,26 +299,8 @@ impl ConvertedRollback {
         proof: &shell_contract::ipc::NativeClosureReceipt,
         consumed: bool,
     ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, self.view, &self.created)
-            || proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed
-        {
-            return Err("The adopted conversion close proof does not match".into());
-        }
-        if self.done.get() {
-            return Ok(());
-        }
-        let mut owners = self.owners.borrow_mut();
-        if owners
-            .0
-            .get(&self.view)
-            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.identity))
-        {
-            owners.0.remove(&self.view);
-        } else if !consumed {
-            return Err("The adopted conversion ownership was replaced".into());
-        }
-        self.done.set(true);
-        Ok(())
+        self.core
+            .retire_adopted_with("conversion", proof, consumed, true, |_| Ok(()))
     }
 }
 
@@ -292,16 +339,8 @@ pub fn handoff_consumer(cx: &CallContext) -> Result<NativeRequestOwner, String> 
 }
 
 pub struct PreparedGenerateHandoff {
-    view: ViewId,
+    core: PreparedCore,
     queue: main_core::packages::electron_utils::generate_handoff::PreparedGenerateQueue,
-    source: NativeRequestOwner,
-    created: RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    browser: shell_contract::ipc::NativeBrowserOwner,
-    effects: OwnedEffectsHost,
-    identity: Rc<Cell<bool>>,
-    owners: Rc<RefCell<Owners>>,
-    store: Rc<RefCell<HandoffStore>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,16 +368,18 @@ pub fn prepare_generate_handoff(
         .borrow_mut()
         .prepare_generate_queue(f64::from(view.0), handoff)?;
     Ok(PreparedGenerateHandoff {
-        view,
+        core: PreparedCore {
+            view,
+            created,
+            reservation,
+            browser,
+            source,
+            effects,
+            identity: Rc::new(Cell::new(true)),
+            owners,
+            store,
+        },
         queue,
-        source,
-        created,
-        reservation,
-        browser,
-        effects,
-        identity: Rc::new(Cell::new(true)),
-        owners,
-        store,
     })
 }
 
@@ -348,44 +389,17 @@ impl PreparedGenerateHandoff {
         transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
         initialize: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<GenerateRollback, String> {
-        if !transition.matches(&self.reservation)
-            || !(transition.matches_owner(&self.browser)
-                || transition.proposes_owner(&self.browser))
-        {
-            return Err("The generate handoff browser transition does not match".into());
-        }
-        let mut metadata = self.owners.borrow_mut();
-        let mut store = self.store.borrow_mut();
-        if metadata.0.capacity() == metadata.0.len() && !metadata.0.contains_key(&self.view)
-            || !store.can_commit_generate_queue(&self.queue)
-        {
-            return Err("The generate handoff capacity was consumed".into());
-        }
-        initialize()?;
-        let queue = store.commit_generate_queue(self.queue);
-        let displaced = metadata.0.insert(
-            self.view,
-            Ownership {
-                identity: self.identity.clone(),
-                created: self.created.clone(),
-                effects: self.effects,
-                _source_provenance: self.source,
-            },
-        );
-        drop(store);
-        drop(metadata);
+        let (core, queue) = self.core.commit_with(
+            "generate",
+            transition,
+            initialize,
+            self.queue,
+            HandoffStore::can_commit_generate_queue,
+            HandoffStore::commit_generate_queue,
+        )?;
         Ok(GenerateRollback {
-            view: self.view,
-            created: self.created,
-            reservation: self.reservation,
-            browser: Some(self.browser),
-            identity: self.identity,
-            owners: self.owners,
-            store: self.store,
+            core,
             queue: RefCell::new(queue),
-            displaced: RefCell::new(displaced),
-            done: Cell::new(false),
-            closed: Cell::new(false),
         })
     }
 }
@@ -441,50 +455,41 @@ pub fn queue_generate_handoff_owned(
         },
     )?;
     Ok(GenerateRollback {
-        view,
-        created,
-        reservation,
-        browser: None,
-        identity,
-        owners: metadata,
-        store,
+        core: HandoffRollbackCore {
+            view,
+            created,
+            reservation,
+            browser: None,
+            identity,
+            owners: metadata,
+            store,
+            displaced: RefCell::new(displaced),
+            done: Cell::new(false),
+            closed: Cell::new(false),
+        },
         queue: RefCell::new(queue),
-        displaced: RefCell::new(displaced),
-        done: Cell::new(false),
-        closed: Cell::new(false),
     })
 }
 
-fn authority(
+fn with_owned_authority<T>(
     provided: &Provided,
     consumer: &NativeRequestOwner,
-) -> Result<Option<Ownership>, String> {
+    cancel: &CancelToken,
+    changed_error: &str,
+    run: impl FnOnce(&mut HandoffStore, &Rc<RefCell<Owners>>, &Ownership) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
     let metadata = owners(provided);
-    let ownership = metadata.borrow().0.get(&consumer.view).cloned();
-    let Some(ownership) = ownership else {
+    let Some(authority) = metadata.borrow().0.get(&consumer.view).cloned() else {
         return Ok(None);
     };
     let renderer = consumer
         .context
         .renderer()
         .ok_or("The handoff consumer has no authenticated renderer")?;
-    if !renderer.same_generation(&ownership.created) {
+    if !renderer.same_generation(&authority.created) {
         return Err("The handoff belongs to another renderer lifetime".into());
     }
-    Ok(Some(ownership))
-}
-
-pub fn take_generate_handoff_owned(
-    provided: &Provided,
-    target: GenerateHandoffTarget,
-    consumer: &NativeRequestOwner,
-    cancel: &CancelToken,
-) -> Result<Option<GenerateHandoff>, String> {
-    let Some(authority) = authority(provided, consumer)? else {
-        return Ok(None);
-    };
     let store = super::shared_handoff_store(provided);
-    let metadata = owners(provided);
     controlled(
         |effect| {
             authority
@@ -498,12 +503,25 @@ pub fn take_generate_handoff_owned(
                 .get(&consumer.view)
                 .is_some_and(|current| Rc::ptr_eq(&current.identity, &authority.identity))
             {
-                return Err("The handoff ownership changed before consumption".into());
+                return Err(changed_error.into());
             }
-            Ok(store
-                .borrow_mut()
-                .take_generate_handoff(target, f64::from(consumer.view.0)))
+            run(&mut store.borrow_mut(), &metadata, &authority)
         },
+    )
+}
+
+pub fn take_generate_handoff_owned(
+    provided: &Provided,
+    target: GenerateHandoffTarget,
+    consumer: &NativeRequestOwner,
+    cancel: &CancelToken,
+) -> Result<Option<GenerateHandoff>, String> {
+    with_owned_authority(
+        provided,
+        consumer,
+        cancel,
+        "The handoff ownership changed before consumption",
+        |store, _, _| Ok(store.take_generate_handoff(target, f64::from(consumer.view.0))),
     )
 }
 
@@ -515,28 +533,14 @@ pub fn report_generate_run_started_owned(
     attached_paths: &[String],
     now_ms: f64,
 ) -> Result<Option<GenerateRunStarted>, String> {
-    let Some(authority) = authority(provided, consumer)? else {
-        return Ok(None);
-    };
-    let store = super::shared_handoff_store(provided);
-    let metadata = owners(provided);
     let mut retired = None;
-    let result = controlled(
-        |effect| {
-            authority
-                .effects
-                .with_owned_effect(consumer, consumer, cancel, cancel, effect)
-        },
-        || {
-            if !metadata
-                .borrow()
-                .0
-                .get(&consumer.view)
-                .is_some_and(|current| Rc::ptr_eq(&current.identity, &authority.identity))
-            {
-                return Err("The handoff ownership changed before its run was recorded".into());
-            }
-            let result = store.borrow_mut().report_generate_run_started(
+    let result = with_owned_authority(
+        provided,
+        consumer,
+        cancel,
+        "The handoff ownership changed before its run was recorded",
+        |store, metadata, authority| {
+            let result = store.report_generate_run_started(
                 target,
                 f64::from(consumer.view.0),
                 attached_paths,
@@ -560,15 +564,7 @@ pub fn report_generate_run_started_owned(
 }
 
 pub struct PreparedConverted {
-    view: ViewId,
-    created: RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    browser: shell_contract::ipc::NativeBrowserOwner,
-    source: NativeRequestOwner,
-    effects: OwnedEffectsHost,
-    identity: Rc<Cell<bool>>,
-    owners: Rc<RefCell<Owners>>,
-    store: Rc<RefCell<HandoffStore>>,
+    core: PreparedCore,
     event: main_core::packages::electron_utils::generate_handoff::PreparedConvertedEvent,
 }
 
@@ -606,15 +602,17 @@ pub fn prepare_generate_converted(
         .try_reserve(1)
         .map_err(|error| error.to_string())?;
     Ok(PreparedConverted {
-        view,
-        created,
-        reservation,
-        browser,
-        source,
-        effects,
-        identity: Rc::new(Cell::new(true)),
-        owners,
-        store,
+        core: PreparedCore {
+            view,
+            created,
+            reservation,
+            browser,
+            source,
+            effects,
+            identity: Rc::new(Cell::new(true)),
+            owners,
+            store,
+        },
         event,
     })
 }
@@ -625,44 +623,17 @@ impl PreparedConverted {
         transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
         initialize: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<ConvertedRollback, String> {
-        if !transition.matches(&self.reservation)
-            || !(transition.matches_owner(&self.browser)
-                || transition.proposes_owner(&self.browser))
-        {
-            return Err("The converted handoff browser transition does not match".into());
-        }
-        let mut owners = self.owners.borrow_mut();
-        let mut store = self.store.borrow_mut();
-        if (owners.0.capacity() == owners.0.len() && !owners.0.contains_key(&self.view))
-            || !store.can_commit_generate_converted()
-        {
-            return Err("The converted handoff capacity was consumed".into());
-        }
-        initialize()?;
-        let (_, event) = store.commit_generate_converted(self.event);
-        let displaced = owners.0.insert(
-            self.view,
-            Ownership {
-                identity: self.identity.clone(),
-                created: self.created.clone(),
-                effects: self.effects,
-                _source_provenance: self.source,
-            },
-        );
-        drop(store);
-        drop(owners);
+        let (core, (_, event)) = self.core.commit_with(
+            "converted",
+            transition,
+            initialize,
+            self.event,
+            |store, _| store.can_commit_generate_converted(),
+            HandoffStore::commit_generate_converted,
+        )?;
         Ok(ConvertedRollback {
-            view: self.view,
-            created: self.created,
-            reservation: self.reservation,
-            browser: Some(self.browser),
-            identity: self.identity,
-            owners: self.owners,
-            store: self.store,
+            core,
             event: RefCell::new(event),
-            displaced: RefCell::new(displaced),
-            done: Cell::new(false),
-            closed: Cell::new(false),
         })
     }
 }
@@ -707,17 +678,19 @@ pub fn record_generate_converted_fenced(
         },
     );
     Ok(ConvertedRollback {
-        view,
-        created,
-        reservation,
-        browser: None,
-        identity,
-        owners,
-        store,
+        core: HandoffRollbackCore {
+            view,
+            created,
+            reservation,
+            browser: None,
+            identity,
+            owners,
+            store,
+            displaced: RefCell::new(displaced),
+            done: Cell::new(false),
+            closed: Cell::new(false),
+        },
         event: RefCell::new(event),
-        displaced: RefCell::new(displaced),
-        done: Cell::new(false),
-        closed: Cell::new(false),
     })
 }
 
@@ -744,9 +717,7 @@ pub fn drop_generate_handoff_owned(
 mod tests {
     use super::*;
     use main_core::packages::electron_utils::generate_handoff::Material;
-    use shell_contract::hosts::OwnedEffects;
     use shell_contract::ipc::NativeContext;
-    use std::sync::Arc;
     #[allow(clippy::too_many_arguments)]
     fn queue_generate_handoff_owned(
         provided: &Provided,
@@ -776,1211 +747,8 @@ mod tests {
         )
     }
 
-    #[derive(Default)]
-    struct Effects {
-        events: std::sync::Mutex<Vec<(String, Vec<shell_contract::IpcValue>)>>,
-    }
-    impl OwnedEffects for Effects {
-        fn with_exact_browser_owner_effect(
-            &self,
-            _: &shell_contract::ipc::NativeBrowserOwner,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Exact browser owner is not scripted in the handoff fixture".into())
-        }
-        fn capture_owner(
-            &self,
-            _: ViewId,
-            _: &RendererGeneration,
-        ) -> Result<NativeRequestOwner, String> {
-            panic!("no current-owner lookup in handoff tests")
-        }
-        fn docs_document_identity(&self, owner: &NativeRequestOwner) -> Option<(ViewId, u64)> {
-            owner.context.downcast_ref::<(ViewId, u64)>().copied()
-        }
-        fn with_native_command_preparation_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native command preparation is not scripted in the handoff fixture".into())
-        }
-        fn with_startup_command_creation_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &NativeRequestOwner,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &RendererGeneration,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Startup command creation is not scripted in the handoff fixture".into())
-        }
-        fn with_startup_command_target_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &NativeRequestOwner,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &shell_contract::ipc::NativeInvocationDocument,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Startup command target is not scripted in the handoff fixture".into())
-        }
-        fn with_startup_command_preparation_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &NativeRequestOwner,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Startup command preparation is not scripted in the handoff fixture".into())
-        }
-        fn with_startup_recovery_creation_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &NativeRequestOwner,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &RendererGeneration,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Startup recovery creation is not scripted in the handoff fixture".into())
-        }
-        fn with_startup_recovery_seed_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &NativeRequestOwner,
-            _: &shell_contract::ipc::NativeInvocationTarget,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Startup recovery seed is not scripted in the handoff fixture".into())
-        }
-        fn with_native_command_creation_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &RendererGeneration,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native command creation is not scripted in the handoff fixture".into())
-        }
-        fn with_native_command_target_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &shell_contract::ipc::NativeInvocationDocument,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native command target is not scripted in the handoff fixture".into())
-        }
-        fn settle_recovery_seed_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery settlement is not scripted in the handoff fixture".into())
-        }
-        fn emit_recovery_open_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Recovery events are not scripted in the handoff fixture".into())
-        }
-        fn with_recovery_dialog_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoveryOpenTarget,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &NativeRequestOwner,
-            _: &RendererGeneration,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery dialog is not scripted in the handoff fixture".into())
-        }
-        fn emit_recovery_dialog_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoveryOpenTarget,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &NativeRequestOwner,
-            _: &RendererGeneration,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Recovery dialog events are not scripted in the handoff fixture".into())
-        }
-        fn post_ui_existing_document_save(
-            &self,
-            _: shell_contract::ipc::NativeExistingDocumentBinding,
-            _: Vec<NativeRequestOwner>,
-            _: CancelToken,
-            _: CancelToken,
-            _: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            done(Err(
-                "Native existing-document save is not scripted in the handoff fixture".into(),
-            ));
-        }
-        fn with_existing_document_save_effect(
-            &self,
-            _: &shell_contract::ipc::NativeExistingDocumentBinding,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native existing-document save is not scripted in the handoff fixture".into())
-        }
-        fn with_existing_document_save_effect_extra(
-            &self,
-            _: &shell_contract::ipc::NativeExistingDocumentBinding,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native existing-document save is not scripted in the handoff fixture".into())
-        }
-        fn with_existing_document_same_origin_effect(
-            &self,
-            _: &shell_contract::ipc::NativeExistingDocumentBinding,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native existing-document save is not scripted in the handoff fixture".into())
-        }
-        fn emit_existing_document_save_many_extra(
-            &self,
-            _: &shell_contract::ipc::NativeExistingDocumentBinding,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Native existing-document save is not scripted in the handoff fixture".into())
-        }
-        fn post_ui_existing_document_save_extra(
-            &self,
-            _: shell_contract::ipc::NativeExistingDocumentBinding,
-            _: Vec<NativeRequestOwner>,
-            _: CancelToken,
-            _: CancelToken,
-            _: Vec<CancelToken>,
-            _: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            done(Err(
-                "Native existing-document save is not scripted in the handoff fixture".into(),
-            ));
-        }
-        fn with_owned_effect_many_extra(
-            &self,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Extra-cancellation ownership is not scripted in the handoff fixture".into())
-        }
-        fn emit_owned_many_extra(
-            &self,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Extra-cancellation events are not scripted in the handoff fixture".into())
-        }
-        fn post_ui_owned_many_extra(
-            &self,
-            _: NativeRequestOwner,
-            _: Vec<NativeRequestOwner>,
-            _: CancelToken,
-            _: CancelToken,
-            _: Vec<CancelToken>,
-            _: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            done(Err(
-                "Extra-cancellation UI is not scripted in the handoff fixture".into(),
-            ));
-        }
-        fn with_native_invocation_effect_extra(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationDocument,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native invocation is not scripted in the handoff fixture".into())
-        }
-        fn with_native_save_reload_effect(
-            &self,
-            _: &shell_contract::hosts::NativeSaveReloadReceipt,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native save reload is not scripted in the handoff fixture".into())
-        }
-        fn with_native_save_reload_many_effect_extra(
-            &self,
-            _: &shell_contract::hosts::NativeSaveReloadReceipt,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native save reload is not scripted in the handoff fixture".into())
-        }
-        fn stage_saved_docs_media(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &dyn shell_contract::hosts::DocsMediaStage,
-        ) -> Result<(), String> {
-            Err("Saved Docs media is not scripted in the handoff fixture".into())
-        }
-        fn post_ui_native_saved_document_input(
-            &self,
-            _: shell_contract::ipc::NativeSavedDocument,
-            _: Vec<NativeRequestOwner>,
-            _: CancelToken,
-            _: CancelToken,
-            _: Vec<CancelToken>,
-            _: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            done(Err(
-                "Saved Docs UI is not scripted in the handoff fixture".into()
-            ));
-        }
-        fn with_prepared_saved_publication(
-            &self,
-            _: &shell_contract::ipc::SavedPublication,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut(
-                &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Saved publication is not scripted in the handoff fixture".into())
-        }
-        fn transition_saved_docs_media(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &dyn shell_contract::hosts::DocsMediaTransition,
-            _: &mut dyn FnMut(
-                &NativeRequestOwner,
-                &mut dyn FnMut() -> Result<(), String>,
-            ) -> Result<(), String>,
-            _: &mut dyn FnMut(
-                &shell_contract::ipc::NativeSavedDocument,
-                &NativeRequestOwner,
-            ) -> Result<(), String>,
-        ) -> Result<(shell_contract::ipc::NativeSavedDocument, NativeRequestOwner), String>
-        {
-            Err("Saved Docs media is not scripted in the handoff fixture".into())
-        }
-        fn with_native_save_reload_completion_effect(
-            &self,
-            _: &shell_contract::hosts::NativeSaveReloadHandoff,
-            _: &NativeRequestOwner,
-            _: &mut dyn FnMut(),
-            _: &mut dyn FnMut(
-                &mut shell_contract::ipc::AdmittedPdfReloadRetirement<'_, '_>,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native save reload is not scripted in the handoff fixture".into())
-        }
-        fn with_native_save_reload_parser_effect(
-            &self,
-            _: &shell_contract::hosts::NativeSaveReloadHandoff,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &mut dyn FnMut(&shell_contract::ipc::NativeSavedInput) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native save reload parser is not scripted in the handoff fixture".into())
-        }
-        fn with_native_save_reload_reader_effect(
-            &self,
-            _: &shell_contract::hosts::NativeSaveReloadReceipt,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native save reload reader is not scripted in the handoff fixture".into())
-        }
-        fn with_saved_reload_acceptance_effect(
-            &self,
-            _: &shell_contract::ipc::NativeSavedInput,
-            _: &shell_contract::ipc::NativeSavedPath,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Saved reload acceptance is not scripted in the handoff fixture".into())
-        }
-        fn with_native_save_revision_transition(
-            &self,
-            _: &mut shell_contract::ipc::PreparedNativeSaveRevision,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut(),
-            _: &mut dyn FnMut(
-                &mut shell_contract::ipc::AdmittedPdfRevisionSet<'_, '_>,
-                &mut shell_contract::ipc::PreparedNativeSaveRevision,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native save revision is not scripted in the handoff fixture".into())
-        }
-        fn with_native_saved_target_seed(
-            &self,
-            _: &shell_contract::ipc::NativeSavedTarget,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut(&shell_contract::ipc::NativeSavedInput) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native saved target is not scripted in the handoff fixture".into())
-        }
-        fn with_native_saved_document_input(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut(&shell_contract::ipc::NativeSavedInput) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native saved document is not scripted in the handoff fixture".into())
-        }
-        fn emit_native_saved_document_input(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Native saved document events are not scripted in the handoff fixture".into())
-        }
-        fn with_native_saved_document_same_origin(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut(&shell_contract::ipc::NativeSavedInput) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native saved document is not scripted in the handoff fixture".into())
-        }
-        fn emit_native_saved_document_same_origin(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Native saved document events are not scripted in the handoff fixture".into())
-        }
-        fn with_native_saved_document_transition(
-            &self,
-            _: &shell_contract::ipc::NativeSavedDocument,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut(
-                &shell_contract::ipc::NativeSavedInput,
-                &mut shell_contract::runtime::AdmittedDocumentRetirement<'_>,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Native saved document transition is not scripted in the handoff fixture".into())
-        }
-        fn emit_native_save_revision_snapshot(
-            &self,
-            _: &shell_contract::ipc::NativeSaveRevisionSnapshot,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Native save revision events are not scripted in the handoff fixture".into())
-        }
-        fn post_ui_native_save_revision_snapshot(
-            &self,
-            _: shell_contract::ipc::NativeSaveRevisionSnapshot,
-            _: Vec<NativeRequestOwner>,
-            _: CancelToken,
-            _: CancelToken,
-            _: Vec<CancelToken>,
-            _: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            done(Err(
-                "Native save revision UI is not scripted in the handoff fixture".into(),
-            ));
-        }
-        fn emit_existing_document_save_many(
-            &self,
-            _: &shell_contract::ipc::NativeExistingDocumentBinding,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err(
-                "Native existing-document save events are not scripted in the handoff fixture"
-                    .into(),
-            )
-        }
-        fn with_recovery_seed_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoveryOpenTarget,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery seed is not scripted in the handoff fixture".into())
-        }
-        fn commit_recovery_seed_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoveryOpenTarget,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<shell_contract::ipc::RecoverySeedReceipt, String> {
-            Err("Recovery seed is not scripted in the handoff fixture".into())
-        }
-        fn with_recovery_open_snapshot(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery open is not scripted in the handoff fixture".into())
-        }
-        fn with_command_recovery_target_effect(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeInvocationDocument,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Command recovery is not scripted in the handoff fixture".into())
-        }
-        fn with_recovery_pdf_revision_transition(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &shell_contract::ipc::PdfDocumentLease,
-            _: &shell_contract::ipc::PdfDocumentLease,
-            _: &mut shell_contract::ipc::PreparedRecoveryAuthorityRenewal,
-            _: &mut dyn FnMut(),
-            _: &mut dyn FnMut(
-                &mut shell_contract::ipc::AdmittedPdfRevisionRetirement<'_, '_>,
-                &mut shell_contract::ipc::PreparedRecoveryAuthorityRenewal,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery PDF revision transition is not scripted in the handoff fixture".into())
-        }
-        fn with_recovery_open_effect_many_extra(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &[&CancelToken],
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery open is not scripted in the handoff fixture".into())
-        }
-        fn with_recovery_open_effect_many(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Recovery open is not scripted in the handoff fixture".into())
-        }
-        fn emit_native_command_creation_many(
-            &self,
-            _: &shell_contract::ipc::NativeInvocationOperation,
-            _: &shell_contract::ipc::NativeEditorCommand,
-            _: &RendererGeneration,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Native command creation events are not scripted in the handoff fixture".into())
-        }
-        fn emit_recovery_open_many(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: usize,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            Err("Recovery events are not scripted in the handoff fixture".into())
-        }
-        fn stage_docs_media(
-            &self,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &dyn shell_contract::hosts::DocsMediaStage,
-            _: Option<&shell_contract::ipc::RecoverySeedReceipt>,
-        ) -> Result<(), String> {
-            Err("Docs media staging is not scripted in the handoff fixture".into())
-        }
-        fn with_startup_recovery_effect(
-            &self,
-            startup: &shell_contract::ipc::NativeInvocationOperation,
-            shell: &NativeRequestOwner,
-            child: &shell_contract::ipc::NativeInvocationDocument,
-            owner: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_startup_recovery(
-                startup,
-                shell,
-                child,
-                owner,
-                participants,
-                cancel,
-                pending,
-                effect,
-            )
-        }
-        fn emit_startup_recovery_many(
-            &self,
-            startup: &shell_contract::ipc::NativeInvocationOperation,
-            shell: &NativeRequestOwner,
-            child: &shell_contract::ipc::NativeInvocationDocument,
-            owner: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            target: usize,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            channel: &str,
-            args: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            participants
-                .get(target)
-                .ok_or("synthetic event target unavailable")?;
-            let mut event = Some((channel.to_owned(), args));
-            shell_contract::hosts::synthetic::with_startup_recovery(
-                startup,
-                shell,
-                child,
-                owner,
-                participants,
-                cancel,
-                pending,
-                &mut || {
-                    self.events
-                        .lock()
-                        .unwrap()
-                        .push(event.take().ok_or("event already emitted")?);
-                    Ok(())
-                },
-            )
-        }
-        fn transition_docs_media(
-            &self,
-            _: &NativeRequestOwner,
-            _: &[NativeRequestOwner],
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &dyn shell_contract::hosts::DocsMediaTransition,
-            _: Option<&shell_contract::ipc::RecoverySeedReceipt>,
-            _: &mut dyn FnMut(
-                &NativeRequestOwner,
-                &mut dyn FnMut() -> Result<(), String>,
-            ) -> Result<(), String>,
-        ) -> Result<NativeRequestOwner, String> {
-            Err("Docs media transition is not scripted in the handoff fixture".into())
-        }
-        fn with_native_operation_effect(
-            &self,
-            operation: &shell_contract::ipc::NativeInvocationOperation,
-            origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_native_operation(
-                operation,
-                origin,
-                participants,
-                cancel,
-                pending,
-                effect,
-            )
-        }
-        fn emit_native_operation_many(
-            &self,
-            operation: &shell_contract::ipc::NativeInvocationOperation,
-            origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            target: usize,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            channel: &str,
-            args: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            participants
-                .get(target)
-                .ok_or("synthetic event target unavailable")?;
-            let mut event = Some((channel.to_owned(), args));
-            shell_contract::hosts::synthetic::with_native_operation(
-                operation,
-                origin,
-                participants,
-                cancel,
-                pending,
-                &mut || {
-                    self.events
-                        .lock()
-                        .unwrap()
-                        .push(event.take().ok_or("event already emitted")?);
-                    Ok(())
-                },
-            )
-        }
-        fn with_native_invocation_effect(
-            &self,
-            document: &shell_contract::ipc::NativeInvocationDocument,
-            origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_native_invocation(
-                document,
-                origin,
-                participants,
-                cancel,
-                pending,
-                effect,
-            )
-        }
-        fn emit_native_invocation_many(
-            &self,
-            document: &shell_contract::ipc::NativeInvocationDocument,
-            origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            target: usize,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            channel: &str,
-            args: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            participants
-                .get(target)
-                .ok_or("synthetic event target unavailable")?;
-            let mut event = Some((channel.to_owned(), args));
-            shell_contract::hosts::synthetic::with_native_invocation(
-                document,
-                origin,
-                participants,
-                cancel,
-                pending,
-                &mut || {
-                    self.events
-                        .lock()
-                        .unwrap()
-                        .push(event.take().ok_or("event already emitted")?);
-                    Ok(())
-                },
-            )
-        }
-        fn with_same_native_origin_effect(
-            &self,
-            expected: &NativeRequestOwner,
-            actual: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            additional: &[&CancelToken],
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_same_native_origin(
-                expected,
-                actual,
-                participants,
-                cancel,
-                pending,
-                additional,
-                effect,
-            )
-        }
-        fn with_recovery_dialog_effect(
-            &self,
-            target: &shell_contract::ipc::RecoveryOpenTarget,
-            dialog: &NativeRequestOwner,
-            generation: &RendererGeneration,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_recovery_dialog(
-                target, dialog, generation, cancel, pending, effect,
-            )
-        }
-        fn emit_recovery_dialog(
-            &self,
-            target: &shell_contract::ipc::RecoveryOpenTarget,
-            dialog: &NativeRequestOwner,
-            generation: &RendererGeneration,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            channel: &str,
-            args: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            let mut event = Some((channel.to_owned(), args));
-            shell_contract::hosts::synthetic::with_recovery_dialog(
-                target,
-                dialog,
-                generation,
-                cancel,
-                pending,
-                &mut || {
-                    self.events
-                        .lock()
-                        .unwrap()
-                        .push(event.take().ok_or("event already emitted")?);
-                    Ok(())
-                },
-            )
-        }
-        fn with_recovery_seed_effect(
-            &self,
-            target: &shell_contract::ipc::RecoveryOpenTarget,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_recovery_seed(target, effect)
-        }
-        fn commit_recovery_seed(
-            &self,
-            target: &shell_contract::ipc::RecoveryOpenTarget,
-            enqueue: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<shell_contract::ipc::RecoverySeedReceipt, String> {
-            shell_contract::hosts::synthetic::commit_recovery_seed(target, enqueue)
-        }
-        fn with_recovery_open_effect_pending(
-            &self,
-            _: &shell_contract::ipc::RecoverySeedReceipt,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            Err("Pending recovery admission is not scripted in the handoff fixture".into())
-        }
-        fn with_recovery_open_effect(
-            &self,
-            receipt: &shell_contract::ipc::RecoverySeedReceipt,
-            receiver: &NativeRequestOwner,
-            cancel: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_recovery_open(receipt, receiver, cancel, effect)
-        }
-        fn settle_recovery_seed(
-            &self,
-            receipt: &shell_contract::ipc::RecoverySeedReceipt,
-            receiver: &NativeRequestOwner,
-            cancel: &CancelToken,
-            result: Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::settle_recovery_seed(
-                receipt, receiver, cancel, result,
-            )
-        }
-        fn with_owned_transition(
-            &self,
-            source: &NativeRequestOwner,
-            destination: &NativeRequestOwner,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut(
-                &mut shell_contract::runtime::AdmittedDocumentRetirement<'_>,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            let source_loss = source.loss_token();
-            let destination_loss = destination.loss_token();
-            let documents = [
-                source.context.document_lease(),
-                destination.context.document_lease(),
-            ];
-            let mut notifications = [None, None];
-            let result = RendererGeneration::with_active_all_retiring(
-                [
-                    source.context.renderer(),
-                    destination.context.renderer(),
-                    documents[0],
-                    documents[1],
-                ],
-                documents,
-                &mut notifications,
-                |retirement| {
-                    shell_contract::ipc::PdfDocumentLease::with_live_all(
-                        [
-                            source.pdf_document(),
-                            source.pdf_revision(),
-                            destination.pdf_document(),
-                            destination.pdf_revision(),
-                        ],
-                        || {
-                            CancelToken::with_active_all(
-                                [
-                                    Some(cancel),
-                                    Some(pending),
-                                    source_loss.as_ref(),
-                                    destination_loss.as_ref(),
-                                ],
-                                || effect(retirement),
-                            )
-                        },
-                    )
-                },
-            )
-            .flatten()
-            .flatten()
-            .ok_or_else(|| "synthetic document ownership released".to_owned());
-            for token in notifications.into_iter().flatten() {
-                token.cancel();
-            }
-            result?
-        }
-        fn with_created_effect(
-            &self,
-            source: &NativeRequestOwner,
-            created: &RendererGeneration,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            let loss = source.loss_token().unwrap();
-            RendererGeneration::with_active_all([source.context.renderer(), Some(created)], || {
-                CancelToken::with_active_all([Some(cancel), Some(pending), Some(&loss)], effect)
-            })
-            .flatten()
-            .ok_or_else(|| "source or created renderer released".to_owned())?
-        }
-        fn with_created_many_effect(
-            &self,
-            source: &NativeRequestOwner,
-            participants: &[NativeRequestOwner],
-            created: &RendererGeneration,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            shell_contract::hosts::synthetic::with_created_many(
-                source,
-                participants,
-                created,
-                cancel,
-                pending,
-                effect,
-            )
-        }
-        fn with_owned_effect(
-            &self,
-            source: &NativeRequestOwner,
-            destination: &NativeRequestOwner,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            let source_loss = source.loss_token().unwrap();
-            let destination_loss = destination.loss_token().unwrap();
-            RendererGeneration::with_active_all(
-                [source.context.renderer(), destination.context.renderer()],
-                || {
-                    CancelToken::with_active_all(
-                        [
-                            Some(cancel),
-                            Some(pending),
-                            Some(&source_loss),
-                            Some(&destination_loss),
-                        ],
-                        effect,
-                    )
-                },
-            )
-            .flatten()
-            .ok_or_else(|| "source or consumer released".to_owned())?
-        }
-        fn with_owned_effect_many(
-            &self,
-            origin: &NativeRequestOwner,
-            destinations: &[NativeRequestOwner],
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>,
-        ) -> Result<(), String> {
-            self.with_owned_transition_many(origin, destinations, cancel, pending, &mut |_| {
-                effect()
-            })
-        }
-        fn post_ui_recovery_open_many(
-            &self,
-            receipt: shell_contract::ipc::RecoverySeedReceipt,
-            receiver: NativeRequestOwner,
-            participants: Vec<NativeRequestOwner>,
-            cancel: CancelToken,
-            pending: CancelToken,
-            action: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            let admitted = shell_contract::hosts::synthetic::with_recovery_open_many(
-                &receipt,
-                &receiver,
-                &participants,
-                &cancel,
-                &pending,
-                &mut || Ok(()),
-            );
-            done(admitted.and_then(|()| action()));
-        }
-        fn post_ui_owned_many(
-            &self,
-            origin: NativeRequestOwner,
-            destinations: Vec<NativeRequestOwner>,
-            cancel: CancelToken,
-            pending: CancelToken,
-            action: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            done: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            let admitted =
-                self.with_owned_effect_many(&origin, &destinations, &cancel, &pending, &mut || {
-                    Ok(())
-                });
-            done(admitted.and_then(|()| action()));
-        }
-        fn with_owned_transition_many(
-            &self,
-            origin: &NativeRequestOwner,
-            destinations: &[NativeRequestOwner],
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            effect: &mut dyn FnMut(
-                &mut shell_contract::runtime::AdmittedDocumentRetirement<'_>,
-            ) -> Result<(), String>,
-        ) -> Result<(), String> {
-            let count = destinations.len() + 1;
-            let mut generations = Vec::with_capacity(count * 2);
-            let mut documents = Vec::with_capacity(count);
-            let mut pdf = Vec::with_capacity(count * 2);
-            let mut losses = Vec::with_capacity(count);
-            for owner in std::iter::once(origin).chain(destinations) {
-                generations.push(
-                    owner
-                        .context
-                        .renderer()
-                        .ok_or("synthetic renderer unavailable")?,
-                );
-                if let Some(document) = owner.context.document_lease() {
-                    generations.push(document);
-                    documents.push(document);
-                }
-                if let Some(document) = owner.pdf_document() {
-                    pdf.push(document);
-                }
-                if let Some(revision) = owner.pdf_revision() {
-                    pdf.push(revision);
-                }
-                losses.push(
-                    owner
-                        .loss_token()
-                        .ok_or("synthetic owner loss unavailable")?,
-                );
-            }
-            let mut tokens = Vec::with_capacity(losses.len() + 2);
-            tokens.push(cancel);
-            tokens.push(pending);
-            tokens.extend(losses.iter());
-            let mut generations =
-                shell_contract::runtime::RendererGenerationGatePlan::from_generations(generations);
-            let mut retirement = generations.prepare_retirement(&documents)?;
-            let mut pdf = shell_contract::ipc::PdfDocumentGatePlan::new(&pdf);
-            let mut tokens = shell_contract::runtime::CancelTokenGatePlan::from_tokens(tokens);
-            generations
-                .with_active_retiring(&mut retirement, |admitted| {
-                    pdf.with_live(|| tokens.with_active(|| effect(admitted)))
-                })
-                .flatten()
-                .flatten()
-                .ok_or_else(|| "synthetic document ownership released".to_owned())?
-        }
-        fn emit_owned_many(
-            &self,
-            origin: &NativeRequestOwner,
-            destinations: &[NativeRequestOwner],
-            target: usize,
-            cancel: &CancelToken,
-            pending: &CancelToken,
-            _channel: &str,
-            _args: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            destinations
-                .get(target)
-                .ok_or("synthetic event target unavailable")?;
-            self.with_owned_transition_many(origin, destinations, cancel, pending, &mut |_| {
-                panic!("handoffs do not emit UI events")
-            })
-        }
-        fn emit_owned(
-            &self,
-            _: &NativeRequestOwner,
-            _: &NativeRequestOwner,
-            _: &CancelToken,
-            _: &CancelToken,
-            _: &str,
-            _: Vec<shell_contract::IpcValue>,
-        ) -> Result<(), String> {
-            panic!("handoffs do not emit UI events")
-        }
-        fn post_ui_owned(
-            &self,
-            _: NativeRequestOwner,
-            _: NativeRequestOwner,
-            _: CancelToken,
-            _: CancelToken,
-            _: Box<dyn FnOnce() -> Result<(), String> + Send>,
-            _: Box<dyn FnOnce(Result<(), String>) + Send>,
-        ) {
-            panic!("handoffs do not schedule UI work")
-        }
+    fn effects() -> OwnedEffectsHost {
+        shell_contract::hosts::synthetic::SyntheticOwnedEffects::standalone().0
     }
 
     fn owner(view: ViewId, renderer: RendererGeneration) -> NativeRequestOwner {
@@ -2004,13 +772,65 @@ mod tests {
         }
     }
 
+    fn take_mindmap(
+        provided: &Provided,
+        consumer: &NativeRequestOwner,
+        cancel: &CancelToken,
+    ) -> Result<Option<GenerateHandoff>, String> {
+        take_generate_handoff_owned(provided, GenerateHandoffTarget::Mindmap, consumer, cancel)
+    }
+
+    fn report_mindmap(
+        provided: &Provided,
+        consumer: &NativeRequestOwner,
+        cancel: &CancelToken,
+        now_ms: f64,
+    ) -> Result<Option<GenerateRunStarted>, String> {
+        report_generate_run_started_owned(
+            provided,
+            GenerateHandoffTarget::Mindmap,
+            consumer,
+            cancel,
+            &["/source.md".into()],
+            now_ms,
+        )
+    }
+
+    fn queue_simple(
+        provided: &Provided,
+        id: &str,
+        source: NativeRequestOwner,
+        cancel: CancelToken,
+        created: RendererGeneration,
+    ) -> Result<GenerateRollback, String> {
+        queue_generate_handoff_owned(
+            provided,
+            ViewId(2),
+            handoff(id),
+            source,
+            &[],
+            cancel,
+            CancelToken::default(),
+            created,
+            effects(),
+            &mut || Ok(()),
+        )
+    }
+
+    fn queued_empty(provided: &Provided) -> bool {
+        super::super::shared_handoff_store(provided)
+            .borrow()
+            .queued_generate_handoffs()
+            .is_empty()
+    }
+
     #[test]
     fn superseded_handoff_is_not_restored_after_successor_rollback() {
         let provided = Provided::default();
         let view = ViewId(2);
         let source = owner(ViewId(1), RendererGeneration::new());
         let created = RendererGeneration::new();
-        let effects: OwnedEffectsHost = Arc::new(Effects::default());
+        let effects: OwnedEffectsHost = effects();
         let (_, reservation, browser) =
             shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, created.clone());
         let first = prepare_generate_handoff(
@@ -2048,14 +868,9 @@ mod tests {
         second.rollback().unwrap();
         let actual = owner(view, created);
         assert!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &CancelToken::default()
-            )
-            .unwrap()
-            .is_none()
+            take_mindmap(&provided, &actual, &CancelToken::default())
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -2066,46 +881,22 @@ mod tests {
         let view = ViewId(2);
         let created = RendererGeneration::new();
         let cancel = CancelToken::default();
-        queue_generate_handoff_owned(
+        queue_simple(
             &provided,
-            view,
-            handoff("original"),
+            "original",
             source,
-            &[],
             cancel.clone(),
-            CancelToken::default(),
             created.clone(),
-            Arc::new(Effects::default()),
-            &mut || Ok(()),
         )
         .unwrap();
         let stale = RendererGeneration::new();
         let other = owner(view, stale.clone());
-        assert!(
-            take_generate_handoff_owned(&provided, GenerateHandoffTarget::Mindmap, &other, &cancel)
-                .is_err()
-        );
+        assert!(take_mindmap(&provided, &other, &cancel).is_err());
         drop_generate_handoff_owned(&provided, view, &stale);
         let actual = owner(view, created);
-        let taken = take_generate_handoff_owned(
-            &provided,
-            GenerateHandoffTarget::Mindmap,
-            &actual,
-            &cancel,
-        )
-        .unwrap()
-        .unwrap();
+        let taken = take_mindmap(&provided, &actual, &cancel).unwrap().unwrap();
         assert_eq!(taken.id, "original");
-        assert!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &cancel
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(take_mindmap(&provided, &actual, &cancel).unwrap().is_none());
     }
 
     #[test]
@@ -2129,7 +920,7 @@ mod tests {
             source_cancel.clone(),
             pending.clone(),
             created,
-            Arc::new(Effects::default()),
+            effects(),
             &mut || Ok(()),
         )
         .unwrap();
@@ -2138,25 +929,13 @@ mod tests {
         pending.cancel();
         participant_renderer.revoke();
         assert!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &consumer_cancel
-            )
-            .unwrap()
-            .is_some()
+            take_mindmap(&provided, &actual, &consumer_cancel)
+                .unwrap()
+                .is_some()
         );
-        let result = report_generate_run_started_owned(
-            &provided,
-            GenerateHandoffTarget::Mindmap,
-            &actual,
-            &consumer_cancel,
-            &["/source.md".into()],
-            2.0,
-        )
-        .unwrap()
-        .unwrap();
+        let result = report_mindmap(&provided, &actual, &consumer_cancel, 2.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(result.handoff_id, "transferred");
     }
 
@@ -2167,52 +946,17 @@ mod tests {
         let created = RendererGeneration::new();
         let actual = owner(ViewId(2), created.clone());
         let cancel = CancelToken::default();
-        queue_generate_handoff_owned(
-            &provided,
-            actual.view,
-            handoff("valid"),
-            source,
-            &[],
-            cancel.clone(),
-            CancelToken::default(),
-            created,
-            Arc::new(Effects::default()),
-            &mut || Ok(()),
-        )
-        .unwrap();
-        assert!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &cancel
-            )
+        queue_simple(&provided, "valid", source, cancel.clone(), created).unwrap();
+        assert!(take_mindmap(&provided, &actual, &cancel).unwrap().is_some());
+        let result = report_mindmap(&provided, &actual, &cancel, 2.0)
             .unwrap()
-            .is_some()
-        );
-        let result = report_generate_run_started_owned(
-            &provided,
-            GenerateHandoffTarget::Mindmap,
-            &actual,
-            &cancel,
-            &["/source.md".into()],
-            2.0,
-        )
-        .unwrap()
-        .unwrap();
+            .unwrap();
         assert_eq!(result.handoff_id, "valid");
         assert_eq!(result.sources, vec!["/source.md"]);
         assert!(
-            report_generate_run_started_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &cancel,
-                &["/source.md".into()],
-                3.0
-            )
-            .unwrap()
-            .is_none()
+            report_mindmap(&provided, &actual, &cancel, 3.0)
+                .unwrap()
+                .is_none()
         );
         assert_eq!(
             super::super::shared_handoff_store(&provided)
@@ -2230,26 +974,16 @@ mod tests {
         let cancel = CancelToken::default();
         cancel.cancel();
         assert!(
-            queue_generate_handoff_owned(
+            queue_simple(
                 &provided,
-                ViewId(2),
-                handoff("denied"),
+                "denied",
                 source,
-                &[],
                 cancel,
-                CancelToken::default(),
-                RendererGeneration::new(),
-                Arc::new(Effects::default()),
-                &mut || Ok(())
+                RendererGeneration::new()
             )
             .is_err()
         );
-        assert!(
-            super::super::shared_handoff_store(&provided)
-                .borrow()
-                .queued_generate_handoffs()
-                .is_empty()
-        );
+        assert!(queued_empty(&provided));
         assert!(owners(&provided).borrow().0.is_empty());
     }
 
@@ -2260,50 +994,18 @@ mod tests {
         let created = RendererGeneration::new();
         let actual = owner(ViewId(2), created.clone());
         let cancel = CancelToken::default();
-        queue_generate_handoff_owned(
+        queue_simple(
             &provided,
-            actual.view,
-            handoff("replaced"),
+            "replaced",
             source,
-            &[],
             cancel.clone(),
-            CancelToken::default(),
             created.clone(),
-            Arc::new(Effects::default()),
-            &mut || Ok(()),
         )
         .unwrap();
-        assert!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &cancel
-            )
-            .unwrap()
-            .is_some()
-        );
+        assert!(take_mindmap(&provided, &actual, &cancel).unwrap().is_some());
         created.revoke();
-        assert!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &cancel
-            )
-            .is_err()
-        );
-        assert!(
-            report_generate_run_started_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &actual,
-                &cancel,
-                &["/source.md".into()],
-                2.0
-            )
-            .is_err()
-        );
+        assert!(take_mindmap(&provided, &actual, &cancel).is_err());
+        assert!(report_mindmap(&provided, &actual, &cancel, 2.0).is_err());
         assert!(
             super::super::shared_handoff_store(&provided)
                 .borrow()
@@ -2319,26 +1021,16 @@ mod tests {
         let source = owner(ViewId(1), generation.clone());
         generation.revoke();
         assert!(
-            queue_generate_handoff_owned(
+            queue_simple(
                 &provided,
-                ViewId(2),
-                handoff("denied"),
+                "denied",
                 source,
-                &[],
-                CancelToken::default(),
                 CancelToken::default(),
                 RendererGeneration::new(),
-                Arc::new(Effects::default()),
-                &mut || Ok(())
             )
             .is_err()
         );
-        assert!(
-            super::super::shared_handoff_store(&provided)
-                .borrow()
-                .queued_generate_handoffs()
-                .is_empty()
-        );
+        assert!(queued_empty(&provided));
     }
 
     #[test]
@@ -2354,18 +1046,13 @@ mod tests {
             CancelToken::default(),
             CancelToken::default(),
             RendererGeneration::new(),
-            Arc::new(Effects::default()),
+            effects(),
             &mut || Err("placement rejected".into()),
         )
         .err()
         .unwrap();
         assert_eq!(error, "placement rejected");
-        assert!(
-            super::super::shared_handoff_store(&provided)
-                .borrow()
-                .queued_generate_handoffs()
-                .is_empty()
-        );
+        assert!(queued_empty(&provided));
         assert!(owners(&provided).borrow().0.is_empty());
     }
     #[test]
@@ -2391,7 +1078,7 @@ mod tests {
                 CancelToken::default(),
                 pending,
                 RendererGeneration::new(),
-                Arc::new(Effects::default()),
+                effects(),
                 &mut || {
                     initialized = true;
                     Ok(())
@@ -2399,12 +1086,7 @@ mod tests {
             );
             assert!(result.is_err());
             assert!(!initialized);
-            assert!(
-                super::super::shared_handoff_store(&provided)
-                    .borrow()
-                    .queued_generate_handoffs()
-                    .is_empty()
-            );
+            assert!(queued_empty(&provided));
             assert!(owners(&provided).borrow().0.is_empty());
         }
     }
@@ -2414,19 +1096,13 @@ mod tests {
         let view = ViewId(2);
         let created = RendererGeneration::new();
         let source = owner(ViewId(1), RendererGeneration::new());
-        let pending = || CancelToken::default();
         let queue = |value| {
-            queue_generate_handoff_owned(
+            queue_simple(
                 &provided,
-                view,
-                handoff(value),
+                value,
                 source.clone(),
-                &[],
-                pending(),
-                pending(),
+                CancelToken::default(),
                 created.clone(),
-                Arc::new(Effects::default()),
-                &mut || Ok(()),
             )
             .unwrap()
         };
@@ -2436,15 +1112,10 @@ mod tests {
         next.rollback().unwrap();
         let current = owner(view, created.clone());
         assert_eq!(
-            take_generate_handoff_owned(
-                &provided,
-                GenerateHandoffTarget::Mindmap,
-                &current,
-                &pending()
-            )
-            .unwrap()
-            .unwrap()
-            .id,
+            take_mindmap(&provided, &current, &CancelToken::default())
+                .unwrap()
+                .unwrap()
+                .id,
             "old"
         );
         old.rollback().unwrap();
@@ -2472,7 +1143,7 @@ mod tests {
             CancelToken::default(),
             created.clone(),
             reservation,
-            Arc::new(Effects::default()),
+            effects(),
             &mut || Ok(()),
         )
         .unwrap();
@@ -2482,11 +1153,6 @@ mod tests {
         assert!(receipt.retire_closed(&forged.closed()).is_err());
         receipt.retire_closed(&issuer.closed()).unwrap();
         receipt.rollback().unwrap();
-        assert!(
-            super::super::shared_handoff_store(&provided)
-                .borrow()
-                .queued_generate_handoffs()
-                .is_empty()
-        );
+        assert!(queued_empty(&provided));
     }
 }

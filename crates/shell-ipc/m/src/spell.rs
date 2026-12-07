@@ -12,17 +12,19 @@ use main_core::packages::electron_utils::atomic_write::write_json_atomic;
 use main_core::packages::electron_utils::context_menu::{
     ContextMenuParams, MenuCommand, VIEW_IMAGE_CHANNEL,
 };
+use shell_contract::channels::Batch;
 use shell_contract::editors::editor_for;
 use shell_contract::ipc::{RegisterError, Registry, Target};
 use shell_contract::provided::Provided;
 use shell_contract::runtime::Services;
 use shell_contract::{IpcError, IpcValue, ViewId};
+use shell_ipc_common::route::register_routes;
 
 use crate::Ctx;
-use crate::handler::{error, invoke, invoke_later, send, send_sync};
+use crate::handler::error;
 use crate::hosts::{KeyInput, MHost, MHostRef};
 use crate::state::{MState, MStateRef};
-use crate::value::{arg, as_str, object, string, strings};
+use crate::value::{as_str, object, string, strings};
 
 const JOURNAL_FILE: &str = "spell-ignored.json";
 const DIAG_FILE: &str = "spell-diag.log";
@@ -193,144 +195,106 @@ pub(crate) fn register(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), 
         }));
     }
 
-    send(registry, "docs:spell-diag", {
-        let cx = cx.clone();
-        move |_, args| {
-            let Some(line) = as_str(arg(&args, 0)) else {
-                return;
-            };
-            if line.encode_utf16().count() > DIAG_MAX_LINE_UNITS {
-                return;
-            }
-            append_diag(&cx.user_data_file(DIAG_FILE), line, cx.host.now_ms());
+    let journal = Rc::new(journal);
+    let spell_word = |cx: &Ctx,
+                      journal: &str,
+                      view: ViewId,
+                      raw: &IpcValue,
+                      update: fn(&MState, &str, ViewId) -> bool|
+     -> Result<IpcValue, IpcError> {
+        let Some(word) = as_str(raw).map(trim).filter(|w| !w.is_empty()) else {
+            return Ok(IpcValue::Bool(false));
+        };
+        if update(&cx.state, word, view) {
+            write_journal(journal, &cx.state.spell_ignored_words())?;
         }
-    })?;
+        Ok(IpcValue::Bool(cx.host.spell_add_word(view, word)))
+    };
 
-    send_sync(registry, "docs:context-menu-claim", {
-        let cx = cx.clone();
-        move |call, args| {
-            // answered first in the TypeScript, whatever the argument
-            if let IpcValue::Number(seq) = arg(&args, 0) {
-                cx.state
-                    .claim_context_menu(call.sender.view, *seq, cx.host.now_ms());
-            }
-            IpcValue::Bool(true)
-        }
-    })?;
-
-    send(registry, "docs:context-menu-arm", {
-        let cx = cx.clone();
-        move |call, _| cx.state.arm_context_menu(call.sender.view)
-    })?;
-
-    invoke(registry, "docs:spell-ignore-word", {
-        let cx = cx.clone();
-        let journal = journal.clone();
-        move |call, args| {
-            let Some(word) = as_str(arg(&args, 0)) else {
-                return Ok(IpcValue::Bool(false));
-            };
-            let word = trim(word);
-            if word.is_empty() {
-                return Ok(IpcValue::Bool(false));
-            }
-            let view = call.sender.view;
-            // a word nobody ignored yet goes to the journal before it joins the dictionary
-            if cx.state.spell_ignore(word, view) {
-                write_journal(&journal, &cx.state.spell_ignored_words())?;
-            }
-            Ok(IpcValue::Bool(cx.host.spell_add_word(view, word)))
-        }
-    })?;
-
-    invoke(registry, "docs:spell-add-word", {
-        let cx = cx.clone();
-        let journal = journal.clone();
-        move |call, args| {
-            let Some(word) = as_str(arg(&args, 0)) else {
-                return Ok(IpcValue::Bool(false));
-            };
-            let word = trim(word);
-            if word.is_empty() {
-                return Ok(IpcValue::Bool(false));
-            }
-            // promoted to a permanent word: no longer released when the tab closes
-            if cx.state.spell_unignore(word) {
-                write_journal(&journal, &cx.state.spell_ignored_words())?;
-            }
-            Ok(IpcValue::Bool(
-                cx.host.spell_add_word(call.sender.view, word),
-            ))
-        }
-    })?;
-
-    invoke(registry, "docs:spell-replace", {
-        let cx = cx.clone();
-        move |call, args| {
-            if let Some(word) = as_str(arg(&args, 0)).filter(|w| !w.is_empty()) {
-                cx.host.replace_misspelling(call.sender.view, word);
-            }
-            Ok(IpcValue::Undefined)
-        }
-    })?;
-
-    invoke(registry, "docs:spell-languages", {
-        let cx = cx.clone();
-        move |call, _| {
-            let view = call.sender.view;
-            let available = cx.host.spell_available_languages(view);
-            Ok(languages(&*cx.host, view, &available))
-        }
-    })?;
-
-    invoke(registry, "docs:spell-set-languages", {
-        let cx = cx.clone();
-        move |call, args| {
-            let view = call.sender.view;
-            // `new Set(...)`: first occurrence order, duplicates dropped
-            let mut available: Vec<String> = Vec::new();
-            for language in cx.host.spell_available_languages(view) {
-                if !available.contains(&language) {
-                    available.push(language);
+    let ctx = (cx.clone(), journal);
+    register_routes(
+        registry,
+        Batch::M,
+        shell_ipc_common::ipc_routes!(ctx, {
+            send "docs:spell-diag" => |(c, _), _, args| {
+                if let Some(line) = as_str(args.get(0))
+                    && line.encode_utf16().count() <= DIAG_MAX_LINE_UNITS
+                {
+                    append_diag(&c.user_data_file(DIAG_FILE), line, c.host.now_ms());
                 }
-            }
-            let next: Vec<String> = match arg(&args, 0) {
-                IpcValue::Array(items) => items
-                    .iter()
-                    .filter_map(as_str)
-                    .filter(|l| available.iter().any(|a| a == l))
-                    .map(str::to_owned)
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if !next.is_empty() {
-                cx.host.spell_set_languages(view, &next);
-            }
-            Ok(languages(&*cx.host, view, &available))
-        }
-    })?;
-
-    invoke_later(registry, "docs:respell-kick", {
-        let cx = cx.clone();
-        move |call, _, reply| {
-            let view = call.sender.view;
-            if cx.docs.torn_down(view) || cx.services.views.sender_of(view).is_none() {
-                return reply.reply(Ok(IpcValue::Undefined));
-            }
-            cx.contents.focus(view);
-            // Blink only respells after a user activation, and only a keydown grants one
-            for input in [KeyInput::KeyDown, KeyInput::Char, KeyInput::KeyUp] {
-                cx.host.send_space(view, input);
-            }
-            // answer once the input pipeline has delivered the keystroke
-            cx.services.workers.spawn(Box::new(move || {
-                std::thread::sleep(std::time::Duration::from_millis(RESPELL_DELAY_MS));
-                reply.reply(Ok(IpcValue::Undefined))
-            }));
-        }
-    })?;
-
-    Ok(())
+                Ok(())
+            },
+            sync "docs:context-menu-claim" => |(c, _), call, args| {
+                // answered first in the TypeScript, whatever the argument
+                if let IpcValue::Number(seq) = args.get(0) {
+                    c.state.claim_context_menu(call.sender.view, *seq, c.host.now_ms());
+                }
+                IpcValue::Bool(true)
+            },
+            send "docs:context-menu-arm" => |(c, _), call, _| {
+                c.state.arm_context_menu(call.sender.view);
+                Ok(())
+            },
+            invoke "docs:spell-ignore-word" => |(c, j), call, args| {
+                // a word nobody ignored yet goes to the journal before it joins the dictionary
+                spell_word(c, j, call.sender.view, args.get(0), |s, w, v| s.spell_ignore(w, v))
+            },
+            invoke "docs:spell-add-word" => |(c, j), call, args| {
+                // promoted to a permanent word: no longer released when the tab closes
+                spell_word(c, j, call.sender.view, args.get(0), |s, w, _| s.spell_unignore(w))
+            },
+            invoke "docs:spell-replace" => |(c, _), call, args| {
+                if let Some(word) = as_str(args.get(0)).filter(|w| !w.is_empty()) {
+                    c.host.replace_misspelling(call.sender.view, word);
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "docs:spell-languages" => |(c, _), call, _| {
+                let view = call.sender.view;
+                let available = c.host.spell_available_languages(view);
+                Ok(languages(&*c.host, view, &available))
+            },
+            invoke "docs:spell-set-languages" => |(c, _), call, args| {
+                let view = call.sender.view;
+                // `new Set(...)`: first occurrence order, duplicates dropped
+                let mut available: Vec<String> = Vec::new();
+                for language in c.host.spell_available_languages(view) {
+                    if !available.contains(&language) {
+                        available.push(language);
+                    }
+                }
+                let next: Vec<String> = match args.get(0) {
+                    IpcValue::Array(items) => items
+                        .iter()
+                        .filter_map(as_str)
+                        .filter(|l| available.iter().any(|a| a == l))
+                        .map(str::to_owned)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !next.is_empty() {
+                    c.host.spell_set_languages(view, &next);
+                }
+                Ok(languages(&*c.host, view, &available))
+            },
+            later "docs:respell-kick" => |(c, _), call, _, reply| {
+                let view = call.sender.view;
+                if c.docs.torn_down(view) || c.services.views.sender_of(view).is_none() {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                }
+                c.contents.focus(view);
+                // Blink only respells after a user activation, and only a keydown grants one
+                for input in [KeyInput::KeyDown, KeyInput::Char, KeyInput::KeyUp] {
+                    c.host.send_space(view, input);
+                }
+                // answer once the input pipeline has delivered the keystroke
+                c.services.workers.spawn(Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(RESPELL_DELAY_MS));
+                    reply.reply(Ok(IpcValue::Undefined))
+                }));
+            },
+        }),
+    )
 }
 
 #[cfg(test)]

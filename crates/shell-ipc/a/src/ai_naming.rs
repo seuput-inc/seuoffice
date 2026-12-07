@@ -321,11 +321,7 @@ mod tests {
     use super::*;
     use jscompat::JsObject;
     use shell_contract::Surface;
-    use shell_contract::ids::{ViewId, WindowId};
-    use shell_contract::ipc::Sender;
-    use shell_contract::runtime::CancelToken;
     use std::cell::{Cell, RefCell};
-    use std::sync::Mutex;
 
     struct Ctx {
         statuses: JsonValue,
@@ -371,31 +367,8 @@ mod tests {
         JsonValue::String(s.into())
     }
 
-    struct TestPaths(PathBuf);
-    impl AppPaths for TestPaths {
-        fn path(&self, _name: PathName) -> PathBuf {
-            self.0.clone()
-        }
-    }
-
-    fn cx() -> CallContext {
-        CallContext {
-            sender: Sender {
-                view: ViewId(1),
-                window: WindowId(1),
-                surface: Surface::Shell,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        }
-    }
-
     fn user_data(name: &str, settings: Option<&str>) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("seuoffice-naming-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testkit::temp_dir("seuoffice-naming", name);
         if let Some(settings) = settings {
             std::fs::write(dir.join("ai-settings.json"), settings).unwrap();
         }
@@ -421,20 +394,19 @@ mod tests {
             })
         };
         let port = AiNamingPort::new(
-            &TestPaths(dir),
+            &crate::testkit::FlatPaths(dir),
             Arc::new(Ctx { statuses }),
             Arc::new(PlainCodec),
             run_chat,
         );
-        let answer: Arc<Mutex<Option<Result<IpcValue, IpcError>>>> = Arc::default();
-        let sink = answer.clone();
+        let (responder, answer) = crate::testkit::capture_reply();
         port.ai_suggest_file_name(
-            &cx(),
+            &crate::testkit::call_context(1, 1, Surface::Shell),
             vec![IpcValue::Object(vec![(
                 "content".into(),
                 IpcValue::String(content.into()),
             )])],
-            Responder::new(move |r| *sink.lock().unwrap() = Some(r)),
+            responder,
         );
         let out = answer.lock().unwrap().take().expect("answered");
         let jobs = jobs.borrow().clone();

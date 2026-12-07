@@ -50,6 +50,25 @@ type Reply = Result<IpcValue, IpcError>;
 
 /// `ipcMain.handle` whose body awaits in TypeScript: it runs as straight-line
 /// code on a worker and answers through the responder
+fn worker_arg0(
+    env: &Env,
+    channel: &'static str,
+    body: fn(&Env, ViewId, IpcValue) -> Reply,
+) -> Route {
+    let env = env.clone();
+    route::invoke_later(channel, move |cx, mut args, reply| {
+        let guard = match core_at(env.slot).begin_headless_work(cx) {
+            Ok(guard) => guard,
+            Err(error) => return reply.reply(Err(error)),
+        };
+        let (view, work, arg) = (cx.sender.view, env.clone(), args.take(0));
+        env.spawn(move || {
+            let _guard = guard;
+            reply.reply(body(&work, view, arg));
+        });
+    })
+}
+
 fn worker(env: &Env, channel: &'static str, body: fn(&Env, ViewId, Args) -> Reply) -> Route {
     let env = env.clone();
     route::invoke_later(channel, move |cx, args, reply| {
@@ -400,13 +419,9 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
                 shell_contract::ipc::RecoveryOpenTarget,
             >>(Rc::new(SheetsViews(core.clone())));
 
-    let mut routes = Vec::new();
-
     // ---- on the core thread ----
-    let c = core.clone();
-    routes.push(route::invoke(
-        "sheets:consume-new-blank",
-        move |cx, _args| {
+    let mut routes = shell_ipc_common::ipc_routes!(core, {
+        invoke "sheets:consume-new-blank" => |c, cx, _args| {
             let mut state = c.state.borrow_mut();
             let matches =
                 state
@@ -435,11 +450,7 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
                 Ok(IpcValue::Bool(false))
             }
         },
-    ));
-    let c = core.clone();
-    routes.push(route::invoke(
-        "sheets:has-queued-workbook",
-        move |cx, _args| {
+        invoke "sheets:has-queued-workbook" => |c, cx, _args| {
             c.headless_effect(cx, || {
                 IpcValue::Bool(
                     c.state
@@ -450,11 +461,7 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
                 )
             })
         },
-    ));
-    let c = core.clone();
-    routes.push(route::invoke(
-        "sheets:consume-headless-export",
-        move |cx, _args| {
+        invoke "sheets:consume-headless-export" => |c, cx, _args| {
             c.headless_effect(cx, || {
                 match c
                     .state
@@ -467,11 +474,7 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
                 }
             })
         },
-    ));
-    let c = core.clone();
-    routes.push(route::send(
-        "sheets:headless-export-done",
-        move |cx, args| {
+        send "sheets:headless-export-done" => |c, cx, args| {
             let waiter = c.headless_effect(cx, || {
                 c.state
                     .borrow_mut()
@@ -490,29 +493,19 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
             }
             Ok(())
         },
-    ));
-    let c = core.clone();
-    routes.push(route::invoke("workbook:cancel-import", move |cx, _args| {
-        c.state
-            .borrow_mut()
-            .pending_imports
-            .cancel(f64::from(cx.sender.view.0));
-        Ok(IpcValue::Undefined)
-    }));
-    let c = core.clone();
-    routes.push(route::invoke(
-        "workbook:saved-open-result",
-        move |cx, args| c.saved_open_result(cx, args.get(0)),
-    ));
-    let c = core.clone();
-    routes.push(route::send("workbook:pending-edits", move |cx, args| {
-        misc::pending_edits(&c, cx.sender.view, args.get(0));
-        Ok(())
-    }));
-    let c = core.clone();
-    routes.push(route::send(
-        "workbook:close-save-result",
-        move |cx, args| {
+        invoke "workbook:cancel-import" => |c, cx, _args| {
+            c.state
+                .borrow_mut()
+                .pending_imports
+                .cancel(f64::from(cx.sender.view.0));
+            Ok(IpcValue::Undefined)
+        },
+        invoke "workbook:saved-open-result" => |c, cx, args| c.saved_open_result(cx, args.get(0)),
+        send "workbook:pending-edits" => |c, cx, args| {
+            misc::pending_edits(c, cx.sender.view, args.get(0));
+            Ok(())
+        },
+        send "workbook:close-save-result" => |c, cx, args| {
             if let IpcValue::String(token) = args.get(1) {
                 let (scope, transition, in_flight, require_write, writes, failure) = {
                     let state = c.state.borrow();
@@ -574,45 +567,21 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
                     c.finish_owned_save(token, result);
                 }
             } else {
-                misc::close_save_result(&c, cx.sender.view, args.get(0));
+                misc::close_save_result(c, cx.sender.view, args.get(0));
             }
             Ok(())
         },
-    ));
-    let c = core.clone();
-    routes.push(route::send(
-        "workbook:recovery-write-now-done",
-        move |cx, args| {
-            misc::recovery_write_now_done(&c, cx.sender.view, args.get(0), args.get(1));
+        send "workbook:recovery-write-now-done" => |c, cx, args| {
+            misc::recovery_write_now_done(c, cx.sender.view, args.get(0), args.get(1));
             Ok(())
         },
-    ));
-    let c = core.clone();
-    routes.push(route::invoke("workbook:list-tabs", move |cx, _args| {
-        Ok(misc::list_tabs(&c, cx.sender.view))
-    }));
-    let c = core.clone();
-    routes.push(route::invoke("workbook:pick-arm", move |cx, args| {
-        misc::arm_pick(&c, cx.sender.view, args.get(0))
-    }));
-    let c = core.clone();
-    routes.push(route::invoke("workbook:pick-select", move |cx, args| {
-        misc::pick_select(&c, cx.sender.view, args.get(0))
-    }));
-    let c = core.clone();
-    routes.push(route::invoke("workbook:pick-cancel", move |cx, args| {
-        misc::pick_cancel(&c, cx.sender.view, args.get(0))
-    }));
-    let c = core.clone();
-    routes.push(route::invoke(
-        "workbook:save-edits-begin",
-        move |cx, args| save::save_edits_begin(&c, cx.sender.view, args.get(0)),
-    ));
-    let c = core.clone();
-    routes.push(route::invoke(
-        "workbook:save-edits-abort",
-        move |cx, args| save::save_edits_abort(&c, cx.sender.view, args.get(0)),
-    ));
+        invoke "workbook:list-tabs" => |c, cx, _args| Ok(misc::list_tabs(c, cx.sender.view)),
+        invoke "workbook:pick-arm" => |c, cx, args| misc::arm_pick(c, cx.sender.view, args.get(0)),
+        invoke "workbook:pick-select" => |c, cx, args| misc::pick_select(c, cx.sender.view, args.get(0)),
+        invoke "workbook:pick-cancel" => |c, cx, args| misc::pick_cancel(c, cx.sender.view, args.get(0)),
+        invoke "workbook:save-edits-begin" => |c, cx, args| save::save_edits_begin(c, cx.sender.view, args.get(0)),
+        invoke "workbook:save-edits-abort" => |c, cx, args| save::save_edits_abort(c, cx.sender.view, args.get(0)),
+    });
 
     // ---- on a worker ----
     routes.push(open_worker(
@@ -697,189 +666,132 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
             });
         })
     });
-    routes.push(worker(
-        &env,
-        "workbook:save-edits-chunk",
-        |env, view, mut args| save::save_edits_chunk(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:write-recovery",
-        |env, view, mut args| save::write_workbook_recovery(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:template-bytes",
-        |env, view, mut args| save::template_bytes(env, view, args.take(0)),
-    ));
-    routes.push(worker(&env, "workbook:close", |env, view, mut args| {
-        save::close_workbook(env, view, args.take(0))
-    }));
-    routes.push(worker(
-        &env,
-        "workbook:auto-rename",
-        |env, view, mut args| save::auto_rename(env, view, args.take(0), args.take(1)),
-    ));
-    routes.push(copy_worker(
-        &env,
-        "workbook:export-csv",
-        "csv",
-        |env, view, input, owned, _, _| save::export_csv(env, view, input, owned),
-    ));
-    routes.push(copy_worker(
-        &env,
-        "workbook:export-ods",
-        "ods",
-        |env, view, input, owned, _, _| save::export_ods(env, view, input, owned),
-    ));
-    routes.push(copy_worker(
-        &env,
-        "workbook:export-pdf",
-        "pdf",
-        save::export_pdf,
-    ));
-    routes.push({
-        let env = env.clone();
-        route::invoke_later("workbook:create-document", move |cx, mut args, reply| {
-            // `sessionFor(event)` answers an unregistered sender before anything else
-            if let Err(error) = core_at(env.slot).require_tab(cx.sender.view) {
-                return reply.reply(Err(error));
-            }
-            let (scope, revision) = match core_at(env.slot).capture_owned_call(cx) {
-                Ok(captured) => captured,
-                Err(error) => return reply.reply(Err(error)),
-            };
-            let view = cx.sender.view;
-            let input = args.take(0);
-            let work = env.clone();
-            env.spawn(move || {
-                let result = save::create_document(&work, view, input, scope.clone(), revision);
-                scope.pending.cancel();
-                reply.reply(result);
-            });
-        })
-    });
-    routes.push(prompt_worker(
-        &env,
-        "workbook:csv-save-confirm",
-        0,
-        |env, view, _args, scope| save::csv_save_confirm(env, view, scope),
-    ));
-    routes.push(prompt_worker(
-        &env,
-        "workbook:withheld-export-choice",
-        1,
-        |env, view, args, scope| save::withheld_export_choice(env, view, args.get(0), scope),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-range",
-        |env, view, mut args| read::read_range(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-formulas",
-        |env, view, mut args| read::read_formulas(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:find-cells",
-        |env, view, mut args| read::find_cells(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-row-outline",
-        |env, view, mut args| read::read_row_outline(env, view, args.take(0)),
-    ));
-    routes.push(worker(&env, "workbook:recalc", |env, view, mut args| {
-        read::recalc(env, view, args.take(0))
-    }));
-    routes.push(worker(
-        &env,
-        "workbook:read-media",
-        |env, view, mut args| read::read_media(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:list-external-links",
-        |env, view, mut args| read::list_external_links(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:update-external-links",
-        |env, view, mut args| read::update_external_links(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-external-link-usage",
-        |env, view, mut args| read::read_external_link_usage(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:select-external-link-source",
-        |env, view, _args| read::select_external_link_source(env, view),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-pivot-definition",
-        |env, view, mut args| read::read_pivot_definition(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-slicer-state",
-        |env, view, mut args| read::read_slicer_state(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:list-connections",
-        |env, view, mut args| read::list_connections(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:refresh-connection",
-        |env, view, mut args| read::refresh_connection(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-queries",
-        |env, view, mut args| read::read_queries(env, view, args.take(0)),
-    ));
-    routes.push(worker(
-        &env,
-        "workbook:read-redactions",
-        |env, view, mut args| read::read_redactions(env, view, args.take(0)),
-    ));
-    routes.push(worker(&env, "sheets:files-pick", |env, view, _args| {
-        misc::files_pick(env, view)
-    }));
-    routes.push(worker(&env, "sheets:files-add", |env, view, args| {
-        misc::files_add(env, view, args.get(0))
-    }));
-    routes.push(worker(
-        &env,
-        "sheets:files-add-pasted-image",
-        |env, view, args| misc::files_add_pasted_image(env, view, args.get(0), args.get(1)),
-    ));
-    routes.push(worker(&env, "sheets:files-read", |env, view, args| {
-        misc::files_read(env, view, args.get(0), args.get(1), args.get(2))
-    }));
-    routes.push(worker(
-        &env,
-        "sheets:files-read-image",
-        |env, view, args| misc::files_read_image(env, view, args.get(0)),
-    ));
-    routes.push(screen_worker(
-        &env,
-        "sheets:capture-screen-sources",
-        |env, view, _args, owner, cancel| misc::capture_screen_sources(env, view, owner, cancel),
-    ));
-    routes.push(screen_worker(
-        &env,
-        "sheets:capture-screen-source",
-        |env, view, args, owner, cancel| {
-            misc::capture_screen_source(env, view, args.get(0), owner, cancel)
+    routes.extend([
+        worker_arg0(&env, "workbook:save-edits-chunk", save::save_edits_chunk),
+        worker_arg0(
+            &env,
+            "workbook:write-recovery",
+            save::write_workbook_recovery,
+        ),
+        worker_arg0(&env, "workbook:template-bytes", save::template_bytes),
+        worker_arg0(&env, "workbook:close", save::close_workbook),
+        worker(&env, "workbook:auto-rename", |env, view, mut args| {
+            save::auto_rename(env, view, args.take(0), args.take(1))
+        }),
+        copy_worker(
+            &env,
+            "workbook:export-csv",
+            "csv",
+            |env, view, input, owned, _, _| save::export_csv(env, view, input, owned),
+        ),
+        copy_worker(
+            &env,
+            "workbook:export-ods",
+            "ods",
+            |env, view, input, owned, _, _| save::export_ods(env, view, input, owned),
+        ),
+        copy_worker(&env, "workbook:export-pdf", "pdf", save::export_pdf),
+        {
+            let env = env.clone();
+            route::invoke_later("workbook:create-document", move |cx, mut args, reply| {
+                // `sessionFor(event)` answers an unregistered sender before anything else
+                if let Err(error) = core_at(env.slot).require_tab(cx.sender.view) {
+                    return reply.reply(Err(error));
+                }
+                let (scope, revision) = match core_at(env.slot).capture_owned_call(cx) {
+                    Ok(captured) => captured,
+                    Err(error) => return reply.reply(Err(error)),
+                };
+                let (view, input, work) = (cx.sender.view, args.take(0), env.clone());
+                env.spawn(move || {
+                    let result = save::create_document(&work, view, input, scope.clone(), revision);
+                    scope.pending.cancel();
+                    reply.reply(result);
+                });
+            })
         },
-    ));
+        prompt_worker(
+            &env,
+            "workbook:csv-save-confirm",
+            0,
+            |env, view, _args, scope| save::csv_save_confirm(env, view, scope),
+        ),
+        prompt_worker(
+            &env,
+            "workbook:withheld-export-choice",
+            1,
+            |env, view, args, scope| save::withheld_export_choice(env, view, args.get(0), scope),
+        ),
+        worker_arg0(&env, "workbook:read-range", read::read_range),
+        worker_arg0(&env, "workbook:read-formulas", read::read_formulas),
+        worker_arg0(&env, "workbook:find-cells", read::find_cells),
+        worker_arg0(&env, "workbook:read-row-outline", read::read_row_outline),
+        worker_arg0(&env, "workbook:recalc", read::recalc),
+        worker_arg0(&env, "workbook:read-media", read::read_media),
+        worker_arg0(
+            &env,
+            "workbook:list-external-links",
+            read::list_external_links,
+        ),
+        worker_arg0(
+            &env,
+            "workbook:update-external-links",
+            read::update_external_links,
+        ),
+        worker_arg0(
+            &env,
+            "workbook:read-external-link-usage",
+            read::read_external_link_usage,
+        ),
+        worker(
+            &env,
+            "workbook:select-external-link-source",
+            |env, view, _args| read::select_external_link_source(env, view),
+        ),
+        worker_arg0(
+            &env,
+            "workbook:read-pivot-definition",
+            read::read_pivot_definition,
+        ),
+        worker_arg0(&env, "workbook:read-slicer-state", read::read_slicer_state),
+        worker_arg0(&env, "workbook:list-connections", read::list_connections),
+        worker_arg0(
+            &env,
+            "workbook:refresh-connection",
+            read::refresh_connection,
+        ),
+        worker_arg0(&env, "workbook:read-queries", read::read_queries),
+        worker_arg0(&env, "workbook:read-redactions", read::read_redactions),
+        worker(&env, "sheets:files-pick", |env, view, _args| {
+            misc::files_pick(env, view)
+        }),
+        worker(&env, "sheets:files-add", |env, view, args| {
+            misc::files_add(env, view, args.get(0))
+        }),
+        worker(&env, "sheets:files-add-pasted-image", |env, view, args| {
+            misc::files_add_pasted_image(env, view, args.get(0), args.get(1))
+        }),
+        worker(&env, "sheets:files-read", |env, view, args| {
+            misc::files_read(env, view, args.get(0), args.get(1), args.get(2))
+        }),
+        worker(&env, "sheets:files-read-image", |env, view, args| {
+            misc::files_read_image(env, view, args.get(0))
+        }),
+        screen_worker(
+            &env,
+            "sheets:capture-screen-sources",
+            |env, view, _args, owner, cancel| {
+                misc::capture_screen_sources(env, view, owner, cancel)
+            },
+        ),
+        screen_worker(
+            &env,
+            "sheets:capture-screen-source",
+            |env, view, args, owner, cancel| {
+                misc::capture_screen_source(env, view, args.get(0), owner, cancel)
+            },
+        ),
+    ]);
     Ok(routes)
 }
 

@@ -8,19 +8,25 @@
 //! where the module is ported; what is not in Rust yet sits behind the app's
 //! own host trait, which the shell inserts into `Services.hosts`.
 
+mod attachments;
 pub mod diagram;
+mod generated_pub;
 pub mod host;
 pub mod mindmap;
+mod owned_close;
 mod owned_recovery;
+mod owned_rename;
 mod owned_save;
 mod owned_seed;
 pub mod route;
+mod saved_actor;
 pub mod sheets;
 pub mod slides;
-mod staged;
+pub(crate) use shell_ipc_common::staged;
 #[cfg(any(test, feature = "probe"))]
 pub mod testkit;
 pub mod value;
+mod view_recovery;
 
 use shell_contract::Batch;
 use shell_contract::ipc::{RegisterBatch, RegisterError, Registry};

@@ -151,9 +151,6 @@ impl PreparedAcceptedPdfReload {
         pending: CancelToken,
         additional: Vec<CancelToken>,
     ) -> Result<Self, String> {
-        if !path.matches_publication(input.output()) {
-            return Err("The PDF reload input does not match its saved publication.".into());
-        }
         let marker = AcceptedPdfReload {
             identity: Arc::new(()),
             predecessor,
@@ -162,21 +159,15 @@ impl PreparedAcceptedPdfReload {
             reservation_loss,
             same_native_context,
         };
-        if !marker.retires(input.output().source_owner())
-            && !participants.iter().any(|owner| marker.retires(owner))
-        {
-            return Err("The accepted reload does not retire a captured participant.".into());
-        }
-        let handoff = Arc::new(NativeSaveReloadHandoff {
-            input: input.clone(),
-            path: path.clone(),
-            lineage: marker.clone(),
+        let handoff = Arc::new(NativeSaveReloadHandoff::from_native_admission(
+            input.clone(),
+            path.clone(),
+            marker.clone(),
             participants,
             cancel,
             pending,
             additional,
-            completion: Mutex::new(ReloadCompletion::new()),
-        });
+        )?);
         Ok(Self {
             input,
             path,
@@ -576,6 +567,36 @@ pub struct CommittedGeneratedPath {
 }
 
 impl CommittedGeneratedPath {
+    fn base(
+        source: NativeRequestOwner,
+        target: NativeRequestOwner,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: super::OwnedEffectsHost,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            native_destination: None,
+            saved_document: None,
+            native_reload: None,
+            reload: None,
+            _accepted_losses: None,
+        }
+    }
+
+    fn finalize(self) -> Result<Self, String> {
+        self.with_terminal_commit(&mut || Ok(()))?;
+        Ok(self)
+    }
+
     /// The caller supplies only an actual loaded/bound target receipt's owner.
     pub fn from_loaded_target(
         source: NativeRequestOwner,
@@ -586,22 +607,16 @@ impl CommittedGeneratedPath {
         effects: super::OwnedEffectsHost,
     ) -> Result<Self, String> {
         let participants = vec![target.clone(), destination];
-        let receipt = Self {
+        Self::base(
             source,
             target,
             participants,
             cancel,
             pending,
-            additional: Vec::new(),
+            Vec::new(),
             effects,
-            native_destination: None,
-            saved_document: None,
-            native_reload: None,
-            reload: None,
-            _accepted_losses: None,
-        };
-        receipt.with_terminal_commit(&mut || Ok(()))?;
-        Ok(receipt)
+        )
+        .finalize()
     }
     pub fn from_reloaded_target(
         source: NativeRequestOwner,
@@ -622,22 +637,18 @@ impl CommittedGeneratedPath {
             reload.owner().clone(),
             reload.activation_destination(&destination),
         ];
-        let receipt = Self {
+        let mut receipt = Self::base(
             source,
-            target: reload.owner().clone(),
+            reload.owner().clone(),
             participants,
             cancel,
             pending,
-            additional: Vec::new(),
+            Vec::new(),
             effects,
-            native_destination: None,
-            saved_document: None,
-            native_reload: None,
-            reload: Some(reload),
-            _accepted_losses: losses,
-        };
-        receipt.with_terminal_commit(&mut || Ok(()))?;
-        Ok(receipt)
+        );
+        receipt.reload = Some(reload);
+        receipt._accepted_losses = losses;
+        receipt.finalize()
     }
 
     /// Bind a completed native-save continuation to its original selected path
@@ -653,7 +664,7 @@ impl CommittedGeneratedPath {
     ) -> Result<Self, String> {
         let source = selection.binding().owner().clone();
         participants.push(target.clone());
-        let receipt = Self {
+        let mut receipt = Self::base(
             source,
             target,
             participants,
@@ -661,14 +672,9 @@ impl CommittedGeneratedPath {
             pending,
             additional,
             effects,
-            native_destination: Some(selection),
-            saved_document: None,
-            native_reload: None,
-            reload: None,
-            _accepted_losses: None,
-        };
-        receipt.with_terminal_commit(&mut || Ok(()))?;
-        Ok(receipt)
+        );
+        receipt.native_destination = Some(selection);
+        receipt.finalize()
     }
 
     /// Preserve the exact saved target and committed source through terminal admission.
@@ -683,7 +689,7 @@ impl CommittedGeneratedPath {
         let source = document.target().output().source_owner().clone();
         let target = document.owner().clone();
         participants.push(target.clone());
-        let receipt = Self {
+        let mut receipt = Self::base(
             source,
             target,
             participants,
@@ -691,14 +697,9 @@ impl CommittedGeneratedPath {
             pending,
             additional,
             effects,
-            native_destination: None,
-            saved_document: Some(document),
-            native_reload: None,
-            reload: None,
-            _accepted_losses: None,
-        };
-        receipt.with_terminal_commit(&mut || Ok(()))?;
-        Ok(receipt)
+        );
+        receipt.saved_document = Some(document);
+        receipt.finalize()
     }
 
     /// Carries the actual completed native reload, not its earlier acceptance.
@@ -706,24 +707,17 @@ impl CommittedGeneratedPath {
         reload: Arc<NativeSaveReloadReceipt>,
         effects: super::OwnedEffectsHost,
     ) -> Result<Self, String> {
-        let source = reload.publication().source_owner().clone();
-        let target = reload.successor.clone();
-        let receipt = Self {
-            source,
-            target,
-            participants: reload.participants.clone(),
-            cancel: reload.cancel.clone(),
-            pending: reload.pending.clone(),
-            additional: reload.additional.clone(),
+        let mut receipt = Self::base(
+            reload.publication().source_owner().clone(),
+            reload.successor.clone(),
+            reload.participants.clone(),
+            reload.cancel.clone(),
+            reload.pending.clone(),
+            reload.additional.clone(),
             effects,
-            native_destination: None,
-            saved_document: None,
-            native_reload: Some(reload),
-            reload: None,
-            _accepted_losses: None,
-        };
-        receipt.with_terminal_commit(&mut || Ok(()))?;
-        Ok(receipt)
+        );
+        receipt.native_reload = Some(reload);
+        receipt.finalize()
     }
     pub fn view(&self) -> crate::ViewId {
         self.target.view

@@ -26,15 +26,12 @@ use super::hosts::DocsShellHost;
 
 pub(crate) type SharedRecovery = Arc<Mutex<SharedRecoveryState>>;
 
-/// `createRecoveryStore({ userDataDir })` for one use; the clock and the
-/// random ids are the shell's (`Date.now()`, `crypto.randomUUID()`)
-pub(crate) fn with_store<R>(
-    shared: &SharedRecovery,
+fn with_store_locked<R>(
+    state: &SharedRecoveryState,
     user_data: &str,
     shell: &DocsShellHost,
     f: impl FnOnce(&RecoveryStore) -> R,
 ) -> R {
-    let state = shared.lock().unwrap_or_else(|e| e.into_inner());
     let dir = || user_data.to_owned();
     let now = || shell.now_ms();
     let uuid = || shell.random_uuid();
@@ -44,9 +41,35 @@ pub(crate) fn with_store<R>(
             now_ms: &now,
             random_uuid: &uuid,
         },
-        &state,
+        state,
     );
     f(&store)
+}
+
+/// `createRecoveryStore({ userDataDir })` for one use; the clock and the
+/// random ids are the shell's (`Date.now()`, `crypto.randomUUID()`)
+pub(crate) fn with_store<R>(
+    shared: &SharedRecovery,
+    user_data: &str,
+    shell: &DocsShellHost,
+    f: impl FnOnce(&RecoveryStore) -> R,
+) -> R {
+    let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+    with_store_locked(&state, user_data, shell, f)
+}
+
+pub(crate) fn try_with_store<R>(
+    shared: &SharedRecovery,
+    user_data: &str,
+    shell: &DocsShellHost,
+    f: impl FnOnce(&RecoveryStore) -> R,
+) -> Option<R> {
+    let state = match shared.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(with_store_locked(&state, user_data, shell, f))
 }
 
 /// `DocsCloseOutcome`

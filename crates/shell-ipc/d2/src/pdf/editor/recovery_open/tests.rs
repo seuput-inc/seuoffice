@@ -10,25 +10,14 @@ use main_core::packages::electron_utils::{
     recovery_store::recovery_copy_path,
 };
 use shell_contract::{
-    IpcValue, Surface,
-    editors::DocumentEditors,
-    hosts::OwnedEffectsHost,
-    ipc::{RecoveryOpenContext, RecoveryOpenTarget},
-    runtime::{CancelToken, Workers},
+    IpcValue, Surface, editors::DocumentEditors, ipc::RecoveryOpenTarget, runtime::CancelToken,
 };
+use shell_ipc_common::testkit::DeferredWorkers as Deferred;
 use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, Mutex},
 };
-
-#[derive(Default)]
-struct Deferred(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-impl Workers for Deferred {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        self.0.lock().unwrap().push(job);
-    }
-}
 
 /// The message of the refusal a handler answered with
 fn refusal(pending: &Pending) -> String {
@@ -47,6 +36,21 @@ fn record(channel: &str, seen: &serde_json::Map<String, serde_json::Value>, scen
     shell_contract::native_evidence::record(channel, scenarios, &observed);
 }
 
+fn pdf_recovery_rt() -> (Rt, Arc<Deferred>) {
+    let mut rt = Rt::new(|hosts| {
+        hosts.insert::<PdfEngineHost>(fakes::engine(&serde_json::Value::Null));
+        hosts.insert::<PdfShellHost>(fakes::shell(&serde_json::Value::Null));
+        hosts.insert(Arc::new(Mutex::new(
+            main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new("test"),
+        )));
+        crate::pdf::tools::fakes(hosts, &serde_json::Value::Null);
+    });
+    let workers = Arc::new(Deferred::default());
+    rt.services.workers = workers.clone();
+    rt.register(crate::pdf::entries).unwrap();
+    (rt, workers)
+}
+
 #[test]
 fn native_evidence_captured_recovery_completes_before_navigation_and_revocation_blocks_seed() {
     let mut consume_seen = serde_json::Map::new();
@@ -60,19 +64,7 @@ fn native_evidence_captured_recovery_completes_before_navigation_and_revocation_
         (true, false, false, false, false),
     ] {
         let plain = !(revoke || failed || replaced || renamed || new_document);
-        let mut rt = Rt::new(|hosts| {
-            hosts.insert::<PdfEngineHost>(fakes::engine(&serde_json::Value::Null));
-            hosts.insert::<PdfShellHost>(fakes::shell(&serde_json::Value::Null));
-            hosts.insert(Arc::new(Mutex::new(
-                main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new(
-                    "test",
-                ),
-            )));
-            crate::pdf::tools::fakes(hosts, &serde_json::Value::Null);
-        });
-        let workers = Arc::new(Deferred::default());
-        rt.services.workers = workers.clone();
-        rt.register(crate::pdf::entries).unwrap();
+        let (mut rt, workers) = pdf_recovery_rt();
         let source = rt.view(1, Surface::Shell);
         let destination = rt.view(2, Surface::Pdf);
         assert_eq!(
@@ -84,38 +76,12 @@ fn native_evidence_captured_recovery_completes_before_navigation_and_revocation_
             "ordinary-empty".into(),
             serde_json::json!({"answer": "null"}),
         );
-        let source_generation = rt.services.views.renderer_generation(source.view).unwrap();
+        let source_generation = rt.generation(source.view);
         let source_owner = rt
-            .services
-            .hosts
-            .get::<OwnedEffectsHost>()
-            .unwrap()
+            .effects()
             .capture_owner(source.view, &source_generation)
             .unwrap();
-        let created = rt
-            .services
-            .views
-            .renderer_generation(destination.view)
-            .unwrap();
-        let (issuer, closure, browser_owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-                destination.view,
-                created.clone(),
-            );
-        let target = RecoveryOpenTarget::bind(
-            RecoveryOpenContext::Renderer {
-                source: source_owner,
-                participants: vec![],
-                cancel: CancelToken::default(),
-                pending: CancelToken::default(),
-            },
-            destination.view,
-            created.clone(),
-            closure,
-            browser_owner,
-        )
-        .unwrap();
-        // the host commits the browser's owner before it hands the target to the editor
+        let (issuer, created, target) = rt.bind_recovery_target(source_owner, destination.view);
         target
             .closure_reservation()
             .with_initial_owner(target.browser_owner(), |_| Ok(()))
@@ -131,35 +97,22 @@ fn native_evidence_captured_recovery_completes_before_navigation_and_revocation_
             save_as_default_path: Some("/missing.pdf".into()),
         };
         let editor = rt.provided().all::<PdfEditors>().pop().unwrap();
-        let result = Rc::new(RefCell::new(None));
-        let completed = result.clone();
+        let (result, completed) = crate::testing::catch_value();
         <PdfEditors as RecoveryEditorContract<_, RecoveryOpenTarget>>::open_untitled_copy(
             &editor,
             &destination.view,
             &request,
             &target,
-            Box::new(move |answer| *completed.borrow_mut() = Some(answer)),
+            completed,
         );
         assert!(result.borrow().is_none());
-        let first = workers.0.lock().unwrap().remove(0);
+        let first = workers.0.lock().unwrap().pop_front().unwrap();
         first();
         if revoke {
             source_generation.revoke();
         }
         rt.drain();
-        loop {
-            let job = {
-                let mut pending = workers.0.lock().unwrap();
-                if pending.is_empty() {
-                    None
-                } else {
-                    Some(pending.remove(0))
-                }
-            };
-            let Some(job) = job else { break };
-            job();
-            rt.drain();
-        }
+        rt.drain_workers(&workers);
         let answer = result.borrow_mut().take().unwrap();
         assert_eq!(answer.is_ok(), !revoke);
         let path = editor.0.open_path(destination.view);
@@ -551,45 +504,11 @@ fn native_evidence_captured_recovery_completes_before_navigation_and_revocation_
 
 #[test]
 fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
-    let mut rt = Rt::new(|hosts| {
-        hosts.insert::<PdfEngineHost>(fakes::engine(&serde_json::Value::Null));
-        hosts.insert::<PdfShellHost>(fakes::shell(&serde_json::Value::Null));
-        hosts.insert(Arc::new(Mutex::new(
-            main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new("test"),
-        )));
-        crate::pdf::tools::fakes(hosts, &serde_json::Value::Null);
-    });
-    let workers = Arc::new(Deferred::default());
-    rt.services.workers = workers.clone();
-    rt.register(crate::pdf::entries).unwrap();
+    let (mut rt, workers) = pdf_recovery_rt();
     let source = rt.view(1, Surface::Shell);
     let destination = rt.view(2, Surface::Pdf);
-    let effects = rt.services.hosts.get::<OwnedEffectsHost>().unwrap();
-    let source_generation = rt.services.views.renderer_generation(source.view).unwrap();
-    let owner = effects
-        .capture_owner(source.view, &source_generation)
-        .unwrap();
-    let created = rt
-        .services
-        .views
-        .renderer_generation(destination.view)
-        .unwrap();
-    let (issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(destination.view, created.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: owner,
-            participants: vec![],
-            cancel: CancelToken::default(),
-            pending: CancelToken::default(),
-        },
-        destination.view,
-        created.clone(),
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
-    // the host commits the browser's owner before it hands the target to the editor
+    let (issuer, created, target) =
+        rt.bind_recovery_target(rt.capture_owner(source.view), destination.view);
     target
         .closure_reservation()
         .with_initial_owner(target.browser_owner(), |_| Ok(()))
@@ -600,8 +519,7 @@ fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
     std::fs::write(&copy, b"%PDF preserved").unwrap();
     let editor = rt.provided().all::<PdfEditors>().pop().unwrap();
     let retirement = editor.recovery_retirement(target.clone()).unwrap();
-    let opened = Rc::new(RefCell::new(None));
-    let opened_out = opened.clone();
+    let (opened, opened_out) = crate::testing::catch_value();
     let request = RecoveryOpenUntitledRequest {
         copy: identity,
         title: "Recovery".into(),
@@ -612,9 +530,9 @@ fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
         &destination.view,
         &request,
         &target,
-        Box::new(move |result| *opened_out.borrow_mut() = Some(result)),
+        opened_out,
     );
-    let job = workers.0.lock().unwrap().remove(0);
+    let job = workers.0.lock().unwrap().pop_front().unwrap();
     job();
     let work_dir = rt
         .services
@@ -629,12 +547,8 @@ fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
         .path();
     let (foreign, _) =
         shell_contract::ipc::NativeClosureIssuer::new(destination.view, created.clone());
-    let refused = Rc::new(RefCell::new(None));
-    let refused_out = refused.clone();
-    retirement.retire_closed(
-        foreign.closed(),
-        Box::new(move |result| *refused_out.borrow_mut() = Some(result)),
-    );
+    let (refused, refused_out) = crate::testing::catch_value();
+    retirement.retire_closed(foreign.closed(), refused_out);
     assert!(refused.borrow().as_ref().unwrap().is_err());
     assert!(work.exists());
     let (_foreign_issuer, foreign_reservation, foreign_owner) =
@@ -647,12 +561,8 @@ fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
         .unwrap()
         .commit(|_, _| Ok(()))
         .unwrap();
-    let rejected = Rc::new(RefCell::new(None));
-    let rejected_out = rejected.clone();
-    retirement.retire_superseded(
-        foreign_supersession,
-        Box::new(move |result| *rejected_out.borrow_mut() = Some(result)),
-    );
+    let (rejected, rejected_out) = crate::testing::catch_value();
+    retirement.retire_superseded(foreign_supersession, rejected_out);
     assert!(rejected.borrow().as_ref().unwrap().is_err());
     assert!(work.exists());
     let claim = target
@@ -677,37 +587,23 @@ fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
     );
     permit.begin_dispatch().unwrap();
     created.revoke();
-    let closed = Rc::new(RefCell::new(None));
-    let closed_out = closed.clone();
+    let (closed, closed_out) = crate::testing::catch_value();
     let proof = issuer.closed();
-    retirement.retire_closed(
-        proof.clone(),
-        Box::new(move |result| *closed_out.borrow_mut() = Some(result)),
-    );
+    retirement.retire_closed(proof.clone(), closed_out);
     assert!(closed.borrow().is_none());
     rt.drain();
     assert!(opened.borrow().as_ref().unwrap().is_err());
     assert!(work.exists());
     std::fs::remove_file(&work).unwrap();
     std::fs::create_dir(&work).unwrap();
-    for job in std::mem::take(&mut *workers.0.lock().unwrap()) {
-        job();
-    }
-    rt.drain();
+    rt.drain_workers(&workers);
     assert!(closed.borrow().as_ref().unwrap().is_err());
     std::fs::remove_dir(&work).unwrap();
     std::fs::write(&work, b"%PDF retry").unwrap();
-    let retried = Rc::new(RefCell::new(None));
-    let retried_out = retried.clone();
-    retirement.retire_closed(
-        proof,
-        Box::new(move |result| *retried_out.borrow_mut() = Some(result)),
-    );
+    let (retried, retried_out) = crate::testing::catch_value();
+    retirement.retire_closed(proof, retried_out);
     rt.drain();
-    for job in std::mem::take(&mut *workers.0.lock().unwrap()) {
-        job();
-    }
-    rt.drain();
+    rt.drain_workers(&workers);
     assert!(retried.borrow().as_ref().unwrap().is_ok());
     assert!(!work.exists());
     assert_eq!(std::fs::read(copy).unwrap(), b"%PDF preserved");
@@ -715,41 +611,14 @@ fn exact_closed_receipt_waits_for_preparation_and_removes_only_its_work_file() {
 
 #[test]
 fn native_evidence_recovery_routes_reject_foreign_surface_in_the_real_dispatcher() {
-    let rt = Rt::new(|hosts| {
-        hosts.insert::<PdfEngineHost>(fakes::engine(&serde_json::Value::Null));
-        hosts.insert::<PdfShellHost>(fakes::shell(&serde_json::Value::Null));
-        hosts.insert(Arc::new(Mutex::new(
-            main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new("test"),
-        )));
-        crate::pdf::tools::fakes(hosts, &serde_json::Value::Null);
-    });
+    let (rt, _) = pdf_recovery_rt();
     let foreign = rt.view(5, Surface::Docs);
-    let mut table = shell_core::table::Table::default();
-    let provided = shell_contract::ipc::Registry::provided(&table);
-    for entry in crate::pdf::entries(&rt.services, &provided).unwrap() {
-        shell_contract::ipc::Registry::register(
-            &mut table,
-            shell_contract::Batch::D2,
-            entry.channel,
-            entry.kind,
-            entry.handler,
-        )
-        .unwrap();
-    }
-    let dispatcher = shell_core::dispatch::Dispatcher::new(table);
+    let dispatcher = rt.core_dispatcher(crate::pdf::entries);
     let channels = ["pdf:consume-recovery-pending", "pdf:recovery-initialized"];
     let refusals = channels.map(|channel| {
-        let (send, receive) = std::sync::mpsc::channel();
-        dispatcher.dispatch(
-            foreign,
-            shell_contract::ipc::ChannelKind::Invoke,
-            Some(shell_contract::RequestId(1)),
-            None,
-            channel,
-            vec![],
-            Box::new(move |result| send.send(result).unwrap()),
-        );
-        let message = receive.try_recv().unwrap().unwrap_err().message;
+        let message = Rt::dispatch_core_invoke(&dispatcher, foreign, channel, vec![])
+            .unwrap_err()
+            .message;
         assert!(message.contains("not open to Docs"), "{message}");
         message
     });
@@ -770,52 +639,13 @@ fn native_evidence_recovery_routes_reject_foreign_surface_in_the_real_dispatcher
 /// the copy is left as it was.
 #[test]
 fn a_recovery_slot_is_made_only_under_the_browser_owner_the_host_committed() {
-    let mut rt = Rt::new(|hosts| {
-        hosts.insert::<PdfEngineHost>(fakes::engine(&serde_json::Value::Null));
-        hosts.insert::<PdfShellHost>(fakes::shell(&serde_json::Value::Null));
-        hosts.insert(Arc::new(Mutex::new(
-            main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new("test"),
-        )));
-        crate::pdf::tools::fakes(hosts, &serde_json::Value::Null);
-    });
-    let workers = Arc::new(Deferred::default());
-    rt.services.workers = workers.clone();
-    rt.register(crate::pdf::entries).unwrap();
+    let (rt, workers) = pdf_recovery_rt();
     let source = rt.view(1, Surface::Shell);
-    let source_generation = rt.services.views.renderer_generation(source.view).unwrap();
-    let owner = rt
-        .services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .unwrap()
-        .capture_owner(source.view, &source_generation)
-        .unwrap();
+    let owner = rt.capture_owner(source.view);
     let editor = rt.provided().all::<PdfEditors>().pop().unwrap();
     for (id, replaced) in [(2, false), (3, true)] {
         let destination = rt.view(id, Surface::Pdf);
-        let created = rt
-            .services
-            .views
-            .renderer_generation(destination.view)
-            .unwrap();
-        let (_issuer, reservation, browser_owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-                destination.view,
-                created.clone(),
-            );
-        let target = RecoveryOpenTarget::bind(
-            RecoveryOpenContext::Renderer {
-                source: owner.clone(),
-                participants: vec![],
-                cancel: CancelToken::default(),
-                pending: CancelToken::default(),
-            },
-            destination.view,
-            created,
-            reservation,
-            browser_owner,
-        )
-        .unwrap();
+        let (_issuer, _created, target) = rt.bind_recovery_target(owner.clone(), destination.view);
         if replaced {
             let reservation = target.closure_reservation();
             reservation
@@ -837,14 +667,13 @@ fn a_recovery_slot_is_made_only_under_the_browser_owner_the_host_committed() {
             title: "Recovery".into(),
             save_as_default_path: None,
         };
-        let answer = Rc::new(RefCell::new(None));
-        let answered = answer.clone();
+        let (answer, answered) = crate::testing::catch_value();
         <PdfEditors as RecoveryEditorContract<_, RecoveryOpenTarget>>::open_untitled_copy(
             &editor,
             &destination.view,
             &request,
             &target,
-            Box::new(move |result| *answered.borrow_mut() = Some(result)),
+            answered,
         );
         assert!(matches!(&*answer.borrow(), Some(Err(_))), "view {id}");
         assert!(target.committed_seed().is_none(), "view {id}");

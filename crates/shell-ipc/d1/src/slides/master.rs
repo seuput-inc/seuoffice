@@ -7,9 +7,9 @@ use main_core::slides::session_state::OpSource;
 use shell_contract::ipc::CallContext;
 use shell_contract::{IpcError, IpcValue};
 
-use super::edits::fill_value;
-use super::engine::TxnRequest;
-use super::session::{EMU_PER_PT, EMU_PER_PX_96, Obj, js_round, null, number, op, prop};
+use super::edits::{fill_value, scale_of, stroke_value};
+use super::engine::{RenderOwner, TxnRequest, TxnResult};
+use super::session::{EMU_PER_PX_96, js_round, null, number, op, prop, render_owner};
 use super::state::{App, MasterEdit, SlideSession};
 use super::{Route, now_render as now};
 use crate::value::{Args, as_str, field, num, obj, or_null, string, thrown, truthy};
@@ -30,7 +30,6 @@ pub fn routes(app: &App) -> Vec<Route> {
     ]
 }
 
-/// `{ part, el }`
 fn part_target(part: &str, el: Option<&IpcValue>) -> IpcValue {
     match el {
         Some(el) => obj([("part", string(part)), ("el", el.clone())]),
@@ -38,38 +37,31 @@ fn part_target(part: &str, el: Option<&IpcValue>) -> IpcValue {
     }
 }
 
-/// `buildMasterRenderSlide(session)`
 fn master_render(
     app: &App,
     s: &SlideSession,
-    view: &super::engine::RenderOwner,
+    owner: &RenderOwner,
 ) -> Result<Option<IpcValue>, IpcError> {
     let Some(me) = s.master_edit.as_ref() else {
         return Ok(None);
     };
     app.engine
-        .master_render(s.deck(), view, &me.part_path, s.fit_width_px)
-        .map_err(|error| thrown(error.0))
+        .master_render(s.deck(), owner, &me.part_path, s.fit_width_px)
+        .map_err(|e| thrown(e.0))
 }
 
-/// `masterEditDone(session)`
-fn master_edit_done(
-    app: &App,
-    s: &mut SlideSession,
-    view: &super::engine::RenderOwner,
-) -> Result<IpcValue, IpcError> {
+fn master_edit_done(app: &App, s: &mut SlideSession, owner: &RenderOwner) -> Reply {
     s.core.mark_meta_dirty();
-    Ok(or_null(master_render(app, s, view)?))
+    Ok(or_null(master_render(app, s, owner)?))
 }
 
-/// `masterTxn(session, me, op)`: seeded with the live master slide
 fn master_txn(
     app: &App,
     s: &mut SlideSession,
-    owner: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     part: &str,
     o: IpcValue,
-) -> Result<Option<super::engine::TxnResult>, IpcError> {
+) -> Result<Option<TxnResult>, IpcError> {
     app.session_txn(
         s,
         owner,
@@ -78,33 +70,45 @@ fn master_txn(
     )
 }
 
-/// The session with its open master part, answering null without either
+/// The session with its open master part, answering null without either.
 fn with_master(
     app: &App,
     cx: &CallContext,
-    f: impl FnOnce(&App, &mut SlideSession, String) -> Reply,
+    f: impl FnOnce(&App, &mut SlideSession, &RenderOwner, String) -> Reply,
 ) -> Reply {
-    super::session::render_owner(cx)?;
+    let owner = render_owner(cx)?;
     app.with_session(cx.sender.view, |app, s| match s.master_edit.clone() {
-        Some(MasterEdit { part_path }) => f(app, s, part_path),
+        Some(MasterEdit { part_path }) => f(app, s, &owner, part_path),
         None => null(),
     })
 }
 
+fn master_op_shim(
+    app: &App,
+    cx: &CallContext,
+    args: &Args,
+    build: impl FnOnce(&IpcValue, &str) -> Result<IpcValue, IpcError>,
+) -> Reply {
+    let op_value = args.get(0);
+    with_master(app, cx, |app, s, owner, part| {
+        let o = build(op_value, &part)?;
+        if master_txn(app, s, owner, &part, o)?.is_none() {
+            return null();
+        }
+        master_edit_done(app, s, owner)
+    })
+}
+
 pub fn master_enter(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let owner = super::session::render_owner(cx)?;
+    let owner = render_owner(cx)?;
     app.with_session(cx.sender.view, |app, s| {
         s.fit_width_px = number(args.get(0));
         let mut items = Vec::new();
-        for part in app
-            .engine
-            .master_parts(s.deck())
-            .map_err(|error| thrown(error.0))?
-        {
+        for part in app.engine.master_parts(s.deck()).map_err(|e| thrown(e.0))? {
             let Some(slide) = app
                 .engine
                 .master_parse(s.deck(), &owner, &part.part_path, s.fit_width_px)
-                .map_err(|error| thrown(error.0))?
+                .map_err(|e| thrown(e.0))?
             else {
                 continue;
             };
@@ -128,13 +132,13 @@ pub fn master_enter(app: &App, cx: &CallContext, args: Args) -> Reply {
 }
 
 pub fn master_open(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let owner = super::session::render_owner(cx)?;
+    let owner = render_owner(cx)?;
     app.with_session(cx.sender.view, |app, s| {
         let part = as_str(args.get(0)).unwrap_or("");
         if app
             .engine
             .master_parse(s.deck(), &owner, part, s.fit_width_px)
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
             .is_none()
         {
             return null();
@@ -147,7 +151,7 @@ pub fn master_open(app: &App, cx: &CallContext, args: Args) -> Reply {
 }
 
 pub fn master_close(app: &App, cx: &CallContext, _args: Args) -> Reply {
-    let owner = super::session::render_owner(cx)?;
+    let owner = render_owner(cx)?;
     app.with_session(cx.sender.view, |app, s| {
         s.master_edit = None;
         // edits were materialized one by one; here we only fetch the full render tree
@@ -156,36 +160,27 @@ pub fn master_close(app: &App, cx: &CallContext, _args: Args) -> Reply {
 }
 
 pub fn master_edit_text(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    with_master(app, cx, |app, s, part| {
-        let o = op("setText")
-            .set(
-                "target",
-                part_target(&part, Some(prop(op_value, "sourceId")?)),
-            )
-            .set("paragraphs", field(op_value, "paragraphs").clone())
-            .build();
-        if master_txn(app, s, &super::session::render_owner(cx)?, &part, o)?.is_none() {
-            return null();
-        }
-        master_edit_done(app, s, &super::session::render_owner(cx)?)
+    master_op_shim(app, cx, &args, |o, part| {
+        Ok(op("setText")
+            .set("target", part_target(part, Some(prop(o, "sourceId")?)))
+            .set("paragraphs", field(o, "paragraphs").clone())
+            .build())
     })
 }
 
 pub fn master_edit_transform(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
-    with_master(app, cx, |app, s, part| {
+    with_master(app, cx, |app, s, owner, part| {
         let source_id = prop(op_value, "sourceId")?;
         let id = as_str(source_id).unwrap_or("");
         if !app
             .engine
             .master_has_element(s.deck(), &part, id)
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
         {
             return null();
         }
-        let scale = number(field(op_value, "fitWidthPx"))
-            / (app.engine.size(s.deck()).map_err(|e| thrown(e.0))?.cx / EMU_PER_PX_96);
+        let scale = scale_of(app, s, field(op_value, "fitWidthPx"))?;
         let to_emu = |px: &IpcValue| js_round((number(px) / scale) * EMU_PER_PX_96);
         let offset = [
             to_emu(field(op_value, "xPx")),
@@ -198,21 +193,17 @@ pub fn master_edit_transform(app: &App, cx: &CallContext, args: Args) -> Reply {
             let snapshot = if s.transform_preview {
                 None
             } else {
-                Some(s.core.take_snapshot().map_err(|error| thrown(error.0))?)
+                Some(s.core.take_snapshot().map_err(|e| thrown(e.0))?)
             };
             let rot = js_round(number(field(op_value, "rotationDeg")) * 60000.0);
             app.engine
                 .master_preview_transform(s.deck(), &part, id, offset, rot)
-                .map_err(|error| thrown(error.0))?;
+                .map_err(|e| thrown(e.0))?;
             if let Some(snapshot) = snapshot {
                 s.core.push_history_snapshot(snapshot);
                 s.transform_preview = true;
             }
-            return Ok(or_null(master_render(
-                app,
-                s,
-                &super::session::render_owner(cx)?,
-            )?));
+            return Ok(or_null(master_render(app, s, owner)?));
         }
         let payload = op("setTransform")
             .set("target", part_target(&part, Some(source_id)))
@@ -231,99 +222,62 @@ pub fn master_edit_transform(app: &App, cx: &CallContext, args: Args) -> Reply {
             // the gesture's first preview frame already pushed the undo step
             s.transform_preview = false;
             let request = TxnRequest::atomic(vec![payload]).with_parts(vec![part.clone()]);
-            app.journaled_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &request,
-            )?
-            .applied
+            app.journaled_txn(s, owner, OpSource::Edit, &request)?
+                .applied
         } else {
-            master_txn(app, s, &super::session::render_owner(cx)?, &part, payload)?.is_some()
+            master_txn(app, s, owner, &part, payload)?.is_some()
         };
         if !applied {
             return null();
         }
-        master_edit_done(app, s, &super::session::render_owner(cx)?)
+        master_edit_done(app, s, owner)
     })
 }
 
 pub fn master_edit_fill(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    with_master(app, cx, |app, s, part| {
-        let fill = fill_value(prop(op_value, "fill")?);
-        let o = op("setFill")
-            .set(
-                "target",
-                part_target(&part, Some(field(op_value, "sourceId"))),
-            )
+    master_op_shim(app, cx, &args, |o, part| {
+        let fill = fill_value(prop(o, "fill")?);
+        Ok(op("setFill")
+            .set("target", part_target(part, Some(field(o, "sourceId"))))
             .set("fill", fill)
-            .build();
-        if master_txn(app, s, &super::session::render_owner(cx)?, &part, o)?.is_none() {
-            return null();
-        }
-        master_edit_done(app, s, &super::session::render_owner(cx)?)
+            .build())
     })
 }
 
 pub fn master_edit_stroke(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    with_master(app, cx, |app, s, part| {
-        let stroke = field(op_value, "stroke");
+    master_op_shim(app, cx, &args, |o, part| {
+        let stroke = field(o, "stroke");
         let patch = if truthy(stroke) {
-            obj([
-                ("color", field(stroke, "color").clone()),
-                (
-                    "widthEmu",
-                    num(js_round(number(field(stroke, "widthPt")) * EMU_PER_PT)),
-                ),
-            ])
+            stroke_value(stroke)
         } else {
             IpcValue::Null
         };
-        let o = op("setStroke")
-            .set(
-                "target",
-                part_target(&part, Some(field(op_value, "sourceId"))),
-            )
+        Ok(op("setStroke")
+            .set("target", part_target(part, Some(field(o, "sourceId"))))
             .set("stroke", patch)
-            .build();
-        if master_txn(app, s, &super::session::render_owner(cx)?, &part, o)?.is_none() {
-            return null();
-        }
-        master_edit_done(app, s, &super::session::render_owner(cx)?)
+            .build())
     })
 }
 
 pub fn master_delete_element(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
-    with_master(app, cx, |app, s, part| {
-        let o = op("deleteElement")
-            .set(
-                "target",
-                part_target(&part, Some(prop(op_value, "sourceId")?)),
-            )
-            .build();
-        if master_txn(app, s, &super::session::render_owner(cx)?, &part, o)?.is_none() {
-            return null();
-        }
-        master_edit_done(app, s, &super::session::render_owner(cx)?)
+    master_op_shim(app, cx, &args, |o, part| {
+        Ok(op("deleteElement")
+            .set("target", part_target(part, Some(prop(o, "sourceId")?)))
+            .build())
     })
 }
 
 pub fn master_add_element(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
-    with_master(app, cx, |app, s, part| {
-        let scale = number(prop(op_value, "fitWidthPx")?)
-            / (app.engine.size(s.deck()).map_err(|e| thrown(e.0))?.cx / EMU_PER_PX_96);
+    with_master(app, cx, |app, s, owner, part| {
+        let scale = scale_of(app, s, prop(op_value, "fitWidthPx")?)?;
         let to_emu = |px: &IpcValue| num(js_round((number(px) / scale) * EMU_PER_PX_96));
         let paragraphs = match field(op_value, "paragraphs") {
             IpcValue::Array(items) if !items.is_empty() => Some(IpcValue::Array(items.clone())),
             _ => None,
         };
         let stroke = field(op_value, "stroke");
-        let o = Obj::new()
-            .set("op", string("addElement"))
+        let o = op("addElement")
             .set("target", part_target(&part, None))
             .set("kind", field(op_value, "kind").clone())
             .set(
@@ -341,35 +295,21 @@ pub fn master_add_element(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set_if(truthy(field(op_value, "fillColor")), "fill", || {
                 field(op_value, "fillColor").clone()
             })
-            .set_if(truthy(stroke), "stroke", || {
-                obj([
-                    ("color", field(stroke, "color").clone()),
-                    (
-                        "widthEmu",
-                        num(js_round(number(field(stroke, "widthPt")) * EMU_PER_PT)),
-                    ),
-                ])
-            })
+            .set_if(truthy(stroke), "stroke", || stroke_value(stroke))
             .set_if(truthy(field(op_value, "bodyPr")), "bodyPr", || {
                 field(op_value, "bodyPr").clone()
             })
             .build();
-        let created = master_txn(app, s, &super::session::render_owner(cx)?, &part, o)?
+        let created = master_txn(app, s, owner, &part, o)?
             .and_then(|r| r.records)
             .and_then(|r| r.into_iter().next())
             .and_then(|rec| rec.created)
             .and_then(|c| c.into_iter().next());
-        let Some(source_id) = created else {
+        let Some(source_id) = created.filter(truthy) else {
             return null();
         };
-        if !truthy(&source_id) {
-            return null();
-        }
         Ok(obj([
-            (
-                "slide",
-                master_edit_done(app, s, &super::session::render_owner(cx)?)?,
-            ),
+            ("slide", master_edit_done(app, s, owner)?),
             ("sourceId", source_id),
         ]))
     })

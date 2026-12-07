@@ -1,18 +1,14 @@
 use super::owned_save::{SaveRevision, SaveScope};
 use super::state::App;
+use crate::owned_close::{self, CloseChoice, OwnedCloseEntry};
 use crate::value::thrown;
 use main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason;
 use shell_contract::editors::{SaveMode, Then};
-use shell_contract::hosts::MessageBox;
 use shell_contract::ipc::NativeRequestOwner;
-use shell_contract::runtime::{CancelSubscription, CancelToken, PathName};
+use shell_contract::runtime::{CancelToken, PathName};
 use shell_contract::{IpcError, ViewId, WindowId};
 
-pub(super) struct PendingClose {
-    scope: SaveScope,
-    done: Then<bool>,
-    _losses: Vec<CancelSubscription>,
-}
+pub(super) type PendingClose = OwnedCloseEntry<SaveScope>;
 
 impl App {
     pub(super) fn request_close_owned(
@@ -31,37 +27,20 @@ impl App {
             Err(error) => return done(Err(error)),
         };
         let id = self.shell.random_uuid();
-        let mut losses = Vec::new();
-        for loss in [
-            scope.request.authority.loss_token(),
-            scope.request.destination.loss_token(),
-            Some(scope.request.cancel.clone()),
-            Some(scope.request.document.loss_token()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let pending = scope.request.pending.clone();
-            let services = self.services.clone();
-            let index = self.registry_index;
-            let id = id.clone();
-            losses.push(loss.on_cancel(move || {
-                pending.cancel();
-                super::post_to(&services, index, move |app| {
-                    app.finish_owned_close(&id, Err(thrown("The close owner was released")))
-                });
-            }));
-        }
+        let services = self.services.clone();
+        let index = self.registry_index;
+        let req_id = id.clone();
+        let losses = owned_close::watch_losses(&scope.request, true, move || {
+            let req = req_id.clone();
+            super::post_to(&services, index, move |app| {
+                app.finish_owned_close(&req, Err(thrown("The close owner was released")))
+            });
+        });
         self.state.borrow_mut().owned_closes.insert(
             id.clone(),
-            PendingClose {
-                scope: scope.clone(),
-                done,
-                _losses: losses,
-            },
+            OwnedCloseEntry::new(scope.clone(), done, losses),
         );
-        let dirty = self.is_view_dirty(view);
-        match dirty {
+        match self.is_view_dirty(view) {
             Err(error) => return self.finish_owned_close(&id, Err(error)),
             Ok(false) => return self.finish_owned_close(&id, Ok(true)),
             Ok(true) => {}
@@ -100,53 +79,51 @@ impl App {
     }
 
     fn close_owned_dialog(&self, id: &str, parent: Option<WindowId>) {
-        let scope = self
+        let Some(scope) = self
             .state
             .borrow()
             .owned_closes
             .get(id)
-            .map(|pending| pending.scope.clone());
-        let Some(scope) = scope else { return };
-        let message = MessageBox {
-            kind: Some("warning".into()),
-            message: self.tm("closeUnsavedMsg", &[]),
-            detail: Some(self.tm("closeUnsavedDetail", &[])),
-            buttons: vec![
-                self.tm("menuSave", &[]),
-                self.tm("btnDontSave", &[]),
-                self.tm("btnCancel", &[]),
-            ],
-            default_id: Some(0),
-            cancel_id: Some(2),
-            ..Default::default()
+            .map(|pending| pending.scope.clone())
+        else {
+            return;
         };
-        let request = scope.request;
+        let message = owned_close::unsaved_dialog(
+            self.tm("closeUnsavedMsg", &[]),
+            self.tm("closeUnsavedDetail", &[]),
+            self.tm("menuSave", &[]),
+            self.tm("btnDontSave", &[]),
+            self.tm("btnCancel", &[]),
+        );
         let services = self.services.clone();
         let index = self.registry_index;
         let id = id.to_owned();
-        request.message_dialog(
+        owned_close::prompt_dialog(
+            &scope.request,
             &self.dialogs,
             parent,
             message,
-            Box::new(move |answer| {
-                super::post_to(&services, index, move |app| match answer {
-                    Err(error) => app.finish_owned_close(&id, Err(thrown(error))),
-                    Ok(answer) if answer.response == 2 => app.finish_owned_close(&id, Ok(false)),
-                    Ok(answer) if answer.response == 1 => app.discard_owned_close(&id),
-                    Ok(_) => app.save_owned_close(&id),
+            Box::new(move |choice| {
+                super::post_to(&services, index, move |app| match choice {
+                    Err(error) => app.finish_owned_close(&id, Err(error)),
+                    Ok(CloseChoice::Cancel) => app.finish_owned_close(&id, Ok(false)),
+                    Ok(CloseChoice::DontSave) => app.discard_owned_close(&id),
+                    Ok(CloseChoice::Save) => app.save_owned_close(&id),
                 })
             }),
         );
     }
 
     fn save_owned_close(&self, id: &str) {
-        let scope = self
+        let Some(scope) = self
             .state
             .borrow()
             .owned_closes
             .get(id)
-            .map(|pending| pending.scope.clone());
-        let Some(scope) = scope else { return };
+            .map(|pending| pending.scope.clone())
+        else {
+            return;
+        };
         let app = self.clone();
         let id = id.to_owned();
         let origin = match scope.request.authority.renderer() {
@@ -164,13 +141,15 @@ impl App {
     }
 
     fn discard_owned_close(&self, id: &str) {
-        let scope = self
+        let Some(scope) = self
             .state
             .borrow()
             .owned_closes
             .get(id)
-            .map(|pending| pending.scope.clone());
-        let Some(scope) = scope else { return };
+            .map(|pending| pending.scope.clone())
+        else {
+            return;
+        };
         let revision = match scope.revision(self) {
             Ok(revision) => revision,
             Err(error) => return self.finish_owned_close(id, Err(error)),
@@ -234,8 +213,9 @@ impl App {
     }
 
     fn finish_owned_close(&self, id: &str, result: Result<bool, IpcError>) {
-        let close = self.state.borrow_mut().owned_closes.remove(id);
-        let Some(close) = close else { return };
+        let Some(close) = self.state.borrow_mut().owned_closes.remove(id) else {
+            return;
+        };
         let result = result.and_then(|ok| close.scope.effect(self, || Ok(ok)));
         close.scope.request.pending.cancel();
         (close.done)(result);

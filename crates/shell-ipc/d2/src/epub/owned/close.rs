@@ -43,14 +43,13 @@ impl Epub {
                 .hosts
                 .need::<OwnedEffectsHost>(Batch::D2)
                 .map_err(|_| kit::error("Native close effects are unavailable"))?;
-            let generation = self
-                .services
-                .views
-                .renderer_generation(view)
-                .ok_or_else(|| kit::error("The book renderer is unavailable"))?;
-            let mut destination = effects
-                .capture_owner(view, &generation)
-                .map_err(kit::error)?;
+            let mut destination = crate::owned_authority::capture_view_owner(
+                &self.services,
+                &effects,
+                view,
+                "The book renderer is unavailable",
+            )
+            .map_err(kit::error)?;
             let document = self
                 .view(view, |entry| entry.document.clone())
                 .flatten()
@@ -137,19 +136,13 @@ impl Epub {
             );
         });
         let lang = self.lang();
-        let options = MessageBox {
-            kind: Some("warning".into()),
-            message: tm(lang, "closeUnsavedMsg").into(),
-            detail: Some(tm(lang, "closeUnsavedDetail").into()),
-            buttons: vec![
-                tm(lang, "btnSave").into(),
-                tm(lang, "btnDontSave").into(),
-                tm(lang, "btnCancel").into(),
-            ],
-            default_id: Some(0),
-            cancel_id: Some(2),
-            ..Default::default()
-        };
+        let options = crate::owned_authority::close_unsaved_box(
+            tm(lang, "closeUnsavedMsg").into(),
+            tm(lang, "closeUnsavedDetail").into(),
+            tm(lang, "btnSave").into(),
+            tm(lang, "btnDontSave").into(),
+            tm(lang, "btnCancel").into(),
+        );
         let choice = Arc::new(std::sync::atomic::AtomicUsize::new(2));
         let selected = choice.clone();
         let dialogs = self.dialogs.clone();

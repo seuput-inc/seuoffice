@@ -468,96 +468,80 @@ impl Editor {
 }
 
 pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    // the recovery question is answered before the renderer reads the file
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:consume-pending", move |cx, _| {
-        let view = cx.sender.view;
-        if e.st.borrow().views.get(&view).is_some_and(|slot| {
-            slot.recovery_preparing.is_some()
-                || slot
-                    .recovery_seed
-                    .as_ref()
-                    .is_some_and(|seed| !seed.completed())
-        }) {
-            return Err(kit::error("PDF recovery must use its captured seed"));
-        }
-        let path = e.open_path(view);
-        e.rec.borrow_mut().mark_consumed(view);
-        let Some(path) = path else {
-            return Ok(IpcValue::Null);
-        };
-        let untitled_copy = e.is_untitled_copy(&path);
-        let now = e.rec.borrow_mut().resolved_now(view, &path, untitled_copy);
-        if !now {
-            let parent = e.contents.window_of(view);
-            let lang = e.lang();
-            e.rec.borrow_mut().resolve_on_open(
-                view,
-                &path,
-                untitled_copy,
-                &*e.dialogs,
-                parent,
-                &lang,
-            );
-        }
-        Ok(path.into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:consume-recovery-pending",
-        move |cx, _, reply| {
-            let reply = match crate::saved_slots::dispatch(&e, cx, (), reply) {
+    shell_ipc_common::ipc_routes!(ed.clone(), {
+        invoke "pdf:consume-pending" => |e, cx, _| {
+            let view = cx.sender.view;
+            if e.st.borrow().views.get(&view).is_some_and(|slot| {
+                slot.recovery_preparing.is_some()
+                    || slot
+                        .recovery_seed
+                        .as_ref()
+                        .is_some_and(|seed| !seed.completed())
+            }) {
+                return Err(kit::error("PDF recovery must use its captured seed"));
+            }
+            let path = e.open_path(view);
+            e.rec.borrow_mut().mark_consumed(view);
+            let Some(path) = path else {
+                return Ok(IpcValue::Null);
+            };
+            let untitled_copy = e.is_untitled_copy(&path);
+            let now = e.rec.borrow_mut().resolved_now(view, &path, untitled_copy);
+            if !now {
+                let parent = e.contents.window_of(view);
+                let lang = e.lang();
+                e.rec.borrow_mut().resolve_on_open(
+                    view,
+                    &path,
+                    untitled_copy,
+                    &*e.dialogs,
+                    parent,
+                    &lang,
+                );
+            }
+            Ok(path.into_ipc())
+        },
+        later "pdf:consume-recovery-pending" => |e, cx, _, reply| {
+            let reply = match crate::saved_slots::dispatch(e, cx, (), reply) {
                 Ok(()) => return,
                 Err(reply) => reply,
             };
-            if super::reload::has_saved_reload(&e, cx.sender.view) {
-                super::reload::consume_saved(&e, cx, reply);
+            if super::reload::has_saved_reload(e, cx.sender.view) {
+                super::reload::consume_saved(e, cx, reply);
             } else {
-                reply.reply(super::recovery_open::consume(&e, cx).map_err(kit::error));
+                reply.reply(super::recovery_open::consume(e, cx).map_err(kit::error));
             }
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:recovery-initialized", move |cx, args| {
-        let token = args
-            .str(0)
-            .ok_or_else(|| kit::error("PDF recovery token is required"))?;
-        let result = match args.bool(1) {
-            Some(true) => Ok(()),
-            Some(false) => Err(args.str(2).unwrap_or("PDF recovery failed").to_owned()),
-            None => return Err(kit::error("PDF recovery result is required")),
-        };
-        let failure = result.as_ref().err().map_or("", String::as_str);
-        if crate::saved_slots::initialized(&e, cx, token, result.is_ok(), failure)? {
-            return Ok(IpcValue::Null);
-        }
-        if super::reload::has_saved_reload(&e, cx.sender.view) {
-            super::reload::settle_saved(&e, cx, token, result).map_err(kit::error)?;
-        } else {
-            super::recovery_open::settle(&e, cx, token, result).map_err(kit::error)?;
-        }
-        Ok(IpcValue::Null)
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:get-username", move |_, _| {
-        let user_data = e.path(PathName::UserData);
-        Ok(configured_author_name(&user_data, e.shell.username().as_deref()).into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:read-file",
-        move |cx, args, reply| {
+        invoke "pdf:recovery-initialized" => |e, cx, args| {
+            let token = args
+                .str(0)
+                .ok_or_else(|| kit::error("PDF recovery token is required"))?;
+            let result = match args.bool(1) {
+                Some(true) => Ok(()),
+                Some(false) => Err(args.str(2).unwrap_or("PDF recovery failed").to_owned()),
+                None => return Err(kit::error("PDF recovery result is required")),
+            };
+            let failure = result.as_ref().err().map_or("", String::as_str);
+            if crate::saved_slots::initialized(e, cx, token, result.is_ok(), failure)? {
+                return Ok(IpcValue::Null);
+            }
+            if super::reload::has_saved_reload(e, cx.sender.view) {
+                super::reload::settle_saved(e, cx, token, result).map_err(kit::error)?;
+            } else {
+                super::recovery_open::settle(e, cx, token, result).map_err(kit::error)?;
+            }
+            Ok(IpcValue::Null)
+        },
+        invoke "pdf:get-username" => |e, _, _| {
+            let user_data = e.path(PathName::UserData);
+            Ok(configured_author_name(&user_data, e.shell.username().as_deref()).into_ipc())
+        },
+        later "pdf:read-file" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Err(error(NOT_GRANTED)));
             };
-            match crate::saved_slots::read_scope(&*e, cx, &path) {
+            match crate::saved_slots::read_scope(&**e, cx, &path) {
                 Err(message) => return reply.reply(Err(error(message))),
                 Ok(Some(scope)) => {
                     let input = scope.input().clone();
@@ -585,7 +569,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 }
                 Ok(None) => {}
             }
-            let saved = match super::reload::saved_read_scope(&e, cx, &path) {
+            let saved = match super::reload::saved_read_scope(e, cx, &path) {
                 Ok(scope) => scope,
                 Err(message) => return reply.reply(Err(error(message))),
             };
@@ -613,7 +597,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                     },
                 );
             }
-            let recovery = match super::recovery_open::read_scope(&e, cx, &path) {
+            let recovery = match super::recovery_open::read_scope(e, cx, &path) {
                 Ok(scope) => scope,
                 Err(message) => return reply.reply(Err(error(message))),
             };
@@ -664,17 +648,12 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:read-file-chunk",
-        move |cx, args, reply| {
+        later "pdf:read-file-chunk" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Err(error(NOT_GRANTED)));
             };
-            let recovery = match super::recovery_open::read_scope(&e, cx, &path) {
+            let recovery = match super::recovery_open::read_scope(e, cx, &path) {
                 Ok(scope) => scope,
                 Err(message) => return reply.reply(Err(error(message))),
             };
@@ -684,7 +663,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             if from < 0.0 || to < 0.0 || to - from > READ_CHUNK_BYTES {
                 return reply.reply(Err(error("pdf: invalid chunk range")));
             }
-            let saved = match super::reload::saved_read_scope(&e, cx, &path) {
+            let saved = match super::reload::saved_read_scope(e, cx, &path) {
                 Ok(scope) => scope,
                 Err(message) => return reply.reply(Err(error(message))),
             };
@@ -784,26 +763,18 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    // untitled working copies live in the app's temp folder and need no watch
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:watch-disk-file", move |cx, args| {
-        let view = cx.sender.view;
-        let Some(path) = e
-            .granted(view, args.get(0))
-            .filter(|p| !e.is_untitled_copy(p))
-        else {
-            return Ok(false.into_ipc());
-        };
-        e.watch_view_file(view, &path);
-        Ok(true.into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke(
-        "pdf:discard-for-disk-reload",
-        move |cx, args| {
+        invoke "pdf:watch-disk-file" => |e, cx, args| {
+            let view = cx.sender.view;
+            let Some(path) = e
+                .granted(view, args.get(0))
+                .filter(|p| !e.is_untitled_copy(p))
+            else {
+                return Ok(false.into_ipc());
+            };
+            e.watch_view_file(view, &path);
+            Ok(true.into_ipc())
+        },
+        invoke "pdf:discard-for-disk-reload" => |e, cx, args| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return Ok(false.into_ipc());
@@ -811,115 +782,94 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             e.rec.borrow_mut().discarded_for_disk(view, &path);
             Ok(true.into_ipc())
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:is-untitled", move |cx, args| {
-        let yes = e
-            .granted(cx.sender.view, args.get(0))
-            .is_some_and(|p| e.st.borrow().untitled.contains(&p));
-        Ok(yes.into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:is-untitled-copy", move |cx, args| {
-        let yes = e
-            .granted(cx.sender.view, args.get(0))
-            .is_some_and(|p| e.is_untitled_copy(&p));
-        Ok(yes.into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:auto-rename", move |cx, args| {
-        let view = cx.sender.view;
-        let not = || Ok(obj([("renamed", false.into_ipc())]));
-        let Some(path) = e.granted(view, args.get(0)) else {
-            return not();
-        };
-        // only shell-created blanks still carrying their untitled name
-        if !e.st.borrow().untitled.contains(&path) {
-            return not();
-        }
-        let Some(base) = args.str(1).and_then(sanitize_auto_rename_base) else {
-            return not();
-        };
-        if e.open_path(view).as_deref() == Some(path.as_str()) {
-            e.advance_document_revision(view);
-        }
-        let dir = dirname(&path);
-        let mut target = None;
-        for suffix in 1..=10_000 {
-            let name = if suffix == 1 {
-                format!("{base}.pdf")
-            } else {
-                format!("{base}-{suffix}.pdf")
+        invoke "pdf:is-untitled" => |e, cx, args| {
+            let yes = e
+                .granted(cx.sender.view, args.get(0))
+                .is_some_and(|p| e.st.borrow().untitled.contains(&p));
+            Ok(yes.into_ipc())
+        },
+        invoke "pdf:is-untitled-copy" => |e, cx, args| {
+            let yes = e
+                .granted(cx.sender.view, args.get(0))
+                .is_some_and(|p| e.is_untitled_copy(&p));
+            Ok(yes.into_ipc())
+        },
+        invoke "pdf:auto-rename" => |e, cx, args| {
+            let view = cx.sender.view;
+            let not = || Ok(obj([("renamed", false.into_ipc())]));
+            let Some(path) = e.granted(view, args.get(0)) else {
+                return not();
             };
-            let candidate = join(&[&dir, &name]);
-            // the file does not occupy its own name
-            if candidate == path {
+            if !e.st.borrow().untitled.contains(&path) {
                 return not();
             }
-            match move_pdf_file_no_clobber(&path, &candidate) {
-                NoClobber::Moved => {
-                    target = Some(candidate);
-                    break;
-                }
-                NoClobber::Failed => {
-                    eprintln!("[pdf] auto-rename failed");
+            let Some(base) = args.str(1).and_then(sanitize_auto_rename_base) else {
+                return not();
+            };
+            if e.open_path(view).as_deref() == Some(path.as_str()) {
+                e.advance_document_revision(view);
+            }
+            let dir = dirname(&path);
+            let mut target = None;
+            for suffix in 1..=10_000 {
+                let name = if suffix == 1 {
+                    format!("{base}.pdf")
+                } else {
+                    format!("{base}-{suffix}.pdf")
+                };
+                let candidate = join(&[&dir, &name]);
+                if candidate == path {
                     return not();
                 }
-                NoClobber::Occupied => {}
+                match move_pdf_file_no_clobber(&path, &candidate) {
+                    NoClobber::Moved => {
+                        target = Some(candidate);
+                        break;
+                    }
+                    NoClobber::Failed => {
+                        eprintln!("[pdf] auto-rename failed");
+                        return not();
+                    }
+                    NoClobber::Occupied => {}
+                }
             }
-        }
-        let Some(target) = target else { return not() };
-        e.grant_only(view, &target);
-        {
-            let mut st = e.st.borrow_mut();
-            let v = st.views.entry(view).or_default();
-            if v.open_path.as_deref() == Some(path.as_str()) {
-                v.open_path = Some(target.clone());
+            let Some(target) = target else { return not() };
+            e.grant_only(view, &target);
+            {
+                let mut st = e.st.borrow_mut();
+                let v = st.views.entry(view).or_default();
+                if v.open_path.as_deref() == Some(path.as_str()) {
+                    v.open_path = Some(target.clone());
+                }
+                st.untitled.remove(&path);
+                if st.unsaved_blank.remove(&path) {
+                    st.unsaved_blank.insert(target.clone());
+                }
             }
-            st.untitled.remove(&path);
-            if st.unsaved_blank.remove(&path) {
-                st.unsaved_blank.insert(target.clone());
+            e.rec.borrow_mut().renamed(view, &path, &target);
+            e.move_disk_state(view, &path, &target);
+            if let Err(err) = e.shell.renamed(view, &path, &target) {
+                eprintln!("[pdf] auto-rename hook failed: {err}");
             }
-        }
-        e.rec.borrow_mut().renamed(view, &path, &target);
-        e.move_disk_state(view, &path, &target);
-        if let Err(err) = e.shell.renamed(view, &path, &target) {
-            eprintln!("[pdf] auto-rename hook failed: {err}");
-        }
-        Ok(obj([
-            ("renamed", true.into_ipc()),
-            ("path", target.as_str().into_ipc()),
-            ("name", basename(&target, None).into_ipc()),
-        ]))
-    }));
-
-    // only the view's own file, and only a task the menu offers
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:open-in-pdf-tools", move |cx, args| {
-        let Some(path) = e.granted(cx.sender.view, args.get(0)) else {
-            return Ok(false.into_ipc());
-        };
-        let Some(tool) = args.str(1).filter(|t| PDF_TOOLS_HANDOFF.contains(t)) else {
-            return Ok(false.into_ipc());
-        };
-        Ok(e.shell
-            .open_pdf_tools(&path, tool)
-            .unwrap_or(false)
-            .into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:create-document",
-        move |cx, args, reply| {
+            Ok(obj([
+                ("renamed", true.into_ipc()),
+                ("path", target.as_str().into_ipc()),
+                ("name", basename(&target, None).into_ipc()),
+            ]))
+        },
+        invoke "pdf:open-in-pdf-tools" => |e, cx, args| {
+            let Some(path) = e.granted(cx.sender.view, args.get(0)) else {
+                return Ok(false.into_ipc());
+            };
+            let Some(tool) = args.str(1).filter(|t| PDF_TOOLS_HANDOFF.contains(t)) else {
+                return Ok(false.into_ipc());
+            };
+            Ok(e.shell.open_pdf_tools(&path, tool).unwrap_or(false).into_ipc())
+        },
+        later "pdf:create-document" => |e, cx, args, reply| {
             let view = cx.sender.view;
             if !e.registered(view) {
-                return reply.reply(Ok(super::failed(
-                    "pdf: sender is not a registered PDF view",
-                )));
+                return reply.reply(Ok(super::failed("pdf: sender is not a registered PDF view")));
             }
             let Some(parsed) = parse_create_document_request(args.get(0)) else {
                 return reply.reply(Ok(super::failed("pdf: invalid create-document request")));
@@ -930,12 +880,10 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                     Err(message) => return reply.reply(Ok(super::failed(message))),
                 };
             if let Some(authority) = authority {
-                let captured = match e.bind_sign_owner(view, authority.destination.context.clone())
-                {
+                let captured = match e.bind_sign_owner(view, authority.destination.context.clone()) {
                     Some(captured) => captured,
                     None => {
-                        return reply
-                            .reply(Ok(super::failed("pdf: document revision unavailable")));
+                        return reply.reply(Ok(super::failed("pdf: document revision unavailable")));
                     }
                 };
                 let authority = match authority.with_destination_receipt(captured) {
@@ -995,9 +943,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                     move || shell.create_document_synthetic(&parsed, view),
                     move |created| {
                         reply.reply(Ok(match created {
-                            None => {
-                                super::failed("pdf: document creation is unavailable in this host")
-                            }
+                            None => super::failed("pdf: document creation is unavailable in this host"),
                             Some(Ok(result)) => result,
                             Some(Err(message)) => super::failed(message),
                         }));
@@ -1005,13 +951,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 );
             }
         },
-    ));
-
-    // the request carries text parts, never a path (reading-assist 4.9)
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:note-open",
-        move |cx, args, reply| {
+        later "pdf:note-open" => |e, cx, args, reply| {
             let view = cx.sender.view;
             if !e.registered(view) {
                 return reply.reply(Ok(obj([
@@ -1022,7 +962,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             let request = parse_note_open_request(kit::to_js_json(args.get(0)).as_ref());
             let path = e.open_path(view);
             let prepared = e.notes.prepare_async(
-                &NoteDeps::new(&e),
+                &NoteDeps::new(e),
                 view.0 as f64,
                 path.as_deref(),
                 request.title.as_deref(),
@@ -1045,21 +985,14 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 Err(thrown) => reply.reply(note_result(Err(thrown))),
             }
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:note-unsaved", move |cx, _| {
-        let unsaved = match e.open_path(cx.sender.view) {
-            None => true,
-            Some(p) => e.st.borrow().unsaved_blank.contains(&p),
-        };
-        Ok(unsaved.into_ipc())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:note-insert",
-        move |cx, args, reply| {
+        invoke "pdf:note-unsaved" => |e, cx, _| {
+            let unsaved = match e.open_path(cx.sender.view) {
+                None => true,
+                Some(p) => e.st.borrow().unsaved_blank.contains(&p),
+            };
+            Ok(unsaved.into_ipc())
+        },
+        later "pdf:note-insert" => |e, cx, args, reply| {
             let view = cx.sender.view;
             if !e.registered(view) {
                 return reply.reply(Ok(obj([
@@ -1077,7 +1010,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             };
             let path = e.open_path(view);
             let prepared = e.notes.prepare_async(
-                &NoteDeps::new(&e),
+                &NoteDeps::new(e),
                 view.0 as f64,
                 path.as_deref(),
                 request.title(),
@@ -1101,17 +1034,13 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 Err(thrown) => reply.reply(note_result(Err(thrown))),
             }
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::send("pdf:dirty-changed", move |cx, args| {
-        let dirty = args.bool(0) == Some(true);
-        if dirty {
-            e.advance_document_revision(cx.sender.view);
-        }
-        e.with_view(cx.sender.view, |v| v.dirty = dirty);
-        Ok(())
-    }));
-
-    all
+        send "pdf:dirty-changed" => |e, cx, args| {
+            let dirty = args.bool(0) == Some(true);
+            if dirty {
+                e.advance_document_revision(cx.sender.view);
+            }
+            e.with_view(cx.sender.view, |v| v.dirty = dirty);
+            Ok(())
+        },
+    })
 }

@@ -186,10 +186,14 @@ impl NativeInvocationIssuer {
     pub fn new(shutdown: CancelToken) -> Self {
         Self { shutdown }
     }
-    pub fn issue(
+
+    fn build_operation(
         &self,
         selection: NativeInvocationSelection,
         cancel: CancelToken,
+        startup_owner: Option<NativeRequestOwner>,
+        native_command: bool,
+        parent: Option<NativeInvocationOperation>,
     ) -> NativeInvocationOperation {
         NativeInvocationOperation(Arc::new(Invocation {
             selection,
@@ -197,10 +201,24 @@ impl NativeInvocationIssuer {
             shutdown: self.shutdown.clone(),
             lifetime: RendererGeneration::new(),
             target: Mutex::new(None),
-            startup_owner: None,
-            native_command: false,
-            parent: None,
+            startup_owner,
+            native_command,
+            parent,
         }))
+    }
+
+    fn validate_startup(&self, startup: &NativeInvocationOperation) -> bool {
+        startup.purpose() == NativeInvocationPurpose::StartupLaunch
+            && startup.startup_owner().is_some()
+            && startup.shutdown().same_token(&self.shutdown)
+    }
+
+    pub fn issue(
+        &self,
+        selection: NativeInvocationSelection,
+        cancel: CancelToken,
+    ) -> NativeInvocationOperation {
+        self.build_operation(selection, cancel, None, false, None)
     }
     /// Main calls this only from the first native Registered Shell callback.
     /// The retained owner is immutable; a later view cannot supply a replacement.
@@ -211,35 +229,29 @@ impl NativeInvocationIssuer {
         owner: NativeRequestOwner,
         cancel: CancelToken,
     ) -> NativeInvocationOperation {
-        NativeInvocationOperation(Arc::new(Invocation {
-            selection: NativeInvocationSelection::StartupLaunch {
+        self.build_operation(
+            NativeInvocationSelection::StartupLaunch {
                 paths,
                 reopened_by_installer,
             },
             cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: Some(owner),
-            native_command: false,
-            parent: None,
-        }))
+            Some(owner),
+            false,
+            None,
+        )
     }
     pub fn issue_command(
         &self,
         command: NativeEditorCommand,
         cancel: CancelToken,
     ) -> NativeInvocationOperation {
-        NativeInvocationOperation(Arc::new(Invocation {
-            selection: NativeInvocationSelection::NativeCommand(command),
+        self.build_operation(
+            NativeInvocationSelection::NativeCommand(command),
             cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: None,
-            native_command: true,
-            parent: None,
-        }))
+            None,
+            true,
+            None,
+        )
     }
 
     /// Bind a native save selection to the actual existing editor registration.
@@ -278,22 +290,16 @@ impl NativeInvocationIssuer {
         command: NativeEditorCommand,
         cancel: CancelToken,
     ) -> Result<NativeInvocationOperation, String> {
-        if startup.purpose() != NativeInvocationPurpose::StartupLaunch
-            || startup.startup_owner().is_none()
-            || !startup.shutdown().same_token(&self.shutdown)
-        {
+        if !self.validate_startup(startup) {
             return Err("The native command does not belong to this selected startup.".into());
         }
-        Ok(NativeInvocationOperation(Arc::new(Invocation {
-            selection: NativeInvocationSelection::NativeCommand(command),
+        Ok(self.build_operation(
+            NativeInvocationSelection::NativeCommand(command),
             cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: None,
-            native_command: true,
-            parent: Some(startup.clone()),
-        })))
+            None,
+            true,
+            Some(startup.clone()),
+        ))
     }
     /// A trusted native open may activate an unloaded recovery selection. The
     /// entry supplies its original immutable selection; no renderer is invented.
@@ -303,26 +309,14 @@ impl NativeInvocationIssuer {
         selection: NativeInvocationSelection,
         cancel: CancelToken,
     ) -> Result<NativeInvocationOperation, String> {
-        let matches_surface = matches!(command.selection(),
-            NativeInvocationSelection::NativeCommand(NativeEditorCommand::OpenFile { surface, .. })
-                if *surface == selection.surface());
         if !command.is_root_native_command()
-            || !matches_surface
+            || !matches_open_file_surface(command, selection.surface())
             || !command.shutdown().same_token(&self.shutdown)
             || selection.purpose() != NativeInvocationPurpose::Recovery
         {
             return Err("The recovery child does not belong to this native command.".into());
         }
-        Ok(NativeInvocationOperation(Arc::new(Invocation {
-            selection,
-            cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: None,
-            native_command: false,
-            parent: Some(command.clone()),
-        })))
+        Ok(self.build_operation(selection, cancel, None, false, Some(command.clone())))
     }
     /// A trusted native load of one unloaded tab (`ActivateTab`, `HydrateTab`) opens that
     /// tab's recovery selection. The issuer checks the command, the tab, the shutdown and the
@@ -336,13 +330,13 @@ impl NativeInvocationIssuer {
         selection: NativeInvocationSelection,
         cancel: CancelToken,
     ) -> Result<NativeInvocationOperation, String> {
-        let names_tab = match command.selection() {
+        let names_tab = matches!(
+            command.selection(),
             NativeInvocationSelection::NativeCommand(
                 NativeEditorCommand::ActivateTab { tab_id: named }
                 | NativeEditorCommand::HydrateTab { tab_id: named },
-            ) => named == tab_id,
-            _ => false,
-        };
+            ) if named == tab_id
+        );
         if !command.is_root_native_command()
             || !names_tab
             || !command.shutdown().same_token(&self.shutdown)
@@ -350,16 +344,7 @@ impl NativeInvocationIssuer {
         {
             return Err("The recovery child does not belong to this native tab command.".into());
         }
-        Ok(NativeInvocationOperation(Arc::new(Invocation {
-            selection,
-            cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: None,
-            native_command: false,
-            parent: Some(command.clone()),
-        })))
+        Ok(self.build_operation(selection, cancel, None, false, Some(command.clone())))
     }
     /// A remembered startup command may hydrate its exact cached recovery entry.
     /// Consumers must admit all three retained operations together.
@@ -370,30 +355,16 @@ impl NativeInvocationIssuer {
         selection: NativeInvocationSelection,
         cancel: CancelToken,
     ) -> Result<NativeInvocationOperation, String> {
-        let matches_surface = matches!(command.selection(),
-            NativeInvocationSelection::NativeCommand(NativeEditorCommand::OpenFile { surface, .. })
-                if *surface == selection.surface());
-        if startup.purpose() != NativeInvocationPurpose::StartupLaunch
-            || startup.startup_owner().is_none()
-            || !startup.shutdown().same_token(&self.shutdown)
+        if !self.validate_startup(startup)
             || !command.shutdown().same_token(&self.shutdown)
             || !command.is_native_command()
             || !command.is_child_of(startup)
-            || !matches_surface
+            || !matches_open_file_surface(command, selection.surface())
             || selection.purpose() != NativeInvocationPurpose::Recovery
         {
             return Err("The recovery child does not belong to this startup command.".into());
         }
-        Ok(NativeInvocationOperation(Arc::new(Invocation {
-            selection,
-            cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: None,
-            native_command: false,
-            parent: Some(command.clone()),
-        })))
+        Ok(self.build_operation(selection, cancel, None, false, Some(command.clone())))
     }
 
     /// Seal the selection's startup lineage. A later renderer activation of an
@@ -405,24 +376,23 @@ impl NativeInvocationIssuer {
         selection: NativeInvocationSelection,
         cancel: CancelToken,
     ) -> Result<NativeInvocationOperation, String> {
-        if startup.purpose() != NativeInvocationPurpose::StartupLaunch
-            || startup.startup_owner().is_none()
-            || !startup.shutdown().same_token(&self.shutdown)
+        if !self.validate_startup(startup)
             || selection.purpose() != NativeInvocationPurpose::Recovery
         {
             return Err("The recovery child does not belong to this selected startup.".into());
         }
-        Ok(NativeInvocationOperation(Arc::new(Invocation {
-            selection,
-            cancel,
-            shutdown: self.shutdown.clone(),
-            lifetime: RendererGeneration::new(),
-            target: Mutex::new(None),
-            startup_owner: None,
-            native_command: false,
-            parent: Some(startup.clone()),
-        })))
+        Ok(self.build_operation(selection, cancel, None, false, Some(startup.clone())))
     }
+}
+
+fn matches_open_file_surface(command: &NativeInvocationOperation, surface: Surface) -> bool {
+    matches!(
+        command.selection(),
+        NativeInvocationSelection::NativeCommand(NativeEditorCommand::OpenFile {
+            surface: actual,
+            ..
+        }) if *actual == surface
+    )
 }
 
 struct Invocation {
@@ -473,28 +443,48 @@ pub struct NativeSaveDestination {
 }
 
 impl NativeSaveDestination {
+    fn new(binding: NativeExistingDocumentBinding, path: PathBuf, dialog_selected: bool) -> Self {
+        Self {
+            binding,
+            path,
+            raw_path: None,
+            normalized: false,
+            dialog_selected,
+        }
+    }
+
+    fn from_mode_save(
+        binding: NativeExistingDocumentBinding,
+        path: PathBuf,
+        require_plain_save: bool,
+        dialog_selected: bool,
+        error: &str,
+    ) -> Result<Self, String> {
+        let matches = matches!(
+            binding.operation.selection(),
+            NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
+                selection: NativeSaveSelection::Mode(mode),
+                ..
+            }) if !require_plain_save || *mode == crate::editors::SaveMode::Save
+        );
+        if !matches || path.as_os_str().is_empty() {
+            return Err(error.into());
+        }
+        Ok(Self::new(binding, path, dialog_selected))
+    }
+
     /// Called only by the trusted native dialog callback inside its binding admission.
     pub fn from_native_save_dialog(
         binding: NativeExistingDocumentBinding,
         path: PathBuf,
     ) -> Result<Self, String> {
-        if !matches!(
-            binding.operation.selection(),
-            NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                selection: NativeSaveSelection::Mode(_),
-                ..
-            })
-        ) || path.as_os_str().is_empty()
-        {
-            return Err("The native save destination does not match its selection.".into());
-        }
-        Ok(Self {
+        Self::from_mode_save(
             binding,
             path,
-            raw_path: None,
-            normalized: false,
-            dialog_selected: true,
-        })
+            false,
+            true,
+            "The native save destination does not match its selection.",
+        )
     }
     /// Construct only from the exact path already sealed in the native selection.
     pub fn from_exact_selection(binding: NativeExistingDocumentBinding) -> Result<Self, String> {
@@ -505,13 +495,7 @@ impl NativeSaveDestination {
             }) if !path.as_os_str().is_empty() => path.clone(),
             _ => return Err("The native save did not select an exact path.".into()),
         };
-        Ok(Self {
-            binding,
-            path,
-            raw_path: None,
-            normalized: false,
-            dialog_selected: false,
-        })
+        Ok(Self::new(binding, path, false))
     }
     /// Called only by the owning editor while its exact captured document and
     /// current path are jointly admitted; never pass a renderer-provided path.
@@ -519,23 +503,13 @@ impl NativeSaveDestination {
         binding: NativeExistingDocumentBinding,
         path: PathBuf,
     ) -> Result<Self, String> {
-        if !matches!(
-            binding.operation.selection(),
-            NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                selection: NativeSaveSelection::Mode(crate::editors::SaveMode::Save),
-                ..
-            })
-        ) || path.as_os_str().is_empty()
-        {
-            return Err("The native save does not select the current document.".into());
-        }
-        Ok(Self {
+        Self::from_mode_save(
             binding,
             path,
-            raw_path: None,
-            normalized: false,
-            dialog_selected: false,
-        })
+            true,
+            false,
+            "The native save does not select the current document.",
+        )
     }
     /// Called only by the owning editor right after the shell's project
     /// writer placed `path` as the first file of this exact document, while
@@ -545,23 +519,13 @@ impl NativeSaveDestination {
         binding: NativeExistingDocumentBinding,
         path: PathBuf,
     ) -> Result<Self, String> {
-        if !matches!(
-            binding.operation.selection(),
-            NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                selection: NativeSaveSelection::Mode(crate::editors::SaveMode::Save),
-                ..
-            })
-        ) || path.as_os_str().is_empty()
-        {
-            return Err("The native save does not place a project document.".into());
-        }
-        Ok(Self {
+        Self::from_mode_save(
             binding,
             path,
-            raw_path: None,
-            normalized: false,
-            dialog_selected: false,
-        })
+            true,
+            false,
+            "The native save does not place a project document.",
+        )
     }
     pub fn binding(&self) -> &NativeExistingDocumentBinding {
         &self.binding
@@ -754,7 +718,7 @@ impl NativeSaveDestination {
     }
     pub fn matches_binding(&self, binding: &NativeExistingDocumentBinding) -> bool {
         Arc::ptr_eq(&self.binding.operation.0, &binding.operation.0)
-            && same_captured_owner(&self.binding.owner, &binding.owner)
+            && self.binding.owner.same_owner_identity(&binding.owner)
     }
     /// Derive only the indexed page name for a selected Slides or Docs PNG.
     /// `count` is the number of images actually produced; `index` is zero-based.
@@ -975,36 +939,30 @@ impl NativeInvocationOperation {
         ) {
             return Err("An existing document save cannot reserve a browser target.".into());
         }
-        let reserved = self
-            .0
-            .lifetime
-            .with_active(|| {
-                CancelToken::with_active_all([Some(&self.0.cancel), Some(&self.0.shutdown)], || {
-                    if !created.is_active() {
-                        return Err("The native target reservation was replaced.".into());
-                    }
-                    let mut state = self
-                        .0
-                        .target
-                        .lock()
-                        .map_err(|_| "The native invocation state is unavailable.")?;
-                    if state.is_some() {
-                        return Err("The native invocation already reserved its target.".into());
-                    }
-                    *state = Some(TargetState {
-                        view,
-                        created: created.clone(),
-                        registered: None,
-                    });
-                    Ok(NativeInvocationTarget {
-                        operation: self.clone(),
-                        view,
-                        created,
-                    })
-                })
+        self.with_active(|| {
+            if !created.is_active() {
+                return Err("The native target reservation was replaced.".into());
+            }
+            let mut state = self
+                .0
+                .target
+                .lock()
+                .map_err(|_| "The native invocation state is unavailable.")?;
+            if state.is_some() {
+                return Err("The native invocation already reserved its target.".into());
+            }
+            *state = Some(TargetState {
+                view,
+                created: created.clone(),
+                registered: None,
+            });
+            Ok(NativeInvocationTarget {
+                operation: self.clone(),
+                view,
+                created,
             })
-            .flatten();
-        reserved.ok_or_else(|| "The native invocation is no longer active.".to_owned())?
+        })
+        .ok_or_else(|| "The native invocation is no longer active.".to_owned())?
     }
 
     /// End only this invocation's authority, not a caller-shared cancel token.
@@ -1014,6 +972,28 @@ impl NativeInvocationOperation {
         if let Ok(mut target) = self.0.target.lock() {
             *target = None;
         }
+    }
+}
+
+pub(crate) fn owner_matches_reservation(
+    owner: &NativeRequestOwner,
+    view: ViewId,
+    created: &RendererGeneration,
+    require_loss: bool,
+) -> bool {
+    owner.view == view
+        && (!require_loss || owner.loss_token().is_some())
+        && owner
+            .context
+            .renderer()
+            .is_some_and(|renderer| renderer.same_generation(created))
+}
+
+fn same_optional_owner(a: &Option<NativeRequestOwner>, b: &Option<NativeRequestOwner>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_owner_identity(b),
+        _ => false,
     }
 }
 
@@ -1028,15 +1008,23 @@ impl NativeInvocationTarget {
         &self.operation
     }
 
+    fn matches_target(&self, target: &TargetState) -> bool {
+        target.view == self.view && target.created.same_generation(&self.created)
+    }
+
+    fn is_reserved_target(&self) -> bool {
+        self.operation
+            .0
+            .target
+            .lock()
+            .ok()
+            .is_some_and(|state| state.as_ref().is_some_and(|t| self.matches_target(t)))
+    }
+
     /// State check only; the native adapter already holds the canonical
     /// operation, constructor and cancellation gates. Never reacquire them here.
     pub fn with_reserved_state<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
-        let matches = self.operation.0.target.lock().ok().is_some_and(|state| {
-            state.as_ref().is_some_and(|target| {
-                target.view == self.view && target.created.same_generation(&self.created)
-            })
-        });
-        if matches { Some(effect()) } else { None }
+        self.is_reserved_target().then(effect)
     }
 
     /// Called only within the native adapter's canonical combined admission,
@@ -1047,31 +1035,17 @@ impl NativeInvocationTarget {
         registered: &NativeRequestOwner,
         effect: impl FnOnce() -> T,
     ) -> Option<T> {
-        if registered.view != self.view
-            || !registered
-                .context
-                .renderer()
-                .is_some_and(|created| created.same_generation(&self.created))
-        {
+        if !owner_matches_reservation(registered, self.view, &self.created, false) {
             return None;
         }
         let matches = self.operation.0.target.lock().ok().is_some_and(|state| {
             state
                 .as_ref()
-                .filter(|target| {
-                    target.view == self.view && target.created.same_generation(&self.created)
-                })
+                .filter(|target| self.matches_target(target))
                 .and_then(|target| target.registered.as_ref())
-                .is_some_and(|owner| {
-                    owner.view == registered.view
-                        && Arc::ptr_eq(&owner.context.as_arc(), &registered.context.as_arc())
-                        && owner
-                            .loss_token()
-                            .zip(registered.loss_token())
-                            .is_some_and(|(expected, actual)| expected.same_token(&actual))
-                })
+                .is_some_and(|owner| owner.same_owner_identity(registered))
         });
-        if matches { Some(effect()) } else { None }
+        matches.then(effect)
     }
 
     /// A short prepared seed/state admission, not a UI constructor callback.
@@ -1095,15 +1069,7 @@ impl NativeInvocationTarget {
                         Some(&self.operation.0.shutdown),
                         owner_loss,
                     ],
-                    || {
-                        let valid = self.operation.0.target.lock().ok().is_some_and(|state| {
-                            state.as_ref().is_some_and(|target| {
-                                target.view == self.view
-                                    && target.created.same_generation(&self.created)
-                            })
-                        });
-                        if valid { Some(effect()) } else { None }
-                    },
+                    || self.is_reserved_target().then(effect),
                 )
                 .flatten()
             },
@@ -1114,12 +1080,7 @@ impl NativeInvocationTarget {
     /// State mutation only. The shell's attested adapter must already hold the
     /// canonical operation, created, owner-loss, native and document gates.
     pub fn register_from_native_admitted(&self, owner: NativeRequestOwner) -> Result<(), String> {
-        if owner.view != self.view
-            || !owner
-                .context
-                .renderer()
-                .is_some_and(|renderer| renderer.same_generation(&self.created))
-        {
+        if !owner_matches_reservation(&owner, self.view, &self.created, false) {
             return Err("The registered native target does not match its reservation.".into());
         }
         if owner.loss_token().is_none() {
@@ -1133,9 +1094,7 @@ impl NativeInvocationTarget {
             .map_err(|_| "The native invocation state is unavailable.")?;
         let target = state
             .as_mut()
-            .filter(|target| {
-                target.view == self.view && target.created.same_generation(&self.created)
-            })
+            .filter(|target| self.matches_target(target))
             .ok_or("The native target reservation was released.")?;
         if target.registered.is_some() {
             return Err("The native target was already registered.".into());
@@ -1271,6 +1230,18 @@ impl RecoveryAuthoritySnapshot {
                 operation.shutdown().clone(),
             ]);
         }
+        fn push_scope(
+            tokens: &mut Vec<CancelToken>,
+            participants: &[NativeRequestOwner],
+            cancel: &CancelToken,
+            pending: &CancelToken,
+        ) -> Result<(), String> {
+            for participant in participants {
+                owner(tokens, participant)?;
+            }
+            tokens.extend([cancel.clone(), pending.clone()]);
+            Ok(())
+        }
         let mut tokens = vec![
             self.revision_loss_token(),
             self.target.created().loss_token(),
@@ -1284,34 +1255,37 @@ impl RecoveryAuthoritySnapshot {
                 pending,
             } => {
                 owner(&mut tokens, source)?;
-                for participant in participants {
-                    owner(&mut tokens, participant)?;
-                }
-                tokens.extend([cancel.clone(), pending.clone()]);
+                push_scope(&mut tokens, participants, cancel, pending)?;
             }
             RecoveryOpenContext::NativeStartup(child) => operation(&mut tokens, child),
         }
         if let Some(request) = &self.request {
             owner(&mut tokens, &request.source)?;
-            for participant in &request.participants {
-                owner(&mut tokens, participant)?;
-            }
-            tokens.extend([request.cancel.clone(), request.pending.clone()]);
+            push_scope(
+                &mut tokens,
+                &request.participants,
+                &request.cancel,
+                &request.pending,
+            )?;
         }
         if let Some(startup) = &self.startup {
             operation(&mut tokens, &startup.startup);
             owner(&mut tokens, &startup.shell)?;
-            for participant in &startup.participants {
-                owner(&mut tokens, participant)?;
-            }
-            tokens.extend([startup.cancel.clone(), startup.pending.clone()]);
+            push_scope(
+                &mut tokens,
+                &startup.participants,
+                &startup.cancel,
+                &startup.pending,
+            )?;
         }
         if let Some(command) = &self.command {
             operation(&mut tokens, &command.command);
-            for participant in &command.participants {
-                owner(&mut tokens, participant)?;
-            }
-            tokens.extend([command.cancel.clone(), command.pending.clone()]);
+            push_scope(
+                &mut tokens,
+                &command.participants,
+                &command.cancel,
+                &command.pending,
+            )?;
         }
         if let Some(registered) = &self.registered {
             owner(&mut tokens, registered)?;
@@ -1325,11 +1299,7 @@ impl RecoveryAuthoritySnapshot {
     pub fn same_snapshot(&self, other: &Self) -> bool {
         self.target.same_binding(&other.target)
             && Arc::ptr_eq(&self.authority, &other.authority)
-            && match (&self.registered, &other.registered) {
-                (None, None) => true,
-                (Some(a), Some(b)) => same_captured_owner(a, b),
-                _ => false,
-            }
+            && same_optional_owner(&self.registered, &other.registered)
     }
     /// Identity-only observation for lifetime subscriptions; first registration
     /// changes registered state but does not replace the authority epoch.
@@ -1343,11 +1313,7 @@ impl RecoveryAuthoritySnapshot {
     /// Claim only short in-memory lifecycle state; run cleanup after this returns.
     pub fn with_authority_current<R>(&self, effect: impl FnOnce() -> R) -> Option<R> {
         let authority = self.target.0.authority.lock().ok()?;
-        if Arc::ptr_eq(&authority, &self.authority) {
-            Some(effect())
-        } else {
-            None
-        }
+        Arc::ptr_eq(&authority, &self.authority).then(effect)
     }
 
     /// The caller holds the canonical generation and cancellation gates.
@@ -1358,46 +1324,21 @@ impl RecoveryAuthoritySnapshot {
             return None;
         }
         let registered = self.target.0.registered.lock().ok()?;
-        let same = match (&*registered, &self.registered) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.view == b.view
-                    && Arc::ptr_eq(&a.context.as_arc(), &b.context.as_arc())
-                    && a.loss_token()
-                        .zip(b.loss_token())
-                        .is_some_and(|(a, b)| a.same_token(&b))
-            }
-            _ => false,
-        };
-        if same { Some(effect()) } else { None }
+        same_optional_owner(&registered, &self.registered).then(effect)
     }
 
     /// First registration only. The caller holds the full native/creation plan.
     pub fn register_native_from_admitted(&self, owner: NativeRequestOwner) -> Result<(), String> {
         if self.registered.is_some()
-            || owner.view != self.target.view()
-            || !owner
-                .context
-                .renderer()
-                .is_some_and(|renderer| renderer.same_generation(self.target.created()))
+            || !owner_matches_reservation(&owner, self.target.view(), self.target.created(), false)
         {
             return Err("The recovery registration does not match its reservation.".into());
         }
-        let authority = self
-            .target
-            .0
-            .authority
-            .lock()
-            .map_err(|_| "The recovery authority is unavailable.")?;
+        let authority = self.target.0.lock_authority()?;
         if !Arc::ptr_eq(&authority, &self.authority) {
             return Err("The recovery authority was replaced.".into());
         }
-        let mut registered = self
-            .target
-            .0
-            .registered
-            .lock()
-            .map_err(|_| "The recovery binding is unavailable.")?;
+        let mut registered = self.target.0.lock_registered()?;
         if registered.is_some() {
             return Err("The recovery target was already registered.".into());
         }
@@ -1407,14 +1348,6 @@ impl RecoveryAuthoritySnapshot {
         *registered = Some(owner);
         Ok(())
     }
-}
-
-fn same_captured_owner(a: &NativeRequestOwner, b: &NativeRequestOwner) -> bool {
-    a.view == b.view
-        && Arc::ptr_eq(&a.context.as_arc(), &b.context.as_arc())
-        && a.loss_token()
-            .zip(b.loss_token())
-            .is_some_and(|(a, b)| a.same_token(&b))
 }
 
 struct NativeSaveRevisionState {
@@ -1451,7 +1384,7 @@ impl NativeSaveRevisionReceipt {
     pub fn renewed_request_owner(&self, owner: &NativeRequestOwner) -> Option<&NativeRequestOwner> {
         self.request_aliases
             .iter()
-            .find(|(old, _)| same_captured_owner(old, owner))
+            .find(|(old, _)| old.same_owner_identity(owner))
             .map(|(_, new)| new)
     }
     /// Return only a changed owner captured by this exact transition.
@@ -1470,28 +1403,73 @@ impl NativeSaveRevisionReceipt {
                     .iter()
                     .zip(self.snapshot.aliases().iter()),
             )
-            .find(|(old, new)| same_captured_owner(old, owner) && !same_captured_owner(old, new))
+            .find(|(old, new)| old.same_owner_identity(owner) && !old.same_owner_identity(new))
             .map(|(_, new)| new)
     }
 }
 
-pub struct PreparedNativeSaveRevision {
+struct PreparedSaveSwap {
     snapshot: NativeSaveRevisionSnapshot,
     replacement: Option<Arc<NativeSaveRevisionState>>,
+    committed: bool,
+    notified: bool,
+}
+
+impl PreparedSaveSwap {
+    fn new(snapshot: NativeSaveRevisionSnapshot, state: NativeSaveRevisionState) -> Self {
+        Self {
+            snapshot,
+            replacement: Some(Arc::new(state)),
+            committed: false,
+            notified: false,
+        }
+    }
+
+    fn commit(
+        &mut self,
+        before_swap: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(NativeSaveRevisionSnapshot, Arc<NativeSaveRevisionState>), String> {
+        let authority = self.snapshot.authority.clone();
+        let mut current = authority
+            .0
+            .lock()
+            .map_err(|_| "The native save revision authority is unavailable.")?;
+        if !Arc::ptr_eq(&current, &self.snapshot.state) {
+            return Err("The native save revision authority was replaced.".into());
+        }
+        before_swap()?;
+        let replacement = self.replacement.take().expect("validated save replacement");
+        *current = replacement.clone();
+        self.committed = true;
+        drop(current);
+        Ok((
+            NativeSaveRevisionSnapshot {
+                authority,
+                state: replacement.clone(),
+            },
+            replacement,
+        ))
+    }
+
+    fn notify_replaced(&mut self) {
+        if self.committed && !self.notified {
+            self.notified = true;
+            self.snapshot.state.loss.cancel();
+        }
+    }
+}
+
+pub struct PreparedNativeSaveRevision {
+    swap: PreparedSaveSwap,
     pairs: Vec<(PdfDocumentLease, PdfDocumentLease)>,
     request_aliases: Arc<[(NativeRequestOwner, NativeRequestOwner)]>,
-    committed: bool,
     committed_state: Option<Arc<NativeSaveRevisionState>>,
-    notified: bool,
 }
 
 /// A preallocated selection replacement for one exact pending save epoch.
 pub struct PreparedNativeSaveSelection {
-    snapshot: NativeSaveRevisionSnapshot,
-    replacement: Option<Arc<NativeSaveRevisionState>>,
+    swap: PreparedSaveSwap,
     key: Arc<()>,
-    committed: bool,
-    notified: bool,
 }
 pub struct AdmittedNativeSaveSelection {
     key: Arc<()>,
@@ -1534,11 +1512,7 @@ impl NativeSaveRevisionSnapshot {
     /// Hold only across a short in-memory effect; never invoke UI, I/O or user callbacks.
     pub fn with_current<R>(&self, effect: impl FnOnce() -> R) -> Option<R> {
         let current = self.authority.0.lock().ok()?;
-        if Arc::ptr_eq(&current, &self.state) {
-            Some(effect())
-        } else {
-            None
-        }
+        Arc::ptr_eq(&current, &self.state).then(effect)
     }
     /// Stage a destination selected by the same exact native save operation.
     pub fn prepare_selection(
@@ -1549,15 +1523,15 @@ impl NativeSaveRevisionSnapshot {
             return Err("The selected destination belongs to a different native save.".into());
         }
         Ok(PreparedNativeSaveSelection {
-            snapshot: self.clone(),
-            replacement: Some(Arc::new(NativeSaveRevisionState {
-                selection,
-                aliases: self.state.aliases.clone(),
-                loss: CancelToken::default(),
-            })),
+            swap: PreparedSaveSwap::new(
+                self.clone(),
+                NativeSaveRevisionState {
+                    selection,
+                    aliases: self.state.aliases.clone(),
+                    loss: CancelToken::default(),
+                },
+            ),
             key: Arc::new(()),
-            committed: false,
-            notified: false,
         })
     }
     /// Allocate all successor owner subscriptions before entering any gate.
@@ -1575,18 +1549,7 @@ impl NativeSaveRevisionSnapshot {
         pairs: Vec<(PdfDocumentLease, PdfDocumentLease)>,
         request_aliases: &[NativeRequestOwner],
     ) -> Result<PreparedNativeSaveRevision, String> {
-        if pairs.is_empty()
-            || pairs.iter().any(|(old, new)| old.same_document(new))
-            || pairs.iter().any(|(old, new)| {
-                pairs.iter().any(|(other_old, other_new)| {
-                    (old.same_document(other_old) && !new.same_document(other_new))
-                        || (!old.same_document(other_old) && new.same_document(other_new))
-                        || new.same_document(other_old)
-                })
-            })
-        {
-            return Err("The PDF revision successor set is inconsistent.".into());
-        }
+        super::validate_pdf_revision_pairs(&pairs)?;
         let binding_owner = self.state.selection.binding().owner();
         let renew = |owner: &NativeRequestOwner| -> Result<NativeRequestOwner, String> {
             match owner
@@ -1613,27 +1576,27 @@ impl NativeSaveRevisionSnapshot {
             .collect::<Result<Vec<_>, String>>()?
             .into();
         Ok(PreparedNativeSaveRevision {
-            snapshot: self.clone(),
-            replacement: Some(Arc::new(NativeSaveRevisionState {
-                selection,
-                aliases,
-                loss: CancelToken::default(),
-            })),
+            swap: PreparedSaveSwap::new(
+                self.clone(),
+                NativeSaveRevisionState {
+                    selection,
+                    aliases,
+                    loss: CancelToken::default(),
+                },
+            ),
             pairs,
             request_aliases,
-            committed: false,
             committed_state: None,
-            notified: false,
         })
     }
 }
 
 impl PreparedNativeSaveSelection {
     pub fn snapshot(&self) -> &NativeSaveRevisionSnapshot {
-        &self.snapshot
+        &self.swap.snapshot
     }
     pub fn is_committed(&self) -> bool {
-        self.committed
+        self.swap.committed
     }
     pub(crate) fn admit(&self) -> AdmittedNativeSaveSelection {
         AdmittedNativeSaveSelection {
@@ -1644,68 +1607,50 @@ impl PreparedNativeSaveSelection {
         &mut self,
         permit: &AdmittedNativeSaveSelection,
     ) -> Result<NativeSaveRevisionSnapshot, String> {
-        if self.committed || self.replacement.is_none() || !Arc::ptr_eq(&self.key, &permit.key) {
+        if self.swap.committed
+            || self.swap.replacement.is_none()
+            || !Arc::ptr_eq(&self.key, &permit.key)
+        {
             return Err("The native save selection transition is unavailable.".into());
         }
-        let authority = self.snapshot.authority.clone();
-        let mut current = authority
-            .0
-            .lock()
-            .map_err(|_| "The native save revision authority is unavailable.")?;
-        if !Arc::ptr_eq(&current, &self.snapshot.state) {
-            return Err("The native save revision authority was replaced.".into());
-        }
-        let replacement = self
-            .replacement
-            .take()
-            .expect("validated selection replacement");
-        *current = replacement.clone();
-        self.committed = true;
-        drop(current);
-        Ok(NativeSaveRevisionSnapshot {
-            authority,
-            state: replacement,
-        })
+        self.swap.commit(|| Ok(())).map(|(snapshot, _)| snapshot)
     }
     pub fn notify_replaced(&mut self) {
-        if self.committed && !self.notified {
-            self.notified = true;
-            self.snapshot.state.loss.cancel();
-        }
+        self.swap.notify_replaced();
     }
 }
 
 impl PreparedNativeSaveRevision {
     pub fn snapshot(&self) -> &NativeSaveRevisionSnapshot {
-        &self.snapshot
+        &self.swap.snapshot
     }
     pub fn pairs(&self) -> &[(PdfDocumentLease, PdfDocumentLease)] {
         &self.pairs
     }
     pub fn is_committed(&self) -> bool {
-        self.committed
+        self.swap.committed
     }
     pub fn request_aliases(&self) -> impl Iterator<Item = &NativeRequestOwner> {
         self.request_aliases.iter().map(|(old, _)| old)
     }
     /// This is available only after the exact transition committed.
     pub fn renewed_request_owner(&self, owner: &NativeRequestOwner) -> Option<&NativeRequestOwner> {
-        if !self.committed {
+        if !self.swap.committed {
             return None;
         }
         self.request_aliases
             .iter()
-            .find(|(old, _)| same_captured_owner(old, owner))
+            .find(|(old, _)| old.same_owner_identity(owner))
             .map(|(_, new)| new)
     }
     /// Retain this committed epoch even if a later transition replaces it.
     pub fn receipt(&self) -> Option<NativeSaveRevisionReceipt> {
         Some(NativeSaveRevisionReceipt {
             snapshot: NativeSaveRevisionSnapshot {
-                authority: self.snapshot.authority.clone(),
+                authority: self.swap.snapshot.authority.clone(),
                 state: self.committed_state.as_ref()?.clone(),
             },
-            predecessor: self.snapshot.clone(),
+            predecessor: self.swap.snapshot.clone(),
             request_aliases: self.request_aliases.clone(),
         })
     }
@@ -1715,37 +1660,19 @@ impl PreparedNativeSaveRevision {
         &mut self,
         admitted: &mut super::AdmittedPdfRevisionSet<'_, '_>,
     ) -> Result<NativeSaveRevisionSnapshot, String> {
-        if self.committed || self.replacement.is_none() || !admitted.matches_exact(&self.pairs) {
+        if self.swap.committed
+            || self.swap.replacement.is_none()
+            || !admitted.matches_exact(&self.pairs)
+        {
             return Err("The prepared native save revision does not match its admission.".into());
         }
-        let authority = self.snapshot.authority.clone();
-        let mut current = authority
-            .0
-            .lock()
-            .map_err(|_| "The native save revision authority is unavailable.")?;
-        if !Arc::ptr_eq(&current, &self.snapshot.state) {
-            return Err("The native save revision authority was replaced.".into());
-        }
-        admitted.retire_all()?;
-        let replacement = self
-            .replacement
-            .take()
-            .expect("validated revision replacement");
-        *current = replacement.clone();
-        self.committed_state = Some(replacement.clone());
-        self.committed = true;
-        drop(current);
-        Ok(NativeSaveRevisionSnapshot {
-            authority,
-            state: replacement,
-        })
+        let (snapshot, state) = self.swap.commit(|| admitted.retire_all())?;
+        self.committed_state = Some(state);
+        Ok(snapshot)
     }
     /// Signal old snapshot observers only after admission and subscription cleanup.
     pub fn notify_replaced(&mut self) {
-        if self.committed && !self.notified {
-            self.notified = true;
-            self.snapshot.state.loss.cancel();
-        }
+        self.swap.notify_replaced();
     }
 }
 
@@ -1783,7 +1710,7 @@ impl RecoveryAuthoritySnapshot {
             }
             let index = match sources
                 .iter()
-                .position(|source| same_captured_owner(source, owner))
+                .position(|source| source.same_owner_identity(owner))
             {
                 Some(index) => index,
                 None => {
@@ -1855,7 +1782,7 @@ impl PreparedRecoveryAuthorityRenewal {
         let index = self
             .sources
             .iter()
-            .position(|candidate| same_captured_owner(candidate, source))?;
+            .position(|candidate| candidate.same_owner_identity(source))?;
         self.successor(index)
     }
     /// Notify retained observers only after every admission gate is released.
@@ -1873,29 +1800,15 @@ impl PreparedRecoveryAuthorityRenewal {
         &mut self,
         admitted: &mut AdmittedPdfRevisionRetirement<'_, '_>,
     ) -> Result<(), String> {
-        let mut authority = self
-            .snapshot
-            .target
-            .0
-            .authority
-            .lock()
-            .map_err(|_| "The recovery authority is unavailable.")?;
+        let mut authority = self.snapshot.target.0.lock_authority()?;
         if !Arc::ptr_eq(&authority, &self.snapshot.authority) {
             return Err("The recovery authority was replaced.".into());
         }
-        let mut registered = self
-            .snapshot
-            .target
-            .0
-            .registered
-            .lock()
-            .map_err(|_| "The recovery binding is unavailable.")?;
-        let same = match (&*registered, &self.snapshot.registered) {
-            (None, None) => true,
-            (Some(a), Some(b)) => same_captured_owner(a, b),
-            _ => false,
-        };
-        if !same || self.committed || self.replacement.is_none() {
+        let mut registered = self.snapshot.target.0.lock_registered()?;
+        if !same_optional_owner(&registered, &self.snapshot.registered)
+            || self.committed
+            || self.replacement.is_none()
+        {
             return Err("The recovery authority was replaced.".into());
         }
         admitted.commit_many(&mut self.staged, &mut self.outputs)?;
@@ -1928,6 +1841,26 @@ struct RecoveryBinding {
     settlement: Mutex<Option<Result<(), String>>>,
     settlement_ready: CancelToken,
     work: Arc<Mutex<RecoveryWorkState>>,
+}
+
+impl RecoveryBinding {
+    fn lock_authority(&self) -> Result<std::sync::MutexGuard<'_, Arc<RecoveryAuthority>>, String> {
+        self.authority
+            .lock()
+            .map_err(|_| "The recovery authority is unavailable.".into())
+    }
+    fn lock_registered(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<NativeRequestOwner>>, String> {
+        self.registered
+            .lock()
+            .map_err(|_| "The recovery binding is unavailable.".into())
+    }
+    fn lock_work(&self) -> Result<std::sync::MutexGuard<'_, RecoveryWorkState>, String> {
+        self.work
+            .lock()
+            .map_err(|_| "The recovery work state is unavailable.".into())
+    }
 }
 
 /// The native creator binds this before queueing the original recovery input
@@ -2179,7 +2112,7 @@ impl RecoveryOpenTarget {
                     && root
                         .startup
                         .startup_owner()
-                        .is_some_and(|original| same_captured_owner(original, &root.shell))
+                        .is_some_and(|original| original.same_owner_identity(&root.shell))
                     && command.command.is_native_command()
                     && command.command.is_child_of(&root.startup)
                     && child.is_child_of(&command.command)
@@ -2188,9 +2121,8 @@ impl RecoveryOpenTarget {
                         .shutdown()
                         .same_token(command.command.shutdown())
                     && command.command.shutdown().same_token(child.shutdown())
-                    && matches!(command.command.selection(),
-                        NativeInvocationSelection::NativeCommand(NativeEditorCommand::OpenFile { surface, .. })
-                            if *surface == child.selection().surface()) => {}
+                    && matches_open_file_surface(&command.command, child.selection().surface()) => {
+            }
             (RecoveryOpenContext::NativeStartup(child), Some(root), None)
                 if child.is_child_of(&root.startup)
                     && root.startup.purpose() == NativeInvocationPurpose::StartupLaunch => {}
@@ -2263,16 +2195,8 @@ impl RecoveryOpenTarget {
         self.0.command.as_ref()
     }
     pub fn authority_snapshot(&self) -> Result<RecoveryAuthoritySnapshot, String> {
-        let authority = self
-            .0
-            .authority
-            .lock()
-            .map_err(|_| "The recovery authority is unavailable.")?;
-        let registered = self
-            .0
-            .registered
-            .lock()
-            .map_err(|_| "The recovery binding is unavailable.")?;
+        let authority = self.0.lock_authority()?;
+        let registered = self.0.lock_registered()?;
         Ok(RecoveryAuthoritySnapshot {
             target: self.clone(),
             authority: authority.clone(),
@@ -2290,11 +2214,7 @@ impl RecoveryOpenTarget {
     }
 
     fn retain_work(&self) -> Result<RecoveryWorkTicket, String> {
-        let mut state = self
-            .0
-            .work
-            .lock()
-            .map_err(|_| "The recovery work state is unavailable.")?;
+        let mut state = self.0.lock_work()?;
         if state.closing {
             return Err("The recovery target is draining.".into());
         }
@@ -2317,11 +2237,7 @@ impl RecoveryOpenTarget {
         core: Arc<dyn crate::runtime::Thread>,
         done: Box<dyn FnOnce() + Send>,
     ) -> Result<(), String> {
-        let mut state = self
-            .0
-            .work
-            .lock()
-            .map_err(|_| "The recovery work state is unavailable.")?;
+        let mut state = self.0.lock_work()?;
         state.closing = true;
         if state.active == 0 {
             drop(state);
@@ -2384,19 +2300,10 @@ impl RecoveryOpenTarget {
     /// Called only by the shell's attested first-Registered producer helper,
     /// inside its actual native/creation admission. Never call from IPC data.
     pub fn retain_native_registration(&self, owner: NativeRequestOwner) -> Result<(), String> {
-        if owner.view != self.view()
-            || !owner
-                .context
-                .renderer()
-                .is_some_and(|renderer| renderer.same_generation(self.created()))
-        {
+        if !owner_matches_reservation(&owner, self.view(), self.created(), false) {
             return Err("The recovery target does not match its constructor reservation.".into());
         }
-        let mut registered = self
-            .0
-            .registered
-            .lock()
-            .map_err(|_| "The recovery binding is unavailable.")?;
+        let mut registered = self.0.lock_registered()?;
         if registered.is_some() {
             return Err("The recovery target was already registered.".into());
         }

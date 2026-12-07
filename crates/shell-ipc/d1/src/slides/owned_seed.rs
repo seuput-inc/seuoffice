@@ -1,263 +1,105 @@
-use super::state::{App, DeckHandle, SlideSession, StagedBinding};
-use crate::owned_seed::SeedAuthority;
-use crate::value::{obj, thrown};
-use main_core::slides::seed_queue::{SeedEntry, SlidesSeedOptions};
-use shell_contract::hosts::OwnedEffectsHost;
-use shell_contract::ipc::{CallContext, NativeRequestOwner};
-use shell_contract::runtime::{CancelToken, RendererGeneration};
-use shell_contract::{IpcError, IpcValue, ViewId};
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SeedStatus {
-    Prepared,
-    Queued,
-    Consumed,
-    Retired,
-    RolledBack,
-}
+use main_core::slides::seed_queue::{SeedEntry, SlidesSeedOptions};
+use shell_contract::hosts::OwnedEffectsHost;
+use shell_contract::ipc::{
+    CallContext, NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition,
+    NativeClosureReceipt, NativeClosureReservation, NativeRequestOwner,
+};
+use shell_contract::runtime::{CancelToken, RendererGeneration};
+use shell_contract::{IpcError, IpcValue, ViewId};
 
-pub(super) struct OwnedSeed {
-    authority: SeedAuthority,
-    entry: SeedEntry,
-    status: Rc<Cell<SeedStatus>>,
-}
+use super::state::{App, DeckHandle, SlideSession, StagedBinding};
+use crate::owned_seed::{OwnedSeedReceipt, PreparedOwnedSeed, SeedMessages, SeedPolicy};
+use crate::value::{obj, thrown};
 
-pub struct SlidesSeedRollback {
-    state: Rc<RefCell<super::state::AppState>>,
-    view: ViewId,
-    created: RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    browser: Option<shell_contract::ipc::NativeBrowserOwner>,
-    status: Rc<Cell<SeedStatus>>,
-    closed: Cell<bool>,
-    displaced: RefCell<Option<OwnedSeed>>,
-}
+const POLICY: SeedPolicy = SeedPolicy {
+    check_browser_reservation: true,
+    check_terminal_owner: true,
+    require_close_receipt_when_inactive: true,
+    track_view_gone_removal: false,
+    messages: SeedMessages {
+        reservation_mismatch: "The presentation seed reservation does not match its target",
+        reserve_failed: Some("The presentation seed could not be reserved"),
+        not_committed: "The presentation seed was not committed",
+        close_mismatch: "The native close receipt does not match the presentation seed",
+        terminal_owner_changed: "The presentation terminal owner changed",
+        adopted_mismatch: "The adopted presentation close receipt does not match",
+        already_rolled_back: "The presentation seed was already rolled back",
+        replaced_before_close: "The presentation seed was replaced before adopted close",
+        no_browser_owner: "The presentation seed has no captured browser owner",
+        superseded_mismatch: "The supersession belongs to another presentation browser",
+        superseded_still_pending: "The superseded presentation seed is still current",
+        replaced_before_rollback: "The presentation seed was replaced before rollback",
+        lifetime_ended_without_close: "The presentation seed lifetime ended without a close receipt",
+        cancelled_before_commit: "The presentation seed preparation was cancelled",
+        browser_transition_mismatch: "The presentation seed browser changed",
+        state_busy: "The presentation seed state is busy",
+        changed_before_commit: "The presentation seed changed before admission",
+        capacity_consumed: "The presentation seed reservation was consumed",
+        changed_during_init: "The presentation seed changed during initialization",
+    },
+};
+
+pub struct SlidesSeedRollback(Rc<OwnedSeedReceipt<SeedEntry>>);
 
 pub struct PreparedSlidesSeed {
-    state: Rc<RefCell<super::state::AppState>>,
-    view: ViewId,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    browser: shell_contract::ipc::NativeBrowserOwner,
-    expected: Option<Rc<Cell<SeedStatus>>>,
-    seed: OwnedSeed,
+    inner: PreparedOwnedSeed<SeedEntry>,
     receipt: Rc<SlidesSeedRollback>,
 }
 
 impl PreparedSlidesSeed {
+    fn new(inner: PreparedOwnedSeed<SeedEntry>) -> Self {
+        let receipt = Rc::new(SlidesSeedRollback(inner.receipt()));
+        Self { inner, receipt }
+    }
+
     pub fn receipt(&self) -> Rc<SlidesSeedRollback> {
-        self.receipt.clone()
+        Rc::clone(&self.receipt)
     }
 
     pub fn commit(
         self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         initialize: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<Rc<SlidesSeedRollback>, String> {
-        if !transition.matches(&self.reservation)
-            || !(transition.matches_owner(&self.browser)
-                || transition.proposes_owner(&self.browser))
-        {
-            return Err("The presentation seed browser changed".into());
-        }
-        if self.receipt.status.get() != SeedStatus::Prepared {
-            return Err("The presentation seed preparation was cancelled".into());
-        }
-        let mut state = self
-            .state
-            .try_borrow_mut()
-            .map_err(|_| "The presentation seed state is busy")?;
-        let current = state.owned_seeds.get(&self.view).map(|seed| &seed.status);
-        if !match (current, self.expected.as_ref()) {
-            (None, None) => true,
-            (Some(current), Some(expected)) => Rc::ptr_eq(current, expected),
-            _ => false,
-        } {
-            return Err("The presentation seed changed before admission".into());
-        }
-        if current.is_none() && state.owned_seeds.len() == state.owned_seeds.capacity() {
-            return Err("The presentation seed reservation was consumed".into());
-        }
-        initialize()?;
-        let displaced = state.owned_seeds.insert(self.view, self.seed);
-        *self.receipt.displaced.borrow_mut() = displaced;
-        self.receipt.status.set(SeedStatus::Queued);
-        drop(state);
-        Ok(self.receipt)
+        self.inner
+            .commit(transition, initialize)
+            .map(|_| self.receipt)
     }
 }
 
 impl SlidesSeedRollback {
     pub fn was_consumed(&self) -> bool {
-        self.status.get() == SeedStatus::Consumed
-    }
-    pub fn retire_closed(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if matches!(
-            self.status.get(),
-            SeedStatus::Prepared | SeedStatus::RolledBack
-        ) {
-            return Err("The presentation seed was not committed".into());
-        }
-        if !proof.matches(&self.reservation, self.view, &self.created) {
-            return Err("The native close receipt does not match the presentation seed".into());
-        }
-        if let Some(browser) = &self.browser {
-            proof.with_terminal_owner(browser, |transition| {
-                if !transition.matches(&self.reservation, browser) {
-                    return Err("The presentation terminal owner changed".into());
-                }
-                self.closed.set(true);
-                Ok(())
-            })
-        } else {
-            self.closed.set(true);
-            Ok(())
-        }
-    }
-    pub fn retire_adopted(
-        &self,
-        proof: &shell_contract::ipc::NativeClosureReceipt,
-    ) -> Result<(), String> {
-        if !proof.matches(&self.reservation, self.view, &self.created)
-            || proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed
-        {
-            return Err("The adopted presentation close receipt does not match".into());
-        }
-        let retire = || {
-            match self.status.get() {
-                SeedStatus::Consumed | SeedStatus::Retired => return Ok(None),
-                SeedStatus::RolledBack => {
-                    return Err("The presentation seed was already rolled back".into());
-                }
-                SeedStatus::Prepared => {
-                    return Err("The presentation seed was not committed".into());
-                }
-                SeedStatus::Queued => {}
-            }
-            let mut state = self.state.borrow_mut();
-            if !state
-                .owned_seeds
-                .get(&self.view)
-                .is_some_and(|seed| Rc::ptr_eq(&seed.status, &self.status))
-            {
-                return Err("The presentation seed was replaced before adopted close".into());
-            }
-            let removed = state.owned_seeds.remove(&self.view);
-            self.status.set(SeedStatus::Retired);
-            Ok(removed)
-        };
-        let removed = if let Some(browser) = &self.browser {
-            proof.with_terminal_owner(browser, |transition| {
-                if !transition.matches(&self.reservation, browser) {
-                    return Err("The presentation terminal owner changed".into());
-                }
-                retire()
-            })?
-        } else {
-            retire()?
-        };
-        drop(removed);
-        Ok(())
+        self.0.was_consumed()
     }
 
-    pub fn retire_superseded(
-        &self,
-        proof: &shell_contract::ipc::NativeBrowserSuperseded,
-    ) -> Result<(), String> {
-        let browser = self
-            .browser
-            .as_ref()
-            .ok_or("The presentation seed has no captured browser owner")?;
-        if !proof.matches(&self.reservation, browser) {
-            return Err("The supersession belongs to another presentation browser".into());
-        }
-        match self.status.get() {
-            SeedStatus::Prepared | SeedStatus::RolledBack => {
-                return Err("The presentation seed was not committed".into());
-            }
-            SeedStatus::Retired => return Ok(()),
-            SeedStatus::Consumed => {}
-            SeedStatus::Queued => {
-                let state = self.state.borrow();
-                if state
-                    .owned_seeds
-                    .get(&self.view)
-                    .is_some_and(|seed| Rc::ptr_eq(&seed.status, &self.status))
-                {
-                    return Err("The superseded presentation seed is still current".into());
-                }
-            }
-        }
-        self.status.set(SeedStatus::Retired);
-        drop(self.displaced.borrow_mut().take());
-        Ok(())
+    pub fn retire_closed(&self, proof: &NativeClosureReceipt) -> Result<(), String> {
+        self.0.retire_closed(proof)
+    }
+
+    pub fn retire_adopted(&self, proof: &NativeClosureReceipt) -> Result<(), String> {
+        self.0.retire_adopted(proof)
+    }
+
+    pub fn retire_superseded(&self, proof: &NativeBrowserSuperseded) -> Result<(), String> {
+        self.0.retire_superseded(proof)
     }
 
     pub fn rollback(&self) -> Result<(), String> {
-        match self.status.get() {
-            SeedStatus::Prepared => {
-                self.status.set(SeedStatus::RolledBack);
-                return Ok(());
-            }
-            SeedStatus::Consumed | SeedStatus::Retired | SeedStatus::RolledBack => return Ok(()),
-            SeedStatus::Queued => {}
-        }
-        let mut state = self.state.borrow_mut();
-        let matches = state
-            .owned_seeds
-            .get(&self.view)
-            .is_some_and(|seed| Rc::ptr_eq(&seed.status, &self.status));
-        if !matches {
-            return Err("The presentation seed was replaced before rollback".into());
-        }
-        if !self.created.is_active() && !self.closed.get() {
-            return Err("The presentation seed lifetime ended without a close receipt".into());
-        }
-        let removed = state.owned_seeds.remove(&self.view);
-        let mut displaced = self.displaced.borrow_mut().take();
-        if displaced
-            .as_ref()
-            .is_some_and(|seed| seed.status.get() == SeedStatus::Queued)
-            && let Some(seed) = displaced.take()
-        {
-            state.owned_seeds.insert(self.view, seed);
-        }
-        self.status.set(SeedStatus::RolledBack);
-        drop(state);
-        drop(removed);
-        drop(displaced);
-        Ok(())
+        self.0.rollback()
     }
 }
 
-pub(super) fn forget_seed_on_view_gone(state: &mut super::state::AppState, view: ViewId) {
-    if state
-        .owned_seeds
-        .get(&view)
-        .is_some_and(|seed| Rc::strong_count(&seed.status) == 1)
-    {
-        state.owned_seeds.remove(&view);
+fn seed_entry(bytes: Vec<u8>, suggested_name: String) -> SeedEntry {
+    SeedEntry {
+        deck: bytes,
+        options: SlidesSeedOptions {
+            ask_path_on_first_save: Some(true),
+            suggested_name: Some(suggested_name),
+            ..Default::default()
+        },
     }
-}
-
-pub(super) fn detach_seed_on_view_gone(
-    state: &mut super::state::AppState,
-    view: ViewId,
-) -> Option<OwnedSeed> {
-    if !state
-        .owned_seeds
-        .get(&view)
-        .is_some_and(|seed| Rc::strong_count(&seed.status) == 1)
-    {
-        return None;
-    }
-    let seed = state.owned_seeds.remove(&view)?;
-    seed.status.set(SeedStatus::Retired);
-    Some(seed)
 }
 
 impl super::SlidesViews {
@@ -270,57 +112,21 @@ impl super::SlidesViews {
         source: NativeRequestOwner,
         cancel: CancelToken,
         created: RendererGeneration,
-        reservation: shell_contract::ipc::NativeClosureReservation,
-        browser: shell_contract::ipc::NativeBrowserOwner,
+        reservation: NativeClosureReservation,
+        browser: NativeBrowserOwner,
     ) -> Result<PreparedSlidesSeed, String> {
-        if !reservation.matches(view, &created)
-            || !browser.reservation().same_reservation(&reservation)
-        {
-            return Err("The presentation seed reservation does not match its target".into());
-        }
-        let mut state = self.0.state.borrow_mut();
-        state
-            .owned_seeds
-            .try_reserve(1)
-            .map_err(|_| "The presentation seed could not be reserved")?;
-        let expected = state.owned_seeds.get(&view).map(|seed| seed.status.clone());
-        drop(state);
-        let status = Rc::new(Cell::new(SeedStatus::Prepared));
-        let receipt = Rc::new(SlidesSeedRollback {
-            state: self.0.state.clone(),
+        let slot = self.0.state.borrow().owned_seeds.clone();
+        slot.prepare_in_transition(
+            POLICY,
             view,
-            created: created.clone(),
-            reservation: reservation.clone(),
-            browser: Some(browser.clone()),
-            status: status.clone(),
-            closed: Cell::new(false),
-            displaced: RefCell::new(None),
-        });
-        let seed = OwnedSeed {
-            authority: SeedAuthority {
-                source,
-                cancel,
-                created,
-            },
-            entry: SeedEntry {
-                deck: bytes,
-                options: SlidesSeedOptions {
-                    ask_path_on_first_save: Some(true),
-                    suggested_name: Some(suggested_name),
-                    ..Default::default()
-                },
-            },
-            status,
-        };
-        Ok(PreparedSlidesSeed {
-            state: self.0.state.clone(),
-            view,
+            seed_entry(bytes, suggested_name),
+            source,
+            cancel,
+            created,
             reservation,
             browser,
-            expected,
-            seed,
-            receipt,
-        })
+        )
+        .map(PreparedSlidesSeed::new)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -334,51 +140,24 @@ impl super::SlidesViews {
         cancel: CancelToken,
         pending: CancelToken,
         created: RendererGeneration,
-        reservation: shell_contract::ipc::NativeClosureReservation,
+        reservation: NativeClosureReservation,
         initialize: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<SlidesSeedRollback, String> {
-        if !reservation.matches(view, &created) {
-            return Err("The presentation seed reservation does not match its target".into());
-        }
-        let effects = self
-            .0
-            .services
-            .hosts
-            .get::<OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| "The native seed effect host is unavailable".to_owned())?;
-        let authority = SeedAuthority {
-            source,
-            cancel,
-            created,
-        };
-        let status = Rc::new(Cell::new(SeedStatus::Queued));
-        let seed = OwnedSeed {
-            authority: authority.clone(),
-            entry: SeedEntry {
-                deck: bytes,
-                options: SlidesSeedOptions {
-                    ask_path_on_first_save: Some(true),
-                    suggested_name: Some(suggested_name),
-                    ..Default::default()
-                },
-            },
-            status: status.clone(),
-        };
-        let displaced = authority.stage(&effects, participants, &pending, || {
-            initialize()?;
-            Ok::<_, String>(self.0.state.borrow_mut().owned_seeds.insert(view, seed))
-        })??;
-        Ok(SlidesSeedRollback {
-            state: self.0.state.clone(),
+        let slot = self.0.state.borrow().owned_seeds.clone();
+        slot.queue_owned(
+            &self.0.services,
+            POLICY,
             view,
-            created: authority.created.clone(),
+            seed_entry(bytes, suggested_name),
+            source,
+            participants,
+            cancel,
+            pending,
+            created,
             reservation,
-            browser: None,
-            status,
-            closed: Cell::new(false),
-            displaced: RefCell::new(displaced),
-        })
+            initialize,
+        )
+        .map(|receipt| SlidesSeedRollback(Rc::new(receipt)))
     }
 }
 
@@ -389,38 +168,17 @@ impl App {
         fit: f64,
     ) -> Result<Option<IpcValue>, IpcError> {
         let view = cx.sender.view;
-        let captured = self
-            .state
-            .borrow()
-            .owned_seeds
-            .get(&view)
-            .map(|seed| (seed.authority.clone(), seed.status.clone()));
-        let Some((authority, status)) = captured else {
+        let slot = self.state.borrow().owned_seeds.clone();
+        let Some((authority, entry)) = slot.consume(&self.services, cx)? else {
             return Ok(None);
         };
+        let entry = entry.ok_or_else(|| thrown("The seed was already consumed"))?;
         let effects = self
             .services
             .hosts
             .get::<OwnedEffectsHost>()
             .cloned()
             .ok_or_else(|| thrown("The native seed effect host is unavailable"))?;
-        let entry = authority
-            .consume(&effects, cx, || {
-                let mut state = self.state.borrow_mut();
-                if !state
-                    .owned_seeds
-                    .get(&view)
-                    .is_some_and(|seed| Rc::ptr_eq(&seed.status, &status))
-                {
-                    return None;
-                }
-                state.owned_seeds.remove(&view)
-            })?
-            .map(|seed| {
-                seed.status.set(SeedStatus::Consumed);
-                seed.entry
-            })
-            .ok_or_else(|| thrown("The seed was already consumed"))?;
         let owner = super::session::render_owner(cx)?;
         if self.state.borrow().has_session(view) {
             return Err(thrown(

@@ -9,25 +9,9 @@ use shell_contract::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone)]
-pub(super) enum SaveOrigin {
-    Renderer(NativeRequestOwner),
-    Native(shell_contract::ipc::NativeExistingDocumentBinding),
-}
-
-pub(super) enum SaveDestination {
-    Renderer(std::path::PathBuf),
-    Native(shell_contract::ipc::NativeSaveDestination),
-}
-
-impl SaveDestination {
-    pub fn path(&self) -> &std::path::Path {
-        match self {
-            Self::Renderer(path) => path,
-            Self::Native(selection) => selection.path(),
-        }
-    }
-}
+pub(super) use crate::owned_authority::{
+    PickedDestination as SaveDestination, SaveAuthority as SaveOrigin,
+};
 
 #[derive(Clone)]
 pub(super) struct SaveAuthority {

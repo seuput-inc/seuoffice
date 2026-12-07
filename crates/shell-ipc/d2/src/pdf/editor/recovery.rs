@@ -27,8 +27,8 @@ use main_core::packages::electron_utils::recovery_prompt::{
 };
 use main_core::packages::electron_utils::recovery_store::{
     RecoveryDeleteReason, RecoveryFileIdentity, RecoveryIdentity, RecoveryOpenPlan, RecoveryStore,
-    RecoveryStoreOptions, RecoveryUntitledIdentity, RecoveryWriteOptions, RecoveryWriteResult,
-    RecoveryWriteTicket, SharedRecoveryState, create_recovery_store, new_untitled_recovery_id,
+    RecoveryUntitledIdentity, RecoveryWriteOptions, RecoveryWriteResult, RecoveryWriteTicket,
+    SharedRecoveryState, new_untitled_recovery_id,
 };
 use shell_contract::hosts::Dialogs;
 use shell_contract::{ViewId, WindowId};
@@ -172,16 +172,7 @@ impl Store {
     pub fn with<R>(&self, f: impl FnOnce(&RecoveryStore<'_>) -> R) -> R {
         let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.user_data.to_string_lossy().into_owned();
-        let user_data = move || dir.clone();
-        let store = create_recovery_store(
-            RecoveryStoreOptions {
-                user_data_dir: &user_data,
-                now_ms: &now_ms,
-                random_uuid: &random_uuid,
-            },
-            &shared,
-        );
-        f(&store)
+        crate::owned_authority::with_recovery_store(&dir, now_ms(), &shared, f)
     }
 
     pub(super) fn try_with<R>(&self, f: impl FnOnce(&RecoveryStore<'_>) -> R) -> Result<R, String> {
@@ -190,16 +181,12 @@ impl Store {
             .try_lock()
             .map_err(|_| "Recovery state is busy".to_owned())?;
         let dir = self.user_data.to_string_lossy().into_owned();
-        let user_data = move || dir.clone();
-        let store = create_recovery_store(
-            RecoveryStoreOptions {
-                user_data_dir: &user_data,
-                now_ms: &now_ms,
-                random_uuid: &random_uuid,
-            },
+        Ok(crate::owned_authority::with_recovery_store(
+            &dir,
+            now_ms(),
             &shared,
-        );
-        Ok(f(&store))
+            f,
+        ))
     }
 
     /// `deleteCopy`; a copy left behind is offered again, never lost

@@ -831,14 +831,13 @@ pub trait OwnedEffects: Send + Sync {
         additional: &[crate::runtime::CancelToken],
         prepared: file_commit::PreparedDirectWrite,
     ) -> Result<crate::ipc::AdmittedDirectWrite, crate::ipc::DirectWriteStartError> {
-        let scope = crate::ipc::DirectWriteScope {
-            origin: crate::ipc::DirectWriteOrigin::Native(selection.clone()),
-            path: selection.path().to_owned(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-        };
+        let scope = crate::ipc::DirectWriteScope::native(
+            selection,
+            participants,
+            cancel,
+            pending,
+            additional,
+        );
         crate::ipc::AdmittedDirectWrite::begin(self, scope, prepared)
     }
     /// Check the actor revision inside the admission before a truncating open.
@@ -853,14 +852,13 @@ pub trait OwnedEffects: Send + Sync {
         prepared: file_commit::PreparedDirectWrite,
         validate: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<crate::ipc::AdmittedDirectWrite, crate::ipc::DirectWriteStartError> {
-        let scope = crate::ipc::DirectWriteScope {
-            origin: crate::ipc::DirectWriteOrigin::Native(selection.clone()),
-            path: selection.path().to_owned(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-        };
+        let scope = crate::ipc::DirectWriteScope::native(
+            selection,
+            participants,
+            cancel,
+            pending,
+            additional,
+        );
         crate::ipc::AdmittedDirectWrite::begin_validated(self, scope, prepared, validate)
     }
     /// Open a renderer-owned destination under the original captured owners.
@@ -876,17 +874,15 @@ pub trait OwnedEffects: Send + Sync {
         path: &std::path::Path,
         prepared: file_commit::PreparedDirectWrite,
     ) -> Result<crate::ipc::AdmittedDirectWrite, crate::ipc::DirectWriteStartError> {
-        let scope = crate::ipc::DirectWriteScope {
-            origin: crate::ipc::DirectWriteOrigin::Renderer {
-                origin: origin.clone(),
-                destination: destination.clone(),
-            },
-            path: path.to_owned(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-        };
+        let scope = crate::ipc::DirectWriteScope::renderer(
+            origin,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+            path,
+        );
         crate::ipc::AdmittedDirectWrite::begin(self, scope, prepared)
     }
     /// Publish a prepared native output under its original selection and controls.
@@ -905,14 +901,13 @@ pub trait OwnedEffects: Send + Sync {
         ),
         crate::ipc::StagedWriteError,
     > {
-        let scope = crate::ipc::DirectWriteScope {
-            origin: crate::ipc::DirectWriteOrigin::Native(selection.clone()),
-            path: selection.path().to_owned(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-        };
+        let scope = crate::ipc::DirectWriteScope::native(
+            selection,
+            participants,
+            cancel,
+            pending,
+            additional,
+        );
         crate::ipc::publish_staged(self, scope, stage)
     }
     /// Check actor state on the current core turn inside the publication
@@ -934,14 +929,13 @@ pub trait OwnedEffects: Send + Sync {
         ),
         crate::ipc::StagedWriteError,
     > {
-        let scope = crate::ipc::DirectWriteScope {
-            origin: crate::ipc::DirectWriteOrigin::Native(selection.clone()),
-            path: selection.path().to_owned(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-        };
+        let scope = crate::ipc::DirectWriteScope::native(
+            selection,
+            participants,
+            cancel,
+            pending,
+            additional,
+        );
         crate::ipc::publish_staged_validated(self, scope, stage, validate)
     }
     /// Publish a prepared renderer output under the original authenticated owners.
@@ -963,17 +957,15 @@ pub trait OwnedEffects: Send + Sync {
         ),
         crate::ipc::StagedWriteError,
     > {
-        let scope = crate::ipc::DirectWriteScope {
-            origin: crate::ipc::DirectWriteOrigin::Renderer {
-                origin: origin.clone(),
-                destination: destination.clone(),
-            },
-            path: path.to_owned(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-        };
+        let scope = crate::ipc::DirectWriteScope::renderer(
+            origin,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+            path,
+        );
         crate::ipc::publish_staged(self, scope, stage)
     }
     /// Admit the actual authenticated callback only if it is the same native

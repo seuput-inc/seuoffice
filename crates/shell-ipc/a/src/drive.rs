@@ -1215,7 +1215,36 @@ mod tests {
 
     fn ready(r: &Rig) {
         r.client.connect_as("Dana");
-        let _ = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re));
+        let _ = set_ack(r, b(true));
+    }
+
+    fn state(r: &Rig) -> Result<IpcValue, IpcError> {
+        call(|cx, re| r.port.drive_state(cx, vec![], re))
+    }
+
+    fn set_ack(r: &Rig, value: IpcValue) -> Result<IpcValue, IpcError> {
+        call(|cx, re| r.port.drive_set_training_ack(cx, vec![value], re))
+    }
+
+    fn set_access(r: &Rig, value: IpcValue) -> Result<IpcValue, IpcError> {
+        call(|cx, re| r.port.drive_set_ai_access(cx, vec![value], re))
+    }
+
+    fn fail_reason(reason: &str) -> Result<IpcValue, IpcError> {
+        Ok(obj(&[("ok", b(false)), ("reason", s(reason))]))
+    }
+
+    fn fail_kind(kind: &str) -> Result<IpcValue, IpcError> {
+        Ok(obj(&[("ok", b(false)), ("kind", s(kind))]))
+    }
+
+    fn fail_error(error: &str) -> Result<IpcValue, IpcError> {
+        Ok(obj(&[("ok", b(false)), ("error", s(error))]))
+    }
+
+    fn add_doc(r: &Rig, id: &str, name: &str, bytes: &[u8]) -> DriveFile {
+        r.client
+            .add(id, name, "application/x", "2026-01-02T00:00:00Z", bytes)
     }
 
     fn picked(ids: &[&str]) -> Result<Vec<String>, SignInFailure> {
@@ -1226,15 +1255,12 @@ mod tests {
     fn the_state_follows_the_connection_and_the_settings() {
         let r = rig("state");
         r.client.set_state(ConnectionState::Unavailable);
-        assert_eq!(
-            call(|cx, re| r.port.drive_state(cx, vec![], re)),
-            Ok(obj(&[("state", s("unavailable"))]))
-        );
+        assert_eq!(state(&r), Ok(obj(&[("state", s("unavailable"))])));
 
         r.client
             .set_state(ConnectionState::Disconnected { expired: true });
         assert_eq!(
-            call(|cx, re| r.port.drive_state(cx, vec![], re)),
+            state(&r),
             Ok(obj(&[
                 ("state", s("disconnected")),
                 ("expired", b(true)),
@@ -1250,9 +1276,9 @@ mod tests {
             }),
             persisted: false,
         });
-        let _ = call(|cx, re| r.port.drive_set_ai_access(cx, vec![b(false)], re));
+        let _ = set_access(&r, b(false));
         assert_eq!(
-            call(|cx, re| r.port.drive_state(cx, vec![], re)),
+            state(&r),
             Ok(obj(&[
                 ("state", s("connected")),
                 ("name", s("Dana")),
@@ -1269,7 +1295,7 @@ mod tests {
             account: None,
             persisted: true,
         });
-        let state = call(|cx, re| r.port.drive_state(cx, vec![], re)).unwrap();
+        let state = state(&r).unwrap();
         let IpcValue::Object(fields) = state else {
             panic!("{state:?}")
         };
@@ -1282,7 +1308,7 @@ mod tests {
         let r = rig("connecting-state");
         r.port.inner.connecting.store(true, Ordering::SeqCst);
         assert_eq!(
-            call(|cx, re| r.port.drive_state(cx, vec![], re)),
+            state(&r),
             Ok(obj(&[
                 ("state", s("connecting")),
                 ("aiAccess", b(true)),
@@ -1290,17 +1316,14 @@ mod tests {
             ]))
         );
         r.client.set_state(ConnectionState::Unavailable);
-        assert_eq!(
-            call(|cx, re| r.port.drive_state(cx, vec![], re)),
-            Ok(obj(&[("state", s("unavailable"))]))
-        );
+        assert_eq!(state(&r), Ok(obj(&[("state", s("unavailable"))])));
     }
 
     #[test]
     fn the_flags_are_written_broadcast_and_answered_as_the_new_state() {
         let r = rig("flags");
         // anything but `true` switches them off
-        let state = call(|cx, re| r.port.drive_set_training_ack(cx, vec![s("yes")], re)).unwrap();
+        let state = set_ack(&r, s("yes")).unwrap();
         let IpcValue::Object(fields) = &state else {
             panic!("{state:?}")
         };
@@ -1309,7 +1332,7 @@ mod tests {
             &("trainingAck".to_string(), b(false))
         );
 
-        let state = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re)).unwrap();
+        let state = set_ack(&r, b(true)).unwrap();
         let IpcValue::Object(fields) = &state else {
             panic!("{state:?}")
         };
@@ -1317,7 +1340,7 @@ mod tests {
             fields.last().unwrap(),
             &("trainingAck".to_string(), b(true))
         );
-        let _ = call(|cx, re| r.port.drive_set_ai_access(cx, vec![b(false)], re));
+        let _ = set_access(&r, b(false));
 
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(r.dir.join("app-settings.json")).unwrap())
@@ -1325,13 +1348,13 @@ mod tests {
         assert_eq!(saved["driveTrainingAck"], true);
         assert_eq!(saved["driveAiAccess"], false);
         assert_eq!(
-            r.events.states(),
+            testing::drive_states(&r.events),
             vec!["disconnected"; 3],
             "every write tells every window"
         );
         assert!(
             r.events
-                .0
+                .events
                 .lock()
                 .unwrap()
                 .iter()
@@ -1344,9 +1367,9 @@ mod tests {
         let r = rig("flags-fail");
         // a folder where the settings file belongs
         std::fs::create_dir_all(r.dir.join("app-settings.json")).unwrap();
-        let answer = call(|cx, re| r.port.drive_set_ai_access(cx, vec![b(true)], re));
+        let answer = set_access(&r, b(true));
         assert!(answer.is_err(), "{answer:?}");
-        assert!(r.events.states().is_empty());
+        assert!(testing::drive_states(&r.events).is_empty());
     }
 
     #[test]
@@ -1354,22 +1377,22 @@ mod tests {
         let r = rig("connect-ack");
         assert_eq!(
             call(|cx, re| r.port.drive_connect(cx, vec![], re)),
-            Ok(obj(&[("ok", b(false)), ("reason", s("training"))]))
+            fail_reason("training")
         );
         assert!(r.client.rounds.lock().unwrap().is_empty());
-        assert!(r.events.states().is_empty());
+        assert!(testing::drive_states(&r.events).is_empty());
     }
 
     #[test]
     fn connecting_shows_connecting_then_the_result_and_opens_only_googles_pages() {
         let r = rig("connect");
-        let _ = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re));
-        r.events.0.lock().unwrap().clear();
+        let _ = set_ack(&r, b(true));
+        r.events.events.lock().unwrap().clear();
         assert_eq!(
             call(|cx, re| r.port.drive_connect(cx, vec![], re)),
             Ok(obj(&[("ok", b(true))]))
         );
-        let states = r.events.states();
+        let states = testing::drive_states(&r.events);
         assert_eq!(states.first().map(String::as_str), Some("connecting"));
         assert_eq!(states.last().map(String::as_str), Some("connected"));
 
@@ -1378,7 +1401,7 @@ mod tests {
             "https://accounts.google.com/o/oauth2/v2/auth?x=1"
         ));
         assert_eq!(
-            r.os.opened.lock().unwrap().as_slice(),
+            r.os.opened_external.lock().unwrap().as_slice(),
             ["https://accounts.google.com/o/oauth2/v2/auth?x=1"]
         );
         for url in [
@@ -1390,7 +1413,7 @@ mod tests {
         ] {
             assert!(!(round.open_browser)(url), "{url}");
         }
-        assert_eq!(r.os.opened.lock().unwrap().len(), 1);
+        assert_eq!(r.os.opened_external.lock().unwrap().len(), 1);
         assert_eq!(round.done.lang, "en");
         assert_ne!(round.done.title, round.failed.title);
     }
@@ -1398,7 +1421,7 @@ mod tests {
     #[test]
     fn a_sign_in_that_fails_says_why_and_leaves_the_connecting_state() {
         let r = rig("connect-fail");
-        let _ = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re));
+        let _ = set_ack(&r, b(true));
         for (failure, reason) in [
             (SignInFailure::Cancelled, "cancelled"),
             (SignInFailure::Timeout, "timeout"),
@@ -1410,12 +1433,12 @@ mod tests {
             *r.client.connect_result.lock().unwrap() = Err(failure);
             assert_eq!(
                 call(|cx, re| r.port.drive_connect(cx, vec![], re)),
-                Ok(obj(&[("ok", b(false)), ("reason", s(reason))]))
+                fail_reason(reason)
             );
             assert!(!r.port.inner.connecting.load(Ordering::SeqCst));
         }
         assert_eq!(
-            r.events.states().last().map(String::as_str),
+            testing::drive_states(&r.events).last().map(String::as_str),
             Some("disconnected")
         );
     }
@@ -1439,7 +1462,7 @@ mod tests {
         );
         assert_eq!(r.client.disconnects.load(Ordering::SeqCst), 1);
         assert_eq!(
-            r.events.states().last().map(String::as_str),
+            testing::drive_states(&r.events).last().map(String::as_str),
             Some("disconnected")
         );
         assert_eq!(
@@ -1455,15 +1478,15 @@ mod tests {
         assert_eq!(enabled(&r), Ok(b(false)));
         r.client.connect_as("Dana");
         assert_eq!(enabled(&r), Ok(b(false)), "not confirmed yet");
-        let _ = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re));
+        let _ = set_ack(&r, b(true));
         assert_eq!(
             enabled(&r),
             Ok(b(true)),
             "the switch is on until it is turned off"
         );
-        let _ = call(|cx, re| r.port.drive_set_ai_access(cx, vec![b(false)], re));
+        let _ = set_access(&r, b(false));
         assert_eq!(enabled(&r), Ok(b(false)));
-        let _ = call(|cx, re| r.port.drive_set_ai_access(cx, vec![b(true)], re));
+        let _ = set_access(&r, b(true));
         assert_eq!(enabled(&r), Ok(b(true)));
         r.client
             .set_state(ConnectionState::Disconnected { expired: false });
@@ -1474,26 +1497,25 @@ mod tests {
         call(|cx, re| r.port.drive_ai_search(cx, vec![raw], re))
     }
 
-    fn not_available() -> Result<IpcValue, IpcError> {
-        Ok(obj(&[("ok", b(false)), ("error", s(NOT_AVAILABLE))]))
-    }
-
     #[test]
     fn the_ai_search_is_refused_until_allowed_and_for_a_free_ai() {
         let r = rig("ai-search-refused");
-        assert_eq!(search(&r, obj(&[("q", s("budget"))])), not_available());
+        assert_eq!(
+            search(&r, obj(&[("q", s("budget"))])),
+            fail_error(NOT_AVAILABLE)
+        );
         ready(&r);
         r.shell
             .use_ai(r#"{"provider":"openrouter","providers":{"openrouter":{"model":"x:free"}}}"#);
         assert_eq!(
             search(&r, obj(&[("q", s("budget"))])),
-            Ok(obj(&[("ok", b(false)), ("error", s(FREE_AI_REFUSAL))]))
+            fail_error(FREE_AI_REFUSAL)
         );
         assert!(r.client.lists.lock().unwrap().is_empty());
         r.shell.use_ai(r#"{"provider":"gemini","providers":{}}"#);
         assert_eq!(
             search(&r, obj(&[("q", s("budget"))])),
-            Ok(obj(&[("ok", b(false)), ("error", s(FREE_AI_REFUSAL))]))
+            fail_error(FREE_AI_REFUSAL)
         );
         assert!(r.client.lists.lock().unwrap().is_empty());
     }
@@ -1502,13 +1524,7 @@ mod tests {
     fn the_ai_search_clamps_its_limit_and_lists_what_it_found() {
         let r = rig("ai-search");
         ready(&r);
-        let found = r.client.add(
-            "f1",
-            "Budget.xlsx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"1",
-        );
+        let found = add_doc(&r, "f1", "Budget.xlsx", b"1");
         let folder = DriveFile {
             id: "d1".into(),
             name: "Budgets".into(),
@@ -1566,28 +1582,16 @@ mod tests {
         }
         assert_eq!(
             search(&r, obj(&[("q", s("   "))])),
-            Ok(obj(&[
-                ("ok", b(false)),
-                ("error", s("query must not be empty"))
-            ]))
+            fail_error("query must not be empty")
         );
         assert_eq!(
             search(&r, IpcValue::Null),
-            Ok(obj(&[
-                ("ok", b(false)),
-                ("error", s("query must not be empty"))
-            ]))
+            fail_error("query must not be empty")
         );
         *r.client.list_answer.lock().unwrap() = Err(DriveError::RateLimit);
         assert_eq!(
             search(&r, obj(&[("q", s("x"))])),
-            Ok(obj(&[
-                ("ok", b(false)),
-                (
-                    "error",
-                    s("Google Drive asked to slow down; try again shortly.")
-                ),
-            ]))
+            fail_error("Google Drive asked to slow down; try again shortly.")
         );
     }
 
@@ -1602,13 +1606,7 @@ mod tests {
     fn the_ai_reads_a_file_page_by_page_and_the_download_does_not_outlive_the_parse() {
         let r = rig("ai-read");
         ready(&r);
-        r.client.add(
-            "f1",
-            "notes.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"bytes",
-        );
+        add_doc(&r, "f1", "notes.docx", b"bytes");
         let long: String = "a😀".repeat(20_000);
         r.shell.parsed.lock().unwrap().text = Some(long);
 
@@ -1654,42 +1652,35 @@ mod tests {
     fn the_ai_read_says_why_it_cannot() {
         let r = rig("ai-read-errors");
         ready(&r);
-        let failed = |text: &str| Ok(obj(&[("ok", b(false)), ("error", s(text))]));
         assert_eq!(
             read(&r, "../etc/passwd", IpcValue::Undefined),
-            failed("not a Drive file id")
+            fail_error("not a Drive file id")
         );
         assert_eq!(
             read(&r, "", IpcValue::Undefined),
-            failed("not a Drive file id")
+            fail_error("not a Drive file id")
         );
         assert_eq!(
             read(&r, "missing", IpcValue::Undefined),
-            failed("No such Drive file, or this account cannot see it.")
+            fail_error("No such Drive file, or this account cannot see it.")
         );
         r.client
             .add("d1", "Folder", FOLDER_MIME, "2026-01-02T00:00:00Z", b"");
         assert_eq!(
             read(&r, "d1", IpcValue::Undefined),
-            failed("That is a folder; search inside it with drive_search instead.")
+            fail_error("That is a folder; search inside it with drive_search instead.")
         );
         r.client
             .add("f2", "photo.png", "image/png", "2026-01-02T00:00:00Z", b"x");
         assert_eq!(
             read(&r, "f2", IpcValue::Undefined),
-            failed("That kind of Drive file cannot be read as text.")
+            fail_error("That kind of Drive file cannot be read as text.")
         );
-        r.client.add(
-            "f3",
-            "a.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"x",
-        );
+        add_doc(&r, "f3", "a.docx", b"x");
         *r.shell.parsed.lock().unwrap() = Default::default();
         assert_eq!(
             read(&r, "f3", IpcValue::Undefined),
-            failed("The Drive file could not be read as text.")
+            fail_error("The Drive file could not be read as text.")
         );
         // nothing a failed read made is left behind
         let parses = r.shell.parses.lock().unwrap().clone();
@@ -1698,7 +1689,7 @@ mod tests {
         r.shell.use_ai(r#"{"provider":"gemini"}"#);
         assert_eq!(
             read(&r, "f3", IpcValue::Undefined),
-            Ok(obj(&[("ok", b(false)), ("error", s(FREE_AI_REFUSAL))]))
+            fail_error(FREE_AI_REFUSAL)
         );
     }
 
@@ -1706,13 +1697,7 @@ mod tests {
     fn the_read_text_is_forgotten_when_drive_disconnects() {
         let r = rig("ai-forget");
         ready(&r);
-        r.client.add(
-            "f1",
-            "a.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"x",
-        );
+        add_doc(&r, "f1", "a.docx", b"x");
         let _ = read(&r, "f1", IpcValue::Undefined);
         let _ = read(&r, "f1", IpcValue::Undefined);
         assert_eq!(r.client.downloads.load(Ordering::SeqCst), 1);
@@ -1729,13 +1714,7 @@ mod tests {
     #[test]
     fn the_listing_shows_each_file_as_a_screen_entry() {
         let r = rig("list");
-        let doc = r.client.add(
-            "f1",
-            "Plan.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"12345",
-        );
+        let doc = add_doc(&r, "f1", "Plan.docx", b"12345");
         let google = r
             .client
             .add("g1", "Notes", GOOGLE_DOC, "2026-01-03T00:00:00Z", b"");
@@ -1847,7 +1826,7 @@ mod tests {
     #[test]
     fn a_listing_request_is_checked_before_drive_is_asked() {
         let r = rig("list-args");
-        let not_found = Ok(obj(&[("ok", b(false)), ("kind", s("not-found"))]));
+        let not_found = fail_kind("not-found");
         assert_eq!(list(&r, vec![]), not_found);
         assert_eq!(list(&r, vec![obj(&[("kind", s("other"))])]), not_found);
         assert_eq!(
@@ -1883,7 +1862,7 @@ mod tests {
         *r.client.list_answer.lock().unwrap() = Err(DriveError::NotConnected);
         assert_eq!(
             list(&r, vec![obj(&[("kind", s("recent"))])]),
-            Ok(obj(&[("ok", b(false)), ("kind", s("not-connected"))]))
+            fail_kind("not-connected")
         );
     }
 
@@ -1891,16 +1870,10 @@ mod tests {
     fn opening_makes_a_local_copy_once_and_refuses_what_is_not_an_id() {
         let r = rig("open");
         ready(&r);
-        r.client.add(
-            "f1",
-            "Plan.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"v1",
-        );
+        add_doc(&r, "f1", "Plan.docx", b"v1");
         let open = |r: &Rig, id: IpcValue| call(|cx, re| r.port.drive_open(cx, vec![id], re));
 
-        let not_found = Ok(obj(&[("ok", b(false)), ("kind", s("not-found"))]));
+        let not_found = fail_kind("not-found");
         for bad in [
             s(""),
             s("a/b"),
@@ -1931,54 +1904,24 @@ mod tests {
 
         r.client
             .add("p1", "photo.png", "image/png", "2026-01-02T00:00:00Z", b"");
-        assert_eq!(
-            open(&r, s("p1")),
-            Ok(obj(&[("ok", b(false)), ("kind", s("unsupported"))]))
-        );
+        assert_eq!(open(&r, s("p1")), fail_kind("unsupported"));
         r.shell.can_open.store(false, Ordering::SeqCst);
-        r.client.add(
-            "f2",
-            "B.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"v1",
-        );
-        assert_eq!(
-            open(&r, s("f2")),
-            Ok(obj(&[("ok", b(false)), ("kind", s("disk"))]))
-        );
+        add_doc(&r, "f2", "B.docx", b"v1");
+        assert_eq!(open(&r, s("f2")), fail_kind("disk"));
     }
 
     #[test]
     fn pick_and_open_opens_each_picked_file_and_reports_the_first_problem() {
         let r = rig("pick-open");
         let pick = |r: &Rig| call(|cx, re| r.port.drive_pick_open(cx, vec![], re));
-        assert_eq!(
-            pick(&r),
-            Ok(obj(&[("ok", b(false)), ("reason", s("not-connected"))]))
-        );
+        assert_eq!(pick(&r), fail_reason("not-connected"));
         r.client.connect_as("Dana");
-        assert_eq!(
-            pick(&r),
-            Ok(obj(&[("ok", b(false)), ("reason", s("training"))]))
-        );
+        assert_eq!(pick(&r), fail_reason("training"));
         assert!(r.client.rounds.lock().unwrap().is_empty());
-        let _ = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re));
+        let _ = set_ack(&r, b(true));
 
-        r.client.add(
-            "f1",
-            "A.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"a",
-        );
-        r.client.add(
-            "f2",
-            "B.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"b",
-        );
+        add_doc(&r, "f1", "A.docx", b"a");
+        add_doc(&r, "f2", "B.docx", b"b");
         r.client
             .add("f3", "C.png", "image/png", "2026-01-02T00:00:00Z", b"c");
         *r.client.pick_result.lock().unwrap() = picked(&["f1", "gone", "f3", "f2"]);
@@ -1999,12 +1942,9 @@ mod tests {
         *r.client.pick_result.lock().unwrap() = picked(&["f1"]);
         assert_eq!(pick(&r), Ok(obj(&[("ok", b(true)), ("opened", n(1.0))])));
         *r.client.pick_result.lock().unwrap() = Err(SignInFailure::Cancelled);
-        assert_eq!(
-            pick(&r),
-            Ok(obj(&[("ok", b(false)), ("reason", s("cancelled"))]))
-        );
+        assert_eq!(pick(&r), fail_reason("cancelled"));
         // the picker shows while it is open and goes away after
-        let states = r.events.states();
+        let states = testing::drive_states(&r.events);
         assert!(
             states
                 .iter()
@@ -2021,13 +1961,13 @@ mod tests {
         r.port.inner.connecting.store(true, Ordering::SeqCst);
         assert_eq!(
             call(|cx, re| r.port.drive_pick_open(cx, vec![], re)),
-            Ok(obj(&[("ok", b(false)), ("reason", s("busy"))]))
+            fail_reason("busy")
         );
         r.port.inner.connecting.store(false, Ordering::SeqCst);
         r.port.inner.picking.store(true, Ordering::SeqCst);
         assert_eq!(
             call(|cx, re| r.port.drive_pick_attachments(cx, vec![], re)),
-            Ok(obj(&[("ok", b(false)), ("reason", s("busy"))]))
+            fail_reason("busy")
         );
         assert!(r.client.rounds.lock().unwrap().is_empty());
     }
@@ -2040,7 +1980,7 @@ mod tests {
             .use_ai(r#"{"provider":"openrouter","providers":{"openrouter":{"model":"m:free"}}}"#);
         assert_eq!(
             call(|cx, re| r.port.drive_pick_attachments(cx, vec![], re)),
-            Ok(obj(&[("ok", b(false)), ("reason", s("free-ai"))]))
+            fail_reason("free-ai")
         );
         assert!(r.client.rounds.lock().unwrap().is_empty());
         // not connected, nothing to hide yet: the ordinary answer
@@ -2048,7 +1988,7 @@ mod tests {
             .set_state(ConnectionState::Disconnected { expired: false });
         assert_eq!(
             call(|cx, re| r.port.drive_pick_attachments(cx, vec![], re)),
-            Ok(obj(&[("ok", b(false)), ("reason", s("not-connected"))]))
+            fail_reason("not-connected")
         );
     }
 
@@ -2058,18 +1998,12 @@ mod tests {
         let attach = |r: &Rig| call(|cx, re| r.port.drive_pick_attachments(cx, vec![], re));
         r.client.connect_as("Dana");
         // attaching does not need the AI switch, only the confirmation
-        assert_eq!(
-            attach(&r),
-            Ok(obj(&[("ok", b(false)), ("reason", s("training"))]))
-        );
-        let _ = call(|cx, re| r.port.drive_set_training_ack(cx, vec![b(true)], re));
-        let _ = call(|cx, re| r.port.drive_set_ai_access(cx, vec![b(false)], re));
+        assert_eq!(attach(&r), fail_reason("training"));
+        let _ = set_ack(&r, b(true));
+        let _ = set_access(&r, b(false));
 
         *r.client.pick_result.lock().unwrap() = Ok(Vec::new());
-        assert_eq!(
-            attach(&r),
-            Ok(obj(&[("ok", b(false)), ("reason", s("cancelled"))]))
-        );
+        assert_eq!(attach(&r), fail_reason("cancelled"));
         for failure in [
             SignInFailure::Timeout,
             SignInFailure::Denied,
@@ -2077,24 +2011,12 @@ mod tests {
             SignInFailure::Network,
         ] {
             *r.client.pick_result.lock().unwrap() = Err(failure);
-            assert_eq!(
-                attach(&r),
-                Ok(obj(&[("ok", b(false)), ("reason", s("failed"))]))
-            );
+            assert_eq!(attach(&r), fail_reason("failed"));
         }
         *r.client.pick_result.lock().unwrap() = Err(SignInFailure::Cancelled);
-        assert_eq!(
-            attach(&r),
-            Ok(obj(&[("ok", b(false)), ("reason", s("cancelled"))]))
-        );
+        assert_eq!(attach(&r), fail_reason("cancelled"));
 
-        r.client.add(
-            "f1",
-            "Plan.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"plan",
-        );
+        add_doc(&r, "f1", "Plan.docx", b"plan");
         r.client
             .add("f2", "pic.png", "image/png", "2026-01-02T00:00:00Z", b"p");
         *r.client.pick_result.lock().unwrap() = picked(&["f1", "f2", "gone"]);
@@ -2127,13 +2049,7 @@ mod tests {
     fn a_document_copied_from_drive_is_refused_to_a_free_ai_only() {
         let r = rig("guard");
         ready(&r);
-        r.client.add(
-            "f1",
-            "Plan.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"plan",
-        );
+        add_doc(&r, "f1", "Plan.docx", b"plan");
         let _ = call(|cx, re| r.port.drive_open(cx, vec![s("f1")], re));
         let copy = r.shell.opened.lock().unwrap()[0].clone();
         r.shell.documents.lock().unwrap().insert(7, copy);
@@ -2169,13 +2085,7 @@ mod tests {
     fn a_copy_of_a_drive_file_reopens_through_drive() {
         let r = rig("reopen");
         ready(&r);
-        r.client.add(
-            "f1",
-            "Plan.docx",
-            "application/x",
-            "2026-01-02T00:00:00Z",
-            b"v1",
-        );
+        add_doc(&r, "f1", "Plan.docx", b"v1");
         let _ = call(|cx, re| r.port.drive_open(cx, vec![s("f1")], re));
         let copy = r.shell.opened.lock().unwrap()[0].clone();
         r.shell.tabs.lock().unwrap().clear();
@@ -2248,16 +2158,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepared_reopen_refreshes_real_cache_without_routing_a_tab() {
-        let r = rig("prepared-reopen");
+    fn setup_reopen_copy(name: &str) -> (Rig, String) {
+        let r = rig(name);
         ready(&r);
         r.client
             .add("f1", "Plan.docx", "application/x", "2026-01-02", b"before");
         let _ = call(|cx, re| r.port.drive_open(cx, vec![s("f1")], re));
         let original = r.shell.opened.lock().unwrap()[0].clone();
-        r.shell.tabs.lock().unwrap().clear();
         r.shell.opened.lock().unwrap().clear();
+        (r, original)
+    }
+
+    #[test]
+    fn prepared_reopen_refreshes_real_cache_without_routing_a_tab() {
+        let (r, original) = setup_reopen_copy("prepared-reopen");
+        r.shell.tabs.lock().unwrap().clear();
         r.client.change("f1", b"after", "2026-01-09");
         let cancel = CancelToken::default();
         let owner = captured_owner(&cancel);
@@ -2281,13 +2196,7 @@ mod tests {
 
     #[test]
     fn failed_refresh_prepares_original_copy_but_unrecognized_paths_do_not_open() {
-        let r = rig("prepared-reopen-fallback");
-        ready(&r);
-        r.client
-            .add("f1", "Plan.docx", "application/x", "2026-01-02", b"before");
-        let _ = call(|cx, re| r.port.drive_open(cx, vec![s("f1")], re));
-        let original = r.shell.opened.lock().unwrap()[0].clone();
-        r.shell.opened.lock().unwrap().clear();
+        let (r, original) = setup_reopen_copy("prepared-reopen-fallback");
         r.client.files.lock().unwrap().remove("f1");
         let cancel = CancelToken::default();
         let owner = captured_owner(&cancel);
@@ -2307,14 +2216,8 @@ mod tests {
 
     #[test]
     fn lost_owner_cannot_refresh_cache_or_fall_back_to_an_unowned_tab() {
-        let r = rig("prepared-reopen-cancelled");
-        ready(&r);
-        r.client
-            .add("f1", "Plan.docx", "application/x", "2026-01-02", b"before");
-        let _ = call(|cx, re| r.port.drive_open(cx, vec![s("f1")], re));
-        let original = r.shell.opened.lock().unwrap()[0].clone();
+        let (r, original) = setup_reopen_copy("prepared-reopen-cancelled");
         r.shell.tabs.lock().unwrap().clear();
-        r.shell.opened.lock().unwrap().clear();
         r.client.change("f1", b"after", "2026-01-09");
         let downloads = r.client.downloads.load(Ordering::SeqCst);
         let cancel = CancelToken::default();

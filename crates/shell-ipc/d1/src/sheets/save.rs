@@ -36,8 +36,8 @@ use shell_contract::{IpcError, IpcValue, ViewId, WindowId};
 use super::conv::ipc_to_serde;
 use super::core::{Core, Env};
 use super::dialogs::{
-    HostMessages, Win, ask, default_save_dir, dialog_options, dialog_parent, json_filter,
-    message_box, save_dialog,
+    HostMessages, Win, ask_scoped, default_save_dir, dialog_options, dialog_parent, json_filter,
+    message_box, save_dialog_scoped,
 };
 use super::engine::OdsConversion;
 use super::open::{cleanup_session, import_dir, read_file, reserve_snapshot_path};
@@ -48,255 +48,35 @@ use super::session::{OpenOptions, SessionInfo, Staged, file_identity};
 use crate::staged::StagedOutput;
 use crate::value::{as_str, field, obj, string, thrown};
 
-type GeneratedCompletion = Box<
-    dyn FnOnce(
-        &Result<shell_contract::hosts::GeneratedPathOutcome, String>,
-        Box<dyn FnOnce() + Send>,
-    ),
->;
-
-pub(super) struct PendingGeneratedPublication {
-    task: Option<std::sync::Arc<dyn shell_contract::hosts::GeneratedPathPending>>,
-    prepared: Option<Box<dyn shell_contract::hosts::PreparedGeneratedPath>>,
-    observer: Option<(
-        shell_contract::hosts::GeneratedPathObserver,
-        shell_contract::hosts::GeneratedPathWake,
-    )>,
-    mailbox:
-        std::sync::Arc<std::sync::Mutex<Option<shell_contract::hosts::GeneratedTerminalDelivery>>>,
-    delivery: Option<shell_contract::hosts::GeneratedTerminalDelivery>,
-    complete: Option<GeneratedCompletion>,
-    settled: bool,
-    last_error: Option<String>,
-    settling: bool,
-}
-
 pub(super) fn reserve_generated_publication(
     core: &Core,
-    complete: GeneratedCompletion,
+    complete: crate::generated_pub::GeneratedComplete,
 ) -> (String, shell_contract::hosts::GeneratedPathWake) {
     let id = core.env.uuid();
-    let mailbox = std::sync::Arc::new(std::sync::Mutex::new(None));
-    core.state.borrow_mut().generated_publications.insert(
-        id.clone(),
-        PendingGeneratedPublication {
-            task: None,
-            prepared: None,
-            observer: None,
-            mailbox,
-            delivery: None,
-            complete: Some(complete),
-            settled: false,
-            settling: false,
-            last_error: None,
-        },
-    );
-    let env = core.env.clone();
-    let wake_id = id.clone();
-    let wake: shell_contract::hosts::GeneratedPathWake = std::sync::Arc::new(move || {
-        let id = wake_id.clone();
-        env.post(move |core| wake_generated_publication(core, &id));
-    });
+    let wake_env = core.env.clone();
+    let finish_env = core.env.clone();
+    let pubs = core.state.borrow().generated_publications.clone();
+    let wake = pubs
+        .reserve(
+            id.clone(),
+            move |id| {
+                wake_env
+                    .post(move |core| core.state.borrow().generated_publications.clone().wake(&id))
+            },
+            move |id| {
+                finish_env.post(move |core| {
+                    core.state
+                        .borrow()
+                        .generated_publications
+                        .clone()
+                        .finish(&id)
+                })
+            },
+            complete,
+        )
+        .ok()
+        .expect("fresh generated publication reservation");
     (id, wake)
-}
-
-pub(super) fn install_generated_publication(
-    core: &Core,
-    id: &str,
-    prepared: Box<dyn shell_contract::hosts::PreparedGeneratedPath>,
-    wake: shell_contract::hosts::GeneratedPathWake,
-) -> Result<(), String> {
-    let task = prepared.task();
-    let mailbox = {
-        let mut state = core.state.borrow_mut();
-        let pending = state
-            .generated_publications
-            .get_mut(id)
-            .ok_or("The generated publication reservation is unavailable")?;
-        if pending.task.is_some() {
-            return Err("The generated publication was already installed".into());
-        }
-        pending.task = Some(task.clone());
-        pending.prepared = Some(prepared);
-        pending.mailbox.clone()
-    };
-    let notify = wake.clone();
-    let observer: shell_contract::hosts::GeneratedPathObserver = Box::new(move |delivery| {
-        *mailbox.lock().unwrap_or_else(|error| error.into_inner()) = Some(delivery);
-        notify();
-    });
-    if let Err(failure) = task.observe(observer, wake) {
-        let error = failure.error;
-        if let Some(pending) = core.state.borrow_mut().generated_publications.get_mut(id) {
-            pending.observer = Some((failure.observer, failure.wake));
-        }
-        return Err(error);
-    }
-    start_generated_publication(core, id)
-}
-
-fn start_generated_publication(core: &Core, id: &str) -> Result<(), String> {
-    let prepared = core
-        .state
-        .borrow_mut()
-        .generated_publications
-        .get_mut(id)
-        .and_then(|pending| pending.prepared.take())
-        .ok_or("The generated operation is unavailable")?;
-    match prepared.start() {
-        Ok(()) => Ok(()),
-        Err(failure) => {
-            if let Some(pending) = core.state.borrow_mut().generated_publications.get_mut(id) {
-                pending.prepared = Some(failure.prepared);
-            }
-            Err(failure.error)
-        }
-    }
-}
-
-pub(super) fn wake_generated_publication(core: &Core, id: &str) {
-    let (mut delivery, complete, settled, task) = {
-        let mut state = core.state.borrow_mut();
-        let Some(pending) = state.generated_publications.get_mut(id) else {
-            return;
-        };
-        if pending.settling {
-            return;
-        }
-        let delivery = pending.delivery.take().or_else(|| {
-            pending
-                .mailbox
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-        });
-        pending.settling = true;
-        (
-            delivery,
-            pending.complete.take(),
-            pending.settled,
-            pending.task.clone(),
-        )
-    };
-    if delivery.is_none()
-        && let Some(task) = &task
-    {
-        match task.take_redelivery() {
-            Ok(restored) => delivery = restored,
-            Err(error) => {
-                if let Some(pending) = core.state.borrow_mut().generated_publications.get_mut(id) {
-                    pending.last_error = Some(error);
-                }
-            }
-        }
-    }
-    if let Some(mut delivery) = delivery {
-        if matches!(
-            delivery.result(),
-            Ok(shell_contract::hosts::GeneratedPathOutcome::CleanupPending(
-                _
-            ))
-        ) {
-            if let Some(pending) = core.state.borrow_mut().generated_publications.get_mut(id) {
-                pending.last_error = Some("A generated terminal delivery cannot be pending".into());
-                pending.delivery = Some(delivery);
-                pending.complete = complete;
-                pending.settling = false;
-            }
-            return;
-        }
-        if settled {
-            let acknowledged = delivery.acknowledge();
-            let mut state = core.state.borrow_mut();
-            match acknowledged {
-                Ok(()) => {
-                    state.generated_publications.remove(id);
-                }
-                Err(error) => {
-                    if let Some(pending) = state.generated_publications.get_mut(id) {
-                        pending.last_error = Some(error);
-                        pending.delivery = Some(delivery);
-                        pending.settling = false;
-                    }
-                }
-            }
-            return;
-        }
-        if let Some(complete) = complete {
-            let env = core.env.clone();
-            let callback_id = id.to_owned();
-            complete(
-                delivery.result(),
-                Box::new(move || {
-                    env.post(move |core| finish_generated_publication(core, &callback_id))
-                }),
-            );
-        }
-        let repeat = {
-            let mut state = core.state.borrow_mut();
-            let Some(pending) = state.generated_publications.get_mut(id) else {
-                return;
-            };
-            pending.delivery = Some(delivery);
-            pending.settling = false;
-            pending.settled
-        };
-        if repeat {
-            wake_generated_publication(core, id);
-        }
-    } else if let Some(pending) = core.state.borrow_mut().generated_publications.get_mut(id) {
-        pending.complete = complete;
-        pending.settling = false;
-    }
-}
-
-fn finish_generated_publication(core: &Core, id: &str) {
-    let wake = {
-        let mut state = core.state.borrow_mut();
-        let Some(pending) = state.generated_publications.get_mut(id) else {
-            return;
-        };
-        pending.settled = true;
-        !pending.settling
-    };
-    if wake {
-        wake_generated_publication(core, id);
-    }
-}
-
-pub(super) fn retry_generated_publication(core: &Core, id: &str) -> Result<(), String> {
-    let (task, observer, start) = {
-        let mut state = core.state.borrow_mut();
-        let pending = state
-            .generated_publications
-            .get_mut(id)
-            .ok_or("The generated publication is no longer pending")?;
-        (
-            pending.task.clone(),
-            pending.observer.take(),
-            pending.prepared.is_some(),
-        )
-    };
-    if let Some((observer, wake)) = observer {
-        let task = task
-            .as_ref()
-            .ok_or("The generated cleanup task is unavailable")?;
-        if let Err(failure) = task.observe(observer, wake) {
-            let error = failure.error;
-            if let Some(pending) = core.state.borrow_mut().generated_publications.get_mut(id) {
-                pending.observer = Some((failure.observer, failure.wake));
-            }
-            return Err(error);
-        }
-    }
-    if start {
-        start_generated_publication(core, id)?;
-    }
-    wake_generated_publication(core, id);
-    if let Some(task) = task {
-        task.wake_observer()?;
-    }
-    Ok(())
 }
 
 fn save_effect<T>(
@@ -306,6 +86,29 @@ fn save_effect<T>(
     match owned {
         Some(owned) => owned.effect(effect),
         None => effect(),
+    }
+}
+
+fn owned_fs_gate<'a>(
+    owned: &'a crate::owned_save::OwnedSave,
+) -> impl FnMut(&mut dyn FnMut()) -> Result<(), main_core::node_fs::NodeError> + 'a {
+    move |effect| {
+        owned
+            .effect(|| {
+                effect();
+                Ok(())
+            })
+            .map_err(|error| main_core::node_fs::NodeError {
+                code: None,
+                message: error.message,
+            })
+    }
+}
+
+fn str_field(value: &IpcValue, key: &str) -> Option<String> {
+    match field(value, key) {
+        IpcValue::String(text) => Some(text.clone()),
+        _ => None,
     }
 }
 
@@ -320,17 +123,7 @@ fn write_bytes(
     main_core::packages::electron_utils::atomic_write::atomic_write_file_authorized(
         path,
         bytes,
-        &mut |effect| {
-            owned
-                .effect(|| {
-                    effect();
-                    Ok(())
-                })
-                .map_err(|error| main_core::node_fs::NodeError {
-                    code: None,
-                    message: error.message,
-                })
-        },
+        &mut owned_fs_gate(owned),
     )
     .map_err(node_err)
 }
@@ -510,21 +303,22 @@ fn open_generated_file_owned(
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let id = env
         .core(move |core| {
-            let complete: GeneratedCompletion = Box::new(move |result, acknowledge| {
-                let summary = match result {
-                    Ok(GeneratedPathOutcome::NotOpened) => Ok(None),
-                    Ok(GeneratedPathOutcome::Opened(receipt)) => Ok(Some(receipt.clone())),
-                    Ok(GeneratedPathOutcome::CleanupPending(_)) => {
-                        Err("The generated cleanup did not reach a terminal result".to_owned())
+            let complete: crate::generated_pub::GeneratedComplete =
+                Box::new(move |result, acknowledge| {
+                    let summary = match result {
+                        Ok(GeneratedPathOutcome::NotOpened) => Ok(None),
+                        Ok(GeneratedPathOutcome::Opened(receipt)) => Ok(Some(receipt.clone())),
+                        Ok(GeneratedPathOutcome::CleanupPending(_)) => {
+                            Err("The generated cleanup did not reach a terminal result".to_owned())
+                        }
+                        Err(error) => Err(error.clone()),
+                    };
+                    if let Err(std::sync::mpsc::SendError((_, acknowledge))) =
+                        tx.send((summary, acknowledge))
+                    {
+                        acknowledge();
                     }
-                    Err(error) => Err(error.clone()),
-                };
-                if let Err(std::sync::mpsc::SendError((_, acknowledge))) =
-                    tx.send((summary, acknowledge))
-                {
-                    acknowledge();
-                }
-            });
+                });
             let (id, wake) = reserve_generated_publication(core, complete);
             let prepared = if pdf {
                 shell.export_pdf_written_owned(
@@ -551,12 +345,12 @@ fn open_generated_file_owned(
                     wake.clone(),
                 )
             };
-            let installed = prepared
-                .and_then(|prepared| install_generated_publication(core, &id, prepared, wake));
+            let pubs = core.state.borrow().generated_publications.clone();
+            let installed = prepared.and_then(|prepared| pubs.install(&id, prepared, wake));
             match installed {
                 Ok(()) => Ok(id),
                 Err(error) => {
-                    core.state.borrow_mut().generated_publications.remove(&id);
+                    pubs.remove(&id);
                     Err(error)
                 }
             }
@@ -570,17 +364,18 @@ fn open_generated_file_owned(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !retried => {
                 retried = true;
                 let retry_id = id.clone();
-                env.core(move |core| retry_generated_publication(core, &retry_id))
-                    .map_err(thrown)?;
-            }
-            Err(_) => {
-                let reason = env.core(move |core| {
+                env.core(move |core| {
                     core.state
                         .borrow()
                         .generated_publications
-                        .get(&id)
-                        .and_then(|pending| pending.last_error.clone())
-                });
+                        .clone()
+                        .retry(&retry_id)
+                })
+                .map_err(thrown)?;
+            }
+            Err(_) => {
+                let reason = env
+                    .core(move |core| core.state.borrow().generated_publications.last_error(&id));
                 return Err(thrown(reason.unwrap_or_else(|| {
                     "The generated document did not finish opening".to_owned()
                 })));
@@ -636,7 +431,7 @@ fn publish_generated(
     mode: PublicationMode,
     metadata: Option<(ViewId, u64)>,
 ) -> Result<crate::owned_save::PublishedOutput, IpcError> {
-    let staged = StagedOutput::prepare(Path::new(path), bytes, mode)?;
+    let staged = StagedOutput::prepare_ipc(Path::new(path), bytes, mode)?;
     let scope = scope.clone();
     env.core(move |core| {
         let mut validate = || match metadata {
@@ -963,17 +758,7 @@ fn place_staged_save_owned(
     let result = main_core::packages::electron_utils::atomic_write::atomic_move_file_authorized(
         &beside,
         target,
-        &mut |effect| {
-            owned
-                .effect(|| {
-                    effect();
-                    Ok(())
-                })
-                .map_err(|error| main_core::node_fs::NodeError {
-                    code: None,
-                    message: error.message,
-                })
-        },
+        &mut owned_fs_gate(owned),
     )
     .map_err(node_err);
     if result.is_err() {
@@ -1000,11 +785,7 @@ fn show_save_unreadable_dialog(
         0,
         Some(1),
     );
-    let response = match owned {
-        Some(scope) => super::dialogs::ask_owned(env, parent, &options, scope)?,
-        None => ask(env, parent, &options),
-    };
-    if response != 0 {
+    if ask_scoped(env, parent, &options, owned)? != 0 {
         return Ok(());
     }
     let text = format!(
@@ -1056,6 +837,82 @@ fn sha_of(path: &str) -> Option<String> {
 
 fn disk_changed(env: &Env) -> IpcError {
     thrown(env.tm.t("errDiskChanged"))
+}
+
+/// Returns `Ok(true)` if the user canceled or auto-save deferred, `Ok(false)` to proceed.
+fn check_in_place_conflict(
+    env: &Env,
+    view: ViewId,
+    session: &SessionInfo,
+    path: &str,
+    expected_sha: Option<&str>,
+    quiet: bool,
+    owned: Option<&crate::owned_save::OwnedSave>,
+) -> Result<bool, IpcError> {
+    let verdict = guard_split_save(
+        env,
+        view,
+        path,
+        recorded_state_for(session, path).as_ref(),
+        quiet,
+        owned,
+    )?;
+    if verdict == SplitVerdict::Cancel {
+        return Ok(true);
+    }
+    if verdict != SplitVerdict::Overwrite
+        && let Some(current) = sha_of(path)
+        && Some(current.as_str()) != expected_sha
+    {
+        return Err(disk_changed(env));
+    }
+    Ok(false)
+}
+
+fn cleanup_replaced_session(
+    env: &Env,
+    session_id: &str,
+    session: &SessionInfo,
+    csv_in_place: bool,
+    quiet_unsaved_new: bool,
+    has_plain_save: bool,
+) {
+    cleanup_session(
+        env,
+        session_id,
+        session,
+        if csv_in_place || quiet_unsaved_new || has_plain_save {
+            None
+        } else {
+            session.import_temp_dir.as_deref()
+        },
+    );
+    if has_plain_save {
+        let _ = fs::remove_file(&session.path);
+    }
+}
+
+fn take_authorized_export_target(
+    env: &Env,
+    view: ViewId,
+    key: &str,
+    owned: Option<&crate::owned_save::OwnedSave>,
+) -> Result<(), IpcError> {
+    let key = key.to_owned();
+    let scope = owned.cloned();
+    let taken = env.core(move |core| {
+        save_effect(scope.as_ref(), || {
+            Ok(core
+                .state
+                .borrow_mut()
+                .save_as_export_targets
+                .take(f64::from(view.0), &key))
+        })
+    })?;
+    if !taken {
+        return Err(thrown("export target was not authorized"));
+    }
+    Ok(())
 }
 
 /// `saveWorkbook`
@@ -1188,12 +1045,8 @@ pub fn save_workbook_with_owner(
             entries.push(("title", JsonValue::String(env.tm.t("csvSaveAsNotice"))));
             entries.push(("message", JsonValue::String(env.tm.t("csvSaveAsNotice"))));
         }
-        let selection = match &owned {
-            Some(scope) => {
-                super::dialogs::save_dialog_owned(env, parent, &dialog_options(&entries), scope)?
-            }
-            None => save_dialog(env, parent, &dialog_options(&entries)),
-        };
+        let selection =
+            save_dialog_scoped(env, parent, &dialog_options(&entries), owned.as_ref(), true)?;
         dialog_destination = selection
             .destination
             .map(|destination| {
@@ -1221,46 +1074,30 @@ pub fn save_workbook_with_owner(
                     0,
                     None,
                 );
-                if let Some(scope) = &owned {
-                    super::dialogs::ask_owned(env, dialog_parent(env, view), &options, scope)?;
-                } else {
-                    ask(env, dialog_parent(env, view), &options);
-                }
+                ask_scoped(env, dialog_parent(env, view), &options, owned.as_ref())?;
                 return Ok(obj([("canceled", IpcValue::Bool(true))]));
             }
-            // A CSV pick can't ride the xlsx pipeline: hand the path back
-            SaveAsKind::Csv => {
-                let key = pick.path.clone();
-                let scope = owned.clone();
-                let native = dialog_destination.take();
-                env.core(move |core| {
-                    save_effect(scope.as_ref(), || {
-                        remember_native_export(core, view, &key, native)
-                    })
-                })?;
-                return Ok(obj([
-                    ("canceled", IpcValue::Bool(true)),
-                    ("csvSaveAsPath", string(pick.path)),
-                ]));
-            }
-            SaveAsKind::Ods | SaveAsKind::Pdf => {
+            SaveAsKind::Csv | SaveAsKind::Ods | SaveAsKind::Pdf => {
+                let authorize = pick.kind != SaveAsKind::Csv;
                 let key = pick.path.clone();
                 let scope = owned.clone();
                 let native = dialog_destination.take();
                 env.core(move |core| {
                     save_effect(scope.as_ref(), || {
                         remember_native_export(core, view, &key, native)?;
-                        core.state
-                            .borrow_mut()
-                            .save_as_export_targets
-                            .authorize(f64::from(view.0), &key);
+                        if authorize {
+                            core.state
+                                .borrow_mut()
+                                .save_as_export_targets
+                                .authorize(f64::from(view.0), &key);
+                        }
                         Ok(())
                     })
                 })?;
-                let name = if pick.kind == SaveAsKind::Ods {
-                    "odsSaveAsPath"
-                } else {
-                    "pdfSaveAsPath"
+                let name = match pick.kind {
+                    SaveAsKind::Csv => "csvSaveAsPath",
+                    SaveAsKind::Ods => "odsSaveAsPath",
+                    _ => "pdfSaveAsPath",
                 };
                 return Ok(obj([
                     ("canceled", IpcValue::Bool(true)),
@@ -1271,63 +1108,44 @@ pub fn save_workbook_with_owner(
         }
     } else if let Some(restore) = session.restore_target.clone() {
         // Restored crash-recovery copy: Save writes straight back to the original
-        let verdict = guard_split_save(
+        if check_in_place_conflict(
             env,
             view,
+            &session,
             &restore,
-            recorded_state_for(&session, &restore).as_ref(),
+            session.restore_target_sha.as_deref(),
             quiet,
             owned.as_ref(),
-        )?;
-        if verdict == SplitVerdict::Cancel {
+        )? {
             return Ok(obj([("canceled", IpcValue::Bool(true))]));
-        }
-        if verdict != SplitVerdict::Overwrite
-            && let Some(current) = sha_of(&restore)
-            && Some(&current) != session.restore_target_sha.as_ref()
-        {
-            return Err(disk_changed(env));
         }
         target_path = restore;
-    } else {
+    } else if check_in_place_conflict(
+        env,
+        view,
+        &session,
+        &session.path,
+        Some(session.sha256.as_str()),
+        quiet,
+        owned.as_ref(),
+    )? {
         // Plain in-place save: refuse to silently overwrite a file some other program changed
-        let verdict = guard_split_save(
-            env,
-            view,
-            &session.path,
-            recorded_state_for(&session, &session.path).as_ref(),
-            quiet,
-            owned.as_ref(),
-        )?;
-        if verdict == SplitVerdict::Cancel {
-            return Ok(obj([("canceled", IpcValue::Bool(true))]));
-        }
-        if verdict != SplitVerdict::Overwrite
-            && let Some(current) = sha_of(&session.path)
-            && current != session.sha256
-        {
-            return Err(disk_changed(env));
-        }
+        return Ok(obj([("canceled", IpcValue::Bool(true))]));
     }
     // The CSV write-back gets the same external-change guard
-    if csv_in_place && let Some(csv_source) = session.csv_source_path.clone() {
-        let verdict = guard_split_save(
+    if csv_in_place
+        && let Some(csv_source) = session.csv_source_path.clone()
+        && check_in_place_conflict(
             env,
             view,
+            &session,
             &csv_source,
-            recorded_state_for(&session, &csv_source).as_ref(),
+            session.csv_source_sha.as_deref(),
             quiet,
             owned.as_ref(),
-        )?;
-        if verdict == SplitVerdict::Cancel {
-            return Ok(obj([("canceled", IpcValue::Bool(true))]));
-        }
-        if verdict != SplitVerdict::Overwrite
-            && let Some(csv_sha) = sha_of(&csv_source)
-            && Some(&csv_sha) != session.csv_source_sha.as_ref()
-        {
-            return Err(disk_changed(env));
-        }
+        )?
+    {
+        return Ok(obj([("canceled", IpcValue::Bool(true))]));
     }
     let native_binding = match owned.as_ref().map(|scope| &scope.authority) {
         Some(crate::owned_save::SaveAuthority::Native(binding)) => Some(binding.clone()),
@@ -1335,7 +1153,7 @@ pub fn save_workbook_with_owner(
     };
     // a CSV session's plain Save publishes the CSV it was imported from; the
     // XLSX work file stays internal
-    let native_target = if csv_in_place {
+    let published_target = if csv_in_place {
         session
             .csv_source_path
             .clone()
@@ -1349,7 +1167,7 @@ pub fn save_workbook_with_owner(
             view,
             scope,
             &binding,
-            &native_target,
+            &published_target,
             dialog_destination,
         )?;
     }
@@ -1467,19 +1285,14 @@ pub fn save_workbook_with_owner(
                 tab.remove_session(&id);
             }
         });
-        cleanup_session(
+        cleanup_replaced_session(
             env,
             &session_id,
             &session,
-            if csv_in_place || quiet_unsaved_new || plain_save_path.is_some() {
-                None
-            } else {
-                session.import_temp_dir.as_deref()
-            },
+            csv_in_place,
+            quiet_unsaved_new,
+            plain_save_path.is_some(),
         );
-        if plain_save_path.is_some() {
-            let _ = fs::remove_file(&session.path);
-        }
     }
     let staged = Staged {
         snapshot_path: staged_path,
@@ -1540,30 +1353,18 @@ pub fn save_workbook_with_owner(
     let mut file = opened.value;
     private_directory.transferred = true;
     if owned.is_some() {
-        cleanup_session(
+        cleanup_replaced_session(
             env,
             &session_id,
             &session,
-            if csv_in_place || quiet_unsaved_new || plain_save_path.is_some() {
-                None
-            } else {
-                session.import_temp_dir.as_deref()
-            },
+            csv_in_place,
+            quiet_unsaved_new,
+            plain_save_path.is_some(),
         );
-        if plain_save_path.is_some() {
-            let _ = fs::remove_file(&session.path);
-        }
     }
     // the swap retargets the tab: a Save As renames the file the picker matches links against
     if owned.is_none() {
-        let current = if csv_in_place {
-            session
-                .csv_source_path
-                .clone()
-                .unwrap_or_else(|| target_path.clone())
-        } else {
-            target_path.clone()
-        };
+        let current = published_target.clone();
         env.core(move |core| {
             if let Some(tab) = core.state.borrow_mut().tab_mut(view) {
                 tab.set_current_path(Some(current));
@@ -1595,14 +1396,7 @@ pub fn save_workbook_with_owner(
         return Ok(answer(file));
     }
     // Notify the shell so it can update the tab title and record the saved path
-    let published_path = if csv_in_place {
-        session
-            .csv_source_path
-            .clone()
-            .unwrap_or_else(|| target_path.clone())
-    } else {
-        target_path.clone()
-    };
+    let published_path = published_target;
     let expected_path = published_path.clone();
     let published_path = if let Some(scope) = &owned {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1801,10 +1595,7 @@ fn confirm_ods_loss(
         1,
         Some(1),
     );
-    Ok(match owned {
-        Some(scope) => super::dialogs::ask_owned(env, parent, &options, scope)?,
-        None => ask(env, parent, &options),
-    } == 0)
+    Ok(ask_scoped(env, parent, &options, owned)? == 0)
 }
 
 #[derive(PartialEq)]
@@ -1834,16 +1625,11 @@ fn ask_withheld_export(
         0,
         Some(2),
     );
-    Ok(
-        match match owned {
-            Some(scope) => super::dialogs::ask_owned(env, parent, &options, scope)?,
-            None => ask(env, parent, &options),
-        } {
-            0 => Withheld::Xlsx,
-            1 => Withheld::Export,
-            _ => Withheld::Cancel,
-        },
-    )
+    Ok(match ask_scoped(env, parent, &options, owned)? {
+        0 => Withheld::Xlsx,
+        1 => Withheld::Export,
+        _ => Withheld::Cancel,
+    })
 }
 
 fn show_ods_message(
@@ -1861,14 +1647,7 @@ fn show_ods_message(
         0,
         None,
     );
-    match owned {
-        Some(scope) => {
-            super::dialogs::ask_owned(env, parent, &options, scope)?;
-        }
-        None => {
-            ask(env, parent, &options);
-        }
-    }
+    ask_scoped(env, parent, &options, owned)?;
     Ok(())
 }
 
@@ -2073,26 +1852,13 @@ pub fn export_ods(
     // Save As > ODS: only the path this tab's Save As dialog just returned skips the export's own dialog
     let mut target_path: Option<String> = None;
     if let IpcValue::String(requested) = field(&input, "targetPath") {
-        let (key, requested) = (requested.clone(), requested.clone());
-        let scope = owned.clone();
-        let taken = env.core(move |core| {
-            save_effect(scope.as_ref(), || {
-                Ok(core
-                    .state
-                    .borrow_mut()
-                    .save_as_export_targets
-                    .take(f64::from(view.0), &key))
-            })
-        })?;
-        if !taken {
-            return Err(thrown("export target was not authorized"));
-        }
-        target_path = Some(ods_target_path(&requested));
+        take_authorized_export_target(env, view, requested, owned.as_ref())?;
+        target_path = Some(ods_target_path(requested));
     }
     // The original .ods the session was converted from is read-only for this session
     let target = loop {
         if target_path.is_none() {
-            let selection = super::dialogs::save_dialog_scoped(
+            let selection = save_dialog_scoped(
                 env,
                 parent,
                 &dialog_options(&[
@@ -2245,10 +2011,6 @@ pub fn export_csv(
         ]),
         &input,
     )?;
-    let get = |key: &str| match field(&input, key) {
-        IpcValue::String(text) => Some(text.clone()),
-        _ => None,
-    };
     let parent = dialog_parent(env, view);
     if matches!(field(&input, "hasFormulas"), IpcValue::Bool(true)) {
         // Excel's CSV warning flow: offer keeping the formulas via .xlsx first
@@ -2264,11 +2026,7 @@ pub fn export_csv(
             0,
             Some(2),
         );
-        let response = match &owned {
-            Some(scope) => super::dialogs::ask_owned(env, parent, &options, scope)?,
-            None => ask(env, parent, &options),
-        };
-        match response {
+        match ask_scoped(env, parent, &options, owned.as_ref())? {
             0 => {
                 return Ok(obj([
                     ("canceled", IpcValue::Bool(true)),
@@ -2279,20 +2037,20 @@ pub fn export_csv(
             _ => {}
         }
     }
-    let picked = match get("targetPath") {
+    let picked = match str_field(&input, "targetPath") {
         Some(path) => path,
         None => {
             let mut entries = vec![
                 (
                     "defaultPath",
-                    JsonValue::String(get("fileName").unwrap_or_default()),
+                    JsonValue::String(str_field(&input, "fileName").unwrap_or_default()),
                 ),
                 (
                     "filters",
                     JsonValue::Array(vec![json_filter(&env.tm.t("filterCsv"), &["csv"])]),
                 ),
             ];
-            if let Some(name) = get("activeSheetName").filter(|n| !n.is_empty()) {
+            if let Some(name) = str_field(&input, "activeSheetName").filter(|n| !n.is_empty()) {
                 let notice = env.tm.with(
                     "csvActiveSheetOnlyNotice",
                     &[("name", JsonValue::String(name))],
@@ -2300,15 +2058,8 @@ pub fn export_csv(
                 entries.push(("title", JsonValue::String(notice.clone())));
                 entries.push(("message", JsonValue::String(notice)));
             }
-            let selection = match &owned {
-                Some(scope) => super::dialogs::save_dialog_owned(
-                    env,
-                    parent,
-                    &dialog_options(&entries),
-                    scope,
-                )?,
-                None => save_dialog(env, parent, &dialog_options(&entries)),
-            };
+            let selection =
+                save_dialog_scoped(env, parent, &dialog_options(&entries), owned.as_ref(), true)?;
             match selection
                 .path
                 .filter(|p| !p.is_empty() && !selection.canceled)
@@ -2326,7 +2077,7 @@ pub fn export_csv(
     // UTF-8 BOM so Excel decodes the reopened file correctly
     write_bytes(
         &target,
-        &csv_bytes(&get("content").unwrap_or_default()),
+        &csv_bytes(&str_field(&input, "content").unwrap_or_default()),
         owned.as_ref(),
     )?;
     // An export can land on a CSV session's own source file: refresh the digest
@@ -2382,10 +2133,7 @@ pub fn csv_save_confirm(
         0,
         Some(2),
     );
-    let answer = match owned.as_ref() {
-        Some(scope) => super::dialogs::ask_owned(env, dialog_parent(env, view), &options, scope)?,
-        None => ask(env, dialog_parent(env, view), &options),
-    };
+    let answer = ask_scoped(env, dialog_parent(env, view), &options, owned.as_ref())?;
     Ok(string(match answer {
         0 => "csv",
         1 => "xlsx",
@@ -2442,25 +2190,9 @@ pub(super) fn export_pdf(
     }
     // Save As > PDF: only the path this tab's Save As dialog just returned skips the export's own dialog
     if let Some(path) = &save_as {
-        let key = path.clone();
-        let scope = owned.clone();
-        let taken = env.core(move |core| {
-            save_effect(scope.as_ref(), || {
-                Ok(core
-                    .state
-                    .borrow_mut()
-                    .save_as_export_targets
-                    .take(f64::from(view.0), &key))
-            })
-        })?;
-        if !taken {
-            return Err(thrown("export target was not authorized"));
-        }
+        take_authorized_export_target(env, view, path, owned.as_ref())?;
     }
-    let out_path = match field(&request, "outPath") {
-        IpcValue::String(path) if !path.is_empty() => Some(path.clone()),
-        _ => None,
-    };
+    let out_path = str_field(&request, "outPath").filter(|p| !p.is_empty());
     let mut destination = None;
     let selected = if headless.is_some() {
         Some(out_path.ok_or_else(|| thrown("The headless PDF output path is missing"))?)
@@ -2469,11 +2201,8 @@ pub(super) fn export_pdf(
     } else if env.shell.is_headless() && out_path.is_some() {
         out_path
     } else {
-        let file_name = match field(&request, "fileName") {
-            IpcValue::String(name) => name.clone(),
-            _ => String::new(),
-        };
-        let selection = super::dialogs::save_dialog_scoped(
+        let file_name = str_field(&request, "fileName").unwrap_or_default();
+        let selection = save_dialog_scoped(
             env,
             env.window_of(view),
             &dialog_options(&[
@@ -3015,11 +2744,7 @@ pub fn save_edits_begin(core: &Core, view: ViewId, input: &IpcValue) -> Result<I
         ]),
         input,
     )?;
-    let get = |key: &str| match field(input, key) {
-        IpcValue::String(text) => text.clone(),
-        _ => String::new(),
-    };
-    let session_id = get("sessionId");
+    let session_id = str_field(input, "sessionId").unwrap_or_default();
     if core.session_of(view, &session_id).is_none() {
         return Err(unknown_session());
     }
@@ -3033,7 +2758,7 @@ pub fn save_edits_begin(core: &Core, view: ViewId, input: &IpcValue) -> Result<I
         .begin(
             &SaveEditsBegin {
                 session_id,
-                transfer_id: get("transferId"),
+                transfer_id: str_field(input, "transferId").unwrap_or_default(),
                 total,
             },
             core.env.shell.now_ms(),
@@ -3054,14 +2779,12 @@ pub fn save_edits_chunk(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcV
         ]),
         &input,
     )?;
-    let get = |key: &str| match field(&input, key) {
-        IpcValue::String(text) => text.clone(),
-        _ => String::new(),
-    };
-    let edits = env.engine.parse_edits_chunk(&get("editsJson"))?;
+    let edits = env
+        .engine
+        .parse_edits_chunk(&str_field(&input, "editsJson").unwrap_or_default())?;
     let chunk = SaveEditsChunk {
-        session_id: get("sessionId"),
-        transfer_id: get("transferId"),
+        session_id: str_field(&input, "sessionId").unwrap_or_default(),
+        transfer_id: str_field(&input, "transferId").unwrap_or_default(),
         seq: match field(&input, "seq") {
             IpcValue::Number(n) => *n,
             _ => 0.0,
@@ -3088,14 +2811,12 @@ pub fn save_edits_abort(core: &Core, view: ViewId, input: &IpcValue) -> Result<I
         ]),
         input,
     )?;
-    let get = |key: &str| match field(input, key) {
-        IpcValue::String(text) => text.clone(),
-        _ => String::new(),
-    };
     let mut state = core.state.borrow_mut();
     let tab = state.tab_mut(view).expect("registered");
-    tab.save_transfers
-        .discard(&get("transferId"), &get("sessionId"));
+    tab.save_transfers.discard(
+        &str_field(input, "transferId").unwrap_or_default(),
+        &str_field(input, "sessionId").unwrap_or_default(),
+    );
     Ok(IpcValue::Undefined)
 }
 

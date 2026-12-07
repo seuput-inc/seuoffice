@@ -1,11 +1,17 @@
-use shell_contract::editors::{PreparedSavedDocument, SavedActorRegistration, Then};
-use shell_contract::ipc::{
-    CallContext, NativeBrowserTransition, NativeSavedDocument, NativeSavedTarget, Responder,
-};
-use shell_contract::{IpcError, IpcValue, Surface};
+//! Diagram saved-document load barrier over [`crate::saved_actor`].
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use shell_contract::editors::{PreparedSavedDocument, SavedDocumentLoadOutcome, Then};
+use shell_contract::ipc::{CallContext, NativeSavedDocument, NativeSavedTarget, Responder};
+use shell_contract::runtime::{CancelSubscription, CancelToken, RendererGeneration};
+use shell_contract::{IpcError, IpcValue, Surface, ViewId};
 
 use super::DiagramViews;
-use crate::value::thrown;
+use crate::saved_actor::{self, Phase, SavedActor};
+use crate::value::{Args, string, thrown};
 
 pub(super) struct SavedLoad {
     pub target: NativeSavedTarget,
@@ -13,207 +19,31 @@ pub(super) struct SavedLoad {
     pub response: Option<IpcValue>,
     pub waiting: Option<(CallContext, Responder)>,
     pub pending_path: Option<(CallContext, Responder)>,
-    pub done: Option<Then<shell_contract::editors::SavedDocumentLoadOutcome>>,
+    pub done: Option<Then<SavedDocumentLoadOutcome>>,
     pub token: String,
     pub delivered: bool,
     pub failure: Option<String>,
-    pub controls: Vec<shell_contract::runtime::CancelToken>,
-    pub subscriptions: Vec<shell_contract::runtime::CancelSubscription>,
+    pub controls: Vec<CancelToken>,
+    pub subscriptions: Vec<CancelSubscription>,
 }
 
-struct Prepared {
-    registration: std::rc::Rc<Registration>,
-    staged: Option<super::state::ViewState>,
-}
-
-struct Registration {
+struct DiagramSavedActor {
     views: DiagramViews,
-    target: NativeSavedTarget,
-    identity: std::rc::Rc<()>,
-    phase: std::cell::Cell<Phase>,
+    identity: Rc<()>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Prepared,
-    Committed,
-    Draining,
-    Closed,
-    Superseded,
-    RolledBack,
-}
-
-pub(super) fn prepare(
-    views: DiagramViews,
-    target: NativeSavedTarget,
-) -> Result<Box<dyn PreparedSavedDocument>, IpcError> {
-    if target.surface() != Surface::Diagram {
-        return Err(thrown("The saved target is not a diagram"));
-    }
-    let path = target
-        .path()
-        .path()
-        .to_str()
-        .ok_or_else(|| thrown("The diagram path is not valid Unicode"))?;
-    if path.is_empty() {
-        return Err(thrown("The diagram path is empty"));
-    }
-    views.with_state(|state| {
-        if state.views.contains_key(&target.view()) {
-            return Err(thrown("The reserved diagram view already has an actor"));
-        }
-        state
-            .views
-            .try_reserve(1)
-            .map_err(|error| thrown(error.to_string()))
-    })?;
-    fn add_owner(
-        controls: &mut Vec<shell_contract::runtime::CancelToken>,
-        owner: &shell_contract::ipc::NativeRequestOwner,
-    ) -> Result<(), IpcError> {
-        controls.push(
-            owner
-                .loss_token()
-                .ok_or_else(|| thrown("The saved diagram owner is unavailable"))?,
-        );
-        controls.push(
-            owner
-                .context
-                .renderer()
-                .ok_or_else(|| thrown("The saved diagram renderer is unavailable"))?
-                .loss_token(),
-        );
-        Ok(())
-    }
-    let mut controls = vec![
-        target.cancel().clone(),
-        target.pending().clone(),
-        target.created().loss_token(),
-    ];
-    controls.extend_from_slice(target.additional());
-    for owner in target.participants() {
-        add_owner(&mut controls, owner)?;
-    }
-    controls.extend(target.output().loss_tokens().map_err(thrown)?);
-    let mut subscriptions = Vec::with_capacity(controls.len() + 1);
-    for control in &controls {
-        let target = target.clone();
-        let core = views.0.services.core.clone();
-        let instance = views.0.id;
-        subscriptions.push(control.on_cancel(move || {
-            core.post(Box::new(move || {
-                if let Some(views) = super::lookup(instance) {
-                    fail(
-                        &views,
-                        &target,
-                        "The saved diagram authority was released".into(),
-                    );
-                }
-            }))
-        }));
-    }
-    let slot = SavedLoad {
-        target: target.clone(),
-        document: None,
-        response: None,
-        waiting: None,
-        pending_path: None,
-        done: None,
-        token: jscompat::random_uuid(),
-        delivered: false,
-        failure: None,
-        controls,
-        subscriptions,
-    };
-    let identity = std::rc::Rc::new(());
-    let staged = super::state::ViewState {
-        tracked: true,
-        save_revision: Some(0),
-        saved_load: Some(slot),
-        saved_actor_identity: Some(identity.clone()),
-        ..Default::default()
-    };
-    let registration = std::rc::Rc::new(Registration {
-        views,
-        target,
-        identity,
-        phase: std::cell::Cell::new(Phase::Prepared),
-    });
-    Ok(Box::new(Prepared {
-        registration,
-        staged: Some(staged),
-    }))
-}
-
-impl PreparedSavedDocument for Prepared {
-    fn with_validated(
-        &mut self,
-        transition: &NativeBrowserTransition<'_>,
-        next: &mut dyn FnMut() -> Result<(), IpcError>,
-    ) -> Result<(), IpcError> {
-        let registration = &self.registration;
-        let target = &registration.target;
-        if registration.phase.get() != Phase::Prepared || self.staged.is_none() {
-            return Err(thrown("The saved diagram actor was already committed"));
-        }
-        if !transition.matches(target.reservation())
-            || !(transition.matches_owner(target.browser())
-                || transition.proposes_owner(target.browser()))
-        {
-            return Err(thrown(
-                "The saved diagram browser transition does not match",
-            ));
-        }
-        if self
-            .staged
-            .as_ref()
-            .and_then(|entry| entry.saved_load.as_ref())
-            .is_some_and(|slot| {
-                slot.controls
-                    .iter()
-                    .any(shell_contract::runtime::CancelToken::is_cancelled)
-            })
-        {
-            return Err(thrown("The saved diagram authority was released"));
-        }
-        registration.views.with_state(|state| {
-            if state.views.contains_key(&target.view()) {
-                return Err(thrown("The reserved diagram view already has an actor"));
-            }
-            if state.views.capacity() == state.views.len() {
-                return Err(thrown("The reserved diagram actor capacity was consumed"));
-            }
-            let staged = self
-                .staged
-                .take()
-                .ok_or_else(|| thrown("The saved diagram actor was consumed"))?;
-            if let Err(error) = next() {
-                self.staged = Some(staged);
-                return Err(error);
-            }
-            state.views.insert(target.view(), staged);
-            registration.phase.set(Phase::Committed);
-            Ok(())
-        })
-    }
-
-    fn finish(self: Box<Self>) -> std::rc::Rc<dyn SavedActorRegistration> {
-        self.registration.clone()
-    }
-}
-
-impl Registration {
-    fn drain_closed(&self, then: Then<()>) {
-        self.phase.set(Phase::Draining);
+impl DiagramSavedActor {
+    fn drain_closed(&self, target: &NativeSavedTarget, phase: &Cell<Phase>, then: Then<()>) {
+        phase.set(Phase::Draining);
         let detached = self.views.with_state(|state| {
             let entry = state
                 .views
-                .get_mut(&self.target.view())
+                .get_mut(&target.view())
                 .ok_or_else(|| thrown("The saved diagram actor disappeared"))?;
             if !entry
                 .saved_actor_identity
                 .as_ref()
-                .is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.identity))
+                .is_some_and(|id| Rc::ptr_eq(id, &self.identity))
             {
                 return Err(thrown("The saved diagram actor was replaced"));
             }
@@ -234,20 +64,12 @@ impl Registration {
             match detached {
                 Ok(detached) => detached,
                 Err(error) => {
-                    self.phase.set(Phase::Closed);
+                    phase.set(Phase::Closed);
                     return then(Err(error));
                 }
             };
         if let Some(mut slot) = slot {
-            if let Some((_, reply)) = slot.pending_path.take() {
-                reply.reply(Err(thrown("The diagram view was closed")));
-            }
-            if let Some((_, reply)) = slot.waiting.take() {
-                reply.reply(Err(thrown("The diagram view was closed")));
-            }
-            if let Some(done) = slot.done.take() {
-                done(Err(thrown("The diagram view was closed")));
-            }
+            fail_slot(&mut slot, "The diagram view was closed");
         }
         if let Some(document) = document {
             document.revoke();
@@ -278,121 +100,169 @@ impl Registration {
         if let Some(waiter) = save {
             (waiter.resume)(super::state::WaitEnd::Answer(false));
         }
-        self.phase.set(Phase::Closed);
+        phase.set(Phase::Closed);
         then(Err(thrown("The saved diagram cleanup has not settled")));
     }
 }
 
-impl SavedActorRegistration for Registration {
-    fn retire_closed(&self, proof: shell_contract::ipc::NativeClosureReceipt, then: Then<()>) {
-        if !matches!(self.phase.get(), Phase::Committed | Phase::Closed)
-            || !proof.matches(
-                self.target.reservation(),
-                self.target.view(),
-                self.target.created(),
-            )
+impl SavedActor for DiagramSavedActor {
+    type Staged = super::state::ViewState;
+
+    fn validate_and_commit(
+        &self,
+        staged: &mut Option<Self::Staged>,
+        target: &NativeSavedTarget,
+        next: &mut dyn FnMut() -> Result<(), IpcError>,
+    ) -> Result<(), IpcError> {
+        if staged
+            .as_ref()
+            .and_then(|entry| entry.saved_load.as_ref())
+            .is_some_and(|slot| slot.controls.iter().any(CancelToken::is_cancelled))
         {
-            return then(Err(thrown("The saved diagram close proof does not match")));
+            return Err(thrown("The saved diagram authority was released"));
         }
-        self.drain_closed(then);
+        self.views.with_state(|state| {
+            if state.views.contains_key(&target.view()) {
+                return Err(thrown("The reserved diagram view already has an actor"));
+            }
+            if state.views.capacity() == state.views.len() {
+                return Err(thrown("The reserved diagram actor capacity was consumed"));
+            }
+            let entry = staged
+                .take()
+                .ok_or_else(|| thrown("The saved diagram actor was consumed"))?;
+            if let Err(error) = next() {
+                *staged = Some(entry);
+                return Err(error);
+            }
+            state.views.insert(target.view(), entry);
+            Ok(())
+        })
     }
 
-    fn retire_superseded(
+    fn on_retire_closed(
         &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
+        target: &NativeSavedTarget,
+        _first_close: bool,
+        phase: &Cell<Phase>,
         then: Then<()>,
     ) {
-        if !matches!(self.phase.get(), Phase::Committed | Phase::Superseded)
-            || !proof.matches(self.target.reservation(), self.target.browser())
-        {
-            return then(Err(thrown(
-                "The saved diagram supersession proof does not match",
-            )));
-        }
+        self.drain_closed(target, phase, then);
+    }
+
+    fn on_retire_superseded(
+        &self,
+        target: &NativeSavedTarget,
+        phase: &Cell<Phase>,
+        then: Then<()>,
+    ) {
         let still_current = self.views.with_state(|state| {
             state
                 .views
-                .get(&self.target.view())
+                .get(&target.view())
                 .and_then(|entry| entry.saved_actor_identity.as_ref())
-                .is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.identity))
+                .is_some_and(|id| Rc::ptr_eq(id, &self.identity))
         });
         if still_current {
             return then(Err(thrown("The saved diagram actor was not superseded")));
         }
-        self.phase.set(Phase::Superseded);
+        phase.set(Phase::Superseded);
         then(Ok(()));
     }
 
-    fn rollback(&self, then: Then<()>) {
-        match self.phase.get() {
-            Phase::Prepared | Phase::RolledBack | Phase::Superseded => {
-                self.phase.set(Phase::RolledBack);
-                return then(Ok(()));
-            }
-            Phase::Committed => {
-                return then(Err(thrown(
-                    "The saved diagram actor lacks its exact close proof",
-                )));
-            }
-            Phase::Draining => {
-                return then(Err(thrown("The saved diagram cleanup is already running")));
-            }
-            Phase::Closed => {}
-        }
-        self.drain_closed(then);
+    fn on_rollback_closed(&self, target: &NativeSavedTarget, phase: &Cell<Phase>, then: Then<()>) {
+        self.drain_closed(target, phase, then);
     }
 }
 
-fn effects(views: &DiagramViews) -> Result<shell_contract::hosts::OwnedEffectsHost, String> {
-    views
-        .0
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .cloned()
-        .ok_or_else(|| "The saved diagram effects are unavailable".into())
+fn fail_slot(slot: &mut SavedLoad, message: &str) {
+    if let Some((_, reply)) = slot.pending_path.take() {
+        reply.reply(Err(thrown(message)));
+    }
+    if let Some((_, reply)) = slot.waiting.take() {
+        reply.reply(Err(thrown(message)));
+    }
+    if let Some(done) = slot.done.take() {
+        done(Err(thrown(message)));
+    }
 }
 
-fn with_sender(
-    views: &DiagramViews,
-    document: &NativeSavedDocument,
-    cx: &CallContext,
-    effect: &mut dyn FnMut() -> Result<(), String>,
-) -> Result<(), String> {
-    let actual = shell_contract::ipc::NativeRequestOwner {
-        view: cx.sender.view,
-        context: cx
-            .native
-            .clone()
-            .ok_or("The saved diagram request has no native frame")?,
+pub(super) fn prepare(
+    views: DiagramViews,
+    target: NativeSavedTarget,
+) -> Result<Box<dyn PreparedSavedDocument>, IpcError> {
+    if target.surface() != Surface::Diagram {
+        return Err(thrown("The saved target is not a diagram"));
+    }
+    let path = target
+        .path()
+        .path()
+        .to_str()
+        .ok_or_else(|| thrown("The diagram path is not valid Unicode"))?;
+    if path.is_empty() {
+        return Err(thrown("The diagram path is empty"));
+    }
+    views.with_state(|state| {
+        if state.views.contains_key(&target.view()) {
+            return Err(thrown("The reserved diagram view already has an actor"));
+        }
+        state
+            .views
+            .try_reserve(1)
+            .map_err(|error| thrown(error.to_string()))
+    })?;
+    let controls = saved_actor::target_controls(&target, true)?;
+    let loss_target = target.clone();
+    let instance = views.0.id;
+    let subscriptions = saved_actor::watch_controls(&views.0.services, &controls, move || {
+        if let Some(views) = super::lookup(instance) {
+            fail(
+                &views,
+                &loss_target,
+                "The saved diagram authority was released".into(),
+            );
+        }
+    })?;
+    let identity = Rc::new(());
+    let staged = super::state::ViewState {
+        tracked: true,
+        save_revision: Some(0),
+        saved_load: Some(SavedLoad {
+            target: target.clone(),
+            document: None,
+            response: None,
+            waiting: None,
+            pending_path: None,
+            done: None,
+            token: jscompat::random_uuid(),
+            delivered: false,
+            failure: None,
+            controls,
+            subscriptions,
+        }),
+        saved_actor_identity: Some(identity.clone()),
+        ..Default::default()
     };
-    let target = document.target();
-    effects(views)?.with_native_saved_document_same_origin(
-        document,
-        &actual,
-        &cx.cancel,
-        &[],
-        target.cancel(),
-        target.pending(),
-        &[],
-        &mut |_| effect(),
-    )
+    Ok(saved_actor::prepared(
+        DiagramSavedActor { views, identity },
+        target,
+        staged,
+    ))
 }
 
 pub(super) fn load(
     views: &DiagramViews,
     document: NativeSavedDocument,
-    then: Then<shell_contract::editors::SavedDocumentLoadOutcome>,
+    then: Then<SavedDocumentLoadOutcome>,
 ) {
     let target = document.target().clone();
     let view = target.view();
-    let host = match effects(views) {
+    let host = match saved_actor::effects(&views.0.services) {
         Ok(host) => host,
         Err(error) => return then(Err(thrown(error))),
     };
-    let owner_loss = match document.owner().loss_token() {
-        Some(loss) => loss,
-        None => return then(Err(thrown("The saved diagram frame is unavailable"))),
+    let Some(owner_loss) = document.owner().loss_token() else {
+        return then(Err(thrown("The saved diagram frame is unavailable")));
     };
     let loss_target = target.clone();
     let core = views.0.services.core.clone();
@@ -451,16 +321,18 @@ pub(super) fn load(
         done(Err(thrown("The saved diagram load was not admitted")));
         return;
     }
-    let path = target.path().path().to_owned();
-    let name = match path.file_name().and_then(|name| name.to_str()) {
-        Some(name) => name.to_owned(),
-        None => {
-            return fail(
-                views,
-                &target,
-                "The saved diagram name is not valid Unicode".into(),
-            );
-        }
+    let Some(name) = target
+        .path()
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+    else {
+        return fail(
+            views,
+            &target,
+            "The saved diagram name is not valid Unicode".into(),
+        );
     };
     let engine = views.0.engine.clone();
     let core = views.0.services.core.clone();
@@ -488,49 +360,36 @@ fn finish(
         Ok(parsed) => parsed,
         Err(error) => return fail(views, target, error),
     };
-    let path = match target.path().path().to_str() {
-        Some(path) => path.to_owned(),
-        None => {
-            return fail(
-                views,
-                target,
-                "The saved diagram path is not valid Unicode".into(),
-            );
-        }
+    let Some(path) = target.path().path().to_str().map(str::to_owned) else {
+        return fail(
+            views,
+            target,
+            "The saved diagram path is not valid Unicode".into(),
+        );
     };
-    let token = match views.with_state(|state| {
-        state
-            .views
-            .get(&target.view())
-            .and_then(|entry| entry.saved_load.as_ref())
-            .filter(|slot| slot.target.same_target(target))
-            .map(|slot| slot.token.clone())
-    }) {
-        Some(token) => token,
-        None => return,
+    let Some((token, previous)) = views.with_state(|state| {
+        let entry = state.views.get(&target.view())?;
+        let slot = entry
+            .saved_load
+            .as_ref()
+            .filter(|slot| slot.target.same_target(target))?;
+        Some((slot.token.clone(), entry.document.clone()))
+    }) else {
+        return;
     };
     let mut value = super::recovery_open::file_response(parsed, None);
     if let IpcValue::Object(fields) = &mut value {
-        fields.push(("recoveryToken".into(), crate::value::string(token)));
+        fields.push(("recoveryToken".into(), string(token)));
     }
     let mut response = Some(value);
-    let mut allowed = Some(std::collections::HashSet::from([path.clone()]));
-    let mut open_path = Some(path.clone());
-    let mut save_path = Some(path.clone());
-    let mut clean_path = Some(path);
-    let mut new_document = Some(shell_contract::runtime::RendererGeneration::new());
-    let previous = views.with_state(|state| {
-        state
-            .views
-            .get(&target.view())
-            .and_then(|entry| entry.document.clone())
-    });
+    let mut path_slot = Some(path);
+    let mut new_document = Some(RendererGeneration::new());
     let mut actual = document.owner().clone();
     if let Some(previous) = &previous {
         actual.context = actual.context.with_document_lease(previous.clone());
     }
     let mut queued = None;
-    let host = match effects(views) {
+    let host = match saved_actor::effects(&views.0.services) {
         Ok(host) => host,
         Err(error) => return fail(views, target, error),
     };
@@ -559,6 +418,9 @@ fn finish(
                 let successor = new_document
                     .take()
                     .ok_or("The saved diagram successor was consumed")?;
+                let path = path_slot
+                    .take()
+                    .ok_or("The saved diagram path was consumed")?;
                 match (&entry.document, &previous) {
                     (None, None) => {}
                     (Some(current), Some(previous)) if current.same_generation(previous) => {
@@ -571,17 +433,17 @@ fn finish(
                 entry.document = Some(successor);
                 entry.first_save_running = false;
                 queued = Some(std::mem::take(&mut entry.first_save_queue));
-                entry.open_path = open_path.take();
-                entry.allowed = allowed.take();
+                entry.open_path = Some(path.clone());
+                entry.allowed = Some(HashSet::from([path.clone()]));
                 entry.unopened = None;
-                entry.save_path = save_path.take();
-                entry.clean_path = clean_path.take();
+                entry.save_path = Some(path.clone());
+                entry.clean_path = Some(path);
                 entry.advance_save_revision();
                 Ok(())
             })
         },
     );
-    if queued.is_none() {
+    let Some(queued) = queued else {
         return fail(
             views,
             target,
@@ -589,11 +451,9 @@ fn finish(
                 .err()
                 .unwrap_or_else(|| "The saved diagram publication was not admitted".into()),
         );
-    }
-    if let Some(queued) = queued {
-        for (_, _, reply) in queued {
-            reply.reply(Err(thrown("The diagram document was replaced")));
-        }
+    };
+    for (_, _, reply) in queued {
+        reply.reply(Err(thrown("The diagram document was replaced")));
     }
     flush(views, target.view());
 }
@@ -626,7 +486,7 @@ fn fail(views: &DiagramViews, target: &NativeSavedTarget, error: String) {
     }
 }
 
-fn flush(views: &DiagramViews, view: shell_contract::ViewId) {
+fn flush(views: &DiagramViews, view: ViewId) {
     let document = views.with_state(|state| {
         state
             .views
@@ -655,44 +515,43 @@ fn flush(views: &DiagramViews, view: shell_contract::ViewId) {
         let Some(cx) = cx else {
             continue;
         };
-        let mut path_value = if is_path {
-            target.path().path().to_str().map(crate::value::string)
-        } else {
-            None
-        };
+        let mut path_value = is_path
+            .then(|| target.path().path().to_str().map(string))
+            .flatten();
         let mut delivered = None;
-        let result = with_sender(views, &document, &cx, &mut || {
-            views.with_state(|state| {
-                let slot = state
-                    .views
-                    .get_mut(&view)
-                    .and_then(|entry| entry.saved_load.as_mut())
-                    .filter(|slot| slot.target.same_target(target))
-                    .ok_or("The saved diagram barrier was replaced")?;
-                if is_path {
-                    let value = path_value
-                        .take()
-                        .ok_or("The saved diagram path is not valid Unicode")?;
-                    let (_, reply) = slot
-                        .pending_path
-                        .take()
-                        .ok_or("The saved diagram path request was released")?;
-                    delivered = Some((reply, value));
-                } else {
-                    let (_, reply) = slot
-                        .waiting
-                        .take()
-                        .ok_or("The saved diagram request was released")?;
-                    let response = slot
-                        .response
-                        .take()
-                        .ok_or("The saved diagram response was released")?;
-                    slot.delivered = true;
-                    delivered = Some((reply, response));
-                }
-                Ok(())
-            })
-        });
+        let result =
+            saved_actor::with_same_origin(&views.0.services, &document, &cx, &[], &mut || {
+                views.with_state(|state| {
+                    let slot = state
+                        .views
+                        .get_mut(&view)
+                        .and_then(|entry| entry.saved_load.as_mut())
+                        .filter(|slot| slot.target.same_target(target))
+                        .ok_or("The saved diagram barrier was replaced")?;
+                    if is_path {
+                        let value = path_value
+                            .take()
+                            .ok_or("The saved diagram path is not valid Unicode")?;
+                        let (_, reply) = slot
+                            .pending_path
+                            .take()
+                            .ok_or("The saved diagram path request was released")?;
+                        delivered = Some((reply, value));
+                    } else {
+                        let (_, reply) = slot
+                            .waiting
+                            .take()
+                            .ok_or("The saved diagram request was released")?;
+                        let response = slot
+                            .response
+                            .take()
+                            .ok_or("The saved diagram response was released")?;
+                        slot.delivered = true;
+                        delivered = Some((reply, response));
+                    }
+                    Ok(())
+                })
+            });
         if let Some((reply, response)) = delivered {
             reply.reply(Ok(response));
         } else {
@@ -700,18 +559,17 @@ fn flush(views: &DiagramViews, view: shell_contract::ViewId) {
                 .err()
                 .unwrap_or_else(|| "The saved diagram response was not admitted".into());
             let reply = views.with_state(|state| {
-                state
+                let slot = state
                     .views
-                    .get_mut(&view)
-                    .and_then(|entry| entry.saved_load.as_mut())
-                    .filter(|slot| slot.target.same_target(target))
-                    .and_then(|slot| {
-                        if is_path {
-                            slot.pending_path.take()
-                        } else {
-                            slot.waiting.take()
-                        }
-                    })
+                    .get_mut(&view)?
+                    .saved_load
+                    .as_mut()
+                    .filter(|slot| slot.target.same_target(target))?;
+                if is_path {
+                    slot.pending_path.take()
+                } else {
+                    slot.waiting.take()
+                }
             });
             if let Some((_, reply)) = reply {
                 reply.reply(Err(thrown(error)));
@@ -720,11 +578,12 @@ fn flush(views: &DiagramViews, view: shell_contract::ViewId) {
     }
 }
 
-pub(super) fn consume_pending(
+fn enqueue_request(
     views: &DiagramViews,
     cx: &CallContext,
-    args: crate::value::Args,
     reply: Responder,
+    requested_path: Option<Option<String>>,
+    fallback: impl FnOnce(Responder),
 ) {
     let present = views.with_state(|state| {
         state
@@ -733,7 +592,7 @@ pub(super) fn consume_pending(
             .is_some_and(|entry| entry.saved_load.is_some())
     });
     if !present {
-        return reply.reply(views.consume_pending(cx, args));
+        return fallback(reply);
     }
     let mut reply = Some(reply);
     let result = views.with_state(|state| {
@@ -745,13 +604,29 @@ pub(super) fn consume_pending(
         if let Some(error) = &slot.failure {
             return Err(error.clone());
         }
-        if slot.pending_path.is_some() {
-            return Err("A saved diagram path request is already pending".into());
+        match requested_path {
+            None => {
+                if slot.pending_path.is_some() {
+                    return Err("A saved diagram path request is already pending".into());
+                }
+                slot.pending_path = Some((
+                    cx.clone(),
+                    reply.take().ok_or("The saved diagram reply was consumed")?,
+                ));
+            }
+            Some(requested) => {
+                if requested.as_deref() != slot.target.path().path().to_str() {
+                    return Err("The saved diagram path does not match".into());
+                }
+                if slot.waiting.is_some() || slot.delivered {
+                    return Err("The saved diagram input was already requested".into());
+                }
+                slot.waiting = Some((
+                    cx.clone(),
+                    reply.take().ok_or("The saved diagram reply was consumed")?,
+                ));
+            }
         }
-        slot.pending_path = Some((
-            cx.clone(),
-            reply.take().ok_or("The saved diagram reply was consumed")?,
-        ));
         Ok(())
     });
     if let Err(error) = result {
@@ -763,51 +638,22 @@ pub(super) fn consume_pending(
     flush(views, cx.sender.view);
 }
 
-pub(super) fn open_file(
+pub(super) fn consume_pending(
     views: &DiagramViews,
     cx: &CallContext,
-    args: crate::value::Args,
+    args: Args,
     reply: Responder,
 ) {
-    let present = views.with_state(|state| {
-        state
-            .views
-            .get(&cx.sender.view)
-            .is_some_and(|entry| entry.saved_load.is_some())
+    enqueue_request(views, cx, reply, None, |r| {
+        r.reply(views.consume_pending(cx, args))
     });
-    if !present {
-        return reply.reply(views.open_file(cx, args));
-    }
+}
+
+pub(super) fn open_file(views: &DiagramViews, cx: &CallContext, args: Args, reply: Responder) {
     let requested = args.str(0).map(str::to_owned);
-    let mut reply = Some(reply);
-    let result = views.with_state(|state| {
-        let slot = state
-            .views
-            .get_mut(&cx.sender.view)
-            .and_then(|entry| entry.saved_load.as_mut())
-            .ok_or("The saved diagram barrier was released")?;
-        if let Some(error) = &slot.failure {
-            return Err(error.clone());
-        }
-        if requested.as_deref() != slot.target.path().path().to_str() {
-            return Err("The saved diagram path does not match".into());
-        }
-        if slot.waiting.is_some() || slot.delivered {
-            return Err("The saved diagram input was already requested".into());
-        }
-        slot.waiting = Some((
-            cx.clone(),
-            reply.take().ok_or("The saved diagram reply was consumed")?,
-        ));
-        Ok(())
+    enqueue_request(views, cx, reply, Some(requested), |r| {
+        r.reply(views.open_file(cx, args))
     });
-    if let Err(error) = result {
-        if let Some(reply) = reply {
-            reply.reply(Err(thrown(error)));
-        }
-        return;
-    }
-    flush(views, cx.sender.view);
 }
 
 pub(super) fn acknowledge(
@@ -828,55 +674,36 @@ pub(super) fn acknowledge(
     let Some(document) = document else {
         return Ok(false);
     };
-    let actual = shell_contract::ipc::NativeRequestOwner {
-        view: cx.sender.view,
-        context: cx
-            .native
-            .clone()
-            .ok_or_else(|| thrown("The saved diagram acknowledgement has no native frame"))?,
-    };
     let target = document.target();
-    let host = effects(views).map_err(thrown)?;
     let mut completed = None;
-    let result = host.with_native_saved_document_same_origin(
-        &document,
-        &actual,
-        &cx.cancel,
-        &[],
-        target.cancel(),
-        target.pending(),
-        &[],
-        &mut |_| {
-            views.with_state(|state| {
-                let entry = state
-                    .views
-                    .get_mut(&cx.sender.view)
-                    .ok_or("The diagram view was released")?;
-                let slot = entry
-                    .saved_load
-                    .as_ref()
-                    .filter(|slot| {
-                        slot.target.same_target(target) && slot.token == token && slot.delivered
-                    })
-                    .ok_or("The saved diagram acknowledgement does not match")?;
-                if slot.failure.is_some() {
-                    return Err("The saved diagram load already failed".into());
-                }
-                completed = entry.saved_load.take();
-                Ok(())
-            })
-        },
-    );
-    if completed.is_none() {
+    let result = saved_actor::with_same_origin(&views.0.services, &document, cx, &[], &mut || {
+        views.with_state(|state| {
+            let entry = state
+                .views
+                .get_mut(&cx.sender.view)
+                .ok_or("The diagram view was released")?;
+            let slot = entry
+                .saved_load
+                .as_ref()
+                .filter(|slot| {
+                    slot.target.same_target(target) && slot.token == token && slot.delivered
+                })
+                .ok_or("The saved diagram acknowledgement does not match")?;
+            if slot.failure.is_some() {
+                return Err("The saved diagram load already failed".into());
+            }
+            completed = entry.saved_load.take();
+            Ok(())
+        })
+    });
+    let Some(mut slot) = completed else {
         return Err(thrown(result.err().unwrap_or_else(|| {
             "The saved diagram acknowledgement was not admitted".into()
         })));
-    }
-    if let Some(mut slot) = completed
-        && let Some(done) = slot.done.take()
-    {
+    };
+    if let Some(done) = slot.done.take() {
         done(if ok {
-            Ok(shell_contract::editors::SavedDocumentLoadOutcome::Applied)
+            Ok(SavedDocumentLoadOutcome::Applied)
         } else {
             Err(thrown(error))
         });
@@ -884,7 +711,7 @@ pub(super) fn acknowledge(
     Ok(true)
 }
 
-pub(super) fn cancel(views: &DiagramViews, view: shell_contract::ViewId) {
+pub(super) fn cancel(views: &DiagramViews, view: ViewId) {
     let target = views.with_state(|state| {
         state
             .views

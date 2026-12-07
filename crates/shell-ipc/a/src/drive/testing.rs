@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use jscompat::JsonValue;
 use main_core::packages::i18n::Lang;
 use shell_contract::hosts::Hosts;
-use shell_contract::ipc::{CallContext, EventSink, Responder, Sender, Target};
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
-use shell_contract::{IpcError, IpcValue, Surface, ViewId, WindowId};
+use shell_contract::ipc::{CallContext, Responder};
+use shell_contract::runtime::Services;
+use shell_contract::{IpcError, IpcValue, Surface};
 
 use super::DrivePort;
 use super::client::{
@@ -22,86 +22,29 @@ use super::client::{
 };
 use super::files::{FilesConfig, SyncAnswer, SyncNotice, SyncQuestion, SyncUi};
 use super::host::{DriveShell, ParsedText, StopWatch};
+use crate::testkit::{
+    FakeEvents, FakeOsShell, InlineThread, InlineWorkers, NoViews, SubPaths, call_context, temp_dir,
+};
 
 const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 pub const GOOGLE_DOC: &str = "application/vnd.google-apps.document";
 
-/// Runs every job at once, on the calling thread
-pub struct Inline;
-
-impl Thread for Inline {
-    fn post(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-
-impl Workers for Inline {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-}
-
-impl Views for Inline {
-    fn sender_of(&self, _: ViewId) -> Option<Sender> {
-        None
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        _: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        None
-    }
-    fn on_renderer_replaced(
-        &self,
-        _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-    }
-}
-
-pub struct Dir(pub PathBuf);
-
-impl AppPaths for Dir {
-    fn path(&self, name: PathName) -> PathBuf {
-        match name {
-            PathName::Temp => self.0.join("tmp"),
-            _ => self.0.clone(),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct Events(pub Mutex<Vec<(Target, &'static str, Vec<IpcValue>)>>);
-
-impl EventSink for Events {
-    fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-        self.0.lock().unwrap().push((target, channel, args));
-    }
-}
-
-impl Events {
-    /// the `state` field of each `drive:state-changed` sent so far
-    pub fn states(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, channel, _)| *channel == "drive:state-changed")
-            .map(|(_, _, args)| match &args[0] {
-                IpcValue::Object(entries) => match &entries[0].1 {
-                    IpcValue::String(s) => s.clone(),
-                    other => panic!("{other:?}"),
-                },
+/// the `state` field of each `drive:state-changed` sent so far
+pub fn drive_states(events: &FakeEvents) -> Vec<String> {
+    events
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, channel, _)| *channel == "drive:state-changed")
+        .map(|(_, _, args)| match &args[0] {
+            IpcValue::Object(entries) => match &entries[0].1 {
+                IpcValue::String(s) => s.clone(),
                 other => panic!("{other:?}"),
-            })
-            .collect()
-    }
+            },
+            other => panic!("{other:?}"),
+        })
+        .collect()
 }
 
 /// A cheap stand-in for the content hash Drive gives
@@ -486,37 +429,12 @@ impl SyncUi for FakeUi {
     }
 }
 
-pub struct FakeOs {
-    pub opened: Mutex<Vec<String>>,
-}
-
-impl shell_contract::hosts::OsShell for FakeOs {
-    fn open_external(&self, url: &str) -> Result<(), String> {
-        self.opened.lock().unwrap().push(url.to_owned());
-        Ok(())
-    }
-    fn open_path(&self, _path: &Path) -> String {
-        String::new()
-    }
-    fn show_item_in_folder(&self, _path: &Path) {}
-    fn trash_item(&self, _path: &Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn trash_item_authorized(
-        &self,
-        path: &std::path::Path,
-        admit: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        admit(&mut || self.trash_item(path))
-    }
-}
-
 pub struct Rig {
     pub dir: PathBuf,
-    pub events: Arc<Events>,
+    pub events: Arc<FakeEvents>,
     pub client: Arc<FakeClient>,
     pub shell: Arc<FakeShell>,
-    pub os: Arc<FakeOs>,
+    pub os: Arc<FakeOsShell>,
     pub port: DrivePort,
 }
 
@@ -530,26 +448,21 @@ pub fn config() -> FilesConfig {
 }
 
 pub fn rig(name: &str) -> Rig {
-    let dir = std::env::temp_dir().join(format!("shell-a-drive-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let inline = Arc::new(Inline);
-    let events = Arc::new(Events::default());
+    let dir = temp_dir("shell-a-drive", name);
+    let events = Arc::new(FakeEvents::untracked());
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
-        ui: inline.clone(),
-        core: inline.clone(),
-        workers: inline.clone(),
+        ui: Arc::new(InlineThread::non_current()),
+        core: Arc::new(InlineThread::non_current()),
+        workers: Arc::new(InlineWorkers),
         events: events.clone(),
-        views: inline,
-        paths: Arc::new(Dir(dir.clone())),
+        views: Arc::new(NoViews),
+        paths: Arc::new(SubPaths::tmp(dir.clone())),
         hosts: Arc::new(Hosts::default()),
     });
     let client = FakeClient::new();
     let shell = FakeShell::new();
     let ui = Arc::new(FakeUi::default());
-    let os = Arc::new(FakeOs {
-        opened: Mutex::default(),
-    });
+    let os = Arc::new(FakeOsShell::default());
     let port = DrivePort::new(
         &services,
         client.clone(),
@@ -569,16 +482,7 @@ pub fn rig(name: &str) -> Rig {
 }
 
 pub fn context() -> CallContext {
-    CallContext {
-        sender: Sender {
-            view: ViewId(5),
-            window: WindowId(2),
-            surface: Surface::Shell,
-        },
-        request: None,
-        cancel: CancelToken::default(),
-        native: None,
-    }
+    call_context(5, 2, Surface::Shell)
 }
 
 /// Calls a handler and waits for its answer, including queued settings writes.
@@ -595,23 +499,4 @@ pub fn call(f: impl FnOnce(&CallContext, Responder)) -> Result<IpcValue, IpcErro
         .expect("answered")
 }
 
-pub fn obj(entries: &[(&str, IpcValue)]) -> IpcValue {
-    IpcValue::Object(
-        entries
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect(),
-    )
-}
-
-pub fn s(text: &str) -> IpcValue {
-    IpcValue::String(text.into())
-}
-
-pub fn b(on: bool) -> IpcValue {
-    IpcValue::Bool(on)
-}
-
-pub fn n(value: f64) -> IpcValue {
-    IpcValue::Number(value)
-}
+pub use crate::testkit::{b, n, obj, s};

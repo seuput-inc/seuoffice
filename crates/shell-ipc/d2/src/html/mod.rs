@@ -36,7 +36,7 @@ use shell_contract::{Batch, DocumentEditors, IpcValue, Provided, ViewId, WindowI
 
 use crate::kit::{self, Entry, IntoIpc, Timer, ViewMap, obj};
 pub use odt_export::{OdtConversion, ReportItem};
-use text_doc::{DocChannels, DocHooks, TextDocs, text_document_editors};
+use text_doc::{DocChannels, TextDocs, text_document_editors};
 
 /// `parseFileToText(path)`'s answer, the fields the handlers read
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -530,73 +530,16 @@ pub(crate) fn entries(
     let os = services.hosts.need::<OsShellHost>(Batch::D2)?;
     let contents = services.hosts.need::<ContentsHost>(Batch::D2)?;
     let state: Rc<RefCell<HtmlState>> = Rc::default();
-    let (s1, s2, s4, s5, s6) = (
-        shell.clone(),
-        shell.clone(),
-        shell.clone(),
-        Rc::clone(&state),
-        shell.clone(),
-    );
-    let assets = shell.clone();
-    let owned_assets = shell.clone();
-    let native_assets = shell.clone();
-    let saved_assets = shell.clone();
-    let recovery_assets = shell.clone();
-    let rename_recovery_assets = shell.clone();
-    let cleanup_shell = shell.clone();
+    let present_state = Rc::clone(&state);
     let docs = TextDocs::new(
         services,
         CHANNELS,
-        DocHooks {
-            lang: Box::new(move || s1.ui_lang()),
-            is_headless: Box::new(move || s2.is_headless()),
-            now_ms: Box::new(move || s6.now_ms()),
-            open_elsewhere: Box::new(move |p| s4.is_path_open_elsewhere(p)),
-            discard_pending_assets: |path| discard_pending_owned_assets(path).errors,
-            rename_assets: |old, new| rename_owned_asset_document(old, new).map_err(|e| e.message),
-            asset_paths: Box::new(move |view, tracked, open, save| {
-                assets.asset_paths_changed(view, tracked, open, save)
-            }),
-            asset_paths_owned: Box::new(move |owner, tracked, open, save| {
-                owned_assets.asset_paths_changed_owned(
-                    owner.origin().ok_or("the save has no renderer origin")?,
-                    &owner.captured_participants(),
-                    &owner.cancel(),
-                    &owner.pending(),
-                    &owner.callback_cancels(),
-                    owner.effects(),
-                    tracked,
-                    open,
-                    save,
-                )
-            }),
-            native_save_asset_paths: Arc::new(move |binding, tracked, open, save| {
-                native_assets.prepare_native_save_asset_paths(binding, tracked, open, save)
-            }),
-            saved_asset_paths: Arc::new(move |binding, open, save| {
-                saved_assets.prepare_saved_document_asset_paths(binding, open, save)
-            }),
-            recovery_asset_paths: Box::new(move |target, tracked, open, save| {
-                recovery_assets.prepare_recovery_asset_paths(target, tracked, open, save)
-            }),
-            rename_recovery_asset_paths: Arc::new(move |scope, tracked, open, save| {
-                rename_recovery_assets.prepare_rename_asset_paths_recovery(
-                    &scope.receipt,
-                    &scope.receiver,
-                    &scope.destination,
-                    &scope.participants,
-                    &scope.cancel,
-                    &scope.pending,
-                    tracked,
-                    open,
-                    save,
-                )
-            }),
-            presenting: Box::new(move |v| s5.borrow().present_owner.contains_key(&v)),
-            register_cleanup: Box::new(move |wake| {
-                cleanup_shell.register_generated_actor_cleanup(wake)
-            }),
-        },
+        text_doc::build_text_doc_hooks!(
+            shell,
+            discard_pending_owned_assets,
+            rename_owned_asset_document,
+            move |v| present_state.borrow().present_owner.contains_key(&v)
+        ),
         ("Untitled", "제목 없음"),
     )?;
     let editors = Rc::new(HtmlEditors {
@@ -649,118 +592,117 @@ pub(crate) fn entries(
     provided.add::<HtmlEditors>(editors.clone());
 
     let mut out = docs.entries();
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke_later(
-        "html:consume-pending",
-        move |cx, _, responder| {
+    out.extend(shell_ipc_common::ipc_routes!(editors, {
+        later "html:consume-pending" => |e, cx, _, responder| {
             let responder = match e.docs.consume_saved(cx, responder) {
                 Ok(()) => return,
                 Err(responder) => responder,
             };
             responder.reply(Ok(e.docs.open_path(cx.sender.view).into_ipc()))
         },
-    ));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("html:saved-input-applied", move |cx, args| {
-        let result = args.get(0);
-        let text = |key: &str| {
-            kit::as_str(kit::field(result, key))
-                .unwrap_or_default()
-                .to_owned()
-        };
-        e.docs
-            .saved_input_applied(cx, &text("token"), &text("outcome"), &text("error"))?;
-        Ok(IpcValue::Undefined)
-    }));
-    // a view opened on a file never takes a seed or a hand-off
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("html:seed-take", move |cx, _| {
-        let view = cx.sender.view;
-        if e.docs.open_path(view).is_some() {
-            return Ok(IpcValue::Null);
-        }
-        Ok(e.seeds.remove(view).into_ipc())
-    }));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("html:handoff-take", move |cx, _| {
-        let view = cx.sender.view;
-        if e.docs.open_path(view).is_some() {
-            return Ok(IpcValue::Null);
-        }
-        let native = cx.native.clone().ok_or_else(|| {
-            kit::error("the handoff consumer has no authenticated native context")
-        })?;
-        let consumer = shell_contract::ipc::NativeRequestOwner {
-            view,
-            context: native,
-        };
-        Ok(
-            match e
-                .shell
-                .take_generate_handoff_owned(&consumer, &cx.cancel)
-                .map_err(kit::error)?
-            {
-                None => IpcValue::Null,
-                Some(h) => obj([
-                    ("id", h.id.into_ipc()),
-                    ("text", h.text.into_ipc()),
-                    (
-                        "materials",
-                        IpcValue::Array(
-                            h.materials
-                                .into_iter()
-                                .map(|(path, name)| {
-                                    obj([("path", path.into_ipc()), ("name", name.into_ipc())])
-                                })
-                                .collect(),
+        invoke "html:saved-input-applied" => |e, cx, args| {
+            e.docs.handle_saved_input_applied(cx, args.get(0))
+        },
+        // a view opened on a file never takes a seed or a hand-off
+        invoke "html:seed-take" => |e, cx, _| {
+            let view = cx.sender.view;
+            if e.docs.open_path(view).is_some() {
+                return Ok(IpcValue::Null);
+            }
+            Ok(e.seeds.remove(view).into_ipc())
+        },
+        invoke "html:handoff-take" => |e, cx, _| {
+            let view = cx.sender.view;
+            if e.docs.open_path(view).is_some() {
+                return Ok(IpcValue::Null);
+            }
+            let native = cx.native.clone().ok_or_else(|| {
+                kit::error("the handoff consumer has no authenticated native context")
+            })?;
+            let consumer = shell_contract::ipc::NativeRequestOwner {
+                view,
+                context: native,
+            };
+            Ok(
+                match e
+                    .shell
+                    .take_generate_handoff_owned(&consumer, &cx.cancel)
+                    .map_err(kit::error)?
+                {
+                    None => IpcValue::Null,
+                    Some(h) => obj([
+                        ("id", h.id.into_ipc()),
+                        ("text", h.text.into_ipc()),
+                        (
+                            "materials",
+                            IpcValue::Array(
+                                h.materials
+                                    .into_iter()
+                                    .map(|(path, name)| {
+                                        obj([("path", path.into_ipc()), ("name", name.into_ipc())])
+                                    })
+                                    .collect(),
+                            ),
                         ),
-                    ),
-                ]),
-            },
-        )
-    }));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("html:handoff-run-started", move |cx, args| {
-        let IpcValue::Array(items) = args.get(0) else {
-            return Ok(false.into_ipc());
-        };
-        let paths: Vec<String> = items
-            .iter()
-            .filter_map(|p| kit::as_str(p).map(str::to_owned))
-            .collect();
-        let native = cx.native.clone().ok_or_else(|| {
-            kit::error("the handoff consumer has no authenticated native context")
-        })?;
-        let consumer = shell_contract::ipc::NativeRequestOwner {
-            view: cx.sender.view,
-            context: native,
-        };
-        Ok(e.shell
-            .report_generate_run_started_owned(&consumer, &cx.cancel, &paths)
-            .map_err(kit::error)?
-            .into_ipc())
-    }));
-    let e = Rc::clone(&editors);
-    out.push(kit::send("html:preview-update", move |cx, args| {
-        if let Some(text) = args.str(0) {
-            e.previews.insert(cx.sender.view, text.to_owned());
-        }
-        Ok(())
-    }));
-    let e = Rc::clone(&editors);
-    out.push(kit::invoke("html:preview-info", move |cx, _| {
-        let view = cx.sender.view;
-        let shown = e
-            .state
-            .borrow()
-            .present_owner
-            .get(&view)
-            .copied()
-            .unwrap_or(view);
-        Ok(obj([(
-            "url",
-            preview_url_for(f64::from(shown.0)).into_ipc(),
-        )]))
+                    ]),
+                },
+            )
+        },
+        invoke "html:handoff-run-started" => |e, cx, args| {
+            let IpcValue::Array(items) = args.get(0) else {
+                return Ok(false.into_ipc());
+            };
+            let paths: Vec<String> = items
+                .iter()
+                .filter_map(|p| kit::as_str(p).map(str::to_owned))
+                .collect();
+            let native = cx.native.clone().ok_or_else(|| {
+                kit::error("the handoff consumer has no authenticated native context")
+            })?;
+            let consumer = shell_contract::ipc::NativeRequestOwner {
+                view: cx.sender.view,
+                context: native,
+            };
+            Ok(e.shell
+                .report_generate_run_started_owned(&consumer, &cx.cancel, &paths)
+                .map_err(kit::error)?
+                .into_ipc())
+        },
+        send "html:preview-update" => |e, cx, args| {
+            if let Some(text) = args.str(0) {
+                e.previews.insert(cx.sender.view, text.to_owned());
+            }
+            Ok(())
+        },
+        invoke "html:preview-info" => |e, cx, _| {
+            let view = cx.sender.view;
+            let shown = e
+                .state
+                .borrow()
+                .present_owner
+                .get(&view)
+                .copied()
+                .unwrap_or(view);
+            Ok(obj([(
+                "url",
+                preview_url_for(f64::from(shown.0)).into_ipc(),
+            )]))
+        },
+        send "html:provisional-title" => |e, cx, args| {
+            let view = cx.sender.view;
+            let Some(title) = args.str(0) else {
+                return Ok(());
+            };
+            if e.docs.save_path(view).is_some() {
+                return Ok(());
+            }
+            let clean = collapse_title(title);
+            if !clean.is_empty() {
+                e.docs.recovery().set_title(view, &clean);
+                e.shell.provisional_title(view, &clean);
+            }
+            Ok(())
+        },
     }));
     out.push(present_full_screen(services, &editors, contents.clone()));
     let e = Rc::clone(&editors);
@@ -794,22 +736,6 @@ pub(crate) fn entries(
             )
         },
     ));
-    let e = Rc::clone(&editors);
-    out.push(kit::send("html:provisional-title", move |cx, args| {
-        let view = cx.sender.view;
-        let Some(title) = args.str(0) else {
-            return Ok(());
-        };
-        if e.docs.save_path(view).is_some() {
-            return Ok(());
-        }
-        let clean = collapse_title(title);
-        if !clean.is_empty() {
-            e.docs.recovery().set_title(view, &clean);
-            e.shell.provisional_title(view, &clean);
-        }
-        Ok(())
-    }));
     out.extend(save::entries(
         services,
         &editors,

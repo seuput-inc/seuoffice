@@ -1893,152 +1893,118 @@ impl Hwp {
 
 /// hwp-main.ts's channels (`registerHwpIpc`)
 pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
-    let h = Rc::clone;
-    let mut all = Vec::new();
-    let hwp1 = h(hwp);
-    all.push(kit::invoke_later(
-        "hwp:consume-recovery",
-        move |cx, _, reply| {
-            let reply = match crate::saved_slots::dispatch(&hwp1, cx, (), reply) {
+    shell_ipc_common::ipc_routes!(hwp.clone(), {
+        later "hwp:consume-recovery" => |hwp1, cx, _, reply| {
+            let reply = match crate::saved_slots::dispatch(hwp1, cx, (), reply) {
                 Ok(()) => return,
                 Err(reply) => reply,
             };
             reply.reply(hwp1.consume_recovery(cx))
         },
-    ));
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:recovery-initialized", move |cx, args| {
-        if let Some(token) = args.str(0) {
-            let ok = matches!(field(args.get(1), "ok"), IpcValue::Bool(true));
-            let failure = as_str(field(args.get(1), "error")).unwrap_or("HWP recovery failed");
-            if crate::saved_slots::initialized(&hwp1, cx, token, ok, failure)? {
-                return Ok(IpcValue::Null);
-            }
-        }
-        hwp1.finish_recovery(cx, &args)
-    }));
-
-    // ---- headless export mode (--headless-export) ----
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:consume-headless-export", move |cx, _| {
-        let mut target = None;
-        let native = hwp1
-            .native_headless_effect(cx.sender.view, cx.native.as_ref(), &mut || {
-                target = hwp1.change(cx.sender.view, |v| v.headless_target.take());
-                Ok(())
-            })
-            .map_err(error)?;
-        if !native {
-            target = hwp1.change(cx.sender.view, |v| v.headless_target.take());
-        }
-        Ok(target.into_ipc())
-    }));
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:headless-export-done", move |cx, args| {
-        let state = args.get(0);
-        let report = if matches!(field(state, "ok"), IpcValue::Bool(true)) {
-            Ok(())
-        } else {
-            Err(as_str(field(state, "error"))
-                .unwrap_or("hwp export failed")
-                .to_owned())
-        };
-        let mut waiter = None;
-        let native = hwp1
-            .native_headless_effect(cx.sender.view, cx.native.as_ref(), &mut || {
-                if report.is_ok()
-                    && !hwp1
-                        .headless
-                        .borrow()
-                        .get(&cx.sender.view)
-                        .and_then(|entry| entry.native.as_ref())
-                        .is_some_and(|native| {
-                            native.committed.load(std::sync::atomic::Ordering::Acquire)
-                        })
-                {
-                    return Err("HWP PDF export has not committed its output".into());
+        invoke "hwp:recovery-initialized" => |hwp1, cx, args| {
+            if let Some(token) = args.str(0) {
+                let ok = matches!(field(args.get(1), "ok"), IpcValue::Bool(true));
+                let failure = as_str(field(args.get(1), "error")).unwrap_or("HWP recovery failed");
+                if crate::saved_slots::initialized(hwp1, cx, token, ok, failure)? {
+                    return Ok(IpcValue::Null);
                 }
-                waiter = hwp1.headless.borrow_mut().remove(&cx.sender.view);
+            }
+            hwp1.finish_recovery(cx, &args)
+        },
+        // ---- headless export mode (--headless-export) ----
+        invoke "hwp:consume-headless-export" => |hwp1, cx, _| {
+            let mut target = None;
+            let native = hwp1
+                .native_headless_effect(cx.sender.view, cx.native.as_ref(), &mut || {
+                    target = hwp1.change(cx.sender.view, |v| v.headless_target.take());
+                    Ok(())
+                })
+                .map_err(error)?;
+            if !native {
+                target = hwp1.change(cx.sender.view, |v| v.headless_target.take());
+            }
+            Ok(target.into_ipc())
+        },
+        send "hwp:headless-export-done" => |hwp1, cx, args| {
+            let state = args.get(0);
+            let report = if matches!(field(state, "ok"), IpcValue::Bool(true)) {
                 Ok(())
-            })
-            .map_err(error)?;
-        if native {
-            hwp1.finish_headless(cx.sender.view, waiter, report);
-        } else {
-            hwp1.settle_headless(cx.sender.view, report);
-        }
-        Ok(())
-    }));
-
-    // the memo editor is renderer state; main keeps only whether a view has one open
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:memo-modal-open", move |cx, args| {
-        let view = cx.sender.view;
-        // only an HWP view may hold the lock: its own teardown clears it again
-        if hwp1.get(view, |v| v.granted) {
-            let open = matches!(args.get(0), IpcValue::Bool(true));
-            hwp1.change(view, |v| v.memo_modal = open);
-        }
-        Ok(())
-    }));
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:memo-modal-state", move |_, _| {
-        Ok(hwp1
-            .views
-            .borrow()
-            .values()
-            .any(|v| v.memo_modal)
-            .into_ipc())
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:consume-pending", move |cx, _| {
-        let view = cx.sender.view;
-        if hwp1.get(view, |state| state.recovery_open.is_some()) {
-            return Err(error("HWP recovery must use its captured seed"));
-        }
-        let mut path = None;
-        let native = hwp1
-            .native_headless_effect(view, cx.native.as_ref(), &mut || {
+            } else {
+                Err(as_str(field(state, "error"))
+                    .unwrap_or("hwp export failed")
+                    .to_owned())
+            };
+            let mut waiter = None;
+            let native = hwp1
+                .native_headless_effect(cx.sender.view, cx.native.as_ref(), &mut || {
+                    if report.is_ok()
+                        && !hwp1
+                            .headless
+                            .borrow()
+                            .get(&cx.sender.view)
+                            .and_then(|entry| entry.native.as_ref())
+                            .is_some_and(|native| {
+                                native.committed.load(std::sync::atomic::Ordering::Acquire)
+                            })
+                    {
+                        return Err("HWP PDF export has not committed its output".into());
+                    }
+                    waiter = hwp1.headless.borrow_mut().remove(&cx.sender.view);
+                    Ok(())
+                })
+                .map_err(error)?;
+            if native {
+                hwp1.finish_headless(cx.sender.view, waiter, report);
+            } else {
+                hwp1.settle_headless(cx.sender.view, report);
+            }
+            Ok(())
+        },
+        // the memo editor is renderer state; main keeps only whether a view has one open
+        send "hwp:memo-modal-open" => |hwp1, cx, args| {
+            let view = cx.sender.view;
+            if hwp1.get(view, |v| v.granted) {
+                let open = matches!(args.get(0), IpcValue::Bool(true));
+                hwp1.change(view, |v| v.memo_modal = open);
+            }
+            Ok(())
+        },
+        invoke "hwp:memo-modal-state" => |hwp1, _, _| {
+            Ok(hwp1.views.borrow().values().any(|v| v.memo_modal).into_ipc())
+        },
+        invoke "hwp:consume-pending" => |hwp1, cx, _| {
+            let view = cx.sender.view;
+            if hwp1.get(view, |state| state.recovery_open.is_some()) {
+                return Err(error("HWP recovery must use its captured seed"));
+            }
+            let mut path = None;
+            let native = hwp1
+                .native_headless_effect(view, cx.native.as_ref(), &mut || {
+                    path = hwp1.get(view, |v| v.open_path.clone());
+                    Ok(())
+                })
+                .map_err(error)?;
+            if !native {
+                hwp1.recovery.borrow_mut().note_hwp_path_consumed(wc(view));
                 path = hwp1.get(view, |v| v.open_path.clone());
-                Ok(())
-            })
-            .map_err(error)?;
-        if !native {
-            hwp1.recovery.borrow_mut().note_hwp_path_consumed(wc(view));
-            path = hwp1.get(view, |v| v.open_path.clone());
-        }
-        Ok(path.into_ipc())
-    }));
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:untitled-copy", move |cx, _| {
-        Ok(hwp1.get(cx.sender.view, |v| {
-            v.untitled_copy
-                .as_ref()
-                .map_or(IpcValue::Null, untitled_copy_ipc)
-        }))
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::invoke_later(
-        "hwp:read-file",
-        move |cx, args, reply| hwp1.read_file(cx, &args, reply),
-    ));
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:tracking-dropped", move |cx, _| {
-        Ok(hwp1.get(cx.sender.view, |v| v.tracking_dropped).into_ipc())
-    }));
-    let hwp1 = h(hwp);
-    all.push(kit::invoke("hwp:structure-unverified", move |cx, _| {
-        Ok(hwp1
-            .get(cx.sender.view, |v| v.unverified.is_some())
-            .into_ipc())
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::invoke_later(
-        "hwp:begin-save",
-        move |cx, args, reply| {
+            }
+            Ok(path.into_ipc())
+        },
+        invoke "hwp:untitled-copy" => |hwp1, cx, _| {
+            Ok(hwp1.get(cx.sender.view, |v| {
+                v.untitled_copy
+                    .as_ref()
+                    .map_or(IpcValue::Null, untitled_copy_ipc)
+            }))
+        },
+        later "hwp:read-file" => |hwp1, cx, args, reply| hwp1.read_file(cx, &args, reply),
+        invoke "hwp:tracking-dropped" => |hwp1, cx, _| {
+            Ok(hwp1.get(cx.sender.view, |v| v.tracking_dropped).into_ipc())
+        },
+        invoke "hwp:structure-unverified" => |hwp1, cx, _| {
+            Ok(hwp1.get(cx.sender.view, |v| v.unverified.is_some()).into_ipc())
+        },
+        later "hwp:begin-save" => |hwp1, cx, args, reply| {
             if let Some(token) = args.str(1) {
                 hwp1.begin_owned(cx, args.get(0), token, reply);
             } else if hwp1.owned_save_pending(cx.sender.view) {
@@ -2047,70 +2013,63 @@ pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
                 reply.reply(Ok(hwp1.begin_save(cx.sender.view, args.get(0))));
             }
         },
-    ));
-
-    let hwp1 = h(hwp);
-    all.push(kit::invoke_later("hwp:new-tabs", move |cx, args, reply| {
-        let empty = || reply_now(IpcValue::Array(Vec::new()));
-        let owned = match args.str(2) {
-            Some(token) => match hwp1.owned_scope(cx, token, owned_save::Phase::Exporting) {
-                Ok(scope) => Some(scope),
-                Err(message) => return reply.reply(Err(error(message))),
-            },
-            None if hwp1.owned_save_pending(cx.sender.view) => {
-                return reply.reply(Err(error("hwp: owned save request requires its token")));
-            }
-            None => None,
-        };
-        if hwp1.get(cx.sender.view, |v| v.pending_save.is_none()) {
-            return reply.reply(empty());
-        }
-        let data = match uint8(args.get(0)) {
-            Some(d) if !d.is_empty() && d.len() <= MAX_HWP_SAVE_BYTES => d,
-            _ => return reply.reply(empty()),
-        };
-        let format = match as_str(args.get(1)).and_then(HwpFormat::parse) {
-            Some(format) if bytes_match_format(data, format) => format,
-            _ => return reply.reply(empty()),
-        };
-        let data = data.to_vec();
-        on_worker(
-            &hwp1.services,
-            move || tab_spots(&new_tabs_of(&data, format)),
-            move |spots| {
-                if let Some(scope) = owned {
-                    let mut reply = Some(reply);
-                    let mut spots = Some(spots);
-                    let mut delivery = None;
-                    match scope.effect(&mut || {
-                        delivery = Some((
-                            reply.take().ok_or("hwp: duplicate reply")?,
-                            spots.take().ok_or("hwp: missing tab result")?,
-                        ));
-                        Ok(())
-                    }) {
-                        Ok(()) => {
-                            if let Some((reply, spots)) = delivery {
-                                reply.reply(Ok(spots));
-                            }
-                        }
-                        Err(message) => {
-                            if let Some(reply) = reply {
-                                reply.reply(Err(error(message)));
-                            }
-                        }
-                    }
-                } else {
-                    reply.reply(Ok(spots));
+        later "hwp:new-tabs" => |hwp1, cx, args, reply| {
+            let empty = || reply_now(IpcValue::Array(Vec::new()));
+            let owned = match args.str(2) {
+                Some(token) => match hwp1.owned_scope(cx, token, owned_save::Phase::Exporting) {
+                    Ok(scope) => Some(scope),
+                    Err(message) => return reply.reply(Err(error(message))),
+                },
+                None if hwp1.owned_save_pending(cx.sender.view) => {
+                    return reply.reply(Err(error("hwp: owned save request requires its token")));
                 }
-            },
-        );
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::invoke_later(
-        "hwp:commit-save",
-        move |cx, args, reply| {
+                None => None,
+            };
+            if hwp1.get(cx.sender.view, |v| v.pending_save.is_none()) {
+                return reply.reply(empty());
+            }
+            let data = match uint8(args.get(0)) {
+                Some(d) if !d.is_empty() && d.len() <= MAX_HWP_SAVE_BYTES => d,
+                _ => return reply.reply(empty()),
+            };
+            let format = match as_str(args.get(1)).and_then(HwpFormat::parse) {
+                Some(format) if bytes_match_format(data, format) => format,
+                _ => return reply.reply(empty()),
+            };
+            let data = data.to_vec();
+            on_worker(
+                &hwp1.services,
+                move || tab_spots(&new_tabs_of(&data, format)),
+                move |spots| {
+                    if let Some(scope) = owned {
+                        let mut reply = Some(reply);
+                        let mut spots = Some(spots);
+                        let mut delivery = None;
+                        match scope.effect(&mut || {
+                            delivery = Some((
+                                reply.take().ok_or("hwp: duplicate reply")?,
+                                spots.take().ok_or("hwp: missing tab result")?,
+                            ));
+                            Ok(())
+                        }) {
+                            Ok(()) => {
+                                if let Some((reply, spots)) = delivery {
+                                    reply.reply(Ok(spots));
+                                }
+                            }
+                            Err(message) => {
+                                if let Some(reply) = reply {
+                                    reply.reply(Err(error(message)));
+                                }
+                            }
+                        }
+                    } else {
+                        reply.reply(Ok(spots));
+                    }
+                },
+            );
+        },
+        later "hwp:commit-save" => |hwp1, cx, args, reply| {
             if let Some(token) = args.str(3) {
                 hwp1.commit_owned(cx, &args, token, reply);
             } else if hwp1.owned_save_pending(cx.sender.view) {
@@ -2119,63 +2078,51 @@ pub(super) fn entries(hwp: &Rc<Hwp>) -> Vec<Entry> {
                 hwp1.commit_save(cx, &args, reply);
             }
         },
-    ));
-
-    // the editor's File menu: the same requests as Ctrl+S and Ctrl+P
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:file-command", move |cx, args| {
-        let view = cx.sender.view;
-        match as_str(args.get(0)) {
-            Some(mode @ ("save" | "saveAs")) => hwp1.request_save(view, mode, Box::new(|_| {})),
-            Some("pdf") => hwp1.request_print(view, "pdf"),
-            Some("preview") => hwp1.request_preview(view, "open"),
-            Some("print") => hwp1.request_preview(view, "print"),
-            Some("importPdf") if hwp1.get(view, |v| v.granted) => hwp1.shell.import_pdf(),
-            _ => {}
-        }
-        Ok(())
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:abort-save", move |cx, args| {
-        let view = cx.sender.view;
-        if let Some(token) = args.str(0) {
-            hwp1.abort_owned(cx, token);
-            return Ok(());
-        }
-        if hwp1.owned_save_pending(view) {
-            return Ok(());
-        }
-        hwp1.change(view, |v| v.pending_save = None);
-        hwp1.settle_save(view, false);
-        Ok(())
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:dirty-changed", move |cx, args| {
-        let dirty = matches!(args.get(0), IpcValue::Bool(true));
-        hwp1.change(cx.sender.view, |v| v.dirty = dirty);
-        Ok(())
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:close-save-result", move |cx, args| {
-        let waiter = hwp1.close_waiters.borrow_mut().remove(&cx.sender.view);
-        if let Some(waiter) = waiter {
-            if let Some(t) = waiter.timer {
-                kit::clear(t)
+        send "hwp:file-command" => |hwp1, cx, args| {
+            let view = cx.sender.view;
+            match as_str(args.get(0)) {
+                Some(mode @ ("save" | "saveAs")) => hwp1.request_save(view, mode, Box::new(|_| {})),
+                Some("pdf") => hwp1.request_print(view, "pdf"),
+                Some("preview") => hwp1.request_preview(view, "open"),
+                Some("print") => hwp1.request_preview(view, "print"),
+                Some("importPdf") if hwp1.get(view, |v| v.granted) => hwp1.shell.import_pdf(),
+                _ => {}
             }
-            (waiter.then)(matches!(args.get(0), IpcValue::Bool(true)))
-        }
-        Ok(())
-    }));
-
-    let hwp1 = h(hwp);
-    all.push(kit::send("hwp:read-bytes-result", move |cx, args| {
-        hwp1.read_bytes_result(cx.sender.view, args.get(0));
-        Ok(())
-    }));
-    all
+            Ok(())
+        },
+        send "hwp:abort-save" => |hwp1, cx, args| {
+            let view = cx.sender.view;
+            if let Some(token) = args.str(0) {
+                hwp1.abort_owned(cx, token);
+                return Ok(());
+            }
+            if hwp1.owned_save_pending(view) {
+                return Ok(());
+            }
+            hwp1.change(view, |v| v.pending_save = None);
+            hwp1.settle_save(view, false);
+            Ok(())
+        },
+        send "hwp:dirty-changed" => |hwp1, cx, args| {
+            let dirty = matches!(args.get(0), IpcValue::Bool(true));
+            hwp1.change(cx.sender.view, |v| v.dirty = dirty);
+            Ok(())
+        },
+        send "hwp:close-save-result" => |hwp1, cx, args| {
+            let waiter = hwp1.close_waiters.borrow_mut().remove(&cx.sender.view);
+            if let Some(waiter) = waiter {
+                if let Some(t) = waiter.timer {
+                    kit::clear(t)
+                }
+                (waiter.then)(matches!(args.get(0), IpcValue::Bool(true)))
+            }
+            Ok(())
+        },
+        send "hwp:read-bytes-result" => |hwp1, cx, args| {
+            hwp1.read_bytes_result(cx.sender.view, args.get(0));
+            Ok(())
+        },
+    })
 }
 
 fn reply_now(v: IpcValue) -> shell_contract::ipc::Reply {

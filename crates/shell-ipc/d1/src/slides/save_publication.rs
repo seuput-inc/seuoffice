@@ -187,33 +187,19 @@ impl App {
                 Ok(()) => app.finalize_saved_hook(&id, recipient, target_path, saved.session),
                 Err(error) => app.publication_done(&id, Err(error), false),
             });
-            match &request.authority {
-                crate::owned_save::SaveAuthority::Renderer(origin) => self
-                    .rename_path_many_owned_extra(
-                        request.destination.view,
-                        &previous,
-                        &path,
-                        origin,
-                        &request.destination,
-                        &request.participants(&[]),
-                        &request.cancel,
-                        &request.pending,
-                        &request.additional,
-                        done,
-                    ),
-                crate::owned_save::SaveAuthority::Native(binding) => self.rename_path_existing(
-                    request.destination.view,
-                    &previous,
-                    &path,
-                    binding,
-                    &request.destination,
-                    &request.participants(&[]),
-                    &request.cancel,
-                    &request.pending,
-                    &request.additional,
-                    done,
-                ),
-            }
+            self.rename_path_with(
+                request.destination.view,
+                &previous,
+                &path,
+                crate::owned_rename::RenameAuthority::from_save(&request.authority),
+                request.destination.clone(),
+                &request.participants(&[]),
+                &request.cancel,
+                &request.pending,
+                &request.additional,
+                false,
+                done,
+            );
         } else {
             self.finalize_saved_hook(id, recipient, path, saved.session);
         }
