@@ -4,22 +4,17 @@ mod chat_analysis;
 pub(crate) mod generate_image;
 mod refs;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use jscompat::{JsObject, JsonValue, json_parse};
+use jscompat::{JsObject, JsonValue};
 use main_core::packages::ai_provider::jsval::js_string_checked;
-use main_core::packages::ai_provider::legacy_settings::normalize_ai_settings;
 use main_core::packages::ai_provider::media_protocols::{
     AiMediaProviderConfig, AnalyzeMediaInput, analyze_media_with_provider,
 };
 use main_core::packages::ai_provider::providers::max_output_tokens_of;
 use main_core::packages::ai_provider::run_error::ai_stream_error_fields_of;
-use main_core::packages::ai_provider::task::{JsError, Signal};
+use main_core::packages::ai_provider::task::JsError;
 use main_core::packages::ai_search::headless_ledger::{self, AcquireError};
 use main_core::packages::ai_search::tool_routing::{
     AiImageAnalysisRoute, AiToolCallContext, AiToolCallPath, AiVideoAnalysisRoute,
@@ -27,14 +22,9 @@ use main_core::packages::ai_search::tool_routing::{
 };
 use main_core::slides::ai_ipc::MediaToolOptions;
 use shell_contract::runtime::CancelToken;
-use shell_ipc_a::runtime::Driver;
 
-use crate::host::w::post_core;
-
-thread_local! {
-    static RUNS: RefCell<HashMap<u64, (Driver, Signal)>> = RefCell::new(HashMap::new());
-}
-static NEXT: AtomicU64 = AtomicU64::new(1);
+use super::{RunTaskError, load_normalized_settings, run_subscription_task};
+use crate::host::net::{json_obj, now_ms};
 
 enum Route {
     Key {
@@ -88,10 +78,7 @@ fn failure(message: impl Into<String>, code: Option<&str>) -> JsonValue {
     JsonValue::Object(value)
 }
 fn provider_failure(error: &JsError) -> JsonValue {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_millis() as f64);
-    let fields = ai_stream_error_fields_of(error, now);
+    let fields = ai_stream_error_fields_of(error, now_ms());
     let mut value = JsObject::new();
     value.set("error", JsonValue::String(error.message.clone()));
     if let Some(code) = fields.get("errorCode") {
@@ -101,6 +88,35 @@ fn provider_failure(error: &JsError) -> JsonValue {
         value.set("resetsAt", resets.clone());
     }
     JsonValue::Object(value)
+}
+fn task_failure(error: RunTaskError, timeout_msg: &str) -> JsonValue {
+    match error {
+        RunTaskError::Provider(error) => provider_failure(&error),
+        RunTaskError::Unavailable => failure("AI runtime is unavailable", None),
+        RunTaskError::Aborted => failure("This operation was aborted", None),
+        RunTaskError::TimedOut => failure(timeout_msg, None),
+    }
+}
+fn acquire_headless_turn(
+    dir: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<Option<impl Send + 'static>, JsonValue> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let token = cancel.clone();
+    match headless_ledger::acquire(
+        std::path::Path::new(dir),
+        Arc::new(move || token.is_cancelled()),
+    ) {
+        Ok(turn) => Ok(Some(turn)),
+        Err(AcquireError::Cancelled) => Err(failure("This operation was aborted", None)),
+        Err(AcquireError::Timeout) => Err(failure(
+            "Timed out waiting for another subscription request from the command line or an integration to finish",
+            Some("timeout"),
+        )),
+        Err(AcquireError::Io(error)) => Err(failure(error, None)),
+    }
 }
 
 pub(crate) fn analyze_media(
@@ -144,10 +160,7 @@ pub(crate) fn analyze_media(
         Ok(media) => media,
         Err(error) => return Ok(failure(error, None)),
     };
-    let stored = std::fs::read_to_string(settings_path)
-        .ok()
-        .and_then(|s| json_parse(&s).ok());
-    let settings = normalize_ai_settings(super::codec(), stored.as_ref(), None);
+    let settings = load_normalized_settings(settings_path);
     let context = context(&options.context);
     let mut subscription_dir = None;
     let route = if media.iter().any(|blob| !blob.mime.starts_with("image/")) {
@@ -186,52 +199,21 @@ pub(crate) fn analyze_media(
             }
         }
     };
-    let turn = match subscription_dir.as_deref() {
-        Some(dir) => {
-            let token = cancel.clone();
-            match headless_ledger::acquire(
-                std::path::Path::new(dir),
-                Arc::new(move || token.is_cancelled()),
-            ) {
-                Ok(turn) => Some(turn),
-                Err(AcquireError::Cancelled) => {
-                    return Ok(failure("This operation was aborted", None));
-                }
-                Err(AcquireError::Timeout) => {
-                    return Ok(failure(
-                        "Timed out waiting for another subscription request from the command line or an integration to finish",
-                        Some("timeout"),
-                    ));
-                }
-                Err(AcquireError::Io(error)) => return Ok(failure(error, None)),
-            }
-        }
-        None => None,
+    let turn = match acquire_headless_turn(subscription_dir.as_deref(), cancel) {
+        Ok(turn) => turn,
+        Err(err) => return Ok(err),
     };
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::sync_channel(1);
-    post_core(move |provided, _| {
-        let Some(subscription) = provided
-            .all::<shell_ipc_a::subscription::SubscriptionShared>()
-            .into_iter()
-            .next()
-        else {
-            let _ = tx.send(Err(JsError::error("AI runtime is unavailable")));
-            return;
-        };
-        let driver = subscription.driver();
-        let rt = driver.rt();
-        let signal = rt.controller();
-        let mut providers = driver.providers();
-        if let Some(connection) = subscription.chatgpt_connection() {
-            providers.chatgpt.connection = Some(Some(connection));
-        }
-        RUNS.with(|runs| {
-            runs.borrow_mut()
-                .insert(id, (driver.clone(), signal.clone()));
-        });
-        driver.run(
+    let result = run_subscription_task(
+        cancel,
+        Some(Duration::from_secs(310)),
+        false,
+        move |subscription, driver, rt, signal| {
+            let mut providers = driver.providers();
+            if let Some(connection) = subscription.chatgpt_connection() {
+                providers.chatgpt.connection = Some(Some(connection));
+            }
             async move {
+                let _turn = turn;
                 match route {
                     Route::Key { provider, config } => {
                         analyze_media_with_provider(
@@ -265,50 +247,13 @@ pub(crate) fn analyze_media(
                         .await
                     }
                 }
-            },
-            move |result| {
-                drop(turn);
-                RUNS.with(|runs| {
-                    runs.borrow_mut().remove(&id);
-                });
-                let _ = tx.send(result);
-            },
-        );
-    });
-    let deadline = Instant::now() + Duration::from_secs(310);
-    loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(Ok(answer)) => {
-                let mut value = JsObject::new();
-                value.set("text", JsonValue::String(answer));
-                return Ok(JsonValue::Object(value));
             }
-            Ok(Err(error)) => return Ok(provider_failure(&error)),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Ok(failure("AI runtime is unavailable", None));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout)
-                if cancel.is_cancelled() || Instant::now() >= deadline =>
-            {
-                post_core(move |_, _| {
-                    let run = RUNS.with(|runs| runs.borrow().get(&id).cloned());
-                    if let Some((driver, signal)) = run {
-                        signal.abort(Some(JsError::abort()));
-                        driver.run(async {}, |_| {});
-                    }
-                });
-                return Ok(failure(
-                    if cancel.is_cancelled() {
-                        "This operation was aborted"
-                    } else {
-                        "Image analysis timed out"
-                    },
-                    None,
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    }
+        },
+    );
+    Ok(match result {
+        Ok(answer) => json_obj! { "text" => JsonValue::String(answer) },
+        Err(error) => task_failure(error, "Image analysis timed out"),
+    })
 }
 
 #[cfg(test)]

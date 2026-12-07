@@ -19,7 +19,9 @@ mod text_ops;
 mod units;
 mod withhold;
 
-use registry::{OpContext, field, op_name, resolve_element, resolve_slide, string};
+use registry::{
+    OpContext, field, ipc_obj, nonempty_str, op_name, resolve_element, resolve_slide, str_field,
+};
 
 type Validation = fn(&IpcValue, &mut OpContext<'_>) -> Option<Result<(), String>>;
 type Apply = fn(&IpcValue, &mut OpContext<'_>) -> Option<Result<TxnRecord, String>>;
@@ -114,10 +116,7 @@ fn plan_line(index: usize, op: &IpcValue) -> String {
             _ => "undefined".into(),
         };
         line.push_str(&format!(" s{slide}"));
-        if let Some(id) = field(target, "el")
-            .and_then(string)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(id) = nonempty_str(target, "el") {
             line.push('/');
             line.push_str(id);
         }
@@ -168,30 +167,7 @@ fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, String> {
         result.slide_id = Some(stamp);
     }
     if let Ok((target, index)) = resolve_element(ctx, op, true) {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|error| format!("could not create element identity: {error}"))?;
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        let uuid = format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            bytes[3],
-            bytes[4],
-            bytes[5],
-            bytes[6],
-            bytes[7],
-            bytes[8],
-            bytes[9],
-            bytes[10],
-            bytes[11],
-            bytes[12],
-            bytes[13],
-            bytes[14],
-            bytes[15]
-        );
+        let uuid = jscompat::random_uuid();
         if let Some(element) = ctx
             .slide_mut(&target)
             .elements
@@ -241,7 +217,7 @@ fn run_in_context(ctx: &mut OpContext<'_>, req: &TxnRequest) -> TxnResult {
         return TxnResult {
             failures: Some(vec![TxnFailure {
                 index: 0,
-                op: IpcValue::Object(vec![("op".into(), IpcValue::String("(none)".into()))]),
+                op: ipc_obj! { "op" => IpcValue::String("(none)".into()) },
                 error: "ops must be a non-empty array.".into(),
             }]),
             ..TxnResult::default()
@@ -252,7 +228,7 @@ fn run_in_context(ctx: &mut OpContext<'_>, req: &TxnRequest) -> TxnResult {
     let mut plan = Vec::new();
     for (index, op) in ops.iter_mut().enumerate() {
         let validation = (|| {
-            if field(op, "op").and_then(string).is_none() {
+            if str_field(op, "op").is_none() {
                 return Err("each op must be an object with an \"op\" name field.".into());
             }
             xml_safe(op)?;
@@ -303,6 +279,23 @@ fn run_in_context(ctx: &mut OpContext<'_>, req: &TxnRequest) -> TxnResult {
             ctx.opened.save_snapshot.clone(),
         )
     });
+    let rollback = |ctx: &mut OpContext<'_>,
+                    (deck, entries, saved),
+                    index: usize,
+                    op: &IpcValue,
+                    error: String| {
+        ctx.opened.deck = deck;
+        *ctx.opened.archive.entries_mut() = entries;
+        ctx.opened.save_snapshot = saved;
+        TxnResult {
+            failures: Some(vec![TxnFailure {
+                index,
+                op: op.clone(),
+                error,
+            }]),
+            ..TxnResult::default()
+        }
+    };
     let mut records = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         if failures.iter().any(|f| f.index == index) {
@@ -311,23 +304,14 @@ fn run_in_context(ctx: &mut OpContext<'_>, req: &TxnRequest) -> TxnResult {
         match apply(op, ctx) {
             Ok(record) => records.push(record),
             Err(error) => {
-                if let Some((deck, entries, saved)) = snapshot {
-                    ctx.opened.deck = deck;
-                    *ctx.opened.archive.entries_mut() = entries;
-                    ctx.opened.save_snapshot = saved;
-                    return TxnResult {
-                        failures: Some(vec![TxnFailure {
-                            index,
-                            op: op.clone(),
-                            error: guided(
-                                op,
-                                format!(
-                                    "{error} Nothing was applied (atomic) — fix this op and resend the whole transaction."
-                                ),
-                            ),
-                        }]),
-                        ..TxnResult::default()
-                    };
+                if let Some(snap) = snapshot {
+                    let msg = guided(
+                        op,
+                        format!(
+                            "{error} Nothing was applied (atomic) — fix this op and resend the whole transaction."
+                        ),
+                    );
+                    return rollback(ctx, snap, index, op, msg);
                 }
                 failures.push(TxnFailure {
                     index,
@@ -340,22 +324,13 @@ fn run_in_context(ctx: &mut OpContext<'_>, req: &TxnRequest) -> TxnResult {
     if !records.is_empty()
         && let Err(error) = flush(ctx)
     {
-        if let Some((deck, entries, saved)) = snapshot {
-            ctx.opened.deck = deck;
-            *ctx.opened.archive.entries_mut() = entries;
-            ctx.opened.save_snapshot = saved;
-            return TxnResult {
-                failures: Some(vec![TxnFailure {
-                    index: ops.len() - 1,
-                    op: ops[ops.len() - 1].clone(),
-                    error,
-                }]),
-                ..TxnResult::default()
-            };
+        let last = ops.len() - 1;
+        if let Some(snap) = snapshot {
+            return rollback(ctx, snap, last, &ops[last], error);
         }
         failures.push(TxnFailure {
-            index: ops.len() - 1,
-            op: ops[ops.len() - 1].clone(),
+            index: last,
+            op: ops[last].clone(),
             error,
         });
     }

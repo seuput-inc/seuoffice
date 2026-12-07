@@ -23,7 +23,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use shell_contract::runtime::CancelToken;
 use shell_ipc_a::ai_core::RemoteImage;
 
-use crate::host::net::http;
+use crate::host::net::{header_str, http};
 
 /// undici's connect and body timeouts
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -114,6 +114,14 @@ fn header_map(headers: &[(String, String)]) -> HeaderMap {
     map
 }
 
+fn drain_chunks(response: &mut dyn Response) -> Result<Vec<u8>, FetchError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.read_chunk()? {
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// A hop's answer, its body not yet read
 struct Download<'signal> {
     status: u16,
@@ -129,10 +137,7 @@ impl Response for Download<'_> {
     }
 
     fn header(&self, name: &str) -> Option<String> {
-        self.headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
+        header_str(&self.headers, name)
     }
 
     fn has_body(&self) -> bool {
@@ -161,11 +166,7 @@ impl Response for Download<'_> {
     }
 
     fn array_buffer(&mut self) -> Result<Vec<u8>, FetchError> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.read_chunk()? {
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        drain_chunks(self)
     }
 }
 
@@ -238,21 +239,7 @@ pub(crate) fn guard_fetcher() -> Box<dyn Fetcher + Send> {
 
 /// A resolver exposed to editor engines, without exposing the raw transport.
 pub(crate) fn guarded_resolver() -> Box<dyn Resolver + Send> {
-    Box::new(EditorResolver)
-}
-
-struct EditorResolver;
-impl Resolver for EditorResolver {
-    fn lookup_all(&mut self, host: &str) -> Result<Vec<LookupAddress>, FetchError> {
-        SystemResolver.lookup_all(host)
-    }
-    fn lookup_all_abort(
-        &mut self,
-        host: &str,
-        signal: &dyn AbortSignal,
-    ) -> Result<Vec<LookupAddress>, FetchError> {
-        SystemResolver.lookup_all_abort(host, signal)
-    }
+    Box::new(SystemResolver)
 }
 
 /// Editor callers normally run their own SSRF guard. This adapter also
@@ -327,11 +314,7 @@ impl Response for CappedEditorResponse<'_> {
         Ok(Some(chunk))
     }
     fn array_buffer(&mut self) -> Result<Vec<u8>, FetchError> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.read_chunk()? {
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        drain_chunks(self)
     }
 }
 
@@ -391,16 +374,8 @@ pub(crate) fn upload_fetch(
             .await
             .map_err(|error| fail(error.to_string()))?;
         let status = response.status().as_u16();
-        let location = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let content_length = response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let location = header_str(response.headers(), "location");
+        let content_length = header_str(response.headers(), "content-length");
         let redirected = matches!(status, 301 | 302 | 303 | 307 | 308) && location.is_some();
         let text = if redirected {
             None

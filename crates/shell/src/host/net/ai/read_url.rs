@@ -31,6 +31,7 @@ use shell_contract::runtime::CancelToken;
 use super::codec;
 use super::fetch::{guarded_fetcher_with_cap, guarded_resolver};
 use super::html_text::html_to_text;
+use crate::host::net::lock_mutex;
 
 /// The part of one page the model gets in one call; the rest is read with offset
 const PAGE_CHARS: usize = 50_000;
@@ -90,36 +91,31 @@ impl Failure {
 }
 
 fn http_failure(status: u16, host: &str, has_token: bool) -> Failure {
-    let github = GITHUB_HOSTS.contains(&host);
-    if github && has_token && (status == 401 || status == 403) {
-        return failure(
+    match (GITHUB_HOSTS.contains(&host), has_token, status) {
+        (true, true, 401 | 403) => failure(
             "auth",
             format!(
                 "GitHub rejected the GitHub token (HTTP {status}). Check the GitHub token in the AI settings."
             ),
-        );
-    }
-    if github && !has_token && status == 404 {
-        return failure(
+        ),
+        (true, false, 404) => failure(
             "auth",
             "GitHub answered with HTTP 404. If this file is in a private repository, add a GitHub token in the AI settings; otherwise check the address.",
-        );
-    }
-    if github && has_token && status == 404 {
-        return Failure {
+        ),
+        (true, true, 404) => Failure {
             status: Some(status),
             ..failure(
                 "http_error",
                 "GitHub answered with HTTP 404 for this file; check the address and that the token can read this repository.",
             )
-        };
-    }
-    Failure {
-        status: Some(status),
-        ..failure(
-            "http_error",
-            format!("The server answered with HTTP {status}."),
-        )
+        },
+        _ => Failure {
+            status: Some(status),
+            ..failure(
+                "http_error",
+                format!("The server answered with HTTP {status}."),
+            )
+        },
     }
 }
 
@@ -162,9 +158,7 @@ type Cache = Vec<(String, Arc<Page>)>;
 static PAGES: Mutex<Cache> = Mutex::new(Vec::new());
 
 fn pages() -> std::sync::MutexGuard<'static, Cache> {
-    PAGES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock_mutex(&PAGES)
 }
 
 /// Every map key that still points at this entry; a newer entry for the same
@@ -601,13 +595,10 @@ fn decode_body(
     allow_meta: bool,
     bom: Option<&'static str>,
 ) -> String {
-    let label = bom.map(str::to_owned).or(declared).or_else(|| {
-        if allow_meta {
-            meta_charset(bytes)
-        } else {
-            None
-        }
-    });
+    let label = bom
+        .map(str::to_owned)
+        .or(declared)
+        .or_else(|| allow_meta.then(|| meta_charset(bytes)).flatten());
     let encoding = label
         .and_then(|label| Encoding::for_label(trim(&label).as_bytes()))
         .unwrap_or(UTF_8);
@@ -711,28 +702,22 @@ fn read(
     };
     let mut response = match answer {
         Ok(response) => response,
-        Err(Refusal::Redirect(message)) => {
-            return Err(stop.failure().unwrap_or_else(|| {
-                failure(
+        Err(refusal) => {
+            return Err(stop.failure().unwrap_or_else(|| match refusal {
+                Refusal::Redirect(message) => failure(
                     "blocked",
                     format!(
                         "Stopped at a redirect while reading with the GitHub token. {}",
                         message.replace("API key", "GitHub token")
                     ),
-                )
-            }));
-        }
-        Err(Refusal::Transport(message)) => {
-            return Err(stop.failure().unwrap_or_else(|| {
-                failure("network", format!("Could not reach the address: {message}"))
-            }));
-        }
-        Err(Refusal::Blocked) => {
-            return Err(stop.failure().unwrap_or_else(|| {
-                failure(
+                ),
+                Refusal::Transport(message) => {
+                    failure("network", format!("Could not reach the address: {message}"))
+                }
+                Refusal::Blocked => failure(
                     "blocked",
                     "Refused to fetch that address: it is, or redirects to, a private or loopback address.",
-                )
+                ),
             }));
         }
     };
@@ -764,16 +749,13 @@ fn read(
     let bytes = match read_body_capped(&mut *response, MAX_BYTES as f64) {
         Ok(bytes) => bytes,
         Err(error) => {
-            if let Some(stopped) = stop.failure() {
-                return Err(stopped);
-            }
-            return Err(match error {
+            return Err(stop.failure().unwrap_or_else(|| match error {
                 BodyError::TooLarge(_) => too_large(),
-                BodyError::Stream(message) if message == "response body too large" => too_large(),
-                BodyError::Stream(message) => {
-                    failure("network", format!("Could not download the page: {message}"))
+                BodyError::Stream(m) if m == "response body too large" => too_large(),
+                BodyError::Stream(m) => {
+                    failure("network", format!("Could not download the page: {m}"))
                 }
-            });
+            }));
         }
     };
     drop(response);

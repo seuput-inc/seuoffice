@@ -52,9 +52,11 @@ use main_core::packages::ai_provider::subscription_process::{
 };
 use main_core::packages::ai_provider::task::{Child, ChildEvent, FsOp, Id, JsError, Rt, Settle};
 use main_core::shell::agent::agent_sessions::AgentSessionOptions as ShellSessionOptions;
+use shell_contract::provided::Provided;
 use shell_ipc_a::agent::{ClaudeSession, Fault, RunnerFault};
 use shell_ipc_a::runtime::Driver;
 
+use crate::host::net::{lock_mutex, provided_first};
 use crate::host::w::{on_core_services_local, post_core, post_core_checked};
 
 const PROVIDER: &str = "claude-code";
@@ -116,6 +118,8 @@ pub fn launch_args(launch: &Launch<'_>) -> Result<Vec<String>, JsError> {
     }
     let effort_value = launch.effort.map(text);
     let effort = claude_code_effort(effort_value.as_ref());
+    let tools = CLAUDE_AGENT_TOOLS.join(",");
+    // both permission flags are needed for the CLI to send prompts over stdout
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -128,42 +132,37 @@ pub fn launch_args(launch: &Launch<'_>) -> Result<Vec<String>, JsError> {
         "--setting-sources",
         "",
         "--tools",
-    ]
-    .iter()
-    .map(|arg| (*arg).to_owned())
-    .collect();
-    args.push(CLAUDE_AGENT_TOOLS.join(","));
-    // both are needed for the CLI to send its permission prompts over stdout
-    for arg in [
+        &tools,
         "--permission-prompts",
         "host",
         "--permission-prompt-tool",
         "stdio",
         "--permission-mode",
-    ] {
-        args.push(arg.to_owned());
+        permission_mode(launch.mode),
+        "--settings",
+        launch.settings_file,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    fn push_pair(args: &mut Vec<String>, flag: &str, val: &str) {
+        args.push(flag.to_owned());
+        args.push(val.to_owned());
     }
-    args.push(permission_mode(launch.mode).to_owned());
-    args.push("--settings".to_owned());
-    args.push(launch.settings_file.to_owned());
     if let Some(file) = launch.mcp_config_file {
-        args.push("--mcp-config".to_owned());
-        args.push(file.to_owned());
+        push_pair(&mut args, "--mcp-config", file);
     }
     // a skill's scripts live in the copy, which must count as a working folder to run
     if let Some(dir) = launch.skill_bundle_dir {
-        for arg in ["--plugin-dir", dir, "--add-dir", dir] {
-            args.push(arg.to_owned());
-        }
+        push_pair(&mut args, "--plugin-dir", dir);
+        push_pair(&mut args, "--add-dir", dir);
     }
     args.push("--no-session-persistence".to_owned());
     if !model.is_empty() {
-        args.push("--model".to_owned());
-        args.push(model.to_owned());
+        push_pair(&mut args, "--model", model);
     }
     if let Some(effort) = effort {
-        args.push("--effort".to_owned());
-        args.push(effort.to_owned());
+        push_pair(&mut args, "--effort", effort);
     }
     Ok(args)
 }
@@ -199,21 +198,24 @@ pub fn rule_path(path: &str, platform: &str) -> Option<String> {
 /// in tabs cannot be written by the file tools.
 pub fn settings(options: &AgentSessionOptions, platform: &str) -> JsonValue {
     let mut deny: Vec<JsonValue> = Vec::new();
-    for path in &options.protected_paths {
-        let Some(rule) = rule_path(path, platform) else {
-            continue;
-        };
+    for rule in options
+        .protected_paths
+        .iter()
+        .filter_map(|p| rule_path(p, platform))
+    {
         for tool in ["Read", "Edit", "Write"] {
             deny.push(text(format!("{tool}({rule})")));
             deny.push(text(format!("{tool}({rule}/**)")));
         }
     }
-    for path in &options.open_documents {
-        let Some(rule) = rule_path(path, platform) else {
-            continue;
-        };
-        deny.push(text(format!("Edit({rule})")));
-        deny.push(text(format!("Write({rule})")));
+    for rule in options
+        .open_documents
+        .iter()
+        .filter_map(|p| rule_path(p, platform))
+    {
+        for tool in ["Edit", "Write"] {
+            deny.push(text(format!("{tool}({rule})")));
+        }
     }
     // In `auto` mode the CLI's own reviewer judges a call before it reaches the app; a relay asks
     // the person itself (user MCP spec 9), so its calls are let through to it rather than asked twice
@@ -417,6 +419,7 @@ struct Pending {
     action: AgentAction,
 }
 
+#[derive(Default)]
 struct St {
     open_documents: Vec<String>,
     ended: bool,
@@ -513,19 +516,23 @@ impl Core {
         self.setup.settle(result);
     }
 
-    /// `respond(requestId, response)`
-    fn respond(&self, request_id: &str, response: JsonValue) {
+    fn control_response(&self, subtype: &str, request_id: &str, key: &str, value: JsonValue) {
         self.write_line(&object(vec![
             ("type", text("control_response")),
             (
                 "response",
                 object(vec![
-                    ("subtype", text("success")),
+                    ("subtype", text(subtype)),
                     ("request_id", text(request_id)),
-                    ("response", response),
+                    (key, value),
                 ]),
             ),
         ]));
+    }
+
+    /// `respond(requestId, response)`
+    fn respond(&self, request_id: &str, response: JsonValue) {
+        self.control_response("success", request_id, "response", response);
     }
 
     /// `allow(requestId, input)`
@@ -795,20 +802,12 @@ impl Core {
                 }
                 // no hook is registered and the app's MCP server is reached over HTTP, so nothing else
                 // is expected; answer instead of leaving the CLI waiting
-                self.write_line(&object(vec![
-                    ("type", text("control_response")),
-                    (
-                        "response",
-                        object(vec![
-                            ("subtype", text("error")),
-                            ("request_id", text(request_id)),
-                            (
-                                "error",
-                                text(format!("Unsupported request: {}", js_string(subtype))),
-                            ),
-                        ]),
-                    ),
-                ]));
+                self.control_response(
+                    "error",
+                    request_id,
+                    "error",
+                    text(format!("Unsupported request: {}", js_string(subtype))),
+                );
             }
             Some("system") => {
                 if as_str(prop(&event, "subtype")) != Some("init") {
@@ -1016,19 +1015,7 @@ pub async fn start_claude_agent_session(
         setup_timer,
         st: RefCell::new(St {
             open_documents: options.open_documents.clone(),
-            ended: false,
-            stopping: false,
-            verified: false,
-            busy: false,
-            stderr: String::new(),
-            failure_code: None,
-            failure_text: String::new(),
-            rate_limit_info: None,
-            idle_timer: None,
-            pending: HashMap::new(),
-            allowances: AgentSessionAllowances::default(),
-            tool_uses: HashMap::new(),
-            denied: HashSet::new(),
+            ..St::default()
         }),
     });
 
@@ -1126,9 +1113,29 @@ thread_local! {
 
 /// Takes what a slot of a once-only job holds
 fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take()
+    lock_mutex(slot).take()
+}
+
+fn post_core_reply<T: Send + 'static>(
+    fallback: fn() -> T,
+    work: impl FnOnce(&Provided, mpsc::Sender<T>) + Send + 'static,
+) -> T {
+    let (reply, answer) = mpsc::channel();
+    let slot = Arc::new(Mutex::new(Some(reply)));
+    let lost = slot.clone();
+    post_core_checked(
+        move |provided, _| {
+            if let Some(reply) = take_slot(&slot) {
+                work(provided, reply);
+            }
+        },
+        move || {
+            if let Some(reply) = take_slot(&lost) {
+                let _ = reply.send(fallback());
+            }
+        },
+    );
+    answer.recv().unwrap_or_else(|_| fallback())
 }
 
 /// Runs `job` with session `id` on the core thread: at once there, else posted
@@ -1229,16 +1236,11 @@ struct Handle {
 
 impl ClaudeSession for Handle {
     fn send(&self, message: &str) -> Result<(), String> {
-        let (reply, answer) = mpsc::channel();
         let message = message.to_owned();
         let id = self.id;
-        let slot = Arc::new(Mutex::new(Some(reply)));
-        let lost = slot.clone();
-        post_core_checked(
-            move |_, _| {
-                let Some(reply) = slot.lock().ok().and_then(|mut slot| slot.take()) else {
-                    return;
-                };
+        post_core_reply(
+            || Err("Core services are not available".to_owned()),
+            move |_, reply| {
                 let known = SESSIONS.with(|sessions| {
                     sessions
                         .borrow()
@@ -1250,15 +1252,7 @@ impl ClaudeSession for Handle {
                     None => Err("The agent session has ended".to_owned()),
                 });
             },
-            move || {
-                if let Some(reply) = lost.lock().ok().and_then(|mut slot| slot.take()) {
-                    let _ = reply.send(Err("Core services are not available".to_owned()));
-                }
-            },
-        );
-        answer
-            .recv()
-            .unwrap_or_else(|_| Err("Core services are not available".to_owned()))
+        )
     }
 
     fn answer(&self, id: &str, allow: bool, scope: Option<&str>, message: Option<&str>) {
@@ -1290,15 +1284,10 @@ pub fn run(
     on_event: Arc<dyn Fn(JsonValue) + Send + Sync>,
 ) -> Result<Arc<dyn ClaudeSession>, RunnerFault> {
     let options = session_options(options)?;
-    let (reply, answer) = mpsc::channel();
-    let slot = Arc::new(Mutex::new(Some(reply)));
-    let lost = slot.clone();
-    post_core_checked(
-        move |provided, _| {
-            let Some(reply) = slot.lock().ok().and_then(|mut slot| slot.take()) else {
-                return;
-            };
-            let Some(driver) = provided.all::<Driver>().into_iter().next() else {
+    post_core_reply(
+        || Err(unavailable()),
+        move |provided, reply| {
+            let Some(driver) = provided_first::<Driver>(provided) else {
                 let _ = reply.send(Err(unavailable()));
                 return;
             };
@@ -1324,13 +1313,7 @@ pub fn run(
                 },
             );
         },
-        move || {
-            if let Some(reply) = lost.lock().ok().and_then(|mut slot| slot.take()) {
-                let _ = reply.send(Err(unavailable()));
-            }
-        },
-    );
-    answer.recv().unwrap_or_else(|_| Err(unavailable()))
+    )
 }
 
 #[cfg(test)]
@@ -1366,6 +1349,16 @@ mod tests {
 
     #[test]
     fn launch_args_hold_the_fixed_flags_and_the_session_files() {
+        fn manual(model: &str) -> Launch<'_> {
+            Launch {
+                model,
+                effort: None,
+                mode: AgentPermissionMode::AskCommands,
+                settings_file: "s",
+                mcp_config_file: None,
+                skill_bundle_dir: None,
+            }
+        }
         let args = launch_args(&Launch {
             model: " opus ",
             effort: Some("high"),
@@ -1386,26 +1379,10 @@ mod tests {
         );
         assert!(line.contains("--plugin-dir /skills --add-dir /skills"));
         assert!(line.contains("--model opus"));
-        let manual = launch_args(&Launch {
-            model: "",
-            effort: None,
-            mode: AgentPermissionMode::AskCommands,
-            settings_file: "s",
-            mcp_config_file: None,
-            skill_bundle_dir: None,
-        })
-        .unwrap();
-        assert!(manual.join(" ").contains("--permission-mode default"));
-        assert!(!manual.contains(&"--model".to_owned()));
-        let bad = launch_args(&Launch {
-            model: "--evil",
-            effort: None,
-            mode: AgentPermissionMode::AskCommands,
-            settings_file: "s",
-            mcp_config_file: None,
-            skill_bundle_dir: None,
-        });
-        assert!(bad.is_err());
+        let default_args = launch_args(&manual("")).unwrap();
+        assert!(default_args.join(" ").contains("--permission-mode default"));
+        assert!(!default_args.contains(&"--model".to_owned()));
+        assert!(launch_args(&manual("--evil")).is_err());
     }
 
     #[test]

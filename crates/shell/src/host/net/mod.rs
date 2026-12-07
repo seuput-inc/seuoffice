@@ -5,15 +5,92 @@
 //! (`MissingHost`), unless it is started partial (`SEUOFFICE_SHELL_PARTIAL=1`):
 //! then such a port answers "not built yet" and the built ones work.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use jscompat::JsonValue;
+use main_core::shell::app_settings::read_app_settings;
 use shell_contract::Hosts;
+use shell_contract::ids::ViewId;
+use shell_contract::provided::Provided;
 
 use super::HostContext;
+use crate::paths::ShellPaths;
 
 pub mod ai;
 pub mod http;
 pub mod tools;
+
+macro_rules! json_obj {
+    ($($k:expr => $v:expr),* $(,)?) => {{
+        let mut o = jscompat::JsObject::new();
+        $(o.set($k, $v);)*
+        jscompat::JsonValue::Object(o)
+    }};
+}
+pub(in crate::host::net) use json_obj;
+
+pub(in crate::host::net) fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(in crate::host::net) fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
+
+pub(in crate::host::net) fn current_theme() -> String {
+    let path = ShellPaths::new().settings_file();
+    let settings = read_app_settings(&path.to_string_lossy());
+    match settings.get("theme") {
+        Some(JsonValue::String(theme)) if theme == "light" || theme == "dark" => theme.clone(),
+        _ => "system".to_owned(),
+    }
+}
+
+pub(in crate::host::net) fn header_str(
+    headers: &reqwest::header::HeaderMap,
+    name: &str,
+) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+pub(in crate::host::net) fn provided_first<T: ?Sized + 'static>(
+    provided: &Provided,
+) -> Option<std::rc::Rc<T>> {
+    provided.all::<T>().into_iter().next()
+}
+
+pub(in crate::host::net) fn on_core_provided<T: ?Sized + 'static, R: Send + 'static>(
+    f: impl FnOnce(&T) -> R + Send + 'static,
+) -> Option<R> {
+    crate::host::w::on_core(|provided| provided_first::<T>(provided).map(|v| f(&v))).flatten()
+}
+
+pub(in crate::host::net) fn on_core_local_cb<A>(
+    done: Box<dyn FnOnce(A)>,
+    fallback: impl FnOnce() -> A,
+    work: impl FnOnce(&Provided, Box<dyn FnOnce(A)>),
+) {
+    let mut done = Some(done);
+    let started = crate::host::w::on_core_local(|provided| {
+        if let Some(done) = done.take() {
+            work(provided, done);
+        }
+    });
+    if !started && let Some(done) = done.take() {
+        done(fallback());
+    }
+}
+
+pub(in crate::host::net) fn parse_view_id(id: f64) -> Option<ViewId> {
+    (id.is_finite() && id.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&id))
+        .then_some(ViewId(id as u32))
+}
 
 pub fn install(hosts: &mut Hosts, cx: &HostContext) {
     let spawn: http::Spawn = Arc::new(|future| {

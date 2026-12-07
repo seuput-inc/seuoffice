@@ -7,9 +7,7 @@ use jscompat::JsonValue;
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
 use main_core::packages::ai_search::search_tools::{SearchAnswer, SearchOptions};
 use main_core::packages::ai_search::tool_capabilities::ai_tool_capabilities;
-use main_core::packages::ai_search::tool_routing::{
-    AiToolCallContext, AiToolCallPath, ToolRoutingState,
-};
+use main_core::packages::ai_search::tool_routing::{AiToolCallContext, AiToolCallPath};
 use main_core::packages::i18n::Lang;
 use main_core::slides::ai_ipc::{ImageDecoder, MediaToolOptions};
 use shell_contract::runtime::CancelToken;
@@ -17,7 +15,7 @@ use shell_ipc_a::ai_core::{AiCoreHost, RemoteImage};
 use shell_ipc_a::slides_ai::SlidesAiHost;
 
 use super::native_image::Decoder;
-use super::{UiLang, codec, codex_image_available, fetch, read_url, search, subscription_statuses};
+use super::{UiLang, codec, fetch, read_url, search, subscription_statuses, tool_routing_state};
 
 /// `{ path, statuses?, dataDir? }`
 fn context_of(value: &JsonValue) -> AiToolCallContext {
@@ -41,11 +39,7 @@ fn context_of(value: &JsonValue) -> AiToolCallContext {
 /// `aiToolCapabilities(settings, context)` over the registered native generator
 /// and the subscription service's current availability.
 fn tool_capabilities(settings: &JsonValue, context: &JsonValue) -> JsonValue {
-    let mut state = ToolRoutingState::default();
-    state
-        .image_backend
-        .set_codex_image_generation_available(codex_image_available());
-    state.codex_generator_registered = true;
+    let state = tool_routing_state();
     match ai_tool_capabilities(&state, Some(settings), &context_of(context), &|name| {
         std::env::var(name).ok()
     }) {

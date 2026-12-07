@@ -38,12 +38,19 @@ mod settings;
 mod shared;
 mod subscription_text;
 
-use std::sync::{Arc, OnceLock};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
-use jscompat::{JsObject, JsonValue};
+use jscompat::{JsObject, JsonValue, json_parse};
+use main_core::packages::ai_provider::legacy_settings::normalize_ai_settings;
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
 use main_core::packages::ai_provider::subscription_ipc::shared_subscription_statuses;
-use main_core::packages::ai_provider::task::JsError;
+use main_core::packages::ai_provider::task::{JsError, Rt, Signal};
+use main_core::packages::ai_search::tool_routing::ToolRoutingState;
 use main_core::packages::i18n::{Lang, document_locale_for, normalize_lang};
 use shell_contract::hosts::Hosts;
 use shell_contract::ids::ViewId;
@@ -54,6 +61,7 @@ use shell_ipc_a::app_ai_image::{
     AppAiImageHost, AppAiImageHostHandle, CodexImage, CodexImageRequest, CodexImageRoute,
 };
 use shell_ipc_a::outbound::{OutboundShell, OutboundShellHost};
+use shell_ipc_a::runtime::Driver;
 use shell_ipc_a::shell_ai_prefs::{ShellUi, ShellUiHost};
 use shell_ipc_a::subscription::{SubscriptionShared, SubscriptionShell, SubscriptionShellHost};
 use shell_ipc_w::editor_files::UiLanguageHost;
@@ -61,7 +69,109 @@ use tauri::{AppHandle, Manager};
 
 use super::super::HostContext;
 use super::super::secrets::CODEC;
+use super::{on_core_provided, provided_first};
+use crate::host::w::post_core;
 use crate::views::ViewTable;
+
+thread_local! {
+    static AI_RUNS: RefCell<HashMap<u64, (Driver, Signal)>> = RefCell::new(HashMap::new());
+}
+static AI_RUN_NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub(super) enum RunTaskError {
+    Provider(JsError),
+    Unavailable,
+    Aborted,
+    TimedOut,
+}
+
+fn abort_ai_run(id: u64) {
+    post_core(move |_, _| {
+        if let Some((driver, signal)) = AI_RUNS.with(|runs| runs.borrow().get(&id).cloned()) {
+            signal.abort(Some(JsError::abort()));
+            driver.run(async {}, |_| {});
+        }
+    });
+}
+
+pub(super) fn run_subscription_task<T, F, Fut>(
+    cancel: &CancelToken,
+    timeout: Option<Duration>,
+    wait_after_abort: bool,
+    build: F,
+) -> Result<T, RunTaskError>
+where
+    T: Send + 'static,
+    F: FnOnce(&SubscriptionShared, Driver, Rt, Signal) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, JsError>> + 'static,
+{
+    let id = AI_RUN_NEXT.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::sync_channel(1);
+    post_core(move |provided, _| {
+        let Some(subscription) = provided_first::<SubscriptionShared>(provided) else {
+            let _ = tx.send(Err(JsError::error("AI runtime is unavailable")));
+            return;
+        };
+        let driver = subscription.driver();
+        let rt = driver.rt();
+        let signal = rt.controller();
+        AI_RUNS.with(|runs| {
+            runs.borrow_mut()
+                .insert(id, (driver.clone(), signal.clone()));
+        });
+        let fut = build(&subscription, driver.clone(), rt, signal);
+        driver.run(fut, move |result| {
+            AI_RUNS.with(|runs| {
+                runs.borrow_mut().remove(&id);
+            });
+            let _ = tx.send(result);
+        });
+    });
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let mut aborted = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => return Err(RunTaskError::Provider(error)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(RunTaskError::Unavailable),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let cancelled = cancel.is_cancelled();
+                let expired = deadline.is_some_and(|d| Instant::now() >= d);
+                if cancelled || expired {
+                    if wait_after_abort {
+                        if !aborted {
+                            aborted = true;
+                            abort_ai_run(id);
+                        }
+                    } else {
+                        abort_ai_run(id);
+                        return Err(if cancelled {
+                            RunTaskError::Aborted
+                        } else {
+                            RunTaskError::TimedOut
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn load_normalized_settings(settings_path: &str) -> JsonValue {
+    let stored = std::fs::read_to_string(settings_path)
+        .ok()
+        .and_then(|s| json_parse(&s).ok());
+    normalize_ai_settings(codec(), stored.as_ref(), None)
+}
+
+pub(super) fn tool_routing_state() -> ToolRoutingState {
+    let mut state = ToolRoutingState::default();
+    state
+        .image_backend
+        .set_codex_image_generation_available(codex_image_available());
+    state.codex_generator_registered = true;
+    state
+}
 
 /// The language of the UI: W's `UiLanguage`, taken once from [`Hosts`] (W's
 /// hosts are installed before these). `ko` where the shell has none.
@@ -86,25 +196,15 @@ fn codec() -> Option<&'static dyn AiSecretCodec> {
 /// `sharedSubscriptionStatuses()`: the subscription service's state lives on
 /// the core thread. `{}` before the subscription port registered.
 pub(crate) fn subscription_statuses() -> JsonValue {
-    super::super::w::on_core(|provided| {
-        provided
-            .all::<SubscriptionShared>()
-            .first()
-            .map(|shared| shared_subscription_statuses(&shared.ipc))
-    })
-    .flatten()
-    .unwrap_or_else(|| JsonValue::Object(JsObject::new()))
+    on_core_provided::<SubscriptionShared, _>(|shared| shared_subscription_statuses(&shared.ipc))
+        .unwrap_or_else(|| JsonValue::Object(JsObject::new()))
 }
 
 /// `codexImageGenerationAvailable()`, from the subscription service's state
 fn codex_image_available() -> bool {
-    super::super::w::on_core(|provided| {
-        provided
-            .all::<SubscriptionShared>()
-            .first()
-            .map(|shared| shared.image.borrow().codex_image_generation_available())
+    on_core_provided::<SubscriptionShared, _>(|shared| {
+        shared.image.borrow().codex_image_generation_available()
     })
-    .flatten()
     .unwrap_or(false)
 }
 
@@ -129,33 +229,22 @@ fn window_of(app: &AppHandle, views: &ViewTable, view: ViewId) -> Option<tauri::
     app.get_window(&views.label_of_window(window)?)
 }
 
-/// `NamingContext`
-struct Naming {
-    lang: UiLang,
-}
-
-impl NamingContext for Naming {
+impl NamingContext for UiLang {
     fn subscription_statuses(&self) -> JsonValue {
         subscription_statuses()
     }
 
     fn ui_lang(&self) -> String {
-        self.lang.code()
+        self.code()
     }
 }
 
-/// `OutboundShell`
-struct Outbound {
-    lang: UiLang,
-}
-
-impl OutboundShell for Outbound {
+impl OutboundShell for UiLang {
     fn lang(&self) -> Lang {
-        self.lang.get()
+        self.get()
     }
 }
 
-/// `AppAiImageHost`
 struct AppImage;
 
 impl AppAiImageHost for AppImage {
@@ -187,14 +276,9 @@ impl AppAiImageHost for AppImage {
     }
 }
 
-/// `SubscriptionShell`
-struct Subscription {
-    lang: UiLang,
-}
-
-impl SubscriptionShell for Subscription {
+impl SubscriptionShell for UiLang {
     fn ui_lang(&self) -> String {
-        self.lang.code()
+        self.code()
     }
 
     fn login_window_text(&self, lang: &str, provider: &str) -> JsonValue {
@@ -218,14 +302,9 @@ impl SubscriptionShell for Subscription {
     }
 }
 
-/// `ShellUi`
-struct Ui {
-    lang: UiLang,
-}
-
-impl ShellUi for Ui {
+impl ShellUi for UiLang {
     fn document_locale(&self) -> String {
-        document_locale_for(Some(self.lang.get().as_str()))
+        document_locale_for(Some(self.get().as_str()))
     }
 
     /// `win.restore()`, `win.show()`, `win.focus()`, `tabManager.openHomeTab()`: the
@@ -245,34 +324,29 @@ impl ShellUi for Ui {
 pub fn install(hosts: &mut Hosts, cx: &HostContext) {
     codex_image::configure(crate::paths::ShellPaths::new().path(PathName::UserData));
     let lang = UiLang(hosts.get::<UiLanguageHost>().cloned());
+    let shared_lang = Arc::new(lang.clone());
 
     let pending: PendingAiDocsHost = Arc::new(PendingAiDocs::default());
     let _ = PENDING_DOCS.set(pending.clone());
     hosts.insert(pending);
 
-    let core: shell_ipc_a::ai_core::AiCoreHostHandle =
-        Arc::new(shared::AiCore { lang: lang.clone() });
-    hosts.insert(core);
-    let slides: shell_ipc_a::slides_ai::SlidesAiHostHandle =
-        Arc::new(shared::Slides::new(lang.clone()));
-    hosts.insert(slides);
-    let naming: NamingContextHost = Arc::new(Naming { lang: lang.clone() });
-    hosts.insert(naming);
-    let outbound: OutboundShellHost = Arc::new(Outbound { lang: lang.clone() });
-    hosts.insert(outbound);
-    let image: AppAiImageHostHandle = Arc::new(AppImage);
-    hosts.insert(image);
-    let subscription: SubscriptionShellHost = Arc::new(Subscription { lang: lang.clone() });
-    hosts.insert(subscription);
-    let ui: ShellUiHost = Arc::new(Ui { lang: lang.clone() });
-    hosts.insert(ui);
-    let free: shell_ipc_a::free_ai::FreeAiHostHandle = Arc::new(free::FreeAi::new(
+    hosts
+        .insert(Arc::new(shared::AiCore { lang: lang.clone() })
+            as shell_ipc_a::ai_core::AiCoreHostHandle);
+    hosts
+        .insert(Arc::new(shared::Slides::new(lang.clone()))
+            as shell_ipc_a::slides_ai::SlidesAiHostHandle);
+    hosts.insert(shared_lang.clone() as NamingContextHost);
+    hosts.insert(shared_lang.clone() as OutboundShellHost);
+    hosts.insert(Arc::new(AppImage) as AppAiImageHostHandle);
+    hosts.insert(shared_lang.clone() as SubscriptionShellHost);
+    hosts.insert(shared_lang as ShellUiHost);
+    hosts.insert(Arc::new(free::FreeAi::new(
         lang.clone(),
         cx.app.clone(),
         cx.ui.clone(),
         cx.views.clone(),
-    ));
-    hosts.insert(free);
+    )) as shell_ipc_a::free_ai::FreeAiHostHandle);
 
     hosts.insert(shell_ipc_a::shell_ai_prefs::factory());
     hosts.insert(shell_ipc_a::outbound::factory());

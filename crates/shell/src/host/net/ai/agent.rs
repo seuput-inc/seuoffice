@@ -32,7 +32,6 @@ use main_core::shell::agent::agent_session_folders::ExecRequest;
 use main_core::shell::agent::agent_sessions::{AgentSessionOptions, AgentSkillBundle};
 use main_core::shell::agent::agent_skills::{AgentSkillListEntry, DeckEntry};
 use main_core::shell::agent::agent_window::{TemplatePreviewInput, TemplatePreviewOutcome};
-use main_core::shell::app_settings::read_app_settings;
 use main_core::shell::user_skills::template_tabs::PreviewInput;
 use main_core::shell::user_skills::user_skills_service::{AgentEnabledSkill, Failure};
 use shell_contract::hosts::Hosts;
@@ -52,13 +51,19 @@ use super::{UiLang, subscription_statuses};
 use crate::host::HostContext;
 use crate::host::app_mcp::{self, AgentMcpEnv};
 use crate::host::d2::docs_tabs;
+use crate::host::net::{current_theme, on_core_local_cb, on_core_provided, provided_first};
 use crate::host::update;
-use crate::host::w::on_core;
 use crate::paths::ShellPaths;
 
 /// The skills port is not registered
 fn no_skills_port() -> String {
     "the skills port is not built".to_owned()
+}
+
+fn with_skills_core<R: Send + 'static>(
+    f: impl FnOnce(&SkillsCore) -> R + Send + 'static,
+) -> Result<R, String> {
+    on_core_provided::<SkillsCore, _>(f).ok_or_else(no_skills_port)
 }
 
 /// What a skills method ended with other than its value: its reason
@@ -96,16 +101,6 @@ fn enabled_json(skill: &AgentEnabledSkill) -> JsonValue {
         entries.push(("plugin", text(plugin)));
     }
     object(entries)
-}
-
-/// `currentTheme()`: the saved choice, else `system`
-fn current_theme() -> String {
-    let path = ShellPaths::new().settings_file();
-    let settings = read_app_settings(&path.to_string_lossy());
-    match settings.get("theme") {
-        Some(JsonValue::String(theme)) if theme == "light" || theme == "dark" => theme.clone(),
-        _ => "system".to_owned(),
-    }
 }
 
 /// `process.kill(pid, 0)` did not throw, or threw `EPERM`
@@ -239,14 +234,7 @@ impl AgentServices for Services {
 
     /// `[...tabManager.openFilePaths(), ...detachedFilePaths()]`
     fn open_documents(&self) -> Vec<String> {
-        on_core(|provided| {
-            provided
-                .all::<TabsState>()
-                .first()
-                .map(|tabs| tabs.all_file_paths())
-        })
-        .flatten()
-        .unwrap_or_default()
+        on_core_provided::<TabsState, _>(|tabs| tabs.all_file_paths()).unwrap_or_default()
     }
 
     /// `routeDocumentPath(path)`: false where the file is not there or no editor takes its type;
@@ -269,28 +257,15 @@ impl AgentServices for Services {
     }
 
     fn list_skills(&self) -> Result<Vec<AgentSkillListEntry>, String> {
-        let listed = on_core(|provided| {
-            provided
-                .all::<SkillsCore>()
-                .first()
-                .map(|core| core.list().map_err(reason))
-        })
-        .flatten()
-        .ok_or_else(no_skills_port)?;
-        Ok(listed?.iter().map(list_entry).collect())
+        let listed = with_skills_core(|core| core.list().map_err(reason))??;
+        Ok(listed.iter().map(list_entry).collect())
     }
 
     fn enabled_for_agent(&self, folder: &str) -> Result<Vec<JsonValue>, String> {
         let folder = folder.to_owned();
-        let enabled = on_core(move |provided| {
-            provided
-                .all::<SkillsCore>()
-                .first()
-                .map(|core| core.enabled_for_agent(Some(&folder)).map_err(reason))
-        })
-        .flatten()
-        .ok_or_else(no_skills_port)?;
-        Ok(enabled?.iter().map(enabled_json).collect())
+        let enabled =
+            with_skills_core(move |core| core.enabled_for_agent(Some(&folder)).map_err(reason))??;
+        Ok(enabled.iter().map(enabled_json).collect())
     }
 
     fn enabled_for_agent_task(
@@ -298,14 +273,7 @@ impl AgentServices for Services {
         folder: &str,
     ) -> Result<Box<dyn FnOnce() -> Result<Vec<JsonValue>, String> + Send>, String> {
         let folder = folder.to_owned();
-        let task = on_core(move |provided| {
-            provided
-                .all::<SkillsCore>()
-                .first()
-                .map(|core| core.enabled_for_agent_task(Some(folder)))
-        })
-        .flatten()
-        .ok_or_else(no_skills_port)?;
+        let task = with_skills_core(move |core| core.enabled_for_agent_task(Some(folder)))?;
         Ok(Box::new(move || {
             let enabled = task().map_err(reason)?;
             Ok(enabled.iter().map(enabled_json).collect())
@@ -340,34 +308,30 @@ impl AgentServices for Services {
             proposal,
             draft: input.draft.as_ref().map(json_value_to_serde),
         };
-        let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let local = pending.clone();
-        let started = crate::host::w::on_core_local(move |provided| {
-            let Some(done) = local.borrow_mut().take() else {
-                return;
-            };
-            let Some(core) = provided.all::<TemplateTabsCore>().into_iter().next() else {
-                return done(Err(no_skills_port()));
-            };
-            core.open_preview(
-                owner,
-                &preview,
-                Box::new(move |opened| {
-                    done(match opened {
-                        Ok((tab_id, preview_id)) => {
-                            Ok(TemplatePreviewOutcome::Opened { tab_id, preview_id })
-                        }
-                        Err(Failure::Fail(fail)) => Ok(TemplatePreviewOutcome::Refused {
-                            reason: fail.reason,
-                        }),
-                        Err(thrown) => Err(reason(thrown)),
-                    })
-                }),
-            );
-        });
-        if !started && let Some(done) = pending.borrow_mut().take() {
-            done(Err("Core services are not available".into()));
-        }
+        on_core_local_cb(
+            done,
+            || Err("Core services are not available".into()),
+            |provided, done| {
+                let Some(core) = provided_first::<TemplateTabsCore>(provided) else {
+                    return done(Err(no_skills_port()));
+                };
+                core.open_preview(
+                    owner,
+                    &preview,
+                    Box::new(move |opened| {
+                        done(match opened {
+                            Ok((tab_id, preview_id)) => {
+                                Ok(TemplatePreviewOutcome::Opened { tab_id, preview_id })
+                            }
+                            Err(Failure::Fail(fail)) => Ok(TemplatePreviewOutcome::Refused {
+                                reason: fail.reason,
+                            }),
+                            Err(thrown) => Err(reason(thrown)),
+                        })
+                    }),
+                );
+            },
+        );
     }
 
     fn has_app_mcp(&self) -> bool {

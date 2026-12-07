@@ -1,8 +1,3 @@
-use super::super::registry::{
-    OpContext, SlideTarget, field, op_name, record, resolve_element, resolve_slide, string,
-};
-use super::{number, rect};
-use base64::Engine;
 use jscompat::JsNum;
 use pptx_engine::insert::{self, NewPictureOptions};
 use pptx_engine::media_insert::{
@@ -10,76 +5,15 @@ use pptx_engine::media_insert::{
 };
 use pptx_engine::narration::{self, NarrationAudio};
 use pptx_engine::types::{Model3dRotation, SlideElement};
-use shell_contract::{BytesKind, IpcValue};
+use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
-fn bytes(value: Option<&IpcValue>, op: &str, name: &str) -> Result<Vec<u8>, String> {
-    let error = || {
-        format!(
-            "op \"{op}\" needs \"{name}\": image/media bytes (base64 string, data URL, or Uint8Array)."
-        )
-    };
-    match value {
-        Some(IpcValue::Bytes(BytesKind::Uint8Array, b)) if !b.is_empty() => Ok(b.clone()),
-        Some(IpcValue::String(s)) if !s.is_empty() => {
-            let b64 = if s.starts_with("data:") {
-                s.split_once(',').map_or(s.as_str(), |(_, v)| v)
-            } else {
-                s.as_str()
-            };
-            let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-            let unpadded = clean.trim_end_matches('=');
-            if unpadded.is_empty()
-                || clean.len() - unpadded.len() > 2
-                || !unpadded
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-            {
-                return Err(error());
-            }
-            let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(unpadded)
-                .map_err(|_| error())?;
-            if decoded.is_empty() {
-                Err(error())
-            } else {
-                Ok(decoded)
-            }
-        }
-        _ => Err(error()),
-    }
-}
-fn ext(value: Option<&IpcValue>, supplied: Option<&IpcValue>) -> Option<String> {
-    if let Some(s) = supplied.and_then(string).filter(|s| !s.is_empty()) {
-        return Some(s.into());
-    }
-    let s = value.and_then(string)?.strip_prefix("data:")?;
-    let mime = s.split([';', ',']).next()?;
-    Some(
-        match mime {
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/gif" => "gif",
-            "image/bmp" => "bmp",
-            "image/webp" => "webp",
-            "image/tiff" => "tif",
-            "video/mp4" => "mp4",
-            "video/quicktime" => "mov",
-            "video/webm" => "webm",
-            "audio/mpeg" => "mp3",
-            "audio/wav" => "wav",
-            "audio/mp4" => "m4a",
-            _ => return None,
-        }
-        .into(),
-    )
-}
-fn explicit_ext(op: &IpcValue) -> Option<String> {
-    field(op, "ext")
-        .and_then(string)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
+use super::super::registry::{
+    OpContext, SlideTarget, decode_media_bytes, ensure_op, field, is_true, nonempty_str, now_ms,
+    num_field, op_name, parse_emu_rect, present, record, resolve_element, resolve_element_id,
+    resolve_media_ext, resolve_slide, slide_elements, str_field, text,
+};
+
 fn poster(op: &IpcValue) -> Result<Option<MediaBytes>, String> {
     let Some(p) = field(op, "poster").filter(|p| {
         !matches!(
@@ -90,15 +24,13 @@ fn poster(op: &IpcValue) -> Result<Option<MediaBytes>, String> {
         return Ok(None);
     };
     let data = field(p, "bytes");
-    let extension = ext(data, field(p, "ext"));
-    let data = bytes(data, "addMedia", "poster.bytes")?;
-    let extension = extension
+    let extension = resolve_media_ext(data, field(p, "ext"), true);
+    let data = decode_media_bytes(data, "addMedia", "poster.bytes")?;
+    let ext = extension
         .ok_or_else(|| "op \"addMedia\" needs \"poster.ext\" when a poster is given.".to_owned())?;
-    Ok(Some(MediaBytes {
-        bytes: data,
-        ext: extension,
-    }))
+    Ok(Some(MediaBytes { bytes: data, ext }))
 }
+
 fn known(name: &str) -> bool {
     matches!(
         name,
@@ -111,37 +43,38 @@ fn known(name: &str) -> bool {
             | "setModel3dView"
     )
 }
+
+fn media_ext(op: &IpcValue, name: &str) -> Option<String> {
+    if matches!(name, "addPicture" | "replacePicture" | "addMedia") {
+        resolve_media_ext(field(op, "bytes"), field(op, "ext"), true)
+    } else {
+        nonempty_str(op, "ext").map(str::to_owned)
+    }
+}
+
 fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> {
     let name = op_name(op);
     if matches!(name, "replacePicture" | "setModel3dView") {
         let (target, index) = resolve_element(ctx, op, false)?;
         if name == "setModel3dView" {
-            let el = &ctx
-                .slide(&target)
-                .elements
-                .as_ref()
-                .expect("resolved elements")[index];
-            if !matches!(el, SlideElement::Picture(p) if p.model3d.is_some()) {
-                return Err(format!(
-                    "op \"setModel3dView\": element \"{}\" is not a 3D model.",
-                    el.id()
-                ));
-            }
+            let el = &slide_elements(ctx.slide(&target))[index];
+            ensure_op!(
+                matches!(el, SlideElement::Picture(p) if p.model3d.is_some()),
+                "op \"setModel3dView\": element \"{}\" is not a 3D model.",
+                el.id()
+            );
             for axis in ["ax", "ay", "az"] {
-                if !number(field(op, axis)).is_some_and(f64::is_finite) {
-                    return Err(format!(
-                        "op \"setModel3dView\": \"{axis}\" must be a finite number."
-                    ));
-                }
+                ensure_op!(
+                    num_field(op, axis).is_some_and(f64::is_finite),
+                    "op \"setModel3dView\": \"{axis}\" must be a finite number."
+                );
             }
-            if let Some(p) = field(op, "poster").filter(|v| !matches!(v, IpcValue::Undefined)) {
-                bytes(Some(p), name, "poster")?;
-                if field(op, "posterExt")
-                    .and_then(string)
-                    .is_none_or(str::is_empty)
-                {
-                    return Err("op \"setModel3dView\" needs \"posterExt\" with \"poster\".".into());
-                }
+            if let Some(p) = field(op, "poster").filter(|v| present(Some(v))) {
+                decode_media_bytes(Some(p), name, "poster")?;
+                ensure_op!(
+                    nonempty_str(op, "posterExt").is_some(),
+                    "op \"setModel3dView\" needs \"posterExt\" with \"poster\"."
+                );
             }
             return Ok(());
         }
@@ -152,19 +85,14 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
         return Ok(());
     }
     if matches!(name, "addPicture" | "addMedia" | "addModel3d") {
-        rect(op)?;
+        parse_emu_rect(op, "offset", false)?;
     }
-    bytes(field(op, "bytes"), name, "bytes")?;
-    let extension = if matches!(name, "addPicture" | "replacePicture" | "addMedia") {
-        ext(field(op, "bytes"), field(op, "ext"))
-    } else {
-        explicit_ext(op)
-    };
-    if name == "addMedia" && !matches!(field(op, "kind").and_then(string), Some("audio" | "video"))
-    {
-        return Err("op \"addMedia\" needs \"kind\": \"video\" or \"audio\".".into());
-    }
-    if extension.is_none() {
+    decode_media_bytes(field(op, "bytes"), name, "bytes")?;
+    ensure_op!(
+        name != "addMedia" || matches!(str_field(op, "kind"), Some("audio" | "video")),
+        "op \"addMedia\" needs \"kind\": \"video\" or \"audio\"."
+    );
+    if media_ext(op, name).is_none() {
         return Err(match name {
             "addPicture" => {
                 "op \"addPicture\" needs \"ext\": the image extension (png/jpg/…).".into()
@@ -176,42 +104,29 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
     if name == "addMedia" {
         poster(op)?;
     }
-    if name == "addNarration" && !number(field(op, "durationMs")).is_some_and(f64::is_finite) {
-        return Err("op \"addNarration\": \"durationMs\" must be a finite number.".into());
-    }
+    ensure_op!(
+        name != "addNarration" || num_field(op, "durationMs").is_some_and(f64::is_finite),
+        "op \"addNarration\": \"durationMs\" must be a finite number."
+    );
     Ok(())
 }
+
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
-    if known(op_name(op)) {
-        Some(validate_inner(op, ctx))
-    } else {
-        None
-    }
+    known(op_name(op)).then(|| validate_inner(op, ctx))
 }
+
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
-    if !known(op_name(op)) {
-        return None;
-    }
-    Some((|| {
+    known(op_name(op)).then(|| {
         validate_inner(op, ctx)?;
         let name = op_name(op);
         let mut result = record(op);
         let (target, id) = if matches!(name, "replacePicture" | "setModel3dView") {
-            let (target, at) = resolve_element(ctx, op, false)?;
-            let id = ctx
-                .slide(&target)
-                .elements
-                .as_ref()
-                .expect("resolved elements")[at]
-                .id()
-                .to_owned();
+            let (target, _, id) = resolve_element_id(ctx, op, false)?;
             (target, id)
         } else {
             (resolve_slide(ctx, op, false)?, String::new())
         };
-        let SlideTarget::Slide(index) = target else {
-            unreachable!()
-        };
+        let SlideTarget::Slide(index) = target else { unreachable!() };
         if name == "clearNarration" {
             narration::clear_narration(ctx.opened, index)?;
             return Ok(result);
@@ -219,199 +134,146 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
         let uuid = jscompat::random_uuid();
         if name == "setModel3dView" {
             let poster = field(op, "poster")
-                .filter(|v| !matches!(v, IpcValue::Undefined))
+                .filter(|v| present(Some(v)))
                 .map(|v| {
                     Ok::<_, String>(MediaBytes {
-                        bytes: bytes(Some(v), name, "poster")?,
-                        ext: field(op, "posterExt").and_then(string).unwrap_or("").into(),
+                        bytes: decode_media_bytes(Some(v), name, "poster")?,
+                        ext: str_field(op, "posterExt").unwrap_or("").into(),
                     })
                 })
                 .transpose()?;
             let view = Model3dView {
                 rot: Model3dRotation {
-                    ax: JsNum(number(field(op, "ax")).unwrap_or_default()),
-                    ay: JsNum(number(field(op, "ay")).unwrap_or_default()),
-                    az: JsNum(number(field(op, "az")).unwrap_or_default()),
+                    ax: JsNum(num_field(op, "ax").unwrap_or_default()),
+                    ay: JsNum(num_field(op, "ay").unwrap_or_default()),
+                    az: JsNum(num_field(op, "az").unwrap_or_default()),
                 },
                 poster,
             };
-            if !media_insert::set_model3d_view(ctx.opened, index, &id, &view)? {
-                return Err(format!(
-                    "op \"setModel3dView\": element \"{id}\" could not be turned."
-                ));
-            }
+            ensure_op!(
+                media_insert::set_model3d_view(ctx.opened, index, &id, &view)?,
+                "op \"setModel3dView\": element \"{id}\" could not be turned."
+            );
             return Ok(result);
         }
-        let data = bytes(field(op, "bytes"), name, "bytes")?;
-        let extension = if matches!(name, "addPicture" | "replacePicture" | "addMedia") {
-            ext(field(op, "bytes"), field(op, "ext"))
-        } else {
-            explicit_ext(op)
-        }
-        .unwrap_or_default();
-        let label = field(op, "name")
-            .and_then(string)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let data = decode_media_bytes(field(op, "bytes"), name, "bytes")?;
+        let extension = media_ext(op, name).unwrap_or_default();
+        let label = nonempty_str(op, "name").map(str::to_owned);
         let created = match name {
             "addPicture" => {
                 let opts = NewPictureOptions {
                     bytes: data,
                     ext: extension.clone(),
-                    offset: rect(op)?,
+                    offset: parse_emu_rect(op, "offset", false)?,
                     name: label,
-                    descr: field(op, "descr")
-                        .and_then(string)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    descr: nonempty_str(op, "descr").map(str::to_owned),
                 };
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|e| e.to_string())?
-                    .as_millis() as f64;
-                let picture = insert::add_picture(ctx.opened, index, &opts, &uuid, now)?.ok_or_else(|| format!("op \"addPicture\": unsupported image format \".{extension}\" (png/jpg/jpeg/gif/bmp/webp/tif supported)."))?;
-                Some(
-                    picture
-                        .id
-                        .as_deref()
-                        .expect("inserted picture has an id")
-                        .to_owned(),
-                )
+                let picture = insert::add_picture(ctx.opened, index, &opts, &uuid, now_ms()?)?
+                    .ok_or_else(|| format!("op \"addPicture\": unsupported image format \".{extension}\" (png/jpg/jpeg/gif/bmp/webp/tif supported)."))?;
+                Some(picture.id.as_deref().expect("inserted picture has an id").to_owned())
             }
             "replacePicture" => {
-                if !pptx_engine::deck::shape::replace_picture_bytes(
-                    ctx.opened,
-                    index,
-                    &id,
-                    &data,
-                    &extension,
-                    matches!(field(op, "keepSrcRect"), Some(IpcValue::Bool(true))),
-                )? {
-                    return Err(format!(
-                        "op \"replacePicture\": element \"{id}\" is not a picture or the format \".{extension}\" is unsupported."
-                    ));
-                }
+                ensure_op!(
+                    pptx_engine::deck::shape::replace_picture_bytes(
+                        ctx.opened, index, &id, &data, &extension, is_true(op, "keepSrcRect"),
+                    )?,
+                    "op \"replacePicture\": element \"{id}\" is not a picture or the format \".{extension}\" is unsupported."
+                );
                 None
             }
             "addMedia" => {
                 let opts = NewMediaOptions {
-                    kind: if field(op, "kind").and_then(string) == Some("video") {
-                        NewMediaKind::Video
-                    } else {
-                        NewMediaKind::Audio
-                    },
+                    kind: if str_field(op, "kind") == Some("video") { NewMediaKind::Video } else { NewMediaKind::Audio },
                     bytes: data,
                     ext: extension,
                     poster: poster(op)?,
-                    offset: rect(op)?,
+                    offset: parse_emu_rect(op, "offset", false)?,
                     name: label,
                 };
-                Some(
-                    media_insert::add_media(ctx.opened, index, &opts, &uuid)?.ok_or_else(|| {
-                        "op \"addMedia\": the media could not be embedded.".to_owned()
-                    })?,
-                )
+                Some(media_insert::add_media(ctx.opened, index, &opts, &uuid)?
+                    .ok_or_else(|| "op \"addMedia\": the media could not be embedded.".to_owned())?)
             }
             "addNarration" => {
                 let audio = NarrationAudio {
                     bytes: data,
                     ext: extension,
-                    duration_ms: JsNum(number(field(op, "durationMs")).unwrap_or_default()),
+                    duration_ms: JsNum(num_field(op, "durationMs").unwrap_or_default()),
                 };
-                let id = narration::add_narration(ctx.opened, index, &audio, &uuid)?.ok_or_else(
-                    || "op \"addNarration\": the narration could not be embedded.".to_owned(),
-                )?;
+                let id = narration::add_narration(ctx.opened, index, &audio, &uuid)?
+                    .ok_or_else(|| "op \"addNarration\": the narration could not be embedded.".to_owned())?;
                 narration::set_show_narration(ctx.opened)?;
                 Some(id)
             }
             "addModel3d" => {
                 let model_poster: Option<MediaBytes> = field(op, "poster")
-                    .filter(|v| {
-                        !matches!(
-                            v,
-                            IpcValue::Undefined | IpcValue::Null | IpcValue::Bool(false)
-                        )
-                    })
+                    .filter(|v| !matches!(v, IpcValue::Undefined | IpcValue::Null | IpcValue::Bool(false)))
                     .map(super::ipc_de::decode)
                     .transpose()?;
                 let opts = NewModel3dOptions {
                     bytes: data,
                     ext: extension,
                     poster: model_poster,
-                    offset: rect(op)?,
+                    offset: parse_emu_rect(op, "offset", false)?,
                     name: label,
                     rot: None,
                 };
-                Some(
-                    media_insert::add_model3d(ctx.opened, index, &opts, &uuid)?.ok_or_else(
-                        || "op \"addModel3d\": the model could not be embedded.".to_owned(),
-                    )?,
-                )
+                Some(media_insert::add_model3d(ctx.opened, index, &opts, &uuid)?
+                    .ok_or_else(|| "op \"addModel3d\": the model could not be embedded.".to_owned())?)
             }
             _ => unreachable!(),
         };
-        result.created = created.map(|id| vec![IpcValue::String(id)]);
+        result.created = created.map(|id| vec![text(id)]);
         Ok(result)
-    })())
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::registry::ipc_obj;
     use super::*;
+
     #[test]
     fn media_data_urls_decode_and_hint_extension() {
-        let input = IpcValue::String("data:image/png;base64, aGk= ".into());
-        assert_eq!(bytes(Some(&input), "addPicture", "bytes").unwrap(), b"hi");
-        assert_eq!(ext(Some(&input), None).as_deref(), Some("png"));
+        let input = text("data:image/png;base64, aGk= ");
         assert_eq!(
-            ext(
-                Some(&IpcValue::String("data:image/svg+xml;base64,aGk=".into())),
-                None
-            ),
+            decode_media_bytes(Some(&input), "addPicture", "bytes").unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            resolve_media_ext(Some(&input), None, true).as_deref(),
+            Some("png")
+        );
+        assert_eq!(
+            resolve_media_ext(Some(&text("data:image/svg+xml;base64,aGk=")), None, true),
             None
         );
         assert!(
-            bytes(Some(&IpcValue::String("!!!!".into())), "addMedia", "bytes")
+            decode_media_bytes(Some(&text("!!!!")), "addMedia", "bytes")
                 .unwrap_err()
                 .contains("bytes")
         );
     }
+
     #[test]
     fn image_data_url_lands_and_unsupported_image_reports_format() {
         let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
         let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        let mut ctx = OpContext {
-            opened: &mut opened,
-            parts: Default::default(),
-            touched_parts: Default::default(),
-            withhold: false,
+        let mut ctx = OpContext::new(&mut opened);
+        let input = ipc_obj! {
+            "op" => text("addPicture"),
+            "target" => ipc_obj! { "slide" => IpcValue::Number(0.0) },
+            "offset" => ipc_obj! {
+                "x" => IpcValue::Number(0.0), "y" => IpcValue::Number(0.0),
+                "cx" => IpcValue::Number(100.0), "cy" => IpcValue::Number(100.0),
+            },
+            "bytes" => text("data:image/png;base64,aGk="),
         };
-        let input = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("addPicture".into())),
-            (
-                "target".into(),
-                IpcValue::Object(vec![("slide".into(), IpcValue::Number(0.0))]),
-            ),
-            (
-                "offset".into(),
-                IpcValue::Object(vec![
-                    ("x".into(), IpcValue::Number(0.0)),
-                    ("y".into(), IpcValue::Number(0.0)),
-                    ("cx".into(), IpcValue::Number(100.0)),
-                    ("cy".into(), IpcValue::Number(100.0)),
-                ]),
-            ),
-            (
-                "bytes".into(),
-                IpcValue::String("data:image/png;base64,aGk=".into()),
-            ),
-        ]);
         validate(&input, &mut ctx).unwrap().unwrap();
         let record = apply(&input, &mut ctx).unwrap().unwrap();
         assert_eq!(record.created.unwrap().len(), 1);
         let mut unsupported = input.clone();
         if let IpcValue::Object(fields) = &mut unsupported {
-            fields.push(("ext".into(), IpcValue::String("svg".into())));
+            fields.push(("ext".into(), text("svg")));
         }
         let error = apply(&unsupported, &mut ctx).unwrap().unwrap_err();
         assert!(error.contains("unsupported image format \".svg\""));

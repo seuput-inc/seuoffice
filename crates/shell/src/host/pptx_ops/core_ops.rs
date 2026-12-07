@@ -12,52 +12,40 @@ use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::registry::{
-    OpContext, SlideTarget, field, op_name, record, resolve_element, resolve_group,
-    resolve_group_child_id, resolve_slide, string,
+    OpContext, SlideTarget, bool_field, element_type_name, ensure_op, field, field_clone,
+    finite_num, ipc_obj, is_hex_digits, nonempty_str, obj, op_name, present, record,
+    resolve_element, resolve_element_id, resolve_group_child, slide_elements, str_field, string,
+    text,
 };
 
-fn number(value: Option<&IpcValue>, name: &str, field_name: &str) -> Result<f64, String> {
-    match value {
-        Some(IpcValue::Number(n)) if n.is_finite() => Ok(*n),
-        _ => Err(format!(
-            "op \"{name}\": \"{field_name}\" must be a finite number."
-        )),
-    }
-}
 fn color(value: Option<&IpcValue>, name: &str, field_name: &str) -> Result<String, String> {
-    let value = value.and_then(string).ok_or_else(|| {
+    let err = || {
         format!(
             "op \"{name}\": \"{field_name}\" must be a hex color \"#RRGGBB\" (or \"#RRGGBBAA\")."
         )
-    })?;
-    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
-    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!(
-            "op \"{name}\": \"{field_name}\" must be a hex color \"#RRGGBB\" (or \"#RRGGBBAA\")."
-        ));
-    }
-    Ok(value.to_owned())
+    };
+    let value = value.and_then(string).ok_or_else(err)?;
+    is_hex_digits(value.trim(), true)
+        .then(|| value.to_owned())
+        .ok_or_else(err)
 }
+
 fn stops(value: Option<&IpcValue>, name: &str) -> Result<Vec<GradientStop>, String> {
-    let Some(IpcValue::Array(stops)) = value else {
+    let Some(IpcValue::Array(stops)) =
+        value.filter(|v| matches!(v, IpcValue::Array(a) if a.len() >= 2))
+    else {
         return Err(format!(
             "op \"{name}\": a gradient needs \"stops\": at least two {{pos, color}}."
         ));
     };
-    if stops.len() < 2 {
-        return Err(format!(
-            "op \"{name}\": a gradient needs \"stops\": at least two {{pos, color}}."
-        ));
-    }
     stops
         .iter()
         .map(|stop| {
-            let pos = number(field(stop, "pos"), name, "stops[].pos")?;
-            if !(0.0..=1.0).contains(&pos) {
-                return Err(format!(
-                    "op \"{name}\": \"stops[].pos\" must be a fraction 0..1."
-                ));
-            }
+            let pos = finite_num(field(stop, "pos"), name, "stops[].pos")?;
+            ensure_op!(
+                (0.0..=1.0).contains(&pos),
+                "op \"{name}\": \"stops[].pos\" must be a fraction 0..1."
+            );
             Ok(GradientStop {
                 pos: JsNum(pos),
                 color: color(field(stop, "color"), name, "stops[].color")?,
@@ -65,74 +53,101 @@ fn stops(value: Option<&IpcValue>, name: &str) -> Result<Vec<GradientStop>, Stri
         })
         .collect()
 }
+
 fn fill_patch(op: &IpcValue) -> Result<ElementFill, String> {
     match field(op, "fill") {
-        Some(value @ IpcValue::String(s)) => { if s != "none" { color(Some(value), "setFill", "fill")?; } Ok(ElementFill::Color(s.clone())) }
+        Some(value @ IpcValue::String(s)) => {
+            if s != "none" {
+                color(Some(value), "setFill", "fill")?;
+            }
+            Ok(ElementFill::Color(s.clone()))
+        }
         Some(value @ IpcValue::Object(_)) => {
-            let angle = match field(value, "angle") { None | Some(IpcValue::Undefined) => None, v => Some(JsNum(number(v, "setFill", "angle")?)) };
-            let path = match field(value, "path").and_then(string) { Some("circle") => Some(GradientPath::Circle), Some("rect") => Some(GradientPath::Rect), Some("shape") => Some(GradientPath::Shape), _ => None };
-            let radial = match field(value, "radial") { Some(IpcValue::Bool(v)) => Some(*v), _ => None };
-            let fill_to = match field(value, "fillTo") {
-                None | Some(IpcValue::Undefined) => None,
-                Some(v) => Some(Insets { l: JsNum(number(field(v, "l"), "setFill", "fillTo.l")?), t: JsNum(number(field(v, "t"), "setFill", "fillTo.t")?), r: JsNum(number(field(v, "r"), "setFill", "fillTo.r")?), b: JsNum(number(field(v, "b"), "setFill", "fillTo.b")?) }),
+            let angle = field(value, "angle")
+                .filter(|v| present(Some(v)))
+                .map(|v| finite_num(Some(v), "setFill", "angle").map(JsNum))
+                .transpose()?;
+            let path = match str_field(value, "path") {
+                Some("circle") => Some(GradientPath::Circle),
+                Some("rect") => Some(GradientPath::Rect),
+                Some("shape") => Some(GradientPath::Shape),
+                _ => None,
             };
-            Ok(ElementFill::Gradient(GradientFillPatch { stops: stops(field(value, "stops"), "setFill")?, angle, radial, path, fill_to }))
+            let fill_to = field(value, "fillTo")
+                .filter(|v| present(Some(v)))
+                .map(|v| {
+                    Ok::<_, String>(Insets {
+                        l: JsNum(finite_num(field(v, "l"), "setFill", "fillTo.l")?),
+                        t: JsNum(finite_num(field(v, "t"), "setFill", "fillTo.t")?),
+                        r: JsNum(finite_num(field(v, "r"), "setFill", "fillTo.r")?),
+                        b: JsNum(finite_num(field(v, "b"), "setFill", "fillTo.b")?),
+                    })
+                })
+                .transpose()?;
+            Ok(ElementFill::Gradient(GradientFillPatch {
+                stops: stops(field(value, "stops"), "setFill")?,
+                angle,
+                radial: bool_field(value, "radial"),
+                path,
+                fill_to,
+            }))
         }
         _ => Err("op \"setFill\" needs \"fill\": \"none\", a \"#RRGGBB\" color, or a gradient patch object.".into()),
     }
 }
+
 fn stroke_patch(op: &IpcValue) -> Result<Option<StrokePatch>, String> {
-    let value = field(op, "stroke").ok_or_else(|| "op \"setStroke\" needs \"stroke\": a stroke patch object, or null to remove the outline.".to_owned())?;
+    let err =
+        "op \"setStroke\" needs \"stroke\": a stroke patch object, or null to remove the outline.";
+    let value = field(op, "stroke").ok_or_else(|| err.to_owned())?;
     if matches!(value, IpcValue::Null) {
         return Ok(None);
     }
-    if !matches!(value, IpcValue::Object(_)) {
-        return Err("op \"setStroke\" needs \"stroke\": a stroke patch object, or null to remove the outline.".into());
-    }
-    let width = number(field(value, "widthEmu"), "setStroke", "stroke.widthEmu")?;
-    if width <= 0.0 {
-        return Err("op \"setStroke\": \"stroke.widthEmu\" must be > 0 (12700 EMU = 1pt).".into());
-    }
-    let gradient = match field(value, "gradient") {
-        None | Some(IpcValue::Undefined) => None,
-        Some(g) => Some(StrokeGradient {
-            stops: stops(field(g, "stops"), "setStroke")?,
-            angle: JsNum(number(field(g, "angle"), "setStroke", "gradient.angle")?),
-        }),
-    };
-    let option = |name| field(value, name).and_then(string).map(str::to_owned);
+    ensure_op!(matches!(value, IpcValue::Object(_)), "{err}");
+    let width = finite_num(field(value, "widthEmu"), "setStroke", "stroke.widthEmu")?;
+    ensure_op!(
+        width > 0.0,
+        "op \"setStroke\": \"stroke.widthEmu\" must be > 0 (12700 EMU = 1pt)."
+    );
+    let gradient = field(value, "gradient")
+        .filter(|v| present(Some(v)))
+        .map(|g| {
+            Ok::<_, String>(StrokeGradient {
+                stops: stops(field(g, "stops"), "setStroke")?,
+                angle: JsNum(finite_num(
+                    field(g, "angle"),
+                    "setStroke",
+                    "gradient.angle",
+                )?),
+            })
+        })
+        .transpose()?;
+    let opt = |name| str_field(value, name).map(str::to_owned);
     Ok(Some(StrokePatch {
         color: color(field(value, "color"), "setStroke", "stroke.color")?,
         width_emu: JsNum(width),
-        dash: option("dash"),
-        cap: option("cap"),
-        compound: option("compound"),
-        join: option("join"),
+        dash: opt("dash"),
+        cap: opt("cap"),
+        compound: opt("compound"),
+        join: opt("join"),
         gradient,
     }))
 }
-fn obj(fields: Vec<(&str, IpcValue)>) -> IpcValue {
-    IpcValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-}
-fn text(v: &str) -> IpcValue {
-    IpcValue::String(v.to_owned())
-}
+
 fn insets(v: Insets) -> IpcValue {
-    obj(vec![
-        ("l", IpcValue::Number(v.l.0)),
-        ("t", IpcValue::Number(v.t.0)),
-        ("r", IpcValue::Number(v.r.0)),
-        ("b", IpcValue::Number(v.b.0)),
-    ])
+    ipc_obj! {
+        "l" => IpcValue::Number(v.l.0),
+        "t" => IpcValue::Number(v.t.0),
+        "r" => IpcValue::Number(v.r.0),
+        "b" => IpcValue::Number(v.b.0),
+    }
 }
+
 fn fill_value(fill: &Fill) -> IpcValue {
     let mut fields = Vec::new();
     match fill {
         Fill::None => fields.push(("type", text("none"))),
-        Fill::Solid { color } => {
-            fields.push(("type", text("solid")));
-            fields.push(("color", text(color)));
-        }
+        Fill::Solid { color } => fields.extend([("type", text("solid")), ("color", text(color))]),
         Fill::Gradient(g) => {
             fields.push(("type", text("gradient")));
             fields.push((
@@ -140,12 +155,7 @@ fn fill_value(fill: &Fill) -> IpcValue {
                 IpcValue::Array(
                     g.stops
                         .iter()
-                        .map(|s| {
-                            obj(vec![
-                                ("pos", IpcValue::Number(s.pos.0)),
-                                ("color", text(&s.color)),
-                            ])
-                        })
+                        .map(|s| ipc_obj! { "pos" => IpcValue::Number(s.pos.0), "color" => text(&s.color) })
                         .collect(),
                 ),
             ));
@@ -173,8 +183,7 @@ fn fill_value(fill: &Fill) -> IpcValue {
             }
         }
         Fill::Image(i) => {
-            fields.push(("type", text("image")));
-            fields.push(("mediaRef", text(&i.media_ref)));
+            fields.extend([("type", text("image")), ("mediaRef", text(&i.media_ref))]);
             if let Some(v) = i.mode {
                 fields.push((
                     "mode",
@@ -196,17 +205,11 @@ fn fill_value(fill: &Fill) -> IpcValue {
             if let Some(v) = &i.clr_change {
                 fields.push((
                     "clrChange",
-                    obj(vec![("from", text(&v.from)), ("to", text(&v.to))]),
+                    ipc_obj! { "from" => text(&v.from), "to" => text(&v.to) },
                 ));
             }
             if let Some(v) = i.lum {
-                fields.push((
-                    "lum",
-                    obj(vec![
-                        ("bright", IpcValue::Number(v.bright.0)),
-                        ("contrast", IpcValue::Number(v.contrast.0)),
-                    ]),
-                ));
+                fields.push(("lum", ipc_obj! { "bright" => IpcValue::Number(v.bright.0), "contrast" => IpcValue::Number(v.contrast.0) }));
             }
             if let Some(v) = i.bi_level {
                 fields.push(("biLevel", IpcValue::Number(v.0)));
@@ -214,25 +217,24 @@ fn fill_value(fill: &Fill) -> IpcValue {
             if let Some(v) = &i.tile {
                 fields.push((
                     "tile",
-                    obj(vec![
-                        ("tx", IpcValue::Number(v.tx.0)),
-                        ("ty", IpcValue::Number(v.ty.0)),
-                        ("sx", IpcValue::Number(v.sx.0)),
-                        ("sy", IpcValue::Number(v.sy.0)),
-                        ("algn", text(&v.algn)),
-                    ]),
+                    ipc_obj! {
+                        "tx" => IpcValue::Number(v.tx.0), "ty" => IpcValue::Number(v.ty.0),
+                        "sx" => IpcValue::Number(v.sx.0), "sy" => IpcValue::Number(v.sy.0),
+                        "algn" => text(&v.algn),
+                    },
                 ));
             }
         }
-        Fill::Pattern(p) => {
-            fields.push(("type", text("pattern")));
-            fields.push(("fg", text(&p.fg)));
-            fields.push(("bg", text(&p.bg)));
-            fields.push(("preset", text(&p.preset)));
-        }
+        Fill::Pattern(p) => fields.extend([
+            ("type", text("pattern")),
+            ("fg", text(&p.fg)),
+            ("bg", text(&p.bg)),
+            ("preset", text(&p.preset)),
+        ]),
     }
     obj(fields)
 }
+
 fn end_value(v: &ArrowEnd) -> IpcValue {
     let mut fields = vec![("type", text(&v.r#type))];
     let size = |v| {
@@ -242,46 +244,47 @@ fn end_value(v: &ArrowEnd) -> IpcValue {
             ArrowEndSize::Lg => "lg",
         })
     };
-    if let Some(v) = v.w {
-        fields.push(("w", size(v)));
+    if let Some(w) = v.w {
+        fields.push(("w", size(w)));
     }
-    if let Some(v) = v.len {
-        fields.push(("len", size(v)));
+    if let Some(len) = v.len {
+        fields.push(("len", size(len)));
     }
     obj(fields)
 }
+
 fn stroke_value(v: &Stroke) -> IpcValue {
     let mut fields = vec![
         ("fill", fill_value(&v.fill)),
         ("width", IpcValue::Number(v.width.0)),
     ];
-    if let Some(v) = &v.dash {
-        fields.push(("dash", text(v)));
+    if let Some(dash) = &v.dash {
+        fields.push(("dash", text(dash)));
     }
-    if let Some(v) = v.cap {
+    if let Some(cap) = v.cap {
         fields.push((
             "cap",
-            text(match v {
+            text(match cap {
                 LineCap::Flat => "flat",
                 LineCap::Round => "round",
                 LineCap::Square => "square",
             }),
         ));
     }
-    if let Some(v) = v.join {
+    if let Some(join) = v.join {
         fields.push((
             "join",
-            text(match v {
+            text(match join {
                 LineJoin::Round => "round",
                 LineJoin::Bevel => "bevel",
                 LineJoin::Miter => "miter",
             }),
         ));
     }
-    if let Some(v) = v.compound {
+    if let Some(compound) = v.compound {
         fields.push((
             "compound",
-            text(match v {
+            text(match compound {
                 LineCompound::Sng => "sng",
                 LineCompound::Dbl => "dbl",
                 LineCompound::ThickThin => "thickThin",
@@ -290,103 +293,63 @@ fn stroke_value(v: &Stroke) -> IpcValue {
             }),
         ));
     }
-    if let Some(v) = &v.head_end {
-        fields.push(("headEnd", end_value(v)));
+    if let Some(end) = &v.head_end {
+        fields.push(("headEnd", end_value(end)));
     }
-    if let Some(v) = &v.tail_end {
-        fields.push(("tailEnd", end_value(v)));
+    if let Some(end) = &v.tail_end {
+        fields.push(("tailEnd", end_value(end)));
     }
     obj(fields)
 }
-fn group_ids(
-    op: &IpcValue,
-    ctx: &mut OpContext<'_>,
-) -> Result<(SlideTarget, String, String), String> {
-    let target = resolve_slide(ctx, op, false)?;
-    let slide = ctx.slide(&target);
-    let group = resolve_group(op, &target, slide)?;
-    let reference = field(op, "target")
-        .and_then(|v| field(v, "el"))
-        .and_then(string)
-        .unwrap_or("");
-    let child = resolve_group_child_id(slide, &group, reference)?;
-    Ok((target, group, child))
-}
+
 fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> {
     match op_name(op) {
         "deleteElement" => {
             resolve_element(ctx, op, true)?;
         }
-        "setFill" | "setStroke" => {
-            if op_name(op) == "setFill" {
+        name @ ("setFill" | "setStroke") => {
+            if name == "setFill" {
                 fill_patch(op)?;
             } else {
                 stroke_patch(op)?;
             }
-            if field(op, "group")
-                .and_then(string)
-                .is_some_and(|s| !s.is_empty())
-            {
-                group_ids(op, ctx)?;
+            if nonempty_str(op, "group").is_some() {
+                resolve_group_child(ctx, op)?;
             } else {
                 let (target, index) = resolve_element(ctx, op, true)?;
-                let el = &ctx
-                    .slide(&target)
-                    .elements
-                    .as_ref()
-                    .expect("resolved element")[index];
-                if !(matches!(el, SlideElement::Text(_))
-                    || (op_name(op) == "setStroke" && matches!(el, SlideElement::Picture(_))))
-                {
-                    return Err(format!(
-                        "op \"{}\": element does not support this edit.",
-                        op_name(op)
-                    ));
-                }
+                let el = &slide_elements(ctx.slide(&target))[index];
+                ensure_op!(
+                    matches!(el, SlideElement::Text(_))
+                        || (name == "setStroke" && matches!(el, SlideElement::Picture(_))),
+                    "op \"{name}\": element does not support this edit."
+                );
             }
         }
         _ => unreachable!(),
     }
     Ok(())
 }
+
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     matches!(op_name(op), "deleteElement" | "setFill" | "setStroke")
         .then(|| validate_inner(op, ctx))
 }
+
 fn apply_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, String> {
     let name = op_name(op);
     let mut result = record(op);
     if name == "deleteElement" {
-        let (target, index) = resolve_element(ctx, op, true)?;
-        let el = &ctx
-            .slide(&target)
-            .elements
-            .as_ref()
-            .expect("resolved element")[index];
-        let id = el.id().to_owned();
-        let ty = el
+        let (target, index, id) = resolve_element_id(ctx, op, true)?;
+        let ty = slide_elements(ctx.slide(&target))[index]
             .element_type()
-            .map(|ty| {
-                text(match ty {
-                    pptx_engine::types::ElementType::Text => "text",
-                    pptx_engine::types::ElementType::Shape => "shape",
-                    pptx_engine::types::ElementType::Picture => "picture",
-                    pptx_engine::types::ElementType::Group => "group",
-                    pptx_engine::types::ElementType::Table => "table",
-                    pptx_engine::types::ElementType::Chart => "chart",
-                    pptx_engine::types::ElementType::Passthrough => "passthrough",
-                })
-            })
+            .map(|ty| text(element_type_name(Some(ty))))
             .unwrap_or(IpcValue::Undefined);
-        result.before = obj(vec![("type", ty)]);
+        result.before = ipc_obj! { "type" => ty };
         match target {
-            SlideTarget::Slide(index) => {
-                if !pptx_engine::insert::delete_element(ctx.opened, index, &id)? {
-                    return Err(format!(
-                        "op \"deleteElement\": element \"{id}\" could not be removed."
-                    ));
-                }
-            }
+            SlideTarget::Slide(index) => ensure_op!(
+                pptx_engine::insert::delete_element(ctx.opened, index, &id)?,
+                "op \"deleteElement\": element \"{id}\" could not be removed."
+            ),
             SlideTarget::Part(_) => {
                 let slide = ctx.slide_mut(&target);
                 let removed = slide
@@ -396,10 +359,10 @@ fn apply_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Stri
                     .remove(index);
                 let xml = pptx_engine::with_element!(&removed, e => e.anchor.as_ref().map(|a| a.original_xml.clone())).unwrap_or_default();
                 slide.structure_dirty.set(true);
-                let ids = pptx_engine::animation::c_nv_pr_ids_in_xml(&xml)
+                let ids: Vec<_> = pptx_engine::animation::c_nv_pr_ids_in_xml(&xml)
                     .into_iter()
                     .map(|n| n.0)
-                    .collect::<Vec<_>>();
+                    .collect();
                 pptx_engine::animation::prune_timing_for_spids(slide, &ids)?;
                 let path = slide.path.as_deref().unwrap_or_default().to_owned();
                 let current = pptx_engine::deck::try_patch_slide_xml(slide)?;
@@ -410,48 +373,39 @@ fn apply_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Stri
         }
         return Ok(result);
     }
-    let grouped = field(op, "group")
-        .and_then(string)
-        .is_some_and(|s| !s.is_empty());
-    if grouped {
-        let (target, group, child) = group_ids(op, ctx)?;
+    if nonempty_str(op, "group").is_some() {
+        let (target, group, child) = resolve_group_child(ctx, op)?;
         if name == "setStroke" {
             let patch = stroke_patch(op)?;
-            if !edit_group_child_stroke(ctx.slide_mut(&target), &group, &child, patch.as_ref())? {
-                return Err(format!(
-                    "op \"setStroke\": no child \"{child}\" in group \"{group}\", or it does not support strokes."
-                ));
-            }
-            result.after = field(op, "stroke").cloned().unwrap_or(IpcValue::Undefined);
+            ensure_op!(
+                edit_group_child_stroke(ctx.slide_mut(&target), &group, &child, patch.as_ref())?,
+                "op \"setStroke\": no child \"{child}\" in group \"{group}\", or it does not support strokes."
+            );
+            result.after = field_clone(op, "stroke");
         } else {
             let patch = fill_patch(op)?;
             let SlideTarget::Slide(index) = target else {
                 unreachable!()
             };
-            if !set_element_fill(
-                ctx.opened,
-                index,
-                &child,
-                &patch,
-                &FillOpts {
-                    group_id: Some(group),
-                },
-            )? {
-                return Err(format!("op \"setFill\": no supported child \"{child}\"."));
-            }
-            result.after = field(op, "fill").cloned().unwrap_or(IpcValue::Undefined);
+            ensure_op!(
+                set_element_fill(
+                    ctx.opened,
+                    index,
+                    &child,
+                    &patch,
+                    &FillOpts {
+                        group_id: Some(group)
+                    }
+                )?,
+                "op \"setFill\": no supported child \"{child}\"."
+            );
+            result.after = field_clone(op, "fill");
         }
         return Ok(result);
     }
-    let (target, index) = resolve_element(ctx, op, true)?;
-    let element = &ctx
-        .slide(&target)
-        .elements
-        .as_ref()
-        .expect("resolved element")[index];
-    let id = element.id().to_owned();
+    let (target, index, id) = resolve_element_id(ctx, op, true)?;
     if name == "setFill" {
-        if let SlideElement::Text(el) = element {
+        if let SlideElement::Text(el) = &slide_elements(ctx.slide(&target))[index] {
             result.before = el
                 .fill
                 .as_ref()
@@ -460,13 +414,10 @@ fn apply_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Stri
         }
         let patch = fill_patch(op)?;
         match target {
-            SlideTarget::Slide(i) => {
-                if !set_element_fill(ctx.opened, i, &id, &patch, &FillOpts::default())? {
-                    return Err(format!(
-                        "op \"setFill\": element \"{id}\" does not support fill."
-                    ));
-                }
-            }
+            SlideTarget::Slide(i) => ensure_op!(
+                set_element_fill(ctx.opened, i, &id, &patch, &FillOpts::default())?,
+                "op \"setFill\": element \"{id}\" does not support fill."
+            ),
             SlideTarget::Part(_) => {
                 let slide = ctx.slide_mut(&target);
                 let path = slide.path.as_deref().unwrap_or_default().to_owned();
@@ -482,7 +433,7 @@ fn apply_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Stri
                 )?;
             }
         }
-        result.after = field(op, "fill").cloned().unwrap_or(IpcValue::Undefined);
+        result.after = field_clone(op, "fill");
     } else {
         let patch = stroke_patch(op)?;
         let element = &mut ctx
@@ -490,35 +441,26 @@ fn apply_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Stri
             .elements
             .as_mut()
             .expect("resolved element")[index];
-        match element {
-            SlideElement::Text(el) => {
-                result.before = el
-                    .stroke
-                    .as_ref()
-                    .map(stroke_value)
-                    .unwrap_or(IpcValue::Undefined);
-                el.stroke.assign(patch.as_ref().map(stroke_patch_to_model));
-                el.dirty_stroke.set(true);
-            }
-            SlideElement::Picture(el) => {
-                result.before = el
-                    .stroke
-                    .as_ref()
-                    .map(stroke_value)
-                    .unwrap_or(IpcValue::Undefined);
-                el.stroke.assign(patch.as_ref().map(stroke_patch_to_model));
-                el.dirty_stroke.set(true);
-            }
+        let (stroke, dirty) = match element {
+            SlideElement::Text(el) => (&mut el.stroke, &mut el.dirty_stroke),
+            SlideElement::Picture(el) => (&mut el.stroke, &mut el.dirty_stroke),
             _ => {
                 return Err(format!(
                     "op \"setStroke\": element \"{id}\" does not support strokes."
                 ));
             }
-        }
-        result.after = field(op, "stroke").cloned().unwrap_or(IpcValue::Undefined);
+        };
+        result.before = stroke
+            .as_ref()
+            .map(stroke_value)
+            .unwrap_or(IpcValue::Undefined);
+        stroke.assign(patch.as_ref().map(stroke_patch_to_model));
+        dirty.set(true);
+        result.after = field_clone(op, "stroke");
     }
     Ok(result)
 }
+
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
     matches!(op_name(op), "deleteElement" | "setFill" | "setStroke").then(|| apply_inner(op, ctx))
 }

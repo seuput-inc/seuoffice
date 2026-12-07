@@ -23,7 +23,7 @@ use tauri::AppHandle;
 
 use super::settings::SettingsFile;
 use super::{UiLang, window_of};
-use crate::host::net::http;
+use crate::host::net::{header_str, http};
 use crate::paths::ShellPaths;
 use crate::views::ViewTable;
 
@@ -144,11 +144,7 @@ impl FreeConnectNet for Net {
             let work = async {
                 let response = builder.send().await.map_err(|e| e.to_string())?;
                 let status = response.status().as_u16();
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
+                let location = header_str(response.headers(), "location");
                 let json = response
                     .text()
                     .await

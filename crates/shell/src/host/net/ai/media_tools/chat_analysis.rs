@@ -3,13 +3,15 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use jscompat::{JsObject, JsonValue};
+use jscompat::JsonValue;
 use main_core::packages::ai_provider::media_protocols::{MediaBlob, bytes_to_base64};
 use main_core::packages::ai_provider::protocols_shared::StreamCallbacks;
 use main_core::packages::ai_provider::stream::{
     Providers, StreamForProviderOptions, stream_for_provider,
 };
 use main_core::packages::ai_provider::task::{JsError, Rt, Signal};
+
+use crate::host::net::json_obj;
 
 const MAX_BYTES: usize = 20 * 1024 * 1024;
 const SYSTEM: &str = "You are shown one or more images from an office document or from the user. Answer the request about them directly and completely, in plain text. You have no tools: do not try to call any.";
@@ -34,16 +36,17 @@ pub(super) async fn analyze(
     let images = media
         .iter()
         .map(|item| {
-            let mut image = JsObject::new();
-            image.set("base64", JsonValue::String(bytes_to_base64(&item.bytes)));
-            image.set("mime", JsonValue::String(item.mime.clone()));
-            JsonValue::Object(image)
+            json_obj! {
+                "base64" => JsonValue::String(bytes_to_base64(&item.bytes)),
+                "mime" => JsonValue::String(item.mime.clone()),
+            }
         })
         .collect();
-    let mut message = JsObject::new();
-    message.set("role", JsonValue::String("user".into()));
-    message.set("text", JsonValue::String(requirements.into()));
-    message.set("images", JsonValue::Array(images));
+    let message = json_obj! {
+        "role" => JsonValue::String("user".into()),
+        "text" => JsonValue::String(requirements.into()),
+        "images" => JsonValue::Array(images),
+    };
     let timeout = rt.timeout_signal(300_000.0);
     let signal = rt.any_signal(&[cancel, &timeout]);
     let answer = Rc::new(RefCell::new(String::new()));
@@ -70,7 +73,7 @@ pub(super) async fn analyze(
         provider,
         config,
         SYSTEM,
-        &[JsonValue::Object(message)],
+        &[message],
         &[],
         max_tokens,
         &callbacks,

@@ -6,19 +6,13 @@
 //! a signature that does not match.
 
 use jscompat::{JsonValue, buffer_from_base64};
+use main_core::packages::ai_provider::jsval::{as_str, prop};
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents, UnparsedPublicKey,
 };
 
-/// A string member of the JWK
 fn member<'a>(jwk: &'a JsonValue, name: &str) -> Option<&'a str> {
-    match jwk {
-        JsonValue::Object(object) => match object.get(name) {
-            Some(JsonValue::String(value)) => Some(value),
-            _ => None,
-        },
-        _ => None,
-    }
+    as_str(prop(jwk, name))
 }
 
 /// A base64url member of the JWK as bytes; `None` when it is missing or empty

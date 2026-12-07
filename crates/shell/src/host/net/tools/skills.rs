@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jscompat::{JsObject, JsonValue, json_value_from_serde};
+use jscompat::{JsonValue, json_value_from_serde};
 use main_core::packages::ai_provider::user_skills_import::{
     ChangedCheck, GitHubSkillUpdateCheck, InstallImportedSkillsResult, InstalledSkill, SkillImport,
     SkillImportSource, Thrown, remove_quietly,
@@ -40,8 +40,10 @@ use shell_ipc_a::user_skills::{
     TemplateCopyTabsHost,
 };
 
-use super::now_ms;
 use crate::host::HostContext;
+use crate::host::net::{
+    header_str, json_obj, now_ms, on_core_local_cb, on_core_provided, provided_first,
+};
 
 pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
     let layout = Layout {
@@ -96,6 +98,19 @@ impl Layout {
     fn text(path: PathBuf) -> String {
         path.to_string_lossy().into_owned()
     }
+
+    fn resources_str(&self) -> String {
+        self.resources
+            .as_ref()
+            .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+    }
+
+    fn cli_path(&self, packaged_sub: Option<&str>, repo_sub: &str) -> String {
+        Self::text(match self.packaged("cli") {
+            Some(cli) => packaged_sub.map_or(cli.clone(), |sub| cli.join(sub)),
+            None => self.repo.join(repo_sub),
+        })
+    }
 }
 
 // ---- Settings > Integrations ----
@@ -135,24 +150,19 @@ fn bundled_of(bundled: &BundledSkill) -> skills::BundledSkill {
 
 impl AgentSkills for ShellAgentSkills {
     fn cli_dir(&self) -> String {
-        Layout::text(match self.layout.packaged("cli") {
-            Some(cli) => cli,
-            None => self.layout.repo.join("packages/cli/bin"),
-        })
+        self.layout.cli_path(None, "packages/cli/bin")
     }
 
     fn skill_path(&self) -> String {
-        Layout::text(match self.layout.packaged("cli") {
-            Some(cli) => cli.join("skills/seuoffice/SKILL.md"),
-            None => self.layout.repo.join("skills/seuoffice/SKILL.md"),
-        })
+        self.layout.cli_path(
+            Some("skills/seuoffice/SKILL.md"),
+            "skills/seuoffice/SKILL.md",
+        )
     }
 
     fn cli_package_json(&self) -> String {
-        Layout::text(match self.layout.packaged("cli") {
-            Some(cli) => cli.join("package.json"),
-            None => self.layout.repo.join("packages/cli/package.json"),
-        })
+        self.layout
+            .cli_path(Some("package.json"), "packages/cli/package.json")
     }
 
     fn is_packaged(&self) -> bool {
@@ -160,10 +170,7 @@ impl AgentSkills for ShellAgentSkills {
     }
 
     fn resources_path(&self) -> String {
-        self.layout
-            .resources
-            .as_ref()
-            .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+        self.layout.resources_str()
     }
 
     fn env(&self, name: &str) -> Option<String> {
@@ -269,11 +276,7 @@ impl AgentSkills for ShellAgentSkills {
         match outcome.map(|outcome: InstallOutcome| serde_json::to_value(&outcome)) {
             Ok(Ok(value)) => json_value_from_serde(&value),
             // the link could not be read: what a person is told is that it is not usable
-            _ => {
-                let mut object = JsObject::new();
-                object.set("status", JsonValue::String("unwritable".into()));
-                JsonValue::Object(object)
-            }
+            _ => json_obj! { "status" => JsonValue::String("unwritable".into()) },
         }
     }
 }
@@ -287,11 +290,7 @@ struct ShellSkills {
 impl SkillsShell for ShellSkills {
     fn builtin_skills_dir(&self) -> String {
         let packaged = self.layout.packaged("builtin-skills").is_some();
-        let resources = self
-            .layout
-            .resources
-            .as_ref()
-            .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
+        let resources = self.layout.resources_str();
         // `app.getAppPath()` of an unpackaged run is the shell package folder
         let app_path = Layout::text(apps_dir().join("shell"));
         builtin_skills_dir_for(&BuiltinSkillsDirOptions {
@@ -360,17 +359,14 @@ fn github_get(
             })?;
         let status = response.status();
         if status.is_redirection() {
-            let target = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
+            let target = header_str(response.headers(), "location")
                 .ok_or_else(|| error("network", "A redirect without a target".into()))?;
             if hop == 5 {
                 return Err(error("network", "Too many redirects".into()));
             }
             current = validate(
                 current
-                    .join(target)
+                    .join(&target)
                     .map_err(|_| error("unsafe", "A redirect to a malformed address".into()))?,
             )?;
             continue;
@@ -543,30 +539,25 @@ impl SkillImporter for ShellSkillImporter {
             user_skills_archive as archive, user_skills_github as github,
             user_skills_import as import, user_skills_preview as preview,
         };
+        let parse_repo = |repo: &str| {
+            github::parse_github_skill_address(repo).ok_or_else(|| {
+                import::SkillImportError::new("not-github", "The source record names no repository")
+            })
+        };
         import::check_github_skill_update(
             &options.skill_dir,
             &options.app_skills_dir,
             &options.temp_dir,
             |repo| github::validate_repo(repo).map_err(Into::into),
             |repo, ref_| {
-                let address = github::parse_github_skill_address(repo).ok_or_else(|| {
-                    import::SkillImportError::new(
-                        "not-github",
-                        "The source record names no repository",
-                    )
-                })?;
+                let address = parse_repo(repo)?;
                 let mut get =
                     |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
                 github::github_ref_commit(&address.owner, &address.repo, ref_, &mut get)
                     .map_err(Into::into)
             },
             |repo, commit| {
-                let address = github::parse_github_skill_address(repo).ok_or_else(|| {
-                    import::SkillImportError::new(
-                        "not-github",
-                        "The source record names no repository",
-                    )
-                })?;
+                let address = parse_repo(repo)?;
                 let mut get =
                     |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
                 github::download_github_archive(
@@ -672,37 +663,28 @@ impl TemplateCopyTabs for ShellTemplateCopyTabs {
         requester: Option<ViewId>,
         done: Box<dyn FnOnce(Result<Option<OpenedCopy>, String>)>,
     ) {
-        let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let local = pending.clone();
-        let copy = copy.clone();
-        let started = crate::host::w::on_core_local(move |provided| {
-            let Some(done) = local.borrow_mut().take() else {
-                return;
-            };
-            let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            else {
-                return done(Ok(None));
-            };
-            tabs.open_template_copy_owned(
-                &copy,
-                requester,
-                Box::new(move |result| {
-                    done(result.map(|opened| {
-                        opened.map(|(tab_id, view)| OpenedCopy {
-                            tab_id,
-                            view,
-                            owns_copy: false,
-                        })
-                    }));
-                }),
-            );
-        });
-        if !started && let Some(done) = pending.borrow_mut().take() {
-            done(Err("Core thread is unavailable".into()));
-        }
+        on_core_local_cb(
+            done,
+            || Err("Core thread is unavailable".into()),
+            |provided, done| {
+                let Some(tabs) = provided_first::<shell_ipc_w::tabs::TabsState>(provided) else {
+                    return done(Ok(None));
+                };
+                tabs.open_template_copy_owned(
+                    copy,
+                    requester,
+                    Box::new(move |result| {
+                        done(result.map(|opened| {
+                            opened.map(|(tab_id, view)| OpenedCopy {
+                                tab_id,
+                                view,
+                                owns_copy: false,
+                            })
+                        }));
+                    }),
+                );
+            },
+        );
     }
 
     fn opener_file_path(&self, opener: ViewId) -> Option<String> {
@@ -715,47 +697,35 @@ impl TemplateCopyTabs for ShellTemplateCopyTabs {
     }
 
     fn open_files(&self, done: Box<dyn FnOnce(Result<Vec<OpenFileState>, OpenFilesSourceFailed>)>) {
-        let mut done = Some(done);
-        let _ = crate::host::w::on_core_local(|provided| {
-            let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            else {
-                return;
-            };
-            let Some(done) = done.take() else { return };
-            tabs.open_documents(Box::new(move |result| {
-                done(
-                    result
-                        .map(|documents| {
-                            documents
-                                .into_iter()
-                                .map(|document| OpenFileState {
-                                    file_path: document.file_path,
-                                    dirty: document.dirty,
-                                })
-                                .collect()
-                        })
-                        .map_err(|_| OpenFilesSourceFailed),
-                );
-            }));
-        });
-        if let Some(done) = done {
-            done(Err(OpenFilesSourceFailed));
-        }
+        on_core_local_cb(
+            done,
+            || Err(OpenFilesSourceFailed),
+            |provided, done| {
+                let Some(tabs) = provided_first::<shell_ipc_w::tabs::TabsState>(provided) else {
+                    return done(Err(OpenFilesSourceFailed));
+                };
+                tabs.open_documents(Box::new(move |result| {
+                    done(
+                        result
+                            .map(|documents| {
+                                documents
+                                    .into_iter()
+                                    .map(|document| OpenFileState {
+                                        file_path: document.file_path,
+                                        dirty: document.dirty,
+                                    })
+                                    .collect()
+                            })
+                            .map_err(|_| OpenFilesSourceFailed),
+                    );
+                }));
+            },
+        );
     }
 
     fn focus_tab(&self, tab_id: &str) -> bool {
         let tab_id = tab_id.to_owned();
-        crate::host::w::on_core(move |provided| {
-            let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            else {
-                return false;
-            };
+        on_core_provided::<shell_ipc_w::tabs::TabsState, _>(move |tabs| {
             let exists = tabs
                 .with_manager(|manager, _| manager.list().iter().any(|tab| tab.id == tab_id))
                 .unwrap_or(false);
@@ -769,18 +739,12 @@ impl TemplateCopyTabs for ShellTemplateCopyTabs {
     }
 
     fn follow_opener_project(&self, copy: ViewId, opener: ViewId) {
-        let _ = crate::host::w::on_core(move |provided| {
-            if let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            {
-                let opener = main_core::shell::projects::new_documents::NewDocumentOpener::Window {
-                    web_contents_id: i64::from(opener.0),
-                };
-                if let Err(error) = tabs.follow_opener_project(copy, &opener) {
-                    eprintln!("Could not link template copy to opener project: {error}");
-                }
+        on_core_provided::<shell_ipc_w::tabs::TabsState, _>(move |tabs| {
+            let opener = main_core::shell::projects::new_documents::NewDocumentOpener::Window {
+                web_contents_id: i64::from(opener.0),
+            };
+            if let Err(error) = tabs.follow_opener_project(copy, &opener) {
+                eprintln!("Could not link template copy to opener project: {error}");
             }
         });
     }
