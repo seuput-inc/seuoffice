@@ -1,6 +1,6 @@
 mod accepted;
 mod activation;
-mod activation_publication;
+pub(crate) mod activation_publication;
 mod disposal;
 mod generated_retry;
 mod hooks;

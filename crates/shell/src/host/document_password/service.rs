@@ -135,6 +135,55 @@ impl DocumentPasswordService {
         prompt
     }
 
+    fn subscribe_losses(
+        &self,
+        id: PromptId,
+        tokens: impl IntoIterator<Item = CancelToken>,
+    ) -> Vec<CancelSubscription> {
+        tokens
+            .into_iter()
+            .map(|loss| {
+                let weak = Arc::downgrade(&self.state);
+                let cx = self.cx.clone();
+                let worker = self.worker.clone();
+                loss.on_cancel(move || {
+                    let weak = weak.clone();
+                    let cx = cx.clone();
+                    let worker = worker.clone();
+                    crate::host::w::post_core(move |_, _| {
+                        if let Some(state) = weak.upgrade() {
+                            PasswordPrompt {
+                                service: DocumentPasswordService { cx, state, worker },
+                                id,
+                            }
+                            .abort();
+                        }
+                    });
+                })
+            })
+            .collect()
+    }
+
+    fn finish_owned_scope(
+        &self,
+        prompt: PasswordPrompt,
+        tokens: impl IntoIterator<Item = CancelToken>,
+        closing: Option<crate::native::WindowClosingSubscription>,
+    ) -> Result<PasswordPrompt, String> {
+        let losses = self.subscribe_losses(prompt.id, tokens);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(scope) = state
+            .owned
+            .get_mut(&prompt.id)
+            .filter(|scope| scope.authority.is_some())
+        {
+            scope.losses = losses;
+            scope.closing = closing;
+        }
+        drop(state);
+        Ok(prompt)
+    }
+
     pub(crate) fn create_owned(
         &self,
         parent: Option<WindowId>,
@@ -183,42 +232,16 @@ impl DocumentPasswordService {
             prompt.abort();
             return Err("The password request expired before preparation".into());
         }
-        let mut losses = Vec::new();
-        for loss in [
-            source_loss,
-            destination_loss,
-            authority.cancel.clone(),
-            authority.pending.clone(),
-        ] {
-            let weak = Arc::downgrade(&self.state);
-            let cx = self.cx.clone();
-            let worker = self.worker.clone();
-            let id = prompt.id;
-            losses.push(loss.on_cancel(move || {
-                let weak = weak.clone();
-                let cx = cx.clone();
-                let worker = worker.clone();
-                crate::host::w::post_core(move |_, _| {
-                    if let Some(state) = weak.upgrade() {
-                        PasswordPrompt {
-                            service: DocumentPasswordService { cx, state, worker },
-                            id,
-                        }
-                        .abort();
-                    }
-                });
-            }));
-        }
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(scope) = state
-            .owned
-            .get_mut(&prompt.id)
-            .filter(|scope| scope.authority.is_some())
-        {
-            scope.losses = losses;
-        }
-        drop(state);
-        Ok(prompt)
+        self.finish_owned_scope(
+            prompt,
+            [
+                source_loss,
+                destination_loss,
+                authority.cancel,
+                authority.pending,
+            ],
+            None,
+        )
     }
 
     pub(crate) fn create_prepared(
@@ -268,37 +291,7 @@ impl DocumentPasswordService {
             prompt.abort();
             return Err("The recovery request expired before password preparation".into());
         }
-        let mut losses = Vec::new();
-        for loss in tokens {
-            let weak = Arc::downgrade(&self.state);
-            let cx = self.cx.clone();
-            let worker = self.worker.clone();
-            let id = prompt.id;
-            losses.push(loss.on_cancel(move || {
-                let weak = weak.clone();
-                let cx = cx.clone();
-                let worker = worker.clone();
-                crate::host::w::post_core(move |_, _| {
-                    if let Some(state) = weak.upgrade() {
-                        PasswordPrompt {
-                            service: DocumentPasswordService { cx, state, worker },
-                            id,
-                        }
-                        .abort();
-                    }
-                });
-            }));
-        }
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(scope) = state
-            .owned
-            .get_mut(&prompt.id)
-            .filter(|scope| scope.authority.is_some())
-        {
-            scope.losses = losses;
-        }
-        drop(state);
-        Ok(prompt)
+        self.finish_owned_scope(prompt, tokens, None)
     }
 
     pub(crate) fn create_saved(
@@ -400,40 +393,7 @@ impl DocumentPasswordService {
                 return Err(error);
             }
         };
-        let mut losses = Vec::new();
-        for loss in tokens {
-            let weak = Arc::downgrade(&self.state);
-            let cx = self.cx.clone();
-            let worker = self.worker.clone();
-            losses.push(loss.on_cancel(move || {
-                let weak = weak.clone();
-                let cx = cx.clone();
-                let worker = worker.clone();
-                crate::host::w::post_core(move |_, _| {
-                    if let Some(state) = weak.upgrade() {
-                        PasswordPrompt {
-                            service: DocumentPasswordService { cx, state, worker },
-                            id,
-                        }
-                        .abort();
-                    }
-                });
-            }));
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "The password service is unavailable")?;
-        if let Some(scope) = state
-            .owned
-            .get_mut(&id)
-            .filter(|scope| scope.authority.is_some())
-        {
-            scope.losses = losses;
-            scope.closing = Some(closing);
-        }
-        drop(state);
-        Ok(prompt)
+        self.finish_owned_scope(prompt, tokens, Some(closing))
     }
 
     fn retire_owned(&self, prompt: PromptId) {
