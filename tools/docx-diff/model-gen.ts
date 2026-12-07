@@ -256,19 +256,61 @@ function objectCode(definition: ObjectDef, schema: ModelSchema, orders: OrderTab
   const order = orderOf(definition, orders)
   const byName = new Map(fields.map((field) => [field.name, field]))
   const base = levels[1]
-  const lines: string[] = []
-  if (input && !base) {
-    lines.push(
-      'jscompat::js_object! {',
-      `    /// \`${definition.name}\`: the keys go out in the order they were set`,
-      '    #[derive(Debug, Clone, PartialEq)]',
-      `    pub struct ${name} {`,
-      ...fields.map((field) => `        pub ${field.rust}: ${field.type},`),
+  if (!input && !base) {
+    // a plain struct declares its own fields in the order it writes them
+    const written = order === 'input' ? [] : order.map((field) => byName.get(field)!)
+    const empty = definition.fields.every(
+      (field) => field.optional || field.type.kind === 'string' || field.type.kind === 'array',
+    )
+    const derives = empty ? 'Debug, Clone, Default, PartialEq' : 'Debug, Clone, PartialEq'
+    const entries = written.map((field) => {
+      const plain = field.optional ? field.type.slice('Option<'.length, -1) : field.type
+      const absentable = !/^Option</.test(plain) && plain !== 'JsNum'
+      const kind = field.optional
+        ? absentable
+          ? 'opt'
+          : 'opt_raw'
+        : /^Option</.test(plain)
+          ? 'req_opt'
+          : plain === 'JsNum'
+            ? 'req_num'
+            : plain === 'String' || plain === 'bool' || /^Vec</.test(plain)
+              ? 'req_def'
+              : 'req'
+      return `        ${kind} ${field.rust} / ${field.variant} (${field.key}): ${plain},`
+    })
+    return [
+      'wire_struct! {',
+      `    #[derive(${derives})]`,
+      `    pub struct ${name} / ${key} (${rustString(definition.name)}) {`,
+      ...entries,
       '    }',
       '}',
-      '',
-    )
-  } else if (input && base) {
+    ].join('\n')
+  }
+  if (input && !base) {
+    const entries = fields.map((field) => {
+      const plain = field.type
+      const absentable = !/^Option</.test(plain) && plain !== 'JsNum'
+      const kind = field.optional
+        ? absentable
+          ? 'opt'
+          : 'opt_raw'
+        : absentable
+          ? 'req'
+          : 'req_raw'
+      return `        ${kind} ${field.rust} / ${field.variant} (${field.key}): ${plain},`
+    })
+    return [
+      'wire_js_object! {',
+      `    pub struct ${name} / ${key} (${rustString(definition.name)}) {`,
+      ...entries,
+      '    }',
+      '}',
+    ].join('\n')
+  }
+  const lines: string[] = []
+  if (input && base) {
     lines.push(
       `/// \`${definition.name}\`: the keys go out in the order they were set, those of`,
       `/// \`${base.definition.name}\` among its own`,
@@ -303,46 +345,10 @@ function objectCode(definition: ObjectDef, schema: ModelSchema, orders: OrderTab
     lines.push(...ownFields.map((field) => `    pub ${field.rust}: ${field.type},`), '}', '')
   }
   if (base) {
-    lines.push(
-      `impl std::ops::Deref for ${name} {`,
-      `    type Target = ${base.name};`,
-      '',
-      `    fn deref(&self) -> &${base.name} {`,
-      `        &self.${base.field}`,
-      '    }',
-      '}',
-      '',
-      `impl std::ops::DerefMut for ${name} {`,
-      `    fn deref_mut(&mut self) -> &mut ${base.name} {`,
-      `        &mut self.${base.field}`,
-      '    }',
-      '}',
-      '',
-    )
+    lines.push(`wire_deref!(${name}, ${base.field}, ${base.name});`, '')
   }
   lines.push(
-    `/// The keys of \`${definition.name}\`, in declaration order.`,
-    '#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]',
-    `pub enum ${key} {`,
-    ...fields.map((field) => `    ${field.variant},`),
-    '}',
-    '',
-    `impl FieldKey for ${key} {`,
-    `    const NAMES: &'static [&'static str] = &[${fields.map((field) => field.key).join(', ')}];`,
-    '',
-    '    fn from_name(name: &str) -> Option<Self> {',
-    '        match name {',
-    ...fields.map((field) => `            ${field.key} => Some(Self::${field.variant}),`),
-    '            _ => None,',
-    '        }',
-    '    }',
-    '',
-    '    fn index(self) -> usize {',
-    '        self as usize',
-    '    }',
-    '}',
-    '',
-    `const _: () = assert!(${key}::NAMES.len() <= wire::MAX_KEYS);`,
+    `wire_keys!(${key}, ${rustString(definition.name)}, [${fields.map((field) => `${field.variant} => ${field.key}`).join(', ')}]);`,
     '',
   )
   /** where the deserializer sets a slot: through the whole value, or the local of its base */
@@ -498,42 +504,7 @@ function enumCode(definition: Extract<TypeDef, { kind: 'enum' }>): string {
     variants.map((variant) => variant.variant),
     `${definition.name} variants`,
   )
-  return [
-    `/// \`${definition.name}\`. \`Unlisted\` is a string the type does not name: the`,
-    '/// TypeScript keeps whatever an attribute held, so a reading in',
-    '/// `jscompat::reading_leniently` keeps it too; a strict reading refuses it.',
-    '#[derive(Debug, Clone, PartialEq, Eq, Hash)]',
-    `pub enum ${name} {`,
-    ...variants.map(({ variant }) => `    ${variant},`),
-    // a thin pointer: the enum stays one word beside the variants without data
-    '    Unlisted(std::sync::Arc<String>),',
-    '}',
-    '',
-    `impl ${name} {`,
-    '    /// The string the TypeScript holds.',
-    '    pub fn as_str(&self) -> &str {',
-    '        match self {',
-    ...variants.map(({ value, variant }) => `            Self::${variant} => ${value},`),
-    '            Self::Unlisted(text) => text,',
-    '        }',
-    '    }',
-    '}',
-    '',
-    `impl Serialize for ${name} {`,
-    '    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {',
-    '        serializer.serialize_str(self.as_str())',
-    '    }',
-    '}',
-    '',
-    `impl<'de> Deserialize<'de> for ${name} {`,
-    "    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {",
-    `        wire::string_enum(deserializer, ${rustString(definition.name)}, Self::Unlisted, |text| match text {`,
-    ...variants.map(({ value, variant }) => `            ${value} => Some(Self::${variant}),`),
-    '            _ => None,',
-    '        })',
-    '    }',
-    '}',
-  ].join('\n')
+  return `wire_enum!(${name}, ${rustString(definition.name)}, { ${variants.map(({ value, variant }) => `${variant} => ${value}`).join(', ')} });`
 }
 
 interface Variant {

@@ -486,4 +486,57 @@ mod tests {
         assert!(serde_json::from_str::<False>("false").is_ok());
         assert!(serde_json::from_str::<False>("null").is_err());
     }
+
+    #[test]
+    fn wire_macros_preserve_key_order_strictness_and_lenient_mode() {
+        use super::super::{PictureWatermarkInfo, RevisionInfo, Run};
+
+        // Fixed key order: input keys in reverse order serialize in committed schema order.
+        let wm_in = r#"{"washout":true,"heightPt":100,"widthPt":200,"rId":"rId1"}"#;
+        let wm: PictureWatermarkInfo = serde_json::from_str(wm_in).unwrap();
+        assert_eq!(
+            jscompat::json_to_string(&wm).unwrap(),
+            r#"{"rId":"rId1","widthPt":200,"heightPt":100,"washout":true}"#
+        );
+
+        // Raw identifier field (`r#move` -> "move") and omitted optional fields.
+        let rev_in = r#"{"move":"m1","author":"alice"}"#;
+        let rev: RevisionInfo = serde_json::from_str(rev_in).unwrap();
+        assert_eq!(rev.r#move.as_deref(), Some("m1"));
+        assert_eq!(
+            jscompat::json_to_string(&rev).unwrap(),
+            r#"{"author":"alice","move":"m1"}"#
+        );
+
+        // Input-ordered js_object! preserves exact insertion order.
+        let run_a = r#"{"bold":true,"text":"hi"}"#;
+        let run_b = r#"{"text":"hi","bold":true}"#;
+        assert_eq!(
+            jscompat::json_to_string(&serde_json::from_str::<Run>(run_a).unwrap()).unwrap(),
+            run_a
+        );
+        assert_eq!(
+            jscompat::json_to_string(&serde_json::from_str::<Run>(run_b).unwrap()).unwrap(),
+            run_b
+        );
+
+        // Strict mode refuses unknown, duplicate, missing required, and null on non-nullable.
+        assert!(serde_json::from_str::<RevisionInfo>(r#"{"author":"a","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<RevisionInfo>(r#"{"author":"a","author":"b"}"#).is_err());
+        assert!(serde_json::from_str::<RevisionInfo>(r#"{}"#).is_err());
+        assert!(serde_json::from_str::<RevisionInfo>(r#"{"author":"a","date":null}"#).is_err());
+
+        // Lenient mode skips unknown fields, accepts null as absent, and uses stand-ins.
+        let lenient_rev: RevisionInfo = jscompat::reading_leniently(|| {
+            serde_json::from_str(r#"{"extra":1,"date":null}"#).unwrap()
+        });
+        assert_eq!(lenient_rev.author, "");
+        assert_eq!(lenient_rev.date, None);
+
+        let lenient_wm: PictureWatermarkInfo =
+            jscompat::reading_leniently(|| serde_json::from_str(r#"{}"#).unwrap());
+        assert_eq!(lenient_wm.r_id, "");
+        assert!(lenient_wm.width_pt.0.is_nan());
+        assert!(!lenient_wm.washout);
+    }
 }
