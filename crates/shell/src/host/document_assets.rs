@@ -297,23 +297,15 @@ fn end_vault_change_state(state: &AtomicU64) -> Result<(), String> {
 }
 
 /// Replace the complete grant for one live view after open/save/path changes.
-pub(crate) fn set_paths(
-    view: ViewId,
-    kind: AssetKind,
-    open: Option<&str>,
-    save: Option<&str>,
-) -> Result<(), String> {
-    if kind == AssetKind::Docs {
-        return Err("Docs assets require an exact session".into());
+fn asset_surface(kind: AssetKind) -> Result<shell_contract::Surface, String> {
+    match kind {
+        AssetKind::Html => Ok(shell_contract::Surface::Html),
+        AssetKind::Markdown => Ok(shell_contract::Surface::Markdown),
+        AssetKind::Docs => Err("Docs assets require an exact session".into()),
     }
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
-    state.next = state
-        .next
-        .checked_add(1)
-        .ok_or("document asset generation exhausted")?;
-    let generation = state.next;
+}
+
+fn collect_asset_paths(open: Option<&str>, save: Option<&str>) -> Vec<String> {
     let mut paths = Vec::new();
     for path in [open, save]
         .into_iter()
@@ -325,14 +317,54 @@ pub(crate) fn set_paths(
             paths.push(path);
         }
     }
-    state.grants.insert(
-        (view, kind),
-        Grant {
-            paths,
-            vault: None,
-            generation,
-        },
-    );
+    paths
+}
+
+fn apply_asset_grant(
+    state: &mut Registry,
+    view: ViewId,
+    kind: AssetKind,
+    tracked: bool,
+    paths: Vec<String>,
+) -> Result<Option<u64>, String> {
+    if tracked {
+        state.next = state
+            .next
+            .checked_add(1)
+            .ok_or("document asset generation exhausted")?;
+        let generation = state.next;
+        state.grants.insert(
+            (view, kind),
+            Grant {
+                paths,
+                vault: None,
+                generation,
+            },
+        );
+        Ok(Some(generation))
+    } else {
+        state.grants.remove(&(view, kind));
+        Ok(None)
+    }
+}
+
+pub(crate) fn set_paths(
+    view: ViewId,
+    kind: AssetKind,
+    open: Option<&str>,
+    save: Option<&str>,
+) -> Result<(), String> {
+    asset_surface(kind)?;
+    let mut state = registry()
+        .lock()
+        .map_err(|_| "document asset registry is poisoned")?;
+    apply_asset_grant(
+        &mut state,
+        view,
+        kind,
+        true,
+        collect_asset_paths(open, save),
+    )?;
     Ok(())
 }
 
@@ -346,29 +378,14 @@ pub(crate) fn prepare_recovery_paths(
     open: Option<&str>,
     save: Option<&str>,
 ) -> Result<Box<dyn FnMut() -> Result<(), String> + Send>, String> {
-    let surface = match kind {
-        AssetKind::Html => shell_contract::Surface::Html,
-        AssetKind::Markdown => shell_contract::Surface::Markdown,
-        AssetKind::Docs => return Err("Docs assets require an exact session".into()),
-    };
+    let surface = asset_surface(kind)?;
     if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation) = target.context()
         && operation.selection().surface() != surface
     {
         return Err("The recovery target has a different asset surface".into());
     }
-    let mut paths = Vec::new();
-    for path in [open, save]
-        .into_iter()
-        .flatten()
-        .filter(|path| !path.is_empty())
-    {
-        let path = resolve(&[path]);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
     let target = target.clone();
-    let mut staged = Some(paths);
+    let mut staged = Some(collect_asset_paths(open, save));
     Ok(Box::new(move || {
         let paths = staged
             .take()
@@ -376,23 +393,7 @@ pub(crate) fn prepare_recovery_paths(
         let mut state = registry()
             .lock()
             .map_err(|_| "document asset registry is poisoned")?;
-        if tracked {
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("document asset generation exhausted")?;
-            let generation = state.next;
-            state.grants.insert(
-                (target.view(), kind),
-                Grant {
-                    paths,
-                    vault: None,
-                    generation,
-                },
-            );
-        } else {
-            state.grants.remove(&(target.view(), kind));
-        }
+        apply_asset_grant(&mut state, target.view(), kind, tracked, paths)?;
         Ok(())
     }))
 }
@@ -462,27 +463,12 @@ fn prepare_existing_asset_paths(
     save: Option<&str>,
     published: Option<Arc<AtomicU64>>,
 ) -> Result<shell_ipc_d2::html::RecoveryAssetStage, String> {
-    let surface = match kind {
-        AssetKind::Html => shell_contract::Surface::Html,
-        AssetKind::Markdown => shell_contract::Surface::Markdown,
-        AssetKind::Docs => return Err("Docs assets require an exact session".into()),
-    };
+    let surface = asset_surface(kind)?;
     destination
         .context
         .downcast_ref::<crate::views::NativeAssetAuthorization>()
         .filter(|asset| asset.view == destination.view && asset.surface == surface)
         .ok_or("the recovery asset destination is not authenticated")?;
-    let mut paths = Vec::new();
-    for path in [open, save]
-        .into_iter()
-        .flatten()
-        .filter(|path| !path.is_empty())
-    {
-        let path = resolve(&[path]);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
     let view = destination.view;
     let expected = registry()
         .lock()
@@ -490,7 +476,7 @@ fn prepare_existing_asset_paths(
         .grants
         .get(&(view, kind))
         .map(|grant| grant.generation);
-    let mut staged = Some(paths);
+    let mut staged = Some(collect_asset_paths(open, save));
     let commit = Box::new(move || {
         let mut state = match registry().try_lock() {
             Ok(state) => state,
@@ -510,25 +496,10 @@ fn prepare_existing_asset_paths(
         let paths = staged
             .take()
             .ok_or("recovery rename asset paths were already published")?;
-        if tracked {
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("document asset generation exhausted")?;
-            let generation = state.next;
-            state.grants.insert(
-                (view, kind),
-                Grant {
-                    paths,
-                    vault: None,
-                    generation,
-                },
-            );
-            if let Some(published) = &published {
-                published.store(generation, Ordering::SeqCst);
-            }
-        } else {
-            state.grants.remove(&(view, kind));
+        if let Some(generation) = apply_asset_grant(&mut state, view, kind, tracked, paths)?
+            && let Some(published) = &published
+        {
+            published.store(generation, Ordering::SeqCst);
         }
         Ok(true)
     });
@@ -556,52 +527,20 @@ pub(crate) fn set_paths_many_owned(
     let destination = captured
         .first()
         .ok_or("the asset destination was not captured")?;
-    let surface = match kind {
-        AssetKind::Html => shell_contract::Surface::Html,
-        AssetKind::Markdown => shell_contract::Surface::Markdown,
-        AssetKind::Docs => return Err("Docs assets require an exact session".into()),
-    };
-    let asset = destination
+    let surface = asset_surface(kind)?;
+    destination
         .context
         .downcast_ref::<crate::views::NativeAssetAuthorization>()
         .filter(|asset| asset.view == destination.view && asset.surface == surface)
         .ok_or("the asset destination is not authenticated")?;
-    let _ = asset;
-    let mut paths = Vec::new();
-    for path in [open, save]
-        .into_iter()
-        .flatten()
-        .filter(|path| !path.is_empty())
-    {
-        let path = resolve(&[path]);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    let mut staged = Some(paths);
+    let mut staged = Some(collect_asset_paths(open, save));
     let extra = additional.iter().collect::<Vec<_>>();
     effects.with_owned_effect_many_extra(origin, captured, cancel, pending, &extra, &mut || {
         let paths = staged.take().ok_or("asset paths were already published")?;
         let mut state = registry()
             .lock()
             .map_err(|_| "document asset registry is poisoned")?;
-        if tracked {
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("document asset generation exhausted")?;
-            let generation = state.next;
-            state.grants.insert(
-                (destination.view, kind),
-                Grant {
-                    paths,
-                    vault: None,
-                    generation,
-                },
-            );
-        } else {
-            state.grants.remove(&(destination.view, kind));
-        }
+        apply_asset_grant(&mut state, destination.view, kind, tracked, paths)?;
         Ok(())
     })
 }

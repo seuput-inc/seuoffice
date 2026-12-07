@@ -2129,6 +2129,108 @@ pub(crate) fn prepare_activation_menu(
     }))
 }
 
+fn capture_menu_shell(
+    effects: &shell_contract::hosts::OwnedEffectsHost,
+    core_err: &'static str,
+) -> Result<Option<(AppHandle, Services, shell_contract::ipc::NativeRequestOwner)>, String> {
+    use shell_contract::runtime::Views as _;
+    let Some(shell) = SHELL.get() else {
+        return Ok(None);
+    };
+    let Some(window) = shell.views.marked_main() else {
+        return Ok(None);
+    };
+    let generation = shell
+        .views
+        .renderer_generation(window.view)
+        .ok_or("the menu renderer is unavailable")?;
+    let recipient = effects.capture_owner(window.view, &generation)?;
+    let mut services = None;
+    if !crate::host::w::on_core_services_local(|_, installed| services = Some(installed.clone())) {
+        return Err(core_err.into());
+    }
+    Ok(Some((
+        shell.app.clone(),
+        services.ok_or("core services unavailable")?,
+        recipient,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_captured_menu<S>(
+    state: S,
+    app: AppHandle,
+    services: Services,
+    kind: TabKind,
+    core_err: &'static str,
+    snap_err: &'static str,
+    swallow_build_err: bool,
+    precheck: impl FnOnce(&S) -> Result<(), String>,
+    recheck: impl FnOnce(&S) -> Result<(), String>,
+    post_ui: impl FnOnce(
+        S,
+        Box<dyn FnOnce() -> Result<(), String> + Send>,
+        Box<dyn FnOnce(Result<(), String>) + Send>,
+    ),
+    done: Box<dyn FnOnce(Result<(), String>)>,
+) {
+    if let Err(error) = precheck(&state) {
+        return done(Err(error));
+    }
+    if *lock(&KIND) != Some(kind) {
+        return done(Ok(()));
+    }
+    let mut prepared = None;
+    if !crate::host::w::on_core_local(|provided| {
+        prepared = Some(prepare_menu(&app, kind, provided, &services));
+    }) {
+        return done(Err(core_err.into()));
+    }
+    let Some(snapshot) = prepared else {
+        return done(Err(snap_err.into()));
+    };
+    if let Err(error) = recheck(&state) {
+        return done(Err(error));
+    }
+    let (menus, check_updates) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) if swallow_build_err => {
+            eprintln!("shell: the {kind:?} menu: {error}");
+            return done(Ok(()));
+        }
+        Err(error) => return done(Err(error)),
+    };
+    let revision = NEXT_MENU_REVISION.fetch_add(1, Ordering::Relaxed);
+    let completion = shell_ipc_w::home_files::back_to_core(services.core.clone(), done);
+    post_ui(
+        state,
+        Box::new(move || {
+            set_menu_result(&app, kind, menus, check_updates, revision)
+                .map_err(|error| error.to_string())
+        }),
+        completion,
+    );
+}
+
+fn post_ui_admitted_menu(
+    ui: &Arc<dyn shell_contract::runtime::Thread>,
+    action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    err: &'static str,
+    admit: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String> + Send + 'static,
+) {
+    ui.post(Box::new(move || {
+        let mut action = Some(action);
+        let mut accepted = None;
+        let result = admit(&mut || {
+            accepted = action.take();
+            Ok(())
+        })
+        .and_then(|()| accepted.ok_or(err)?());
+        done(result);
+    }));
+}
+
 /// Captured before metadata IO. No later recipient or document-owner lookup.
 #[derive(Clone)]
 pub(crate) struct SavedMenu {
@@ -2153,7 +2255,6 @@ impl SavedMenu {
         additional: &[shell_contract::runtime::CancelToken],
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<Option<Self>, String> {
-        use shell_contract::runtime::Views as _;
         let mut captured = Vec::with_capacity(participants.len() + 2);
         captured.push(destination.clone());
         captured.extend_from_slice(participants);
@@ -2166,23 +2267,13 @@ impl SavedMenu {
             &extra,
             &mut || Ok(()),
         )?;
-        let Some(shell) = SHELL.get() else {
+        let Some((app, services, recipient)) = capture_menu_shell(
+            effects,
+            "saved menu capture requires the registered core thread",
+        )?
+        else {
             return Ok(None);
         };
-        let Some(window) = shell.views.marked_main() else {
-            return Ok(None);
-        };
-        let generation = shell
-            .views
-            .renderer_generation(window.view)
-            .ok_or("the menu renderer is unavailable")?;
-        let recipient = effects.capture_owner(window.view, &generation)?;
-        let mut services = None;
-        if !crate::host::w::on_core_services_local(|_, installed| {
-            services = Some(installed.clone())
-        }) {
-            return Err("saved menu capture requires the registered core thread".into());
-        }
         captured.push(recipient.clone());
         Ok(Some(Self {
             source: origin.clone(),
@@ -2192,8 +2283,8 @@ impl SavedMenu {
             pending: pending.clone(),
             additional: additional.to_vec(),
             effects: effects.clone(),
-            app: shell.app.clone(),
-            services: services.ok_or("core services unavailable")?,
+            app,
+            services,
         }))
     }
 
@@ -2236,57 +2327,29 @@ impl SavedMenu {
     }
 
     pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
-        if let Err(error) = self.accept_document() {
-            done(Err(error));
-            return;
-        }
-        if *lock(&KIND) != Some(kind) {
-            done(Ok(()));
-            return;
-        }
-        let mut prepared = None;
-        let available = crate::host::w::on_core_local(|provided| {
-            prepared = Some(prepare_menu(&self.app, kind, provided, &self.services));
-        });
-        if !available {
-            done(Err(
-                "saved menu refresh requires the registered core thread".into(),
-            ));
-            return;
-        }
-        let snapshot = match prepared {
-            Some(snapshot) => snapshot,
-            None => {
-                done(Err("saved menu snapshot is unavailable".into()));
-                return;
-            }
-        };
-        if let Err(error) = self.accept_document() {
-            done(Err(error));
-            return;
-        }
-        let (menus, check_updates) = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                eprintln!("shell: the {kind:?} menu: {error}");
-                done(Ok(()));
-                return;
-            }
-        };
-        let revision = NEXT_MENU_REVISION.fetch_add(1, Ordering::Relaxed);
-        let completion = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
-        let app = self.app;
-        self.effects.post_ui_owned_many_extra(
-            self.source,
-            Arc::unwrap_or_clone(self.participants),
-            self.cancel,
-            self.pending,
-            self.additional,
-            Box::new(move || {
-                set_menu_result(&app, kind, menus, check_updates, revision)
-                    .map_err(|error| error.to_string())
-            }),
-            completion,
+        let (app, services) = (self.app.clone(), self.services.clone());
+        refresh_captured_menu(
+            self,
+            app,
+            services,
+            kind,
+            "saved menu refresh requires the registered core thread",
+            "saved menu snapshot is unavailable",
+            true,
+            |s| s.accept_document(),
+            |s| s.accept_document(),
+            |s, action, completion| {
+                s.effects.post_ui_owned_many_extra(
+                    s.source,
+                    Arc::unwrap_or_clone(s.participants),
+                    s.cancel,
+                    s.pending,
+                    s.additional,
+                    action,
+                    completion,
+                );
+            },
+            done,
         );
     }
 }
@@ -2380,7 +2443,6 @@ impl ExistingDocumentSavedMenu {
         additional: &[shell_contract::runtime::CancelToken],
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<Option<Self>, String> {
-        use shell_contract::runtime::Views as _;
         let extra: Vec<_> = additional.iter().collect();
         effects.with_existing_document_save_effect_extra(
             binding,
@@ -2390,17 +2452,13 @@ impl ExistingDocumentSavedMenu {
             &extra,
             &mut || Ok(()),
         )?;
-        let Some(shell) = SHELL.get() else {
+        let Some((app, services, recipient)) = capture_menu_shell(
+            effects,
+            "saved menu capture requires the registered core thread",
+        )?
+        else {
             return Ok(None);
         };
-        let Some(window) = shell.views.marked_main() else {
-            return Ok(None);
-        };
-        let generation = shell
-            .views
-            .renderer_generation(window.view)
-            .ok_or("the menu renderer is unavailable")?;
-        let recipient = effects.capture_owner(window.view, &generation)?;
         let mut captured = participants.to_vec();
         captured.push(recipient);
         effects.with_existing_document_save_effect_extra(
@@ -2411,12 +2469,6 @@ impl ExistingDocumentSavedMenu {
             &extra,
             &mut || Ok(()),
         )?;
-        let mut services = None;
-        if !crate::host::w::on_core_services_local(|_, installed| {
-            services = Some(installed.clone())
-        }) {
-            return Err("saved menu capture requires the registered core thread".into());
-        }
         Ok(Some(Self {
             binding: binding.clone(),
             participants: Arc::new(captured),
@@ -2424,8 +2476,8 @@ impl ExistingDocumentSavedMenu {
             pending: pending.clone(),
             additional: additional.to_vec(),
             effects: effects.clone(),
-            app: shell.app.clone(),
-            services: services.ok_or("core services unavailable")?,
+            app,
+            services,
         }))
     }
 
@@ -2444,47 +2496,39 @@ impl ExistingDocumentSavedMenu {
     }
 
     pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
-        let extra: Vec<_> = self.additional.iter().collect();
-        if let Err(error) = self.effects.with_existing_document_save_effect_extra(
-            &self.binding,
-            &self.participants,
-            &self.cancel,
-            &self.pending,
-            &extra,
-            &mut || Ok(()),
-        ) {
-            return done(Err(error));
-        }
-        if *lock(&KIND) != Some(kind) {
-            return done(Ok(()));
-        }
-        let mut prepared = None;
-        if !crate::host::w::on_core_local(|provided| {
-            prepared = Some(prepare_menu(&self.app, kind, provided, &self.services))
-        }) {
-            return done(Err(
-                "saved menu refresh requires the registered core thread".into(),
-            ));
-        }
-        let (menus, check_updates) = match prepared {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(error)) => return done(Err(error)),
-            None => return done(Err("saved menu snapshot is unavailable".into())),
-        };
-        let revision = NEXT_MENU_REVISION.fetch_add(1, Ordering::Relaxed);
-        let completion = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
-        let app = self.app;
-        self.effects.post_ui_existing_document_save_extra(
-            self.binding,
-            Arc::unwrap_or_clone(self.participants),
-            self.cancel,
-            self.pending,
-            self.additional,
-            Box::new(move || {
-                set_menu_result(&app, kind, menus, check_updates, revision)
-                    .map_err(|error| error.to_string())
-            }),
-            completion,
+        let (app, services) = (self.app.clone(), self.services.clone());
+        refresh_captured_menu(
+            self,
+            app,
+            services,
+            kind,
+            "saved menu refresh requires the registered core thread",
+            "saved menu snapshot is unavailable",
+            false,
+            |s| {
+                let extra: Vec<_> = s.additional.iter().collect();
+                s.effects.with_existing_document_save_effect_extra(
+                    &s.binding,
+                    &s.participants,
+                    &s.cancel,
+                    &s.pending,
+                    &extra,
+                    &mut || Ok(()),
+                )
+            },
+            |_| Ok(()),
+            |s, action, completion| {
+                s.effects.post_ui_existing_document_save_extra(
+                    s.binding,
+                    Arc::unwrap_or_clone(s.participants),
+                    s.cancel,
+                    s.pending,
+                    s.additional,
+                    action,
+                    completion,
+                );
+            },
+            done,
         );
     }
 }
@@ -2544,7 +2588,6 @@ impl SavedDocumentMenu {
         additional: &[shell_contract::runtime::CancelToken],
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<Option<Self>, String> {
-        use shell_contract::runtime::Views as _;
         let extra: Vec<_> = additional.iter().collect();
         effects.with_native_saved_document_input(
             document,
@@ -2554,17 +2597,13 @@ impl SavedDocumentMenu {
             &extra,
             &mut |_| Ok(()),
         )?;
-        let Some(shell) = SHELL.get() else {
+        let Some((app, services, recipient)) = capture_menu_shell(
+            effects,
+            "saved menu capture requires the registered core thread",
+        )?
+        else {
             return Ok(None);
         };
-        let Some(window) = shell.views.marked_main() else {
-            return Ok(None);
-        };
-        let generation = shell
-            .views
-            .renderer_generation(window.view)
-            .ok_or("the menu renderer is unavailable")?;
-        let recipient = effects.capture_owner(window.view, &generation)?;
         let mut captured = participants.to_vec();
         captured.push(recipient);
         effects.with_native_saved_document_input(
@@ -2575,12 +2614,6 @@ impl SavedDocumentMenu {
             &extra,
             &mut |_| Ok(()),
         )?;
-        let mut services = None;
-        if !crate::host::w::on_core_services_local(|_, installed| {
-            services = Some(installed.clone())
-        }) {
-            return Err("saved menu capture requires the registered core thread".into());
-        }
         Ok(Some(Self {
             document: document.clone(),
             participants: Arc::new(captured),
@@ -2588,8 +2621,8 @@ impl SavedDocumentMenu {
             pending: pending.clone(),
             additional: additional.to_vec(),
             effects: effects.clone(),
-            app: shell.app.clone(),
-            services: services.ok_or("core services unavailable")?,
+            app,
+            services,
         }))
     }
 
@@ -2608,47 +2641,39 @@ impl SavedDocumentMenu {
     }
 
     pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
-        let extra: Vec<_> = self.additional.iter().collect();
-        if let Err(error) = self.effects.with_native_saved_document_input(
-            &self.document,
-            &self.participants,
-            &self.cancel,
-            &self.pending,
-            &extra,
-            &mut |_| Ok(()),
-        ) {
-            return done(Err(error));
-        }
-        if *lock(&KIND) != Some(kind) {
-            return done(Ok(()));
-        }
-        let mut prepared = None;
-        if !crate::host::w::on_core_local(|provided| {
-            prepared = Some(prepare_menu(&self.app, kind, provided, &self.services))
-        }) {
-            return done(Err(
-                "saved menu refresh requires the registered core thread".into(),
-            ));
-        }
-        let (menus, check_updates) = match prepared {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(error)) => return done(Err(error)),
-            None => return done(Err("saved menu snapshot is unavailable".into())),
-        };
-        let revision = NEXT_MENU_REVISION.fetch_add(1, Ordering::Relaxed);
-        let completion = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
-        let app = self.app;
-        self.effects.post_ui_native_saved_document_input(
-            self.document,
-            Arc::unwrap_or_clone(self.participants),
-            self.cancel,
-            self.pending,
-            self.additional,
-            Box::new(move || {
-                set_menu_result(&app, kind, menus, check_updates, revision)
-                    .map_err(|error| error.to_string())
-            }),
-            completion,
+        let (app, services) = (self.app.clone(), self.services.clone());
+        refresh_captured_menu(
+            self,
+            app,
+            services,
+            kind,
+            "saved menu refresh requires the registered core thread",
+            "saved menu snapshot is unavailable",
+            false,
+            |s| {
+                let extra: Vec<_> = s.additional.iter().collect();
+                s.effects.with_native_saved_document_input(
+                    &s.document,
+                    &s.participants,
+                    &s.cancel,
+                    &s.pending,
+                    &extra,
+                    &mut |_| Ok(()),
+                )
+            },
+            |_| Ok(()),
+            |s, action, completion| {
+                s.effects.post_ui_native_saved_document_input(
+                    s.document,
+                    Arc::unwrap_or_clone(s.participants),
+                    s.cancel,
+                    s.pending,
+                    s.additional,
+                    action,
+                    completion,
+                );
+            },
+            done,
         );
     }
 }
@@ -2702,7 +2727,6 @@ impl RecoverySavedMenu {
         pending: &shell_contract::runtime::CancelToken,
         effects: &shell_contract::hosts::OwnedEffectsHost,
     ) -> Result<Option<Self>, String> {
-        use shell_contract::runtime::Views as _;
         effects.with_recovery_open_effect_pending(
             receipt,
             receiver,
@@ -2710,17 +2734,11 @@ impl RecoverySavedMenu {
             pending,
             &mut || Ok(()),
         )?;
-        let Some(shell) = SHELL.get() else {
+        let Some((app, services, recipient)) =
+            capture_menu_shell(effects, "recovery menu capture requires the core thread")?
+        else {
             return Ok(None);
         };
-        let Some(window) = shell.views.marked_main() else {
-            return Ok(None);
-        };
-        let generation = shell
-            .views
-            .renderer_generation(window.view)
-            .ok_or("the menu renderer is unavailable")?;
-        let recipient = effects.capture_owner(window.view, &generation)?;
         effects.with_recovery_open_effect_many(
             receipt,
             receiver,
@@ -2729,12 +2747,6 @@ impl RecoverySavedMenu {
             pending,
             &mut || Ok(()),
         )?;
-        let mut services = None;
-        if !crate::host::w::on_core_services_local(|_, installed| {
-            services = Some(installed.clone())
-        }) {
-            return Err("recovery menu capture requires the core thread".into());
-        }
         Ok(Some(Self {
             receipt: receipt.clone(),
             receiver: receiver.clone(),
@@ -2742,8 +2754,8 @@ impl RecoverySavedMenu {
             cancel: cancel.clone(),
             pending: pending.clone(),
             effects: effects.clone(),
-            app: shell.app.clone(),
-            services: services.ok_or("core services unavailable")?,
+            app,
+            services,
         }))
     }
 
@@ -2761,56 +2773,50 @@ impl RecoverySavedMenu {
     }
 
     pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
-        if let Err(error) = self.effects.with_recovery_open_effect_many(
-            &self.receipt,
-            &self.receiver,
-            std::slice::from_ref(&self.recipient),
-            &self.cancel,
-            &self.pending,
-            &mut || Ok(()),
-        ) {
-            return done(Err(error));
-        }
-        if *lock(&KIND) != Some(kind) {
-            return done(Ok(()));
-        }
-        let mut prepared = None;
-        if !crate::host::w::on_core_local(|provided| {
-            prepared = Some(prepare_menu(&self.app, kind, provided, &self.services))
-        }) {
-            return done(Err("recovery menu refresh requires the core thread".into()));
-        }
-        let (menus, check_updates) = match prepared {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(error)) => return done(Err(error)),
-            None => return done(Err("recovery menu snapshot is unavailable".into())),
-        };
-        let revision = NEXT_MENU_REVISION.fetch_add(1, Ordering::Relaxed);
-        let done = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
-        let ui = self.services.ui.clone();
-        let app = self.app.clone();
-        ui.post(Box::new(move || {
-            let mut action = Some(move || {
-                set_menu_result(&app, kind, menus, check_updates, revision)
-                    .map_err(|error| error.to_string())
-            });
-            let mut accepted = None;
-            let result = self
-                .effects
-                .with_recovery_open_effect_many(
-                    &self.receipt,
-                    &self.receiver,
-                    std::slice::from_ref(&self.recipient),
-                    &self.cancel,
-                    &self.pending,
-                    &mut || {
-                        accepted = action.take();
-                        Ok(())
-                    },
+        let (app, services, ui) = (
+            self.app.clone(),
+            self.services.clone(),
+            self.services.ui.clone(),
+        );
+        refresh_captured_menu(
+            self,
+            app,
+            services,
+            kind,
+            "recovery menu refresh requires the core thread",
+            "recovery menu snapshot is unavailable",
+            false,
+            |s| {
+                s.effects.with_recovery_open_effect_many(
+                    &s.receipt,
+                    &s.receiver,
+                    std::slice::from_ref(&s.recipient),
+                    &s.cancel,
+                    &s.pending,
+                    &mut || Ok(()),
                 )
-                .and_then(|()| accepted.ok_or("recovery menu action was not admitted")?());
-            done(result);
-        }));
+            },
+            |_| Ok(()),
+            |s, action, completion| {
+                post_ui_admitted_menu(
+                    &ui,
+                    action,
+                    completion,
+                    "recovery menu action was not admitted",
+                    move |f| {
+                        s.effects.with_recovery_open_effect_many(
+                            &s.receipt,
+                            &s.receiver,
+                            std::slice::from_ref(&s.recipient),
+                            &s.cancel,
+                            &s.pending,
+                            f,
+                        )
+                    },
+                );
+            },
+            done,
+        );
     }
 }
 
@@ -2844,7 +2850,6 @@ pub(crate) fn prepare_docs_menu_refresh_native(
     expected: &shell_contract::ipc::NativeEditorCommand,
     effects: &shell_contract::hosts::OwnedEffectsHost,
 ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-    use shell_contract::runtime::Views as _;
     let cancel = operation.cancel().clone();
     let pending = operation.shutdown().clone();
     effects.with_native_command_preparation_effect(
@@ -2858,17 +2863,13 @@ pub(crate) fn prepare_docs_menu_refresh_native(
     if *lock(&KIND) != Some(TabKind::Docs) {
         return Ok(None);
     }
-    let Some(shell) = SHELL.get() else {
+    let Some((app, services, recipient)) = capture_menu_shell(
+        effects,
+        "native command menu capture requires the core thread",
+    )?
+    else {
         return Ok(None);
     };
-    let Some(window) = shell.views.marked_main() else {
-        return Ok(None);
-    };
-    let generation = shell
-        .views
-        .renderer_generation(window.view)
-        .ok_or("the menu renderer is unavailable")?;
-    let recipient = effects.capture_owner(window.view, &generation)?;
     effects.with_native_command_preparation_effect(
         operation,
         expected,
@@ -2877,65 +2878,48 @@ pub(crate) fn prepare_docs_menu_refresh_native(
         &pending,
         &mut || Ok(()),
     )?;
-    let mut services = None;
-    if !crate::host::w::on_core_services_local(|_, installed| services = Some(installed.clone())) {
-        return Err("native command menu capture requires the core thread".into());
-    }
-    let services = services.ok_or("core services unavailable")?;
-    let operation = operation.clone();
-    let expected = expected.clone();
-    let effects = effects.clone();
-    let app = shell.app.clone();
+    let (operation, expected, effects) = (operation.clone(), expected.clone(), effects.clone());
     Ok(Some(Box::new(move |done| {
-        if let Err(error) = effects.with_native_command_preparation_effect(
-            &operation,
-            &expected,
-            std::slice::from_ref(&recipient),
-            &cancel,
-            &pending,
-            &mut || Ok(()),
-        ) {
-            return done(Err(error));
-        }
-        if *lock(&KIND) != Some(TabKind::Docs) {
-            return done(Ok(()));
-        }
-        let mut snapshot = None;
-        if !crate::host::w::on_core_local(|provided| {
-            snapshot = Some(prepare_menu(&app, TabKind::Docs, provided, &services))
-        }) {
-            return done(Err(
-                "native command menu refresh requires the core thread".into()
-            ));
-        }
-        let (menus, check_updates) = match snapshot {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(error)) => return done(Err(error)),
-            None => return done(Err("native command menu snapshot is unavailable".into())),
-        };
-        let revision = NEXT_MENU_REVISION.fetch_add(1, Ordering::Relaxed);
-        let done = shell_ipc_w::home_files::back_to_core(services.core.clone(), done);
-        services.ui.post(Box::new(move || {
-            let mut action = Some(move || {
-                set_menu_result(&app, TabKind::Docs, menus, check_updates, revision)
-                    .map_err(|error| error.to_string())
-            });
-            let mut accepted = None;
-            let result = effects
-                .with_native_command_preparation_effect(
-                    &operation,
-                    &expected,
-                    std::slice::from_ref(&recipient),
-                    &cancel,
-                    &pending,
-                    &mut || {
-                        accepted = action.take();
-                        Ok(())
-                    },
+        let ui = services.ui.clone();
+        refresh_captured_menu(
+            (effects, operation, expected, recipient, cancel, pending),
+            app,
+            services,
+            TabKind::Docs,
+            "native command menu refresh requires the core thread",
+            "native command menu snapshot is unavailable",
+            false,
+            |(effects, operation, expected, recipient, cancel, pending)| {
+                effects.with_native_command_preparation_effect(
+                    operation,
+                    expected,
+                    std::slice::from_ref(recipient),
+                    cancel,
+                    pending,
+                    &mut || Ok(()),
                 )
-                .and_then(|()| (accepted.ok_or("native command menu action was not admitted")?)());
-            done(result);
-        }));
+            },
+            |_| Ok(()),
+            |(effects, operation, expected, recipient, cancel, pending), action, completion| {
+                post_ui_admitted_menu(
+                    &ui,
+                    action,
+                    completion,
+                    "native command menu action was not admitted",
+                    move |f| {
+                        effects.with_native_command_preparation_effect(
+                            &operation,
+                            &expected,
+                            std::slice::from_ref(&recipient),
+                            &cancel,
+                            &pending,
+                            f,
+                        )
+                    },
+                );
+            },
+            done,
+        );
     })))
 }
 

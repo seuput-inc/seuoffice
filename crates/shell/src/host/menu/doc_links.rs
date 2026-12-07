@@ -236,63 +236,32 @@ pub(crate) fn refresh_document_link_menu() {
     with_links(|links| links.refresh_document_link_menu());
 }
 
-pub(crate) fn refresh_saved_menu(
-    menu: Option<super::SavedMenu>,
-    done: Box<dyn FnOnce(Result<(), String>)>,
-) {
-    let kind = LINKS.with(|slot| {
+fn saved_menu_kind() -> Option<TabKind> {
+    LINKS.with(|slot| {
         slot.borrow_mut()
             .as_mut()
             .and_then(|links| links.saved_menu_kind())
-    });
-    match (menu, kind) {
-        (Some(menu), Some(kind)) => menu.refresh(kind, done),
-        _ => done(Ok(())),
-    }
+    })
 }
 
-pub(crate) fn refresh_recovery_saved_menu(
-    menu: Option<super::RecoverySavedMenu>,
-    done: Box<dyn FnOnce(Result<(), String>)>,
-) {
-    let kind = LINKS.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .and_then(|links| links.saved_menu_kind())
-    });
-    match (menu, kind) {
-        (Some(menu), Some(kind)) => menu.refresh(kind, done),
-        _ => done(Ok(())),
-    }
-}
-pub(crate) fn refresh_existing_document_saved_menu(
-    menu: Option<super::ExistingDocumentSavedMenu>,
-    done: Box<dyn FnOnce(Result<(), String>)>,
-) {
-    let kind = LINKS.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .and_then(|links| links.saved_menu_kind())
-    });
-    match (menu, kind) {
-        (Some(menu), Some(kind)) => menu.refresh(kind, done),
-        _ => done(Ok(())),
-    }
+macro_rules! refresh_saved_menu_fn {
+    ($($name:ident : $ty:ty;)*) => {
+        $(
+            pub(crate) fn $name(menu: Option<$ty>, done: Box<dyn FnOnce(Result<(), String>)>) {
+                match (menu, saved_menu_kind()) {
+                    (Some(menu), Some(kind)) => menu.refresh(kind, done),
+                    _ => done(Ok(())),
+                }
+            }
+        )*
+    };
 }
 
-pub(crate) fn refresh_saved_document_menu(
-    menu: Option<super::SavedDocumentMenu>,
-    done: Box<dyn FnOnce(Result<(), String>)>,
-) {
-    let kind = LINKS.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .and_then(|links| links.saved_menu_kind())
-    });
-    match (menu, kind) {
-        (Some(menu), Some(kind)) => menu.refresh(kind, done),
-        _ => done(Ok(())),
-    }
+refresh_saved_menu_fn! {
+    refresh_saved_menu: super::SavedMenu;
+    refresh_recovery_saved_menu: super::RecoverySavedMenu;
+    refresh_existing_document_saved_menu: super::ExistingDocumentSavedMenu;
+    refresh_saved_document_menu: super::SavedDocumentMenu;
 }
 
 /// `documentLinkFileMenuItems(kind)`: the entries and the view their clicks
