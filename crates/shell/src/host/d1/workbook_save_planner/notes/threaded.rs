@@ -1,8 +1,14 @@
 //! Excel threaded comments, persons and legacy comment mirrors.
 use std::collections::{HashMap, HashSet};
 
-use super::super::state::resolve_rel_target;
-use super::{Legacy, PackageEditor, append_rel, escape, note_ref, re, sheets};
+use super::super::{
+    state::resolve_rel_target,
+    xml::{
+        EMPTY_RELS, JsonExt, XML_DECL, decode_xlsx_escapes, escape_quot, find_cap, find_span,
+        is_match, parse_rels, regex, replace_matches, splice,
+    },
+};
+use super::{Legacy, PackageEditor, append_rel, note_ref, sheets};
 use serde_json::Value;
 
 pub(super) const REL_TYPE: &str =
@@ -13,7 +19,6 @@ const PERSON_CONTENT: &str = "application/vnd.ms-excel.person+xml";
 const NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
 const PERSON_PATH: &str = "xl/persons/person.xml";
 const WORKBOOK_RELS: &str = "xl/_rels/workbook.xml.rels";
-const CONTENT_TYPES: &str = "[Content_Types].xml";
 const NOTICE: &str = "[Threaded comment]\n\nYour version of Excel allows you to read this threaded comment; however, any edits to it will get removed if the file is opened in a newer version of Excel. Learn more: https://go.microsoft.com/fwlink/?linkid=870924\n\nComment:\n    ";
 
 pub(super) struct SyncResult {
@@ -48,61 +53,34 @@ fn unescape(text: &str) -> Result<String, String> {
         .replace("&quot;", "\"")
         .replace("&apos;", "'");
     let convert = |text: &str, pattern: &str, radix| -> Result<String, String> {
-        let regex = re(pattern)?;
-        let mut out = String::new();
-        let mut pos = 0;
-        for found in regex.try_find_iter(text) {
-            let found = found.map_err(|e| e.to_string())?;
-            out.push_str(&text[pos..found.start()]);
-            let code = u32::from_str_radix(found.get(1).unwrap_or(""), radix)
-                .map_err(|e| e.to_string())?;
-            let ch =
-                char::from_u32(code).ok_or_else(|| "invalid XML character reference".to_owned())?;
-            out.push(ch);
-            pos = found.end();
-        }
-        out.push_str(&text[pos..]);
-        Ok(out)
+        replace_matches(text, pattern, |_, g| {
+            let code = u32::from_str_radix(g[0].unwrap_or(""), radix).map_err(|e| e.to_string())?;
+            char::from_u32(code)
+                .map(|ch| ch.to_string())
+                .ok_or_else(|| "invalid XML character reference".to_owned())
+        })
     };
     let text = convert(&text, r"&#(\d+);", 10)?;
     Ok(convert(&text, r"&#x([0-9a-fA-F]+);", 16)?.replace("&amp;", "&"))
 }
 fn attr(tag: &str, name: &str) -> Result<Option<String>, String> {
-    let pattern = format!(r#"\s{}="([^"]*)""#, jscompat::regex_escape(name));
-    let regex = re(&pattern)?;
-    regex
-        .try_exec(tag)
-        .map_err(|e| e.to_string())?
-        .and_then(|m| m.get(1))
-        .map(unescape)
-        .transpose()
-}
-fn xlsx_unescape(text: &str) -> Result<String, String> {
-    let regex = re(r"_x([0-9A-Fa-f]{4})_")?;
-    let mut out = String::new();
-    let mut pos = 0;
-    for found in regex.try_find_iter(text) {
-        let found = found.map_err(|e| e.to_string())?;
-        out.push_str(&text[pos..found.start()]);
-        let code = u32::from_str_radix(found.get(1).unwrap_or(""), 16).unwrap_or(0);
-        if let Some(ch) = char::from_u32(code) {
-            out.push(ch);
-        } else {
-            out.push_str(found.as_str());
-        }
-        pos = found.end();
-    }
-    out.push_str(&text[pos..]);
-    Ok(out)
+    find_cap(
+        tag,
+        &format!(r#"\s{}="([^"]*)""#, jscompat::regex_escape(name)),
+        1,
+    )?
+    .as_deref()
+    .map(unescape)
+    .transpose()
 }
 fn legacy_comments(xml: &str) -> Result<HashMap<String, Legacy>, String> {
     let mut authors = Vec::new();
-    for m in re(r"<author>([\s\S]*?)</author>")?.try_find_iter(xml) {
+    for m in regex(r"<author>([\s\S]*?)</author>")?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;
-        authors.push(xlsx_unescape(&unescape(m.get(1).unwrap_or(""))?)?);
+        authors.push(decode_xlsx_escapes(&unescape(m.get(1).unwrap_or(""))?));
     }
     let mut result = HashMap::new();
-    for m in re(r"<comment\b([^>]*)>([\s\S]*?)</comment>")?.try_find_iter(xml) {
+    for m in regex(r"<comment\b([^>]*)>([\s\S]*?)</comment>")?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;
         let a = m.get(1).unwrap_or("");
         let Some(reference) = attr(a, "ref")? else {
@@ -117,9 +95,9 @@ fn legacy_comments(xml: &str) -> Result<HashMap<String, Legacy>, String> {
             String::new()
         };
         let mut text = String::new();
-        for t in re(r"<t\b[^>]*>([\s\S]*?)</t>")?.try_find_iter(m.get(2).unwrap_or("")) {
+        for t in regex(r"<t\b[^>]*>([\s\S]*?)</t>")?.try_find_iter(m.get(2).unwrap_or("")) {
             let t = t.map_err(|e| e.to_string())?;
-            text.push_str(&xlsx_unescape(&unescape(t.get(1).unwrap_or(""))?)?);
+            text.push_str(&decode_xlsx_escapes(&unescape(t.get(1).unwrap_or(""))?));
         }
         result.insert(reference, Legacy { author, text });
     }
@@ -128,7 +106,7 @@ fn legacy_comments(xml: &str) -> Result<HashMap<String, Legacy>, String> {
 fn threads(xml: &str) -> Result<Vec<(String, Vec<Entry>)>, String> {
     let mut result: Vec<(String, Vec<Entry>)> = Vec::new();
     for m in
-        re(r"<threadedComment\b([^>]*)(?:/>|>([\s\S]*?)</threadedComment>)")?.try_find_iter(xml)
+        regex(r"<threadedComment\b([^>]*)(?:/>|>([\s\S]*?)</threadedComment>)")?.try_find_iter(xml)
     {
         let m = m.map_err(|e| e.to_string())?;
         let a = m.get(1).unwrap_or("");
@@ -136,10 +114,8 @@ fn threads(xml: &str) -> Result<Vec<(String, Vec<Entry>)>, String> {
             continue;
         };
         let body = m.get(2).unwrap_or("");
-        let text = re(r"<text\b[^>]*>([\s\S]*?)</text>")?
-            .try_exec(body)
-            .map_err(|e| e.to_string())?
-            .and_then(|v| v.get(1))
+        let text = find_cap(body, r"<text\b[^>]*>([\s\S]*?)</text>", 1)?
+            .as_deref()
             .map(unescape)
             .transpose()?
             .unwrap_or_default();
@@ -160,21 +136,11 @@ fn threads(xml: &str) -> Result<Vec<(String, Vec<Entry>)>, String> {
     }
     Ok(result)
 }
-fn string<'a>(v: &'a Value, field: &str) -> &'a str {
-    v.get(field).and_then(Value::as_str).unwrap_or("")
-}
-fn replies(thread: &Value) -> &[Value] {
-    thread
-        .get("replies")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
 fn mirror(text: &str, replies: &[Value]) -> String {
     let mut out = format!("{NOTICE}{text}");
     for reply in replies {
         out.push_str("\nReply:\n    ");
-        out.push_str(string(reply, "text"));
+        out.push_str(reply.str_or("text"));
     }
     out
 }
@@ -189,15 +155,15 @@ fn entry_xml(
 ) -> String {
     format!(
         "<threadedComment ref=\"{}\" dT=\"{}\" personId=\"{}\" id=\"{}\"{}{}><text>{}</text></threadedComment>",
-        escape(reference),
-        escape(dt),
-        escape(person),
-        escape(id),
+        escape_quot(reference),
+        escape_quot(dt),
+        escape_quot(person),
+        escape_quot(id),
         parent
-            .map(|p| format!(" parentId=\"{}\"", escape(p)))
+            .map(|p| format!(" parentId=\"{}\"", escape_quot(p)))
             .unwrap_or_default(),
         if done { " done=\"1\"" } else { "" },
-        escape(text)
+        escape_quot(text)
     )
 }
 fn same_thread(entries: &[Entry], note: &Value, thread: &Value) -> bool {
@@ -205,12 +171,12 @@ fn same_thread(entries: &[Entry], note: &Value, thread: &Value) -> bool {
         return false;
     };
     let r = &entries[root];
-    let replies = replies(thread);
-    if r.id != string(thread, "id")
-        || r.person != string(thread, "personId")
-        || r.dt != string(thread, "dT")
-        || r.done != thread.get("done").and_then(Value::as_bool).unwrap_or(false)
-        || r.text != string(note, "text")
+    let replies = thread.arr_or_empty("replies");
+    if r.id != thread.str_or("id")
+        || r.person != thread.str_or("personId")
+        || r.dt != thread.str_or("dT")
+        || r.done != thread.is_true("done")
+        || r.text != note.str_or("text")
         || entries.len() != replies.len() + 1
     {
         return false;
@@ -221,40 +187,33 @@ fn same_thread(entries: &[Entry], note: &Value, thread: &Value) -> bool {
         .filter(|(i, _)| *i != root)
         .zip(replies)
         .all(|((_, entry), reply)| {
-            entry.id == string(reply, "id")
-                && entry.person == string(reply, "personId")
-                && entry.dt == string(reply, "dT")
-                && entry.text == string(reply, "text")
-                && entry.parent.as_deref() == Some(string(thread, "id"))
+            entry.id == reply.str_or("id")
+                && entry.person == reply.str_or("personId")
+                && entry.dt == reply.str_or("dT")
+                && entry.text == reply.str_or("text")
+                && entry.parent.as_deref() == Some(thread.str_or("id"))
         })
 }
 fn persons(pkg: &mut PackageEditor<'_>) -> Result<Persons, String> {
     let mut path = PERSON_PATH.to_owned();
-    if pkg.has(WORKBOOK_RELS)? {
-        let rels = pkg.read_text(WORKBOOK_RELS)?;
-        for m in re(r"<Relationship\b[^>]*/?>")?.try_find_iter(&rels) {
-            let m = m.map_err(|e| e.to_string())?;
-            if m.as_str().contains(&format!("Type=\"{PERSON_REL}\"")) {
-                if let Some(target) = attr(m.as_str(), "Target")?.filter(|v| !v.is_empty()) {
-                    path = resolve_rel_target("xl/workbook.xml", &target)?;
-                }
-                break;
-            }
-        }
+    if let Some(rels) = pkg.read_optional(WORKBOOK_RELS)?
+        && let Some(r) = parse_rels(&rels)?
+            .into_iter()
+            .find(|r| r.kind == PERSON_REL && !r.target.is_empty())
+    {
+        path = resolve_rel_target("xl/workbook.xml", &r.target)?;
     }
-    if !pkg.has(&path)? {
+    let Some(xml_arc) = pkg.read_optional(&path)? else {
         return Ok(Persons {
             path: PERSON_PATH.into(),
             exists: false,
-            xml: format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<personList xmlns=\"{NS}\"></personList>"
-            ),
+            xml: format!("{XML_DECL}<personList xmlns=\"{NS}\"></personList>"),
             ids: HashSet::new(),
         });
-    }
-    let xml = pkg.read_text(&path)?.as_ref().clone();
+    };
+    let xml = xml_arc.as_ref().clone();
     let mut ids = HashSet::new();
-    for m in re(r"<person\b([^>]*)/?>")?.try_find_iter(&xml) {
+    for m in regex(r"<person\b([^>]*)/?>")?.try_find_iter(&xml) {
         let m = m.map_err(|e| e.to_string())?;
         if let Some(id) = attr(m.get(1).unwrap_or(""), "id")? {
             ids.insert(id);
@@ -271,29 +230,16 @@ fn ensure_person(persons: &mut Persons, id: &str, author: &str) -> bool {
     if !persons.ids.insert(id.to_owned()) {
         return false;
     }
-    let name = escape(author);
-    persons.xml = persons.xml.replacen("</personList>", &format!("<person displayName=\"{name}\" id=\"{}\" userId=\"{name}\" providerId=\"None\"/></personList>", escape(id)), 1);
+    let name = escape_quot(author);
+    persons.xml = persons.xml.replacen(
+        "</personList>",
+        &format!(
+            "<person displayName=\"{name}\" id=\"{}\" userId=\"{name}\" providerId=\"None\"/></personList>",
+            escape_quot(id)
+        ),
+        1,
+    );
     true
-}
-fn content_type(
-    pkg: &mut PackageEditor<'_>,
-    path: &str,
-    kind: &str,
-    touched: &mut HashSet<String>,
-) -> Result<(), String> {
-    let xml = pkg.read_text(CONTENT_TYPES)?;
-    if !xml.contains(&format!("PartName=\"/{path}\"")) {
-        pkg.write(
-            CONTENT_TYPES,
-            xml.replacen(
-                "</Types>",
-                &format!("<Override PartName=\"/{path}\" ContentType=\"{kind}\"/></Types>"),
-                1,
-            ),
-        )?;
-        touched.insert(CONTENT_TYPES.into());
-    }
-    Ok(())
 }
 fn save_persons(
     pkg: &mut PackageEditor<'_>,
@@ -301,31 +247,19 @@ fn save_persons(
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
     if persons.exists {
-        pkg.write(&persons.path, persons.xml)?;
-        touched.insert(persons.path);
-        return Ok(());
+        return pkg.write_touched(&persons.path, persons.xml, touched);
     }
-    pkg.add(&persons.path, persons.xml);
-    touched.insert(persons.path.clone());
-    let has = pkg.has(WORKBOOK_RELS)?;
-    let rels = if has {
-        pkg.read_text(WORKBOOK_RELS)?.as_ref().clone()
-    } else {
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>".into()
-    };
+    pkg.add_touched(&persons.path, persons.xml, touched);
+    let existing = pkg.read_optional(WORKBOOK_RELS)?;
+    let rels = existing.as_deref().map_or(EMPTY_RELS, String::as_str);
     let updated = append_rel(
-        &rels,
-        &sheets::next_free_relationship_id(&rels),
+        rels,
+        &sheets::next_free_relationship_id(rels),
         PERSON_REL,
         "persons/person.xml",
     );
-    if has {
-        pkg.write(WORKBOOK_RELS, updated)?;
-    } else {
-        pkg.add(WORKBOOK_RELS, updated);
-    }
-    touched.insert(WORKBOOK_RELS.into());
-    content_type(pkg, &persons.path, PERSON_CONTENT, touched)
+    pkg.upsert_touched(WORKBOOK_RELS, updated, existing.is_some(), touched)?;
+    pkg.ensure_override(&persons.path, PERSON_CONTENT, touched)
 }
 fn write_thread(
     reference: &str,
@@ -336,36 +270,36 @@ fn write_thread(
     legacy: &mut HashMap<String, Legacy>,
     written: &mut HashSet<String>,
 ) -> String {
-    let id = string(thread, "id");
-    *changed |= ensure_person(people, string(thread, "personId"), string(thread, "author"));
-    let replies = replies(thread);
+    let id = thread.str_or("id");
+    *changed |= ensure_person(people, thread.str_or("personId"), thread.str_or("author"));
+    let replies = thread.arr_or_empty("replies");
     for reply in replies {
-        *changed |= ensure_person(people, string(reply, "personId"), string(reply, "author"));
+        *changed |= ensure_person(people, reply.str_or("personId"), reply.str_or("author"));
     }
     legacy.insert(
         reference.into(),
         Legacy {
             author: format!("tc={id}"),
-            text: mirror(string(note, "text"), replies),
+            text: mirror(note.str_or("text"), replies),
         },
     );
     written.insert(reference.into());
     let mut xml = entry_xml(
         reference,
         id,
-        string(thread, "personId"),
-        string(thread, "dT"),
-        string(note, "text"),
+        thread.str_or("personId"),
+        thread.str_or("dT"),
+        note.str_or("text"),
         None,
-        thread.get("done").and_then(Value::as_bool).unwrap_or(false),
+        thread.is_true("done"),
     );
     for reply in replies {
         xml.push_str(&entry_xml(
             reference,
-            string(reply, "id"),
-            string(reply, "personId"),
-            string(reply, "dT"),
-            string(reply, "text"),
+            reply.str_or("id"),
+            reply.str_or("personId"),
+            reply.str_or("dT"),
+            reply.str_or("text"),
             Some(id),
             false,
         ));
@@ -373,26 +307,14 @@ fn write_thread(
     xml
 }
 fn replace_text(raw: &str, text: &str) -> Result<String, String> {
-    let regex = re(r"<text\b[^>]*>[\s\S]*?</text>")?;
-    if let Some(m) = regex.try_exec(raw).map_err(|e| e.to_string())? {
-        return Ok(format!(
-            "{}<text>{}</text>{}",
-            &raw[..m.start()],
-            escape(text),
-            &raw[m.end()..]
-        ));
+    let tag = format!("<text>{}</text>", escape_quot(text));
+    if let Some((a, b)) = find_span(raw, r"<text\b[^>]*>[\s\S]*?</text>")? {
+        return Ok(splice(raw, a, b, &tag));
     }
     if let Some(prefix) = raw.strip_suffix("/>") {
-        return Ok(format!(
-            "{prefix}><text>{}</text></threadedComment>",
-            escape(text)
-        ));
+        return Ok(format!("{prefix}>{tag}</threadedComment>"));
     }
-    Ok(raw.replacen(
-        "</threadedComment>",
-        &format!("<text>{}</text></threadedComment>", escape(text)),
-        1,
-    ))
+    Ok(raw.replacen("</threadedComment>", &format!("{tag}</threadedComment>"), 1))
 }
 
 pub(super) fn sync(
@@ -403,19 +325,12 @@ pub(super) fn sync(
     existing_comments: Option<&str>,
     touched: &mut HashSet<String>,
 ) -> Result<SyncResult, String> {
-    let mut path = None;
-    for m in re(r"<Relationship\b[^>]*/?>")?.try_find_iter(rels_xml) {
-        let m = m.map_err(|e| e.to_string())?;
-        if m.as_str().contains(&format!("Type=\"{REL_TYPE}\"")) {
-            path = attr(m.as_str(), "Target")?
-                .map(|target| resolve_rel_target(worksheet_path, &target))
-                .transpose()?;
-            break;
-        }
-    }
-    if let Some(p) = &path
-        && !pkg.has(p)?
-    {
+    let mut path = parse_rels(rels_xml)?
+        .into_iter()
+        .find(|r| r.kind == REL_TYPE && !r.target.is_empty())
+        .map(|r| resolve_rel_target(worksheet_path, &r.target))
+        .transpose()?;
+    if path.as_ref().is_some_and(|p| !pkg.has(p).unwrap_or(false)) {
         path = None;
     }
     let mut ordered: Vec<(String, &Value)> = Vec::new();
@@ -427,31 +342,35 @@ pub(super) fn sync(
             ordered.push((reference, note));
         }
     }
-    let structured = ordered
-        .iter()
-        .any(|(_, n)| n.get("thread").is_some_and(|v| !v.is_null()));
+    let done = |legacy, part_removed, part_path, rels_xml| {
+        Ok(SyncResult {
+            legacy,
+            part_removed,
+            part_path,
+            rels_xml,
+        })
+    };
+    let structured = ordered.iter().any(|(_, n)| n.non_null("thread").is_some());
     if path.is_none() && !structured {
-        return Ok(SyncResult {
-            legacy: HashMap::new(),
-            part_removed: false,
-            part_path: path,
-            rels_xml: rels_xml.into(),
-        });
+        return done(HashMap::new(), false, path, rels_xml.into());
     }
     let xml = path.as_ref().map(|p| pkg.read_text(p)).transpose()?;
-    let all = match &xml {
-        Some(xml) => threads(xml)?,
-        None => Vec::new(),
-    };
+    let all = xml
+        .as_deref()
+        .map(String::as_str)
+        .map(threads)
+        .transpose()?
+        .unwrap_or_default();
     let old = existing_comments
         .map(legacy_comments)
         .transpose()?
         .unwrap_or_default();
     let mut people = persons(pkg)?;
-    let mut changed = false;
-    let mut legacy = HashMap::new();
-    let mut written = HashSet::new();
-    let mut updated = xml.as_ref().map(|v| v.as_ref().clone()).unwrap_or_else(|| format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<ThreadedComments xmlns=\"{NS}\"></ThreadedComments>"));
+    let (mut changed, mut legacy, mut written) = (false, HashMap::new(), HashSet::new());
+    let mut updated = xml.as_ref().map_or_else(
+        || format!("{XML_DECL}<ThreadedComments xmlns=\"{NS}\"></ThreadedComments>"),
+        |v| v.as_ref().clone(),
+    );
     for (reference, entries) in &all {
         let note = ordered
             .iter()
@@ -480,7 +399,7 @@ pub(super) fn sync(
                     reference.clone(),
                     prior.cloned().unwrap_or_else(|| Legacy {
                         author: format!("tc={}", root.id),
-                        text: mirror(string(note, "text"), replies(thread)),
+                        text: mirror(note.str_or("text"), thread.arr_or_empty("replies")),
                     }),
                 );
                 written.insert(reference.clone());
@@ -509,7 +428,7 @@ pub(super) fn sync(
             .collect::<Vec<_>>()
             .join("\n\n");
         if let Some(prior) = prior
-            && (string(note, "text") == displayed || prior.text == string(note, "text"))
+            && (note.str_or("text") == displayed || prior.text == note.str_or("text"))
         {
             legacy.insert(reference.clone(), prior.clone());
             continue;
@@ -522,7 +441,7 @@ pub(super) fn sync(
         }
         for (i, entry) in entries.iter().enumerate() {
             let replacement = if i == root_index {
-                replace_text(&entry.raw, string(note, "text"))?
+                replace_text(&entry.raw, note.str_or("text"))?
             } else {
                 String::new()
             };
@@ -532,16 +451,15 @@ pub(super) fn sync(
             reference.clone(),
             Legacy {
                 author: format!("tc={}", root.id),
-                text: format!("{NOTICE}{}", string(note, "text")),
+                text: format!("{NOTICE}{}", note.str_or("text")),
             },
         );
     }
     let mut additions = String::new();
     for (reference, note) in &ordered {
-        if written.contains(reference) {
-            continue;
-        }
-        if let Some(thread) = note.get("thread").filter(|v| !v.is_null()) {
+        if !written.contains(reference)
+            && let Some(thread) = note.non_null("thread")
+        {
             additions.push_str(&write_thread(
                 reference,
                 note,
@@ -565,213 +483,157 @@ pub(super) fn sync(
     }
     let mut rels = rels_xml.to_owned();
     if xml.as_ref().is_some_and(|xml| **xml == updated) {
-        return Ok(SyncResult {
-            legacy,
-            part_removed: false,
-            part_path: path,
-            rels_xml: rels,
-        });
+        return done(legacy, false, path, rels);
     }
-    if !re(r"<threadedComment\b")?
-        .try_test(&updated)
-        .map_err(|e| e.to_string())?
-    {
+    if !is_match(&updated, r"<threadedComment\b")? {
         if let Some(p) = &path {
-            pkg.remove(p);
-            touched.insert(p.clone());
+            pkg.remove_touched(p, touched);
         }
-        return Ok(SyncResult {
-            legacy,
-            part_removed: path.is_some(),
-            part_path: path,
-            rels_xml: rels,
-        });
+        return done(legacy, path.is_some(), path, rels);
     }
     if let Some(p) = &path {
-        pkg.write(p, updated)?;
+        pkg.write_touched(p, updated, touched)?;
     } else {
-        let mut candidate = None;
-        for i in 1..10_000 {
-            let p = format!("xl/threadedComments/threadedComment{i}.xml");
-            if !pkg.has(&p)? {
-                candidate = Some(p);
-                break;
-            }
-        }
-        let p = candidate.ok_or("No free part name for the threaded comments part.")?;
-        pkg.add(&p, updated);
+        let p = pkg.allocate_free_path(
+            "xl/threadedComments/threadedComment",
+            ".xml",
+            "No free part name for the threaded comments part.",
+        )?;
+        pkg.add_touched(&p, updated, touched);
         rels = append_rel(
             &rels,
             &sheets::next_free_relationship_id(&rels),
             REL_TYPE,
             &format!("../{}", p.strip_prefix("xl/").unwrap_or(&p)),
         );
-        content_type(pkg, &p, THREAD_CONTENT, touched)?;
+        pkg.ensure_override(&p, THREAD_CONTENT, touched)?;
         path = Some(p);
     }
-    touched.insert(path.as_ref().expect("thread part exists").clone());
-    Ok(SyncResult {
-        legacy,
-        part_removed: false,
-        part_path: path,
-        rels_xml: rels,
-    })
+    done(legacy, false, path, rels)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::package::EntrySource;
+    use super::super::super::package::MemSource;
     use super::*;
     use serde_json::json;
-    use std::sync::Arc;
+    const CONTENT_TYPES: &str = "[Content_Types].xml";
 
-    struct Source(HashMap<String, String>);
-    impl EntrySource for Source {
-        fn paths(&mut self) -> Result<Vec<String>, String> {
-            Ok(self.0.keys().cloned().collect())
-        }
-        fn read_text(&mut self, path: &str) -> Result<Arc<String>, String> {
-            self.0
-                .get(path)
-                .cloned()
-                .map(Arc::new)
-                .ok_or_else(|| format!("missing {path}"))
-        }
-        fn can_patch(&mut self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn contains_text(&mut self, path: &str, needle: &str) -> Result<bool, String> {
-            Ok(self.0.get(path).is_some_and(|value| value.contains(needle)))
-        }
-        fn short_date_pattern(&mut self) -> Result<String, String> {
-            Ok(String::new())
-        }
-        fn release_text(&mut self, _: &str) {}
-    }
-
+    const PART: &str = "xl/threadedComments/threadedComment1.xml";
     fn note() -> Value {
         json!({"row":0,"column":0,"author":"Alice","text":"Root & text","thread":{
             "id":"root","personId":"alice","author":"Alice","dT":"2026-01-01T00:00:00Z","done":false,
             "replies":[{"id":"reply","personId":"bob","author":"Bob","dT":"2026-01-02T00:00:00Z","text":"Hello"}]
         }})
     }
-    fn source() -> Source {
-        Source(HashMap::from([(
-            CONTENT_TYPES.into(),
-            "<Types></Types>".into(),
-        )]))
+    fn run_sync<T>(
+        extra: &[(&str, &str)],
+        with_rel: bool,
+        notes: &[Value],
+        old: Option<&str>,
+        check: impl FnOnce(SyncResult, &mut PackageEditor<'_>, &HashSet<String>) -> T,
+    ) -> T {
+        let mut entries = vec![(CONTENT_TYPES, "<Types></Types>")];
+        entries.extend_from_slice(extra);
+        let mut source = MemSource::new(entries);
+        let mut pkg = PackageEditor::new(&mut source);
+        let mut touched = HashSet::new();
+        let rels = if with_rel {
+            format!(
+                "<Relationships><Relationship Type=\"{REL_TYPE}\" Target=\"../threadedComments/threadedComment1.xml\"/></Relationships>"
+            )
+        } else {
+            "<Relationships></Relationships>".into()
+        };
+        let res = sync(
+            &mut pkg,
+            "xl/worksheets/sheet1.xml",
+            &rels,
+            notes,
+            old,
+            &mut touched,
+        )
+        .unwrap();
+        check(res, &mut pkg, &touched)
     }
 
     #[test]
     fn new_thread_writes_persons_relationships_and_legacy_mirror() {
-        let mut source = source();
-        let mut pkg = PackageEditor::new(&mut source);
-        let mut touched = HashSet::new();
-        let result = sync(
-            &mut pkg,
-            "xl/worksheets/sheet1.xml",
-            "<Relationships></Relationships>",
-            &[note()],
-            None,
-            &mut touched,
-        )
-        .unwrap();
-        let part = result.part_path.unwrap();
-        let xml = pkg.read_text(&part).unwrap();
-        assert!(xml.contains("Root &amp; text"));
-        assert!(xml.contains("parentId=\"root\""));
-        assert!(result.rels_xml.contains(REL_TYPE));
-        assert!(
-            pkg.read_text(PERSON_PATH)
-                .unwrap()
-                .contains("displayName=\"Bob\"")
-        );
-        assert!(
-            pkg.read_text(CONTENT_TYPES)
-                .unwrap()
-                .contains(THREAD_CONTENT)
-        );
-        let legacy = result.legacy.get("A1").unwrap();
-        assert_eq!(legacy.author, "tc=root");
-        assert!(legacy.text.ends_with("Root & text\nReply:\n    Hello"));
+        run_sync(&[], false, &[note()], None, |result, pkg, _| {
+            let part = result.part_path.unwrap();
+            let xml = pkg.read_text(&part).unwrap();
+            assert!(xml.contains("Root &amp; text"));
+            assert!(xml.contains("parentId=\"root\""));
+            assert!(result.rels_xml.contains(REL_TYPE));
+            assert!(
+                pkg.read_text(PERSON_PATH)
+                    .unwrap()
+                    .contains("displayName=\"Bob\"")
+            );
+            assert!(
+                pkg.read_text(CONTENT_TYPES)
+                    .unwrap()
+                    .contains(THREAD_CONTENT)
+            );
+            let legacy = result.legacy.get("A1").unwrap();
+            assert_eq!(legacy.author, "tc=root");
+            assert!(legacy.text.ends_with("Root & text\nReply:\n    Hello"));
+        });
     }
 
     #[test]
     fn untouched_thread_keeps_xml_and_original_mirror() {
-        let part = "xl/threadedComments/threadedComment1.xml";
         let thread = "<ThreadedComments><threadedComment ref=\"A1\" dT=\"2026-01-01T00:00:00Z\" personId=\"alice\" id=\"root\"><text>Root &amp; text</text></threadedComment><threadedComment ref=\"A1\" dT=\"2026-01-02T00:00:00Z\" personId=\"bob\" id=\"reply\" parentId=\"root\"><text>Hello</text></threadedComment></ThreadedComments>";
-        let mut source = source();
-        source.0.insert(part.into(), thread.into());
-        let mut pkg = PackageEditor::new(&mut source);
-        let mut touched = HashSet::new();
-        let rels = format!(
-            "<Relationships><Relationship Type=\"{REL_TYPE}\" Target=\"../threadedComments/threadedComment1.xml\"/></Relationships>"
-        );
         let old = "<comments><authors><author>tc=root</author></authors><commentList><comment ref=\"A1\" authorId=\"0\"><text><t>custom mirror</t></text></comment></commentList></comments>";
-        let result = sync(
-            &mut pkg,
-            "xl/worksheets/sheet1.xml",
-            &rels,
+        run_sync(
+            &[(PART, thread)],
+            true,
             &[note()],
             Some(old),
-            &mut touched,
-        )
-        .unwrap();
-        assert_eq!(&**pkg.read_text(part).unwrap(), thread);
-        assert!(!touched.contains(part));
-        assert_eq!(result.legacy["A1"].text, "custom mirror");
+            |result, pkg, touched| {
+                assert_eq!(&**pkg.read_text(PART).unwrap(), thread);
+                assert!(!touched.contains(PART));
+                assert_eq!(result.legacy["A1"].text, "custom mirror");
+            },
+        );
     }
 
     #[test]
     fn explicit_plain_note_removes_thread_part() {
-        let part = "xl/threadedComments/threadedComment1.xml";
-        let mut source = source();
-        source.0.insert(part.into(), "<ThreadedComments><threadedComment ref=\"A1\" id=\"root\" personId=\"alice\"><text>Root</text></threadedComment></ThreadedComments>".into());
-        let mut pkg = PackageEditor::new(&mut source);
-        let mut touched = HashSet::new();
-        let rels = format!(
-            "<Relationships><Relationship Type=\"{REL_TYPE}\" Target=\"../threadedComments/threadedComment1.xml\"/></Relationships>"
-        );
-        let result = sync(
-            &mut pkg,
-            "xl/worksheets/sheet1.xml",
-            &rels,
+        let thread = "<ThreadedComments><threadedComment ref=\"A1\" id=\"root\" personId=\"alice\"><text>Root</text></threadedComment></ThreadedComments>";
+        run_sync(
+            &[(PART, thread)],
+            true,
             &[json!({"row":0,"column":0,"text":"note","thread":null})],
             None,
-            &mut touched,
-        )
-        .unwrap();
-        assert!(result.part_removed);
-        assert!(!pkg.has(part).unwrap());
-        assert!(result.legacy.is_empty());
+            |result, pkg, _| {
+                assert!(result.part_removed);
+                assert!(!pkg.has(PART).unwrap());
+                assert!(result.legacy.is_empty());
+            },
+        );
     }
 
     #[test]
     fn legacy_edit_folds_replies_into_root_when_person_is_known() {
-        let part = "xl/threadedComments/threadedComment1.xml";
-        let mut source = source();
-        source.0.insert(part.into(), "<ThreadedComments><threadedComment ref=\"A1\" id=\"root\" personId=\"alice\"><text>before</text></threadedComment><threadedComment ref=\"A1\" id=\"reply\" personId=\"alice\" parentId=\"root\"><text>reply</text></threadedComment></ThreadedComments>".into());
-        source.0.insert(
-            PERSON_PATH.into(),
-            "<personList><person id=\"alice\"/></personList>".into(),
-        );
-        let mut pkg = PackageEditor::new(&mut source);
-        let mut touched = HashSet::new();
-        let rels = format!(
-            "<Relationships><Relationship Type=\"{REL_TYPE}\" Target=\"../threadedComments/threadedComment1.xml\"/></Relationships>"
-        );
-        let result = sync(
-            &mut pkg,
-            "xl/worksheets/sheet1.xml",
-            &rels,
+        let thread = "<ThreadedComments><threadedComment ref=\"A1\" id=\"root\" personId=\"alice\"><text>before</text></threadedComment><threadedComment ref=\"A1\" id=\"reply\" personId=\"alice\" parentId=\"root\"><text>reply</text></threadedComment></ThreadedComments>";
+        run_sync(
+            &[
+                (PART, thread),
+                (
+                    PERSON_PATH,
+                    "<personList><person id=\"alice\"/></personList>",
+                ),
+            ],
+            true,
             &[json!({"row":0,"column":0,"text":"new & value"})],
             None,
-            &mut touched,
-        )
-        .unwrap();
-        let updated = pkg.read_text(part).unwrap();
-        assert!(updated.contains("<text>new &amp; value</text>"));
-        assert!(!updated.contains("id=\"reply\""));
-        assert!(result.legacy["A1"].text.ends_with("new & value"));
+            |result, pkg, _| {
+                let updated = pkg.read_text(PART).unwrap();
+                assert!(updated.contains("<text>new &amp; value</text>"));
+                assert!(!updated.contains("id=\"reply\""));
+                assert!(result.legacy["A1"].text.ends_with("new & value"));
+            },
+        );
     }
 }

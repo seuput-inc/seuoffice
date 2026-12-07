@@ -1,22 +1,18 @@
 use super::{
     package::PackageEditor,
-    pivots::{
-        allocate_part_path, append_relationship, register_content_type_override, relative_target,
-        rels_path_for,
-    },
+    pivots::{allocate_part_path, append_relationship, relative_target},
     state::{PlannerState, resolve_rel_target},
     xml::{
-        JsonExt, decode_basic, ensure_root_xmlns_r, escape, find_span, find_str, insert_at,
-        is_match, max_u64_cap, parse_rels, regex, regex_flags, splice, strip_empty_block,
+        JsonExt, REL_NS, XML_DECL, decode_basic, ensure_root_xmlns_r, escape, find_all_spans,
+        find_span, find_str, insert_at, insert_before_or_end, is_match, max_u64_cap, parse_rels,
+        regex, regex_flags, rels_path, remove_rel_by_id, splice, strip_empty_block,
     },
 };
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
-const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const SLICER_REL: &str = "http://schemas.microsoft.com/office/2007/relationships/slicer";
 const SLICER_CACHE_REL: &str = "http://schemas.microsoft.com/office/2007/relationships/slicerCache";
 const DRAWING_REL: &str =
@@ -30,10 +26,11 @@ pub(super) struct SlicerItem {
     pub selected: bool,
 }
 
+const ATTR_PAT: &str = r#"([A-Za-z_][\w.:-]*)\s*=\s*("[^"]*"|'[^']*')"#;
+
 fn retained_attributes(tag: &str, skip: &[&str]) -> Result<(String, bool), String> {
-    let re = regex(r#"([A-Za-z_][\w.:-]*)\s*=\s*("[^"]*"|'[^']*')"#)?;
     let (mut result, mut cross_filter) = (String::new(), false);
-    for attr in re.try_find_iter(tag) {
+    for attr in regex(ATTR_PAT)?.try_find_iter(tag) {
         let attr = attr.map_err(|e| e.to_string())?;
         let Some(name) = attr.get(1) else { continue };
         if skip.contains(&name) {
@@ -46,8 +43,7 @@ fn retained_attributes(tag: &str, skip: &[&str]) -> Result<(String, bool), Strin
 }
 
 fn attribute(tag: &str, name: &str) -> Result<Option<String>, String> {
-    let re = regex(r#"([A-Za-z_][\w.:-]*)\s*=\s*("[^"]*"|'[^']*')"#)?;
-    for attr in re.try_find_iter(tag) {
+    for attr in regex(ATTR_PAT)?.try_find_iter(tag) {
         let attr = attr.map_err(|e| e.to_string())?;
         if attr.get(1) == Some(name) {
             let raw = attr.get(2).unwrap_or("");
@@ -239,25 +235,14 @@ pub(super) fn add_slicer_defined_name(xml: &str, cache_name: &str) -> Result<Str
         .rfind("</sheets>")
         .ok_or("The workbook part is malformed.")?
         + "</sheets>".len();
-    let mut index = xml
+    let wb_end = xml
         .rfind("</workbook>")
         .ok_or("The workbook part is malformed.")?;
-    for tag in [
-        "<calcPr",
-        "<oleSize",
-        "<customWorkbookViews",
-        "<pivotCaches",
-        "<smartTagPr",
-        "<smartTagTypes",
-        "<webPublishing",
-        "<fileRecoveryPr",
-        "<webPublishObjects",
-        "<extLst",
-    ] {
-        if let Some(found) = xml[sheets_end..].find(tag) {
-            index = index.min(sheets_end + found);
-        }
-    }
+    let index = find_span(
+        &xml[sheets_end..],
+        r"<(?:calcPr|oleSize|customWorkbookViews|pivotCaches|smartTagPr|smartTagTypes|webPublishing|fileRecoveryPr|webPublishObjects|extLst)",
+    )?
+    .map_or(wb_end, |(a, _)| (sheets_end + a).min(wb_end));
     Ok(insert_at(
         xml,
         index,
@@ -379,10 +364,7 @@ fn insert_root_ext(xml: &str, root: &str, element: &str) -> Result<String, Strin
     let tags = regex(
         r#"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE\b[\s\S]*?>|</?[A-Za-z_][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*/?>"#,
     )?;
-    let name = regex(r#"^</?([^\s/>]+)"#)?;
-    let mut stack: Vec<String> = Vec::new();
-    let mut ext: Option<(usize, usize, bool)> = None;
-    let mut ext_open: Option<usize> = None;
+    let (mut stack, mut ext, mut ext_open): (Vec<String>, _, _) = (Vec::new(), None, None);
     for token in tags.try_find_iter(xml) {
         let token = token.map_err(|e| e.to_string())?;
         let tag = token.as_str();
@@ -392,14 +374,14 @@ fn insert_root_ext(xml: &str, root: &str, element: &str) -> Result<String, Strin
         if tag.starts_with("<!") {
             return Err("The host element is malformed.".into());
         }
-        let tag_name = name
-            .try_find_iter(tag)
+        let closing = tag.starts_with("</");
+        let tag_name = tag[1 + usize::from(closing)..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
             .next()
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .and_then(|m| m.get(1).map(str::to_owned))
-            .ok_or("The host element is malformed.")?;
-        if tag.starts_with("</") {
+            .filter(|s| !s.is_empty())
+            .ok_or("The host element is malformed.")?
+            .to_owned();
+        if closing {
             if stack.pop().as_deref() != Some(tag_name.as_str()) {
                 return Err("The host element is malformed.".into());
             }
@@ -447,11 +429,7 @@ fn add_control_frame_xml(xml: &str, name: &str) -> Result<String, String> {
             return Ok(xml.to_owned());
         }
     }
-    let mut count = 0_u64;
-    for anchor in regex(r#"<xdr:twoCellAnchor\b"#)?.try_find_iter(xml) {
-        anchor.map_err(|e| e.to_string())?;
-        count += 1;
-    }
+    let count = find_all_spans(xml, r#"<xdr:twoCellAnchor\b"#)?.len() as u64;
     let (col, row) = (8 + (count % 4) * 4, 2 + (count / 4) * 14);
     let marker = |c, r| {
         format!(
@@ -487,15 +465,16 @@ fn add_control_frame_xml(xml: &str, name: &str) -> Result<String, String> {
     Ok(xml.replacen("</xdr:wsDr>", &format!("{frame}</xdr:wsDr>"), 1))
 }
 
-pub(super) fn add_control_frame_to_drawing(
+fn ensure_control_frame(
     pkg: &mut PackageEditor<'_>,
-    drawing_path: &str,
+    sheet: &str,
     name: &str,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let xml = pkg.read_text(drawing_path)?;
+    let drawing = ensure_sheet_drawing(pkg, sheet, touched)?;
+    let xml = pkg.read_text(&drawing)?;
     let updated = add_control_frame_xml(&xml, name)?;
-    pkg.write_if_changed(drawing_path, &xml, updated, touched)
+    pkg.write_if_changed(&drawing, &xml, updated, touched)
 }
 
 pub(super) fn ensure_sheet_drawing(
@@ -503,7 +482,7 @@ pub(super) fn ensure_sheet_drawing(
     sheet: &str,
     touched: &mut HashSet<String>,
 ) -> Result<String, String> {
-    let rels = rels_path_for(sheet);
+    let rels = rels_path(sheet);
     if let Some(xml) = pkg.read_optional(&rels)? {
         for rel in parse_rels(&xml)? {
             if rel.kind == DRAWING_REL && !rel.target.is_empty() && !rel.id.is_empty() {
@@ -512,9 +491,8 @@ pub(super) fn ensure_sheet_drawing(
         }
     }
     let path = allocate_part_path(pkg, "xl/drawings/drawing", ".xml")?;
-    pkg.add_touched(&path, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"></xdr:wsDr>".to_owned(), touched);
-    register_content_type_override(
-        pkg,
+    pkg.add_touched(&path, format!("{XML_DECL}<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"></xdr:wsDr>"), touched);
+    pkg.ensure_override(
         &path,
         "application/vnd.openxmlformats-officedocument.drawing+xml",
         touched,
@@ -533,46 +511,25 @@ pub(super) fn ensure_sheet_drawing(
             "{sheet} already has a drawing element but no drawing rel."
         ));
     }
-    let mut sheet_xml = ensure_root_xmlns_r(&xml, REL_NS)?;
-    let mut index = sheet_xml
-        .rfind("</worksheet>")
-        .ok_or_else(|| format!("{sheet} has no closing worksheet tag."))?;
-    for name in [
-        "legacyDrawing",
-        "legacyDrawingHF",
-        "picture",
-        "oleObjects",
-        "controls",
-        "webPublishItems",
-        "tableParts",
-        "extLst",
-    ] {
-        if let Some((start, _)) = find_span(&sheet_xml, &format!(r#"<{name}[\s/>]"#))? {
-            index = index.min(start);
-        }
-    }
-    sheet_xml.insert_str(index, &format!("<drawing r:id=\"{}\"/>", escape(&rel_id)));
+    let sheet_xml = ensure_root_xmlns_r(&xml, REL_NS)?;
+    let sheet_xml = insert_before_or_end(
+        &sheet_xml,
+        &format!("<drawing r:id=\"{}\"/>", escape(&rel_id)),
+        r#"<(?:legacyDrawing|legacyDrawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)[\s/>]"#,
+        "</worksheet>",
+        &format!("{sheet} has no closing worksheet tag."),
+    )?;
     pkg.write_touched(sheet, sheet_xml, touched)?;
     Ok(path)
 }
 
-pub(super) fn ensure_control_frame(
-    pkg: &mut PackageEditor<'_>,
-    sheet: &str,
-    name: &str,
-    touched: &mut HashSet<String>,
-) -> Result<(), String> {
-    let drawing = ensure_sheet_drawing(pkg, sheet, touched)?;
-    add_control_frame_to_drawing(pkg, &drawing, name, touched)
-}
-
-pub(super) fn remove_control_frame(
+fn remove_control_frame(
     pkg: &mut PackageEditor<'_>,
     worksheet: &str,
     name: &str,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let Some(xml) = pkg.read_optional(&rels_path_for(worksheet))? else {
+    let Some(xml) = pkg.read_optional(&rels_path(worksheet))? else {
         return Ok(());
     };
     let drawing = parse_rels(&xml)?
@@ -649,7 +606,7 @@ fn ensure_worksheet_ref(
     part: &str,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let rels = rels_path_for(worksheet);
+    let rels = rels_path(worksheet);
     let id = append_or_reuse_relationship(pkg, &rels, SLICER_REL, worksheet, part, touched)?;
     let xml = pkg.read_text(worksheet)?;
     let updated = add_ext_ref(&xml, "worksheet", &WORKSHEET_WIRING, &id)?;
@@ -685,20 +642,14 @@ fn cache_definition_paths(
 }
 
 fn find_cache_ext(xml: &str, trailing_ws: bool) -> Result<Option<(usize, usize)>, String> {
-    let pat = if trailing_ws {
-        r#"<ext\b[^>]*>[\s\S]*?</ext>\s*"#
-    } else {
-        r#"<ext\b[^>]*>[\s\S]*?</ext>"#
+    let Some((start, _, end)) = find_ext_block(xml, CACHE_EXT_URI)? else {
+        return Ok(None);
     };
-    for ext in regex(pat)?.try_find_iter(xml) {
-        let ext = ext.map_err(|e| e.to_string())?;
-        if attribute(ext.as_str().split('>').next().unwrap_or(""), "uri")?.as_deref()
-            == Some(CACHE_EXT_URI)
-        {
-            return Ok(Some((ext.start(), ext.end())));
-        }
+    let mut stop = end + "</ext>".len();
+    if trailing_ws {
+        stop += xml[stop..].len() - xml[stop..].trim_start().len();
     }
-    Ok(None)
+    Ok(Some((start, stop)))
 }
 
 fn x14_cache_id(xml: &str) -> Result<Option<u64>, String> {
@@ -779,7 +730,7 @@ fn pivot_binding(
         .ok_or_else(|| format!("Pivot part {pivot} has no cacheId."))?;
     let mut host = None;
     for path in pkg.xml_parts_in("xl/worksheets/")? {
-        if let Some(xml) = pkg.read_optional(&rels_path_for(&path))?
+        if let Some(xml) = pkg.read_optional(&rels_path(&path))?
             && find_relationship(&xml, PIVOT_REL, &path, pivot)?.is_some()
         {
             host = Some(path);
@@ -870,7 +821,7 @@ fn existing_slicer_part(
     pkg: &mut PackageEditor<'_>,
     sheet: &str,
 ) -> Result<Option<String>, String> {
-    let Some(xml) = pkg.read_optional(&rels_path_for(sheet))? else {
+    let Some(xml) = pkg.read_optional(&rels_path(sheet))? else {
         return Ok(None);
     };
     for rel in parse_rels(&xml)? {
@@ -908,18 +859,14 @@ pub(super) fn collect_slicer_names(
     Ok((controls, caches))
 }
 
-pub(super) fn write_slicer<F>(
+fn write_slicer(
     pkg: &mut PackageEditor<'_>,
     workbook: &str,
     control: &SlicerControl<'_>,
     touched: &mut HashSet<String>,
     taken_controls: &mut HashSet<String>,
     taken_caches: &mut HashSet<String>,
-    ensure_frame: F,
-) -> Result<String, String>
-where
-    F: FnOnce(&mut PackageEditor<'_>, &str, &str, &mut HashSet<String>) -> Result<(), String>,
-{
+) -> Result<String, String> {
     if !pkg.has(control.worksheet_path)? {
         return Err(format!(
             "Slicer host worksheet {} is missing.",
@@ -953,73 +900,20 @@ where
         };
         unique_name(&sanitized_name(base), taken_controls)
     });
-    materialize_slicer(
-        pkg,
-        workbook,
-        &ResolvedSlicer {
-            worksheet_path: control.worksheet_path,
-            part_path: &part_path,
-            cache_path: &cache_path,
-            name: &name,
-            cache_name: &cache_name,
-            source_name: control.source_name,
-            caption: control.caption,
-            pivot_name: &pivot_name,
-            pivot_sheet_id: tab_id,
-            x14_cache_id,
-            items: control.items,
-        },
-        touched,
-        ensure_frame,
-    )
-}
-
-pub(super) struct ResolvedSlicer<'a> {
-    pub worksheet_path: &'a str,
-    pub part_path: &'a str,
-    pub cache_path: &'a str,
-    pub name: &'a str,
-    pub cache_name: &'a str,
-    pub source_name: &'a str,
-    pub caption: &'a str,
-    pub pivot_name: &'a str,
-    pub pivot_sheet_id: u64,
-    pub x14_cache_id: u64,
-    pub items: &'a [SlicerItem],
-}
-
-/// Write a fully resolved control and its cache, including package links.
-pub(super) fn materialize_slicer<F>(
-    pkg: &mut PackageEditor<'_>,
-    workbook_xml: &str,
-    control: &ResolvedSlicer<'_>,
-    touched: &mut HashSet<String>,
-    ensure_frame: F,
-) -> Result<String, String>
-where
-    F: FnOnce(&mut PackageEditor<'_>, &str, &str, &mut HashSet<String>) -> Result<(), String>,
-{
-    if !pkg.has(control.worksheet_path)? {
-        return Err(format!(
-            "Slicer host worksheet {} is missing.",
-            control.worksheet_path
-        ));
-    }
-    let old_part = pkg.read_optional(control.part_path)?;
-    let old_cache = pkg.read_optional(control.cache_path)?;
+    let old_part = pkg.read_optional(&part_path)?;
+    let old_cache = pkg.read_optional(&cache_path)?;
     let cache = build_slicer_cache_xml(
-        control.cache_name,
+        &cache_name,
         control.source_name,
-        control.pivot_sheet_id,
-        control.pivot_name,
-        control.x14_cache_id,
+        tab_id,
+        &pivot_name,
+        x14_cache_id,
         control.items,
         old_cache.as_deref().map(String::as_str),
     )?;
-    pkg.upsert_touched(control.cache_path, cache, old_cache.is_some(), touched)?;
-    register_content_type_override(
-        pkg,
-        control.cache_path,
+    pkg.upsert_touched(&cache_path, cache, old_cache.is_some(), touched)?;
+    pkg.ensure_override(
+        &cache_path,
         "application/vnd.ms-excel.slicerCache+xml",
         touched,
     )?;
@@ -1028,64 +922,22 @@ where
         "xl/_rels/workbook.xml.rels",
         SLICER_CACHE_REL,
         "xl/workbook.xml",
-        control.cache_path,
+        &cache_path,
         touched,
     )?;
-    let workbook = add_ext_ref(workbook_xml, "workbook", &WORKBOOK_WIRING, &id)?;
-    let workbook = add_slicer_defined_name(&workbook, control.cache_name)?;
+    let workbook = add_ext_ref(workbook, "workbook", &WORKBOOK_WIRING, &id)?;
+    let workbook = add_slicer_defined_name(&workbook, &cache_name)?;
     let part = upsert_slicer_control(
         old_part.as_deref().map(String::as_str),
-        control.name,
-        control.cache_name,
+        &name,
+        &cache_name,
         control.caption,
     )?;
-    pkg.upsert_touched(control.part_path, part, old_part.is_some(), touched)?;
-    register_content_type_override(
-        pkg,
-        control.part_path,
-        "application/vnd.ms-excel.slicer+xml",
-        touched,
-    )?;
-    ensure_worksheet_ref(pkg, control.worksheet_path, control.part_path, touched)?;
-    ensure_frame(pkg, control.worksheet_path, control.name, touched)?;
+    pkg.upsert_touched(&part_path, part, old_part.is_some(), touched)?;
+    pkg.ensure_override(&part_path, "application/vnd.ms-excel.slicer+xml", touched)?;
+    ensure_worksheet_ref(pkg, control.worksheet_path, &part_path, touched)?;
+    ensure_control_frame(pkg, control.worksheet_path, &name, touched)?;
     Ok(workbook)
-}
-
-fn remove_relationship(xml: &str, id: &str) -> Result<String, String> {
-    for tag in regex(r#"<Relationship\b[^>]*/>\s*"#)?.try_find_iter(xml) {
-        let tag = tag.map_err(|e| e.to_string())?;
-        if attribute(tag.as_str(), "Id")?.as_deref() == Some(id)
-            && tag.as_str().contains(&format!("Id=\"{id}\""))
-        {
-            return Ok(splice(xml, tag.start(), tag.end(), ""));
-        }
-    }
-    Ok(xml.to_owned())
-}
-
-fn remove_part(
-    pkg: &mut PackageEditor<'_>,
-    path: &str,
-    touched: &mut HashSet<String>,
-) -> Result<(), String> {
-    if !pkg.has(path)? {
-        return Ok(());
-    }
-    pkg.remove_touched(path, touched);
-    let rels = rels_path_for(path);
-    if pkg.has(&rels)? {
-        pkg.remove_touched(&rels, touched);
-    }
-    let types = "[Content_Types].xml";
-    let xml = pkg.read_text(types)?;
-    for tag in regex(r#"<Override\b[^>]*/>\s*"#)?.try_find_iter(&xml) {
-        let tag = tag.map_err(|e| e.to_string())?;
-        if tag.as_str().contains(&format!("PartName=\"/{path}\"")) {
-            pkg.write_touched(types, splice(&xml, tag.start(), tag.end(), ""), touched)?;
-            break;
-        }
-    }
-    Ok(())
 }
 
 fn remove_pivot_cache_slicer_ext(
@@ -1123,16 +975,12 @@ pub(super) struct SlicerRemoval<'a> {
     pub cache_path: &'a str,
 }
 
-pub(super) fn remove_slicer<F>(
+fn remove_slicer(
     pkg: &mut PackageEditor<'_>,
     workbook: &str,
     removal: &SlicerRemoval<'_>,
     touched: &mut HashSet<String>,
-    mut remove_frame: F,
-) -> Result<String, String>
-where
-    F: FnMut(&mut PackageEditor<'_>, &str, &str, &mut HashSet<String>) -> Result<(), String>,
-{
+) -> Result<String, String> {
     let part = pkg.read_optional(removal.part_path)?;
     let cache = pkg.read_optional(removal.cache_path)?;
     let part_xml = part.as_deref().map_or("", String::as_str);
@@ -1156,7 +1004,7 @@ where
     .and_then(|id| id.parse::<u64>().ok());
     let mut hosts = Vec::new();
     for path in pkg.xml_parts_in("xl/worksheets/")? {
-        let rels = rels_path_for(&path);
+        let rels = rels_path(&path);
         if let Some(xml) = pkg.read_optional(&rels)?
             && let Some(id) = find_relationship(&xml, SLICER_REL, &path, removal.part_path)?
         {
@@ -1165,11 +1013,11 @@ where
     }
     for (host, rels, id) in hosts {
         if let Some(name) = &target {
-            remove_frame(pkg, &host, name, touched)?;
+            remove_control_frame(pkg, &host, name, touched)?;
         }
         if remaining == 0 {
             let relationships = pkg.read_text(&rels)?;
-            pkg.write_touched(&rels, remove_relationship(&relationships, &id)?, touched)?;
+            pkg.write_touched(&rels, remove_rel_by_id(&relationships, &id)?, touched)?;
             if let Some(xml) = pkg.read_optional(&host)? {
                 let patched = remove_ext_ref(&xml, &WORKSHEET_WIRING, &id)?;
                 pkg.write_if_changed(&host, &xml, patched, touched)?;
@@ -1181,7 +1029,7 @@ where
             let (patched, _) = remove_slicer_control(part_xml, name)?;
             pkg.write_touched(removal.part_path, patched, touched)?;
         } else {
-            remove_part(pkg, removal.part_path, touched)?;
+            pkg.remove_part_with_override(removal.part_path, true, touched)?;
         }
     }
     let mut still_used = false;
@@ -1210,50 +1058,12 @@ where
                 removal.cache_path,
             )?
         {
-            pkg.write_touched(rels, remove_relationship(&xml, &id)?, touched)?;
+            pkg.write_touched(rels, remove_rel_by_id(&xml, &id)?, touched)?;
             workbook = remove_ext_ref(&workbook, &WORKBOOK_WIRING, &id)?;
         }
-        remove_part(pkg, removal.cache_path, touched)?;
+        pkg.remove_part_with_override(removal.cache_path, true, touched)?;
         if let Some(id) = bound_id {
             remove_pivot_cache_slicer_ext(pkg, &workbook, id, touched)?;
-        }
-    }
-    Ok(workbook)
-}
-
-pub(super) fn apply_slicer_state<Add, Remove>(
-    pkg: &mut PackageEditor<'_>,
-    workbook: &str,
-    controls: &[SlicerControl<'_>],
-    removals: &[SlicerRemoval<'_>],
-    touched: &mut HashSet<String>,
-    mut add_frame: Add,
-    mut remove_frame: Remove,
-) -> Result<String, String>
-where
-    Add: FnMut(&mut PackageEditor<'_>, &str, &str, &mut HashSet<String>) -> Result<(), String>,
-    Remove: FnMut(&mut PackageEditor<'_>, &str, &str, &mut HashSet<String>) -> Result<(), String>,
-{
-    let written: HashSet<&str> = controls.iter().filter_map(|c| c.cache_path).collect();
-    let mut workbook = workbook.to_owned();
-    for removal in removals {
-        if written.contains(removal.cache_path) {
-            return Err("A removed slicer cache cannot also be written in the same save.".into());
-        }
-        workbook = remove_slicer(pkg, &workbook, removal, touched, &mut remove_frame)?;
-    }
-    if !controls.is_empty() {
-        let (mut names, mut caches) = collect_slicer_names(pkg)?;
-        for control in controls {
-            workbook = write_slicer(
-                pkg,
-                &workbook,
-                control,
-                touched,
-                &mut names,
-                &mut caches,
-                &mut add_frame,
-            )?;
         }
     }
     Ok(workbook)
@@ -1266,15 +1076,21 @@ pub(super) fn apply_slicers(
     removals: &[SlicerRemoval<'_>],
     touched: &mut HashSet<String>,
 ) -> Result<String, String> {
-    apply_slicer_state(
-        pkg,
-        workbook,
-        controls,
-        removals,
-        touched,
-        ensure_control_frame,
-        remove_control_frame,
-    )
+    let written: HashSet<&str> = controls.iter().filter_map(|c| c.cache_path).collect();
+    let mut workbook = workbook.to_owned();
+    for removal in removals {
+        if written.contains(removal.cache_path) {
+            return Err("A removed slicer cache cannot also be written in the same save.".into());
+        }
+        workbook = remove_slicer(pkg, &workbook, removal, touched)?;
+    }
+    if !controls.is_empty() {
+        let (mut names, mut caches) = collect_slicer_names(pkg)?;
+        for control in controls {
+            workbook = write_slicer(pkg, &workbook, control, touched, &mut names, &mut caches)?;
+        }
+    }
+    Ok(workbook)
 }
 
 fn input_string<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -1294,13 +1110,10 @@ pub(super) fn apply_slicer_phase(
     };
     let input = value.req_arr("slicers", "Slicer state is missing slicers.")?;
     let removed = value.req_arr("removals", "Slicer state is missing removals.")?;
-    let (mut paths, mut all_items) = (
-        Vec::with_capacity(input.len()),
-        Vec::with_capacity(input.len()),
-    );
-    for control in input {
-        paths.push(state.path_for(pkg, input_string(control, "sheetName")?)?);
-        let items = control
+    let mut parsed = Vec::with_capacity(input.len());
+    for c in input {
+        let path = state.path_for(pkg, input_string(c, "sheetName")?)?;
+        let items = c
             .req_arr("items", "Slicer state is missing items.")?
             .iter()
             .map(|item| {
@@ -1310,13 +1123,11 @@ pub(super) fn apply_slicer_phase(
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        all_items.push(items);
+        parsed.push((c, path, items));
     }
-    let controls: Vec<_> = input
+    let controls: Vec<_> = parsed
         .iter()
-        .zip(&paths)
-        .zip(&all_items)
-        .map(|((c, path), items)| {
+        .map(|(c, path, items)| {
             Ok(SlicerControl {
                 worksheet_path: path,
                 pivot_path: input_string(c, "pivotPath")?,
@@ -1339,16 +1150,15 @@ pub(super) fn apply_slicer_phase(
             })
         })
         .collect::<Result<_, String>>()?;
-    if controls.is_empty() && removals.is_empty() {
-        return Ok(());
+    if !controls.is_empty() || !removals.is_empty() {
+        state.workbook_xml = Arc::new(apply_slicers(
+            pkg,
+            &state.workbook_xml,
+            &controls,
+            &removals,
+            touched,
+        )?);
     }
-    state.workbook_xml = Arc::new(apply_slicers(
-        pkg,
-        &state.workbook_xml,
-        &controls,
-        &removals,
-        touched,
-    )?);
     Ok(())
 }
 

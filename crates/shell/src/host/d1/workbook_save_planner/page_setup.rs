@@ -1,42 +1,28 @@
 //! Page layout and sheet-scoped print names for workbook saves.
-use super::{state::PlannerState, xml};
-use jscompat::TryJsRegex;
+use super::{
+    state::PlannerState,
+    xml::{
+        self, JsonExt, column_index, column_letters, decode_basic, escape_quot, find_span,
+        first_element, insert_at, insert_before_or_end, open_non_empty, regex, remove_matches,
+        replace_first, replace_matches, splice,
+    },
+};
 use serde_json::Value;
 use std::sync::Arc;
 
-const AFTER_SETUP: &str = r"<headerFooter\b|<rowBreaks\b|<colBreaks\b|<customProperties\b|<cellWatches\b|<ignoredErrors\b|<smartTags\b|<drawing\b|<legacyDrawing\b|<legacyDrawingHF\b|<picture\b|<oleObjects\b|<controls\b|<webPublishItems\b|<tableParts\b|<extLst\b";
-const AFTER_HEADER: &str = r"<rowBreaks\b|<colBreaks\b|<customProperties\b|<cellWatches\b|<ignoredErrors\b|<smartTags\b|<drawing\b|<legacyDrawing\b|<legacyDrawingHF\b|<picture\b|<oleObjects\b|<controls\b|<webPublishItems\b|<tableParts\b|<extLst\b";
-const AFTER_ROW: &str = r"<colBreaks\b|<customProperties\b|<cellWatches\b|<ignoredErrors\b|<smartTags\b|<drawing\b|<legacyDrawing\b|<legacyDrawingHF\b|<picture\b|<oleObjects\b|<controls\b|<webPublishItems\b|<tableParts\b|<extLst\b";
-const AFTER_COL: &str = r"<customProperties\b|<cellWatches\b|<ignoredErrors\b|<smartTags\b|<drawing\b|<legacyDrawing\b|<legacyDrawingHF\b|<picture\b|<oleObjects\b|<controls\b|<webPublishItems\b|<tableParts\b|<extLst\b";
+const TAIL: &str = r"<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<customProperties\b|<cellWatches\b|<ignoredErrors\b|<smartTags\b|<drawing\b|<legacyDrawing\b|<legacyDrawingHF\b|<picture\b|<oleObjects\b|<controls\b|<webPublishItems\b|<tableParts\b|<extLst\b";
+fn after(tag: &str) -> &'static str {
+    &TAIL[TAIL.find(tag).unwrap_or(0)..]
+}
 
-fn find(text: &str, pattern: &str) -> Result<Option<(usize, usize)>, String> {
-    let re = TryJsRegex::new(pattern, "").map_err(|e| e.to_string())?;
-    Ok(re
-        .try_exec(text)
-        .map_err(|e| e.to_string())?
-        .map(|m| (m.start(), m.end())))
-}
-fn splice(text: &str, start: usize, end: usize, value: &str) -> String {
-    format!("{}{value}{}", &text[..start], &text[end..])
-}
 fn insert(xml: &str, element: &str, anchor: &str) -> Result<String, String> {
-    let at = find(xml, anchor)?
-        .map(|x| x.0)
-        .or_else(|| xml.rfind("</worksheet>"))
-        .ok_or("Worksheet has no closing element.")?;
-    Ok(splice(xml, at, at, element))
-}
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-fn unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    insert_before_or_end(
+        xml,
+        element,
+        anchor,
+        "</worksheet>",
+        "Worksheet has no closing element.",
+    )
 }
 fn value_text(value: &Value) -> String {
     match value {
@@ -51,8 +37,7 @@ fn merge_attrs(
 ) -> Result<String, String> {
     let mut out = element.to_owned();
     for (name, value) in attrs {
-        let pattern = format!(r#" {name}="[^"]*""#);
-        let found = find(&out, &pattern)?;
+        let found = find_span(&out, &format!(r#" {name}="[^"]*""#))?;
         out = match (found, value) {
             (Some((a, b)), Some(value)) => splice(&out, a, b, &format!(" {name}=\"{value}\"")),
             (Some((a, b)), None) => splice(&out, a, b, ""),
@@ -70,19 +55,12 @@ fn merge_elements(
     attrs: &[(String, Option<String>)],
     anchor: &str,
 ) -> Result<String, String> {
-    let re = TryJsRegex::new(&format!(r"<{tag}\b[^>]*?(/?)>"), "g").map_err(|e| e.to_string())?;
-    let mut out = String::new();
-    let mut last = 0;
     let mut any = false;
-    for hit in re.try_find_iter(xml) {
-        let hit = hit.map_err(|e| e.to_string())?;
-        out.push_str(&xml[last..hit.start()]);
-        out.push_str(&merge_attrs(hit.as_str(), tag, attrs)?);
-        last = hit.end();
+    let out = replace_matches(xml, &format!(r"<{tag}\b[^>]*?(/?)>"), |whole, _| {
         any = true;
-    }
+        merge_attrs(whole, tag, attrs)
+    })?;
     if any {
-        out.push_str(&xml[last..]);
         return Ok(out);
     }
     let kept: String = attrs
@@ -95,16 +73,15 @@ fn merge_elements(
     insert(xml, &format!("<{tag}{kept}/>"), anchor)
 }
 fn set_view_attr(xml: &str, name: &str, value: Option<String>) -> Result<String, String> {
-    let Some((a, b)) = find(xml, r"<sheetView\b[^>]*?/?>")? else {
+    let Some((a, b)) = find_span(xml, r"<sheetView\b[^>]*?/?>")? else {
         let Some(value) = value else {
             return Ok(xml.into());
         };
-        let at = find(xml, r"<sheetFormatPr\b|<cols\b|<sheetData\b")?
+        let at = find_span(xml, r"<sheetFormatPr\b|<cols\b|<sheetData\b")?
             .ok_or("Worksheet has no sheetData element.")?
             .0;
-        return Ok(splice(
+        return Ok(insert_at(
             xml,
-            at,
             at,
             &format!(
                 "<sheetViews><sheetView workbookViewId=\"0\" {name}=\"{value}\"/></sheetViews>"
@@ -114,55 +91,35 @@ fn set_view_attr(xml: &str, name: &str, value: Option<String>) -> Result<String,
     let updated = merge_attrs(&xml[a..b], "sheetView", &[(name.to_owned(), value)])?;
     Ok(splice(xml, a, b, &updated))
 }
-fn column_label(mut index: u64) -> String {
-    let mut out = String::new();
-    loop {
-        out.insert(0, (b'A' + (index % 26) as u8) as char);
-        if index < 26 {
-            break;
-        }
-        index = index / 26 - 1;
-    }
-    out
-}
 fn freeze(xml: &str, rows: u64, cols: u64) -> Result<String, String> {
     let mut out = xml.to_owned();
-    let Some((a, b)) = find(&out, r"<sheetView\b[^>]*?/?>")? else {
+    let Some((a, b)) = find_span(&out, r"<sheetView\b[^>]*?/?>")? else {
         if rows == 0 && cols == 0 {
             return Ok(out);
         }
-        let at = find(&out, r"<sheetFormatPr\b|<cols\b|<sheetData\b")?
+        let at = find_span(&out, r"<sheetFormatPr\b|<cols\b|<sheetData\b")?
             .ok_or("Worksheet has no sheetData element.")?
             .0;
-        out = splice(
+        out = insert_at(
             &out,
-            at,
             at,
             "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>",
         );
         return freeze(&out, rows, cols);
     };
     if out[a..b].ends_with("/>") {
-        let replacement = format!("{}></sheetView>", &out[a..b - 2]);
+        let replacement = format!("{}</sheetView>", open_non_empty(&out[a..b]));
         out = splice(&out, a, b, &replacement);
     }
-    if let Some((a, b)) = find(&out, r"<pane\b[^>]*/?>(?:[\s\S]*?</pane>)?")? {
-        out = splice(&out, a, b, "");
-    }
-    let re = TryJsRegex::new(r#"<selection\b[^>]*\bpane="[^"]*"[^>]*/?>"#, "g")
-        .map_err(|e| e.to_string())?;
-    out = re
-        .try_replace_all(&out, |_| String::new())
-        .map_err(|e| e.to_string())?;
+    out = replace_first(&out, r"<pane\b[^>]*/?>(?:[\s\S]*?</pane>)?", "")?;
+    out = remove_matches(&out, r#"<selection\b[^>]*\bpane="[^"]*"[^>]*/?>"#)?;
     if rows == 0 && cols == 0 {
         return Ok(out);
     }
-    let active = if rows > 0 && cols > 0 {
-        "bottomRight"
-    } else if rows > 0 {
-        "bottomLeft"
-    } else {
-        "topRight"
+    let active = match (rows > 0, cols > 0) {
+        (true, true) => "bottomRight",
+        (true, false) => "bottomLeft",
+        _ => "topRight",
     };
     let pane = format!(
         "<pane{}{} topLeftCell=\"{}{}\" activePane=\"{active}\" state=\"frozen\"/>",
@@ -176,16 +133,16 @@ fn freeze(xml: &str, rows: u64, cols: u64) -> Result<String, String> {
         } else {
             String::new()
         },
-        column_label(cols),
+        column_letters(cols as i64),
         rows + 1
     );
-    let at = find(&out, r"<sheetView\b[^>]*?>")?
+    let at = find_span(&out, r"<sheetView\b[^>]*?>")?
         .ok_or("Worksheet lost its sheetView element.")?
         .1;
-    Ok(splice(&out, at, at, &pane))
+    Ok(insert_at(&out, at, &pane))
 }
 fn fit_to_page(xml: &str, enabled: bool) -> Result<String, String> {
-    if let Some((a, b)) = find(xml, r"<pageSetUpPr\b[^>]*/?>")? {
+    if let Some((a, b)) = find_span(xml, r"<pageSetUpPr\b[^>]*/?>")? {
         let e = merge_attrs(
             &xml[a..b],
             "pageSetUpPr",
@@ -196,26 +153,25 @@ fn fit_to_page(xml: &str, enabled: bool) -> Result<String, String> {
     if !enabled {
         return Ok(xml.into());
     }
-    if let Some((a, b)) = find(xml, r"<sheetPr\b[^>]*(/?)>")? {
+    if let Some((a, b)) = find_span(xml, r"<sheetPr\b[^>]*(/?)>")? {
         if xml[a..b].ends_with("/>") {
             return Ok(splice(
                 xml,
                 a,
                 b,
                 &format!(
-                    "{}><pageSetUpPr fitToPage=\"1\"/></sheetPr>",
-                    &xml[a..b - 2]
+                    "{}<pageSetUpPr fitToPage=\"1\"/></sheetPr>",
+                    open_non_empty(&xml[a..b])
                 ),
             ));
         }
-        return Ok(splice(xml, b, b, "<pageSetUpPr fitToPage=\"1\"/>"));
+        return Ok(insert_at(xml, b, "<pageSetUpPr fitToPage=\"1\"/>"));
     }
-    let at = find(xml, r"<worksheet\b[^>]*>")?
+    let at = find_span(xml, r"<worksheet\b[^>]*>")?
         .ok_or("Worksheet has no root element.")?
         .1;
-    Ok(splice(
+    Ok(insert_at(
         xml,
-        at,
         at,
         "<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>",
     ))
@@ -223,18 +179,14 @@ fn fit_to_page(xml: &str, enabled: bool) -> Result<String, String> {
 fn section(parts: &Value) -> String {
     let mut out = String::new();
     for (key, marker) in [("left", "&L"), ("center", "&C"), ("right", "&R")] {
-        let Some(text) = parts
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(text) = parts.str_f(key).filter(|s| !s.is_empty()) else {
             continue;
         };
         out.push_str(marker);
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
+            out.push(c);
             if c == '&' {
-                out.push('&');
                 if chars.peek() == Some(&'&') {
                     out.push('&');
                     chars.next();
@@ -244,24 +196,19 @@ fn section(parts: &Value) -> String {
                 }) {
                     out.push('&');
                 }
-            } else {
-                out.push(c);
             }
         }
     }
-    escape(&out)
+    escape_quot(&out)
 }
 fn header_footer(
     xml: &str,
     header: Option<&Value>,
     footer: Option<&Value>,
 ) -> Result<String, String> {
-    let re = TryJsRegex::new(
-        r"<headerFooter\b([^>]*?)(?:/>(?:)|>([\s\S]*?)</headerFooter>)",
-        "",
-    )
-    .map_err(|e| e.to_string())?;
-    let hit = re.try_exec(xml).map_err(|e| e.to_string())?;
+    let hit = regex(r"<headerFooter\b([^>]*?)(?:/>(?:)|>([\s\S]*?)</headerFooter>)")?
+        .try_exec(xml)
+        .map_err(|e| e.to_string())?;
     let attrs = hit.as_ref().and_then(|m| m.get(1)).unwrap_or("").to_owned();
     let mut body = hit.as_ref().and_then(|m| m.get(2)).unwrap_or("").to_owned();
     for (tag, input) in [("oddHeader", header), ("oddFooter", footer)] {
@@ -279,11 +226,11 @@ fn header_footer(
             format!("<{tag}>{text}</{tag}>")
         };
         let pattern = format!(r"<{tag}\b[^>]*>[\s\S]*?</{tag}>|<{tag}\b[^>]*/>");
-        if let Some((a, b)) = find(&body, &pattern)? {
+        if let Some((a, b)) = find_span(&body, &pattern)? {
             body = splice(&body, a, b, &element);
         } else if !element.is_empty() {
             let at = if tag == "oddFooter" {
-                find(
+                find_span(
                     &body,
                     r"<oddHeader\b[^>]*>[\s\S]*?</oddHeader>|<oddHeader\b[^>]*/>",
                 )?
@@ -291,7 +238,7 @@ fn header_footer(
             } else {
                 0
             };
-            body = splice(&body, at, at, &element);
+            body = insert_at(&body, at, &element);
         }
     }
     let element = if body.trim().is_empty() {
@@ -308,16 +255,11 @@ fn header_footer(
     } else if element.is_empty() {
         Ok(xml.into())
     } else {
-        insert(xml, &element, AFTER_HEADER)
+        insert(xml, &element, after("<rowBreaks"))
     }
 }
 fn breaks(xml: &str, tag: &str, values: &Value, anchor: &str) -> Result<String, String> {
-    let pattern = format!(r"<{tag}\b[^>]*(?:/>|>[\s\S]*?</{tag}>)");
-    let mut out = if let Some((a, b)) = find(xml, &pattern)? {
-        splice(xml, a, b, "")
-    } else {
-        xml.into()
-    };
+    let out = replace_first(xml, &format!(r"<{tag}\b[^>]*(?:/>|>[\s\S]*?</{tag}>)"), "")?;
     let mut ids: Vec<u64> = values
         .as_array()
         .into_iter()
@@ -330,7 +272,7 @@ fn breaks(xml: &str, tag: &str, values: &Value, anchor: &str) -> Result<String, 
     if ids.is_empty() {
         return Ok(out);
     }
-    let max = if tag == "rowBreaks" { 16383 } else { 1048575 };
+    let max = if tag == "rowBreaks" { 16383 } else { 1_048_575 };
     let body: String = ids
         .iter()
         .map(|id| format!("<brk id=\"{id}\" max=\"{max}\" man=\"1\"/>"))
@@ -340,80 +282,59 @@ fn breaks(xml: &str, tag: &str, values: &Value, anchor: &str) -> Result<String, 
         ids.len(),
         ids.len()
     );
-    out = insert(&out, &e, anchor)?;
-    Ok(out)
+    insert(&out, &e, anchor)
 }
 fn apply_sheet(xml: &str, state: &Value) -> Result<String, String> {
     let mut out = xml.to_owned();
     if state.get("frozenRows").is_some() || state.get("frozenColumns").is_some() {
         out = freeze(
             &out,
-            state.get("frozenRows").and_then(Value::as_u64).unwrap_or(0),
-            state
-                .get("frozenColumns")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            state.u64_f("frozenRows").unwrap_or(0),
+            state.u64_f("frozenColumns").unwrap_or(0),
         )?;
     }
-    for (field, attr, default) in [
-        ("showGridlines", "showGridLines", true),
-        ("showFormulas", "showFormulas", false),
-    ] {
-        if let Some(value) = state.get(field).and_then(Value::as_bool) {
-            out = set_view_attr(
-                &out,
-                attr,
-                if value == default {
-                    None
-                } else {
-                    Some(if value { "1" } else { "0" }.into())
-                },
-            )?;
+    let set_bool_views = |out: &mut String, pairs: &[(&str, &str, bool)]| -> Result<(), String> {
+        for &(field, attr, default) in pairs {
+            if let Some(value) = state.bool_f(field) {
+                *out = set_view_attr(
+                    out,
+                    attr,
+                    (value != default).then(|| u8::from(value).to_string()),
+                )?;
+            }
         }
-    }
+        Ok(())
+    };
+    set_bool_views(
+        &mut out,
+        &[
+            ("showGridlines", "showGridLines", true),
+            ("showFormulas", "showFormulas", false),
+        ],
+    )?;
     if let Some(zoom) = state.get("zoomScale") {
-        let value = if zoom.as_f64() == Some(100.0) {
-            None
-        } else {
-            Some(value_text(zoom))
-        };
+        let value = (zoom.as_f64() != Some(100.0)).then(|| value_text(zoom));
         out = set_view_attr(&out, "zoomScale", value.clone())?;
         out = set_view_attr(&out, "zoomScaleNormal", value)?;
     }
-    for (field, attr, default) in [
-        ("showHeadings", "showRowColHeaders", true),
-        ("rightToLeft", "rightToLeft", false),
-    ] {
-        if let Some(value) = state.get(field).and_then(Value::as_bool) {
-            out = set_view_attr(
-                &out,
-                attr,
-                if value == default {
-                    None
-                } else {
-                    Some(if value { "1" } else { "0" }.into())
-                },
-            )?;
-        }
-    }
-    let mut options = Vec::new();
-    for (field, attr) in [
+    set_bool_views(
+        &mut out,
+        &[
+            ("showHeadings", "showRowColHeaders", true),
+            ("rightToLeft", "rightToLeft", false),
+        ],
+    )?;
+    let options: Vec<_> = [
         ("printGridlines", "gridLines"),
         ("printHeadings", "headings"),
-    ] {
-        if let Some(v) = state.get(field).and_then(Value::as_bool) {
-            options.push((attr.into(), v.then(|| "1".into())));
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|(f, a)| state.bool_f(f).map(|v| (a.into(), v.then(|| "1".into()))))
+    .collect();
     if !options.is_empty() {
-        out = merge_elements(
-            &out,
-            "printOptions",
-            &options,
-            r"<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b",
-        )?;
+        out = merge_elements(&out, "printOptions", &options, TAIL)?;
     }
-    if let Some(margins) = state.get("margins").and_then(Value::as_str) {
+    if let Some(margins) = state.str_f("margins") {
         let vals = match margins {
             "normal" => ["0.7", "0.7", "0.75", "0.75", "0.3", "0.3"],
             "wide" => ["1", "1", "1", "1", "0.5", "0.5"],
@@ -425,108 +346,82 @@ fn apply_sheet(xml: &str, state: &Value) -> Result<String, String> {
             .zip(vals)
             .map(|(a, v)| (a.into(), Some(v.into())))
             .collect();
-        out = merge_elements(
-            &out,
-            "pageMargins",
-            &attrs,
-            r"<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b",
-        )?;
+        out = merge_elements(&out, "pageMargins", &attrs, after("<pageSetup"))?;
     }
-    let mut setup = Vec::new();
-    for (key, default) in [
+    let setup: Vec<_> = [
         ("orientation", None),
         ("paperSize", None),
         ("scale", Some(100.0)),
         ("fitToWidth", Some(1.0)),
         ("fitToHeight", Some(1.0)),
-    ] {
-        if let Some(value) = state.get(key) {
-            setup.push((
+    ]
+    .into_iter()
+    .filter_map(|(key, default)| {
+        state.get(key).map(|value| {
+            (
                 key.into(),
-                if default.is_some() && value.as_f64() == default {
-                    None
-                } else {
-                    Some(value_text(value))
-                },
-            ));
-        }
-    }
+                (default.is_none() || value.as_f64() != default).then(|| value_text(value)),
+            )
+        })
+    })
+    .collect();
     if !setup.is_empty() {
-        out = merge_elements(&out, "pageSetup", &setup, AFTER_SETUP)?;
+        out = merge_elements(&out, "pageSetup", &setup, after("<headerFooter"))?;
     }
-    if let Some(v) = state.get("fitToPage").and_then(Value::as_bool) {
+    if let Some(v) = state.bool_f("fitToPage") {
         out = fit_to_page(&out, v)?;
     }
     if state.get("header").is_some() || state.get("footer").is_some() {
         out = header_footer(&out, state.get("header"), state.get("footer"))?;
     }
     if let Some(v) = state.get("rowBreaks") {
-        out = breaks(&out, "rowBreaks", v, AFTER_ROW)?;
+        out = breaks(&out, "rowBreaks", v, after("<colBreaks"))?;
     }
     if let Some(v) = state.get("colBreaks") {
-        out = breaks(&out, "colBreaks", v, AFTER_COL)?;
+        out = breaks(&out, "colBreaks", v, after("<customProperties"))?;
     }
     Ok(out)
 }
 pub(super) fn worksheets(state: &mut PlannerState, resolved: &Value) -> Result<(), String> {
-    for item in resolved
-        .get("pageSetupStates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(sheet) = item
-            .get("sheetName")
-            .and_then(Value::as_str)
-            .and_then(|name| state.worksheet_mut(name))
-        {
-            sheet.xml = Arc::new(apply_sheet(&sheet.xml, item)?);
-        }
-    }
-    Ok(())
+    state.patch_sheets(resolved, "pageSetupStates", None, apply_sheet)
 }
 
 fn column_number(text: &str) -> Option<u64> {
-    text.bytes().try_fold(0u64, |n, c| {
-        c.is_ascii_alphabetic()
-            .then_some(n * 26 + u64::from(c.to_ascii_uppercase() - b'A' + 1))
-    })
+    column_index(&text.to_ascii_uppercase()).map(|c| c as u64 + 1)
 }
 
 fn parse_titles(text: &str) -> Result<(Option<String>, Option<String>), String> {
-    let rows = TryJsRegex::new(r"^\$?(\d{1,7}):\$?(\d{1,7})$", "").map_err(|e| e.to_string())?;
-    let cols = TryJsRegex::new(r"^\$?([A-Za-z]{1,3}):\$?([A-Za-z]{1,3})$", "")
-        .map_err(|e| e.to_string())?;
+    let rows = regex(r"^\$?(\d{1,7}):\$?(\d{1,7})$")?;
+    let cols = regex(r"^\$?([A-Za-z]{1,3}):\$?([A-Za-z]{1,3})$")?;
     let invalid = || format!("Invalid print titles \"{text}\".");
     let (mut row, mut col) = (None, None);
     for part in text.split(',') {
         let part = part.trim_matches(jscompat::is_js_space);
         if let Some(m) = rows.try_exec(part).map_err(|e| e.to_string())? {
-            let a = m.get(1).unwrap_or("");
-            let b = m.get(2).unwrap_or("");
+            let (a, b) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
             if row.is_some() || a.parse::<u64>().ok() > b.parse::<u64>().ok() {
                 return Err(invalid());
             }
             row = Some(format!("${a}:${b}"));
-            continue;
-        }
-        if let Some(m) = cols.try_exec(part).map_err(|e| e.to_string())? {
-            let a = m.get(1).unwrap_or("").to_ascii_uppercase();
-            let b = m.get(2).unwrap_or("").to_ascii_uppercase();
+        } else if let Some(m) = cols.try_exec(part).map_err(|e| e.to_string())? {
+            let (a, b) = (
+                m.get(1).unwrap_or("").to_ascii_uppercase(),
+                m.get(2).unwrap_or("").to_ascii_uppercase(),
+            );
             if col.is_some() || column_number(&a) > column_number(&b) {
                 return Err(invalid());
             }
             col = Some(format!("${a}:${b}"));
-            continue;
+        } else {
+            return Err(invalid());
         }
-        return Err(invalid());
     }
     Ok((row, col))
 }
 
 fn absolute_area(area: &str) -> Result<String, String> {
     let invalid = || format!("Invalid print area \"{area}\".");
-    let re = TryJsRegex::new(r"^\$?([A-Z]+)\$?([1-9][0-9]*)$", "").map_err(|e| e.to_string())?;
+    let re = regex(r"^\$?([A-Z]+)\$?([1-9][0-9]*)$")?;
     let parts: Vec<_> = area.split(':').collect();
     if parts.is_empty() || parts.len() > 2 {
         return Err(invalid());
@@ -537,8 +432,7 @@ fn absolute_area(area: &str) -> Result<String, String> {
             .try_exec(part)
             .map_err(|e| e.to_string())?
             .ok_or_else(invalid)?;
-        let col = m.get(1).unwrap_or("");
-        let row = m.get(2).unwrap_or("");
+        let (col, row) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
         if col.len() > 3 || row.len() > 7 {
             result.push(part.to_owned());
         } else {
@@ -549,11 +443,11 @@ fn absolute_area(area: &str) -> Result<String, String> {
 }
 
 fn scoped_name(xml_text: &str, name: &str, index: usize) -> Result<Option<xml::Element>, String> {
+    let idx = index.to_string();
     Ok(xml::root_elements(xml_text, "definedName")?
         .into_iter()
-        .find(|element| {
-            element.attribute("name") == Some(name)
-                && element.attribute("localSheetId") == Some(index.to_string().as_str())
+        .find(|el| {
+            el.attribute("name") == Some(name) && el.attribute("localSheetId") == Some(&idx)
         }))
 }
 
@@ -564,25 +458,18 @@ fn title_reference(
     titles: &str,
 ) -> Result<String, String> {
     let (incoming_rows, incoming_cols) = parse_titles(titles)?;
-    let mut old_rows = None;
-    let mut old_cols = None;
+    let (mut old_rows, mut old_cols) = (None, None);
     if let Some(element) = scoped_name(xml_text, "_xlnm.Print_Titles", index)? {
-        let old = unescape(&xml_text[element.open_end..element.close_start]);
+        let old = decode_basic(&xml_text[element.open_end..element.close_start]);
         for item in old.split(',') {
             let part = item.rsplit('!').next().unwrap_or("").replace('$', "");
             if let Ok((rows, cols)) = parse_titles(part.trim()) {
-                if old_rows.is_none() {
-                    old_rows = rows;
-                }
-                if old_cols.is_none() {
-                    old_cols = cols;
-                }
+                old_rows = old_rows.or(rows);
+                old_cols = old_cols.or(cols);
             }
         }
     }
-    let rows = incoming_rows.or(old_rows);
-    let cols = incoming_cols.or(old_cols);
-    let spans: Vec<_> = [cols, rows]
+    let spans: Vec<_> = [incoming_cols.or(old_cols), incoming_rows.or(old_rows)]
         .into_iter()
         .flatten()
         .map(|span| format!("{quoted}!{span}"))
@@ -599,47 +486,36 @@ fn set_scoped_name(
     index: usize,
     reference: Option<&str>,
 ) -> Result<String, String> {
-    let mut out = if let Some(element) = scoped_name(xml_text, name, index)? {
-        splice(xml_text, element.start, element.end, "")
-    } else {
-        xml_text.to_owned()
+    let out = match scoped_name(xml_text, name, index)? {
+        Some(el) => splice(xml_text, el.start, el.end, ""),
+        None => xml_text.to_owned(),
     };
     let Some(reference) = reference else {
         return Ok(out);
     };
     let element = format!(
         "<definedName name=\"{name}\" localSheetId=\"{index}\">{}</definedName>",
-        escape(reference)
+        escape_quot(reference)
     );
-    if let Some(section) = xml::root_elements(&out, "definedNames")?.into_iter().next() {
-        if section.close_start == section.end {
-            out = splice(
+    if let Some(section) = first_element(&out, "definedNames")? {
+        return Ok(if section.close_start == section.end {
+            splice(
                 &out,
                 section.start,
                 section.end,
                 &format!("<definedNames>{element}</definedNames>"),
-            );
+            )
         } else {
-            out = splice(&out, section.open_end, section.open_end, &element);
-        }
-        return Ok(out);
+            insert_at(&out, section.open_end, &element)
+        });
     }
-    let at = xml::root_elements(&out, "externalReferences")?
-        .into_iter()
-        .next()
+    let at = first_element(&out, "externalReferences")?
+        .or(first_element(&out, "functionGroups")?)
+        .or(first_element(&out, "sheets")?)
         .map(|e| e.end)
-        .or(xml::root_elements(&out, "functionGroups")?
-            .into_iter()
-            .next()
-            .map(|e| e.end))
-        .or(xml::root_elements(&out, "sheets")?
-            .into_iter()
-            .next()
-            .map(|e| e.end))
         .ok_or("workbook.xml has no sheets section.")?;
-    Ok(splice(
+    Ok(insert_at(
         &out,
-        at,
         at,
         &format!("<definedNames>{element}</definedNames>"),
     ))
@@ -648,30 +524,22 @@ fn set_scoped_name(
 pub(super) fn print_names(state: &mut PlannerState, resolved: &Value) -> Result<(), String> {
     let names: Vec<_> = xml::root_elements(&state.workbook_xml, "sheet")?
         .into_iter()
-        .filter_map(|element| element.attribute("name").map(str::to_owned))
+        .filter_map(|el| el.attribute("name").map(str::to_owned))
         .collect();
     let renames = resolved
         .get("sheetPlan")
-        .and_then(|plan| plan.get("renames"))
-        .and_then(Value::as_array);
-    let mut out = state.workbook_xml.to_string();
-    let mut changed = false;
-    for item in resolved
-        .get("pageSetupStates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+        .and_then(|plan| plan.arr_f("renames"))
+        .unwrap_or(&[]);
+    let (mut out, mut changed) = (state.workbook_xml.to_string(), false);
+    for item in resolved.arr_or_empty("pageSetupStates") {
         if item.get("printArea").is_none() && item.get("printTitles").is_none() {
             continue;
         }
-        let old = item.get("sheetName").and_then(Value::as_str).unwrap_or("");
+        let old = item.str_or("sheetName");
         let name = renames
-            .into_iter()
-            .flatten()
-            .find(|rename| rename.get("sheetName").and_then(Value::as_str) == Some(old))
-            .and_then(|rename| rename.get("newName"))
-            .and_then(Value::as_str)
+            .iter()
+            .find(|r| r.str_f("sheetName") == Some(old))
+            .and_then(|r| r.str_f("newName"))
             .unwrap_or(old);
         let index = names
             .iter()
@@ -679,33 +547,26 @@ pub(super) fn print_names(state: &mut PlannerState, resolved: &Value) -> Result<
             .ok_or_else(|| format!("Sheet \"{name}\" was not found in the workbook."))?;
         let quoted = format!("'{}'", name.replace('\'', "''"));
         if let Some(area) = item.get("printArea") {
-            let reference = if area.is_null() {
-                None
-            } else {
-                Some(format!(
-                    "{quoted}!{}",
-                    absolute_area(area.as_str().unwrap_or(""))?
-                ))
-            };
+            let reference = (!area.is_null())
+                .then(|| {
+                    Ok::<_, String>(format!(
+                        "{quoted}!{}",
+                        absolute_area(area.as_str().unwrap_or(""))?
+                    ))
+                })
+                .transpose()?;
             out = set_scoped_name(&out, "_xlnm.Print_Area", index, reference.as_deref())?;
         }
         if let Some(titles) = item.get("printTitles") {
-            let reference = if titles.is_null() {
-                None
-            } else {
-                Some(title_reference(
-                    &out,
-                    &quoted,
-                    index,
-                    titles.as_str().unwrap_or(""),
-                )?)
-            };
+            let reference = (!titles.is_null())
+                .then(|| title_reference(&out, &quoted, index, titles.as_str().unwrap_or("")))
+                .transpose()?;
             out = set_scoped_name(&out, "_xlnm.Print_Titles", index, reference.as_deref())?;
         }
         changed = true;
     }
     if changed {
-        if let Some(section) = xml::root_elements(&out, "definedNames")?.into_iter().next()
+        if let Some(section) = first_element(&out, "definedNames")?
             && (section.close_start == section.end
                 || out[section.open_end..section.close_start].trim().is_empty())
         {

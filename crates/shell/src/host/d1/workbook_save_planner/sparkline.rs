@@ -1,28 +1,18 @@
 //! Append x14 sparkline groups to worksheet extensions.
-use super::{package::PackageEditor, state::PlannerState};
-use jscompat::TryJsRegex;
+use super::{
+    package::PackageEditor,
+    state::PlannerState,
+    xml::{JsonExt, column_index, escape_text, insert_at, regex, regex_flags},
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-fn splice(s: &str, at: usize, value: &str) -> String {
-    format!("{}{}{}", &s[..at], value, &s[at..])
-}
+
 fn valid_cell(cell: &str) -> Result<(), String> {
-    let re = TryJsRegex::new(r"^\$?([A-Z]+)\$?([1-9][0-9]*)$", "").map_err(|e| e.to_string())?;
-    let found = re
+    let found = regex(r"^\$?([A-Z]+)\$?([1-9][0-9]*)$")?
         .try_exec(cell.trim_matches(jscompat::is_js_space))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Invalid cell address: {cell}"))?;
-    let mut column = 0u64;
-    for ch in found.get(1).unwrap_or("").bytes() {
-        column = column
-            .saturating_mul(26)
-            .saturating_add((ch - b'A' + 1) as u64);
-    }
+    let column = column_index(found.get(1).unwrap_or("")).map_or(u64::MAX, |c| c as u64 + 1);
     let row = found
         .get(2)
         .unwrap_or("")
@@ -34,13 +24,13 @@ fn valid_cell(cell: &str) -> Result<(), String> {
     Ok(())
 }
 fn group(item: &Value) -> Result<String, String> {
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let kind = item.str_or("type");
     let attr = if kind == "line" {
         String::new()
     } else {
         format!(" type=\"{kind}\"")
     };
-    let color = if let Some(c) = item.get("color").and_then(Value::as_str) {
+    let color = if let Some(c) = item.str_f("color") {
         let hex = c.trim_matches(jscompat::is_js_space);
         if hex.len() != 7
             || !hex.starts_with('#')
@@ -53,23 +43,13 @@ fn group(item: &Value) -> Result<String, String> {
         "FF376092".into()
     };
     let mut body = String::new();
-    for cell in item
-        .get("cells")
-        .and_then(Value::as_array)
-        .ok_or("Sparkline group has no cells.")?
-    {
-        let host = cell
-            .get("cell")
-            .and_then(Value::as_str)
-            .ok_or("Sparkline cell has no address.")?;
-        let source = cell
-            .get("sourceRef")
-            .and_then(Value::as_str)
-            .ok_or("Sparkline cell has no source.")?;
+    for cell in item.req_arr("cells", "Sparkline group has no cells.")? {
+        let host = cell.req_str("cell", "Sparkline cell has no address.")?;
+        let source = cell.req_str("sourceRef", "Sparkline cell has no source.")?;
         valid_cell(host)?;
         body.push_str(&format!(
             "<x14:sparkline><xm:f>{}</xm:f><xm:sqref>{host}</xm:sqref></x14:sparkline>",
-            escape(source)
+            escape_text(source)
         ));
     }
     Ok(format!(
@@ -79,34 +59,26 @@ fn group(item: &Value) -> Result<String, String> {
 fn add(xml: &str, groups: &[&Value]) -> Result<String, String> {
     let mut seen = HashSet::new();
     for item in groups {
-        for cell in item
-            .get("cells")
-            .and_then(Value::as_array)
-            .ok_or("Sparkline group has no cells.")?
-        {
-            let cell = cell
-                .get("cell")
-                .and_then(Value::as_str)
-                .ok_or("Sparkline cell has no address.")?;
+        for cell in item.req_arr("cells", "Sparkline group has no cells.")? {
+            let cell = cell.req_str("cell", "Sparkline cell has no address.")?;
             if !seen.insert(cell) || xml.contains(&format!("<xm:sqref>{cell}</xm:sqref>")) {
                 return Err(format!("{cell} already has a sparkline."));
             }
         }
     }
-    let mut body = String::new();
-    for item in groups {
-        body.push_str(&group(item)?);
-    }
+    let body = groups
+        .iter()
+        .map(|item| group(item))
+        .collect::<Result<String, _>>()?;
     let wrap = |body: &str| {
         format!(
             "<x14:sparklineGroups xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\">{body}</x14:sparklineGroups>"
         )
     };
-    let ext = TryJsRegex::new(
+    let ext = regex_flags(
         r#"<ext\b[^>]*\buri="\{05C60535-1F16-4FD2-B633-F4F36F0B64E0\}"[^>]*>"#,
         "i",
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     if let Some(found) = ext
         .try_exec(xml)
         .map_err(|e| e.to_string())?
@@ -118,9 +90,9 @@ fn add(xml: &str, groups: &[&Value]) -> Result<String, String> {
             .ok_or("The sparkline ext element is malformed.")?;
         let block = &xml[found.start()..close];
         return Ok(if let Some(at) = block.rfind("</x14:sparklineGroups>") {
-            splice(xml, found.start() + at, &body)
+            insert_at(xml, found.start() + at, &body)
         } else {
-            splice(xml, close, &wrap(&body))
+            insert_at(xml, close, &wrap(&body))
         });
     }
     let extension = format!(
@@ -130,12 +102,12 @@ fn add(xml: &str, groups: &[&Value]) -> Result<String, String> {
     if let Some(at) = xml.rfind("</extLst>")
         && xml.rfind("</sheetData>").is_none_or(|end| at > end)
     {
-        return Ok(splice(xml, at, &extension));
+        return Ok(insert_at(xml, at, &extension));
     }
     let at = xml
         .rfind("</worksheet>")
         .ok_or("Worksheet has no closing element.")?;
-    Ok(splice(xml, at, &format!("<extLst>{extension}</extLst>")))
+    Ok(insert_at(xml, at, &format!("<extLst>{extension}</extLst>")))
 }
 pub(super) fn apply(
     pkg: &mut PackageEditor<'_>,
@@ -143,18 +115,10 @@ pub(super) fn apply(
     request: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let mut groups: Vec<(&str, Vec<&Value>)> = Vec::new();
-    let mut indices = HashMap::new();
-    for item in request
-        .get("sparklineAdditions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = item
-            .get("sheetName")
-            .and_then(Value::as_str)
-            .ok_or("Sparkline group has no sheet name.")?;
+    let (mut groups, mut indices): (Vec<(&str, Vec<&Value>)>, HashMap<_, _>) =
+        (Vec::new(), HashMap::new());
+    for item in request.arr_or_empty("sparklineAdditions") {
+        let name = item.req_str("sheetName", "Sparkline group has no sheet name.")?;
         let index = *indices.entry(name).or_insert_with(|| {
             groups.push((name, Vec::new()));
             groups.len() - 1
@@ -164,8 +128,7 @@ pub(super) fn apply(
     for (name, groups) in groups {
         let path = state.path_for(pkg, name)?;
         let xml = pkg.read_text(&path)?;
-        pkg.write(&path, add(&xml, &groups)?)?;
-        touched.insert(path);
+        pkg.write_touched(&path, add(&xml, &groups)?, touched)?;
     }
     Ok(())
 }

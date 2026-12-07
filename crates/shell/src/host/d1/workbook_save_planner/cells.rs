@@ -1,31 +1,18 @@
 //! Serialization of worksheet cell values and inline rich text.
 use super::formulas::{spills_dynamic_array, with_future_function_markers};
+use super::sheets::set_attribute;
 use super::style_entries::{Element, children};
 use super::styles::{StylesheetEditor, attr};
 pub(super) use super::xml::escape_text as xml_text;
-use super::xml::{JsonExt, escape, insert_at, span_in, splice};
+use super::xml::{
+    JsonExt, column_letters, encode_xlsx_escapes, escape, insert_at, open_non_empty, parse_a1,
+    span_in, splice,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn cell_text(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for (i, c) in value.char_indices() {
-        let b = &value.as_bytes()[i..];
-        let escaped_literal = c == '_'
-            && b.get(1) == Some(&b'x')
-            && b.get(2..6)
-                .is_some_and(|d| d.iter().all(u8::is_ascii_hexdigit))
-            && b.get(6) == Some(&b'_');
-        if escaped_literal {
-            encoded.push_str("_x005F_");
-        } else if matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\r' | '\u{fffe}' | '\u{ffff}')
-        {
-            encoded.push_str(&format!("_x{:04X}_", c as u32));
-        } else {
-            encoded.push(c);
-        }
-    }
-    xml_text(&encoded)
+    xml_text(&encode_xlsx_escapes(value))
 }
 
 fn format_number(n: &serde_json::Number, err: &str) -> Result<String, String> {
@@ -130,19 +117,8 @@ pub(super) fn serialize_styled_cell(
 
 fn is_grid_address(address: &str) -> bool {
     let letters = address.bytes().take_while(u8::is_ascii_uppercase).count();
-    if !(1..=3).contains(&letters) || letters == address.len() {
-        return false;
-    }
-    let col = address[..letters]
-        .bytes()
-        .fold(0usize, |acc, b| acc * 26 + usize::from(b - b'A' + 1));
-    let digits = &address[letters..];
-    !digits.starts_with('0')
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits
-            .parse::<usize>()
-            .is_ok_and(|r| (1..=1_048_576).contains(&r))
-        && col <= 16_384
+    !address[letters..].starts_with('0')
+        && parse_address(address).is_some_and(|(r, c)| r <= 1_048_576 && c < 16_384)
 }
 
 fn existing_array_ref(cell: &str) -> Option<&str> {
@@ -222,36 +198,19 @@ pub(super) fn coordinate(value: &Value, name: &str) -> Result<usize, String> {
 }
 
 pub(super) fn address(row: usize, column: usize) -> String {
-    let mut n = column + 1;
-    let mut letters = Vec::new();
-    while n > 0 {
-        letters.push((b'A' + ((n - 1) % 26) as u8) as char);
-        n = (n - 1) / 26;
-    }
-    letters.reverse();
-    format!("{}{row}", letters.into_iter().collect::<String>())
+    format!("{}{row}", column_letters(column as i64))
 }
 
 fn parse_address(value: &str) -> Option<(usize, usize)> {
     let n = value.bytes().take_while(u8::is_ascii_uppercase).count();
-    if n == 0 || n > 3 || n == value.len() {
-        return None;
-    }
-    let mut column = 0usize;
-    for b in value[..n].bytes() {
-        column = column
-            .checked_mul(26)?
-            .checked_add(usize::from(b - b'A' + 1))?;
-    }
-    let row = value[n..].parse::<usize>().ok().filter(|n| *n > 0)?;
-    Some((row, column - 1))
+    let (r, c) = parse_a1(value)?;
+    (n <= 3 && r >= 0).then_some(((r + 1) as usize, c as usize))
 }
 
-fn add_attribute(xml: &str, key: &str, value: &str) -> String {
-    let end = xml
-        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-        .unwrap_or(xml.len());
-    format!("{} {key}=\"{value}\"{}", &xml[..end], &xml[end..])
+fn explicit_row(xml: &str) -> Option<usize> {
+    attr(xml, "r")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
 }
 
 fn sheet_data(xml: &str) -> Option<(Element<'_>, Element<'_>)> {
@@ -312,13 +271,9 @@ fn edit_row(
         .next()
         .ok_or("Malformed worksheet row.")?;
     let open_end = row_xml.find('>').ok_or("Malformed worksheet row.")? + 1;
-    let mut open = if row_xml[..open_end].ends_with("/>") {
-        format!("{}>", &row_xml[..open_end - 2])
-    } else {
-        row_xml[..open_end].to_owned()
-    };
+    let mut open = open_non_empty(&row_xml[..open_end]);
     if attr(&open, "r").is_none() {
-        open = add_attribute(&open, "r", &row.to_string());
+        open = set_attribute(&open, "r", Some(&row.to_string()));
     }
     let mut result = open;
     let mut pending = items.iter().peekable();
@@ -337,7 +292,7 @@ fn edit_row(
         }
         let normalized;
         let cell_xml = if explicit.is_none() {
-            normalized = add_attribute(cell.xml, "r", &address(row, col));
+            normalized = set_attribute(cell.xml, "r", Some(&address(row, col)));
             normalized.as_str()
         } else {
             cell.xml
@@ -473,13 +428,11 @@ fn materialize_shared_formulas(
         {
             continue;
         }
-        let row = i64::try_from(fragment.row).map_err(|_| "Shared formula row is too large.")?;
-        let master_row =
-            i64::try_from(master.row).map_err(|_| "Shared formula row is too large.")?;
-        let column =
-            i64::try_from(fragment.column).map_err(|_| "Shared formula column is too large.")?;
-        let master_column =
-            i64::try_from(master.column).map_err(|_| "Shared formula column is too large.")?;
+        let as_i64 = |v, err: &str| i64::try_from(v).map_err(|_| err.to_owned());
+        let row = as_i64(fragment.row, "Shared formula row is too large.")?;
+        let master_row = as_i64(master.row, "Shared formula row is too large.")?;
+        let column = as_i64(fragment.column, "Shared formula column is too large.")?;
+        let master_column = as_i64(master.column, "Shared formula column is too large.")?;
         output.push_str(&xml[cursor..fragment.start]);
         if let Some(formula) = translate(
             &decode_xml(master.body),
@@ -487,13 +440,13 @@ fn materialize_shared_formulas(
             column - master_column,
         ) {
             let open_end = fragment.xml.find('>').unwrap_or(fragment.xml.len());
-            let mut attributes = fragment.xml[2..open_end].trim_end_matches('/').to_owned();
+            let mut open = open_non_empty(
+                &fragment.xml[..open_end + usize::from(open_end < fragment.xml.len())],
+            );
             for key in ["t", "ref", "si"] {
-                if let Some(value) = attr(fragment.xml, key) {
-                    attributes = attributes.replacen(&format!(" {key}=\"{value}\""), "", 1);
-                }
+                open = set_attribute(&open, key, None);
             }
-            output.push_str(&format!("<f{attributes}>{}</f>", xml_text(&formula)));
+            output.push_str(&format!("{open}{}</f>", xml_text(&formula)));
         }
         cursor = fragment.end;
     }
@@ -517,15 +470,11 @@ pub(super) fn infer_addresses(xml: &str) -> Result<String, String> {
     for row in named(data.inner, "row") {
         let (start, end) = span_in(data.inner, row.xml);
         body.push_str(&data.inner[cursor..start]);
-        let explicit = attr(row.xml, "r");
-        let row_number = explicit
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(previous_row + 1);
+        let row_number = explicit_row(row.xml).unwrap_or(previous_row + 1);
         previous_row = row_number;
         let open_end = row.xml.find('>').ok_or("Malformed worksheet row.")? + 1;
-        let open = if explicit.is_none() {
-            add_attribute(&row.xml[..open_end], "r", &row_number.to_string())
+        let open = if attr(row.xml, "r").is_none() {
+            set_attribute(&row.xml[..open_end], "r", Some(&row_number.to_string()))
         } else {
             row.xml[..open_end].to_owned()
         };
@@ -541,7 +490,11 @@ pub(super) fn infer_addresses(xml: &str) -> Result<String, String> {
                 .unwrap_or(next_col);
             next_col = col + 1;
             if existing.is_none() {
-                body.push_str(&add_attribute(cell.xml, "r", &address(row_number, col)));
+                body.push_str(&set_attribute(
+                    cell.xml,
+                    "r",
+                    Some(&address(row_number, col)),
+                ));
             } else {
                 body.push_str(cell.xml);
             }
@@ -692,20 +645,13 @@ pub(super) fn transform_cells<'a>(
         + 1;
     let mut output = String::with_capacity(xml.len());
     output.push_str(&xml[..start]);
-    if data.xml[..open_end].ends_with("/>") {
-        output.push_str(&data.xml[..open_end - 2]);
-        output.push('>');
-    } else {
-        output.push_str(&data.xml[..open_end]);
-    }
+    output.push_str(&open_non_empty(&data.xml[..open_end]));
     let mut pending = mutations.iter().peekable();
     let (mut previous_row, mut cursor) = (0, 0);
     for row_el in named(data.inner, "row") {
         let (offset, row_end) = span_in(data.inner, row_el.xml);
         output.push_str(&data.inner[cursor..offset]);
-        let explicit = attr(row_el.xml, "r")
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n > 0);
+        let explicit = explicit_row(row_el.xml);
         let row = explicit.unwrap_or(previous_row + 1);
         previous_row = row;
         while let Some((key, items)) = pending.next_if(|(k, _)| **k < row) {
@@ -714,7 +660,7 @@ pub(super) fn transform_cells<'a>(
         if let Some((_, items)) = pending.next_if(|(k, _)| **k == row) {
             output.push_str(&edit_row(row_el.xml, row, items, &mut stylesheet)?);
         } else if explicit.is_none() {
-            output.push_str(&add_attribute(row_el.xml, "r", &row.to_string()));
+            output.push_str(&set_attribute(row_el.xml, "r", Some(&row.to_string())));
         } else {
             output.push_str(row_el.xml);
         }
@@ -784,25 +730,7 @@ pub(super) fn mark_spill_anchors<'a>(
 /// whose cached error is any other text (IronCalc's #CIRC!, #ERROR!,
 /// #N/IMPL!) as corrupt. The same list as packages/xlsx-gateway
 /// cell-errors.ts.
-const OOXML_CELL_ERRORS: [&str; 17] = [
-    "#NULL!",
-    "#DIV/0!",
-    "#VALUE!",
-    "#REF!",
-    "#NAME?",
-    "#NUM!",
-    "#N/A",
-    "#GETTING_DATA",
-    "#SPILL!",
-    "#CALC!",
-    "#FIELD!",
-    "#BLOCKED!",
-    "#CONNECT!",
-    "#BUSY!",
-    "#UNKNOWN!",
-    "#PYTHON!",
-    "#EXTERNAL!",
-];
+const OOXML_CELL_ERRORS: &str = "#NULL! #DIV/0! #VALUE! #REF! #NAME? #NUM! #N/A #GETTING_DATA #SPILL! #CALC! #FIELD! #BLOCKED! #CONNECT! #BUSY! #UNKNOWN! #PYTHON! #EXTERNAL!";
 
 pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<String, String> {
     let mut values = HashMap::new();
@@ -855,7 +783,7 @@ pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<
                 Value::Object(_) => {
                     let error = value.req_str("error", "Invalid formula error value.")?;
                     // An error the file format has no code for keeps the formula's own cache.
-                    if !OOXML_CELL_ERRORS.contains(&error) {
+                    if !OOXML_CELL_ERRORS.split(' ').any(|e| e == error) {
                         continue;
                     }
                     (" t=\"e\"", format!("<v>{}</v>", cell_text(error)))
@@ -900,8 +828,8 @@ pub(super) fn apply_cell_edits(
     mut stylesheet: Option<&mut StylesheetEditor>,
     dynamic_cm: Option<usize>,
 ) -> Result<(), String> {
-    let edits = request.arr_f("edits").unwrap_or(&[]);
-    let fills = request.arr_f("bulkConstantFills").unwrap_or(&[]);
+    let edits = request.arr_or_empty("edits");
+    let fills = request.arr_or_empty("bulkConstantFills");
     let (mut names, mut seen) = (Vec::new(), HashSet::new());
     for item in fills.iter().chain(edits.iter()) {
         let name = item.req_str("sheetName", "Cell mutation has no sheetName.")?;
@@ -930,7 +858,7 @@ pub(super) fn apply_cell_edits(
         }
         sheet.xml = std::sync::Arc::new(xml);
     }
-    for entry in request.arr_f("formulaValues").unwrap_or(&[]) {
+    for entry in request.arr_or_empty("formulaValues") {
         let name = entry.req_str("sheetName", "Formula cache has no sheetName.")?;
         let cells = entry.req_arr("cells", "Formula cache has no cells.")?;
         if cells.is_empty() {

@@ -1,144 +1,93 @@
 //! Surgical worksheet hyperlink and relationship edits.
-use super::{cells, package::PackageEditor, sheets, state::PlannerState};
-use jscompat::TryJsRegex;
+use super::{
+    cells,
+    package::PackageEditor,
+    sheets,
+    state::PlannerState,
+    xml::{
+        EMPTY_RELS, JsonExt, REL_NS, ensure_root_xmlns_r, escape_quot, find_cap, find_span,
+        insert_before_or_end, parse_rels, regex, rels_path, replace_first, splice,
+    },
+};
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
-const EMPTY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>";
-fn regex(s: &str) -> Result<TryJsRegex, String> {
-    TryJsRegex::new(s, "").map_err(|e| e.to_string())
-}
-fn splice(s: &str, a: usize, b: usize, value: &str) -> String {
-    format!("{}{}{}", &s[..a], value, &s[b..])
-}
-fn find(s: &str, pattern: &str) -> Result<Option<(usize, usize)>, String> {
-    Ok(regex(pattern)?
-        .try_exec(s)
-        .map_err(|e| e.to_string())?
-        .map(|m| (m.start(), m.end())))
-}
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-fn namespace(xml: &str) -> Result<String, String> {
-    let root = regex(r#"<(?![?!])([^\s/>]+)(?:[^>"']|"[^"]*"|'[^']*')*>"#)?;
-    let Some(found) = root.try_exec(xml).map_err(|e| e.to_string())? else {
-        return Ok(xml.into());
-    };
-    if regex(r"\bxmlns:r\s*=")?
-        .try_test(found.as_str())
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(xml.into());
-    }
-    let at = found.start() + 1 + found.get(1).unwrap_or("").len();
-    Ok(splice(
-        xml,
-        at,
-        at,
-        " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
-    ))
-}
+
 fn apply_edits(
     xml: &str,
     rels: Option<&str>,
     edits: &[Value],
 ) -> Result<(String, Option<String>, bool), String> {
-    let mut xml = xml.to_owned();
-    let mut rels = rels.map(str::to_owned);
-    let mut changed = false;
+    let (mut xml, mut rels, mut changed) = (xml.to_owned(), rels.map(str::to_owned), false);
     for edit in edits {
         let address = cells::address(
             cells::coordinate(edit, "row")? + 1,
             cells::coordinate(edit, "column")?,
         );
-        let pattern = format!(r#"<hyperlink\b[^>]*?\bref="{address}"[^>]*/>"#);
-        if let Some((a, b)) = find(&xml, &pattern)? {
-            let old = xml[a..b].to_owned();
-            let id_re = regex(r#"\br:id="([^"]+)""#)?;
-            let id = id_re
-                .try_exec(&old)
-                .map_err(|e| e.to_string())?
-                .and_then(|m| m.get(1).map(str::to_owned));
+        if let Some((a, b)) = find_span(
+            &xml,
+            &format!(r#"<hyperlink\b[^>]*?\bref="{address}"[^>]*/>"#),
+        )? {
+            let id = find_cap(&xml[a..b], r#"\br:id="([^"]+)""#, 1)?;
             xml = splice(&xml, a, b, "");
             if let (Some(id), Some(current)) = (id, rels.as_mut()) {
-                let refs = regex(r#"<hyperlink\b[^>]*?\br:id="([^"]+)""#)?;
                 let mut used = false;
-                for m in refs.try_find_iter(&xml) {
+                for m in regex(r#"<hyperlink\b[^>]*?\br:id="([^"]+)""#)?.try_find_iter(&xml) {
                     if m.map_err(|e| e.to_string())?.get(1) == Some(id.as_str()) {
                         used = true;
                         break;
                     }
                 }
-                if !used {
-                    let rel_re = regex(r#"<Relationship\b[^>]*/>"#)?;
-                    let attr = regex(r#"\bId=["']([^"']*)["']"#)?;
-                    let mut pos = None;
-                    for m in rel_re.try_find_iter(current) {
-                        let m = m.map_err(|e| e.to_string())?;
-                        if attr
-                            .try_exec(m.as_str())
-                            .map_err(|e| e.to_string())?
-                            .and_then(|v| v.get(1).map(str::to_owned))
-                            .as_deref()
-                            == Some(id.as_str())
-                        {
-                            pos = Some((m.start(), m.end()));
-                            break;
-                        }
-                    }
-                    if let Some((a, b)) = pos {
-                        *current = splice(current, a, b, "");
-                        changed = true;
-                    }
+                if !used && let Some(rel) = parse_rels(current)?.into_iter().find(|r| r.id == id) {
+                    *current = splice(current, rel.start, rel.end, "");
+                    changed = true;
                 }
             }
         }
-        let Some(target) = edit.get("target").and_then(Value::as_str) else {
+        let Some(target) = edit.str_f("target") else {
             continue;
         };
         let element = if let Some(location) = target.strip_prefix('#') {
             format!(
                 "<hyperlink ref=\"{address}\" location=\"{}\"/>",
-                escape(location)
+                escape_quot(location)
             )
         } else {
-            let current = rels.get_or_insert_with(|| EMPTY.into());
+            let current = rels.get_or_insert_with(|| EMPTY_RELS.into());
             let id = sheets::next_free_relationship_id(current);
             let rel = format!(
-                "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
-                escape(target)
+                "<Relationship Id=\"{id}\" Type=\"{REL_NS}/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+                escape_quot(target)
             );
             if current.contains("</Relationships>") {
                 *current =
                     current.replacen("</Relationships>", &format!("{rel}</Relationships>"), 1);
-            } else {
-                let re = regex(r"<Relationships\b([^>]*)/>")?;
-                if let Some(m) = re.try_exec(current).map_err(|e| e.to_string())? {
-                    let replacement = format!(
-                        "<Relationships{}>{rel}</Relationships>",
-                        m.get(1).unwrap_or("")
-                    );
-                    *current = splice(current, m.start(), m.end(), &replacement);
-                }
+            } else if let Some(m) = regex(r"<Relationships\b([^>]*)/>")?
+                .try_exec(current)
+                .map_err(|e| e.to_string())?
+            {
+                let replacement = format!(
+                    "<Relationships{}>{rel}</Relationships>",
+                    m.get(1).unwrap_or("")
+                );
+                *current = splice(current, m.start(), m.end(), &replacement);
             }
             changed = true;
             format!("<hyperlink ref=\"{address}\" r:id=\"{id}\"/>")
         };
-        if xml.contains("</hyperlinks>") {
-            xml = xml.replacen("</hyperlinks>", &format!("{element}</hyperlinks>"), 1);
+        xml = if xml.contains("</hyperlinks>") {
+            xml.replacen("</hyperlinks>", &format!("{element}</hyperlinks>"), 1)
         } else {
-            let section = format!("<hyperlinks>{element}</hyperlinks>");
-            let anchor=find(&xml,r"<printOptions\b|<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b")?.map(|p|p.0).or_else(||xml.rfind("</worksheet>")).ok_or("Worksheet has no closing element.")?;
-            xml = splice(&xml, anchor, anchor, &section);
-        }
+            insert_before_or_end(
+                &xml,
+                &format!("<hyperlinks>{element}</hyperlinks>"),
+                r"<printOptions\b|<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b",
+                "</worksheet>",
+                "Worksheet has no closing element.",
+            )?
+        };
     }
-    if let Some((a, b)) = find(&xml, r"<hyperlinks>\s*<\/hyperlinks>")? {
-        xml = splice(&xml, a, b, "");
-    }
-    Ok((namespace(&xml)?, rels, changed))
+    xml = replace_first(&xml, r"<hyperlinks>\s*<\/hyperlinks>", "")?;
+    Ok((ensure_root_xmlns_r(&xml, REL_NS)?, rels, changed))
 }
 pub(super) fn apply(
     pkg: &mut PackageEditor<'_>,
@@ -146,49 +95,27 @@ pub(super) fn apply(
     request: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    for item in request
-        .get("hyperlinkEdits")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(edits) = item
-            .get("edits")
-            .and_then(Value::as_array)
-            .filter(|v| !v.is_empty())
-        else {
+    for item in request.arr_or_empty("hyperlinkEdits") {
+        let Some(edits) = item.arr_f("edits").filter(|v| !v.is_empty()) else {
             continue;
         };
-        let Some(name) = item.get("sheetName").and_then(Value::as_str) else {
+        let Some(sheet) = item.str_f("sheetName").and_then(|n| state.worksheet_mut(n)) else {
             continue;
         };
-        let Some(sheet) = state.worksheet_mut(name) else {
-            continue;
-        };
-        let path = sheet.path.clone();
-        let Some(file) = path
+        if !sheet
+            .path
             .strip_prefix("xl/worksheets/")
-            .filter(|p| !p.contains('/'))
-        else {
+            .is_some_and(|p| !p.contains('/'))
+        {
             continue;
-        };
-        let rel_path = format!("xl/worksheets/_rels/{file}.rels");
-        let exists = pkg.has(&rel_path)?;
-        let rels = if exists {
-            Some(pkg.read_text(&rel_path)?)
-        } else {
-            None
-        };
+        }
+        let rel_path = rels_path(&sheet.path);
+        let rels = pkg.read_optional(&rel_path)?;
         let (xml, next, changed) =
             apply_edits(&sheet.xml, rels.as_deref().map(String::as_str), edits)?;
         sheet.xml = Arc::new(xml);
         if changed && let Some(next) = next {
-            if exists {
-                pkg.write(&rel_path, next)?;
-            } else {
-                pkg.add(&rel_path, next);
-            }
-            touched.insert(rel_path);
+            pkg.upsert_touched(&rel_path, next, rels.is_some(), touched)?;
         }
     }
     Ok(())

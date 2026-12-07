@@ -1,47 +1,24 @@
 //! Final-package external workbook link rewrites.
-use super::{package::PackageEditor, state::PlannerState};
-use jscompat::TryJsRegex;
+use super::{
+    package::PackageEditor,
+    state::PlannerState,
+    xml::{
+        JsonExt, escape_quot, find_attr_dq, find_cap, find_caps, parse_rels, regex, rels_path,
+        remove_matches, remove_rel_by_id, replace_matches,
+    },
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-fn re(pattern: &str) -> Result<TryJsRegex, String> {
-    TryJsRegex::new(pattern, "").map_err(|e| e.to_string())
-}
-fn replace<F>(s: &str, pattern: &str, mut f: F) -> Result<String, String>
-where
-    F: FnMut(&str, &[Option<String>]) -> Result<String, String>,
-{
-    let regex = re(pattern)?;
-    let mut out = String::new();
-    let mut at = 0;
-    for found in regex.try_find_iter(s) {
-        let m = found.map_err(|e| e.to_string())?;
-        out.push_str(&s[at..m.start()]);
-        let groups = (1..8)
-            .map(|i| m.get(i).map(str::to_owned))
-            .collect::<Vec<_>>();
-        out.push_str(&f(m.as_str(), &groups)?);
-        at = m.end();
-    }
-    out.push_str(&s[at..]);
-    Ok(out)
-}
-fn attr(s: &str, name: &str) -> Result<Option<String>, String> {
-    let pattern = format!(r#"\b{}="([^"]*)""#, name);
-    Ok(re(&pattern)?
-        .try_exec(s)
-        .map_err(|e| e.to_string())?
-        .and_then(|m| m.get(1).map(str::to_owned)))
-}
+const EXT_PATS: [(&str, &str); 2] = [
+    (r"'\[(\d+)\]((?:[^']|'')*)'", "'"),
+    (r#"\[(\d+)\]([^\s!(),;"'^&*<>=+\-*/\[\]]+)"#, ""),
+];
 fn refs(body: &str) -> Result<HashSet<usize>, String> {
     let mut found = HashSet::new();
-    for pattern in [
-        r"'\[(\d+)\]((?:[^']|'')*)'",
-        r#"\[(\d+)\]([^\s!(),;"'^&*<>=+\-*/\[\]]+)"#,
-    ] {
-        for m in re(pattern)?.try_find_iter(body) {
-            let m = m.map_err(|e| e.to_string())?;
-            if let Some(n) = m.get(1).and_then(|s| s.parse().ok()) {
+    for (pattern, _) in EXT_PATS {
+        for cap in find_caps(body, pattern, 1)? {
+            if let Ok(n) = cap.parse() {
                 found.insert(n);
             }
         }
@@ -52,55 +29,32 @@ fn broken_ref(body: &str, broken: &HashSet<usize>) -> Result<bool, String> {
     Ok(refs(body)?.iter().any(|n| broken.contains(n)))
 }
 fn renumber(body: &str, broken: &HashSet<usize>) -> Result<String, String> {
-    let one = replace(body, r"'\[(\d+)\]((?:[^']|'')*)'", |whole, g| {
-        let n = g[0].as_deref().unwrap_or("").parse::<usize>().unwrap_or(0);
-        if broken.contains(&n) {
-            return Ok(whole.into());
-        }
-        Ok(format!(
-            "'[{}]{}'",
-            n.saturating_sub(broken.iter().filter(|&&b| b < n).count()),
-            g[1].as_deref().unwrap_or("")
-        ))
-    })?;
-    replace(
-        &one,
-        r#"\[(\d+)\]([^\s!(),;"'^&*<>=+\-*/\[\]]+)"#,
-        |whole, g| {
-            let n = g[0].as_deref().unwrap_or("").parse::<usize>().unwrap_or(0);
+    let mut out = body.to_owned();
+    for (pattern, q) in EXT_PATS {
+        out = replace_matches(&out, pattern, |whole, g| {
+            let n = g[0].unwrap_or("").parse::<usize>().unwrap_or(0);
             if broken.contains(&n) {
                 return Ok(whole.into());
             }
-            Ok(format!(
-                "[{}]{}",
-                n.saturating_sub(broken.iter().filter(|&&b| b < n).count()),
-                g[1].as_deref().unwrap_or("")
-            ))
-        },
-    )
+            let next = n.saturating_sub(broken.iter().filter(|&&b| b < n).count());
+            Ok(format!("{q}[{next}]{}{q}", g[1].unwrap_or("")))
+        })?;
+    }
+    Ok(out)
 }
 fn literal(cell: &str) -> Result<String, String> {
-    let opening = re(r"^<c\b([^>]*)>")?
-        .try_exec(cell)
-        .map_err(|e| e.to_string())?
-        .and_then(|m| m.get(1).map(str::to_owned))
-        .unwrap_or_default();
-    let attrs = replace(
-        &replace(&opening, r#"\s+t="[^"]*""#, |_, _| Ok(String::new()))?,
+    let opening = find_cap(cell, r"^<c\b([^>]*)>", 1)?.unwrap_or_default();
+    let attrs = remove_matches(
+        &remove_matches(&opening, r#"\s+t="[^"]*""#)?,
         r#"\s+cm="[^"]*""#,
-        |_, _| Ok(String::new()),
     )?;
-    let kind = attr(cell, "t")?.unwrap_or_default();
-    let value = re(r"<v\b[^>]*>([\s\S]*?)</v>")?
-        .try_exec(cell)
-        .map_err(|e| e.to_string())?
-        .and_then(|m| m.get(1).map(str::to_owned));
-    match value {
+    let kind = find_attr_dq(cell, "t")?.unwrap_or_default();
+    match find_cap(cell, r"<v\b[^>]*>([\s\S]*?)</v>", 1)? {
         None => Ok(format!("<c{attrs} t=\"e\"><v>#REF!</v></c>")),
-        Some(value) if ["str", "s", "inlineStr"].contains(&kind.as_str()) => Ok(format!(
+        Some(value) if matches!(kind.as_str(), "str" | "s" | "inlineStr") => Ok(format!(
             "<c{attrs} t=\"inlineStr\"><is><t xml:space=\"preserve\">{value}</t></is></c>"
         )),
-        Some(value) if kind == "b" || kind == "e" => {
+        Some(value) if matches!(kind.as_str(), "b" | "e") => {
             Ok(format!("<c{attrs} t=\"{kind}\"><v>{value}</v></c>"))
         }
         Some(value) if value.is_empty() => Ok(format!("<c{attrs} t=\"e\"><v>#REF!</v></c>")),
@@ -110,14 +64,14 @@ fn literal(cell: &str) -> Result<String, String> {
 const FORMULA: &str = r"<(f|formula|formula1|formula2|xm:f)\b([^>]*)>([\s\S]*?)</\1>";
 fn sheet(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
     let mut shared = HashMap::new();
-    for m in re(r#"<f t="shared"[^>]*\bsi="(\d+)"[^>]*>([\s\S]*?)</f>"#)?.try_find_iter(xml) {
+    for m in regex(r#"<f t="shared"[^>]*\bsi="(\d+)"[^>]*>([\s\S]*?)</f>"#)?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;
         shared.insert(
             m.get(1).unwrap_or("").to_owned(),
             m.get(2).unwrap_or("").to_owned(),
         );
     }
-    for m in re(r#"<f t="shared"[^>]*\bsi="(\d+)"[^>]*/>"#)?.try_find_iter(xml) {
+    for m in regex(r#"<f t="shared"[^>]*\bsi="(\d+)"[^>]*/>"#)?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;
         if let Some(body) = shared.get(m.get(1).unwrap_or(""))
             && broken_ref(body, broken)?
@@ -125,18 +79,12 @@ fn sheet(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
             return Err("a shared formula references the link to break; re-enter that cell as a literal first (edit the formula, then break the link)".into());
         }
     }
-    let transformed = replace(
+    let transformed = replace_matches(
         xml,
         r"<c\b[^>]*?(?:/>|>(?:(?!</c>)[\s\S])*</c>)",
         |cell, _| {
-            if cell.ends_with("/>") {
-                return Ok(cell.into());
-            }
-            let body = re(r"<f\b[^>]*>([\s\S]*?)</f>")?
-                .try_exec(cell)
-                .map_err(|e| e.to_string())?
-                .and_then(|m| m.get(1).map(str::to_owned));
-            if let Some(body) = body
+            if !cell.ends_with("/>")
+                && let Some(body) = find_cap(cell, r"<f\b[^>]*>([\s\S]*?)</f>", 1)?
                 && broken_ref(&body, broken)?
             {
                 return literal(cell);
@@ -144,7 +92,7 @@ fn sheet(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
             Ok(cell.into())
         },
     )?;
-    for m in re(FORMULA)?.try_find_iter(&transformed) {
+    for m in regex(FORMULA)?.try_find_iter(&transformed) {
         let m = m.map_err(|e| e.to_string())?;
         if broken_ref(m.get(3).unwrap_or(""), broken)? {
             let location = match m.get(1).unwrap_or("") {
@@ -165,71 +113,60 @@ fn sheet(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
         (r"<t\b[^>]*>[\s\S]*?</t>", ""),
         (FORMULA, ""),
     ] {
-        rest = replace(&rest, p, |_, _| Ok(r.into()))?;
+        rest = replace_matches(&rest, p, |_, _| Ok(r.into()))?;
     }
     if broken_ref(&rest, broken)? {
         return Err("the sheet references the external link to break outside cell formulas, conditional formatting and data validation; remove or rewrite that reference first".into());
     }
-    replace(&transformed, FORMULA, |whole, g| {
-        let body = g[2].as_deref().unwrap_or("");
+    replace_matches(&transformed, FORMULA, |whole, g| {
+        let body = g[2].unwrap_or("");
         let next = renumber(body, broken)?;
         if body == next {
             Ok(whole.into())
         } else {
-            let tag = g[0].as_deref().unwrap_or("");
-            Ok(format!(
-                "<{tag}{}>{next}</{tag}>",
-                g[1].as_deref().unwrap_or("")
-            ))
+            let tag = g[0].unwrap_or("");
+            Ok(format!("<{tag}{}>{next}</{tag}>", g[1].unwrap_or("")))
         }
     })
 }
-fn workbook(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
-    replace(
+fn rewrite_tag_refs(
+    xml: &str,
+    tag: &str,
+    broken: &HashSet<usize>,
+    err: &str,
+) -> Result<String, String> {
+    replace_matches(
         xml,
-        r"<definedName\b([^>]*)>([\s\S]*?)</definedName>",
+        &format!(r"<{tag}\b([^>]*)>([\s\S]*?)</{tag}>"),
         |whole, g| {
-            let body = g[1].as_deref().unwrap_or("");
+            let body = g[1].unwrap_or("");
             if broken_ref(body, broken)? {
-                return Err("a defined name references the external link to break; rewrite or remove that name first".into());
+                return Err(err.into());
             }
             let next = renumber(body, broken)?;
             if next == body {
                 Ok(whole.into())
             } else {
-                Ok(format!(
-                    "<definedName{}>{next}</definedName>",
-                    g[0].as_deref().unwrap_or("")
-                ))
+                Ok(format!("<{tag}{}>{next}</{tag}>", g[0].unwrap_or("")))
             }
         },
     )
 }
+fn workbook(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
+    rewrite_tag_refs(
+        xml,
+        "definedName",
+        broken,
+        "a defined name references the external link to break; rewrite or remove that name first",
+    )
+}
 fn chart(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
-    replace(xml, r"<c:f>([\s\S]*?)</c:f>", |whole, g| {
-        let body = g[0].as_deref().unwrap_or("");
-        if broken_ref(body, broken)? {
-            return Err("a chart range references the external link to break; remove the chart or rewrite its data range first".into());
-        }
-        let next = renumber(body, broken)?;
-        if next == body {
-            Ok(whole.into())
-        } else {
-            Ok(format!("<c:f>{next}</c:f>"))
-        }
-    })
-}
-fn rels_part(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
-        None => format!("_rels/{path}.rels"),
-    }
-}
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    rewrite_tag_refs(
+        xml,
+        "c:f",
+        broken,
+        "a chart range references the external link to break; remove the chart or rewrite its data range first",
+    )
 }
 
 pub(super) fn apply(
@@ -238,57 +175,42 @@ pub(super) fn apply(
     resolved: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let Some(ops) = resolved.get("externalLinkOps").filter(|v| !v.is_null()) else {
+    let Some(ops) = resolved.non_null("externalLinkOps") else {
         return Ok(());
     };
-    let wp = "xl/workbook.xml";
-    let rp = "xl/_rels/workbook.xml.rels";
-    let mut w = (*pkg.read_text(wp)?).clone();
-    let mut r = (*pkg.read_text(rp)?).clone();
+    const WP: &str = "xl/workbook.xml";
+    const RP: &str = "xl/_rels/workbook.xml.rels";
+    let (mut w, mut r) = ((*pkg.read_text(WP)?).clone(), (*pkg.read_text(RP)?).clone());
+    let parsed_rels = parse_rels(&r)?;
     let mut links = Vec::new();
-    for m in re(r#"<externalReference\b[^>]*\br:id="([^"]+)""#)?.try_find_iter(&w) {
-        let m = m.map_err(|e| e.to_string())?;
-        let id = m.get(1).unwrap_or("").to_owned();
-        let mut part = None;
-        for rel in re(r"<Relationship\b[^>]*/>")?.try_find_iter(&r) {
-            let rel = rel.map_err(|e| e.to_string())?;
-            if attr(rel.as_str(), "Id")?.as_deref() == Some(id.as_str())
-                && attr(rel.as_str(), "Type")?
-                    .as_deref()
-                    .is_some_and(|t| t.ends_with("/externalLink"))
-            {
-                let target = attr(rel.as_str(), "Target")?.unwrap_or_default();
-                part = Some(
-                    target
-                        .strip_prefix('/')
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("xl/{target}")),
-                );
-                break;
-            }
-        }
+    for m in regex(r#"<externalReference\b[^>]*\br:id="([^"]+)""#)?.try_find_iter(&w) {
+        let id = m
+            .map_err(|e| e.to_string())?
+            .get(1)
+            .unwrap_or("")
+            .to_owned();
+        let part = parsed_rels
+            .iter()
+            .find(|rel| rel.id == id && rel.kind.ends_with("/externalLink"))
+            .map(|rel| {
+                rel.target
+                    .strip_prefix('/')
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("xl/{}", rel.target))
+            });
         links.push((id, part));
     }
-    for item in ops
-        .get("retargets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    for item in ops.arr_or_empty("retargets") {
+        let index = item.usize_f("index").unwrap_or(0);
         let part = links
             .get(index.wrapping_sub(1))
             .and_then(|v| v.1.as_ref())
             .ok_or_else(|| format!("no external link {index} to point at a new source"))?;
-        let path = rels_part(part);
+        let path = rels_path(part);
         let xml = pkg.read_text(&path)?;
-        let target = escape(
-            item.get("target")
-                .and_then(Value::as_str)
-                .ok_or("external link target missing")?,
-        );
+        let target = escape_quot(item.req_str("target", "external link target missing")?);
         let mut changed = false;
-        let next = replace(
+        let next = replace_matches(
             &xml,
             r#"<Relationship\b[^>]*\bType="[^"]*/externalLinkPath"[^>]*>"#,
             |whole, _| {
@@ -296,8 +218,8 @@ pub(super) fn apply(
                     return Ok(whole.into());
                 }
                 changed = true;
-                if attr(whole, "Target")?.is_some() {
-                    replace(whole, r#"\bTarget="[^"]*""#, |_, _| {
+                if find_attr_dq(whole, "Target")?.is_some() {
+                    replace_matches(whole, r#"\bTarget="[^"]*""#, |_, _| {
                         Ok(format!("Target=\"{target}\""))
                     })
                 } else {
@@ -313,71 +235,45 @@ pub(super) fn apply(
                 "the external link has no source-path relationship to point elsewhere".into(),
             );
         }
-        pkg.write(&path, next)?;
-        touched.insert(path);
+        pkg.write_touched(&path, next, touched)?;
     }
     let broken: HashSet<usize> = ops
-        .get("broken")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .arr_or_empty("broken")
+        .iter()
         .map(|v| v.as_u64().unwrap_or(0) as usize)
         .collect();
     if broken.is_empty() {
         return Ok(());
     }
-    let mut ordered = broken.iter().copied().collect::<Vec<_>>();
+    let mut ordered: Vec<_> = broken.iter().copied().collect();
     ordered.sort_unstable();
     for n in ordered {
         let (id, part) = links
             .get(n.wrapping_sub(1))
+            .and_then(|(id, p)| p.as_ref().map(|p| (id, p)))
             .ok_or_else(|| format!("no external link {n} to break"))?;
-        let part = part
-            .as_ref()
-            .ok_or_else(|| format!("no external link {n} to break"))?;
-        w = replace(&w, r"<externalReference\b[^>]*/>", |whole, _| {
-            if attr(whole, "r:id")?.as_deref() == Some(id.as_str()) {
-                Ok(String::new())
-            } else {
-                Ok(whole.into())
-            }
-        })?;
-        r = replace(&r, r"<Relationship\b[^>]*/>", |whole, _| {
-            if attr(whole, "Id")?.as_deref() == Some(id.as_str()) {
-                Ok(String::new())
-            } else {
-                Ok(whole.into())
-            }
-        })?;
-        pkg.remove(part);
-        let rel = rels_part(part);
-        if pkg.has(&rel)? {
-            pkg.remove(&rel);
-        }
-        if pkg.has("[Content_Types].xml")? {
-            let ct = pkg.read_text("[Content_Types].xml")?;
-            let ct = replace(&ct, r"<Override\b[^>]*/>", |whole, _| {
-                if attr(whole, "PartName")?.as_deref() == Some(format!("/{part}").as_str()) {
-                    Ok(String::new())
+        w = replace_matches(&w, r"<externalReference\b[^>]*/>", |whole, _| {
+            Ok(
+                if find_attr_dq(whole, "r:id")?.as_deref() == Some(id.as_str()) {
+                    String::new()
                 } else {
-                    Ok(whole.into())
-                }
-            })?;
-            pkg.write("[Content_Types].xml", ct)?;
-            touched.insert("[Content_Types].xml".into());
-        }
+                    whole.into()
+                },
+            )
+        })?;
+        r = remove_rel_by_id(&r, id)?;
+        pkg.remove_part_with_override(part, false, touched)?;
     }
     if !w.contains("<externalReference ") && !w.contains("<externalReference/") {
-        w = replace(
+        w = remove_matches(
             &w,
             r"<externalReferences\b[^>]*>[\s\S]*?</externalReferences>",
-            |_, _| Ok(String::new()),
         )?;
     }
     w = workbook(&w, &broken)?;
     for path in pkg.paths()? {
-        let parent = path.rsplit_once('/').map(|p| p.0).unwrap_or("");
-        if !path.ends_with(".xml") || (parent != "xl/worksheets" && parent != "xl/charts") {
+        let parent = path.rsplit_once('/').map_or("", |p| p.0);
+        if !path.ends_with(".xml") || !matches!(parent, "xl/worksheets" | "xl/charts") {
             continue;
         }
         let xml = pkg.read_text(&path)?;
@@ -386,16 +282,10 @@ pub(super) fn apply(
         } else {
             chart(&xml, &broken)?
         };
-        if next != *xml {
-            pkg.write(&path, next)?;
-            touched.insert(path);
-        }
+        pkg.write_if_changed(&path, &xml, next, touched)?;
     }
-    pkg.write(wp, w)?;
-    pkg.write(rp, r)?;
-    touched.insert(wp.into());
-    touched.insert(rp.into());
-    Ok(())
+    pkg.write_touched(WP, w, touched)?;
+    pkg.write_touched(RP, r, touched)
 }
 
 #[cfg(test)]

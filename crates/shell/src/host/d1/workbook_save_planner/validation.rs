@@ -1,10 +1,15 @@
 //! Declarative worksheet data-validation serialization, including x14 rules.
-use super::{state::PlannerState, styles, xml};
+use super::{
+    state::PlannerState,
+    styles,
+    xml::{
+        self, JsonExt, column_letters, escape_quot, escape_text, find_all_spans, find_span,
+        insert_before_or_end, is_match, remove_empty_ext, splice,
+    },
+};
 use chrono::NaiveDate;
-use jscompat::TryJsRegex;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use std::sync::Arc;
 
 const URI: &str = "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
@@ -18,19 +23,8 @@ const X14_SECTION: &str =
 const X14_ENTRY: &str =
     r"<x14:dataValidation\b[^>]*?/>|<x14:dataValidation\b[^>]*>[\s\S]*?</x14:dataValidation>";
 
-pub(super) fn find(xml: &str, pattern: &str) -> Result<Vec<(usize, usize)>, String> {
-    let re = TryJsRegex::new(pattern, "g").map_err(|e| e.to_string())?;
-    re.try_find_iter(xml)
-        .map(|m| m.map(|m| (m.start(), m.end())).map_err(|e| e.to_string()))
-        .collect()
-}
-pub(super) fn escape_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-pub(super) fn escape_attr(s: &str) -> String {
-    escape_text(s).replace('"', "&quot;").replace('\n', "&#10;")
+fn escape_attr(s: &str) -> String {
+    escape_quot(s).replace('\n', "&#10;")
 }
 pub(super) fn js_string(v: &Value) -> String {
     match v {
@@ -52,22 +46,9 @@ pub(super) fn js_string(v: &Value) -> String {
         Value::Object(_) => "[object Object]".into(),
     }
 }
-pub(super) fn column(mut n: i64) -> String {
-    n += 1;
-    let mut out = Vec::new();
-    while n > 0 {
-        n -= 1;
-        out.push((b'A' + (n % 26) as u8) as char);
-        n /= 26;
-    }
-    out.iter().rev().collect()
-}
 pub(super) fn area(v: &Value, what: &str) -> Result<(i64, i64, i64, i64), String> {
-    let get = |key| {
-        v.get(key)
-            .and_then(Value::as_i64)
-            .ok_or_else(|| format!("A {what} range lies outside the worksheet grid."))
-    };
+    let err = || format!("A {what} range lies outside the worksheet grid.");
+    let get = |key| v.i64_f(key).ok_or_else(err);
     let (r1, r2, c1, c2) = (
         get("startRow")?,
         get("endRow")?,
@@ -75,17 +56,17 @@ pub(super) fn area(v: &Value, what: &str) -> Result<(i64, i64, i64, i64), String
         get("endColumn")?,
     );
     if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 || r2 >= 1_048_576 || c2 >= 16_384 {
-        return Err(format!("A {what} range lies outside the worksheet grid."));
+        return Err(err());
     }
     Ok((r1, r2, c1, c2))
 }
 pub(super) fn area_ref(v: &Value, what: &str) -> Result<String, String> {
     let (r1, r2, c1, c2) = area(v, what)?;
-    let start = format!("{}{}", column(c1), r1 + 1);
+    let start = format!("{}{}", column_letters(c1), r1 + 1);
     if r1 == r2 && c1 == c2 {
         Ok(start)
     } else {
-        Ok(format!("{start}:{}{}", column(c2), r2 + 1))
+        Ok(format!("{start}:{}{}", column_letters(c2), r2 + 1))
     }
 }
 fn normalize_ref(s: &str) -> String {
@@ -250,16 +231,10 @@ fn prepare(wire: &Value) -> Result<Prepared, String> {
         Some(kind)
     };
     if let Some(t) = &kind
-        && ![
-            "whole",
-            "decimal",
-            "list",
-            "date",
-            "time",
-            "textLength",
-            "custom",
-        ]
-        .contains(&t.as_str())
+        && !matches!(
+            t.as_str(),
+            "whole" | "decimal" | "list" | "date" | "time" | "textLength" | "custom"
+        )
     {
         return Err(format!("Unsupported data-validation type \"{t}\"."));
     }
@@ -267,17 +242,17 @@ fn prepare(wire: &Value) -> Result<Prepared, String> {
         .get("operator")
         .map(js_string)
         .filter(|s| !s.is_empty())
-        && ![
-            "between",
-            "notBetween",
-            "equal",
-            "notEqual",
-            "greaterThan",
-            "greaterThanOrEqual",
-            "lessThan",
-            "lessThanOrEqual",
-        ]
-        .contains(&op.as_str())
+        && !matches!(
+            op.as_str(),
+            "between"
+                | "notBetween"
+                | "equal"
+                | "notEqual"
+                | "greaterThan"
+                | "greaterThanOrEqual"
+                | "lessThan"
+                | "lessThanOrEqual"
+        )
     {
         return Err(format!("Unsupported data-validation operator \"{op}\"."));
     }
@@ -286,7 +261,10 @@ fn prepare(wire: &Value) -> Result<Prepared, String> {
     let f2 = formula(kind.as_deref(), rule.get("formula2"))?;
     let qualified = |f: &Option<String>| -> Result<bool, String> {
         let Some(f) = f else { return Ok(false) };
-        Ok(!find(f,r"(?:^|[^A-Za-z0-9_.])(?:'[^']+'|[A-Za-z_][A-Za-z0-9_.]*)(?::(?:'[^']+'|[A-Za-z_][A-Za-z0-9_.]*))?!")?.is_empty())
+        is_match(
+            f,
+            r"(?:^|[^A-Za-z0-9_.])(?:'[^']+'|[A-Za-z_][A-Za-z0-9_.]*)(?::(?:'[^']+'|[A-Za-z_][A-Za-z0-9_.]*))?!",
+        )
     };
     let x14 = if kind.as_deref() == Some("list") {
         rule.get("formula1")
@@ -371,40 +349,34 @@ fn attributes(p: &Prepared) -> Result<Vec<String>, String> {
     Ok(out)
 }
 fn entry(p: &Prepared) -> Result<String, String> {
-    let attrs = attributes(p)?;
-    if p.x14 {
-        let mut body = String::new();
-        for (name, f) in [("formula1", &p.f1), ("formula2", &p.f2)] {
-            if let Some(f) = f {
-                body.push_str(&format!(
-                    "<x14:{name}><xm:f>{}</xm:f></x14:{name}>",
-                    escape_text(f)
-                ));
+    let mut attrs = attributes(p)?;
+    let mut body = String::new();
+    for (name, f) in [("formula1", &p.f1), ("formula2", &p.f2)] {
+        if let Some(f) = f {
+            let escaped = escape_text(f);
+            if p.x14 {
+                body.push_str(&format!("<x14:{name}><xm:f>{escaped}</xm:f></x14:{name}>"));
+            } else {
+                body.push_str(&format!("<{name}>{escaped}</{name}>"));
             }
         }
-        Ok(format!(
-            "<x14:dataValidation {}>{body}<xm:sqref>{}</xm:sqref></x14:dataValidation>",
-            attrs.join(" "),
-            p.refs.join(" ")
-        ))
-    } else {
-        let mut attrs = attrs;
-        attrs.push(format!("sqref=\"{}\"", p.refs.join(" ")));
-        let mut body = String::new();
-        for (name, f) in [("formula1", &p.f1), ("formula2", &p.f2)] {
-            if let Some(f) = f {
-                body.push_str(&format!("<{name}>{}</{name}>", escape_text(f)));
-            }
-        }
-        Ok(if body.is_empty() {
-            format!("<dataValidation {}/>", attrs.join(" "))
-        } else {
-            format!(
-                "<dataValidation {}>{body}</dataValidation>",
-                attrs.join(" ")
-            )
-        })
     }
+    let refs = p.refs.join(" ");
+    if p.x14 {
+        return Ok(format!(
+            "<x14:dataValidation {}>{body}<xm:sqref>{refs}</xm:sqref></x14:dataValidation>",
+            attrs.join(" ")
+        ));
+    }
+    attrs.push(format!("sqref=\"{refs}\""));
+    Ok(if body.is_empty() {
+        format!("<dataValidation {}/>", attrs.join(" "))
+    } else {
+        format!(
+            "<dataValidation {}>{body}</dataValidation>",
+            attrs.join(" ")
+        )
+    })
 }
 fn replace_sqref(entry: &str, refs: &[&str], x14: bool) -> Result<String, String> {
     if x14 {
@@ -416,59 +388,38 @@ fn replace_sqref(entry: &str, refs: &[&str], x14: bool) -> Result<String, String
             .find("</xm:sqref>")
             .ok_or("Invalid x14 validation range.")?
             + start;
-        Ok(format!(
-            "{}{}{}",
-            &entry[..start],
-            refs.join(" "),
-            &entry[end..]
-        ))
+        Ok(splice(entry, start, end, &refs.join(" ")))
     } else {
-        let (start, end) = find(entry, r#"\bsqref="[^"]*""#)?
-            .into_iter()
-            .next()
-            .ok_or("Invalid validation range.")?;
-        Ok(format!(
-            "{}sqref=\"{}\"{}",
-            &entry[..start],
-            refs.join(" "),
-            &entry[end..]
+        let (start, end) =
+            find_span(entry, r#"\bsqref="[^"]*""#)?.ok_or("Invalid validation range.")?;
+        Ok(splice(
+            entry,
+            start,
+            end,
+            &format!("sqref=\"{}\"", refs.join(" ")),
         ))
     }
 }
 fn insert_legacy(xml: &str, body: &str) -> Result<String, String> {
-    let anchor=find(xml,r"<hyperlinks\b|<printOptions\b|<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b")?.first().map(|p|p.0).or_else(||xml.rfind("</worksheet>")).ok_or("Worksheet has no closing element.")?;
-    Ok(format!("{}{body}{}", &xml[..anchor], &xml[anchor..]))
-}
-fn remove_empty_extension(xml: &str, ext_start: usize, ext_end: usize) -> Result<String, String> {
-    let lists = xml::root_elements(xml, "extLst")?;
-    if let Some(list) = lists
-        .iter()
-        .find(|e| e.start < ext_start && e.end >= ext_end)
-    {
-        let contents = format!(
-            "{}{}",
-            &xml[list.open_end..ext_start],
-            &xml[ext_end..list.close_start]
-        );
-        if !contents.contains('<') {
-            return Ok(format!("{}{}", &xml[..list.start], &xml[list.end..]));
-        }
-    }
-    Ok(format!("{}{}", &xml[..ext_start], &xml[ext_end..]))
+    insert_before_or_end(
+        xml,
+        body,
+        r"<hyperlinks\b|<printOptions\b|<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b",
+        "</worksheet>",
+        "Worksheet has no closing element.",
+    )
 }
 fn reconcile_x14(xml: &str, entries: &[String]) -> Result<String, String> {
     let mut out = xml.to_owned();
-    for (start, end) in find(xml, X14_SECTION)?.into_iter().rev() {
-        let extensions = xml::root_elements(&out, "ext")?;
-        let containing = extensions
+    for (start, end) in find_all_spans(xml, X14_SECTION)?.into_iter().rev() {
+        let containing = xml::root_elements(&out, "ext")?
             .into_iter()
             .rfind(|e| e.start < start && e.end >= end);
         out.replace_range(start..end, "");
         if let Some(ext) = containing {
-            let end2 = ext.end - (end - start);
-            let close = ext.close_start - (end - start);
-            if !out[ext.open_end..close].contains('<') {
-                out = remove_empty_extension(&out, ext.start, end2)?;
+            let delta = end - start;
+            if !out[ext.open_end..ext.close_start - delta].contains('<') {
+                out = remove_empty_ext(&out, ext.start, ext.end - delta)?;
             }
         }
     }
@@ -511,6 +462,26 @@ fn reconcile_x14(xml: &str, entries: &[String]) -> Result<String, String> {
     out.insert_str(at, &format!("<extLst>{ext}</extLst>"));
     Ok(out)
 }
+fn filter_existing(
+    item: &str,
+    sqref: &str,
+    claimed: &HashSet<String>,
+    x14: bool,
+) -> Result<Option<String>, String> {
+    let refs: Vec<_> = sqref.split_whitespace().collect();
+    let keep: Vec<_> = refs
+        .iter()
+        .copied()
+        .filter(|r| !claimed.contains(&normalize_ref(r)))
+        .collect();
+    if keep.is_empty() {
+        Ok(None)
+    } else if keep.len() == refs.len() {
+        Ok(Some(item.to_owned()))
+    } else {
+        Ok(Some(replace_sqref(item, &keep, x14)?))
+    }
+}
 fn apply_rules(
     xml: &str,
     rules: &[Value],
@@ -521,139 +492,84 @@ fn apply_rules(
     let mut claimed = HashSet::new();
     if append {
         for p in &prepared {
-            for r in &p.refs {
-                claimed.insert(normalize_ref(r));
-            }
+            claimed.extend(p.refs.iter().map(|r| normalize_ref(r)));
         }
         for r in remove {
             claimed.insert(normalize_ref(&area_ref(r, "data-validation")?));
         }
     }
-    let sections = find(xml, LEGACY_SECTION)?;
+    let sections = find_all_spans(xml, LEGACY_SECTION)?;
     let section = sections.first().copied();
-    let mut legacy = Vec::new();
-    let mut x14 = Vec::new();
+    let (mut legacy, mut x14) = (Vec::new(), Vec::new());
     if append {
         if let Some((s, e)) = section {
-            for (a, b) in find(&xml[s..e], LEGACY_ENTRY)? {
+            for (a, b) in find_all_spans(&xml[s..e], LEGACY_ENTRY)? {
                 let item = &xml[s + a..s + b];
-                let refs = styles::attr(item, "sqref")
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .collect::<Vec<_>>();
-                let keep = refs
-                    .iter()
-                    .copied()
-                    .filter(|r| !claimed.contains(&normalize_ref(r)))
-                    .collect::<Vec<_>>();
-                if !keep.is_empty() {
-                    legacy.push(if keep.len() == refs.len() {
-                        item.into()
-                    } else {
-                        replace_sqref(item, &keep, false)?
-                    });
+                if let Some(kept) = filter_existing(
+                    item,
+                    styles::attr(item, "sqref").unwrap_or(""),
+                    &claimed,
+                    false,
+                )? {
+                    legacy.push(kept);
                 }
             }
         }
-        for (s, e) in find(xml, X14_ENTRY)? {
+        for (s, e) in find_all_spans(xml, X14_ENTRY)? {
             let item = &xml[s..e];
-            let refs = item
+            let sqref = item
                 .split_once("<xm:sqref>")
                 .and_then(|(_, tail)| tail.split_once("</xm:sqref>"))
-                .map(|(v, _)| v)
-                .unwrap_or("")
-                .split_whitespace()
-                .collect::<Vec<_>>();
-            let keep = refs
-                .iter()
-                .copied()
-                .filter(|r| !claimed.contains(&normalize_ref(r)))
-                .collect::<Vec<_>>();
-            if !keep.is_empty() {
-                x14.push(if keep.len() == refs.len() {
-                    item.into()
-                } else {
-                    replace_sqref(item, &keep, true)?
-                });
+                .map_or("", |(v, _)| v);
+            if let Some(kept) = filter_existing(item, sqref, &claimed, true)? {
+                x14.push(kept);
             }
         }
     }
     for p in &prepared {
         if p.x14 {
-            x14.push(entry(p)?)
+            x14.push(entry(p)?);
         } else {
             legacy.push(entry(p)?);
         }
     }
+    let block = (!legacy.is_empty()).then(|| {
+        format!(
+            "<dataValidations count=\"{}\">{}</dataValidations>",
+            legacy.len(),
+            legacy.concat()
+        )
+    });
     let mut out = xml.to_owned();
-    if append {
-        if let Some((s, e)) = section {
-            out.replace_range(s..e, "");
-            if !legacy.is_empty() {
-                out.insert_str(
-                    s,
-                    &format!(
-                        "<dataValidations count=\"{}\">{}</dataValidations>",
-                        legacy.len(),
-                        legacy.concat()
-                    ),
-                );
-            }
-        } else if !legacy.is_empty() {
-            out = insert_legacy(
-                &out,
-                &format!(
-                    "<dataValidations count=\"{}\">{}</dataValidations>",
-                    legacy.len(),
-                    legacy.concat()
-                ),
-            )?;
-        }
+    if append && let Some((s, e)) = section {
+        out.replace_range(s..e, block.as_deref().unwrap_or(""));
     } else {
-        for (s, e) in sections.into_iter().rev() {
-            out.replace_range(s..e, "");
+        if !append {
+            for (s, e) in sections.into_iter().rev() {
+                out.replace_range(s..e, "");
+            }
         }
-        if !legacy.is_empty() {
-            out = insert_legacy(
-                &out,
-                &format!(
-                    "<dataValidations count=\"{}\">{}</dataValidations>",
-                    legacy.len(),
-                    legacy.concat()
-                ),
-            )?;
+        if let Some(b) = &block {
+            out = insert_legacy(&out, b)?;
         }
     }
     reconcile_x14(&out, &x14)
 }
 pub(super) fn apply(state: &mut PlannerState, resolved: &Value) -> Result<(), String> {
-    if let Some(states) = resolved.get("dvStates").and_then(Value::as_array) {
-        for item in states {
-            let name = item
-                .get("sheetName")
-                .and_then(Value::as_str)
-                .ok_or("Data validation needs sheetName.")?;
-            if let Some(sheet) = state.worksheet_mut(name) {
-                let rules = item
-                    .get("rules")
-                    .and_then(Value::as_array)
-                    .ok_or("Data-validation rules are missing.")?;
-                let remove = item
-                    .get("remove")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let next = apply_rules(
-                    &sheet.xml,
-                    rules,
-                    item.get("append") == Some(&Value::Bool(true)),
-                    remove,
-                )?;
-                sheet.xml = Arc::new(next);
-            }
-        }
-    }
-    Ok(())
+    state.patch_sheets(
+        resolved,
+        "dvStates",
+        Some("Data validation needs sheetName."),
+        |xml, item| {
+            let rules = item.req_arr("rules", "Data-validation rules are missing.")?;
+            apply_rules(
+                xml,
+                rules,
+                item.is_true("append"),
+                item.arr_or_empty("remove"),
+            )
+        },
+    )
 }
 #[cfg(test)]
 mod tests {

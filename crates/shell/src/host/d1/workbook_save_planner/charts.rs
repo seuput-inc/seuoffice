@@ -1,8 +1,8 @@
 use super::package::PackageEditor;
 use super::state::PlannerState;
 use super::xml::{
-    JsonExt, escape, escape_quot, escape_text, find_cap, find_last_end, find_span, insert_at,
-    max_u64_cap, regex, regex_flags, remove_matches, splice,
+    JsonExt, XML_DECL, escape, escape_quot, escape_text, find_cap, find_last_end, find_span,
+    insert_at, max_u64_cap, regex_flags, remove_matches, replace_first, replace_matches, splice,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,12 +10,25 @@ use std::collections::HashSet;
 fn rgb_hex(color: &str) -> String {
     color.strip_prefix('#').unwrap_or(color).to_uppercase()
 }
+fn solid_fill(color: &str) -> String {
+    format!(
+        "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
+        rgb_hex(color)
+    )
+}
+fn strip_tag<'a>(s: &'a str, tag: &str) -> &'a str {
+    &s[tag.len() + 2..s.len() - tag.len() - 3]
+}
+fn legend_xml(pos: &str) -> String {
+    format!("<c:legend><c:legendPos val=\"{pos}\"/><c:overlay val=\"0\"/></c:legend>")
+}
 fn val_el(tag: &str, val: &str) -> String {
     format!("<c:{tag} val=\"{val}\"/>")
 }
 fn val_pat(tag: &str) -> String {
     format!(r#"<c:{tag} val="[^"]*"/>"#)
 }
+const DEF_SCALING: &str = "<c:scaling><c:orientation val=\"minMax\"/></c:scaling>";
 fn replace_or_insert(
     xml: &str,
     pat: &str,
@@ -64,7 +77,7 @@ fn labels_block(prefix: &str, mode: &str) -> String {
 }
 fn secondary_axes_xml(cid: &str, vid: &str) -> String {
     format!(
-        "<c:valAx><c:axId val=\"{vid}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"r\"/><c:crossAx val=\"{cid}\"/><c:crosses val=\"max\"/></c:valAx><c:catAx><c:axId val=\"{cid}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"1\"/><c:axPos val=\"b\"/><c:crossAx val=\"{vid}\"/></c:catAx>"
+        "<c:valAx><c:axId val=\"{vid}\"/>{DEF_SCALING}<c:delete val=\"0\"/><c:axPos val=\"r\"/><c:crossAx val=\"{cid}\"/><c:crosses val=\"max\"/></c:valAx><c:catAx><c:axId val=\"{cid}\"/>{DEF_SCALING}<c:delete val=\"1\"/><c:axPos val=\"b\"/><c:crossAx val=\"{vid}\"/></c:catAx>"
     )
 }
 fn title_xml(text: &str) -> String {
@@ -82,26 +95,17 @@ fn set_title(xml: &str, title: &str) -> Result<String, String> {
     );
     let end = find_span(&xml, r"<c:plotArea[\s>]")?.map_or(xml.len(), |m| m.0);
     if let Some((a, b)) = find_span(&xml[..end], r"<c:title>[\s\S]*?</c:title>")? {
-        let found = &xml[a..b];
-        let runs = regex(r"<a:t>[\s\S]*?</a:t>|<a:t/>")?;
-        let (mut next, mut last, mut count) = (String::new(), 0, 0);
-        for run in runs.try_find_iter(found) {
-            let run = run.map_err(|e| e.to_string())?;
-            next.push_str(&found[last..run.start()]);
-            next.push_str("<a:t>");
-            if count == 0 {
-                next.push_str(&text);
-            }
-            next.push_str("</a:t>");
+        let mut count = 0usize;
+        let next = replace_matches(&xml[a..b], r"<a:t>[\s\S]*?</a:t>|<a:t/>", |_, _| {
             count += 1;
-            last = run.end();
-        }
-        if count == 0 {
-            next = title_xml(&text);
-        } else {
-            next.push_str(&found[last..]);
-        }
-        return Ok(splice(&xml, a, b, &next));
+            Ok(if count == 1 {
+                format!("<a:t>{text}</a:t>")
+            } else {
+                "<a:t></a:t>".into()
+            })
+        })?;
+        let replacement = if count == 0 { title_xml(&text) } else { next };
+        return Ok(splice(&xml, a, b, &replacement));
     }
     let at = xml
         .find("<c:chart>")
@@ -226,17 +230,14 @@ fn set_value_axis(xml: &str, bounds: &Value) -> Result<String, String> {
                 r"<c:scaling>[\s\S]*?</c:scaling>",
                 "Chart value axis has no scaling element.",
                 |block| {
-                    let mut scaling =
-                        block["<c:scaling>".len()..block.len() - "</c:scaling>".len()].to_owned();
+                    let mut scaling = strip_tag(block, "c:scaling").to_owned();
                     for name in ["max", "min"] {
                         let Some(value) = bounds.get(name) else {
                             continue;
                         };
                         let pat = val_pat(name);
                         if value.is_null() {
-                            if let Some((a, b)) = find_span(&scaling, &pat)? {
-                                scaling = splice(&scaling, a, b, "");
-                            }
+                            scaling = replace_first(&scaling, &pat, "")?;
                             continue;
                         }
                         let n = value.as_number().ok_or("Invalid chart axis bound.")?;
@@ -260,10 +261,7 @@ fn set_value_axis(xml: &str, bounds: &Value) -> Result<String, String> {
 }
 
 fn set_legend(xml: &str, legend: &str) -> Result<String, String> {
-    let xml = match find_span(xml, r"<c:legend>[\s\S]*?</c:legend>")? {
-        Some((a, b)) => splice(xml, a, b, ""),
-        None => xml.to_owned(),
-    };
+    let xml = replace_first(xml, r"<c:legend>[\s\S]*?</c:legend>", "")?;
     if legend == "none" {
         return Ok(xml);
     }
@@ -272,11 +270,7 @@ fn set_legend(xml: &str, legend: &str) -> Result<String, String> {
         .find("</c:plotArea>")
         .ok_or("Chart part has no plot area.")?
         + "</c:plotArea>".len();
-    Ok(insert_at(
-        &xml,
-        at,
-        &format!("<c:legend><c:legendPos val=\"{pos}\"/><c:overlay val=\"0\"/></c:legend>"),
-    ))
+    Ok(insert_at(&xml, at, &legend_xml(pos)))
 }
 
 fn set_axis_title(xml: &str, axis: &str, title: Option<&str>) -> Result<String, String> {
@@ -290,11 +284,7 @@ fn set_axis_title(xml: &str, axis: &str, title: Option<&str>) -> Result<String, 
             if axis == "catAx" { "category" } else { "value" }
         )
     })?;
-    let axis_xml = &xml[start..end];
-    let stripped = match find_span(axis_xml, r"<c:title>[\s\S]*?</c:title>")? {
-        Some((a, b)) => splice(axis_xml, a, b, ""),
-        None => axis_xml.to_owned(),
-    };
+    let stripped = replace_first(&xml[start..end], r"<c:title>[\s\S]*?</c:title>", "")?;
     let Some(title) = title else {
         return Ok(splice(xml, start, end, &stripped));
     };
@@ -321,11 +311,11 @@ fn plot_span(xml: &str) -> Result<(usize, usize), String> {
 
 fn set_labels(xml: &str, mode: &str) -> Result<String, String> {
     let (a, b) = plot_span(xml)?;
-    let plot = &xml[a..b];
-    let mut plot = match find_span(plot, r"</c:ser><c:dLbls>[\s\S]*?</c:dLbls>")? {
-        Some((s, e)) => splice(plot, s, e, "</c:ser>"),
-        None => plot.to_owned(),
-    };
+    let mut plot = replace_first(
+        &xml[a..b],
+        r"</c:ser><c:dLbls>[\s\S]*?</c:dLbls>",
+        "</c:ser>",
+    )?;
     if mode != "none" {
         let at = plot
             .rfind("</c:ser>")
@@ -393,10 +383,8 @@ fn series_span(xml: &str, index: usize) -> Result<(usize, usize), String> {
 fn set_series_color(xml: &str, index: usize, color: &str) -> Result<String, String> {
     let (a, b) = series_span(xml, index)?;
     let series = &xml[a..b];
-    let rgb = rgb_hex(color);
-    let fill = format!(
-        "<c:spPr><a:solidFill><a:srgbClr val=\"{rgb}\"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val=\"{rgb}\"/></a:solidFill></a:ln></c:spPr>"
-    );
+    let f = solid_fill(color);
+    let fill = format!("<c:spPr>{f}<a:ln>{f}</a:ln></c:spPr>");
     let end = series.find("<c:dPt>").unwrap_or(series.len());
     let next = if let Some((x, y)) = find_span(&series[..end], r"<c:spPr>[\s\S]*?</c:spPr>")? {
         splice(series, x, y, &fill)
@@ -504,16 +492,13 @@ fn upsert_point(
 }
 
 fn set_point_color(series: &str, index: usize, color: &str) -> Result<String, String> {
-    let fill = format!(
-        "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-        rgb_hex(color)
-    );
+    let fill = solid_fill(color);
     upsert_point(
         series,
         index,
         |point| {
             if let Some((x, y)) = find_span(point, r"<c:spPr>[\s\S]*?</c:spPr>")? {
-                let inner = &point[x + "<c:spPr>".len()..y - "</c:spPr>".len()];
+                let inner = strip_tag(&point[x..y], "c:spPr");
                 let line = find_span(inner, r"<a:ln[\s>]")?.map_or(inner.len(), |m| m.0);
                 let head = &inner[..line];
                 let pat = r"<a:noFill/>|<a:solidFill>[\s\S]*?</a:solidFill>|<a:gradFill[\s\S]*?</a:gradFill>|<a:pattFill[\s\S]*?</a:pattFill>|<a:blipFill[\s\S]*?</a:blipFill>|<a:grpFill/>";
@@ -567,31 +552,37 @@ fn sorted_entries(value: &Value) -> Result<Vec<(usize, &Value)>, String> {
     Ok(entries)
 }
 
-fn set_point_colors(xml: &str, series_index: usize, points: &Value) -> Result<String, String> {
-    let (a, b) = series_span(xml, series_index)?;
-    let mut series = xml[a..b].to_owned();
+fn apply_point_colors(series: &str, points: &Value) -> Result<String, String> {
+    let mut next = series.to_owned();
     for (index, color) in sorted_entries(points)? {
-        series = set_point_color(
-            &series,
+        next = set_point_color(
+            &next,
             index,
             color.as_str().ok_or("Invalid chart point color.")?,
         )?;
     }
-    Ok(splice(xml, a, b, &series))
+    Ok(next)
+}
+
+fn apply_point_explosions(series: &str, points: &Value) -> Result<String, String> {
+    let mut next = series.to_owned();
+    for (index, pct) in sorted_entries(points)? {
+        let n = pct.as_number().ok_or("Invalid chart point explosion.")?;
+        next = set_point_explosion(&next, index, &n.to_string())?;
+    }
+    Ok(next)
+}
+
+fn set_point_colors(xml: &str, series_index: usize, points: &Value) -> Result<String, String> {
+    let (a, b) = series_span(xml, series_index)?;
+    Ok(splice(xml, a, b, &apply_point_colors(&xml[a..b], points)?))
 }
 
 fn set_point_explosions(xml: &str, points: &Value) -> Result<String, String> {
     patch_pie_series(
         xml,
         "Only pie and doughnut charts support per-slice explosion.",
-        |ser| {
-            let mut series = ser.to_owned();
-            for (index, pct) in sorted_entries(points)? {
-                let n = pct.as_number().ok_or("Invalid chart point explosion.")?;
-                series = set_point_explosion(&series, index, &n.to_string())?;
-            }
-            Ok(series)
-        },
+        |ser| apply_point_explosions(ser, points),
     )
 }
 
@@ -610,41 +601,47 @@ fn points(values: &[String]) -> String {
     result
 }
 
-fn numeric_data(reference: Option<&str>, values: &[String]) -> String {
-    let entries = points(values);
+fn series_data(numeric: bool, reference: Option<&str>, values: &[String]) -> String {
+    let (entries, kind) = (points(values), if numeric { "num" } else { "str" });
+    let fmt = if numeric {
+        "<c:formatCode>General</c:formatCode>"
+    } else {
+        ""
+    };
     match reference {
         Some(r) => format!(
-            "<c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>General</c:formatCode>{entries}</c:numCache></c:numRef>",
+            "<c:{kind}Ref><c:f>{}</c:f><c:{kind}Cache>{fmt}{entries}</c:{kind}Cache></c:{kind}Ref>",
             escape_text(r)
         ),
-        None => format!("<c:numLit>{entries}</c:numLit>"),
+        None => format!("<c:{kind}Lit>{entries}</c:{kind}Lit>"),
     }
 }
 
-fn string_values(value: &Value) -> Result<Vec<String>, String> {
+fn map_arr(
+    value: &Value,
+    arr_err: &str,
+    item_err: &str,
+    f: impl Fn(&Value) -> Option<String>,
+) -> Result<Vec<String>, String> {
     value
         .as_array()
-        .ok_or("Invalid chart categories.")?
+        .ok_or(arr_err)?
         .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| "Invalid chart category.".into())
-        })
+        .map(|v| f(v).ok_or_else(|| item_err.into()))
         .collect()
 }
-
-fn number_values(value: &Value) -> Result<Vec<String>, String> {
-    value
-        .as_array()
-        .ok_or("Invalid chart values.")?
-        .iter()
-        .map(|v| {
-            v.as_number()
-                .map(ToString::to_string)
-                .ok_or_else(|| "Invalid chart value.".into())
-        })
-        .collect()
+fn string_values(v: &Value) -> Result<Vec<String>, String> {
+    map_arr(
+        v,
+        "Invalid chart categories.",
+        "Invalid chart category.",
+        |x| x.as_str().map(str::to_owned),
+    )
+}
+fn number_values(v: &Value) -> Result<Vec<String>, String> {
+    map_arr(v, "Invalid chart values.", "Invalid chart value.", |x| {
+        x.as_number().map(ToString::to_string)
+    })
 }
 
 fn build_series(entry: &Value, index: usize, scatter: bool) -> Result<String, String> {
@@ -659,10 +656,7 @@ fn build_series(entry: &Value, index: usize, scatter: bool) -> Result<String, St
     let sp = entry
         .str_f("color")
         .map(|s| {
-            let fill = format!(
-                "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-                rgb_hex(s)
-            );
+            let fill = solid_fill(s);
             if scatter {
                 format!("<c:spPr><a:ln>{fill}</a:ln></c:spPr>")
             } else {
@@ -687,24 +681,23 @@ fn build_series(entry: &Value, index: usize, scatter: bool) -> Result<String, St
         let cat_ref = numeric.then(|| entry.str_f("categoriesRef")).flatten();
         format!(
             "<c:xVal>{}</c:xVal><c:yVal>{}</c:yVal><c:smooth val=\"0\"/>",
-            numeric_data(cat_ref, &x),
-            numeric_data(val_ref, &values)
+            series_data(true, cat_ref, &x),
+            series_data(true, val_ref, &values)
         )
     } else {
         let cat = if categories.is_empty() {
             String::new()
         } else {
             let cats: Vec<_> = categories.iter().map(|v| escape_text(v)).collect();
-            let p = points(&cats);
-            match entry.str_f("categoriesRef") {
-                Some(r) => format!(
-                    "<c:cat><c:strRef><c:f>{}</c:f><c:strCache>{p}</c:strCache></c:strRef></c:cat>",
-                    escape_text(r)
-                ),
-                None => format!("<c:cat><c:strLit>{p}</c:strLit></c:cat>"),
-            }
+            format!(
+                "<c:cat>{}</c:cat>",
+                series_data(false, entry.str_f("categoriesRef"), &cats)
+            )
         };
-        format!("{cat}<c:val>{}</c:val>", numeric_data(val_ref, &values))
+        format!(
+            "{cat}<c:val>{}</c:val>",
+            series_data(true, val_ref, &values)
+        )
     };
     Ok(format!(
         "<c:ser><c:idx val=\"{index}\"/><c:order val=\"{index}\"/><c:tx><c:v>{name}</c:v></c:tx>{sp}{data}</c:ser>"
@@ -752,13 +745,32 @@ fn set_series_data(xml: &str, entry: &Value) -> Result<String, String> {
                 .ok_or_else(|| "Chart series is missing idx/order structure.".into())
         })?;
     }
+    let tag_data = |series: &str,
+                    tag: &str,
+                    ref_key: &str,
+                    numeric: bool,
+                    values: &[String],
+                    use_prev_fmt: bool|
+     -> Result<(Option<(usize, usize)>, String), String> {
+        let span = find_span(series, &format!(r"<c:{tag}/>|<c:{tag}>[\s\S]*?</c:{tag}>"))?;
+        let previous = span.map_or("", |(s, e)| &series[s..e]);
+        let reference = data_ref(entry, ref_key, previous);
+        let fmt = if use_prev_fmt {
+            inner_xml(previous, "formatCode").unwrap_or_else(|| "General".into())
+        } else {
+            "General".into()
+        };
+        Ok((
+            span,
+            data_block(tag, numeric, reference.as_deref(), &fmt, values),
+        ))
+    };
     if let Some(cats) = entry.get("categories") {
         let categories = string_values(cats)?;
         let tag = if scatter { "xVal" } else { "cat" };
         let existing_span =
             find_span(&series, &format!(r"<c:{tag}/>|<c:{tag}>[\s\S]*?</c:{tag}>"))?;
         let previous = existing_span.map_or("", |(s, e)| &series[s..e]);
-        let reference = data_ref(entry, "categoriesRef", previous);
         let numeric = scatter
             || (find_span(previous, r"<c:num(?:Ref|Lit)[\s>]")?.is_some()
                 && !categories.is_empty()
@@ -786,12 +798,8 @@ fn set_series_data(xml: &str, entry: &Value) -> Result<String, String> {
         } else {
             categories.iter().map(|v| escape_text(v)).collect()
         };
-        let fmt = if scatter {
-            "General".into()
-        } else {
-            inner_xml(previous, "formatCode").unwrap_or_else(|| "General".into())
-        };
-        let block = data_block(tag, numeric, reference.as_deref(), &fmt, &values);
+        let (existing_span, block) =
+            tag_data(&series, tag, "categoriesRef", numeric, &values, !scatter)?;
         series = if let Some((s, e)) = existing_span {
             splice(&series, s, e, &block)
         } else if scatter {
@@ -808,17 +816,9 @@ fn set_series_data(xml: &str, entry: &Value) -> Result<String, String> {
     if let Some(values) = entry.get("values") {
         let values = number_values(values)?;
         let tag = if scatter { "yVal" } else { "val" };
-        let (s, e) = find_span(&series, &format!(r"<c:{tag}/>|<c:{tag}>[\s\S]*?</c:{tag}>"))?
-            .ok_or("Chart series has no value element.")?;
-        let previous = &series[s..e];
-        let reference = data_ref(entry, "valuesRef", previous);
-        let fmt = inner_xml(previous, "formatCode").unwrap_or_else(|| "General".into());
-        series = splice(
-            &series,
-            s,
-            e,
-            &data_block(tag, true, reference.as_deref(), &fmt, &values),
-        );
+        let (span, block) = tag_data(&series, tag, "valuesRef", true, &values, true)?;
+        let (s, e) = span.ok_or("Chart series has no value element.")?;
+        series = splice(&series, s, e, &block);
     }
     Ok(splice(xml, a, b, &series))
 }
@@ -866,17 +866,16 @@ fn replace_series(xml: &str, entries: &[Value]) -> Result<String, String> {
     if plots.len() > 1 || entries.iter().any(|v| v.get("plot").is_some()) {
         return replace_combo_series(xml, &plots, entries);
     }
-    if ![
-        "barChart",
-        "lineChart",
-        "areaChart",
-        "pieChart",
-        "doughnutChart",
-        "radarChart",
-        "scatterChart",
-    ]
-    .contains(&plot.family.as_str())
-    {
+    if !matches!(
+        plot.family.as_str(),
+        "barChart"
+            | "lineChart"
+            | "areaChart"
+            | "pieChart"
+            | "doughnutChart"
+            | "radarChart"
+            | "scatterChart"
+    ) {
         return Err(format!(
             "Replacing series on a {} is not supported.",
             plot.family
@@ -948,28 +947,29 @@ fn axes_selection(
     Option<usize>,
     Vec<usize>,
 ) {
+    let find_cat = |v: Option<usize>, pool: &[usize]| {
+        v.and_then(|v| {
+            pool.iter()
+                .copied()
+                .find(|&i| !axes[i].is_value && axes[i].cross == axes[v].id)
+                .or_else(|| pool.iter().copied().find(|&i| !axes[i].is_value))
+        })
+    };
+    let all: Vec<_> = (0..axes.len()).collect();
     let val = axes
         .iter()
         .position(|a| a.is_value && !a.right && a.id.is_some())
         .or_else(|| axes.iter().position(|a| a.is_value));
-    let cat = val.and_then(|v| {
-        axes.iter()
-            .position(|a| !a.is_value && a.cross == axes[v].id)
-            .or_else(|| axes.iter().position(|a| !a.is_value))
-    });
-    let rest: Vec<_> = (0..axes.len())
+    let cat = find_cat(val, &all);
+    let rest: Vec<_> = all
+        .into_iter()
         .filter(|i| Some(*i) != val && Some(*i) != cat)
         .collect();
     let second_val = rest
         .iter()
         .copied()
         .find(|i| axes[*i].is_value && axes[*i].right);
-    let second_cat = second_val.and_then(|v| {
-        rest.iter()
-            .copied()
-            .find(|i| !axes[*i].is_value && axes[*i].cross == axes[v].id)
-            .or_else(|| rest.iter().copied().find(|i| !axes[*i].is_value))
-    });
+    let second_cat = find_cat(second_val, &rest);
     let leftovers = rest
         .into_iter()
         .filter(|i| Some(*i) != second_val && Some(*i) != second_cat)
@@ -1001,19 +1001,22 @@ fn area_remainder(inner: &str, plots: &[Plot], axes: &[Axis]) -> Result<(String,
 fn axis_pair(
     inner: &str,
     axes: &[Axis],
+    ser_err: &str,
+    missing_err: &str,
+    extra_err: &str,
 ) -> Result<(usize, usize, Option<usize>, Option<usize>), String> {
     if find_span(inner, r"<c:serAx[>/]")?.is_some() {
-        return Err("This chart has series axes this edit cannot rebuild.".into());
+        return Err(ser_err.into());
     }
     let (cat, val, second_cat, second_val, leftovers) = axes_selection(axes);
     let (Some(cat), Some(val)) = (cat, val) else {
-        return Err("Combo chart is missing its primary axes.".into());
+        return Err(missing_err.into());
     };
     if axes[cat].id.is_none() || axes[val].id.is_none() {
-        return Err("Combo chart is missing its primary axes.".into());
+        return Err(missing_err.into());
     }
     if !leftovers.is_empty() {
-        return Err("This chart has more axes than this edit can rebuild.".into());
+        return Err(extra_err.into());
     }
     Ok((cat, val, second_cat, second_val))
 }
@@ -1027,9 +1030,15 @@ fn replace_combo_series(xml: &str, plots: &[Plot], entries: &[Value]) -> Result<
     }
     let (a, b) = find_span(xml, r"<c:plotArea>[\s\S]*?</c:plotArea>")?
         .ok_or("Chart part has no plot area.")?;
-    let inner = &xml[a + "<c:plotArea>".len()..b - "</c:plotArea>".len()];
+    let inner = strip_tag(&xml[a..b], "c:plotArea");
     let axes = axis_matches(inner)?;
-    let (cat, val, secondary_cat, secondary_val) = axis_pair(inner, &axes)?;
+    let (cat, val, secondary_cat, secondary_val) = axis_pair(
+        inner,
+        &axes,
+        "This chart has series axes this edit cannot rebuild.",
+        "Combo chart is missing its primary axes.",
+        "This chart has more axes than this edit can rebuild.",
+    )?;
     let (primary_cat, primary_val) = (
         axes[cat].id.as_deref().unwrap(),
         axes[val].id.as_deref().unwrap(),
@@ -1138,14 +1147,10 @@ fn convert_type(xml: &str, target: &str) -> Result<String, String> {
         return Err("Only bar, line, and area combos can be converted.".into());
     }
     if !combo
-        && ![
-            "barChart",
-            "lineChart",
-            "areaChart",
-            "pieChart",
-            "doughnutChart",
-        ]
-        .contains(&first.family.as_str())
+        && !matches!(
+            first.family.as_str(),
+            "barChart" | "lineChart" | "areaChart" | "pieChart" | "doughnutChart"
+        )
     {
         return Err(format!("Converting a {} is not supported.", first.family));
     }
@@ -1160,15 +1165,11 @@ fn convert_type(xml: &str, target: &str) -> Result<String, String> {
     let from_pie = !combo && matches!(first.family.as_str(), "pieChart" | "doughnutChart");
     let to_pie = matches!(target_family, "pieChart" | "doughnutChart");
     if !combo && first.family == "barChart" && target_family == "barChart" {
-        return Ok(match find_span(xml, &val_pat("barDir"))? {
-            Some((a, b)) => splice(
-                xml,
-                a,
-                b,
-                &val_el("barDir", if target == "column" { "col" } else { "bar" }),
-            ),
-            None => xml.into(),
-        });
+        return replace_first(
+            xml,
+            &val_pat("barDir"),
+            &val_el("barDir", if target == "column" { "col" } else { "bar" }),
+        );
     }
     if !combo && first.family == target_family {
         return Ok(xml.into());
@@ -1176,16 +1177,10 @@ fn convert_type(xml: &str, target: &str) -> Result<String, String> {
     let inner = plots.iter().map(|p| p.inner.as_str()).collect::<String>();
     let (mut series, mut count) = (String::new(), 0);
     for m in regex_flags(r"<c:ser>[\s\S]*?</c:ser>", "g")?.try_find_iter(&inner) {
-        let mut s = m.map_err(|e| e.to_string())?.as_str().to_owned();
-        for p in [
-            r#"<c:invertIfNegative val="[^"]*"/>"#,
-            r"<c:marker>[\s\S]*?</c:marker>",
-            r#"<c:smooth val="[^"]*"/>"#,
-            r#"<c:shape val="[^"]*"/>"#,
-            r#"<c:explosion val="[^"]*"/>"#,
-        ] {
-            s = remove_matches(&s, p)?;
-        }
+        let mut s = remove_matches(
+            m.map_err(|e| e.to_string())?.as_str(),
+            r#"<c:(?:invertIfNegative|smooth|shape|explosion) val="[^"]*"/>|<c:marker>[\s\S]*?</c:marker>"#,
+        )?;
         if to_pie {
             s = remove_matches(&s, r"<c:trendline>[\s\S]*?</c:trendline>")?;
         }
@@ -1263,28 +1258,23 @@ fn convert_type(xml: &str, target: &str) -> Result<String, String> {
     if combo {
         let (a, b) = find_span(xml, r"<c:plotArea>[\s\S]*?</c:plotArea>")?
             .ok_or("Chart part has no plot area.")?;
-        let inner = &xml[a + "<c:plotArea>".len()..b - "</c:plotArea>".len()];
-        if find_span(inner, r"<c:serAx[>/]")?.is_some() {
-            return Err("This combo has series axes this conversion cannot keep.".into());
-        }
+        let inner = strip_tag(&xml[a..b], "c:plotArea");
         let axes = axis_matches(inner)?;
-        let (cat, val, _, _, leftover) = axes_selection(&axes);
-        let (Some(cat), Some(val)) = (cat, val) else {
-            return Err("This combo has axes this conversion cannot keep.".into());
-        };
-        if !leftover.is_empty() || axes[cat].id.is_none() || axes[val].id.is_none() {
-            return Err("This combo has axes this conversion cannot keep.".into());
-        }
+        let err = "This combo has axes this conversion cannot keep.";
+        let (cat, val, _, _) = axis_pair(
+            inner,
+            &axes,
+            "This combo has series axes this conversion cannot keep.",
+            err,
+            err,
+        )?;
         let (cid, vid) = (
             axes[cat].id.as_deref().unwrap(),
             axes[val].id.as_deref().unwrap(),
         );
         parts.push_str(&format!("<c:axId val=\"{cid}\"/><c:axId val=\"{vid}\"/>"));
-        let retag = |s: &str, partner: &str| -> Result<String, String> {
-            Ok(match find_span(s, r#"<c:crossAx val="[0-9]+"/>"#)? {
-                Some((x, y)) => splice(s, x, y, &val_el("crossAx", partner)),
-                None => s.into(),
-            })
+        let retag = |s: &str, p: &str| {
+            replace_first(s, r#"<c:crossAx val="[0-9]+"/>"#, &val_el("crossAx", p))
         };
         let kept = format!(
             "{}{}",
@@ -1309,7 +1299,7 @@ fn convert_type(xml: &str, target: &str) -> Result<String, String> {
         ("b", "l")
     };
     let axes = format!(
-        "<c:catAx><c:axId val=\"{cid}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{cat}\"/><c:crossAx val=\"{vid}\"/></c:catAx><c:valAx><c:axId val=\"{vid}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{val}\"/><c:majorGridlines/><c:crossAx val=\"{cid}\"/></c:valAx>"
+        "<c:catAx><c:axId val=\"{cid}\"/>{DEF_SCALING}<c:delete val=\"0\"/><c:axPos val=\"{cat}\"/><c:crossAx val=\"{vid}\"/></c:catAx><c:valAx><c:axId val=\"{vid}\"/>{DEF_SCALING}<c:delete val=\"0\"/><c:axPos val=\"{val}\"/><c:majorGridlines/><c:crossAx val=\"{cid}\"/></c:valAx>"
     );
     Ok(splice(
         xml,
@@ -1321,15 +1311,23 @@ fn convert_type(xml: &str, target: &str) -> Result<String, String> {
 
 fn apply_edit(xml: &str, edit: &Value) -> Result<String, String> {
     let mut next = xml.to_owned();
+    macro_rules! step {
+        ($key:literal, str $err:literal => $f:expr) => {
+            if let Some(v) = edit.get($key) {
+                next = $f(&next, v.as_str().ok_or($err)?)?;
+            }
+        };
+        ($key:literal, num $err:literal => $f:expr) => {
+            if let Some(v) = edit.get($key) {
+                next = $f(&next, &v.as_number().ok_or($err)?.to_string())?;
+            }
+        };
+    }
     if let Some(v) = edit.get("seriesSet") {
         next = replace_series(&next, v.as_array().ok_or("Invalid chart series set.")?)?;
     }
-    if let Some(v) = edit.get("chartType") {
-        next = convert_type(&next, v.as_str().ok_or("Invalid chart type.")?)?;
-    }
-    if let Some(v) = edit.get("title") {
-        next = set_title(&next, v.as_str().ok_or("Invalid chart title.")?)?;
-    }
+    step!("chartType", str "Invalid chart type." => convert_type);
+    step!("title", str "Invalid chart title." => set_title);
     if let Some(v) = edit.get("seriesColors") {
         for (i, c) in sorted_entries(v)? {
             next = set_series_color(&next, i, c.as_str().ok_or("Invalid chart series color.")?)?;
@@ -1340,12 +1338,8 @@ fn apply_edit(xml: &str, edit: &Value) -> Result<String, String> {
             next = set_point_colors(&next, i, pts)?;
         }
     }
-    if let Some(v) = edit.get("legend") {
-        next = set_legend(&next, v.as_str().ok_or("Invalid chart legend.")?)?;
-    }
-    if let Some(v) = edit.get("dataLabels") {
-        next = set_labels(&next, v.as_str().ok_or("Invalid chart labels.")?)?;
-    }
+    step!("legend", str "Invalid chart legend." => set_legend);
+    step!("dataLabels", str "Invalid chart labels." => set_labels);
     if edit.str_f("dataLabels") != Some("none")
         && (edit.get("dataLabelPosition").is_some() || edit.get("dataLabelFormat").is_some())
     {
@@ -1362,32 +1356,16 @@ fn apply_edit(xml: &str, edit: &Value) -> Result<String, String> {
             }
         }
     }
-    if let Some(v) = edit.get("grouping") {
-        next = set_grouping(&next, v.as_str().ok_or("Invalid chart grouping.")?)?;
-    }
+    step!("grouping", str "Invalid chart grouping." => set_grouping);
     if let Some(v) = edit.get("gridlines") {
         next = set_gridlines(&next, v.as_bool().ok_or("Invalid chart gridlines.")?)?;
     }
     if let Some(v) = edit.get("valueAxis") {
         next = set_value_axis(&next, v)?;
     }
-    for (key, err, apply_fn) in [
-        (
-            "gapWidthPct",
-            "Invalid chart gap width.",
-            set_gap_width as fn(&str, &str) -> Result<String, String>,
-        ),
-        ("holeSizePct", "Invalid chart hole size.", set_hole_size),
-        (
-            "explosionPct",
-            "Invalid chart explosion.",
-            set_series_explosion,
-        ),
-    ] {
-        if let Some(v) = edit.get(key) {
-            next = apply_fn(&next, &v.as_number().ok_or(err)?.to_string())?;
-        }
-    }
+    step!("gapWidthPct", num "Invalid chart gap width." => set_gap_width);
+    step!("holeSizePct", num "Invalid chart hole size." => set_hole_size);
+    step!("explosionPct", num "Invalid chart explosion." => set_series_explosion);
     if let Some(v) = edit.get("pointExplosions") {
         next = set_point_explosions(&next, v)?;
     }
@@ -1480,11 +1458,14 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
     } else {
         ""
     };
-    let cat_axis = format!(
-        "<c:catAx><c:axId val=\"100000001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/>{cat_title}<c:crossAx val=\"100000002\"/></c:catAx>"
-    );
-    let val_axis = format!(
-        "<c:valAx><c:axId val=\"100000002\"/>{scaling}<c:delete val=\"0\"/><c:axPos val=\"l\"/>{grid}{val_title}<c:crossAx val=\"100000001\"/></c:valAx>"
+    let group_str = |def| group.unwrap_or(def);
+    let (cat_axis, val_axis) = (
+        format!(
+            "<c:catAx><c:axId val=\"100000001\"/>{DEF_SCALING}<c:delete val=\"0\"/><c:axPos val=\"b\"/>{cat_title}<c:crossAx val=\"100000002\"/></c:catAx>"
+        ),
+        format!(
+            "<c:valAx><c:axId val=\"100000002\"/>{scaling}<c:delete val=\"0\"/><c:axPos val=\"l\"/>{grid}{val_title}<c:crossAx val=\"100000001\"/></c:valAx>"
+        ),
     );
     let tagged = entries.iter().any(|e| e.get("plot").is_some());
     let placement = |e: &Value, i: usize| {
@@ -1529,12 +1510,14 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
                 }
             }
         }
-        plots.push_str(&cat_axis);
-        plots.push_str(&val_axis);
-        if secondary_used {
-            plots.push_str(&secondary_axes_xml("100000003", "100000004"));
-        }
-        plots
+        format!(
+            "{plots}{cat_axis}{val_axis}{}",
+            if secondary_used {
+                secondary_axes_xml("100000003", "100000004")
+            } else {
+                String::new()
+            }
+        )
     } else {
         let series = entries
             .iter()
@@ -1551,7 +1534,7 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
                     .map_or_else(|| "50".into(), ToString::to_string)
             ),
             "scatter" => format!(
-                "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/>{series}{labels}{ids}</c:scatterChart><c:valAx><c:axId val=\"100000001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/>{cat_title}<c:crossAx val=\"100000002\"/></c:valAx>{val_axis}"
+                "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/>{series}{labels}{ids}</c:scatterChart><c:valAx><c:axId val=\"100000001\"/>{DEF_SCALING}<c:delete val=\"0\"/><c:axPos val=\"b\"/>{cat_title}<c:crossAx val=\"100000002\"/></c:valAx>{val_axis}"
             ),
             _ => {
                 let (family, header) = match kind {
@@ -1563,7 +1546,7 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
                         },
                         format!(
                             "<c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>",
-                            group.unwrap_or("standard")
+                            group_str("standard")
                         ),
                     ),
                     "radar" => (
@@ -1575,7 +1558,7 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
                         format!(
                             "<c:barDir val=\"{}\"/><c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>",
                             if kind == "bar" { "bar" } else { "col" },
-                            group.unwrap_or("clustered")
+                            group_str("clustered")
                         ),
                     ),
                 };
@@ -1587,13 +1570,8 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
     };
     let legend = match chart.str_f("legend") {
         Some("none") => String::new(),
-        Some(v) => format!(
-            "<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>",
-            legend_pos(v).unwrap_or(v)
-        ),
-        None if entries.len() > 1 || pie => {
-            "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>".into()
-        }
+        Some(v) => legend_xml(legend_pos(v).unwrap_or(v)),
+        None if entries.len() > 1 || pie => legend_xml("b"),
         None => String::new(),
     };
     let pivot = chart.str_f("pivotSourceName");
@@ -1612,7 +1590,7 @@ pub(super) fn build_new_chart(chart: &Value) -> Result<String, String> {
     };
     let title = title_xml(&escape_text(chart.str_f("title").unwrap_or("")));
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">{source}<c:chart>{pivot_fmts}{title}<c:autoTitleDeleted val=\"0\"/><c:plotArea><c:layout/>{plot}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>"
+        "{XML_DECL}<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">{source}<c:chart>{pivot_fmts}{title}<c:autoTitleDeleted val=\"0\"/><c:plotArea><c:layout/>{plot}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>"
     ))
 }
 
@@ -1634,7 +1612,7 @@ fn build_added_series(entry: &Value, index: usize, kind: &str) -> Result<String,
             r"<c:spPr><a:solidFill>[\s\S]*?</a:solidFill></c:spPr>",
         )?
     {
-        let inner = &result[a + "<c:spPr>".len()..b - "</c:spPr>".len()];
+        let inner = strip_tag(&result[a..b], "c:spPr");
         result = splice(
             &result,
             a,
@@ -1673,19 +1651,10 @@ fn build_added_series(entry: &Value, index: usize, kind: &str) -> Result<String,
             result = set_point_color(&result, i, &color)?;
         }
     } else if let Some(colors) = entry.get("pointColors") {
-        for (i, color) in sorted_entries(colors)? {
-            result = set_point_color(
-                &result,
-                i,
-                color.as_str().ok_or("Invalid chart point color.")?,
-            )?;
-        }
+        result = apply_point_colors(&result, colors)?;
     }
     if let Some(explosions) = entry.get("pointExplosions") {
-        for (i, value) in sorted_entries(explosions)? {
-            let n = value.as_number().ok_or("Invalid chart point explosion.")?;
-            result = set_point_explosion(&result, i, &n.to_string())?;
-        }
+        result = apply_point_explosions(&result, explosions)?;
     }
     Ok(result)
 }
