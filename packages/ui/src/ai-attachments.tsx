@@ -13,6 +13,7 @@ import filePptIcon from './assets/file-ppt.png'
 import fileVideoIcon from './assets/file-video.png'
 import fileVoiceIcon from './assets/file-voice.png'
 import fileWordIcon from './assets/file-word.png'
+import { IconClose } from './icons'
 
 /** Structural stand-in for the per-app AttachmentMeta: only what the echo reads. */
 export interface AiAttachmentLike {
@@ -103,6 +104,64 @@ export function formatAttachmentSize(bytes: number): string {
   return bytes >= 1024 * 1024
     ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
     : `${(bytes / 1024).toFixed(2)} KB`
+}
+
+/** Editable composer attachment strip with per-item remove button. */
+export function ComposerAttachments({
+  atts,
+  previews,
+  removeLabel,
+  onRemove,
+}: {
+  atts: readonly AiAttachmentLike[]
+  previews: Record<string, string>
+  removeLabel: string
+  onRemove: (path: string) => void
+}) {
+  if (atts.length === 0) return null
+  return (
+    <div className="ai-attachments">
+      {atts.map((a) =>
+        ATTACHMENT_IMAGE_EXTS.has(a.ext) ? (
+          <span key={a.path} className="ai-attachment-thumb" title={a.name}>
+            {previews[a.path] ? (
+              <img src={previews[a.path]} alt={a.name} />
+            ) : (
+              <span className="ai-attachment-thumb-pending" aria-hidden>
+                <img src={fileImageIcon} alt="" />
+              </span>
+            )}
+            <button
+              type="button"
+              className="ai-attachment-thumb-remove"
+              aria-label={removeLabel}
+              onClick={() => onRemove(a.path)}
+            >
+              <IconClose size={10} />
+            </button>
+          </span>
+        ) : (
+          <span key={a.path} className="ai-attachment-card" title={a.name}>
+            <span className="ai-attachment-card-icon">
+              <AttachmentCardIcon ext={a.ext} />
+            </span>
+            <span className="ai-attachment-card-meta">
+              <span className="ai-attachment-card-name">{truncateCardName(a.name)}</span>
+              <span className="ai-attachment-card-size">{formatAttachmentSize(a.sizeBytes)}</span>
+            </span>
+            <button
+              type="button"
+              className="ai-attachment-thumb-remove"
+              aria-label={removeLabel}
+              onClick={() => onRemove(a.path)}
+            >
+              <IconClose size={10} />
+            </button>
+          </span>
+        ),
+      )}
+    </div>
+  )
 }
 
 /** Read-only echo of the attachments a user message consumed from the composer
