@@ -215,157 +215,34 @@ fn num(args: &Value, key: &str) -> Result<f64, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "headingsAsParagraphs" => {
-            let entries: Vec<(String, f64)> = arg(args, "commonLevels")?.unwrap_or_default();
-            let mut levels: JsMap<f64> = JsMap::new();
-            for (key, level) in entries {
-                levels.set(key, level);
-            }
-            value(headings_as_paragraphs(text, &levels).map_err(|e| e.to_string())?)
-        }
-        "unresolvedThemeReferences" => {
-            let parsed = parsed_of(args)?;
-            let styles_xml: String = required(args, "stylesXml")?;
-            let parts: Vec<String> = arg(args, "parts")?.unwrap_or_default();
-            value(unresolved_theme_references(
-                &parsed,
-                &ThemeSources {
-                    document_xml: text,
-                    styles_xml: &styles_xml,
-                    parts: parts.iter().map(String::as_str).collect(),
-                },
-            ))
-        }
-        "withRowFloors" => {
-            let model: TableModel = required(args, "model")?;
-            let parsed = parsed_of(args)?;
-            let floored = with_row_floors(&model, &parsed);
-            let answer = serde_json::to_value(floored).map_err(|error| error.to_string())?;
-            Ok(Some(in_order_of(&args["model"], answer)))
-        }
-        "paragraphProps" => {
-            let format: ParaFormat = required(args, "format")?;
-            value(paragraph_props(&format))
-        }
-        "textProps" => {
-            let format = text_format_of(args)?;
-            let mut fonts = FontSet::new();
-            let attrs = text_props(&format, &mut fonts);
-            value(json!({
-                "attrs": attrs,
-                "families": fonts.families.keys().collect::<Vec<_>>(),
-            }))
-        }
-        "documentDefaults" => {
-            let defaults: Option<DocDefaults> = arg(args, "defaults")?;
-            value(document_defaults(defaults.as_ref()))
-        }
-        "defaultStyleXml" => {
-            let defaults: Option<DocDefaults> = arg(args, "defaults")?;
-            let mut fonts = FontSet::new();
-            let xml =
-                default_style_xml(defaults.as_ref(), &mut fonts).map_err(|e| e.to_string())?;
-            value(json!({ "xml": xml, "decls": fonts.decls() }))
-        }
-        "outlineStyleXml" => value(outline_style_xml()),
-        "paragraphStylesXml" => {
-            let parsed = parsed_of(args)?;
-            let mut fonts = FontSet::new();
-            let styles = paragraph_styles_xml(&parsed, &mut fonts).map_err(|e| e.to_string())?;
-            let names: Vec<(&str, &String)> = styles.names.iter().collect();
-            value(json!({
-                "xml": styles.xml,
-                "names": names,
-                "base": styles.base,
-                "decls": fonts.decls(),
-            }))
-        }
-        "pageLayoutXml" => {
-            let spec: MasterSpecArg = required(args, "spec")?;
-            value(page_layout_xml(&spec.spec()?))
-        }
-        "columnsXml" => {
-            let columns: ColumnsArg = required(args, "columns")?;
-            value(columns_xml(&PageColumns {
-                count: columns.count,
-                gap: columns.gap,
-            }))
-        }
-        "masterPageXml" => {
-            let spec: MasterSpecArg = required(args, "spec")?;
-            value(master_page_xml(&spec.spec()?))
-        }
-        "classifyObject" => value(classify_object(text).map(ObjectClass::as_str)),
-        "objectSize" => value(object_size(text).map(|s| json!({ "cx": s.cx, "cy": s.cy }))),
-        "fallbackPictureRId" => value(fallback_picture_r_id(text)),
-        "drawingXml" => value(drawing_xml(num(args, "cx")?, num(args, "cy")?, text)),
-        "dataUrlOf" => {
-            let bytes: Bytes = required(args, "bytes")?;
-            value(data_url_of(&bytes.0))
-        }
-        "pictureRun" => {
-            let bytes: Bytes = required(args, "bytes")?;
-            value(picture_run(
-                &bytes.0,
-                num(args, "cx")?,
-                num(args, "cy")?,
-                text,
-            ))
-        }
-        "labelRun" => {
-            let kind: String = required(args, "kind")?;
-            value(label_run(
-                kind_of(&kind)?,
-                num(args, "cx")?,
-                num(args, "cy")?,
-            ))
-        }
-        "defaultSize" => {
-            let kind: String = required(args, "kind")?;
-            let size = default_size(kind_of(&kind)?, text);
-            value(json!({ "cx": size.cx, "cy": size.cy }))
-        }
-        "solidPng" => value(Bytes(solid_png(
-            num(args, "r")?,
-            num(args, "g")?,
-            num(args, "b")?,
-        ))),
-        "readMetaPeople" => {
-            let missing = arg::<bool>(args, "missing")?.unwrap_or(false);
-            value(read_meta_people_in((!missing).then_some(text)))
-        }
-        "coreXmlFor" => {
-            let missing = arg::<bool>(args, "missing")?.unwrap_or(false);
-            let people: BridgeCoreProps = required(args, "people")?;
-            value(core_xml_for_in((!missing).then_some(text), &people))
-        }
-        "personalInfoRemoved" => {
-            let missing = arg::<bool>(args, "missing")?.unwrap_or(false);
-            let bridge: Option<BridgeCoreProps> = arg(args, "bridge")?;
-            let flag = arg::<bool>(args, "editedFlag")?.unwrap_or(false);
-            value(personal_info_removed(
-                bridge.as_ref(),
-                (!missing).then_some(text),
-                flag,
-            ))
-        }
-        "scrubMetaXml" => value(scrub_meta_xml(text)),
-        "odtToDocxReport" => {
-            let map: BridgeMap = required(args, "map")?;
-            let content_xml: String = match arg::<String>(args, "contentXml")? {
-                Some(xml) => xml,
-                None => args
-                    .get("doc")
-                    .and_then(|doc| doc.get("contentXml"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(text)
-                    .to_owned(),
-            };
-            value(odt_to_docx_report_over(&content_xml, &map))
-        }
-        "constant" => constant(&required::<String>(args, "name")?),
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "headingsAsParagraphs" => raw { let entries: Vec<(String, f64)> = arg(args, "commonLevels")?.unwrap_or_default(); let mut levels: JsMap<f64> = JsMap::new(); for (key, level) in entries { levels.set(key, level); } value(headings_as_paragraphs(text, &levels).map_err(|e| e.to_string())?) };
+        "unresolvedThemeReferences" => raw { let parsed = parsed_of(args)?; let styles_xml: String = required(args, "stylesXml")?; let parts: Vec<String> = arg(args, "parts")?.unwrap_or_default(); value(unresolved_theme_references( &parsed, &ThemeSources { document_xml: text, styles_xml: &styles_xml, parts: parts.iter().map(String::as_str).collect(), }, )) };
+        "withRowFloors" => raw { let model: TableModel = required(args, "model")?; let parsed = parsed_of(args)?; let floored = with_row_floors(&model, &parsed); let answer = serde_json::to_value(floored).map_err(|error| error.to_string())?; Ok(Some(in_order_of(&args["model"], answer))) };
+        "paragraphProps" => raw { let format: ParaFormat = required(args, "format")?; value(paragraph_props(&format)) };
+        "textProps" => raw { let format = text_format_of(args)?; let mut fonts = FontSet::new(); let attrs = text_props(&format, &mut fonts); value(json!({ "attrs": attrs, "families": fonts.families.keys().collect::<Vec<_>>(), })) };
+        "documentDefaults" => raw { let defaults: Option<DocDefaults> = arg(args, "defaults")?; value(document_defaults(defaults.as_ref())) };
+        "defaultStyleXml" => raw { let defaults: Option<DocDefaults> = arg(args, "defaults")?; let mut fonts = FontSet::new(); let xml = default_style_xml(defaults.as_ref(), &mut fonts).map_err(|e| e.to_string())?; value(json!({ "xml": xml, "decls": fonts.decls() })) };
+        "outlineStyleXml" => val(outline_style_xml());
+        "paragraphStylesXml" => raw { let parsed = parsed_of(args)?; let mut fonts = FontSet::new(); let styles = paragraph_styles_xml(&parsed, &mut fonts).map_err(|e| e.to_string())?; let names: Vec<(&str, &String)> = styles.names.iter().collect(); value(json!({ "xml": styles.xml, "names": names, "base": styles.base, "decls": fonts.decls(), })) };
+        "pageLayoutXml" => raw { let spec: MasterSpecArg = required(args, "spec")?; value(page_layout_xml(&spec.spec()?)) };
+        "columnsXml" => raw { let columns: ColumnsArg = required(args, "columns")?; value(columns_xml(&PageColumns { count: columns.count, gap: columns.gap, })) };
+        "masterPageXml" => raw { let spec: MasterSpecArg = required(args, "spec")?; value(master_page_xml(&spec.spec()?)) };
+        "classifyObject" => val(classify_object(text).map(ObjectClass::as_str));
+        "objectSize" => val(object_size(text).map(|s| json!({ "cx": s.cx, "cy": s.cy })));
+        "fallbackPictureRId" => val(fallback_picture_r_id(text));
+        "drawingXml" => val(drawing_xml(num(args, "cx")?, num(args, "cy")?, text));
+        "dataUrlOf" => raw { let bytes: Bytes = required(args, "bytes")?; value(data_url_of(&bytes.0)) };
+        "pictureRun" => raw { let bytes: Bytes = required(args, "bytes")?; value(picture_run( &bytes.0, num(args, "cx")?, num(args, "cy")?, text, )) };
+        "labelRun" => raw { let kind: String = required(args, "kind")?; value(label_run( kind_of(&kind)?, num(args, "cx")?, num(args, "cy")?, )) };
+        "defaultSize" => raw { let kind: String = required(args, "kind")?; let size = default_size(kind_of(&kind)?, text); value(json!({ "cx": size.cx, "cy": size.cy })) };
+        "solidPng" => val(Bytes(solid_png( num(args, "r")?, num(args, "g")?, num(args, "b")?, )));
+        "readMetaPeople" => raw { let missing = arg::<bool>(args, "missing")?.unwrap_or(false); value(read_meta_people_in((!missing).then_some(text))) };
+        "coreXmlFor" => raw { let missing = arg::<bool>(args, "missing")?.unwrap_or(false); let people: BridgeCoreProps = required(args, "people")?; value(core_xml_for_in((!missing).then_some(text), &people)) };
+        "personalInfoRemoved" => raw { let missing = arg::<bool>(args, "missing")?.unwrap_or(false); let bridge: Option<BridgeCoreProps> = arg(args, "bridge")?; let flag = arg::<bool>(args, "editedFlag")?.unwrap_or(false); value(personal_info_removed( bridge.as_ref(), (!missing).then_some(text), flag, )) };
+        "scrubMetaXml" => val(scrub_meta_xml(text));
+        "odtToDocxReport" => raw { let map: BridgeMap = required(args, "map")?; let content_xml: String = match arg::<String>(args, "contentXml")? { Some(xml) => xml, None => args .get("doc") .and_then(|doc| doc.get("contentXml")) .and_then(Value::as_str) .unwrap_or(text) .to_owned(), }; value(odt_to_docx_report_over(&content_xml, &map)) };
+        "constant" => call(constant(&required::<String>(args, "name")?));
     }
 }
 

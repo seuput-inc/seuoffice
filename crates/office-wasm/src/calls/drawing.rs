@@ -61,59 +61,18 @@ fn constant(name: &str) -> Returned {
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
     let theme = || arg::<ThemeColors>(args, "theme");
-    match function {
-        "constants" => constant(&required::<String>(args, "name")?),
-        "colorNodeHex" => {
-            let theme = theme()?;
-            with_node(text, args, |node| {
-                optional(fill::color_node_hex(node, theme.as_ref()))
-            })
-        }
-        "solidFillAlpha" => with_node(text, args, |node| {
-            optional(fill::solid_fill_alpha(node).map(JsNum))
-        }),
-        "topLevelDrawings" => value(anchor::top_level_drawings(text)),
-        "drawingAnchorMeta" => value(anchor::drawing_anchor_meta(text)),
-        "resolveAnchorPagePos" => {
-            let meta: DrawingAnchorMeta = required(args, "meta")?;
-            let sect = section(text, args)?;
-            value(anchor::resolve_anchor_page_pos(&meta, sect.as_ref()))
-        }
-        "resolveAnchorPageYEmu" => {
-            let meta: DrawingAnchorMeta = required(args, "meta")?;
-            let sect = section(text, args)?;
-            optional(anchor::resolve_anchor_page_y_emu(&meta, sect.as_ref()).map(JsNum))
-        }
-        "gradFillApproxHex" => {
-            let theme = theme()?;
-            with_element(text, args, |sp_pr| {
-                optional(fill::grad_fill_approx_hex(sp_pr, theme.as_ref()))
-            })
-        }
-        "w14TextFillHex" => {
-            let theme = theme()?;
-            with_element(text, args, |r_pr| {
-                optional(fill::w14_text_fill_hex(r_pr, theme.as_ref()))
-            })
-        }
-        "w14GlowOf" => {
-            let theme = theme()?;
-            with_element(text, args, |r_pr| {
-                optional(fill::w14_glow_of(r_pr, theme.as_ref()))
-            })
-        }
-        "composeGroupCtm" => {
-            let outer: GroupCtm = required(args, "outer")?;
-            with_element(text, args, |group| {
-                value(anchor::compose_group_ctm(group, &outer))
-            })
-        }
-        "lineBoxOf" => {
-            let theme = theme()?;
-            with_element(text, args, |shape| {
-                value(line_box::line_box_of(shape, theme.as_ref()))
-            })
-        }
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "constants" => call(constant(&required::<String>(args, "name")?));
+        "colorNodeHex" => raw { let theme = theme()?; with_node(text, args, |node| { optional(fill::color_node_hex(node, theme.as_ref())) }) };
+        "solidFillAlpha" => call(with_node(text, args, |node| { optional(fill::solid_fill_alpha(node).map(JsNum)) }));
+        "topLevelDrawings" => val(anchor::top_level_drawings(text));
+        "drawingAnchorMeta" => val(anchor::drawing_anchor_meta(text));
+        "resolveAnchorPagePos" => raw { let meta: DrawingAnchorMeta = required(args, "meta")?; let sect = section(text, args)?; value(anchor::resolve_anchor_page_pos(&meta, sect.as_ref())) };
+        "resolveAnchorPageYEmu" => raw { let meta: DrawingAnchorMeta = required(args, "meta")?; let sect = section(text, args)?; optional(anchor::resolve_anchor_page_y_emu(&meta, sect.as_ref()).map(JsNum)) };
+        "gradFillApproxHex" => raw { let theme = theme()?; with_element(text, args, |sp_pr| { optional(fill::grad_fill_approx_hex(sp_pr, theme.as_ref())) }) };
+        "w14TextFillHex" => raw { let theme = theme()?; with_element(text, args, |r_pr| { optional(fill::w14_text_fill_hex(r_pr, theme.as_ref())) }) };
+        "w14GlowOf" => raw { let theme = theme()?; with_element(text, args, |r_pr| { optional(fill::w14_glow_of(r_pr, theme.as_ref())) }) };
+        "composeGroupCtm" => raw { let outer: GroupCtm = required(args, "outer")?; with_element(text, args, |group| { value(anchor::compose_group_ctm(group, &outer)) }) };
+        "lineBoxOf" => raw { let theme = theme()?; with_element(text, args, |shape| { value(line_box::line_box_of(shape, theme.as_ref())) }) };
     }
 }

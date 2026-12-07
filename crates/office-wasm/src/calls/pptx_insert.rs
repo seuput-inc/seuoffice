@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::pptx_deck::{deck_op, element_id};
-use super::{Returned, arg, required, value};
+use super::{Returned, arg, required};
 
 const UUID: &str = "3f2b8c1e-5a4d-4e6f-9b7a-0c1d2e3f4a5b";
 const NOW: f64 = 1_700_000_000_000.0;
@@ -68,123 +68,24 @@ fn no_field_guid(node: &mut Value) {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "insert.isLineKind" => value(is_line_kind(text)),
-        "insert.nextCNvPrId" => deck_op(text, args, |opened| {
-            to_value(JsNum(next_c_nv_pr_id(slide_of(opened, 0)?)))
-        }),
-        "insert.buildSpXml" => deck_op(text, args, |opened| {
-            let opts: NewElementOptions = required(args, "opts")?;
-            to_value(build_sp_xml(slide_of(opened, 0)?, &opts, &uuid(args)?))
-        }),
-        "insert.addElement" => deck_op(text, args, |opened| {
-            let opts: NewElementOptions = required(args, "opts")?;
-            let (uuid, now) = (uuid(args)?, now(args)?);
-            let slide = opened
-                .deck
-                .slides
-                .get_mut(0)
-                .ok_or_else(|| "the slide does not exist".to_owned())?;
-            to_value(add_element(slide, &opts, &uuid, now)?)
-        }),
-        "insert.buildTableXml" => deck_op(text, args, |opened| {
-            let opts: NewTableOptions = required(args, "opts")?;
-            to_value(build_table_xml(slide_of(opened, 0)?, &opts, &uuid(args)?))
-        }),
-        "insert.buildTableGridXml" => deck_op(text, args, |opened| {
-            let opts: NewTableGridOptions = required(args, "opts")?;
-            to_value(build_table_grid_xml(
-                slide_of(opened, 0)?,
-                &opts,
-                &uuid(args)?,
-            ))
-        }),
-        "insert.addImageMediaAndRel" => deck_op(text, args, |opened| {
-            let bytes: Bytes = Bytes(required(args, "bytes")?);
-            let ext: String = required(args, "ext")?;
-            to_value(add_image_media_and_rel(opened, 0, &bytes.0, &ext)?)
-        }),
-        "insert.addPicture" => deck_op(text, args, |opened| {
-            let opts = picture_opts(args, "opts")?;
-            to_value(add_picture(opened, 0, &opts, &uuid(args)?, now(args)?)?)
-        }),
-        "insert.deleteElement" => deck_op(text, args, |opened| {
-            let element: usize = required(args, "element")?;
-            let id = element_id(opened, 0, element);
-            to_value(delete_element(opened, 0, &id)?)
-        }),
-        "insert.calcBoundingBox" => deck_op(text, args, |opened| {
-            let slide = slide_of(opened, 0)?;
-            let rect: EmuRect = calc_bounding_box(slide.elements.as_deref().unwrap_or(&[]));
-            to_value(rect)
-        }),
-        "insert.buildGrpSpXml" => deck_op(text, args, |opened| {
-            let bbox: EmuRect = required(args, "bbox")?;
-            let children: String = required(args, "childrenXml")?;
-            to_value(build_grp_sp_xml(
-                slide_of(opened, 0)?,
-                &bbox,
-                &children,
-                &uuid(args)?,
-            ))
-        }),
-        "background-promote.promoteSlideBackground" => deck_op(text, args, |opened| {
-            let size = opened.deck.size;
-            let slide = opened
-                .deck
-                .slides
-                .get_mut(0)
-                .ok_or_else(|| "the slide does not exist".to_owned())?;
-            to_value(promote_slide_background(slide, &size))
-        }),
-        "background-promote.isBackgroundLikeElement" => deck_op(text, args, |opened| {
-            let size = opened.deck.size;
-            let slide = slide_of(opened, 0)?;
-            let flags: Vec<bool> = slide
-                .elements
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|el| is_background_like_element(el, &size))
-                .collect();
-            to_value(flags)
-        }),
-        "headerfooter.applyHeaderFooter" => {
-            let answer = deck_op(text, args, |opened| {
-                let opts: HeaderFooterOptions = required(args, "opts")?;
-                let indexes: Option<Vec<f64>> = arg(args, "indexes")?;
-                to_value(apply_header_footer(
-                    opened,
-                    &opts,
-                    indexes.as_deref(),
-                    now(args)?,
-                )?)
-            })?;
-            Ok(answer.map(|mut answer| {
-                no_field_guid(&mut answer);
-                answer
-            }))
-        }
-        "headerfooter.readHeaderFooter" => deck_op(text, args, |opened| {
-            to_value(read_header_footer(slide_of(opened, 0)?))
-        }),
-        "smartart.buildSmartArtXml" => deck_op(text, args, |opened| {
-            let opts: NewSmartArtOptions = required(args, "opts")?;
-            to_value(build_smart_art_xml(
-                slide_of(opened, 0)?,
-                &opts,
-                &uuid(args)?,
-            ))
-        }),
-        "smartart.addSmartArt" => deck_op(text, args, |opened| {
-            let opts: NewSmartArtOptions = required(args, "opts")?;
-            let slide: usize = required(args, "slide")?;
-            let added = add_smart_art(opened, slide, &opts, &uuid(args)?)?;
-            Ok(match added {
-                Some(r) => json!({ "elementId": r.element_id }),
-                None => Value::Null,
-            })
-        }),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "insert.isLineKind" => val(is_line_kind(text));
+        "insert.nextCNvPrId" => call(deck_op(text, args, |opened| { to_value(JsNum(next_c_nv_pr_id(slide_of(opened, 0)?))) }));
+        "insert.buildSpXml" => call(deck_op(text, args, |opened| { let opts: NewElementOptions = required(args, "opts")?; to_value(build_sp_xml(slide_of(opened, 0)?, &opts, &uuid(args)?)) }));
+        "insert.addElement" => call(deck_op(text, args, |opened| { let opts: NewElementOptions = required(args, "opts")?; let (uuid, now) = (uuid(args)?, now(args)?); let slide = opened .deck .slides .get_mut(0) .ok_or_else(|| "the slide does not exist".to_owned())?; to_value(add_element(slide, &opts, &uuid, now)?) }));
+        "insert.buildTableXml" => call(deck_op(text, args, |opened| { let opts: NewTableOptions = required(args, "opts")?; to_value(build_table_xml(slide_of(opened, 0)?, &opts, &uuid(args)?)) }));
+        "insert.buildTableGridXml" => call(deck_op(text, args, |opened| { let opts: NewTableGridOptions = required(args, "opts")?; to_value(build_table_grid_xml( slide_of(opened, 0)?, &opts, &uuid(args)?, )) }));
+        "insert.addImageMediaAndRel" => call(deck_op(text, args, |opened| { let bytes: Bytes = Bytes(required(args, "bytes")?); let ext: String = required(args, "ext")?; to_value(add_image_media_and_rel(opened, 0, &bytes.0, &ext)?) }));
+        "insert.addPicture" => call(deck_op(text, args, |opened| { let opts = picture_opts(args, "opts")?; to_value(add_picture(opened, 0, &opts, &uuid(args)?, now(args)?)?) }));
+        "insert.deleteElement" => call(deck_op(text, args, |opened| { let element: usize = required(args, "element")?; let id = element_id(opened, 0, element); to_value(delete_element(opened, 0, &id)?) }));
+        "insert.calcBoundingBox" => call(deck_op(text, args, |opened| { let slide = slide_of(opened, 0)?; let rect: EmuRect = calc_bounding_box(slide.elements.as_deref().unwrap_or(&[])); to_value(rect) }));
+        "insert.buildGrpSpXml" => call(deck_op(text, args, |opened| { let bbox: EmuRect = required(args, "bbox")?; let children: String = required(args, "childrenXml")?; to_value(build_grp_sp_xml( slide_of(opened, 0)?, &bbox, &children, &uuid(args)?, )) }));
+        "background-promote.promoteSlideBackground" => call(deck_op(text, args, |opened| { let size = opened.deck.size; let slide = opened .deck .slides .get_mut(0) .ok_or_else(|| "the slide does not exist".to_owned())?; to_value(promote_slide_background(slide, &size)) }));
+        "background-promote.isBackgroundLikeElement" => call(deck_op(text, args, |opened| { let size = opened.deck.size; let slide = slide_of(opened, 0)?; let flags: Vec<bool> = slide .elements .as_deref() .unwrap_or(&[]) .iter() .map(|el| is_background_like_element(el, &size)) .collect(); to_value(flags) }));
+        "headerfooter.applyHeaderFooter" => raw { let answer = deck_op(text, args, |opened| { let opts: HeaderFooterOptions = required(args, "opts")?; let indexes: Option<Vec<f64>> = arg(args, "indexes")?; to_value(apply_header_footer( opened, &opts, indexes.as_deref(), now(args)?, )?) })?; Ok(answer.map(|mut answer| { no_field_guid(&mut answer); answer })) };
+        "headerfooter.readHeaderFooter" => call(deck_op(text, args, |opened| { to_value(read_header_footer(slide_of(opened, 0)?)) }));
+        "smartart.buildSmartArtXml" => call(deck_op(text, args, |opened| { let opts: NewSmartArtOptions = required(args, "opts")?; to_value(build_smart_art_xml( slide_of(opened, 0)?, &opts, &uuid(args)?, )) }));
+        "smartart.addSmartArt" => call(deck_op(text, args, |opened| { let opts: NewSmartArtOptions = required(args, "opts")?; let slide: usize = required(args, "slide")?; let added = add_smart_art(opened, slide, &opts, &uuid(args)?)?; Ok(match added { Some(r) => json!({ "elementId": r.element_id }), None => Value::Null, }) }));
+        _ => Err(format!("unknown function {function}"));
     }
 }

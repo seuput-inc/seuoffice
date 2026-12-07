@@ -67,18 +67,9 @@ fn stub_fill(sp_pr: Option<&Value>) -> Option<Fill> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "chart.parseChartXml" => {
-            let theme: Option<Theme> = arg(args, "theme")?;
-            let stub: Option<String> = arg(args, "resolveFill")?;
-            let resolve: &dyn Fn(Option<&Value>) -> Option<Fill> = &stub_fill;
-            let resolve_fill = (stub.as_deref() == Some("stub")).then_some(resolve);
-            value(parse_chart_xml(text, theme.as_ref(), resolve_fill)?)
-        }
-        "chartex.parseChartExXml" => {
-            let theme: Option<Theme> = arg(args, "theme")?;
-            value(parse_chart_ex_xml(text, theme.as_ref())?)
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "chart.parseChartXml" => raw { let theme: Option<Theme> = arg(args, "theme")?; let stub: Option<String> = arg(args, "resolveFill")?; let resolve: &dyn Fn(Option<&Value>) -> Option<Fill> = &stub_fill; let resolve_fill = (stub.as_deref() == Some("stub")).then_some(resolve); value(parse_chart_xml(text, theme.as_ref(), resolve_fill)?) };
+        "chartex.parseChartExXml" => raw { let theme: Option<Theme> = arg(args, "theme")?; value(parse_chart_ex_xml(text, theme.as_ref())?) };
+        _ => Err(format!("unknown function {function}"));
     }
 }

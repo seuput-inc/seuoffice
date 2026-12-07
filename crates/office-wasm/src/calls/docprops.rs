@@ -59,63 +59,25 @@ fn constant(name: &str) -> Returned {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "constants" => constant(&required::<String>(args, "name")?),
-        "parseCorePropertiesXml" => {
-            value(props::parse_core_properties_xml(text).map_err(|limit| limit.to_string())?)
-        }
-        "parseAppPropertiesXml" => {
-            value(props::parse_app_properties_xml(text).map_err(|limit| limit.to_string())?)
-        }
-        "parseCustomPropertiesXml" => value(props::parse_custom_properties_xml(text)),
-        "parseCustomPropertyTypesXml" => value(props::parse_custom_property_types_xml(text)),
-        "readDocumentProperties" => value(
-            props::read_document_properties(&package(args)?).map_err(|error| error.to_string())?,
-        ),
-        "parseZoteroDocumentDataXml" => value(zotero::parse_zotero_document_data_xml(text)),
-        "readZoteroDocumentData" => value(
-            zotero::read_zotero_document_data(&package(args)?)
-                .map_err(|error| error.to_string())?,
-        ),
-        "decodeXmlText" => value(zotero::decode_xml_text(text)),
-        "attrValue" => value(
-            zotero::attr_value(text, &required::<String>(args, "name")?)
-                .map_err(|error| error.to_string())?,
-        ),
-        "propertyText" => value(zotero::property_text(text)),
-        "findSourcesPart" => {
-            value(sources::find_sources_part(&package(args)?).map_err(|error| error.to_string())?)
-        }
-        "parseSourcesXml" => value(sources::parse_sources_xml(text)),
-        "citationText" => value(sources::citation_text(&required::<SourceInfo>(
-            args, "source",
-        )?)),
-        "bibliographyLine" => value(sources::bibliography_line(&required::<SourceInfo>(
-            args, "source",
-        )?)),
-        "resolveSpinCount" => {
-            // the text stands for the raw value where the arguments carry none
-            let raw = match args.get("raw") {
-                Some(raw) => spin_count(Some(raw)),
-                None => SpinCount::Text(text.to_owned()),
-            };
-            value(JsNum(
-                protection::resolve_spin_count(&raw).map_err(|error| error.to_string())?,
-            ))
-        }
-        "hashProtectionPassword" => value(
-            protection::hash_protection_password(
-                text,
-                &spin_count(args.get("spinCount")),
-                // what `crypto.getRandomValues` is made to give the TypeScript side
-                &required::<Vec<u8>>(args, "saltBytes")?,
-            )
-            .map_err(|error| error.to_string())?,
-        ),
-        "verifyProtectionPassword" => value(
-            protection::verify_protection_password(text, &protection_record(args)?)
-                .map_err(|error| error.to_string())?,
-        ),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "constants" => call(constant(&required::<String>(args, "name")?));
+        "parseCorePropertiesXml" => raw { value(props::parse_core_properties_xml(text).map_err(|limit| limit.to_string())?) };
+        "parseAppPropertiesXml" => raw { value(props::parse_app_properties_xml(text).map_err(|limit| limit.to_string())?) };
+        "parseCustomPropertiesXml" => val(props::parse_custom_properties_xml(text));
+        "parseCustomPropertyTypesXml" => val(props::parse_custom_property_types_xml(text));
+        "readDocumentProperties" => val(props::read_document_properties(&package(args)?).map_err(|error| error.to_string())?,);
+        "parseZoteroDocumentDataXml" => val(zotero::parse_zotero_document_data_xml(text));
+        "readZoteroDocumentData" => val(zotero::read_zotero_document_data(&package(args)?) .map_err(|error| error.to_string())?,);
+        "decodeXmlText" => val(zotero::decode_xml_text(text));
+        "attrValue" => val(zotero::attr_value(text, &required::<String>(args, "name")?) .map_err(|error| error.to_string())?,);
+        "propertyText" => val(zotero::property_text(text));
+        "findSourcesPart" => raw { value(sources::find_sources_part(&package(args)?).map_err(|error| error.to_string())?) };
+        "parseSourcesXml" => val(sources::parse_sources_xml(text));
+        "citationText" => val(sources::citation_text(&required::<SourceInfo>( args, "source", )?));
+        "bibliographyLine" => val(sources::bibliography_line(&required::<SourceInfo>( args, "source", )?));
+        "resolveSpinCount" => raw { let raw = match args.get("raw") { Some(raw) => spin_count(Some(raw)), None => SpinCount::Text(text.to_owned()), }; value(JsNum( protection::resolve_spin_count(&raw).map_err(|error| error.to_string())?, )) };
+        "hashProtectionPassword" => val(protection::hash_protection_password( text, &spin_count(args.get("spinCount")),  &required::<Vec<u8>>(args, "saltBytes")?, ) .map_err(|error| error.to_string())?,);
+        "verifyProtectionPassword" => val(protection::verify_protection_password(text, &protection_record(args)?) .map_err(|error| error.to_string())?,);
+        _ => Err(format!("unknown function {function}"));
     }
 }

@@ -12,98 +12,20 @@ use serde_json::{Map, Value, json};
 use super::{Returned, arg, optional, required, value};
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "customLevelXml" => {
-            let level: CustomNumberingLevel = required(args, "level")?;
-            value(blank::custom_level_xml(&level, required(args, "ilvl")?))
-        }
-        "mergeLevelXml" => {
-            let level: CustomNumberingLevel = required(args, "level")?;
-            value(blank::merge_level_xml(
-                text,
-                &level,
-                required(args, "ilvl")?,
-            ))
-        }
-        "abstractNumXml" => {
-            let id: String = required(args, "abstractNumId")?;
-            let kind: String = required(args, "kind")?;
-            let levels: Option<Vec<CustomNumberingLevel>> = arg(args, "levels")?;
-            value(blank::abstract_num_xml(&id, &kind, levels.as_deref()))
-        }
-        "numPicBulletXml" => {
-            let r_id: String = required(args, "rId")?;
-            value(blank::num_pic_bullet_xml(required(args, "id")?, &r_id))
-        }
-        "customLevelFromNumberingLevel" => {
-            // every level of the numbering part `text`, as parseNumbering reads it
-            let package = Package::from_parts([("word/numbering.xml", text.as_bytes())]);
-            let numbering = parse_numbering(&package)?;
-            let mut levels = Map::new();
-            for (num_id, def) in numbering.defs.iter() {
-                for (ilvl, level) in def.levels.entries() {
-                    let custom = custom_level_from_numbering_level(level);
-                    levels.insert(
-                        format!("{num_id} {ilvl}"),
-                        serde_json::to_value(custom).map_err(|error| error.to_string())?,
-                    );
-                }
-            }
-            value(levels)
-        }
-        "numberingLevelFromCustom" => {
-            let level: CustomNumberingLevel = required(args, "level")?;
-            let src: Option<String> = arg(args, "picBulletSrc")?;
-            value(blank::numbering_level_from_custom(&level, src.as_deref()))
-        }
-        "paperSizeForRegion" => value(blank::paper_size_for_region(given(text, args)?)),
-        "paperSizeForLocale" => value(blank::paper_size_for_locale(given(text, args)?)),
-        "buildBlankDocx" => {
-            let bytes = build(text, args)?;
-            let mut entries = Vec::new();
-            for entry in read_entries(&bytes).map_err(|error| error.to_string())? {
-                let content = entry.content?;
-                entries.push((
-                    decode_text(&entry.raw_name).into_owned(),
-                    entry.is_dir,
-                    decode_text(&content).into_owned(),
-                ));
-            }
-            value(json!({ "entries": entries }))
-        }
-        "pageSizeTag" => {
-            let bytes = build(text, args)?;
-            let entries = read_entries(&bytes).map_err(|error| error.to_string())?;
-            let Some(document) = entries
-                .into_iter()
-                .find(|entry| entry.raw_name == b"word/document.xml")
-            else {
-                return Ok(None);
-            };
-            let document = document.content?;
-            let document = decode_text(&document);
-            optional(
-                js_regex!(r"<w:pgSz[^>]*\/>")
-                    .exec(&document)
-                    .map(|found| found.as_str().to_owned()),
-            )
-        }
-        // not functions of blank.ts: the bytes themselves, for compare-blank.ts
-        "buildBlankDocxBytes" => value(base64(&build(text, args)?)),
-        "zipBytes" => {
-            let parts: Vec<(String, Option<String>)> = required(args, "parts")?;
-            let mut package = Package::default();
-            for (name, text) in parts {
-                match text {
-                    Some(text) => package.set_file(name, text.into_bytes()),
-                    None => add_folder(&mut package, &name),
-                }
-            }
-            let bytes = generate(&package, time_clip(required(args, "now")?))
-                .map_err(|error| error.to_string())?;
-            value(base64(&bytes))
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "customLevelXml" => raw { let level: CustomNumberingLevel = required(args, "level")?; value(blank::custom_level_xml(&level, required(args, "ilvl")?)) };
+        "mergeLevelXml" => raw { let level: CustomNumberingLevel = required(args, "level")?; value(blank::merge_level_xml( text, &level, required(args, "ilvl")?, )) };
+        "abstractNumXml" => raw { let id: String = required(args, "abstractNumId")?; let kind: String = required(args, "kind")?; let levels: Option<Vec<CustomNumberingLevel>> = arg(args, "levels")?; value(blank::abstract_num_xml(&id, &kind, levels.as_deref())) };
+        "numPicBulletXml" => raw { let r_id: String = required(args, "rId")?; value(blank::num_pic_bullet_xml(required(args, "id")?, &r_id)) };
+        "customLevelFromNumberingLevel" => raw { let package = Package::from_parts([("word/numbering.xml", text.as_bytes())]); let numbering = parse_numbering(&package)?; let mut levels = Map::new(); for (num_id, def) in numbering.defs.iter() { for (ilvl, level) in def.levels.entries() { let custom = custom_level_from_numbering_level(level); levels.insert( format!("{num_id} {ilvl}"), serde_json::to_value(custom).map_err(|error| error.to_string())?, ); } } value(levels) };
+        "numberingLevelFromCustom" => raw { let level: CustomNumberingLevel = required(args, "level")?; let src: Option<String> = arg(args, "picBulletSrc")?; value(blank::numbering_level_from_custom(&level, src.as_deref())) };
+        "paperSizeForRegion" => val(blank::paper_size_for_region(given(text, args)?));
+        "paperSizeForLocale" => val(blank::paper_size_for_locale(given(text, args)?));
+        "buildBlankDocx" => raw { let bytes = build(text, args)?; let mut entries = Vec::new(); for entry in read_entries(&bytes).map_err(|error| error.to_string())? { let content = entry.content?; entries.push(( decode_text(&entry.raw_name).into_owned(), entry.is_dir, decode_text(&content).into_owned(), )); } value(json!({ "entries": entries })) };
+        "pageSizeTag" => raw { let bytes = build(text, args)?; let entries = read_entries(&bytes).map_err(|error| error.to_string())?; let Some(document) = entries .into_iter() .find(|entry| entry.raw_name == b"word/document.xml") else { return Ok(None); }; let document = document.content?; let document = decode_text(&document); optional( js_regex!(r"<w:pgSz[^>]*\/>") .exec(&document) .map(|found| found.as_str().to_owned()), ) };
+        "buildBlankDocxBytes" => val(base64(&build(text, args)?));
+        "zipBytes" => raw { let parts: Vec<(String, Option<String>)> = required(args, "parts")?; let mut package = Package::default(); for (name, text) in parts { match text { Some(text) => package.set_file(name, text.into_bytes()), None => add_folder(&mut package, &name), } } let bytes = generate(&package, time_clip(required(args, "now")?)) .map_err(|error| error.to_string())?; value(base64(&bytes)) };
+        _ => Err(format!("unknown function {function}"));
     }
 }
 

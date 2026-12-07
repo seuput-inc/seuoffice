@@ -135,82 +135,25 @@ struct Part16<'a> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "rPrNodeOf" => optional(fields::r_pr_node_of(text).as_ref().map(node_json)),
-        "tocLevelOf" => {
-            let styles = arg::<Vec<(String, StyleArg)>>(args, "styles")?.map(|entries| {
-                let mut styles = JsMap::new();
-                for (id, style) in entries {
-                    styles.set(id, style_of(style));
-                }
-                styles
-            });
-            value(fields::toc_level_of(text, styles.as_ref()).map(JsNum))
-        }
-        "tagAttr" => {
-            let tag: String = required(args, "tag")?;
-            let name: String = required(args, "name")?;
-            optional(fields::tag_attr(text, &tag, &name).map_err(|error| error.to_string())?)
-        }
-        "directParaGeometry" => value(fields::direct_para_geometry(&required(args, "eff")?)),
-        "directLineOf" => value(fields::direct_line_of(&required(args, "eff")?)),
-        "additiveSpacingOf" => {
-            let ctx: CtxArg = required(args, "ctx")?;
-            value(fields::additive_spacing_of(&ResolveCtx {
-                compat: ctx.compat,
-                ..ResolveCtx::default()
-            }))
-        }
-        "fieldStackAfter" => {
-            let stack: Vec<bool> = required(args, "stack")?;
-            value(fields::field_stack_after(text, &stack))
-        }
-        "markInsideFieldCode" => {
-            let stack: Vec<bool> = required(args, "stack")?;
-            value(fields::mark_inside_field_code(&stack))
-        }
-        "loneFieldEnd" => value(fields::lone_field_end(text)),
-        "fieldLabel" => value(fields::field_label(text)),
-        "eqFieldToOmml" => value(eq_field::eq_field_to_omml(text)),
-        "inlineEqFieldResults" => value(eq_field::inline_eq_field_results(text)),
-        "sdtRanges" => {
-            let map = Utf16Map::new(text);
-            let ranges: Vec<Range16> = sdt::sdt_ranges(text)
-                .map_err(|limit| limit.to_string())?
-                .iter()
-                .map(|range| range16(range, &map))
-                .collect();
-            value(ranges)
-        }
-        "parseSdtBlock" => {
-            let map = Utf16Map::new(text);
-            let block = sdt::parse_sdt_block(text).map_err(|limit| limit.to_string())?;
-            value(block.as_ref().map(|block| Block16 {
-                shell: &block.shell,
-                p_xml: &block.p_xml,
-                chain: chain16(&block.chain, &map),
-            }))
-        }
-        "sdtMeta" => value(sdt::sdt_meta(text)),
-        "splitSdtParts" => {
-            let map = Utf16Map::new(text);
-            let parts = sdt::split_sdt_parts(text).map_err(|limit| limit.to_string())?;
-            value(parts.as_ref().map(|parts| {
-                parts
-                    .iter()
-                    .map(|part| Part16 {
-                        name: &part.name,
-                        start: map.to_utf16(part.start),
-                        end: map.to_utf16(part.end),
-                        child_start: map.to_utf16(part.child_start),
-                        child_end: map.to_utf16(part.child_end),
-                        chain: chain16(&part.chain, &map),
-                    })
-                    .collect::<Vec<_>>()
-            }))
-        }
-        "sdtTableXml" => value(sdt::sdt_table_xml(text)),
-        "balanceFieldChars" => value(field_balance::balance_field_chars(text)),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "rPrNodeOf" => opt(fields::r_pr_node_of(text).as_ref().map(node_json));
+        "tocLevelOf" => raw { let styles = arg::<Vec<(String, StyleArg)>>(args, "styles")?.map(|entries| { let mut styles = JsMap::new(); for (id, style) in entries { styles.set(id, style_of(style)); } styles }); value(fields::toc_level_of(text, styles.as_ref()).map(JsNum)) };
+        "tagAttr" => raw { let tag: String = required(args, "tag")?; let name: String = required(args, "name")?; optional(fields::tag_attr(text, &tag, &name).map_err(|error| error.to_string())?) };
+        "directParaGeometry" => val(fields::direct_para_geometry(&required(args, "eff")?));
+        "directLineOf" => val(fields::direct_line_of(&required(args, "eff")?));
+        "additiveSpacingOf" => raw { let ctx: CtxArg = required(args, "ctx")?; value(fields::additive_spacing_of(&ResolveCtx { compat: ctx.compat, ..ResolveCtx::default() })) };
+        "fieldStackAfter" => raw { let stack: Vec<bool> = required(args, "stack")?; value(fields::field_stack_after(text, &stack)) };
+        "markInsideFieldCode" => raw { let stack: Vec<bool> = required(args, "stack")?; value(fields::mark_inside_field_code(&stack)) };
+        "loneFieldEnd" => val(fields::lone_field_end(text));
+        "fieldLabel" => val(fields::field_label(text));
+        "eqFieldToOmml" => val(eq_field::eq_field_to_omml(text));
+        "inlineEqFieldResults" => val(eq_field::inline_eq_field_results(text));
+        "sdtRanges" => raw { let map = Utf16Map::new(text); let ranges: Vec<Range16> = sdt::sdt_ranges(text) .map_err(|limit| limit.to_string())? .iter() .map(|range| range16(range, &map)) .collect(); value(ranges) };
+        "parseSdtBlock" => raw { let map = Utf16Map::new(text); let block = sdt::parse_sdt_block(text).map_err(|limit| limit.to_string())?; value(block.as_ref().map(|block| Block16 { shell: &block.shell, p_xml: &block.p_xml, chain: chain16(&block.chain, &map), })) };
+        "sdtMeta" => val(sdt::sdt_meta(text));
+        "splitSdtParts" => raw { let map = Utf16Map::new(text); let parts = sdt::split_sdt_parts(text).map_err(|limit| limit.to_string())?; value(parts.as_ref().map(|parts| { parts .iter() .map(|part| Part16 { name: &part.name, start: map.to_utf16(part.start), end: map.to_utf16(part.end), child_start: map.to_utf16(part.child_start), child_end: map.to_utf16(part.child_end), chain: chain16(&part.chain, &map), }) .collect::<Vec<_>>() })) };
+        "sdtTableXml" => val(sdt::sdt_table_xml(text));
+        "balanceFieldChars" => val(field_balance::balance_field_chars(text));
+        _ => Err(format!("unknown function {function}"));
     }
 }

@@ -16,10 +16,10 @@ fn again<T: DeserializeOwned + serde::Serialize>(text: &str) -> Returned {
 }
 
 pub fn dispatch(function: &str, text: &str, _args: &Value) -> Returned {
-    match function {
-        "deck" => again::<SlideDeck>(text),
-        "slide" => again::<Slide>(text),
-        "element" => again::<SlideElement>(text),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "deck" => call(again::<SlideDeck>(text));
+        "slide" => call(again::<Slide>(text));
+        "element" => call(again::<SlideElement>(text));
+        _ => Err(format!("unknown function {function}"));
     }
 }

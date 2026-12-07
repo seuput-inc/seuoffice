@@ -125,49 +125,15 @@ fn layout_hier_tree_call(text: &str, args: &Value) -> Returned {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "align.alignRects" => {
-            let rects: Vec<AlignRect> = required(args, "rects")?;
-            let kind: String = required(args, "kind")?;
-            let container: Option<AlignRect> = arg(args, "containerRect")?;
-            value(align_rects(&rects, &kind, container))
-        }
-        "align.distributeRects" => {
-            let rects: Vec<AlignRect> = required(args, "rects")?;
-            let kind: String = required(args, "kind")?;
-            value(distribute_rects(&rects, &kind))
-        }
-        "dgm-hier.parseHierConstraints" => {
-            let undefined: Option<bool> = arg(args, "undefined")?;
-            value(parse_hier_constraints(
-                (undefined != Some(true)).then_some(text),
-            ))
-        }
-        "dgm-hier.layoutHierTree" => layout_hier_tree_call(text, args),
-        "smartart-layout.layoutShapes" => {
-            let layout: String = required(args, "layout")?;
-            let items: Vec<String> = required(args, "items")?;
-            let cx: f64 = required(args, "cx")?;
-            let cy: f64 = required(args, "cy")?;
-            value(layout_shapes(&layout, &items, cx, cy))
-        }
-        "smartart-layout.SMARTART_PALETTE" => {
-            let index: f64 = required(args, "index")?;
-            // an array index: a whole number from 0 (or -0) below the length
-            let found = (index.fract() == 0.0 && index >= 0.0)
-                .then(|| SMARTART_PALETTE.get(index as usize))
-                .flatten();
-            optional(found)
-        }
-        "format-brush.extractFormat" => {
-            let el: TextElement = required(args, "el")?;
-            value(extract_format(&el))
-        }
-        "format-brush.applyFormat" => {
-            let fmt: CopiedFormat = required(args, "fmt")?;
-            let target_type: Option<String> = arg(args, "targetType")?;
-            value(apply_format(&fmt, target_type.as_deref().unwrap_or("")))
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "align.alignRects" => raw { let rects: Vec<AlignRect> = required(args, "rects")?; let kind: String = required(args, "kind")?; let container: Option<AlignRect> = arg(args, "containerRect")?; value(align_rects(&rects, &kind, container)) };
+        "align.distributeRects" => raw { let rects: Vec<AlignRect> = required(args, "rects")?; let kind: String = required(args, "kind")?; value(distribute_rects(&rects, &kind)) };
+        "dgm-hier.parseHierConstraints" => raw { let undefined: Option<bool> = arg(args, "undefined")?; value(parse_hier_constraints( (undefined != Some(true)).then_some(text), )) };
+        "dgm-hier.layoutHierTree" => call(layout_hier_tree_call(text, args));
+        "smartart-layout.layoutShapes" => raw { let layout: String = required(args, "layout")?; let items: Vec<String> = required(args, "items")?; let cx: f64 = required(args, "cx")?; let cy: f64 = required(args, "cy")?; value(layout_shapes(&layout, &items, cx, cy)) };
+        "smartart-layout.SMARTART_PALETTE" => raw { let index: f64 = required(args, "index")?;  let found = (index.fract() == 0.0 && index >= 0.0) .then(|| SMARTART_PALETTE.get(index as usize)) .flatten(); optional(found) };
+        "format-brush.extractFormat" => raw { let el: TextElement = required(args, "el")?; value(extract_format(&el)) };
+        "format-brush.applyFormat" => raw { let fmt: CopiedFormat = required(args, "fmt")?; let target_type: Option<String> = arg(args, "targetType")?; value(apply_format(&fmt, target_type.as_deref().unwrap_or(""))) };
+        _ => Err(format!("unknown function {function}"));
     }
 }

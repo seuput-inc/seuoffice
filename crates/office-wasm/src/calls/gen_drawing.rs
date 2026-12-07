@@ -94,101 +94,19 @@ fn list<T>(
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "patchImageParagraphXml" => {
-            let p = args.get("patch").ok_or("the patch argument is missing")?;
-            let patch = ImagePatch {
-                width_px: opt_number(p, "widthPx")?,
-                height_px: opt_number(p, "heightPx")?,
-                align: nullable_string(p, "align")?,
-                pos_offset_x: opt_number(p, "posOffsetX")?,
-                pos_offset_y: opt_number(p, "posOffsetY")?,
-                rot_deg: opt_number(p, "rotDeg")?,
-                flip_h: p.get("flipH").and_then(Value::as_bool),
-                flip_v: p.get("flipV").and_then(Value::as_bool),
-            };
-            value(patch_image_paragraph_xml(text, &patch))
-        }
-        "applyImageZOrder" => value(apply_image_z_order(text, opt_number(args, "zOrder")?)),
-        "applyImageWrap" => {
-            let pos = match args.get("posOffset") {
-                None | Some(Value::Null) => None,
-                Some(p) => Some(PosOffset {
-                    x: req_number(p, "x")?,
-                    y: req_number(p, "y")?,
-                    relative_to: opt_string(p, "relativeTo"),
-                }),
-            };
-            let margin = match args.get("marginAlign") {
-                None | Some(Value::Null) => None,
-                Some(m) => Some(MarginAlign {
-                    h: opt_string(m, "h").ok_or("the marginAlign.h argument")?,
-                    v: opt_string(m, "v").ok_or("the marginAlign.v argument")?,
-                }),
-            };
-            value(apply_image_wrap(
-                text,
-                wrap(args)?,
-                pos.as_ref(),
-                margin.as_ref(),
-                opt_number(args, "zOrder")?,
-            ))
-        }
-        "applyShapeZOrderAt" => value(apply_shape_z_order_at(
-            text,
-            &location(args)?,
-            req_number(args, "zOrder")?,
-        )),
-        "applyShapeWrapAt" => value(apply_shape_wrap_at(
-            text,
-            &location(args)?,
-            wrap(args)?,
-            opt_number(args, "zOrder")?,
-        )),
-        "swapAnchorWrap" => value(swap_anchor_wrap(
-            text,
-            wrap(args)?.ok_or("the wrap argument is missing")?,
-            opt_number(args, "zOrder")?,
-        )),
-        "patchTextboxHeights" => {
-            let heights = list(args, "heightsPx", |v| number(v, "heightsPx"))?;
-            value(patch_textbox_heights(text, &heights))
-        }
-        "patchTextboxSizes" => {
-            let sizes = list(args, "sizes", |s| {
-                Ok(TextboxSizePatch {
-                    w_px: opt_number(s, "wPx")?,
-                    h_px: opt_number(s, "hPx")?,
-                })
-            })?;
-            value(patch_textbox_sizes(text, &sizes))
-        }
-        "patchShapeStyles" => {
-            let styles = list(args, "styles", |s| {
-                Ok(ShapeStylePatch {
-                    fill_hex: nullable_string(s, "fillHex")?,
-                    border_hex: nullable_string(s, "borderHex")?,
-                    rot_deg: nullable_number(s, "rotDeg")?,
-                    border_width_px: nullable_number(s, "borderWidthPx")?,
-                })
-            })?;
-            value(patch_shape_styles(text, &styles))
-        }
-        "patchDrawingExtent" => value(patch_drawing_extent(
-            text,
-            req_number(args, "wPx")?,
-            req_number(args, "hPx")?,
-        )),
-        "resizeInlinePictureXml" => value(resize_inline_picture_xml(
-            text,
-            req_number(args, "widthPx")?,
-            req_number(args, "heightPx")?,
-        )),
-        "resizeAnchoredPictureXml" => value(resize_anchored_picture_xml(
-            text,
-            req_number(args, "widthPx")?,
-            req_number(args, "heightPx")?,
-        )),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "patchImageParagraphXml" => raw { let p = args.get("patch").ok_or("the patch argument is missing")?; let patch = ImagePatch { width_px: opt_number(p, "widthPx")?, height_px: opt_number(p, "heightPx")?, align: nullable_string(p, "align")?, pos_offset_x: opt_number(p, "posOffsetX")?, pos_offset_y: opt_number(p, "posOffsetY")?, rot_deg: opt_number(p, "rotDeg")?, flip_h: p.get("flipH").and_then(Value::as_bool), flip_v: p.get("flipV").and_then(Value::as_bool), }; value(patch_image_paragraph_xml(text, &patch)) };
+        "applyImageZOrder" => val(apply_image_z_order(text, opt_number(args, "zOrder")?));
+        "applyImageWrap" => raw { let pos = match args.get("posOffset") { None | Some(Value::Null) => None, Some(p) => Some(PosOffset { x: req_number(p, "x")?, y: req_number(p, "y")?, relative_to: opt_string(p, "relativeTo"), }), }; let margin = match args.get("marginAlign") { None | Some(Value::Null) => None, Some(m) => Some(MarginAlign { h: opt_string(m, "h").ok_or("the marginAlign.h argument")?, v: opt_string(m, "v").ok_or("the marginAlign.v argument")?, }), }; value(apply_image_wrap( text, wrap(args)?, pos.as_ref(), margin.as_ref(), opt_number(args, "zOrder")?, )) };
+        "applyShapeZOrderAt" => val(apply_shape_z_order_at( text, &location(args)?, req_number(args, "zOrder")?, ));
+        "applyShapeWrapAt" => val(apply_shape_wrap_at( text, &location(args)?, wrap(args)?, opt_number(args, "zOrder")?, ));
+        "swapAnchorWrap" => val(swap_anchor_wrap( text, wrap(args)?.ok_or("the wrap argument is missing")?, opt_number(args, "zOrder")?, ));
+        "patchTextboxHeights" => raw { let heights = list(args, "heightsPx", |v| number(v, "heightsPx"))?; value(patch_textbox_heights(text, &heights)) };
+        "patchTextboxSizes" => raw { let sizes = list(args, "sizes", |s| { Ok(TextboxSizePatch { w_px: opt_number(s, "wPx")?, h_px: opt_number(s, "hPx")?, }) })?; value(patch_textbox_sizes(text, &sizes)) };
+        "patchShapeStyles" => raw { let styles = list(args, "styles", |s| { Ok(ShapeStylePatch { fill_hex: nullable_string(s, "fillHex")?, border_hex: nullable_string(s, "borderHex")?, rot_deg: nullable_number(s, "rotDeg")?, border_width_px: nullable_number(s, "borderWidthPx")?, }) })?; value(patch_shape_styles(text, &styles)) };
+        "patchDrawingExtent" => val(patch_drawing_extent( text, req_number(args, "wPx")?, req_number(args, "hPx")?, ));
+        "resizeInlinePictureXml" => val(resize_inline_picture_xml( text, req_number(args, "widthPx")?, req_number(args, "heightPx")?, ));
+        "resizeAnchoredPictureXml" => val(resize_anchored_picture_xml( text, req_number(args, "widthPx")?, req_number(args, "heightPx")?, ));
+        _ => Err(format!("unknown function {function}"));
     }
 }
