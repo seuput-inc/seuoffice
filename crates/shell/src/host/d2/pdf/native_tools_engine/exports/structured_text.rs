@@ -1,22 +1,19 @@
 //! Per-page structured text in the PDF structure tree's reading order.
-use crate::host::d2::pdf::job_source::{ipc_array as a, ipc_field_or as field, ipc_str_or as s};
+use super::fail;
+use crate::host::d2::pdf::job_source::{
+    ipc_array as a, ipc_as_array, ipc_field_or as field, ipc_flag, ipc_num_or, ipc_obj,
+    ipc_str_or as s,
+};
 use jscompat::{js_regex, try_js_regex};
 use shell_contract::IpcValue as V;
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-#[cfg(test)]
-fn text(v: &V) -> &str {
-    if let V::String(s) = v { s } else { "" }
-}
 fn arr(v: &V) -> &[V] {
-    if let V::Array(a) = v { a } else { &[] }
+    ipc_as_array(Some(v))
 }
-fn num(v: &V) -> i64 {
-    if let V::Number(n) = v { *n as i64 } else { 0 }
-}
-fn truth(v: &V) -> bool {
-    matches!(v, V::Bool(true))
+fn num(v: &V, k: &str) -> i64 {
+    ipc_num_or(v, k) as i64
 }
 fn runs(v: &V) -> &[V] {
     a(v, "runs")
@@ -54,15 +51,13 @@ fn markers(tree: &V) -> HashMap<String, String> {
             visit_refs(runs(field(block, "caption")), &mut order, &mut refs);
         }
     }
+    let mut own = HashMap::new();
     for note in a(tree, "footnotes") {
         let id = s(note, "id");
         if !order.iter().any(|v| v == id) {
             order.push(id.into());
         }
-    }
-    let mut own = HashMap::new();
-    for note in a(tree, "footnotes") {
-        own.insert(s(note, "id"), jscompat::trim(s(note, "marker")));
+        own.insert(id, jscompat::trim(s(note, "marker")));
     }
     let mut out = HashMap::new();
     let mut next = 0;
@@ -96,7 +91,7 @@ fn inline(runs: &[V], mode: Mode, markers: &HashMap<String, String>) -> Result<S
             "text" => {
                 let text = try_js_regex!(r"[ \t]*[\r\n]+[ \t]*")
                     .try_replace_all(s(run, "text"), |_| " ".to_owned())
-                    .map_err(|e| JobFailure::new("failed", Some(&e.to_string())))?;
+                    .map_err(|e| fail(&e.to_string()))?;
                 out.push_str(&text);
             }
             "lineBreak" => out.push_str(match mode {
@@ -107,7 +102,7 @@ fn inline(runs: &[V], mode: Mode, markers: &HashMap<String, String>) -> Result<S
             "math" => {
                 let t = try_js_regex!(r"\s*[\r\n]+\s*")
                     .try_replace_all(s(run, "latex"), |_| " ".to_owned())
-                    .map_err(|e| JobFailure::new("failed", Some(&e.to_string())))?;
+                    .map_err(|e| fail(&e.to_string()))?;
                 out.push('$');
                 out.push_str(jscompat::trim(&t));
                 out.push('$');
@@ -171,7 +166,7 @@ impl<'a> Writer<'a> {
                 if !t.is_empty() {
                     self.push(format!(
                         "{} {t}",
-                        "#".repeat(num(field(block, "level")).max(0) as usize)
+                        "#".repeat(num(block, "level").max(0) as usize)
                     ));
                 }
             }
@@ -186,8 +181,8 @@ impl<'a> Writer<'a> {
                 }
                 let continuing = self.list.is_some();
                 let (mut kinds, mut counters) = self.list.take().unwrap_or_default();
-                let level = (num(field(block, "level")).max(0) as usize).min(kinds.len());
-                let ordered = truth(field(block, "ordered"));
+                let level = (num(block, "level").max(0) as usize).min(kinds.len());
+                let ordered = ipc_flag(block, "ordered");
                 let continues = kinds.get(level) == Some(&ordered);
                 let printed = jscompat::trim(s(block, "marker"));
                 let matched = js_regex!(r"^\(?(\d{1,9})[.)]?\)?$")
@@ -221,14 +216,14 @@ impl<'a> Writer<'a> {
             }
             "table" => {
                 let table = field(block, "table");
-                let rows = num(field(table, "rowCount"));
-                let cols = num(field(table, "colCount"));
+                let rows = num(table, "rowCount");
+                let cols = num(table, "colCount");
                 let mut body = String::new();
                 if rows > 0 && cols > 0 {
                     let mut grid = vec![vec![String::new(); cols as usize]; rows as usize];
                     for cell in a(table, "cells") {
-                        let row = num(field(cell, "row"));
-                        let col = num(field(cell, "col"));
+                        let row = num(cell, "row");
+                        let col = num(cell, "col");
                         if row < 0 || row >= rows || col < 0 || col >= cols {
                             continue;
                         }
@@ -268,7 +263,7 @@ impl<'a> Writer<'a> {
                 }
             }
             "pageImage" => {
-                let page = num(field(block, "page"));
+                let page = num(block, "page");
                 self.push(if s(block, "reason") == "scanned" {
                     format!("[page {page} is an image (scanned); no text layer]")
                 } else {
@@ -285,10 +280,10 @@ pub(super) fn format(tree: &V) -> Result<V, JobFailure> {
     let mut pages = BTreeSet::new();
     let mut blocks: HashMap<i64, Vec<&V>> = HashMap::new();
     for p in a(tree, "pages") {
-        pages.insert(num(field(p, "page")));
+        pages.insert(num(p, "page"));
     }
     for b in a(tree, "blocks") {
-        let page = num(field(b, "page"));
+        let page = num(b, "page");
         pages.insert(page);
         if s(b, "kind") != "pageBreak" {
             blocks.entry(page).or_default().push(b);
@@ -300,13 +295,13 @@ pub(super) fn format(tree: &V) -> Result<V, JobFailure> {
         if !seen.insert(s(n, "id")) {
             continue;
         }
-        let p = num(field(n, "page"));
+        let p = num(n, "page");
         pages.insert(p);
         notes.entry(p).or_default().push(n);
     }
     let mut toc: HashMap<i64, Vec<&V>> = HashMap::new();
     for e in a(tree, "toc") {
-        let p = num(field(e, "tocPage"));
+        let p = num(e, "tocPage");
         if pages.contains(&p) {
             toc.entry(p).or_default().push(e);
         }
@@ -328,7 +323,7 @@ pub(super) fn format(tree: &V) -> Result<V, JobFailure> {
             let lines = items
                 .iter()
                 .map(|e| {
-                    let level = (num(field(e, "level")) - 1).max(0) as usize;
+                    let level = (num(e, "level") - 1).max(0) as usize;
                     let title = jscompat::trim(s(e, "title"));
                     let label = jscompat::trim(s(e, "pageLabel"));
                     format!(
@@ -371,10 +366,7 @@ pub(super) fn format(tree: &V) -> Result<V, JobFailure> {
                 writer.push(format!("Footnotes:\n{}", lines.join("\n")));
             }
         }
-        result.push(V::Object(vec![
-            ("page".into(), V::Number(page as f64)),
-            ("text".into(), V::String(writer.parts.join("\n\n"))),
-        ]));
+        result.push(ipc_obj!("page" => V::Number(page as f64), "text" => V::String(writer.parts.join("\n\n"))));
     }
     Ok(V::Array(result))
 }
@@ -382,66 +374,30 @@ pub(super) fn format(tree: &V) -> Result<V, JobFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn object(fields: Vec<(&str, V)>) -> V {
-        V::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-    }
     fn st(s: &str) -> V {
         V::String(s.into())
     }
     fn run(s: &str) -> V {
-        object(vec![("kind", st("text")), ("text", st(s))])
+        ipc_obj!("kind" => st("text"), "text" => st(s))
     }
     #[test]
     fn renders_page_order_lists_tables_and_footnotes() {
-        let tree = object(vec![
-            (
-                "pages",
-                V::Array(vec![
-                    object(vec![("page", V::Number(2.0))]),
-                    object(vec![("page", V::Number(1.0))]),
-                ]),
-            ),
-            (
-                "blocks",
-                V::Array(vec![
-                    object(vec![
-                        ("kind", st("heading")),
-                        ("page", V::Number(1.0)),
-                        ("level", V::Number(2.0)),
-                        ("runs", V::Array(vec![run("Title")])),
-                    ]),
-                    object(vec![
-                        ("kind", st("listItem")),
-                        ("page", V::Number(1.0)),
-                        ("level", V::Number(0.0)),
-                        ("ordered", V::Bool(true)),
-                        ("runs", V::Array(vec![run("First")])),
-                    ]),
-                    object(vec![
-                        ("kind", st("listItem")),
-                        ("page", V::Number(1.0)),
-                        ("level", V::Number(0.0)),
-                        ("ordered", V::Bool(true)),
-                        ("runs", V::Array(vec![run("Second")])),
-                    ]),
-                    object(vec![
-                        ("kind", st("pageImage")),
-                        ("page", V::Number(2.0)),
-                        ("reason", st("scanned")),
-                    ]),
-                ]),
-            ),
-            ("footnotes", V::Array(vec![])),
-            ("toc", V::Array(vec![])),
-        ]);
+        let tree = ipc_obj!(
+            "pages" => V::Array(vec![ipc_obj!("page" => V::Number(2.0)), ipc_obj!("page" => V::Number(1.0))]),
+            "blocks" => V::Array(vec![
+                ipc_obj!("kind" => st("heading"), "page" => V::Number(1.0), "level" => V::Number(2.0), "runs" => V::Array(vec![run("Title")])),
+                ipc_obj!("kind" => st("listItem"), "page" => V::Number(1.0), "level" => V::Number(0.0), "ordered" => V::Bool(true), "runs" => V::Array(vec![run("First")])),
+                ipc_obj!("kind" => st("listItem"), "page" => V::Number(1.0), "level" => V::Number(0.0), "ordered" => V::Bool(true), "runs" => V::Array(vec![run("Second")])),
+                ipc_obj!("kind" => st("pageImage"), "page" => V::Number(2.0), "reason" => st("scanned")),
+            ]),
+            "footnotes" => V::Array(vec![]),
+            "toc" => V::Array(vec![]),
+        );
         let result = format(&tree).unwrap();
         let pages = arr(&result);
+        assert_eq!(s(&pages[0], "text"), "## Title\n\n1. First\n2. Second");
         assert_eq!(
-            text(field(&pages[0], "text")),
-            "## Title\n\n1. First\n2. Second"
-        );
-        assert_eq!(
-            text(field(&pages[1], "text")),
+            s(&pages[1], "text"),
             "[page 2 is an image (scanned); no text layer]"
         );
     }

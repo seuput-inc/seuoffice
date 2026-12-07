@@ -49,26 +49,19 @@ impl<'a> FaceMetrics<'a> {
         face.cmap = face.cmap_subtable();
         Ok(face)
     }
+    fn read_be<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        self.bytes.get(at..at.saturating_add(N))?.try_into().ok()
+    }
     fn u16(&self, at: usize) -> u16 {
-        self.bytes
-            .get(at..at.saturating_add(2))
-            .and_then(|b| b.try_into().ok())
-            .map(u16::from_be_bytes)
-            .unwrap_or(0)
+        self.read_be(at).map_or(0, u16::from_be_bytes)
     }
     fn i16(&self, at: usize) -> Result<i16, String> {
-        self.bytes
-            .get(at..at.saturating_add(2))
-            .and_then(|b| b.try_into().ok())
+        self.read_be(at)
             .map(i16::from_be_bytes)
             .ok_or_else(|| "font metrics are truncated".into())
     }
     fn u32(&self, at: usize) -> u32 {
-        self.bytes
-            .get(at..at.saturating_add(4))
-            .and_then(|b| b.try_into().ok())
-            .map(u32::from_be_bytes)
-            .unwrap_or(0)
+        self.read_be(at).map_or(0, u32::from_be_bytes)
     }
     fn table(&self, tag: &[u8; 4]) -> Option<usize> {
         for i in 0..usize::from(self.u16(4)) {

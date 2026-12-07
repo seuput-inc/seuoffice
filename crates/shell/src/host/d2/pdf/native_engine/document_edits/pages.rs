@@ -1,16 +1,12 @@
 //! Page and metadata decisions for a single document-edit session.
 use super::session::Session;
-use super::{field, list, number};
+use super::{field, list, number, page_idx};
 use serde_json::{Value, json};
 use shell_contract::IpcValue;
-fn index(v: Option<&IpcValue>, count: usize) -> Option<usize> {
-    number(v)
-        .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0 && *v < count as f64)
-        .map(|v| v as usize)
-}
+
 fn json_value(v: &IpcValue) -> Value {
     match v {
-        IpcValue::Undefined | IpcValue::Null => Value::Null,
+        IpcValue::Undefined | IpcValue::Null | IpcValue::Bytes(_, _) => Value::Null,
         IpcValue::Bool(b) => json!(b),
         IpcValue::Number(n) | IpcValue::Date(n) => json!(n),
         IpcValue::String(s) => json!(s),
@@ -21,7 +17,6 @@ fn json_value(v: &IpcValue) -> Value {
                 .map(|(k, v)| (k.clone(), json_value(v)))
                 .collect(),
         ),
-        IpcValue::Bytes(_, _) => Value::Null,
     }
 }
 pub(super) fn rotations(
@@ -30,15 +25,12 @@ pub(super) fn rotations(
     page_count: usize,
 ) -> Result<(), String> {
     for r in list(field(request, "rotations")) {
-        let Some(page) = index(field(r, "pageIndex"), page_count) else {
+        let Some(page) = page_idx(field(r, "pageIndex"), page_count) else {
             continue;
         };
         let delta = number(field(r, "delta")).unwrap_or(f64::NAN);
-        let angle = session
-            .exchange(json!({"op":"rotation","index":page}))?
-            .as_f64()
-            .ok_or("invalid PDF page rotation")?;
-        session.exchange(json!({"op":"rotatePage","index":page,"angle":(angle+delta)%360.0}))?;
+        let angle = session.rotation(page)?;
+        session.cmd(json!({"op":"rotatePage","index":page,"angle":(angle+delta)%360.0}))?;
     }
     Ok(())
 }
@@ -54,7 +46,7 @@ pub(super) fn metadata(
     };
     for key in ["title", "author", "subject"] {
         if let Some(IpcValue::String(value)) = field(meta, key) {
-            session.exchange(json!({"op":"metadataString","key":key,"value":value}))?;
+            session.cmd(json!({"op":"metadataString","key":key,"value":value}))?;
         }
     }
     if let Some(IpcValue::String(value)) = field(meta, "keywords") {
@@ -63,10 +55,9 @@ pub(super) fn metadata(
             .map(jscompat::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        session.exchange(json!({"op":"metadataKeywords","value":words}))?;
+        session.cmd(json!({"op":"metadataKeywords","value":words}))?;
     }
-    session.exchange(json!({"op":"metadataDate","value":modified_at}))?;
-    Ok(())
+    session.cmd(json!({"op":"metadataDate","value":modified_at}))
 }
 pub(super) fn finish_pages(
     session: &mut Session,
@@ -74,13 +65,13 @@ pub(super) fn finish_pages(
     page_count: usize,
 ) -> Result<(), String> {
     for redaction in list(field(request, "redactions")) {
-        if let Some(page) = index(field(redaction, "pageIndex"), page_count) {
+        if let Some(page) = page_idx(field(redaction, "pageIndex"), page_count) {
             let node = session
                 .exchange(json!({"op":"page","index":page}))?
                 .as_u64()
                 .ok_or("invalid PDF page handle")?;
             for key in ["Thumb", "PieceInfo"] {
-                session.exchange(json!({"op":"delete","target":node,"key":key}))?;
+                session.delete(node, key)?;
             }
         }
     }
@@ -97,7 +88,7 @@ pub(super) fn finish_pages(
             && *value < remaining as f64
             && remaining > 1
         {
-            session.exchange(json!({"op":"removePage","index":*value as usize}))?;
+            session.cmd(json!({"op":"removePage","index":*value as usize}))?;
             remaining -= 1;
         }
     }
@@ -112,7 +103,7 @@ pub(super) fn finish_pages(
             .map(|v| v as usize)
             .collect();
         if target.len() == remaining {
-            session.exchange(json!({"op":"reorderPages","indices":target}))?;
+            session.cmd(json!({"op":"reorderPages","indices":target}))?;
         }
     }
     if let Some(fills) = super::super::static_fills::resulting_fills(request, page_count) {
@@ -121,12 +112,10 @@ pub(super) fn finish_pages(
             .as_u64()
             .ok_or("invalid PDF catalog handle")?;
         if matches!(&fills,IpcValue::Array(a) if a.is_empty()) {
-            session.exchange(
-                json!({"op":"delete","target":catalog,"key":"GenOfficeStaticFormFills"}),
-            )?;
+            session.delete(catalog, "GenOfficeStaticFormFills")?;
         } else {
             let text = serde_json::to_string(&json_value(&fills)).map_err(|e| e.to_string())?;
-            session.exchange(json!({"op":"set","target":catalog,"key":"GenOfficeStaticFormFills","value":{"text":text}}))?;
+            session.set(catalog, "GenOfficeStaticFormFills", json!({"text":text}))?;
         }
     }
     Ok(())
@@ -137,14 +126,14 @@ pub(super) fn appearances(session: &mut Session) -> Result<(), String> {
     let mut failed = false;
     for index in fields {
         if session
-            .exchange(json!({"op":"updateFieldAppearance","index":index}))
+            .cmd(json!({"op":"updateFieldAppearance","index":index}))
             .is_err()
         {
             failed = true;
         }
     }
     if failed {
-        session.exchange(json!({"op":"setNeedAppearances"}))?;
+        session.cmd(json!({"op":"setNeedAppearances"}))?;
     }
     Ok(())
 }

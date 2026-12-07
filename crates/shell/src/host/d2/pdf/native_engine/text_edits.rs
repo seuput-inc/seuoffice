@@ -1,10 +1,10 @@
 //! PDF editor text content and final-output verification.
 use super::super::job_source::{
-    ipc_as_num as number, ipc_as_str as text, ipc_field as field, ipc_obj,
+    ipc_as_num as number, ipc_as_str as text, ipc_field as field, ipc_flag as flag, ipc_obj,
     ipc_page_index as page_index,
 };
 use super::super::pdfium_session::{
-    IDENTITY_MATRIX as ID, PdfiumSession, concat_matrix as concat, fpdf, ptr,
+    IDENTITY_MATRIX as ID, PdfiumSession, concat_matrix as concat, finish_with, fpdf, ptr,
     transform_rect as transformed,
 };
 use shell_contract::{IpcValue, runtime::CancelToken};
@@ -219,6 +219,52 @@ fn walk(
     }
     Ok(())
 }
+fn push_group<K: PartialEq, T>(groups: &mut Vec<(K, Vec<T>)>, key: K, item: T) {
+    if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+        list.push(item);
+    } else {
+        groups.push((key, vec![item]));
+    }
+}
+fn walk_page(
+    session: &mut PdfiumSession,
+    page: u64,
+    text_page: u64,
+) -> Result<Vec<TextObject>, String> {
+    let mut objects = Vec::new();
+    walk(
+        session,
+        page,
+        text_page,
+        false,
+        ID,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        0,
+        &mut objects,
+    )?;
+    Ok(objects)
+}
+fn forms_exclusive(
+    tree: &mut Option<super::form_draw_tree::FormDrawTree>,
+    source: &[u8],
+    page_index: usize,
+    objects: &[TextObject],
+    indices: &[usize],
+) -> Result<bool, String> {
+    if !indices.iter().any(|&i| !objects[i].chain.is_empty()) {
+        return Ok(true);
+    }
+    if tree.is_none() {
+        *tree = Some(super::form_draw_tree::FormDrawTree::load(source)?);
+    }
+    Ok(!indices.iter().any(|&i| {
+        !objects[i].chain.is_empty()
+            && !tree
+                .as_ref()
+                .is_some_and(|t| t.exclusive(page_index, &objects[i].ordinals))
+    }))
+}
 fn ordered(objects: &[TextObject]) -> Vec<&TextObject> {
     let mut all = objects.iter().collect::<Vec<_>>();
     all.sort_by(|a, b| b.bounds[3].total_cmp(&a.bounds[3]));
@@ -262,11 +308,7 @@ pub(super) fn verify_text_edits(
             failures.push(skip(original, "page missing from saved output".into()));
             continue;
         };
-        if let Some((_, group)) = pages.iter_mut().find(|(p, _)| *p == page) {
-            group.push(edit)
-        } else {
-            pages.push((page, vec![edit]))
-        }
+        push_group(&mut pages, page, edit);
     }
     for (index, group) in pages {
         if cancel.is_cancelled() {
@@ -281,56 +323,38 @@ pub(super) fn verify_text_edits(
             }
             continue;
         };
-        let result = (|| {
-            let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
-                .ok_or("could not load PDF text page")?;
-            let result: Result<(), String> = (|| {
-                let mut objects = Vec::new();
-                walk(
-                    &mut session,
-                    page,
-                    text_page,
-                    false,
-                    ID,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    0,
-                    &mut objects,
-                )?;
-                let stream = norm(&objects.iter().map(|o| o.text.as_str()).collect::<String>());
-                let visual = norm(
-                    &ordered(&objects)
-                        .iter()
-                        .map(|o| o.text.as_str())
-                        .collect::<String>(),
-                );
-                for edit in group {
-                    let replacement = text(field(edit, "newText")).unwrap_or("");
-                    for line in replacement.split('\n') {
-                        let line = norm(line);
-                        if !line.is_empty() && !stream.contains(&line) && !visual.contains(&line) {
-                            let snippet = line.encode_utf16().take(20).collect::<Vec<_>>();
-                            failures.push(skip(
-                                IpcValue::Number(index as f64),
-                                format!(
-                                    "replacement text missing from saved output (\"{}\")",
-                                    String::from_utf16_lossy(&snippet)
-                                ),
-                            ));
-                            break;
-                        }
+        let result = session.with_text_page(page, |session, text_page| {
+            let objects = walk_page(session, page, text_page)?;
+            let stream = norm(&objects.iter().map(|o| o.text.as_str()).collect::<String>());
+            let visual = norm(
+                &ordered(&objects)
+                    .iter()
+                    .map(|o| o.text.as_str())
+                    .collect::<String>(),
+            );
+            for edit in group {
+                let replacement = text(field(edit, "newText")).unwrap_or("");
+                for line in replacement.split('\n') {
+                    let line = norm(line);
+                    if !line.is_empty() && !stream.contains(&line) && !visual.contains(&line) {
+                        let snippet = line.encode_utf16().take(20).collect::<Vec<_>>();
+                        failures.push(skip(
+                            IpcValue::Number(index as f64),
+                            format!(
+                                "replacement text missing from saved output (\"{}\")",
+                                String::from_utf16_lossy(&snippet)
+                            ),
+                        ));
+                        break;
                     }
                 }
-                Ok(())
-            })();
-            let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
-            result?;
-            closed?;
-            Ok::<(), String>(())
-        })();
-        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page));
-        result?;
-        closed?;
+            }
+            Ok(())
+        });
+        finish_with(result, || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page))?;
+            Ok(())
+        })?;
     }
     Ok(failures)
 }

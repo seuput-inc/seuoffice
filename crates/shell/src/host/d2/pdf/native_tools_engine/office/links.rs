@@ -38,7 +38,7 @@ pub(super) fn tag(
     page: u64,
     chars: &mut [PdfChar],
 ) -> Result<(), PdfiumError> {
-    for name in [
+    if !s.supports_all(&[
         "FPDFLink_Enumerate",
         "FPDFLink_GetAnnotRect",
         "FPDFLink_GetAction",
@@ -47,10 +47,8 @@ pub(super) fn tag(
         "FPDFAction_GetDest",
         "FPDFAction_GetURIPath",
         "FPDFDest_GetDestPageIndex",
-    ] {
-        if !s.supports(name)? {
-            return Ok(());
-        }
+    ])? {
+        return Ok(());
     }
     s.with_buffer(24, |s, scratch| {
         s.write(scratch, 0, &[0, 0, 0, 0])?;

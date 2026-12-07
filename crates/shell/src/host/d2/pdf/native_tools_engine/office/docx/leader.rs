@@ -1,13 +1,8 @@
 //! Exact-position leader rulings and editable table-of-contents entries.
 use super::super::ir::{Direction, TextBlock};
+use super::super::xlsx_styles::escape;
 use super::text::{block_format, paragraph_runs};
 use serde_json::{Value, json};
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
 fn rpr(run: &Value) -> String {
     let mut fonts = Vec::new();
     let mut props = Vec::new();

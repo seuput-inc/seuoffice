@@ -21,6 +21,17 @@ struct RequestFonts {
     faces: HashMap<u64, Vec<u8>>,
     next: u64,
 }
+impl RequestFonts {
+    fn register(&mut self, bytes: Option<Vec<u8>>) -> Result<Value, String> {
+        let Some(bytes) = bytes else {
+            return Ok(Value::Null);
+        };
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or("font descriptors exhausted")?;
+        self.faces.insert(id, bytes);
+        Ok(Value::from(id))
+    }
+}
 
 static RESOURCES: OnceLock<Option<PathBuf>> = OnceLock::new();
 static REQUESTS: LazyLock<Mutex<HashMap<u64, RequestFonts>>> =
@@ -30,10 +41,6 @@ pub(crate) fn configure(resources: Option<PathBuf>) -> Result<(), String> {
     RESOURCES
         .set(resources)
         .map_err(|_| "PDF callbacks already configured".to_owned())
-}
-
-fn requests() -> &'static Mutex<HashMap<u64, RequestFonts>> {
-    &REQUESTS
 }
 
 pub(crate) fn platform() -> Platform {
@@ -46,7 +53,7 @@ pub(crate) fn platform() -> Platform {
     }
 }
 
-fn font_env() -> FontEnv {
+pub(crate) fn font_env() -> FontEnv {
     FontEnv {
         platform: platform(),
         home: dirs::home_dir()
@@ -54,6 +61,26 @@ fn font_env() -> FontEnv {
             .to_string_lossy()
             .into_owned(),
     }
+}
+
+pub(crate) fn subset_font(
+    font: &[u8],
+    text: &str,
+    cancel: &CancelToken,
+    invalid_msg: &str,
+) -> Result<Vec<u8>, String> {
+    let result = crate::engine_host::call_with_progress(
+        "pdf.subsetFont",
+        &json!({"fontBase64": STANDARD.encode(font), "text": text}),
+        cancel,
+        &|_, _| {},
+    )
+    .map_err(|e| e.message)?;
+    let encoded = result
+        .get("fontBase64")
+        .and_then(Value::as_str)
+        .ok_or(invalid_msg)?;
+    STANDARD.decode(encoded).map_err(|e| e.to_string())
 }
 
 fn string<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -121,46 +148,28 @@ pub(crate) fn writeback_font(text: &str, lang: &str) -> Option<Vec<u8>> {
     } else {
         lang.split('-').next().unwrap_or(lang)
     };
+    macro_rules! font_pairs {
+        ($($ps:literal => $fam:literal),* $(,)?) => { &[$(($ps, $fam)),*] };
+    }
     let regional: &[(&str, &str)] = match region {
-        "ko" => &[
-            ("MalgunGothic", "Malgun Gothic"),
-            ("AppleSDGothicNeo-Regular", "Apple SD Gothic Neo"),
-            ("NanumGothic", "NanumGothic"),
-            ("NotoSansCJKkr-Regular", "Noto Sans CJK KR"),
-        ],
-        "ja" => &[
-            ("YuGothic-Regular", "Yu Gothic"),
-            ("Meiryo", "Meiryo"),
-            ("MSGothic", "MS Gothic"),
-            ("HiraginoSans-W3", "Hiragino Sans"),
-            ("NotoSansCJKjp-Regular", "Noto Sans CJK JP"),
-        ],
-        "zh-TW" => &[
-            ("MicrosoftJhengHeiRegular", "Microsoft JhengHei"),
-            ("PMingLiU", "PMingLiU"),
-            ("PingFangTC-Regular", "PingFang TC"),
-            ("NotoSansCJKtc-Regular", "Noto Sans CJK TC"),
-        ],
-        "zh" => &[
-            ("MicrosoftYaHei", "Microsoft YaHei"),
-            ("SimSun", "SimSun"),
-            ("PingFangSC-Regular", "PingFang SC"),
-            ("NotoSansCJKsc-Regular", "Noto Sans CJK SC"),
-        ],
-        "th" => &[
-            ("LeelawadeeUI", "Leelawadee UI"),
-            ("Tahoma", "Tahoma"),
-            ("Thonburi", "Thonburi"),
-        ],
+        "ko" => {
+            font_pairs!("MalgunGothic" => "Malgun Gothic", "AppleSDGothicNeo-Regular" => "Apple SD Gothic Neo", "NanumGothic" => "NanumGothic", "NotoSansCJKkr-Regular" => "Noto Sans CJK KR")
+        }
+        "ja" => {
+            font_pairs!("YuGothic-Regular" => "Yu Gothic", "Meiryo" => "Meiryo", "MSGothic" => "MS Gothic", "HiraginoSans-W3" => "Hiragino Sans", "NotoSansCJKjp-Regular" => "Noto Sans CJK JP")
+        }
+        "zh-TW" => {
+            font_pairs!("MicrosoftJhengHeiRegular" => "Microsoft JhengHei", "PMingLiU" => "PMingLiU", "PingFangTC-Regular" => "PingFang TC", "NotoSansCJKtc-Regular" => "Noto Sans CJK TC")
+        }
+        "zh" => {
+            font_pairs!("MicrosoftYaHei" => "Microsoft YaHei", "SimSun" => "SimSun", "PingFangSC-Regular" => "PingFang SC", "NotoSansCJKsc-Regular" => "Noto Sans CJK SC")
+        }
+        "th" => {
+            font_pairs!("LeelawadeeUI" => "Leelawadee UI", "Tahoma" => "Tahoma", "Thonburi" => "Thonburi")
+        }
         _ => &[],
     };
-    let latin = [
-        ("ArialMT", "Arial"),
-        ("SegoeUI", "Segoe UI"),
-        ("Helvetica", "Helvetica"),
-        ("LiberationSans-Regular", "Liberation Sans"),
-        ("DejaVuSans", "DejaVu Sans"),
-    ];
+    let latin: &[(&str, &str)] = font_pairs!("ArialMT" => "Arial", "SegoeUI" => "Segoe UI", "Helvetica" => "Helvetica", "LiberationSans-Regular" => "Liberation Sans", "DejaVuSans" => "DejaVu Sans");
     let mut locator = FontLocator::new(font_env());
     for (ps, family) in regional.iter().chain(latin.iter()) {
         if let Some(bytes) = locator.find_system_font(ps, family)
@@ -210,12 +219,17 @@ fn recognize(path: &Path, png: Vec<u8>, cancel: &CancelToken) -> Result<Value, S
     let writer = std::thread::spawn(move || stdin.write_all(&png));
     let reader = std::thread::spawn(move || read_limited(stdout));
     let deadline = Instant::now() + TIMEOUT;
+    let abort = |child: &mut std::process::Child,
+                 writer: std::thread::JoinHandle<_>,
+                 reader: std::thread::JoinHandle<_>| {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = writer.join();
+        let _ = reader.join();
+    };
     let status = loop {
         if cancel.is_cancelled() || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
-            let _ = reader.join();
+            abort(&mut child, writer, reader);
             return Err(if cancel.is_cancelled() {
                 "OCR request cancelled"
             } else {
@@ -227,10 +241,7 @@ fn recognize(path: &Path, png: Vec<u8>, cancel: &CancelToken) -> Result<Value, S
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = writer.join();
-                let _ = reader.join();
+                abort(&mut child, writer, reader);
                 return Err(format!("waiting for OCR helper: {error}"));
             }
         }
@@ -304,9 +315,7 @@ pub(crate) fn dispatch(
         }
         return recognize(&path, png, cancel);
     }
-    let mut all = requests()
-        .lock()
-        .map_err(|_| "PDF font state was poisoned")?;
+    let mut all = REQUESTS.lock().map_err(|_| "PDF font state was poisoned")?;
     if cancel.is_cancelled() {
         return Err("PDF callback cancelled".into());
     }
@@ -317,24 +326,14 @@ pub(crate) fn dispatch(
     });
     match operation {
         "pdf.fontResolve" => {
-            let family = string(input, "family")?;
-            let ps_name = string(input, "psName")?;
-            let Some(bytes) = request.locator.find_system_font(ps_name, family) else {
-                return Ok(Value::Null);
-            };
-            let id = request.next;
-            request.next = id.checked_add(1).ok_or("font descriptors exhausted")?;
-            request.faces.insert(id, bytes);
-            Ok(Value::from(id))
+            let bytes = request
+                .locator
+                .find_system_font(string(input, "psName")?, string(input, "family")?);
+            request.register(bytes)
         }
         "pdf.fontFindCovering" => {
-            let Some(bytes) = request.locator.find_font_covering(string(input, "text")?) else {
-                return Ok(Value::Null);
-            };
-            let id = request.next;
-            request.next = id.checked_add(1).ok_or("font descriptors exhausted")?;
-            request.faces.insert(id, bytes);
-            Ok(Value::from(id))
+            let bytes = request.locator.find_font_covering(string(input, "text")?);
+            request.register(bytes)
         }
         "pdf.fontRead" | "pdf.fontCoverage" | "pdf.fontTtc" => {
             let bytes = request
@@ -354,7 +353,7 @@ pub(crate) fn dispatch(
 }
 
 pub(crate) fn close_request(request_id: u64) {
-    if let Ok(mut requests) = requests().lock() {
+    if let Ok(mut requests) = REQUESTS.lock() {
         requests.remove(&request_id);
     }
 }
@@ -367,7 +366,7 @@ mod tests {
     fn font_descriptors_are_request_scoped_and_revoked() {
         let request_id = u64::MAX - 10;
         let other_id = u64::MAX - 11;
-        requests().lock().unwrap().insert(
+        REQUESTS.lock().unwrap().insert(
             request_id,
             RequestFonts {
                 locator: FontLocator::new(font_env()),

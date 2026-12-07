@@ -1,6 +1,7 @@
 //! Selection-style overlay and PDFium-measured segment positioning.
 use super::super::{field, number, text};
 use super::fold::{fold, index_of};
+use crate::host::d2::pdf::job_source::ipc_as_bool as boolean;
 use shell_contract::IpcValue;
 
 fn rgb(value: Option<&IpcValue>) -> Option<[u8; 3]> {
@@ -10,11 +11,8 @@ fn rgb(value: Option<&IpcValue>) -> Option<[u8; 3]> {
     let channel = |i| number(values.get(i)).map(|n| n as u8);
     Some([channel(0)?, channel(1)?, channel(2)?])
 }
-fn boolean(value: Option<&IpcValue>) -> Option<bool> {
-    match value {
-        Some(IpcValue::Bool(value)) => Some(*value),
-        _ => None,
-    }
+fn is_inline_space(unit: u16) -> bool {
+    unit != b'\n' as u16 && char::from_u32(u32::from(unit)).is_some_and(jscompat::is_js_space)
 }
 
 pub(super) fn planned_styles(edit: &IpcValue, planned: &str) -> Option<Vec<Option<RunStyle>>> {
@@ -57,10 +55,7 @@ pub(super) fn planned_styles(edit: &IpcValue, planned: &str) -> Option<Vec<Optio
     }
     let units: Vec<u16> = planned.encode_utf16().collect();
     for i in 1..out.len() {
-        if out[i].is_none()
-            && units[i] != b'\n' as u16
-            && char::from_u32(units[i] as u32).is_some_and(jscompat::is_js_space)
-        {
+        if out[i].is_none() && is_inline_space(units[i]) {
             out[i] = out[i - 1].clone();
         }
     }
@@ -166,11 +161,7 @@ pub(super) fn overlay_styles(
             _ => {}
         }
         // JavaScript regex whitespace on a single UTF-16 code unit.
-        if style.is_none()
-            && index > 0
-            && units[index] != b'\n' as u16
-            && char::from_u32(u32::from(units[index])).is_some_and(jscompat::is_js_space)
-        {
+        if style.is_none() && index > 0 && is_inline_space(units[index]) {
             style = result[index - 1].clone();
         }
         result.push(style);

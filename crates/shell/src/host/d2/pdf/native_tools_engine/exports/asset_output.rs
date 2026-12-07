@@ -1,5 +1,8 @@
 //! Conflict-safe persistence for converted Markdown and its owned assets.
-use super::markdown::{AssetRecord, MarkdownConversion};
+use super::{
+    active as cancelled, fail,
+    markdown::{AssetRecord, MarkdownConversion},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use shell_contract::runtime::CancelToken;
@@ -13,13 +16,6 @@ use std::{
 
 const CURRENT: &str = ".seuoffice-assets.json";
 const LEGACY: &str = ".genoffice-assets.json";
-fn cancelled(token: &CancelToken) -> Result<(), JobFailure> {
-    if token.is_cancelled() {
-        Err(JobFailure::new("cancelled", None))
-    } else {
-        Ok(())
-    }
-}
 fn io(error: std::io::Error, path: &Path, action: &str) -> JobFailure {
     let path = path.to_string_lossy();
     JobFailure::new(
@@ -160,7 +156,7 @@ fn hash(bytes: &[u8]) -> String {
 fn atomic(path: &Path, bytes: &[u8], cancel: &CancelToken) -> Result<(), JobFailure> {
     let path = path
         .to_str()
-        .ok_or_else(|| JobFailure::new("failed", Some("output path is not UTF-8")))?;
+        .ok_or_else(|| fail("output path is not UTF-8"))?;
     super::atomic::write(path, bytes, cancel)
 }
 pub(super) fn write(
@@ -231,7 +227,7 @@ pub(super) fn write(
     let document = output
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| JobFailure::new("failed", Some("invalid Markdown output path")))?;
+        .ok_or_else(|| fail("invalid Markdown output path"))?;
     let next = if !records.is_empty() || old.is_some() {
         Some(
             merge(manifest, document, &records)

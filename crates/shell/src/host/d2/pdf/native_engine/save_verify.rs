@@ -101,37 +101,25 @@ pub(super) fn verification(request: &IpcValue, skips: &SaveSkips) -> Verificatio
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
-        IpcValue::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key.into(), value))
-                .collect(),
-        )
-    }
     #[test]
     fn removed_and_skipped_edits_are_not_verified() {
         let edit = |page, value: &str| {
-            object(vec![
-                ("pageIndex", IpcValue::Number(page)),
-                ("oldText", IpcValue::String(value.into())),
-                ("newText", IpcValue::String(value.into())),
-            ])
+            ipc_obj!(
+                "pageIndex" => IpcValue::Number(page),
+                "oldText" => IpcValue::String(value.into()),
+                "newText" => IpcValue::String(value.into()),
+            )
         };
-        let request = object(vec![
-            ("deletedPages", IpcValue::Array(vec![IpcValue::Number(0.0)])),
-            (
-                "textEdits",
-                IpcValue::Array(vec![edit(0.0, "removed"), edit(2.0, "kept")]),
-            ),
-        ]);
+        let request = ipc_obj!(
+            "deletedPages" => IpcValue::Array(vec![IpcValue::Number(0.0)]),
+            "textEdits" => IpcValue::Array(vec![edit(0.0, "removed"), edit(2.0, "kept")]),
+        );
         let result = verification(&request, &SaveSkips::default());
         assert_eq!(
             result.texts,
-            vec![object(vec![
-                ("pageIndex", IpcValue::Number(1.0)),
-                ("newText", IpcValue::String("kept".into()))
-            ])]
+            vec![
+                ipc_obj!("pageIndex" => IpcValue::Number(1.0), "newText" => IpcValue::String("kept".into()))
+            ]
         );
     }
 }

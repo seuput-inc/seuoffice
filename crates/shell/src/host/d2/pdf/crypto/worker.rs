@@ -32,14 +32,19 @@ fn request_frame(input: &mut impl Read, limit: usize) -> Result<Vec<u8>, String>
     }
     Ok(body)
 }
+fn be_usize(bytes: &[u8], bad: &str, overflow: &str) -> Result<usize, String> {
+    let raw: [u8; 8] = bytes.try_into().map_err(|_| bad)?;
+    usize::try_from(u64::from_be_bytes(raw)).map_err(|_| overflow.into())
+}
 fn part<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
     if input.len() < 8 {
         return Err("invalid signing field length".into());
     }
-    let length = usize::try_from(u64::from_be_bytes(
-        input[..8].try_into().map_err(|_| "invalid signing field")?,
-    ))
-    .map_err(|_| "signing field overflow")?;
+    let length = be_usize(
+        &input[..8],
+        "invalid signing field",
+        "signing field overflow",
+    )?;
     *input = &input[8..];
     if length > input.len() {
         return Err("truncated signing field".into());
@@ -80,12 +85,11 @@ pub(super) fn decode_retry(mut input: &[u8]) -> Result<RetryEvidence, String> {
 
     let mut range = [0usize; 4];
     for (i, value) in range.iter_mut().enumerate() {
-        *value = usize::try_from(u64::from_be_bytes(
-            input[i * 8..i * 8 + 8]
-                .try_into()
-                .map_err(|_| "invalid signing range")?,
-        ))
-        .map_err(|_| "signing range overflow")?;
+        *value = be_usize(
+            &input[i * 8..i * 8 + 8],
+            "invalid signing range",
+            "signing range overflow",
+        )?;
     }
     input = &input[32..];
     let revision = part(&mut input)?.to_vec();
@@ -106,6 +110,7 @@ pub(super) fn decode_retry(mut input: &[u8]) -> Result<RetryEvidence, String> {
 /// Encode the immutable native request without placing secrets in arguments or environment.
 pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, String> {
     use main_core::pdf::system_certificates::SystemCertificateRef;
+    let empty = || Zeroizing::new(Vec::new());
     let (kind, thumbprint, directory, nickname, p12, password) = match source {
         CertificateSource::P12 { p12, password } => (
             "p12",
@@ -113,7 +118,7 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
             None,
             None,
             Zeroizing::new(p12.clone()),
-            Zeroizing::new(password.as_bytes().to_vec()),
+            password.as_str(),
         ),
         CertificateSource::System {
             reference: SystemCertificateRef::Windows { thumbprint },
@@ -123,8 +128,8 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
             Some(thumbprint.clone()),
             None,
             None,
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(store_password.as_deref().unwrap_or("").as_bytes().to_vec()),
+            empty(),
+            store_password.as_deref().unwrap_or(""),
         ),
         CertificateSource::System {
             reference: SystemCertificateRef::Nss { dir, nickname },
@@ -134,8 +139,8 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
             None,
             Some(dir.clone()),
             Some(nickname.clone()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(store_password.as_deref().unwrap_or("").as_bytes().to_vec()),
+            empty(),
+            store_password.as_deref().unwrap_or(""),
         ),
     };
     let metadata = serde_json::to_vec(&serde_json::json!({
@@ -145,13 +150,14 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
     .map_err(|_| "invalid signing metadata")?;
     build_frames(
         [
-            Zeroizing::new(metadata),
-            Zeroizing::new(Vec::new()),
-            p12,
-            password,
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-        ],
+            metadata,
+            Vec::new(),
+            p12.to_vec(),
+            password.as_bytes().to_vec(),
+            Vec::new(),
+            Vec::new(),
+        ]
+        .map(Zeroizing::new),
         None,
     )
 }
@@ -186,13 +192,14 @@ fn document_frames(
         .map_or_else(Vec::new, |visible| visible.png.clone());
     build_frames(
         [
-            Zeroizing::new(metadata),
-            Zeroizing::new(document.to_vec()),
-            Zeroizing::new(candidate.to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(png),
-            Zeroizing::new(packed),
-        ],
+            metadata,
+            document.to_vec(),
+            candidate.to_vec(),
+            Vec::new(),
+            png,
+            packed,
+        ]
+        .map(Zeroizing::new),
         nonce,
     )
 }
@@ -340,17 +347,22 @@ fn send_open_failure(channel: &mut Channel, error: OpenFailure) -> Result<(), St
     }
 }
 fn sign_failure(error: &str) -> &'static str {
-    match error {
-        "cert-password" => "cert-password",
-        "cert-invalid" => "cert-invalid",
-        "cert-no-key" => "cert-no-key",
-        "cert-unsupported-key" => "cert-unsupported-key",
-        "cert-not-exportable" => "cert-not-exportable",
-        "cert-store-tool-missing" => "cert-store-tool-missing",
-        "cert-store-locked" => "cert-store-locked",
-        "cert-store-unsupported" => "cert-store-unsupported",
-        "PDF is encrypted" => "pdf-encrypted",
-        _ => "sign-failed",
+    const CODES: &[&str] = &[
+        "cert-password",
+        "cert-invalid",
+        "cert-no-key",
+        "cert-unsupported-key",
+        "cert-not-exportable",
+        "cert-store-tool-missing",
+        "cert-store-locked",
+        "cert-store-unsupported",
+    ];
+    if let Some(&code) = CODES.iter().find(|&&c| c == error) {
+        code
+    } else if error == "PDF is encrypted" {
+        "pdf-encrypted"
+    } else {
+        "sign-failed"
     }
 }
 fn string(value: &Value, key: &str) -> Option<String> {
@@ -424,27 +436,27 @@ fn pack_opened(chain: &[Vec<u8>]) -> Result<Vec<u8>, String> {
 pub(super) fn unpack_opened(
     mut input: &[u8],
 ) -> Result<(Vec<shell_contract::IpcValue>, Vec<Vec<u8>>), String> {
+    const BAD: &str = "invalid certificate response";
     let chain = chain_from_bytes(part(&mut input)?)?;
-    let summaries: Value =
-        serde_json::from_slice(part(&mut input)?).map_err(|_| "invalid certificate response")?;
+    let summaries: Value = serde_json::from_slice(part(&mut input)?).map_err(|_| BAD)?;
     if !input.is_empty() {
-        return Err("invalid certificate response".into());
+        return Err(BAD.into());
     }
     let summaries = summaries
         .as_array()
-        .ok_or("invalid certificate response")?
+        .ok_or(BAD)?
         .iter()
         .map(|value| {
-            let object = value.as_object().ok_or("invalid certificate response")?;
-            let fields = object
+            let fields = value
+                .as_object()
+                .ok_or(BAD)?
                 .iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        Value::String(value) => shell_contract::IpcValue::String(value.clone()),
-                        Value::Bool(value) => shell_contract::IpcValue::Bool(*value),
-                        _ => return Err("invalid certificate response"),
-                    };
-                    Ok((key.clone(), value))
+                .map(|(key, value)| match value {
+                    Value::String(v) => {
+                        Ok((key.clone(), shell_contract::IpcValue::String(v.clone())))
+                    }
+                    Value::Bool(v) => Ok((key.clone(), shell_contract::IpcValue::Bool(*v))),
+                    _ => Err(BAD),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(shell_contract::IpcValue::Object(fields))
@@ -452,7 +464,7 @@ pub(super) fn unpack_opened(
         .collect::<Result<Vec<_>, &str>>()
         .map_err(str::to_owned)?;
     if chain.is_empty() || chain.len() != summaries.len() {
-        return Err("invalid certificate response".into());
+        return Err(BAD.into());
     }
     Ok((summaries, chain))
 }
@@ -468,12 +480,11 @@ fn read_bundle(input: &mut impl Read, expected: Option<[u8; 32]>) -> Result<Nonc
     }
     let mut sizes = [0usize; FIELDS];
     for (i, size) in sizes.iter_mut().enumerate() {
-        *size = usize::try_from(u64::from_be_bytes(
-            header[32 + i * 8..40 + i * 8]
-                .try_into()
-                .map_err(|_| "invalid signing request size")?,
-        ))
-        .map_err(|_| "signing request size overflow")?;
+        *size = be_usize(
+            &header[32 + i * 8..40 + i * 8],
+            "invalid signing request size",
+            "signing request size overflow",
+        )?;
     }
     let mut fields = Vec::with_capacity(FIELDS);
     for size in sizes {
@@ -487,6 +498,22 @@ enum Identity {
     Windows(main_core::pdf::system_certificates::InPlaceSigner),
 }
 
+fn with_win_store_env<R>(
+    f: impl FnOnce(&main_core::pdf::system_certificates::SystemStoreEnv<'_>) -> R,
+) -> R {
+    use main_core::pdf::system_certificates::{SystemStoreEnv, run_command};
+    let reader = Reader;
+    let now = || chrono::Utc::now().timestamp_millis() as f64;
+    let env = SystemStoreEnv {
+        platform: main_core::pdf::font_locate::Platform::Win32,
+        home: "",
+        run: &run_command,
+        now: &now,
+        certificates: &reader,
+    };
+    f(&env)
+}
+
 impl Identity {
     fn chain(&self) -> &[Vec<u8>] {
         match self {
@@ -498,17 +525,7 @@ impl Identity {
         match self {
             Self::P12(identity) => identity.sign_digest(digest),
             Self::Windows(signer) => {
-                use main_core::pdf::system_certificates::{SystemStoreEnv, run_command};
-                let reader = Reader;
-                let now = || chrono::Utc::now().timestamp_millis() as f64;
-                let env = SystemStoreEnv {
-                    platform: main_core::pdf::font_locate::Platform::Win32,
-                    home: "",
-                    run: &run_command,
-                    now: &now,
-                    certificates: &reader,
-                };
-                signer.sign_digest(&env, digest).map_err(|error| error.code)
+                with_win_store_env(|env| signer.sign_digest(env, digest).map_err(|e| e.code))
             }
         }
     }
@@ -581,23 +598,14 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
             }
             Some("windows-ref") => {
                 use main_core::pdf::system_certificates::{
-                    SystemCertificateRef, SystemIdentity, SystemStoreEnv, open_system_signer,
-                    run_command,
+                    SystemCertificateRef, SystemIdentity, open_system_signer,
                 };
                 let thumbprint = string(&metadata, "thumbprint").ok_or("cert-invalid")?;
                 lock_channel(&channel)?.query(Kind::AdmitFirst, &[])?;
-                let reader = Reader;
-                let now = || chrono::Utc::now().timestamp_millis() as f64;
-                let env = SystemStoreEnv {
-                    platform: main_core::pdf::font_locate::Platform::Win32,
-                    home: "",
-                    run: &run_command,
-                    now: &now,
-                    certificates: &reader,
-                };
-                let identity =
-                    open_system_signer(&SystemCertificateRef::Windows { thumbprint }, None, &env)
-                        .map_err(system_open_failure)?;
+                let identity = with_win_store_env(|env| {
+                    open_system_signer(&SystemCertificateRef::Windows { thumbprint }, None, env)
+                })
+                .map_err(system_open_failure)?;
                 match identity {
                     SystemIdentity::InPlace(signer) => {
                         signer.worker_identity().map_err(|e| e.code)?;
@@ -695,13 +703,14 @@ mod worker_protocol_tests {
     #[test]
     fn private_frames_preserve_fields_and_bind_the_nonce() {
         let fields = [
-            Zeroizing::new(b"{\"op\":\"open\",\"kind\":\"p12\"}".to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(b"synthetic-p12".to_vec()),
-            Zeroizing::new(b"synthetic-password".to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-        ];
+            b"{\"op\":\"open\",\"kind\":\"p12\"}".to_vec(),
+            Vec::new(),
+            b"synthetic-p12".to_vec(),
+            b"synthetic-password".to_vec(),
+            Vec::new(),
+            Vec::new(),
+        ]
+        .map(Zeroizing::new);
         let nonce = [7; 32];
         let (_, frames) = build_frames(fields, Some(nonce)).unwrap();
         assert!(

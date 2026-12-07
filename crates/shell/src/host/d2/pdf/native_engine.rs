@@ -50,18 +50,47 @@ impl NativePdfEngine {
     }
 }
 
+macro_rules! fwd_engine {
+    ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty => $target:path;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> $ret { $target($($arg),*) })*
+    };
+}
+
 impl PdfEngine for NativePdfEngine {
     fn synthetic_save_capability(&self) -> bool {
         false
     }
-    fn prepare_pdf_save(
-        &self,
-        source: &[u8],
-        request: &IpcValue,
-        preserve_unchanged: bool,
-        cancel: &CancelToken,
-    ) -> Result<(Vec<u8>, SaveSkips), String> {
-        save::prepared(source, request, preserve_unchanged, cancel)
+    fwd_engine! {
+        prepare_pdf_save(source: &[u8], request: &IpcValue, preserve_unchanged: bool, cancel: &CancelToken) -> Result<(Vec<u8>, SaveSkips), String> => save::prepared;
+        copy_pdf_to_path(source: &str, target: &str, cancel: &CancelToken) -> Result<(), String> => file_ops::copy_pdf_to_path;
+        read_static_form_fills(bytes: &[u8]) -> Result<IpcValue, String> => page_ops::read_static_form_fills;
+        extract_pages(bytes: &[u8], pages: &IpcValue) -> Result<Vec<u8>, String> => page_ops::extract_pages;
+        insert_pdf(target: &[u8], other: &[u8], after: f64) -> Result<(Vec<u8>, f64), String> => page_ops::insert_pdf;
+        insert_blank_page(bytes: &[u8], after: f64) -> Result<Vec<u8>, String> => page_ops::insert_blank_page;
+        split_pdf(bytes: &[u8], size: f64) -> Result<Vec<Vec<u8>>, String> => page_ops::split_pdf;
+        merge_pages(bytes: &[u8], per_sheet: f64, horizontal: bool, separator: bool) -> Result<Vec<u8>, String> => page_ops::merge_pages;
+        merge_pdf(base: &[u8], others: &[Vec<u8>]) -> Result<(Vec<u8>, f64), String> => page_ops::merge_pdf;
+        replace_pages(target: &[u8], other: &[u8], pages: &IpcValue) -> Result<(Vec<u8>, IpcValue, IpcValue), String> => page_ops::replace_pages;
+        set_page_size(bytes: &[u8], width: f64, height: f64) -> Result<Vec<u8>, String> => page_ops::set_page_size;
+        split_pages(bytes: &[u8], per_page: f64) -> Result<Vec<u8>, String> => page_ops::split_pages;
+        crop_pages(bytes: &[u8], pages: &IpcValue, rect: &IpcValue) -> Result<Vec<u8>, String> => page_ops::crop_pages;
+        shrink(source: &[u8], cancel: &CancelToken) -> Result<Shrunk, String> => shrink::shrink;
+        decrypt_document(bytes: &[u8], password: &str) -> Result<Decrypted, DecryptError> => decrypt::decrypt_document;
+        read_annot_subjects(bytes: &[u8]) -> Result<IpcValue, String> => page_ops::read_annot_subjects;
+        list_page_images(bytes: &[u8], cancel: &CancelToken) -> Result<IpcValue, String> => image_queries::list_page_images;
+        render_image_png(bytes: &[u8], page_index: f64, rect: &IpcValue, scale: f64, cancel: &CancelToken) -> Result<IpcValue, String> => image_queries::render_image_png;
+        render_page_preview_png(bytes: &[u8], request: &IpcValue, cancel: &CancelToken) -> Result<IpcValue, String> => image_queries::render_page_preview_png;
+        can_draw_text(text: &str, font: Option<&str>, bold: bool, italic: bool) -> Result<bool, String> => text_edits::can_draw_text;
+        read_pdf_text(bytes: &[u8], password: Option<&str>) -> Result<PdfText, String> => page_ops::read_pdf_text;
+        read_pdf_signatures(bytes: &[u8]) -> Result<IpcValue, String> => signatures::read_pdf_signatures;
+        describe_certificate(input: &[u8]) -> Option<CertSummary> => crypto::describe_certificate;
+        image_subscription_statuses() -> jscompat::JsonValue => crate::host::net::ai::subscription_statuses;
+        read_note_links(user_data: &str) -> Result<NoteLinks, String> => note_store::read_note_links;
+        find_note_link(user_data: &str, path: &str, hash: &str) -> Result<Option<FoundNoteLink>, String> => note_store::find_note_link;
+        set_note_link(user_data: &str, path: &str, link: &NoteLink) -> Result<(), String> => note_store::set_note_link;
+        update_note_link_doc_hash(user_data: &str, path: &str, hash: &str) -> Result<bool, String> => note_store::update_note_link_doc_hash;
+        update_note_link_doc_hash_guarded(user_data: &str, path: &str, hash: &str, admit: &mut main_core::packages::pdf_structure::files::StoreAdmission<'_>) -> Result<bool, String> => note_store::update_note_link_doc_hash_guarded;
+        document_hash_of_file(path: &str) -> Result<String, String> => note_store::document_hash_of_file;
     }
     fn save_pdf_to_path(
         &self,
@@ -84,14 +113,6 @@ impl PdfEngine for NativePdfEngine {
         cancel: &CancelToken,
     ) -> Result<SaveSkips, String> {
         save::save_to_path(source, target, request, true, cancel)
-    }
-    fn copy_pdf_to_path(
-        &self,
-        source: &str,
-        target: &str,
-        cancel: &CancelToken,
-    ) -> Result<(), String> {
-        file_ops::copy_pdf_to_path(source, target, cancel)
     }
     fn pdf_bytes_with_edits(
         &self,
@@ -121,60 +142,6 @@ impl PdfEngine for NativePdfEngine {
     ) -> Result<Vec<u8>, String> {
         save::bytes_with_edits(source, request, true, cancel)
     }
-    fn read_static_form_fills(&self, bytes: &[u8]) -> Result<IpcValue, String> {
-        page_ops::read_static_form_fills(bytes)
-    }
-    fn extract_pages(&self, bytes: &[u8], pages: &IpcValue) -> Result<Vec<u8>, String> {
-        page_ops::extract_pages(bytes, pages)
-    }
-    fn insert_pdf(
-        &self,
-        target: &[u8],
-        other: &[u8],
-        after: f64,
-    ) -> Result<(Vec<u8>, f64), String> {
-        page_ops::insert_pdf(target, other, after)
-    }
-    fn insert_blank_page(&self, bytes: &[u8], after: f64) -> Result<Vec<u8>, String> {
-        page_ops::insert_blank_page(bytes, after)
-    }
-    fn split_pdf(&self, bytes: &[u8], size: f64) -> Result<Vec<Vec<u8>>, String> {
-        page_ops::split_pdf(bytes, size)
-    }
-    fn merge_pages(
-        &self,
-        bytes: &[u8],
-        per_sheet: f64,
-        horizontal: bool,
-        separator: bool,
-    ) -> Result<Vec<u8>, String> {
-        page_ops::merge_pages(bytes, per_sheet, horizontal, separator)
-    }
-    fn merge_pdf(&self, base: &[u8], others: &[Vec<u8>]) -> Result<(Vec<u8>, f64), String> {
-        page_ops::merge_pdf(base, others)
-    }
-    fn replace_pages(
-        &self,
-        target: &[u8],
-        other: &[u8],
-        pages: &IpcValue,
-    ) -> Result<(Vec<u8>, IpcValue, IpcValue), String> {
-        page_ops::replace_pages(target, other, pages)
-    }
-    fn set_page_size(&self, bytes: &[u8], width: f64, height: f64) -> Result<Vec<u8>, String> {
-        page_ops::set_page_size(bytes, width, height)
-    }
-    fn split_pages(&self, bytes: &[u8], per_page: f64) -> Result<Vec<u8>, String> {
-        page_ops::split_pages(bytes, per_page)
-    }
-    fn crop_pages(
-        &self,
-        bytes: &[u8],
-        pages: &IpcValue,
-        rect: &IpcValue,
-    ) -> Result<Vec<u8>, String> {
-        page_ops::crop_pages(bytes, pages, rect)
-    }
     fn copied_pages_of(
         &self,
         source: &[u8],
@@ -184,36 +151,6 @@ impl PdfEngine for NativePdfEngine {
     ) -> Result<Option<(Vec<u8>, f64)>, String> {
         let edited = save::bytes_with_edits(source, request, true, cancel)?;
         clipboard::copied_pages(&edited, positions, cancel)
-    }
-    fn shrink(&self, source: &[u8], cancel: &CancelToken) -> Result<Shrunk, String> {
-        shrink::shrink(source, cancel)
-    }
-    fn decrypt_document(&self, bytes: &[u8], password: &str) -> Result<Decrypted, DecryptError> {
-        decrypt::decrypt_document(bytes, password)
-    }
-    fn read_annot_subjects(&self, bytes: &[u8]) -> Result<IpcValue, String> {
-        page_ops::read_annot_subjects(bytes)
-    }
-    fn list_page_images(&self, bytes: &[u8], cancel: &CancelToken) -> Result<IpcValue, String> {
-        image_queries::list_page_images(bytes, cancel)
-    }
-    fn render_image_png(
-        &self,
-        bytes: &[u8],
-        page_index: f64,
-        rect: &IpcValue,
-        scale: f64,
-        cancel: &CancelToken,
-    ) -> Result<IpcValue, String> {
-        image_queries::render_image_png(bytes, page_index, rect, scale, cancel)
-    }
-    fn render_page_preview_png(
-        &self,
-        bytes: &[u8],
-        request: &IpcValue,
-        cancel: &CancelToken,
-    ) -> Result<IpcValue, String> {
-        image_queries::render_page_preview_png(bytes, request, cancel)
     }
     fn validate_text_edits(
         &self,
@@ -225,24 +162,6 @@ impl PdfEngine for NativePdfEngine {
             IpcValue::Array(edits) => text_edits::validate_text_edits(bytes, edits, cancel),
             _ => Err("invalid text edits".into()),
         }
-    }
-    fn can_draw_text(
-        &self,
-        text: &str,
-        font: Option<&str>,
-        bold: bool,
-        italic: bool,
-    ) -> Result<bool, String> {
-        text_edits::can_draw_text(text, font, bold, italic)
-    }
-    fn read_pdf_text(&self, bytes: &[u8], password: Option<&str>) -> Result<PdfText, String> {
-        page_ops::read_pdf_text(bytes, password)
-    }
-    fn read_pdf_signatures(&self, bytes: &[u8]) -> Result<IpcValue, String> {
-        signatures::read_pdf_signatures(bytes)
-    }
-    fn describe_certificate(&self, input: &[u8]) -> Option<CertSummary> {
-        crypto::describe_certificate(input)
     }
     fn open_signing_session(
         &self,
@@ -282,9 +201,6 @@ impl PdfEngine for NativePdfEngine {
             self.signing_authority.as_ref(),
         )
     }
-    fn image_subscription_statuses(&self) -> jscompat::JsonValue {
-        crate::host::net::ai::subscription_statuses()
-    }
     fn generate_image(
         &self,
         settings: &str,
@@ -305,40 +221,6 @@ impl PdfEngine for NativePdfEngine {
             cancel,
             crate::host::net::ai::media_tools::generate_image::generate_image,
         )
-    }
-    fn read_note_links(&self, user_data: &str) -> Result<NoteLinks, String> {
-        note_store::read_note_links(user_data)
-    }
-    fn find_note_link(
-        &self,
-        user_data: &str,
-        path: &str,
-        hash: &str,
-    ) -> Result<Option<FoundNoteLink>, String> {
-        note_store::find_note_link(user_data, path, hash)
-    }
-    fn set_note_link(&self, user_data: &str, path: &str, link: &NoteLink) -> Result<(), String> {
-        note_store::set_note_link(user_data, path, link)
-    }
-    fn update_note_link_doc_hash(
-        &self,
-        user_data: &str,
-        path: &str,
-        hash: &str,
-    ) -> Result<bool, String> {
-        note_store::update_note_link_doc_hash(user_data, path, hash)
-    }
-    fn update_note_link_doc_hash_guarded(
-        &self,
-        user_data: &str,
-        path: &str,
-        hash: &str,
-        admit: &mut main_core::packages::pdf_structure::files::StoreAdmission<'_>,
-    ) -> Result<bool, String> {
-        note_store::update_note_link_doc_hash_guarded(user_data, path, hash, admit)
-    }
-    fn document_hash_of_file(&self, path: &str) -> Result<String, String> {
-        note_store::document_hash_of_file(path)
     }
 }
 

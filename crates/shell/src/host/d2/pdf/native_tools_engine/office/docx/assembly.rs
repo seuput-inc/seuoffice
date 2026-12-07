@@ -1,8 +1,9 @@
 //! Assemble analyzed PDF pages into DOCX saver blocks and options.
-use super::super::geometry::Rect;
+use super::super::geometry::{Rect, min_f64};
 use super::super::ir::{FurnitureHf, IrPage, PageBlock, PageColumn, PageSection};
 use super::numbering::Numbering;
 use super::{budget, card, fit, flow, furniture, geometry, image, leader, section, table, text};
+use crate::host::d2::pdf::job_source::json_put;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
@@ -38,6 +39,7 @@ fn sections(page: &IrPage) -> Vec<PageSection> {
         ..Default::default()
     }]
 }
+#[derive(Default)]
 struct State {
     blocks: Vec<Value>,
     current: Option<section::Signature>,
@@ -84,13 +86,38 @@ impl State {
         self.current = Some(sig);
         true
     }
-    fn emit_pins(&mut self, pins: Vec<Value>) {
-        if pins.is_empty() {
-            return;
+    fn open_range(
+        &mut self,
+        sig: section::Signature,
+        page_start: bool,
+        geo: &geometry::Geometry,
+        ranges: &mut [(usize, usize, usize)],
+    ) {
+        if self.open(sig, page_start, geo) && page_start && ranges.len() > 1 {
+            let len = self.blocks.len();
+            let n = ranges.len();
+            ranges[n - 2].2 = len;
+            ranges[n - 1].1 = len;
         }
+    }
+    fn break_if_needed(&mut self) {
         if self.need_break {
             self.blocks.push(spacer(0.0, true));
         }
+    }
+    fn emit_pins(&mut self, page: &IrPage, mut pinned: Vec<&super::super::ir::ImageBlock>) {
+        pinned.sort_by_key(|p| p.z.unwrap_or(0));
+        let mut pins = Vec::new();
+        if let Some(bg) = &page.background_render {
+            pins.push(image::background(bg, page));
+        }
+        for (i, pin) in pinned.iter().enumerate() {
+            pins.push(image::anchored(pin, page, Some(i as i64 + 1)));
+        }
+        if pins.is_empty() {
+            return;
+        }
+        self.break_if_needed();
         self.blocks.push(image::pinned(pins));
         self.need_break = false;
         self.last_table = false;
@@ -246,14 +273,8 @@ pub(super) fn assemble(
         geo.margin_bottom_pt,
     );
     let mut state = State {
-        blocks: vec![],
-        current: None,
-        continuous: false,
-        breaks: 0,
         title: options.get("titlePg") == Some(&json!(true)),
-        force: false,
-        last_table: false,
-        need_break: false,
+        ..Default::default()
     };
     let mut numbering = Numbering::default();
     let links = targets(pages);
@@ -269,13 +290,7 @@ pub(super) fn assemble(
             && let Some(render) = page.render.as_ref()
         {
             let before = state.need_break;
-            let closed = state.open(section::single(page), before, &geo);
-            if closed && before && ranges.len() > 1 {
-                let len = state.blocks.len();
-                let n = ranges.len();
-                ranges[n - 2].2 = len;
-                ranges[n - 1].1 = len;
-            }
+            state.open_range(section::single(page), before, &geo, &mut ranges);
             if state.need_break || state.last_table {
                 state.blocks.push(spacer(0.0, state.need_break));
             }
@@ -288,34 +303,17 @@ pub(super) fn assemble(
         if page.canvas {
             state.force = true;
             let before = state.need_break;
-            let closed = state.open(section::single(page), before, &geo);
-            if closed && before && ranges.len() > 1 {
-                let len = state.blocks.len();
-                let n = ranges.len();
-                ranges[n - 2].2 = len;
-                ranges[n - 1].1 = len;
-            }
-            let mut pinned: Vec<_> = page
+            state.open_range(section::single(page), before, &geo, &mut ranges);
+            let pinned: Vec<_> = page
                 .background_panels
                 .iter()
                 .chain(&page.decor_images)
-                .chain(page.blocks.iter().filter_map(|b| {
-                    if let PageBlock::Image(i) = b {
-                        if i.float.is_some() { Some(i) } else { None }
-                    } else {
-                        None
-                    }
+                .chain(page.blocks.iter().filter_map(|b| match b {
+                    PageBlock::Image(i) if i.float.is_some() => Some(i),
+                    _ => None,
                 }))
                 .collect();
-            pinned.sort_by_key(|p| p.z.unwrap_or(0));
-            let mut pins = Vec::new();
-            if let Some(bg) = &page.background_render {
-                pins.push(image::background(bg, page));
-            }
-            for (i, pin) in pinned.iter().enumerate() {
-                pins.push(image::anchored(pin, page, Some(i as i64 + 1)));
-            }
-            state.emit_pins(pins);
+            state.emit_pins(page, pinned);
             for b in &page.blocks {
                 if flow::is_float(b) {
                     continue;
@@ -325,17 +323,13 @@ pub(super) fn assemble(
                         if t.lines.is_empty() && t.border.is_none() {
                             continue;
                         }
-                        if state.need_break {
-                            state.blocks.push(spacer(0.0, true));
-                        }
+                        state.break_if_needed();
                         state.blocks.push(text::canvas_text(t, page));
                         state.last_table = false;
                     }
                     PageBlock::Table(t) => {
-                        if state.need_break {
-                            state.blocks.push(spacer(0.0, true));
-                        } else if state.last_table {
-                            state.blocks.push(spacer(0.0, false));
+                        if state.need_break || state.last_table {
+                            state.blocks.push(spacer(0.0, state.need_break));
                         }
                         let mut t = t.clone();
                         let pos = json!({"xTwips":jscompat::math_round(t.bounds.x0*20.0),"yTwips":jscompat::math_round((page.height_pt-t.bounds.y1)*20.0)});
@@ -345,9 +339,7 @@ pub(super) fn assemble(
                         state.last_table = true;
                     }
                     PageBlock::Image(i) => {
-                        if state.need_break {
-                            state.blocks.push(spacer(0.0, true));
-                        }
+                        state.break_if_needed();
                         state
                             .blocks
                             .push(json!({"kind":"image","image":image::anchored(i,page,None)}));
@@ -374,9 +366,7 @@ pub(super) fn assemble(
         {
             let before = state.need_break;
             state.open(section::single(page), before, &geo);
-            if state.need_break {
-                state.blocks.push(spacer(0.0, true));
-            }
+            state.break_if_needed();
             state
                 .blocks
                 .push(json!({"kind":"image","image":image::background(bg,page)}));
@@ -394,29 +384,15 @@ pub(super) fn assemble(
             .collect();
         for (si, s) in sections.iter_mut().enumerate() {
             let before = si == 0 && state.need_break;
-            let closed = state.open(section::signature(s, &geo, page), before, &geo);
-            if closed && before && ranges.len() > 1 {
-                let len = state.blocks.len();
-                let n = ranges.len();
-                ranges[n - 2].2 = len;
-                ranges[n - 1].1 = len;
-            }
+            state.open_range(section::signature(s, &geo, page), before, &geo, &mut ranges);
             if si == 0 {
-                let mut pinned: Vec<_> = page
+                let pinned: Vec<_> = page
                     .background_panels
                     .iter()
                     .filter(|p| p.card_id.is_none())
                     .chain(floats.iter())
                     .collect();
-                pinned.sort_by_key(|p| p.z.unwrap_or(0));
-                let mut pins = Vec::new();
-                if let Some(bg) = &page.background_render {
-                    pins.push(image::background(bg, page));
-                }
-                for (i, p) in pinned.iter().enumerate() {
-                    pins.push(image::anchored(p, page, Some(i as i64 + 1)));
-                }
-                state.emit_pins(pins);
+                state.emit_pins(page, pinned);
             }
             let widths = section::column_widths(s, &geo);
             let col_count = s.columns.len();
@@ -436,6 +412,16 @@ pub(super) fn assemble(
                     if flow::is_float(b) {
                         continue;
                     }
+                    let mut take_col_lead = |y1: f64| {
+                        let offset = s.bounds.y1 - y1;
+                        let v = if at_top && offset >= 24.0 {
+                            offset * budget.height_scale
+                        } else {
+                            0.0
+                        };
+                        at_top = false;
+                        v
+                    };
                     if let (Some(card), PageBlock::Text(t)) = (card::card_of(b, page), &*b) {
                         let id = t.card_id.unwrap();
                         if !emitted.insert(id) {
@@ -450,13 +436,7 @@ pub(super) fn assemble(
                             })
                             .collect();
                         let h = card.bounds.height() * budget.height_scale;
-                        let offset = s.bounds.y1 - card.bounds.y1;
-                        let col_lead = if at_top && offset >= 24.0 {
-                            offset * budget.height_scale
-                        } else {
-                            0.0
-                        };
-                        at_top = false;
+                        let col_lead = take_col_lead(card.bounds.y1);
                         let want = (card::spacing(t, card) - card_pad).max(0.0)
                             * budget.spacing_scale
                             + lead
@@ -471,11 +451,7 @@ pub(super) fn assemble(
                             budget.height_scale,
                             page,
                         )?);
-                        card_pad = (members
-                            .iter()
-                            .map(|t| t.bounds.y0)
-                            .fold(f64::INFINITY, f64::min)
-                            - card.bounds.y0)
+                        card_pad = (min_f64(members.iter().map(|t| t.bounds.y0)) - card.bounds.y0)
                             .max(0.0);
                         state.last_table = false;
                         state.need_break = false;
@@ -484,13 +460,7 @@ pub(super) fn assemble(
                         continue;
                     }
                     let h = flow::height(b, &geo, budget.height_scale);
-                    let offset = s.bounds.y1 - b.bounds().y1;
-                    let column_lead = if at_top && offset >= 24.0 {
-                        offset * budget.height_scale
-                    } else {
-                        0.0
-                    };
-                    at_top = false;
+                    let column_lead = take_col_lead(b.bounds().y1);
                     let measured = (flow::spacing(b) - card_pad).max(0.0);
                     card_pad = 0.0;
                     let surplus = if budget.pay_surplus && col_count == 1 {
@@ -627,51 +597,23 @@ pub(super) fn assemble(
             ..Default::default()
         }))
     });
-    geo.section
-        .insert("pageWidth".into(), json!(final_sig.width));
-    geo.section
-        .insert("pageHeight".into(), json!(final_sig.height));
-    geo.section.insert(
-        "orientation".into(),
-        json!(if final_sig.width > final_sig.height {
-            "landscape"
-        } else {
-            "portrait"
-        }),
+    json_put!(geo.section;
+        "pageWidth" => final_sig.width;
+        "pageHeight" => final_sig.height;
+        "orientation" => if final_sig.width > final_sig.height { "landscape" } else { "portrait" };
+        if final_sig.columns > 1 => "columns" => final_sig.columns;
+        if final_sig.columns > 1 => "colSpace" => final_sig.space;
+        some final_sig.widths.filter(|_| final_sig.columns > 1) => "colWidths";
+        if final_sig.columns > 1 && final_sig.bidi => "bidi" => true;
     );
-    if final_sig.columns > 1 {
-        geo.section
-            .insert("columns".into(), json!(final_sig.columns));
-        geo.section
-            .insert("colSpace".into(), json!(final_sig.space));
-        if let Some(widths) = final_sig.widths {
-            geo.section.insert("colWidths".into(), json!(widths));
-        }
-        if final_sig.bidi {
-            geo.section.insert("bidi".into(), json!(true));
-        }
-    }
-    options.insert("section".into(), Value::Object(geo.section));
-    if state.breaks > 0 {
-        options.insert(
-            "sectionStartType".into(),
-            json!(if state.continuous {
-                "continuous"
-            } else {
-                "nextPage"
-            }),
-        );
-    }
-    if let Some(n) = numbering.options() {
-        options.insert("numbering".into(), n);
-    }
     let footnotes = notes(pages);
-    if !footnotes.is_empty() {
-        options.insert("footnotes".into(), json!(footnotes));
-    }
-    if let Some(color) = dominant(pages) {
-        options.insert("pageColor".into(), json!(color));
-    }
+    json_put!(options;
+        raw "section" => Value::Object(geo.section);
+        if state.breaks > 0 => "sectionStartType" => if state.continuous { "continuous" } else { "nextPage" };
+        some_raw numbering.options() => "numbering";
+        if !footnotes.is_empty() => "footnotes" => footnotes;
+        some dominant(pages) => "pageColor";
+    );
     if !state.title {
         options.remove("titlePg");
     }

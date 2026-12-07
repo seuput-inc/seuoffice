@@ -84,6 +84,11 @@ fn unsigned(mut data: &[u8]) -> &[u8] {
     data
 }
 
+const OID_SIGNED_DATA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2];
+const OID_DATA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
+const OID_SHA256: &[u8] = &[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1];
+const OID_RSA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+
 /// Verify a returned forge CMS against the request-bound certificate chain,
 /// authenticated attributes and the actual native signature.
 pub(super) fn verify(
@@ -92,10 +97,6 @@ pub(super) fn verify(
     signed_attributes: &[u8],
     first_signature: &[u8],
 ) -> Result<(), String> {
-    const SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
-    const DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
-    const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-    const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
     let signer = certificate(chain.first().ok_or("missing signer certificate")?)?;
     if signer.public_key().map_err(|error| error.to_string())?.id() != openssl::pkey::Id::RSA {
         return Err("unsupported CMS signer".into());
@@ -103,17 +104,17 @@ pub(super) fn verify(
     let mut input = cms;
     let mut root = expect(&mut input, 0x30)?.body;
     end(input)?;
-    oid(&mut root, SIGNED_DATA)?;
+    oid(&mut root, &OID_SIGNED_DATA[2..])?;
     let mut explicit = expect(&mut root, 0xa0)?.body;
     end(root)?;
     let mut signed = expect(&mut explicit, 0x30)?.body;
     end(explicit)?;
     one(&mut signed)?;
     let mut algorithms = expect(&mut signed, 0x31)?.body;
-    algorithm(&mut algorithms, SHA256)?;
+    algorithm(&mut algorithms, &OID_SHA256[2..])?;
     end(algorithms)?;
     let mut content = expect(&mut signed, 0x30)?.body;
-    oid(&mut content, DATA)?;
+    oid(&mut content, &OID_DATA[2..])?;
     end(content)?;
     let mut certs = expect(&mut signed, 0xa0)?.body;
     for expected in chain {
@@ -151,7 +152,7 @@ pub(super) fn verify(
         return Err("CMS signer serial differs from native identity".into());
     }
     end(identity)?;
-    algorithm(&mut info, SHA256)?;
+    algorithm(&mut info, &OID_SHA256[2..])?;
     let attributes = expect(&mut info, 0xa0)?.whole;
     if signed_attributes.first() != Some(&0x31)
         || attributes.len() != signed_attributes.len()
@@ -159,7 +160,7 @@ pub(super) fn verify(
     {
         return Err("CMS signed attributes differ from native request".into());
     }
-    algorithm(&mut info, RSA)?;
+    algorithm(&mut info, &OID_RSA[2..])?;
     let signature = expect(&mut info, 0x04)?.body;
     end(info)?;
     if signature != first_signature
@@ -201,8 +202,7 @@ pub(super) fn attributes(digest: &[u8], time: &[u8]) -> Vec<u8> {
     const CONTENT_TYPE: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 3];
     const MESSAGE_DIGEST: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 4];
     const SIGNING_TIME: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 5];
-    const DATA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
-    let content_type = sequence(&[CONTENT_TYPE, &der(0x31, DATA)]);
+    let content_type = sequence(&[CONTENT_TYPE, &der(0x31, OID_DATA)]);
     let message_digest = sequence(&[MESSAGE_DIGEST, &der(0x31, &der(0x04, digest))]);
     let signing_time = sequence(&[SIGNING_TIME, &der(0x31, time)]);
     der(0x31, &[content_type, message_digest, signing_time].concat())
@@ -214,10 +214,6 @@ pub(super) fn build(
     attributes: &[u8],
     signature: &[u8],
 ) -> Result<Vec<u8>, String> {
-    const SIGNED_DATA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2];
-    const DATA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
-    const SHA256: &[u8] = &[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1];
-    const RSA: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
     let signer = certificate(chain.first().ok_or("missing signer certificate")?)?;
     let issuer = signer
         .issuer_name()
@@ -235,8 +231,8 @@ pub(super) fn build(
         serial.insert(0, 0);
     }
     let identity = sequence(&[&issuer, &der(2, &serial)]);
-    let hash_algorithm = sequence(&[SHA256, &[5, 0]]);
-    let rsa_algorithm = sequence(&[RSA, &[5, 0]]);
+    let hash_algorithm = sequence(&[OID_SHA256, &[5, 0]]);
+    let rsa_algorithm = sequence(&[OID_RSA, &[5, 0]]);
     if attributes.first() != Some(&0x31) {
         return Err("invalid signed attributes".into());
     }
@@ -250,7 +246,7 @@ pub(super) fn build(
         &rsa_algorithm,
         &der(4, signature),
     ]);
-    let content = sequence(&[DATA]);
+    let content = sequence(&[OID_DATA]);
     let certs = der(0xa0, &chain.concat());
     let signed = sequence(&[
         &[2, 1, 1],
@@ -259,7 +255,7 @@ pub(super) fn build(
         &certs,
         &der(0x31, &info),
     ]);
-    Ok(sequence(&[SIGNED_DATA, &der(0xa0, &signed)]))
+    Ok(sequence(&[OID_SIGNED_DATA, &der(0xa0, &signed)]))
 }
 
 #[cfg(test)]
@@ -276,60 +272,14 @@ pub(super) mod tests {
     pub(in super::super) fn fixture() -> (Vec<Vec<u8>>, Vec<u8>, Vec<u8>, Vec<u8>) {
         use openssl::hash::MessageDigest;
         use openssl::sign::Signer;
-
-        fn wrap(tag: u8, body: &[u8]) -> Vec<u8> {
-            let mut out = vec![tag];
-            if body.len() < 128 {
-                out.push(body.len() as u8);
-            } else {
-                let bytes = body.len().to_be_bytes();
-                let start = bytes.iter().position(|byte| *byte != 0).unwrap();
-                out.push(0x80 | (bytes.len() - start) as u8);
-                out.extend_from_slice(&bytes[start..]);
-            }
-            out.extend_from_slice(body);
-            out
-        }
-        fn seq(parts: &[&[u8]]) -> Vec<u8> {
-            wrap(0x30, &parts.concat())
-        }
         let (key, cert) = super::super::test_identity("Synthetic CMS signer", 1);
-        let der = cert.to_der().unwrap();
-        let chain = vec![der.clone(); 32];
-        let attributes = [0x31, 0];
+        let chain = vec![cert.to_der().unwrap(); 32];
+        let attributes = vec![0x31, 0];
         let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
         signer.update(&attributes).unwrap();
         let signature = signer.sign_to_vec().unwrap();
-        let sha = seq(&[
-            &[6, 9, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
-            &[5, 0],
-        ]);
-        let rsa = seq(&[
-            &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
-            &[5, 0],
-        ]);
-        let identity = seq(&[&cert.issuer_name().to_der().unwrap(), &[2, 1, 1]]);
-        let info = seq(&[
-            &[2, 1, 1],
-            &identity,
-            &sha,
-            &[0xa0, 0],
-            &rsa,
-            &wrap(4, &signature),
-        ]);
-        let content = seq(&[&[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01]]);
-        let signed = seq(&[
-            &[2, 1, 1],
-            &wrap(0x31, &sha),
-            &content,
-            &wrap(0xa0, &chain.concat()),
-            &wrap(0x31, &info),
-        ]);
-        let cms = seq(&[
-            &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02],
-            &wrap(0xa0, &signed),
-        ]);
-        (chain, attributes.to_vec(), signature, cms)
+        let cms = build(&chain, &attributes, &signature).unwrap();
+        (chain, attributes, signature, cms)
     }
 
     #[test]

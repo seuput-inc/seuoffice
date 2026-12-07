@@ -108,117 +108,144 @@ pub(super) fn color(
     };
     Ok((format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]), c[3]))
 }
-#[allow(clippy::too_many_arguments)]
-fn visit(
+pub(super) fn clip_and_form_caps(s: &mut PdfiumSession) -> Result<(bool, bool), PdfiumError> {
+    Ok((
+        s.supports_all(&[
+            "FPDFPageObj_GetClipPath",
+            "FPDFClipPath_CountPaths",
+            "FPDFClipPath_CountPathSegments",
+            "FPDFClipPath_GetPathSegment",
+        ])?,
+        s.supports_all(&["FPDFFormObj_CountObjects", "FPDFFormObj_GetObject"])?,
+    ))
+}
+pub(super) fn intersect_clip(
     s: &mut PdfiumSession,
     obj: u64,
     parent: Matrix,
-    depth: usize,
-    z: usize,
-    mut clip: Option<Rect>,
+    clip: Option<Rect>,
+    f: u64,
+    clips: bool,
+) -> Result<Option<Option<Rect>>, PdfiumError> {
+    let Some(own) = (if clips { clip_box(s, obj, f)? } else { None }) else {
+        return Ok(Some(clip));
+    };
+    let mapped = parent.rect(own);
+    Ok(match clip {
+        Some(old) => intersection(old, mapped).map(Some),
+        None => Some(Some(mapped)),
+    })
+}
+struct PathCtx {
     f: u64,
     u: u64,
     clips: bool,
     forms: bool,
-    out: &mut Vec<RawPath>,
-) -> Result<(), PdfiumError> {
-    let kind = fpdf!(f64 s, "FPDFPageObj_GetType", p0(obj))? as i32;
-    if let Some(own) = if clips { clip_box(s, obj, f)? } else { None } {
-        let mapped = parent.rect(own);
-        clip = Some(if let Some(old) = clip {
-            let Some(intersect) = intersection(old, mapped) else {
+}
+impl PathCtx {
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &self,
+        s: &mut PdfiumSession,
+        obj: u64,
+        parent: Matrix,
+        depth: usize,
+        z: usize,
+        clip: Option<Rect>,
+        out: &mut Vec<RawPath>,
+    ) -> Result<(), PdfiumError> {
+        let kind = fpdf!(f64 s, "FPDFPageObj_GetType", p0(obj))? as i32;
+        let Some(clip) = intersect_clip(s, obj, parent, clip, self.f, self.clips)? else {
+            return Ok(());
+        };
+        if kind == 5 {
+            if depth >= 4 || !self.forms {
                 return Ok(());
-            };
-            intersect
-        } else {
-            mapped
-        });
-    }
-    if kind == 5 {
-        if depth >= 4 || !forms {
+            }
+            let form = parent.compose(matrix(s, obj, self.f)?);
+            let children = fpdf!(f64 s, "FPDFFormObj_CountObjects", p0(obj))? as i32;
+            for i in 0..children {
+                if let Some(child) = fpdf!(handle s, "FPDFFormObj_GetObject", p0(obj), i)? {
+                    self.visit(s, child, form, depth + 1, z, clip, out)?;
+                }
+            }
             return Ok(());
         }
-        let form = parent.compose(matrix(s, obj, f)?);
-        let children = fpdf!(f64 s, "FPDFFormObj_CountObjects", p0(obj))? as i32;
-        for i in 0..children {
-            if let Some(child) = fpdf!(handle s, "FPDFFormObj_GetObject", p0(obj), i)? {
-                visit(s, child, form, depth + 1, z, clip, f, u, clips, forms, out)?;
-            }
+        if kind != 2 {
+            return Ok(());
         }
-        return Ok(());
-    }
-    if kind != 2 {
-        return Ok(());
-    }
-    let drawn = fpdf!(bool s, "FPDFPath_GetDrawMode", p0(obj), ptr(u, 0), ptr(u, 4))?;
-    let (filled, stroked) = if drawn {
-        let b = s.read(u, 0, 8)?;
-        (u32at(&b, 0) != 0, u32at(&b, 4) != 0)
-    } else {
-        (false, false)
-    };
-    if !filled && !stroked {
-        return Ok(());
-    }
-    let transform = parent.compose(matrix(s, obj, f)?);
-    let (fill_color, fill_alpha) = color(s, "FPDFPageObj_GetFillColor", obj, u)?;
-    let (stroke_color, _) = color(s, "FPDFPageObj_GetStrokeColor", obj, u)?;
-    let mut stroke_width = if fpdf!(bool s, "FPDFPageObj_GetStrokeWidth", p0(obj), ptr(f, 0))? {
-        f32at(&s.read(f, 0, 4)?, 0)
-    } else {
-        1.0
-    };
-    let [a, b, c, d, _, _] = transform.0;
-    let scale = (a * d - b * c).abs().sqrt();
-    stroke_width *= if scale == 0.0 { 1.0 } else { scale };
-    let mut paths: Vec<RawSubpath> = Vec::new();
-    let count = fpdf!(f64 s, "FPDFPath_CountSegments", p0(obj))? as i32;
-    for i in 0..count {
-        let Some(seg) = fpdf!(handle s, "FPDFPath_GetPathSegment", p0(obj), i)? else {
-            continue;
+        let drawn = fpdf!(bool s, "FPDFPath_GetDrawMode", p0(obj), ptr(self.u, 0), ptr(self.u, 4))?;
+        let (filled, stroked) = if drawn {
+            let b = s.read(self.u, 0, 8)?;
+            (u32at(&b, 0) != 0, u32at(&b, 4) != 0)
+        } else {
+            (false, false)
         };
-        let kind = fpdf!(f64 s, "FPDFPathSegment_GetType", p0(seg))? as i32;
-        if !fpdf!(bool s, "FPDFPathSegment_GetPoint", p0(seg), ptr(f, 0), ptr(f, 4))? {
-            continue;
+        if !filled && !stroked {
+            return Ok(());
         }
-        let bytes = s.read(f, 0, 8)?;
-        let point = transform.point(f32at(&bytes, 0), f32at(&bytes, 4));
-        if kind == 2 || paths.is_empty() {
-            paths.push(RawSubpath {
-                points: vec![point],
-                line_to: Some(vec![false]),
-                ..Default::default()
-            });
-        } else if let Some(current) = paths.last_mut() {
-            current.points.push(point);
-            if let Some(lines) = current.line_to.as_mut() {
-                lines.push(kind != 1 && kind != 2);
-            }
-            if kind == 1 {
-                current.has_curves = true;
-            }
-        }
-        if fpdf!(bool s, "FPDFPathSegment_GetClose", p0(seg))?
-            && let Some(current) = paths.last_mut()
+        let transform = parent.compose(matrix(s, obj, self.f)?);
+        let (fill_color, fill_alpha) = color(s, "FPDFPageObj_GetFillColor", obj, self.u)?;
+        let (stroke_color, _) = color(s, "FPDFPageObj_GetStrokeColor", obj, self.u)?;
+        let mut stroke_width = if fpdf!(bool s, "FPDFPageObj_GetStrokeWidth", p0(obj), ptr(self.f, 0))?
         {
-            current.closed = true;
+            f32at(&s.read(self.f, 0, 4)?, 0)
+        } else {
+            1.0
+        };
+        let [a, b, c, d, _, _] = transform.0;
+        let scale = (a * d - b * c).abs().sqrt();
+        stroke_width *= if scale == 0.0 { 1.0 } else { scale };
+        let mut paths: Vec<RawSubpath> = Vec::new();
+        let count = fpdf!(f64 s, "FPDFPath_CountSegments", p0(obj))? as i32;
+        for i in 0..count {
+            let Some(seg) = fpdf!(handle s, "FPDFPath_GetPathSegment", p0(obj), i)? else {
+                continue;
+            };
+            let kind = fpdf!(f64 s, "FPDFPathSegment_GetType", p0(seg))? as i32;
+            if !fpdf!(bool s, "FPDFPathSegment_GetPoint", p0(seg), ptr(self.f, 0), ptr(self.f, 4))?
+            {
+                continue;
+            }
+            let bytes = s.read(self.f, 0, 8)?;
+            let point = transform.point(f32at(&bytes, 0), f32at(&bytes, 4));
+            if kind == 2 || paths.is_empty() {
+                paths.push(RawSubpath {
+                    points: vec![point],
+                    line_to: Some(vec![false]),
+                    ..Default::default()
+                });
+            } else if let Some(current) = paths.last_mut() {
+                current.points.push(point);
+                if let Some(lines) = current.line_to.as_mut() {
+                    lines.push(kind != 1 && kind != 2);
+                }
+                if kind == 1 {
+                    current.has_curves = true;
+                }
+            }
+            if fpdf!(bool s, "FPDFPathSegment_GetClose", p0(seg))?
+                && let Some(current) = paths.last_mut()
+            {
+                current.closed = true;
+            }
         }
+        if !paths.is_empty() {
+            out.push(RawPath {
+                subpaths: paths,
+                filled,
+                stroked,
+                fill_color,
+                stroke_color,
+                stroke_width,
+                fill_alpha: Some(fill_alpha as u8),
+                from_form: depth > 0,
+                z: Some(z as i64),
+                clip_box: clip,
+            });
+        }
+        Ok(())
     }
-    if !paths.is_empty() {
-        out.push(RawPath {
-            subpaths: paths,
-            filled,
-            stroked,
-            fill_color,
-            stroke_color,
-            stroke_width,
-            fill_alpha: Some(fill_alpha as u8),
-            from_form: depth > 0,
-            z: Some(z as i64),
-            clip_box: clip,
-        });
-    }
-    Ok(())
 }
 pub(super) fn read_paths(
     s: &mut PdfiumSession,
@@ -227,29 +254,13 @@ pub(super) fn read_paths(
 ) -> Result<Vec<RawPath>, PdfiumError> {
     s.with_buffer(24, |s, f| {
         s.with_buffer(16, |s, u| {
-            let clips = s.supports("FPDFPageObj_GetClipPath")?
-                && s.supports("FPDFClipPath_CountPaths")?
-                && s.supports("FPDFClipPath_CountPathSegments")?
-                && s.supports("FPDFClipPath_GetPathSegment")?;
-            let forms =
-                s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
+            let (clips, forms) = clip_and_form_caps(s)?;
+            let ctx = PathCtx { f, u, clips, forms };
             let count = fpdf!(f64 s, "FPDFPage_CountObjects", p0(page))? as usize;
             let mut out = Vec::new();
             for i in skip..count {
                 if let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", p0(page), i)? {
-                    visit(
-                        s,
-                        obj,
-                        Matrix::IDENTITY,
-                        0,
-                        i,
-                        None,
-                        f,
-                        u,
-                        clips,
-                        forms,
-                        &mut out,
-                    )?;
+                    ctx.visit(s, obj, Matrix::IDENTITY, 0, i, None, &mut out)?;
                 }
             }
             Ok(out)

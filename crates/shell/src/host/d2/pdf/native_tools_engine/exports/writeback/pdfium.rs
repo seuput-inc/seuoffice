@@ -1,6 +1,6 @@
 //! Request-scoped PDFium primitives for writeback reading and editing.
 use super::super::super::super::pdfium_session::{
-    PdfiumSession, f32_le, f64_le, fpdf, ptr, ptr_at, wire_number,
+    PdfiumSession, f32_le, f64_le, finish_with, fpdf, ptr, ptr_at, wire_number,
 };
 use super::analyze::{self, FormChar, TextObject};
 use super::frame::PageFrame;
@@ -10,7 +10,20 @@ use std::collections::HashMap;
 fn rect_at(session: &mut PdfiumSession, name: &str, object: u64) -> Result<Option<Rect>, String> {
     Ok(session
         .call_rect_4ptr(name, object)?
-        .map(|[x0, y0, x1, y1]| Rect { x0, y0, x1, y1 }))
+        .map(|[x0, y0, x1, y1]| Rect::new(x0, y0, x1, y1)))
+}
+fn close_obj(session: &mut PdfiumSession, name: &str, handle: u64) -> Result<(), String> {
+    fpdf!(session, name, ptr(handle))?;
+    Ok(())
+}
+fn set_color(
+    session: &mut PdfiumSession,
+    name: &str,
+    object: u64,
+    c: [u8; 3],
+) -> Result<(), String> {
+    fpdf!(session, name, ptr(object), c[0], c[1], c[2], 255)?;
+    Ok(())
 }
 pub(super) fn frame(session: &mut PdfiumSession, page: u64) -> Result<PageFrame, String> {
     let width = fpdf!(f64 session, "FPDF_GetPageWidthF", ptr(page))?;
@@ -195,14 +208,9 @@ pub(super) fn read_page(
             shapes,
         })
     })();
-    let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
-    match result {
-        Err(e) => Err(e),
-        Ok(result) => {
-            closed?;
-            Ok(result)
-        }
-    }
+    finish_with(result, || {
+        close_obj(session, "FPDFText_ClosePage", text_page)
+    })
 }
 
 pub(super) fn page_count(session: &mut PdfiumSession) -> Result<usize, String> {
@@ -242,19 +250,9 @@ pub(super) struct PageOps {
 
 pub(super) fn load_font(session: &mut PdfiumSession, bytes: &[u8]) -> Result<u64, String> {
     let document = session.document();
-    session.with_buffer_str(bytes.len(), |session, buffer| {
-        session.write(buffer, 0, bytes)?;
-        fpdf!(
-            handle session,
-            "FPDFText_LoadFont",
-            ptr(document),
-            ptr(buffer),
-            bytes.len(),
-            2,
-            1
-        )?
+    session
+        .load_font(document, bytes, true)?
         .ok_or_else(|| "PDFium could not load the embedded font".into())
-    })
 }
 
 pub(super) fn write_page(
@@ -292,15 +290,7 @@ pub(super) fn write_page(
             else {
                 continue;
             };
-            fpdf!(
-                session,
-                "FPDFPageObj_SetFillColor",
-                ptr(path),
-                color[0],
-                color[1],
-                color[2],
-                255
-            )?;
+            set_color(session, "FPDFPageObj_SetFillColor", path, *color)?;
             fpdf!(session, "FPDFPath_SetDrawMode", ptr(path), 1, 0)?;
             fpdf!(session, "FPDFPage_InsertObject", ptr(page), ptr(path))?;
         }
@@ -331,26 +321,10 @@ pub(super) fn write_page(
                     [axes[0], axes[1], axes[2], axes[3], x, y],
                     matrix,
                 )?;
-                fpdf!(
-                    session,
-                    "FPDFPageObj_SetFillColor",
-                    ptr(object),
-                    line.color[0],
-                    line.color[1],
-                    line.color[2],
-                    255
-                )?;
+                set_color(session, "FPDFPageObj_SetFillColor", object, line.color)?;
                 if line.bold {
                     fpdf!(session, "FPDFTextObj_SetTextRenderMode", ptr(object), 2)?;
-                    fpdf!(
-                        session,
-                        "FPDFPageObj_SetStrokeColor",
-                        ptr(object),
-                        line.color[0],
-                        line.color[1],
-                        line.color[2],
-                        255
-                    )?;
+                    set_color(session, "FPDFPageObj_SetStrokeColor", object, line.color)?;
                     fpdf!(
                         session,
                         "FPDFPageObj_SetStrokeWidth",
@@ -367,11 +341,7 @@ pub(super) fn write_page(
         }
         Ok(())
     })();
-    let closed = close_page(session, page);
-    match result {
-        Err(error) => Err(error),
-        Ok(()) => closed,
-    }
+    finish_with(result, || close_page(session, page))
 }
 pub(super) fn save(session: &mut PdfiumSession) -> Result<Vec<u8>, String> {
     Ok(session.save_as_copy()?)
@@ -385,14 +355,7 @@ fn shown_size(
     let page = fpdf!(handle session, "FPDF_LoadPage", ptr(document), index)?
         .ok_or_else(|| format!("could not load page {}", index + 1))?;
     let result = frame(session, page).map(|frame| (frame.width, frame.height));
-    let closed = close_page(session, page);
-    match result {
-        Err(error) => Err(error),
-        Ok(size) => {
-            closed?;
-            Ok(size)
-        }
-    }
+    finish_with(result, || close_page(session, page))
 }
 fn place_xobject(
     session: &mut PdfiumSession,
@@ -408,28 +371,11 @@ fn place_xobject(
     let result = (|| {
         let form = fpdf!(handle session, "FPDF_NewFormObjectFromXObject", ptr(object))?
             .ok_or_else(|| format!("could not place page {}", index + 1))?;
-        fpdf!(
-            session,
-            "FPDFPageObj_Transform",
-            ptr(form),
-            1,
-            0,
-            0,
-            1,
-            wire_number(dx),
-            wire_number(dy)
-        )?;
+        session.transform_obj(form, [1.0, 0.0, 0.0, 1.0, dx, dy])?;
         fpdf!(session, "FPDFPage_InsertObject", ptr(sheet), ptr(form))?;
         Ok(())
     })();
-    let closed = fpdf!(session, "FPDF_CloseXObject", ptr(object));
-    match result {
-        Err(error) => Err(error),
-        Ok(()) => {
-            closed?;
-            Ok(())
-        }
-    }
+    finish_with(result, || close_obj(session, "FPDF_CloseXObject", object))
 }
 pub(super) fn bilingual(session: &mut PdfiumSession, original: &[u8]) -> Result<Vec<u8>, String> {
     let translated = session.document();
@@ -473,31 +419,15 @@ pub(super) fn bilingual(session: &mut PdfiumSession, original: &[u8]) -> Result<
                         }
                         Ok(())
                     })();
-                    let closed = close_page(session, sheet);
-                    match written {
-                        Err(error) => return Err(error),
-                        Ok(()) => closed?,
-                    }
+                    finish_with(written, || close_page(session, sheet))?;
                 }
                 Ok(session.save_doc_as_copy(output)?)
             })();
-            let closed = fpdf!(session, "FPDF_CloseDocument", ptr(output));
-            match output_result {
-                Err(error) => Err(error),
-                Ok(bytes) => {
-                    closed?;
-                    Ok(bytes)
-                }
-            }
+            finish_with(output_result, || {
+                close_obj(session, "FPDF_CloseDocument", output)
+            })
         })();
-        let closed = fpdf!(session, "FPDF_CloseDocument", ptr(source));
-        match result {
-            Err(error) => Err(error),
-            Ok(bytes) => {
-                closed?;
-                Ok(bytes)
-            }
-        }
+        finish_with(result, || close_obj(session, "FPDF_CloseDocument", source))
     })
 }
 
@@ -570,16 +500,12 @@ pub(super) fn render_bitmap(
             for x in 0..width {
                 let src = y * stride + x * bpp;
                 let dst = (y * width + x) * 4;
-                if bpp == 1 {
-                    rgba[dst] = input[src];
-                    rgba[dst + 1] = input[src];
-                    rgba[dst + 2] = input[src];
+                let px = if bpp == 1 {
+                    [input[src], input[src], input[src], 255]
                 } else {
-                    rgba[dst] = input[src + 2];
-                    rgba[dst + 1] = input[src + 1];
-                    rgba[dst + 2] = input[src];
-                }
-                rgba[dst + 3] = 255;
+                    [input[src + 2], input[src + 1], input[src], 255]
+                };
+                rgba[dst..dst + 4].copy_from_slice(&px);
             }
         }
         Ok(Some(super::bitmap::PageBitmap {
@@ -590,12 +516,5 @@ pub(super) fn render_bitmap(
             height_pt: frame.height,
         }))
     })();
-    let closed = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap));
-    match result {
-        Err(error) => Err(error),
-        Ok(value) => {
-            closed?;
-            Ok(value)
-        }
-    }
+    finish_with(result, || close_obj(session, "FPDFBitmap_Destroy", bitmap))
 }

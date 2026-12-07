@@ -1,6 +1,6 @@
 //! Permanent PDFium redaction with preflight against recoverable image and form data.
 
-use super::super::job_source::{ipc_as_num, ipc_field, ipc_num};
+use super::super::job_source::{ipc_as_rect, ipc_field, ipc_num};
 use super::super::pdfium_session::{PdfiumSession, fpdf, ptr, rects_intersect};
 use sha2::{Digest, Sha256};
 use shell_contract::{IpcValue, runtime::CancelToken};
@@ -9,6 +9,13 @@ use std::collections::{HashMap, HashSet};
 fn page(s: &mut PdfiumSession, doc: u64, index: usize) -> Result<u64, String> {
     fpdf!(handle s, "FPDF_LoadPage", ptr(doc), index)?
         .ok_or_else(|| format!("PDFium could not load redaction page {}", index + 1))
+}
+fn ensure_page(ok: bool, msg: &str, index: usize) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{msg} on page {}", index + 1))
+    }
 }
 fn annotation_rect(s: &mut PdfiumSession, annot: u64, index: usize) -> Result<[f64; 4], String> {
     s.annot_rect(annot)?
@@ -124,11 +131,12 @@ fn remove_annotations(
             .ok_or_else(|| format!("PDFium could not inspect annotation on page {}", index + 1))?;
         let hit = rects_intersect(region, annotation_rect(s, annot, index)?);
         fpdf!(s, "FPDFPage_CloseAnnot", ptr(annot))?;
-        if hit && !fpdf!(bool s, "FPDFPage_RemoveAnnot", ptr(page), i)? {
-            return Err(format!(
-                "PDFium could not remove annotation on page {}",
-                index + 1
-            ));
+        if hit {
+            ensure_page(
+                fpdf!(bool s, "FPDFPage_RemoveAnnot", ptr(page), i)?,
+                "PDFium could not remove annotation",
+                index,
+            )?;
         }
     }
     Ok(())
@@ -147,21 +155,13 @@ pub(super) fn apply(
         let index = ipc_num(region, "pageIndex")
             .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
             .ok_or("invalid redaction page")?;
-        let Some(IpcValue::Array(rect)) = ipc_field(region, "rect") else {
-            return Err("invalid redaction rectangle".into());
-        };
-        if rect.len() != 4 {
-            return Err("invalid redaction rectangle".into());
-        }
-        let mut coords = [0.0; 4];
-        for (i, value) in rect.iter().enumerate() {
-            coords[i] = ipc_as_num(Some(value))
-                .filter(|n| n.is_finite() && n.abs() <= 3.402823466e38)
-                .ok_or("invalid redaction rectangle")?;
-        }
-        if coords[0] == coords[2] || coords[1] == coords[3] {
-            return Err("invalid redaction rectangle".into());
-        }
+        let coords = ipc_as_rect(ipc_field(region, "rect"))
+            .filter(|c| {
+                c.iter().all(|n| n.is_finite() && n.abs() <= 3.402823466e38)
+                    && c[0] != c[2]
+                    && c[1] != c[3]
+            })
+            .ok_or("invalid redaction rectangle")?;
         parsed.push((
             index as usize,
             [
@@ -206,26 +206,22 @@ pub(super) fn apply(
         }
         session.with_buffer_str(16, |session, buffer| {
             session.write(buffer, 0, &raw)?;
-            if !fpdf!(bool session, "FPDFAnnot_SetRect", ptr(annot), ptr(buffer))? {
-                return Err(format!(
-                    "PDFium rejected redaction rectangle on page {}",
-                    index + 1
-                ));
-            }
-            Ok(())
+            ensure_page(
+                fpdf!(bool session, "FPDFAnnot_SetRect", ptr(annot), ptr(buffer))?,
+                "PDFium rejected redaction rectangle",
+                index,
+            )
         })?;
-        if !fpdf!(bool session, "EPDFAnnot_SetColor", ptr(annot), 2, 0, 0, 0)? {
-            return Err(format!(
-                "PDFium could not style redaction on page {}",
-                index + 1
-            ));
-        }
-        if !fpdf!(bool session, "EPDFAnnot_ApplyRedaction", ptr(page), ptr(annot))? {
-            return Err(format!(
-                "PDFium could not apply redaction on page {}",
-                index + 1
-            ));
-        }
+        ensure_page(
+            fpdf!(bool session, "EPDFAnnot_SetColor", ptr(annot), 2, 0, 0, 0)?,
+            "PDFium could not style redaction",
+            index,
+        )?;
+        ensure_page(
+            fpdf!(bool session, "EPDFAnnot_ApplyRedaction", ptr(page), ptr(annot))?,
+            "PDFium could not apply redaction",
+            index,
+        )?;
         let blackout = fpdf!(
             handle session,
             "FPDFPageObj_CreateNewRect",
@@ -242,12 +238,11 @@ pub(super) fn apply(
         }
         fpdf!(session, "FPDFPage_InsertObject", ptr(page), ptr(blackout))?;
         fpdf!(session, "FPDFPage_CloseAnnot", ptr(annot))?;
-        if !fpdf!(bool session, "FPDFPage_GenerateContent", ptr(page))? {
-            return Err(format!(
-                "PDFium could not serialize redaction on page {}",
-                index + 1
-            ));
-        }
+        ensure_page(
+            fpdf!(bool session, "FPDFPage_GenerateContent", ptr(page))?,
+            "PDFium could not serialize redaction",
+            index,
+        )?;
         fpdf!(session, "FPDF_ClosePage", ptr(page))?;
     }
     Ok(session.save_as_copy()?)

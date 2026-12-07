@@ -209,7 +209,9 @@ mod tests {
         assert_eq!(
             turned
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| p[0])
                 .collect::<Vec<_>>(),
             vec![3, 1, 4, 2]
@@ -218,7 +220,9 @@ mod tests {
         assert_eq!(
             reflected
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| p[0])
                 .collect::<Vec<_>>(),
             vec![2, 1, 4, 3]

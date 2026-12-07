@@ -14,8 +14,8 @@ pub(super) struct FormDrawTree {
     draws: HashMap<ObjectId, usize>,
 }
 
-fn dictionary<'a>(doc: &'a Document, value: &'a Object) -> Option<&'a Dictionary> {
-    doc.dereference(value).ok()?.1.as_dict().ok()
+fn deref_dict<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Dictionary> {
+    doc.dereference(dict.get(key).ok()?).ok()?.1.as_dict().ok()
 }
 
 fn page_resources(doc: &Document, page: ObjectId) -> Option<&Dictionary> {
@@ -23,8 +23,8 @@ fn page_resources(doc: &Document, page: ObjectId) -> Option<&Dictionary> {
     let mut visited = HashSet::new();
     while visited.insert(current) {
         let node = doc.get_dictionary(current).ok()?;
-        if let Ok(value) = node.get(b"Resources") {
-            return dictionary(doc, value);
+        if let Some(res) = deref_dict(doc, node, b"Resources") {
+            return Some(res);
         }
         current = node.get(b"Parent").ok()?.as_reference().ok()?;
     }
@@ -127,9 +127,7 @@ fn form_children(
 ) -> Option<Vec<ObjectId>> {
     let text: String = content.iter().copied().map(char::from).collect();
     let code = js_regex!(r"\bBI\b[\s\S]*?\bEI\b", "g").replace_all(&text, |_| " ".to_owned());
-    let xobjects = resources
-        .and_then(|r| r.get(b"XObject").ok())
-        .and_then(|value| dictionary(doc, value));
+    let xobjects = resources.and_then(|r| deref_dict(doc, r, b"XObject"));
     let mut children = Vec::new();
     for found in js_regex!(r"/([^\s/\[\]<>(){}%]+)\s+Do\b", "g").find_iter(&code) {
         let Some(name) = found.get(1) else { continue };
@@ -170,11 +168,7 @@ fn cache_children(
             .ok()
             .and_then(|value| value.as_stream().ok())
             .and_then(|stream: &Stream| {
-                let resources = stream
-                    .dict
-                    .get(b"Resources")
-                    .ok()
-                    .and_then(|value| dictionary(doc, value));
+                let resources = deref_dict(doc, &stream.dict, b"Resources");
                 form_children(doc, resources, &decode_stream(doc, stream)?)
             })
     });

@@ -1,7 +1,10 @@
 //! Apply matched edits in stable page-object order.
-use super::super::super::pdfium_session::{PdfiumError, f32_le, fpdf, ptr, wire_number};
+use super::super::super::pdfium_session::{finish_with, fpdf, ptr, wire_number};
 use super::super::form_draw_tree::{FormDrawTree, lift};
-use super::{ID, PdfiumSession, TextObject, field, number, page_index, text, walk};
+use super::{
+    PdfiumSession, TextObject, field, flag, forms_exclusive, number, page_index, push_group, text,
+    walk_page,
+};
 use super::{matching, rebuild};
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 use std::collections::{HashMap, HashSet};
@@ -21,9 +24,6 @@ fn skip(edit: &V, reason: impl Into<String>) -> V {
         fields.push(("__previewProbe".into(), id.clone()))
     }
     V::Object(fields)
-}
-fn flag(edit: &V, key: &str) -> bool {
-    matches!(field(edit, key), Some(V::Bool(true)))
 }
 fn reusable(
     edit: &V,
@@ -94,13 +94,7 @@ fn bold(session: &mut PdfiumSession, object: u64) -> Result<(), String> {
             [c[0] as u8, c[1] as u8, c[2] as u8, alpha]
         })
         .unwrap_or([0, 0, 0, 255]);
-    let size = session.with_buffer(4, |s, b| -> Result<f64, PdfiumError> {
-        if !fpdf!(bool s, "FPDFTextObj_GetFontSize", ptr(object), ptr(b))? {
-            Ok(1.0)
-        } else {
-            f32_le(&s.read(b, 0, 4)?, 0)
-        }
-    })?;
+    let size = session.obj_font_size(object)?.unwrap_or(1.0);
     let m = session.obj_matrix(object)?;
     let width = size * m[0].hypot(m[1]) * 0.035;
     fpdf!(session, "FPDFTextObj_SetTextRenderMode", ptr(object), 2)?;
@@ -155,18 +149,7 @@ fn apply_page(
     skips: &mut Vec<V>,
     cancel: &CancelToken,
 ) -> Result<(usize, bool), String> {
-    let mut objects = Vec::new();
-    walk(
-        session,
-        page,
-        text_page,
-        false,
-        ID,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        0,
-        &mut objects,
-    )?;
+    let mut objects = walk_page(session, page, text_page)?;
     let mut claimed = HashSet::new();
     let mut plans = Vec::new();
     for edit in edits {
@@ -184,26 +167,12 @@ fn apply_page(
                     skips.push(skip(edit, "overlaps another pending text edit"));
                     continue;
                 }
-                if matched
-                    .indices
-                    .iter()
-                    .any(|i| !objects[*i].chain.is_empty())
-                {
-                    if tree.is_none() {
-                        *tree = Some(FormDrawTree::load(source)?)
-                    }
-                    if matched.indices.iter().any(|i| {
-                        !objects[*i].chain.is_empty()
-                            && !tree.as_ref().is_some_and(|tree| {
-                                tree.exclusive(page_index, &objects[*i].ordinals)
-                            })
-                    }) {
-                        skips.push(skip(
-                            edit,
-                            "the text lives in a template that is drawn more than once",
-                        ));
-                        continue;
-                    }
+                if !forms_exclusive(tree, source, page_index, &objects, &matched.indices)? {
+                    skips.push(skip(
+                        edit,
+                        "the text lives in a template that is drawn more than once",
+                    ));
+                    continue;
                 }
                 for i in &matched.indices {
                     claimed.insert(objects[*i].handle);
@@ -370,9 +339,7 @@ pub(super) fn erase(
         fields.push(("__previewProbe".into(), V::String(i.to_string())));
         edits.push(V::Object(fields));
     }
-    let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
-        .ok_or("could not load PDF text page")?;
-    let result: Result<Vec<bool>, String> = (|| {
+    session.with_text_page(page, |session, text_page| {
         let refs = edits.iter().collect::<Vec<_>>();
         let mut failures = Vec::new();
         let mut tree = None;
@@ -397,15 +364,11 @@ pub(super) fn erase(
                 text(field(&failure, "__previewProbe")).and_then(|s| s.parse::<usize>().ok())
                 && let Some(v) = ok.get_mut(i)
             {
-                *v = false
+                *v = false;
             }
         }
         Ok(ok)
-    })();
-    let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
-    let result = result?;
-    closed?;
-    Ok(result)
+    })
 }
 pub(super) fn apply<F>(
     bytes: &[u8],
@@ -432,11 +395,7 @@ where
             skipped.push(skip(edit, "page does not exist"));
             continue;
         };
-        if let Some((_, v)) = groups.iter_mut().find(|(p, _)| *p == page) {
-            v.push(edit)
-        } else {
-            groups.push((page, vec![edit]))
-        }
+        push_group(&mut groups, page, edit);
     }
     let mut applied = 0;
     let mut cff = false;
@@ -446,11 +405,9 @@ where
         }
         let page = fpdf!(handle session, "FPDF_LoadPage", ptr(doc), index)?
             .ok_or_else(|| format!("could not load page {}", index + 1))?;
-        let result = (|| {
-            let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
-                .ok_or("could not load PDF text page")?;
-            let result = apply_page(
-                &mut session,
+        let result = session.with_text_page(page, |session, text_page| {
+            let (done, embedded) = apply_page(
+                session,
                 doc,
                 page,
                 text_page,
@@ -460,20 +417,18 @@ where
                 &mut tree,
                 &mut skipped,
                 cancel,
-            );
-            let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
-            let (done, embedded) = result?;
-            closed?;
+            )?;
             if done > 0 && !fpdf!(bool session, "FPDFPage_GenerateContent", ptr(page))? {
                 return Err(format!("could not regenerate page {}", index + 1));
             }
             applied += done;
             cff |= embedded;
             Ok(())
-        })();
-        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page));
-        result?;
-        closed?;
+        });
+        finish_with(result, || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page))?;
+            Ok(())
+        })?;
     }
     if applied == 0 {
         return Ok((bytes.to_vec(), skipped));

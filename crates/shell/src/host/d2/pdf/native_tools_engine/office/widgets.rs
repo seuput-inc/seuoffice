@@ -1,22 +1,9 @@
 //! AcroForm text, checkbox and radio widgets as positioned glyphs.
 use super::geometry::Rect;
 use super::ir::PdfChar;
-use super::script::{east_asian, script_of};
+use super::ocr::weight;
+use super::script::script_of;
 use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, f32_le, fpdf, ptr};
-use serde_json::{Value, json};
-fn weight(c: char) -> f64 {
-    if east_asian(script_of(c as u32)) {
-        1.0
-    } else if c == ' ' {
-        0.4
-    } else if c.is_ascii_digit() || c.is_ascii_uppercase() {
-        0.6
-    } else if ".,:;!'\"|()[]{}".contains(c) {
-        0.3
-    } else {
-        0.5
-    }
-}
 fn glyph(c: char, b: Rect, baseline: f64, size: f64, font: &str) -> PdfChar {
     let code = c as u32;
     PdfChar {
@@ -130,34 +117,11 @@ fn text_chars(bounds: Rect, value: &str, multiline: bool, requested: f64) -> Vec
     }
     out
 }
-fn allocated_string(
-    s: &mut PdfiumSession,
-    name: &str,
-    args: &[Value],
-) -> Result<String, PdfiumError> {
-    let mut query = args.to_vec();
-    query.extend([json!(0), json!(0)]);
-    let len = s.call_f64(name, &query)? as usize;
-    if len <= 2 {
-        return Ok(String::new());
-    }
-    s.with_buffer(len, |s, buffer| {
-        let mut read = args.to_vec();
-        read.extend([ptr(buffer), json!(len)]);
-        s.call_f64(name, &read)?;
-        s.read_utf16le(buffer, len)
-    })
-}
 fn annot_string(s: &mut PdfiumSession, annot: u64, key: &str) -> Result<String, PdfiumError> {
     if !s.supports("FPDFAnnot_GetStringValue")? {
         return Ok(String::new());
     }
-    s.with_buffer(key.len() + 1, |s, b| {
-        let mut k = key.as_bytes().to_vec();
-        k.push(0);
-        s.write(b, 0, &k)?;
-        allocated_string(s, "FPDFAnnot_GetStringValue", &[ptr(annot), ptr(b)])
-    })
+    s.annot_string(annot, key)
 }
 fn one(
     s: &mut PdfiumSession,
@@ -170,17 +134,12 @@ fn one(
         return Ok(empty());
     }
     let kind = fpdf!(f64 s, "FPDFAnnot_GetFormFieldType", ptr(form), ptr(annot))? as i32;
-    if !matches!(kind, 2 | 3 | 6) || !fpdf!(bool s, "FPDFAnnot_GetRect", ptr(annot), ptr(scratch))?
-    {
+    if !matches!(kind, 2 | 3 | 6) {
         return Ok(empty());
     }
-    let bytes = s.read(scratch, 0, 16)?;
-    let (a, b, c, d) = (
-        f32_le(&bytes, 0)?,
-        f32_le(&bytes, 4)?,
-        f32_le(&bytes, 8)?,
-        f32_le(&bytes, 12)?,
-    );
+    let Some([a, b, c, d]) = s.annot_rect(annot)? else {
+        return Ok(empty());
+    };
     let bounds = Rect::new(a.min(c), b.min(d), a.max(c), b.max(d));
     if kind == 6 {
         let flags = if s.supports("FPDFAnnot_GetFormFieldFlags")? {
@@ -192,8 +151,7 @@ fn one(
             return Ok(empty());
         }
         let value = if s.supports("FPDFAnnot_GetFormFieldValue")? {
-            let value =
-                allocated_string(s, "FPDFAnnot_GetFormFieldValue", &[ptr(form), ptr(annot)])?;
+            let value = s.utf16_call("FPDFAnnot_GetFormFieldValue", &[ptr(form), ptr(annot)])?;
             if value.is_empty() {
                 annot_string(s, annot, "V")?
             } else {
@@ -251,7 +209,7 @@ pub(super) fn read(
     doc: u64,
     page: u64,
 ) -> Result<(Vec<PdfChar>, Vec<PdfChar>), PdfiumError> {
-    for name in [
+    if !s.supports_all(&[
         "FPDFPage_GetAnnotCount",
         "FPDFPage_GetAnnot",
         "FPDFPage_CloseAnnot",
@@ -263,10 +221,8 @@ pub(super) fn read(
         "PDFiumExt_InitFormFillEnvironment",
         "PDFiumExt_ExitFormFillEnvironment",
         "PDFiumExt_CloseFormFillInfo",
-    ] {
-        if !s.supports(name)? {
-            return Ok((Vec::new(), Vec::new()));
-        }
+    ])? {
+        return Ok((Vec::new(), Vec::new()));
     }
     let total = fpdf!(f64 s, "FPDFPage_GetAnnotCount", ptr(page))? as i32;
     if total <= 0 {
@@ -284,18 +240,14 @@ pub(super) fn read(
             if s.supports("FORM_OnAfterLoadPage")? {
                 fpdf!(s, "FORM_OnAfterLoadPage", ptr(page), ptr(form))?;
             }
-            s.with_buffer(16, |s, scratch| {
+            s.with_buffer(4, |s, scratch| {
                 let (mut glyphs, mut text) = (Vec::new(), Vec::new());
                 for i in 0..total {
                     let Some(annot) = fpdf!(handle s, "FPDFPage_GetAnnot", ptr(page), i)? else {
                         continue;
                     };
-                    let result = one(s, form, annot, scratch);
-                    let close = fpdf!(s, "FPDFPage_CloseAnnot", ptr(annot));
-                    let (g, t) = match (result, close) {
-                        (Err(error), _) | (Ok(_), Err(error)) => return Err(error),
-                        (Ok(value), Ok(_)) => value,
-                    };
+                    let res = one(s, form, annot, scratch);
+                    let (g, t) = s.finish_close(res, "FPDFPage_CloseAnnot", annot)?;
                     glyphs.extend(g);
                     text.extend(t);
                 }
@@ -307,17 +259,13 @@ pub(super) fn read(
             Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
-        let exit = fpdf!(s, "PDFiumExt_ExitFormFillEnvironment", ptr(form));
-        match (work, before, exit) {
-            (Err(error), _, _) | (Ok(_), Err(error), _) | (Ok(_), Ok(()), Err(error)) => Err(error),
-            (Ok(value), Ok(()), Ok(_)) => Ok(value),
-        }
+        let work = match (work, before) {
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            (Ok(v), Ok(())) => Ok(v),
+        };
+        s.finish_close(work, "PDFiumExt_ExitFormFillEnvironment", form)
     })();
-    let close = fpdf!(s, "PDFiumExt_CloseFormFillInfo", ptr(info));
-    match (result, close) {
-        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-        (Ok(value), Ok(_)) => Ok(value),
-    }
+    s.finish_close(result, "PDFiumExt_CloseFormFillInfo", info)
 }
 pub(super) fn insert(chars: &mut Vec<PdfChar>, mut glyphs: Vec<PdfChar>, text: Vec<PdfChar>) {
     chars.extend(text);

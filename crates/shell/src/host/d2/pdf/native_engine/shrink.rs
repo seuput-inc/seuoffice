@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::Write;
 
 const MAX_DIMENSION: f64 = 2480.0;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Stream {
     reference: String,
     subtype: String,
@@ -26,11 +26,15 @@ struct Stream {
     #[cfg(test)]
     bytes: Vec<u8>,
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Candidate {
-    width: f64,
-    height: f64,
-    channels: usize,
+macro_rules! shrink_structs {
+    ($($(#[$m:meta])* struct $name:ident { $($f:ident : $ty:ty),* $(,)? })*) => {
+        $($(#[$m])* struct $name { $($f: $ty),* })*
+    };
+}
+shrink_structs! {
+    #[derive(Debug, Clone, Copy, PartialEq)] struct Candidate { width: f64, height: f64, channels: usize }
+    #[derive(Debug)] struct Replacement { reference: String, bytes: Vec<u8>, geometry: Option<(usize, usize)> }
+    #[derive(Debug, Default)] struct Plan { replacements: Vec<Replacement>, streams: usize, images: usize }
 }
 impl Stream {
     fn from_value(v: &Value) -> Result<Self, String> {
@@ -92,26 +96,19 @@ impl Stream {
         })
     }
 }
-#[derive(Debug)]
-struct Replacement {
-    reference: String,
-    bytes: Vec<u8>,
-    geometry: Option<(usize, usize)>,
-}
-#[derive(Debug, Default)]
-struct Plan {
-    replacements: Vec<Replacement>,
-    streams: usize,
-    images: usize,
+fn check_cancel(cancel: &CancelToken) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        Err("PDF shrink cancelled".into())
+    } else {
+        Ok(())
+    }
 }
 fn inflate(bytes: &[u8], cancel: &CancelToken) -> Result<Option<Vec<u8>>, String> {
     let mut decoder = Decompress::new(true);
     let mut out = Vec::new();
     let mut chunk = [0u8; 65536];
     loop {
-        if cancel.is_cancelled() {
-            return Err("PDF shrink cancelled".into());
-        }
+        check_cancel(cancel)?;
         let read = decoder.total_in();
         let written = decoder.total_out();
         let Ok(status) =
@@ -136,14 +133,10 @@ fn inflate(bytes: &[u8], cancel: &CancelToken) -> Result<Option<Vec<u8>>, String
 fn deflate(bytes: &[u8], cancel: &CancelToken) -> Result<Vec<u8>, String> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
     for chunk in bytes.chunks(65536) {
-        if cancel.is_cancelled() {
-            return Err("PDF shrink cancelled".into());
-        }
+        check_cancel(cancel)?;
         encoder.write_all(chunk).map_err(|e| e.to_string())?;
     }
-    if cancel.is_cancelled() {
-        return Err("PDF shrink cancelled".into());
-    }
+    check_cancel(cancel)?;
     encoder.finish().map_err(|e| e.to_string())
 }
 fn resample(
@@ -162,9 +155,7 @@ fn resample(
         .map_err(|e| format!("PDF image allocation failed: {e}"))?;
     out.resize(len, 0);
     for y in 0..new_height {
-        if cancel.is_cancelled() {
-            return Err("PDF shrink cancelled".into());
-        }
+        check_cancel(cancel)?;
         let sy = (candidate.height - 1.0)
             .min(((y as f64 + 0.5) * candidate.height / new_height as f64).floor());
         for x in 0..new_width {
@@ -204,9 +195,7 @@ fn plan(
     }
     let mut result = Plan::default();
     for i in 0..streams.len() {
-        if cancel.is_cancelled() {
-            return Err("PDF shrink cancelled".into());
-        }
+        check_cancel(cancel)?;
         if streams[i].subtype == "/Image" {
             let Some(candidate) = streams[i].candidate() else {
                 continue;
@@ -278,9 +267,7 @@ fn plan(
             result.streams += 1;
         }
     }
-    if cancel.is_cancelled() {
-        return Err("PDF shrink cancelled".into());
-    }
+    check_cancel(cancel)?;
     Ok(result)
 }
 pub(super) fn shrink(source: &[u8], cancel: &CancelToken) -> Result<Shrunk, String> {
@@ -333,18 +320,10 @@ mod tests {
     fn stream(reference: &str, bytes: Vec<u8>) -> Stream {
         Stream {
             reference: reference.into(),
-            subtype: String::new(),
             filter: "/FlateDecode".into(),
-            width: 0.0,
-            height: 0.0,
             bits: 8.0,
-            color: None,
-            decode_parms: false,
-            matte: false,
-            mask_present: false,
-            mask_ref: None,
-            mask_is_stream: false,
             bytes,
+            ..Default::default()
         }
     }
     fn encoded(bytes: &[u8], compression: Compression) -> Vec<u8> {
@@ -398,6 +377,13 @@ mod tests {
         cancelled.cancel();
         assert!(run(vec![replacement], &cancelled).is_err());
     }
+    fn masked_base() -> Stream {
+        let mut base = image("1:0", 2481, 1);
+        base.mask_present = true;
+        base.mask_ref = Some("2:0".into());
+        base.mask_is_stream = true;
+        base
+    }
     #[test]
     fn image_resampling_preserves_channels_and_source_masks_order() {
         let candidate = Candidate {
@@ -410,10 +396,7 @@ mod tests {
             resample(&pixels, candidate, 2, 1, &CancelToken::default()).unwrap(),
             vec![15, 16, 17, 21, 22, 23]
         );
-        let mut base = image("1:0", 2481, 1);
-        base.mask_present = true;
-        base.mask_ref = Some("2:0".into());
-        base.mask_is_stream = true;
+        let base = masked_base();
         let mask = image("2:0", 2481, 1);
         let both = run(vec![base.clone(), mask.clone()], &CancelToken::default()).unwrap();
         assert_eq!((both.images, both.streams), (2, 0));
@@ -427,10 +410,7 @@ mod tests {
     }
     #[test]
     fn retains_images_with_incompatible_masks_predictors_and_colors() {
-        let mut base = image("1:0", 2481, 1);
-        base.mask_present = true;
-        base.mask_ref = Some("2:0".into());
-        base.mask_is_stream = true;
+        let base = masked_base();
         let mut mask = image("2:0", 2481, 1);
         mask.matte = true;
         let mut predicted = image("3:0", 2481, 1);

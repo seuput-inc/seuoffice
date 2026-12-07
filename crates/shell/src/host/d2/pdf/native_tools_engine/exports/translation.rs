@@ -1,5 +1,7 @@
 //! Translation derivation and stored AI readings for PDF structure trees.
-use crate::host::d2::pdf::job_source::{ipc_array as a, ipc_field_or as field, ipc_str_or as s};
+use crate::host::d2::pdf::job_source::{
+    ipc_array as a, ipc_as_array, ipc_as_str, ipc_field_or as field, ipc_obj, ipc_str_or as s,
+};
 use main_core::packages::pdf_structure::{
     keys::{KeyUnit, translation_block_keys},
     tree_inline::InlineRun,
@@ -11,10 +13,10 @@ use std::path::Path;
 
 mod readings;
 fn text(v: &V) -> &str {
-    if let V::String(s) = v { s } else { "" }
+    ipc_as_str(Some(v)).unwrap_or("")
 }
 fn arr(v: &V) -> &[V] {
-    if let V::Array(v) = v { v } else { &[] }
+    ipc_as_array(Some(v))
 }
 fn set(v: &mut V, key: &str, value: V) {
     if let V::Object(fields) = v {
@@ -33,14 +35,26 @@ fn remove(v: &mut V, key: &str) {
 fn string(s: impl Into<String>) -> V {
     V::String(s.into())
 }
-fn obj(fields: Vec<(&str, V)>) -> V {
-    V::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-}
 fn plain(t: &str) -> V {
-    V::Array(vec![obj(vec![
-        ("kind", string("text")),
-        ("text", string(t)),
-    ])])
+    V::Array(vec![
+        ipc_obj!("kind" => string("text"), "text" => string(t)),
+    ])
+}
+fn push_bilingual(out: &mut Vec<V>, orig: &V, trans: Option<V>, bilingual: bool) {
+    if bilingual {
+        out.push(orig.clone());
+        if let Some(t) = trans {
+            out.push(t);
+        }
+    } else {
+        out.push(trans.unwrap_or_else(|| orig.clone()));
+    }
+}
+fn opt_or_null(v: &V, k: &str) -> V {
+    match field(v, k) {
+        V::Undefined => V::Null,
+        v => v.clone(),
+    }
 }
 fn mark(v: &V, lang: &str) -> V {
     let mut out = v.clone();
@@ -122,21 +136,14 @@ fn derive(mut tree: V, lang: &str, tr: &HashMap<String, V>, bilingual: bool) -> 
     let mut blocks = Vec::new();
     for b in a(&tree, "blocks") {
         let t = block(b, lang, tr);
-        if bilingual {
-            if s(b, "kind") == "image" {
-                let mut out = b.clone();
-                if let Some(t) = t {
-                    set(&mut out, "captionTranslation", field(&t, "caption").clone());
-                }
-                blocks.push(out)
-            } else {
-                blocks.push(b.clone());
-                if let Some(t) = t {
-                    blocks.push(t)
-                }
+        if bilingual && s(b, "kind") == "image" {
+            let mut out = b.clone();
+            if let Some(t) = t {
+                set(&mut out, "captionTranslation", field(&t, "caption").clone());
             }
+            blocks.push(out);
         } else {
-            blocks.push(t.unwrap_or_else(|| b.clone()));
+            push_bilingual(&mut blocks, b, t, bilingual);
         }
     }
     let mut notes = Vec::new();
@@ -149,14 +156,7 @@ fn derive(mut tree: V, lang: &str, tr: &HashMap<String, V>, bilingual: bool) -> 
                 set(&mut v, "runs", r.clone());
                 v
             });
-            if bilingual {
-                bs.push(p.clone());
-                if let Some(t) = t {
-                    bs.push(t)
-                }
-            } else {
-                bs.push(t.unwrap_or_else(|| p.clone()));
-            }
+            push_bilingual(&mut bs, p, t, bilingual);
         }
         set(&mut note, "blocks", V::Array(bs));
         notes.push(note);
@@ -334,38 +334,19 @@ fn collect(tree: &V, lang: &str, stored: &V) -> (HashMap<String, V>, V) {
                     V::Undefined | V::Null => "unknown",
                     v => text(v),
                 };
-                untranslated.push(obj(vec![
-                    ("unitKey", string(&unit.key)),
-                    ("blockId", string(&unit.block)),
-                    ("page", unit.page.clone()),
-                    ("reason", string(reason)),
-                ]));
+                untranslated.push(ipc_obj!(
+                    "unitKey" => string(&unit.key), "blockId" => string(&unit.block),
+                    "page" => unit.page.clone(), "reason" => string(reason),
+                ));
             }
         }
     }
-    let total = units.len();
-    let report = obj(vec![
-        ("lang", string(lang)),
-        ("total", V::Number(total as f64)),
-        ("translated", V::Number(translations.len() as f64)),
-        ("untranslated", V::Array(untranslated)),
-        ("pending", V::Number(pending as f64)),
-        ("complete", V::Bool(pending == 0)),
-        (
-            "provider",
-            match field(stored, "provider") {
-                V::Undefined => V::Null,
-                v => v.clone(),
-            },
-        ),
-        (
-            "model",
-            match field(stored, "model") {
-                V::Undefined => V::Null,
-                v => v.clone(),
-            },
-        ),
-    ]);
+    let report = ipc_obj!(
+        "lang" => string(lang), "total" => V::Number(units.len() as f64),
+        "translated" => V::Number(translations.len() as f64), "untranslated" => V::Array(untranslated),
+        "pending" => V::Number(pending as f64), "complete" => V::Bool(pending == 0),
+        "provider" => opt_or_null(stored, "provider"), "model" => opt_or_null(stored, "model"),
+    );
     (translations, report)
 }
 pub(super) fn apply(
@@ -423,21 +404,16 @@ mod tests {
 
     #[test]
     fn bilingual_retains_images_and_attaches_translated_caption() {
-        let caption = obj(vec![("id", string("cap")), ("runs", plain("original"))]);
-        let image = obj(vec![
-            ("id", string("img")),
-            ("kind", string("image")),
-            (
-                "data",
-                V::Bytes(shell_contract::BytesKind::Uint8Array, vec![1, 2]),
-            ),
-            ("caption", caption),
-        ]);
-        let tree = obj(vec![
-            ("variant", string("original")),
-            ("blocks", V::Array(vec![image])),
-            ("footnotes", V::Array(vec![])),
-        ]);
+        let caption = ipc_obj!("id" => string("cap"), "runs" => plain("original"));
+        let image = ipc_obj!(
+            "id" => string("img"), "kind" => string("image"),
+            "data" => V::Bytes(shell_contract::BytesKind::Uint8Array, vec![1, 2]),
+            "caption" => caption,
+        );
+        let tree = ipc_obj!(
+            "variant" => string("original"), "blocks" => V::Array(vec![image]),
+            "footnotes" => V::Array(vec![]),
+        );
         let tr = HashMap::from([("cap".into(), plain("translated"))]);
         let result = derive(tree, "ko", &tr, true);
         assert_eq!(a(&result, "blocks").len(), 1);
@@ -454,17 +430,11 @@ mod tests {
 
     #[test]
     fn report_counts_untranslated_and_pending_units() {
-        let paragraph = obj(vec![
-            ("id", string("p")),
-            ("kind", string("paragraph")),
-            ("page", V::Number(1.0)),
-            ("pageFingerprint", string("fingerprint")),
-            ("runs", plain("Hello")),
-        ]);
-        let tree = obj(vec![
-            ("blocks", V::Array(vec![paragraph])),
-            ("footnotes", V::Array(vec![])),
-        ]);
+        let paragraph = ipc_obj!(
+            "id" => string("p"), "kind" => string("paragraph"), "page" => V::Number(1.0),
+            "pageFingerprint" => string("fingerprint"), "runs" => plain("Hello"),
+        );
+        let tree = ipc_obj!("blocks" => V::Array(vec![paragraph]), "footnotes" => V::Array(vec![]));
         let (_, report) = collect(&tree, "ko", &V::Null);
         assert_eq!(field(&report, "pending"), &V::Number(1.0));
         assert_eq!(field(&report, "complete"), &V::Bool(false));

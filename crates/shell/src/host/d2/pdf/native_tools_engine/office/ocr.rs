@@ -12,7 +12,7 @@ fn rect(v: &Value) -> Option<Rect> {
         v.get("y1")?.as_f64()?,
     ))
 }
-fn weight(c: char) -> f64 {
+pub(super) fn weight(c: char) -> f64 {
     if east_asian(script_of(c as u32)) {
         1.0
     } else if c == ' ' {

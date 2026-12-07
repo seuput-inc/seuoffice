@@ -1,7 +1,7 @@
 //! Rebuild analyzed PDF pages with the native PowerPoint engine.
 use super::geometry::{Rect, rect_union_all};
 use super::ir::{
-    Alignment, Fill, ImageBlock, IrPage, PageBlock, PageRender, TableBlock, TableCell, TextBlock,
+    Alignment, Fill, ImageBlock, IrPage, PageBlock, PageRender, TableBlock, TextBlock,
 };
 use super::pptx_text::text_block_paragraph;
 use jscompat::{JsNum, JsObject, math_round};
@@ -86,39 +86,33 @@ fn add_picture(
         .ok_or("PDF image could not be inserted in presentation")?;
     Ok(())
 }
+fn zero_insets() -> Insets {
+    Insets {
+        l: JsNum(0.0),
+        t: JsNum(0.0),
+        r: JsNum(0.0),
+        b: JsNum(0.0),
+    }
+}
+fn full_rect(w: f64, h: f64) -> EmuRect {
+    EmuRect {
+        x: JsNum(0.0),
+        y: JsNum(0.0),
+        cx: JsNum(math_round(w * EMU)),
+        cy: JsNum(math_round(h * EMU)),
+    }
+}
 fn full_page(
     opened: &mut OpenedPptx,
-    index: usize,
+    i: usize,
     img: &PageRender,
     w: f64,
     h: f64,
 ) -> Result<(), String> {
-    add_picture(
-        opened,
-        index,
-        &img.data,
-        &img.mime,
-        EmuRect {
-            x: JsNum(0.0),
-            y: JsNum(0.0),
-            cx: JsNum(math_round(w * EMU)),
-            cy: JsNum(math_round(h * EMU)),
-        },
-    )
+    add_picture(opened, i, &img.data, &img.mime, full_rect(w, h))
 }
-fn image(
-    opened: &mut OpenedPptx,
-    index: usize,
-    image: &ImageBlock,
-    mapper: &Mapper,
-) -> Result<(), String> {
-    add_picture(
-        opened,
-        index,
-        &image.data,
-        &image.mime,
-        mapper.rect(image.bounds),
-    )
+fn image(opened: &mut OpenedPptx, i: usize, img: &ImageBlock, m: &Mapper) -> Result<(), String> {
+    add_picture(opened, i, &img.data, &img.mime, m.rect(img.bounds))
 }
 fn add_text(slide: &mut Slide, block: &TextBlock, map: &Mapper) -> Result<(), String> {
     if !block.lines.is_empty() {
@@ -136,12 +130,7 @@ fn add_text(slide: &mut Slide, block: &TextBlock, map: &Mapper) -> Result<(), St
         opts.body_pr = Some(NewElementBodyPr {
             wrap: Some(BodyWrap::None),
             anchor: Some(CellAnchor::T),
-            insets_emu: Some(Insets {
-                l: JsNum(0.0),
-                t: JsNum(0.0),
-                r: JsNum(0.0),
-                b: JsNum(0.0),
-            }),
+            insets_emu: Some(zero_insets()),
             auto_fit: None,
         });
         add_shape(slide, &opts)?;
@@ -167,28 +156,8 @@ fn add_text(slide: &mut Slide, block: &TextBlock, map: &Mapper) -> Result<(), St
     }
     Ok(())
 }
-fn col_starts(row: &[TableCell]) -> Vec<usize> {
-    let mut col = 0;
-    row.iter()
-        .map(|c| {
-            let start = col;
-            col += c.grid_span.max(1);
-            start
-        })
-        .collect()
-}
 fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
-    let tops: Vec<f64> = table
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(r, row)| {
-            row.iter()
-                .find(|c| c.v_merge.as_deref() != Some("continue"))
-                .or_else(|| row.first())
-                .map_or(table.bounds.y1 - r as f64, |c| c.bounds.y1)
-        })
-        .collect();
+    let tops = table.row_tops();
     let heights = tops
         .iter()
         .enumerate()
@@ -198,7 +167,7 @@ fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
         .collect();
     let mut rows = Vec::new();
     for (r, row) in table.rows.iter().enumerate() {
-        let starts = col_starts(row);
+        let starts = TableBlock::col_starts(row);
         let mut specs = Vec::new();
         for (i, cell) in row.iter().enumerate() {
             let span = cell.grid_span.max(1);
@@ -221,17 +190,7 @@ fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
                 spec.grid_span = Some(JsNum(span as f64));
             }
             if cell.v_merge.as_deref() == Some("restart") {
-                let mut count = 1;
-                for next in table.rows.iter().skip(r + 1) {
-                    let starts2 = col_starts(next);
-                    let Some(pos) = starts2.iter().position(|&n| n == starts[i]) else {
-                        break;
-                    };
-                    if next[pos].v_merge.as_deref() != Some("continue") {
-                        break;
-                    }
-                    count += 1;
-                }
+                let count = table.v_merge_span(r, starts[i]);
                 if count > 1 {
                     spec.row_span = Some(JsNum(count as f64));
                 }
@@ -248,7 +207,7 @@ fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
                     CellAnchor::B
                 }
             });
-            if !cell.blocks.is_empty() {
+            spec.margins_emu = Some(if !cell.blocks.is_empty() {
                 spec.paragraphs = Some(
                     cell.blocks
                         .iter()
@@ -257,7 +216,7 @@ fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
                 );
                 let ink = rect_union_all(&cell.blocks.iter().map(|b| b.bounds).collect::<Vec<_>>());
                 let anchored = spec.anchor.is_some();
-                spec.margins_emu = Some(Insets {
+                Insets {
                     l: map.len((ink.x0 - cell.bounds.x0).max(0.0)),
                     t: if anchored {
                         JsNum(0.0)
@@ -270,15 +229,10 @@ fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
                     } else {
                         map.len((ink.y0 - cell.bounds.y0).max(0.0))
                     },
-                });
+                }
             } else {
-                spec.margins_emu = Some(Insets {
-                    l: JsNum(0.0),
-                    t: JsNum(0.0),
-                    r: JsNum(0.0),
-                    b: JsNum(0.0),
-                });
-            }
+                zero_insets()
+            });
             specs.push(spec);
             for _ in 1..span {
                 specs.push(NewTableCellSpec {
@@ -289,17 +243,16 @@ fn table_options(table: &TableBlock, map: &Mapper) -> NewTableGridOptions {
         }
         rows.push(specs);
     }
-    let border = if table.confidence.is_none() {
+    let border = if table.confidence.is_none() || table.separator_rule.is_some() {
+        let lattice = table.confidence.is_none();
         Some(NewTableBorder {
             color: format!("#{}", table.border_color.as_deref().unwrap_or("000000")),
-            width_emu: map.len(0.75),
-            scope: Some(BorderScope::All),
-        })
-    } else if table.separator_rule.is_some() {
-        Some(NewTableBorder {
-            color: format!("#{}", table.border_color.as_deref().unwrap_or("000000")),
-            width_emu: map.len(1.0),
-            scope: Some(BorderScope::InsideV),
+            width_emu: map.len(if lattice { 0.75 } else { 1.0 }),
+            scope: Some(if lattice {
+                BorderScope::All
+            } else {
+                BorderScope::InsideV
+            }),
         })
     } else {
         None
@@ -349,15 +302,7 @@ fn emit_page(
         return Ok(());
     }
     if let Some(color) = page.background_color.as_ref().filter(|v| !v.is_empty()) {
-        let mut opts = options(
-            "rect",
-            EmuRect {
-                x: JsNum(0.0),
-                y: JsNum(0.0),
-                cx: JsNum(math_round(w * EMU)),
-                cy: JsNum(math_round(h * EMU)),
-            },
-        );
+        let mut opts = options("rect", full_rect(w, h));
         opts.fill_color = Some(format!("#{color}"));
         add_shape(&mut opened.deck.slides[index], &opts)?;
     }
@@ -369,37 +314,30 @@ fn emit_page(
         Fill(&'a Fill, bool),
     }
     let mut underlays: Vec<(i64, usize, usize, Underlay<'_>)> = Vec::new();
-    let mut order = 0;
+    fn push_underlay<'a>(
+        out: &mut Vec<(i64, usize, usize, Underlay<'a>)>,
+        z: Option<i64>,
+        seq: Option<usize>,
+        u: Underlay<'a>,
+    ) {
+        let ord = out.len();
+        out.push((z.unwrap_or(0), seq.unwrap_or(0), ord, u));
+    }
     for img in page.background_panels.iter().chain(&page.decor_images) {
-        underlays.push((img.z.unwrap_or(0), 0, order, Underlay::Image(img)));
-        order += 1;
+        push_underlay(&mut underlays, img.z, None, Underlay::Image(img));
     }
     for block in &page.blocks {
         if let PageBlock::Image(img) = block
             && img.float.as_ref().is_some_and(|f| f.wrap == "behind")
         {
-            underlays.push((img.z.unwrap_or(0), 0, order, Underlay::Image(img)));
-            order += 1;
+            push_underlay(&mut underlays, img.z, None, Underlay::Image(img));
         }
     }
     if let Some(shapes) = &page.shapes {
-        for f in &shapes.fills {
-            underlays.push((
-                f.z.unwrap_or(0),
-                f.sequence.unwrap_or(0),
-                order,
-                Underlay::Fill(f, false),
-            ));
-            order += 1;
-        }
-        for f in &shapes.curved_fills {
-            underlays.push((
-                f.z.unwrap_or(0),
-                f.sequence.unwrap_or(0),
-                order,
-                Underlay::Fill(f, true),
-            ));
-            order += 1;
+        for (fills, curved) in [(&shapes.fills, false), (&shapes.curved_fills, true)] {
+            for f in fills {
+                push_underlay(&mut underlays, f.z, f.sequence, Underlay::Fill(f, curved));
+            }
         }
     }
     underlays.sort_by_key(|(z, seq, ord, _)| (*z, *seq, *ord));
@@ -456,6 +394,7 @@ pub(super) fn rebuild(pages: &[IrPage]) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ir::TableCell;
     use super::*;
 
     #[test]

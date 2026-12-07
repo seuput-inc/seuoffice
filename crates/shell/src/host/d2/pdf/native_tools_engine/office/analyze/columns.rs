@@ -1,7 +1,8 @@
 //! XY-cut section and column detection in page coordinates.
 use super::super::{
     geometry::{
-        Interval, Rect, complement_intervals, intersect_intervals, median, merge_intervals,
+        Interval, Rect, complement_intervals, intersect_intervals, max_f64, median_or,
+        merge_intervals, min_f64,
     },
     ir::{Direction, PageBlock},
     script::{self, Script},
@@ -65,10 +66,7 @@ fn slabs(items: &[Item<'_>], left: f64, right: f64) -> Vec<Slab> {
         let cover: Vec<_> = items
             .iter()
             .filter(|e| e.value.bounds.y1 > bottom && e.value.bounds.y0 < top)
-            .map(|e| Interval {
-                lo: e.value.bounds.x0,
-                hi: e.value.bounds.x1,
-            })
+            .map(|e| Interval::new(e.value.bounds.x0, e.value.bounds.x1))
             .collect();
         if cover.is_empty() {
             continue;
@@ -196,10 +194,7 @@ fn build<'a>(items: Vec<Item<'a>>, minimum: f64) -> LayoutSection<'a> {
     let cover = merge_intervals(
         &items
             .iter()
-            .map(|e| Interval {
-                lo: e.value.bounds.x0,
-                hi: e.value.bounds.x1,
-            })
+            .map(|e| Interval::new(e.value.bounds.x0, e.value.bounds.x1))
             .collect::<Vec<_>>(),
         0.,
     );
@@ -280,21 +275,10 @@ fn peel<'a>(
     height: f64,
     ratio: f64,
 ) -> (Vec<Item<'a>>, Vec<Item<'a>>, Vec<Item<'a>>) {
-    let mut line = median(
-        &items
-            .iter()
-            .map(|e| e.value.bounds.height())
-            .collect::<Vec<_>>(),
-    );
-    if line == 0. {
-        line = 12.
-    }
-    let gap = 1.5 * line;
+    let gap = 1.5 * median_or(items.iter().map(|e| e.value.bounds.height()), 12.);
     let top = height * (1. - ratio);
     let bottom = height * ratio;
-    let mut head = Vec::new();
-    let mut foot = Vec::new();
-    let mut body = Vec::new();
+    let (mut head, mut foot, mut body) = (Vec::new(), Vec::new(), Vec::new());
     for &e in items {
         if e.value.bounds.y0 >= top {
             head.push(e)
@@ -304,28 +288,14 @@ fn peel<'a>(
             body.push(e)
         }
     }
-    let head_ok = !head.is_empty()
-        && !body.is_empty()
-        && head
-            .iter()
-            .map(|e| e.value.bounds.y0)
-            .fold(f64::INFINITY, f64::min)
-            - body
-                .iter()
-                .map(|e| e.value.bounds.y1)
-                .fold(f64::NEG_INFINITY, f64::max)
-            >= gap;
-    let foot_ok = !foot.is_empty()
-        && !body.is_empty()
-        && body
-            .iter()
-            .map(|e| e.value.bounds.y0)
-            .fold(f64::INFINITY, f64::min)
-            - foot
-                .iter()
-                .map(|e| e.value.bounds.y1)
-                .fold(f64::NEG_INFINITY, f64::max)
-            >= gap;
+    let separated = |upper: &[Item<'_>], lower: &[Item<'_>]| {
+        !upper.is_empty()
+            && !lower.is_empty()
+            && min_f64(upper.iter().map(|e| e.value.bounds.y0))
+                - max_f64(lower.iter().map(|e| e.value.bounds.y1))
+                >= gap
+    };
+    let (head_ok, foot_ok) = (separated(&head, &body), separated(&body, &foot));
     if !head_ok && !foot_ok {
         return (Vec::new(), items.to_vec(), Vec::new());
     }
@@ -392,25 +362,13 @@ pub(super) fn detect_sections<'a>(
     }
     if !body.is_empty() {
         let bounds = union(&body);
-        let mut font = median(
-            &body
-                .iter()
-                .filter_map(|e| e.value.unit.map(|u| u.font_size))
-                .collect::<Vec<_>>(),
+        let font = median_or(
+            body.iter()
+                .filter_map(|e| e.value.unit.map(|u| u.font_size)),
+            12.,
         );
-        if font == 0. {
-            font = 12.
-        }
         let minimum = f64::max(if landscape { 24. } else { 9. }, 0.6 * font);
-        let mut line = median(
-            &body
-                .iter()
-                .map(|e| e.value.bounds.height())
-                .collect::<Vec<_>>(),
-        );
-        if line == 0. {
-            line = 12.
-        }
+        let line = median_or(body.iter().map(|e| e.value.bounds.height()), 12.);
         let mut placed = HashSet::new();
         for (top, bottom) in sweep(slabs(&body, bounds.x0, bounds.x1), minimum, 2.5 * line) {
             let in_range: Vec<_> = body

@@ -103,40 +103,40 @@ pub(crate) fn parse_handle_u32(value: &Value) -> Result<Option<u32>, PdfiumError
         })
         .transpose()
 }
+fn read_le<const N: usize>(bytes: &[u8], at: usize, err: &str) -> Result<[u8; N], PdfiumError> {
+    bytes
+        .get(at..at + N)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| PdfiumError::from(err.to_owned()))
+}
 pub(crate) fn f32_le(bytes: &[u8], at: usize) -> Result<f64, PdfiumError> {
-    let raw: [u8; 4] = bytes
-        .get(at..at + 4)
-        .ok_or_else(|| PdfiumError::from("invalid PDFium float buffer".to_owned()))?
-        .try_into()
-        .map_err(|_| PdfiumError::from("invalid PDFium float buffer".to_owned()))?;
-    Ok(f64::from(f32::from_le_bytes(raw)))
+    Ok(f64::from(f32::from_le_bytes(read_le(
+        bytes,
+        at,
+        "invalid PDFium float buffer",
+    )?)))
 }
 pub(crate) fn f64_le(bytes: &[u8], at: usize) -> Result<f64, PdfiumError> {
-    let raw: [u8; 8] = bytes
-        .get(at..at + 8)
-        .ok_or_else(|| PdfiumError::from("invalid PDFium double buffer".to_owned()))?
-        .try_into()
-        .map_err(|_| PdfiumError::from("invalid PDFium double buffer".to_owned()))?;
-    Ok(f64::from_le_bytes(raw))
+    Ok(f64::from_le_bytes(read_le(
+        bytes,
+        at,
+        "invalid PDFium double buffer",
+    )?))
 }
 pub(crate) fn u32_le(bytes: &[u8], at: usize) -> Result<u32, PdfiumError> {
-    let raw: [u8; 4] = bytes
-        .get(at..at + 4)
-        .ok_or_else(|| PdfiumError::from("invalid PDFium integer buffer".to_owned()))?
-        .try_into()
-        .map_err(|_| PdfiumError::from("invalid PDFium integer buffer".to_owned()))?;
-    Ok(u32::from_le_bytes(raw))
+    Ok(u32::from_le_bytes(read_le(
+        bytes,
+        at,
+        "invalid PDFium integer buffer",
+    )?))
 }
 pub(crate) fn floats_le<const N: usize>(bytes: &[u8]) -> Result<[f64; N], PdfiumError> {
     if bytes.len() != N * 4 {
         return Err(PdfiumError::from("invalid PDFium float buffer".to_owned()));
     }
     let mut out = [0.0; N];
-    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-        *slot =
-            f64::from(f32::from_le_bytes(chunk.try_into().map_err(|_| {
-                PdfiumError::from("invalid PDFium float".to_owned())
-            })?));
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = f64::from(f32::from_le_bytes(*chunk));
     }
     Ok(out)
 }
@@ -184,6 +184,19 @@ pub(crate) fn rects_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
         && a[0].max(a[2]) > b[0].min(b[2])
         && a[1].min(a[3]) < b[1].max(b[3])
         && a[1].max(a[3]) > b[1].min(b[3])
+}
+pub(crate) fn finish_with<T, E>(
+    result: Result<T, E>,
+    cleanup: impl FnOnce() -> Result<(), E>,
+) -> Result<T, E> {
+    let cleaned = cleanup();
+    match result {
+        Err(error) => Err(error),
+        Ok(value) => {
+            cleaned?;
+            Ok(value)
+        }
+    }
 }
 
 macro_rules! fpdf {
@@ -340,6 +353,67 @@ pub(crate) fn close_session_request<E: From<String>>(
     }
 }
 
+pub(crate) struct OpenedTransport<E> {
+    pub(crate) id: u64,
+    pub(crate) commands: mpsc::Sender<Value>,
+    pub(crate) results: mpsc::Receiver<Result<Value, E>>,
+    pub(crate) cancel: CancelToken,
+    pub(crate) subscription: CancelSubscription,
+}
+
+pub(crate) type SessionRegistry<E> = LazyLock<Mutex<HashMap<u64, Arc<SessionTransport<E>>>>>;
+
+pub(crate) fn open_session_transport<E: From<String> + Send + 'static>(
+    next: &AtomicU64,
+    sessions: &'static SessionRegistry<E>,
+    service: &'static str,
+    label: &str,
+    cancel: CancelToken,
+) -> Result<OpenedTransport<E>, E> {
+    let internal = CancelToken::default();
+    let forwarded = internal.clone();
+    let subscription = cancel.on_cancel(move || forwarded.cancel());
+    let id = next
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| E::from(format!("{label} session identities exhausted")))?;
+    if id > MAX_ID {
+        return Err(E::from(format!("{label} session identities exhausted")));
+    }
+    let (commands, receiver) = mpsc::channel();
+    let (sender, results) = mpsc::channel();
+    let transport = Arc::new(SessionTransport {
+        commands: Mutex::new(receiver),
+        results: sender.clone(),
+        request_id: Mutex::new(None),
+        cancel: internal.clone(),
+    });
+    sessions
+        .lock()
+        .map_err(|_| E::from(format!("{label} session registry poisoned")))?
+        .insert(id, transport);
+    let worker_cancel = internal.clone();
+    std::thread::spawn(move || {
+        let result = crate::engine_host::call_without_timeout_cancellable(
+            service,
+            &json!({"session":id}),
+            &worker_cancel,
+        );
+        if let Err(error) = result {
+            let _ = sender.send(Err(E::from(error.message)));
+        }
+        if let Ok(mut sessions) = sessions.lock() {
+            sessions.remove(&id);
+        }
+    });
+    Ok(OpenedTransport {
+        id,
+        commands,
+        results,
+        cancel: internal,
+        subscription,
+    })
+}
+
 pub(crate) struct PdfiumSession {
     id: u64,
     document: u64,
@@ -357,53 +431,16 @@ impl PdfiumSession {
         password: Option<&str>,
         cancel: CancelToken,
     ) -> Result<Self, PdfiumError> {
-        let internal = CancelToken::default();
-        let forwarded = internal.clone();
-        let subscription = cancel.on_cancel(move || forwarded.cancel());
-        let cancel = internal;
-        let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| PdfiumError::from("PDFium session identities exhausted".to_owned()))?;
-        if id > MAX_ID {
-            return Err(PdfiumError::from(
-                "PDFium session identities exhausted".to_owned(),
-            ));
-        }
-        let (commands, receiver) = mpsc::channel();
-        let (sender, results) = mpsc::channel();
-        let transport = Arc::new(Transport {
-            commands: Mutex::new(receiver),
-            results: sender.clone(),
-            request_id: Mutex::new(None),
-            cancel: cancel.clone(),
-        });
-        SESSIONS
-            .lock()
-            .map_err(|_| PdfiumError::from("PDFium session registry poisoned".to_owned()))?
-            .insert(id, transport);
-        let worker_cancel = cancel.clone();
-        std::thread::spawn(move || {
-            let result = crate::engine_host::call_without_timeout_cancellable(
-                SERVICE,
-                &json!({"session":id}),
-                &worker_cancel,
-            );
-            if let Err(error) = result {
-                let _ = sender.send(Err(PdfiumError::from(error.message)));
-            }
-            if let Ok(mut sessions) = SESSIONS.lock() {
-                sessions.remove(&id);
-            }
-        });
+        let t = open_session_transport(&NEXT, &SESSIONS, SERVICE, "PDFium", cancel)?;
         let mut session = Self {
-            id,
+            id: t.id,
             document: 0,
-            commands,
-            results,
-            cancel,
-            _subscription: subscription,
+            commands: t.commands,
+            results: t.results,
+            cancel: t.cancel,
+            _subscription: t.subscription,
         };
-        let value=session.exchange(json!({"op":"open","bytes":{"type":"bytes","base64":base64::engine::general_purpose::STANDARD.encode(bytes)},"password":password}))?;
+        let value = session.exchange(json!({"op":"open","bytes":{"type":"bytes","base64":base64::engine::general_purpose::STANDARD.encode(bytes)},"password":password}))?;
         session.document = value
             .get("ref")
             .and_then(Value::as_u64)
@@ -454,37 +491,28 @@ impl PdfiumSession {
         let value = self.call(name, args)?;
         parse_handle_u32(&value)
     }
+    fn with_buf<T, E: From<PdfiumError>>(
+        &mut self,
+        size: usize,
+        f: impl FnOnce(&mut Self, u64) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let buffer = self.alloc(size)?;
+        let result = f(self, buffer);
+        finish_with(result, || self.free(buffer).map_err(E::from))
+    }
     pub(crate) fn with_buffer<T>(
         &mut self,
         size: usize,
         f: impl FnOnce(&mut Self, u64) -> Result<T, PdfiumError>,
     ) -> Result<T, PdfiumError> {
-        let buffer = self.alloc(size)?;
-        let result = f(self, buffer);
-        let freed = self.free(buffer);
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
-                freed?;
-                Ok(value)
-            }
-        }
+        self.with_buf(size, f)
     }
     pub(crate) fn with_buffer_str<T>(
         &mut self,
         size: usize,
         f: impl FnOnce(&mut Self, u64) -> Result<T, String>,
     ) -> Result<T, String> {
-        let buffer = self.alloc(size)?;
-        let result = f(self, buffer);
-        let freed = self.free(buffer);
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
-                freed?;
-                Ok(value)
-            }
-        }
+        self.with_buf(size, f)
     }
     pub(crate) fn with_page<T>(
         &mut self,
@@ -496,14 +524,45 @@ impl PdfiumSession {
             return Ok(None);
         };
         let result = f(self, page);
-        let close = self.call("FPDF_ClosePage", &[ptr(page)]);
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
-                close?;
-                Ok(Some(value))
+        finish_with(result, || {
+            self.call("FPDF_ClosePage", &[ptr(page)]).map(|_| ())
+        })
+        .map(Some)
+    }
+    pub(crate) fn obj_font_size(&mut self, obj: u64) -> Result<Option<f64>, PdfiumError> {
+        self.with_buffer(4, |s, b| {
+            if !fpdf!(bool s, "FPDFTextObj_GetFontSize", ptr(obj), ptr(b))? {
+                return Ok(None);
             }
-        }
+            Ok(Some(f32_le(&s.read(b, 0, 4)?, 0)?))
+        })
+    }
+    pub(crate) fn load_font(
+        &mut self,
+        doc: u64,
+        bytes: &[u8],
+        truetype: bool,
+    ) -> Result<Option<u64>, PdfiumError> {
+        self.with_buffer(bytes.len(), |s, b| {
+            s.write(b, 0, bytes)?;
+            fpdf!(
+                handle s, "FPDFText_LoadFont", ptr(doc), ptr(b), bytes.len(),
+                if truetype { 2 } else { 1 }, 1
+            )
+        })
+    }
+    pub(crate) fn with_text_page<T>(
+        &mut self,
+        page: u64,
+        f: impl FnOnce(&mut Self, u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let text_page = fpdf!(handle self, "FPDFText_LoadPage", ptr(page))?
+            .ok_or("could not load PDF text page")?;
+        let result = f(self, text_page);
+        finish_with(result, || {
+            fpdf!(self, "FPDFText_ClosePage", ptr(text_page))?;
+            Ok(())
+        })
     }
     pub(crate) fn call_rect_4ptr_in(
         &mut self,
@@ -560,8 +619,8 @@ impl PdfiumSession {
         buf: u64,
     ) -> Result<(), PdfiumError> {
         let mut bytes = [0u8; 24];
-        for (chunk, value) in bytes.chunks_exact_mut(4).zip(matrix) {
-            chunk.copy_from_slice(&(value as f32).to_le_bytes());
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(matrix) {
+            *chunk = (value as f32).to_le_bytes();
         }
         self.write(buf, 0, &bytes)?;
         self.call("FPDFPageObj_SetMatrix", &[ptr(object), ptr(buf)])?;
@@ -625,13 +684,53 @@ impl PdfiumSession {
     ) -> Result<String, PdfiumError> {
         let bytes = self.read(buf, 0, byte_len)?;
         let mut units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         while units.last() == Some(&0) {
             units.pop();
         }
         Ok(String::from_utf16_lossy(&units))
+    }
+    pub(crate) fn finish_close<T>(
+        &mut self,
+        result: Result<T, PdfiumError>,
+        op: &str,
+        handle: u64,
+    ) -> Result<T, PdfiumError> {
+        finish_with(result, || self.call(op, &[ptr(handle)]).map(|_| ()))
+    }
+    pub(crate) fn supports_all(&mut self, names: &[&str]) -> Result<bool, PdfiumError> {
+        for name in names {
+            if !self.supports(name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub(crate) fn utf16_call(&mut self, name: &str, args: &[Value]) -> Result<String, PdfiumError> {
+        let mut query = args.to_vec();
+        query.extend([json!(0), json!(0)]);
+        let len = self.call_f64(name, &query)? as usize;
+        if len <= 2 {
+            return Ok(String::new());
+        }
+        self.with_buffer(len, |s, buf| {
+            let mut read = args.to_vec();
+            read.extend([ptr(buf), json!(len)]);
+            s.call_f64(name, &read)?;
+            s.read_utf16le(buf, len)
+        })
+    }
+    pub(crate) fn annot_string(&mut self, annot: u64, key: &str) -> Result<String, PdfiumError> {
+        self.with_buffer(key.len() + 1, |s, buf| {
+            let mut bytes = key.as_bytes().to_vec();
+            bytes.push(0);
+            s.write(buf, 0, &bytes)?;
+            s.utf16_call("FPDFAnnot_GetStringValue", &[ptr(annot), ptr(buf)])
+        })
     }
     pub(crate) fn annot_rect(&mut self, annot: u64) -> Result<Option<[f64; 4]>, PdfiumError> {
         self.with_buffer(16, |s, buf| {
@@ -677,14 +776,7 @@ impl PdfiumSession {
                 s.read(buf, 0, size)
             })
         })();
-        let closed = self.call("PDFiumExt_CloseFileWriter", &[ptr(writer)]);
-        match result {
-            Err(error) => Err(error),
-            Ok(bytes) => {
-                closed?;
-                Ok(bytes)
-            }
-        }
+        self.finish_close(result, "PDFiumExt_CloseFileWriter", writer)
     }
     pub(crate) fn batch(
         &mut self,
@@ -951,14 +1043,18 @@ mod tests {
         );
         SESSIONS.lock().unwrap().remove(&id);
     }
-    #[test]
-    fn cancellation_is_forwarded_without_cancelling_caller_on_drop() {
+    fn test_session() -> (
+        PdfiumSession,
+        CancelToken,
+        mpsc::Receiver<Value>,
+        mpsc::Sender<Result<Value, PdfiumError>>,
+    ) {
         let external = CancelToken::default();
         let internal = CancelToken::default();
         let forwarded = internal.clone();
         let subscription = external.on_cancel(move || forwarded.cancel());
-        let (send, _receive) = mpsc::channel();
-        let (_result, results) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let (result, results) = mpsc::channel();
         let session = PdfiumSession {
             id: 0,
             document: 0,
@@ -967,25 +1063,17 @@ mod tests {
             cancel: internal,
             _subscription: subscription,
         };
+        (session, external, receive, result)
+    }
+    #[test]
+    fn cancellation_is_forwarded_without_cancelling_caller_on_drop() {
+        let (session, external, _receive, _result) = test_session();
         drop(session);
         assert!(!external.is_cancelled());
     }
     #[test]
     fn cancellation_rejects_an_outstanding_exchange() {
-        let external = CancelToken::default();
-        let internal = CancelToken::default();
-        let forwarded = internal.clone();
-        let subscription = external.on_cancel(move || forwarded.cancel());
-        let (send, receive) = mpsc::channel();
-        let (result, results) = mpsc::channel();
-        let mut session = PdfiumSession {
-            id: 0,
-            document: 0,
-            commands: send,
-            results,
-            cancel: internal,
-            _subscription: subscription,
-        };
+        let (mut session, external, receive, result) = test_session();
         let thread = std::thread::spawn(move || session.exchange(json!({"op":"alloc","size":4})));
         assert_eq!(receive.recv().unwrap(), json!({"op":"alloc","size":4}));
         external.cancel();

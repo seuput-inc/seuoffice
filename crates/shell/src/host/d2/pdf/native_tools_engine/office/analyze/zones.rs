@@ -1,6 +1,6 @@
 //! Rule-separated, side-by-side text zones and exact stack cells.
 use super::super::chars::analyze_chars;
-use super::super::geometry::Rect;
+use super::super::geometry::{Rect, max_f64, min_f64};
 use super::super::ir::{PageShapes, TableBlock, TableCell, TextBlock};
 use super::units::LineUnit;
 use std::collections::HashSet;
@@ -48,16 +48,16 @@ fn rule_bands(shapes: &PageShapes) -> Vec<RuleBand> {
         }
     }
     for band in &mut bands {
-        let min = band
-            .strokes
-            .iter()
-            .map(|&i| shapes.strokes[i].bounds.center_x())
-            .fold(f64::INFINITY, f64::min);
-        let max = band
-            .strokes
-            .iter()
-            .map(|&i| shapes.strokes[i].bounds.center_x())
-            .fold(f64::NEG_INFINITY, f64::max);
+        let min = min_f64(
+            band.strokes
+                .iter()
+                .map(|&i| shapes.strokes[i].bounds.center_x()),
+        );
+        let max = max_f64(
+            band.strokes
+                .iter()
+                .map(|&i| shapes.strokes[i].bounds.center_x()),
+        );
         band.double = max - min >= 1.5;
     }
     bands
@@ -109,14 +109,8 @@ pub(super) fn build_stack_cell(
             ..Default::default()
         })
         .collect();
-    let min_y = units
-        .iter()
-        .map(|u| u.bounds.y0)
-        .fold(f64::INFINITY, f64::min);
-    let max_y = units
-        .iter()
-        .map(|u| u.bounds.y1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = min_f64(units.iter().map(|u| u.bounds.y0));
+    let max_y = max_f64(units.iter().map(|u| u.bounds.y1));
     let centered = !units.is_empty() && allow_v_align_center && max_y - min_y < 0.85 * zone_height;
     for index in 0..blocks.len() {
         let gap = if index == 0 {
@@ -204,12 +198,8 @@ pub(super) fn detect_rule_separated_zones(
         }
         let extent = |side: &[LineUnit]| {
             (
-                side.iter()
-                    .map(|u| u.bounds.y0)
-                    .fold(f64::INFINITY, f64::min),
-                side.iter()
-                    .map(|u| u.bounds.y1)
-                    .fold(f64::NEG_INFINITY, f64::max),
+                min_f64(side.iter().map(|u| u.bounds.y0)),
+                max_f64(side.iter().map(|u| u.bounds.y1)),
             )
         };
         let (llo, lhi) = extent(&left);
@@ -230,22 +220,17 @@ pub(super) fn detect_rule_separated_zones(
         if zone.height() > 0.75 * page_height || bounds.height() < 0.6 * zone.height() {
             continue;
         }
-        let inside = |r: Rect| {
-            r.x1 > zone.x0 - 2.0
-                && r.x0 < zone.x1 + 2.0
-                && r.y1 > zone.y0 - 2.0
-                && r.y0 < zone.y1 + 2.0
-        };
+        let padded = zone.pad(2.0);
         if shapes
             .fills
             .iter()
             .chain(&shapes.curved_fills)
-            .any(|fill| inside(fill.bounds))
+            .any(|fill| padded.overlaps(fill.bounds))
             || shapes
                 .strokes
                 .iter()
                 .enumerate()
-                .any(|(i, stroke)| !band.strokes.contains(&i) && inside(stroke.bounds))
+                .any(|(i, stroke)| !band.strokes.contains(&i) && padded.overlaps(stroke.bounds))
         {
             continue;
         }
@@ -304,13 +289,11 @@ mod tests {
     #[test]
     fn separator_claims_only_its_two_text_stacks() {
         let shapes = PageShapes {
-            strokes: vec![Stroke {
-                bounds: Rect::new(299.5, 600.0, 300.5, 700.0),
-                orientation: "v".into(),
-                width_pt: 1.0,
-                color: "000000".into(),
-                from_form: false,
-            }],
+            strokes: vec![Stroke::test(
+                Rect::new(299.5, 600.0, 300.5, 700.0),
+                "v",
+                1.0,
+            )],
             ..Default::default()
         };
         let units = vec![

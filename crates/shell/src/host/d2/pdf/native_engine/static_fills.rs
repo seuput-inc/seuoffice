@@ -1,5 +1,7 @@
 //! Rebase the editor's cached static form fills after page edits.
 
+#[cfg(test)]
+use super::super::job_source::ipc_obj;
 use super::super::job_source::{
     ipc_array, ipc_as_array, ipc_as_num, ipc_as_rect, ipc_field, ipc_num,
 };
@@ -59,14 +61,6 @@ pub(super) fn resulting_fills(request: &IpcValue, page_count: usize) -> Option<I
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
-        IpcValue::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key.into(), value))
-                .collect(),
-        )
-    }
     fn rect(x: f64) -> IpcValue {
         IpcValue::Array(vec![
             IpcValue::Number(x),
@@ -77,23 +71,12 @@ mod tests {
     }
     #[test]
     fn redaction_drops_fill_and_page_order_remaps_the_rest() {
-        let fill = |page, x| {
-            object(vec![
-                ("pageIndex", IpcValue::Number(page)),
-                ("rect", rect(x)),
-            ])
-        };
-        let request = object(vec![
-            (
-                "staticFormFills",
-                IpcValue::Array(vec![fill(0.0, 0.0), fill(1.0, 2.0)]),
-            ),
-            ("redactions", IpcValue::Array(vec![fill(0.0, 0.0)])),
-            (
-                "pageOrder",
-                IpcValue::Array(vec![IpcValue::Number(1.0), IpcValue::Number(0.0)]),
-            ),
-        ]);
+        let fill = |page, x| ipc_obj!("pageIndex" => IpcValue::Number(page), "rect" => rect(x));
+        let request = ipc_obj!(
+            "staticFormFills" => IpcValue::Array(vec![fill(0.0, 0.0), fill(1.0, 2.0)]),
+            "redactions" => IpcValue::Array(vec![fill(0.0, 0.0)]),
+            "pageOrder" => IpcValue::Array(vec![IpcValue::Number(1.0), IpcValue::Number(0.0)]),
+        );
         assert_eq!(
             resulting_fills(&request, 2),
             Some(IpcValue::Array(vec![fill(0.0, 2.0)]))

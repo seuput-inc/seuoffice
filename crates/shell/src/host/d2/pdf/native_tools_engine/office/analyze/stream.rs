@@ -1,6 +1,8 @@
 //! Borderless table detection, ported from packages/pdf2docx/src/analyze/stream.ts.
 use super::super::chars::analyze_chars;
-use super::super::geometry::{Interval, Rect, median, merge_intervals};
+use super::super::geometry::{
+    Interval, Rect, max_f64, median, median_of, median_or, merge_intervals, min_f64,
+};
 use super::super::ir::{Fill, PageShapes, TableBlock, TableCell};
 use super::blocks::{BlockOptions, group_into_blocks, is_verse_stack};
 use super::shapes::is_near_white;
@@ -8,34 +10,24 @@ use super::units::{LineUnit, UnitRow, cluster_unit_rows};
 use super::zones::build_stack_cell;
 use std::collections::HashSet;
 
-#[derive(Clone)]
-struct Entry {
-    units: Vec<LineUnit>,
-    bounds: Rect,
+macro_rules! stream_structs {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident { $($fvis:vis $f:ident : $ty:ty),* $(,)? })*) => {
+        $($(#[$m])* $vis struct $name { $($fvis $f: $ty),* })*
+    };
 }
-#[derive(Clone)]
-struct Candidate {
-    rows: Vec<UnitRow>,
-    bounds: Rect,
-    columns: Vec<Interval>,
-    entries: Vec<Vec<Option<Entry>>>,
-    font_size: f64,
-}
-#[derive(Clone, Copy)]
-struct PassOptions {
-    absorb: bool,
-    strong_grid: bool,
-    max_gap: f64,
-    strong_only: bool,
-    relax_kv: bool,
-}
-pub(super) struct DetectedStreamTables {
-    pub tables: Vec<TableBlock>,
-    pub remaining_units: Vec<LineUnit>,
+stream_structs! {
+    #[derive(Clone)] struct Entry { units: Vec<LineUnit>, bounds: Rect }
+    #[derive(Clone)] struct Candidate { rows: Vec<UnitRow>, bounds: Rect, columns: Vec<Interval>, entries: Vec<Vec<Option<Entry>>>, font_size: f64 }
+    #[derive(Clone, Copy)] struct PassOptions { absorb: bool, strong_grid: bool, max_gap: f64, strong_only: bool, relax_kv: bool }
+    pub(super) struct DetectedStreamTables { pub tables: Vec<TableBlock>, pub remaining_units: Vec<LineUnit> }
 }
 
-fn med(values: impl Iterator<Item = f64>) -> f64 {
-    median(&values.collect::<Vec<_>>())
+fn x_intervals<'a>(units: impl IntoIterator<Item = &'a LineUnit>, gap: f64) -> Vec<Interval> {
+    let ivs: Vec<_> = units
+        .into_iter()
+        .map(|u| Interval::new(u.bounds.x0, u.bounds.x1))
+        .collect();
+    merge_intervals(&ivs, gap)
 }
 fn key_value_row(row: &UnitRow) -> bool {
     if row.units.len() < 2 {
@@ -43,22 +35,12 @@ fn key_value_row(row: &UnitRow) -> bool {
     }
     let mut units: Vec<_> = row.units.iter().collect();
     units.sort_by(|a, b| a.bounds.x0.total_cmp(&b.bounds.x0));
-    let gap = units
-        .windows(2)
-        .map(|w| w[1].bounds.x0 - w[0].bounds.x1)
-        .fold(f64::INFINITY, f64::min);
-    let size = med(units.iter().map(|u| u.font_size));
-    gap >= 2.5 * if size == 0.0 { 12.0 } else { size }
+    let gap = min_f64(units.windows(2).map(|w| w[1].bounds.x0 - w[0].bounds.x1));
+    gap >= 2.5 * median_or(units.iter().map(|u| u.font_size), 12.0)
 }
 fn row_fits(run: &[UnitRow], row: &UnitRow) -> bool {
-    let x0 = run
-        .iter()
-        .map(|r| r.bounds.x0)
-        .fold(f64::INFINITY, f64::min);
-    let x1 = run
-        .iter()
-        .map(|r| r.bounds.x1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let x0 = min_f64(run.iter().map(|r| r.bounds.x0));
+    let x1 = max_f64(run.iter().map(|r| r.bounds.x1));
     row.bounds.width() <= 0.5 * (x1 - x0)
         && row
             .units
@@ -81,7 +63,7 @@ fn find_candidates(rows: &[UnitRow], o: PassOptions) -> Vec<Vec<UnitRow>> {
     for row in rows {
         let anchors: Vec<_> = run.iter().filter(|r| r.units.len() >= 2).collect();
         let strong =
-            !anchors.is_empty() && med(anchors.iter().map(|r| r.units.len() as f64)) >= 5.0;
+            !anchors.is_empty() && median_of(anchors.iter().map(|r| r.units.len() as f64)) >= 5.0;
         let mut gap_ok = false;
         if let Some(prev) = run.last() {
             let gap = prev.bounds.y0 - row.bounds.y1;
@@ -94,7 +76,7 @@ fn find_candidates(rows: &[UnitRow], o: PassOptions) -> Vec<Vec<UnitRow>> {
                 gap_ok = gap <= 4.0 * h;
             }
             if !gap_ok && run.len() >= 2 && strong {
-                let pitch = med(run.windows(2).map(|w| w[0].bounds.y1 - w[1].bounds.y1));
+                let pitch = median_of(run.windows(2).map(|w| w[0].bounds.y1 - w[1].bounds.y1));
                 gap_ok = pitch > 0.0 && prev.bounds.y1 - row.bounds.y1 <= 1.35 * pitch;
             }
         }
@@ -122,18 +104,8 @@ fn find_candidates(rows: &[UnitRow], o: PassOptions) -> Vec<Vec<UnitRow>> {
 fn solve_columns(rows: &[UnitRow]) -> Option<Candidate> {
     let units: Vec<_> = rows.iter().flat_map(|r| r.units.iter()).collect();
     let bounds = units.iter().map(|u| u.bounds).reduce(Rect::union)?;
-    let size = med(units.iter().map(|u| u.font_size));
-    let font_size = if size == 0.0 { 12.0 } else { size };
-    let columns = merge_intervals(
-        &units
-            .iter()
-            .map(|u| Interval {
-                lo: u.bounds.x0,
-                hi: u.bounds.x1,
-            })
-            .collect::<Vec<_>>(),
-        0.4 * font_size,
-    );
+    let font_size = median_or(units.iter().map(|u| u.font_size), 12.0);
+    let columns = x_intervals(units.iter().copied(), 0.4 * font_size);
     if columns.len() < 2 {
         return None;
     }
@@ -204,7 +176,7 @@ fn align(c: &Candidate, col: usize) -> f64 {
         return 1.0;
     }
     let hits = |f: fn(Rect) -> f64| {
-        let m = med(boxes.iter().copied().map(f));
+        let m = median_of(boxes.iter().copied().map(f));
         boxes
             .iter()
             .filter(|&&b| (f(b) - m).abs() <= 0.4 * c.font_size)
@@ -229,16 +201,8 @@ fn collect_candidates(run: &[UnitRow], out: &mut Vec<Candidate>, depth: usize, r
         return;
     }
     if let Some(c) = solve_columns(piece) {
-        let min_align = if retry
-            && !c
-                .columns
-                .iter()
-                .enumerate()
-                .all(|(i, _)| kv_share(&c, i) >= 0.6)
-        {
-            (0..c.columns.len())
-                .map(|i| align(&c, i))
-                .fold(f64::INFINITY, f64::min)
+        let min_align = if retry && !(0..c.columns.len()).all(|i| kv_share(&c, i) >= 0.6) {
+            min_f64((0..c.columns.len()).map(|i| align(&c, i)))
         } else {
             1.0
         };
@@ -264,6 +228,7 @@ fn collect_candidates(run: &[UnitRow], out: &mut Vec<Candidate>, depth: usize, r
         collect_candidates(&piece[cut..], out, depth + 1, retry);
     }
 }
+#[derive(Default)]
 struct Stats {
     fill: f64,
     width: f64,
@@ -287,12 +252,7 @@ fn entry_stats(c: &Candidate) -> Stats {
         }
     }
     if n == 0.0 {
-        return Stats {
-            fill: 0.0,
-            width: 0.0,
-            words: 0.0,
-            full: 0.0,
-        };
+        return Stats::default();
     }
     Stats {
         fill: fill / n,
@@ -311,7 +271,7 @@ fn page_columns(c: &Candidate, total: usize) -> bool {
         .map(|w| w[0].baseline - w[1].baseline)
         .collect();
     let pitch = median(&pitches);
-    if pitch <= 0.0 || med(pitches.iter().map(|p| (p - pitch).abs())) > 0.2 * pitch {
+    if pitch <= 0.0 || median_of(pitches.iter().map(|p| (p - pitch).abs())) > 0.2 * pitch {
         return false;
     }
     let s = entry_stats(c);
@@ -321,10 +281,11 @@ fn verse(c: &Candidate) -> Result<bool, String> {
     for col in 0..c.columns.len() {
         let entries: Vec<_> = c.entries.iter().filter_map(|r| r[col].as_ref()).collect();
         if entries.len() < c.rows.len()
-            || med(entries
-                .iter()
-                .map(|e| e.units.iter().map(|u| u.word_count).sum::<usize>() as f64))
-                < 3.0
+            || median_of(
+                entries
+                    .iter()
+                    .map(|e| e.units.iter().map(|u| u.word_count).sum::<usize>() as f64),
+            ) < 3.0
         {
             return Ok(false);
         }
@@ -420,10 +381,7 @@ fn cell_fill(bounds: Rect, fills: &[Fill]) -> Option<String> {
     fills
         .iter()
         .find(|f| {
-            bounds.center_x() >= f.bounds.x0
-                && bounds.center_x() <= f.bounds.x1
-                && bounds.center_y() >= f.bounds.y0
-                && bounds.center_y() <= f.bounds.y1
+            f.bounds.contains_center(bounds)
                 && !is_near_white(&f.color)
                 && bounds.intersection_area(f.bounds) / bounds.area().max(1.0) >= 0.6
         })
@@ -484,19 +442,17 @@ fn detect_pass(
         {
             continue;
         }
-        let min_align = (0..c.columns.len())
-            .map(|i| align(&c, i))
-            .fold(f64::INFINITY, f64::min);
+        let min_align = min_f64((0..c.columns.len()).map(|i| align(&c, i)));
         let kv =
             min_align < 0.6 && o.relax_kv && (0..c.columns.len()).all(|i| kv_share(&c, i) >= 0.6);
         if min_align < 0.6 && !kv {
             continue;
         }
-        let widths = med(c.entries.iter().flat_map(|r| {
+        let widths = median_of(c.entries.iter().flat_map(|r| {
             r.iter()
                 .filter_map(|e| e.as_ref().map(|e| e.bounds.width()))
         }));
-        let gaps = med(c.columns.windows(2).map(|w| w[1].lo - w[0].hi));
+        let gaps = median_of(c.columns.windows(2).map(|w| w[1].lo - w[0].hi));
         if widths / gaps.max(0.1) > 10.0 {
             continue;
         }
@@ -507,8 +463,7 @@ fn detect_pass(
         if page_columns(&c, units.len()) {
             continue;
         }
-        let row_h = med(c.rows.iter().map(|r| r.bounds.height()));
-        let row_h = if row_h == 0.0 { c.font_size } else { row_h };
+        let row_h = median_or(c.rows.iter().map(|r| r.bounds.height()), c.font_size);
         let y0 = c.bounds.y0 - row_h;
         let y1 = c.bounds.y1 + row_h;
         let stroke = shapes.strokes.iter().any(|s| {
@@ -564,34 +519,15 @@ fn detect_pass(
 fn crosses(b: Rect, g: Interval) -> bool {
     b.x0 < g.hi && b.x1 > g.lo
 }
-fn center_in(u: &LineUnit, b: Rect) -> bool {
-    u.bounds.center_x() >= b.x0
-        && u.bounds.center_x() <= b.x1
-        && u.bounds.center_y() >= b.y0
-        && u.bounds.center_y() <= b.y1
-}
 fn page_gutters(units: &[LineUnit]) -> Vec<Interval> {
     let prose: Vec<_> = units
         .iter()
         .filter(|u| u.bounds.width() >= 10.0 * u.font_size && u.word_count >= 5)
         .collect();
-    let spans = merge_intervals(
-        &prose
-            .iter()
-            .map(|u| Interval {
-                lo: u.bounds.x0,
-                hi: u.bounds.x1,
-            })
-            .collect::<Vec<_>>(),
-        0.0,
-    );
-    spans
+    x_intervals(prose.iter().copied(), 0.0)
         .windows(2)
         .filter_map(|w| {
-            let g = Interval {
-                lo: w[0].hi,
-                hi: w[1].lo,
-            };
+            let g = Interval::new(w[0].hi, w[1].lo);
             (g.hi - g.lo >= 9.0
                 && prose.iter().filter(|u| u.bounds.x1 <= g.lo).count() >= 3
                 && prose.iter().filter(|u| u.bounds.x0 >= g.hi).count() >= 3)
@@ -635,7 +571,7 @@ fn split_side_by_side(
             .filter_map(|(i, t)| {
                 let own: Vec<_> = units
                     .iter()
-                    .filter(|u| !remaining.contains(&u.id) && center_in(u, t.bounds))
+                    .filter(|u| !remaining.contains(&u.id) && t.bounds.contains_center(u.bounds))
                     .cloned()
                     .collect();
                 side_by_side(t, &own, g).then_some(i)
@@ -657,7 +593,9 @@ fn split_side_by_side(
             .iter()
             .filter(|u| {
                 remaining.contains(&u.id)
-                    || split.iter().any(|&i| center_in(u, res.tables[i].bounds))
+                    || split
+                        .iter()
+                        .any(|&i| res.tables[i].bounds.contains_center(u.bounds))
             })
             .cloned()
             .collect();
@@ -699,16 +637,7 @@ fn split_valley(units: &[LineUnit]) -> Option<(Vec<LineUnit>, Vec<LineUnit>)> {
     if units.len() < 2 {
         return None;
     }
-    let spans = merge_intervals(
-        &units
-            .iter()
-            .map(|u| Interval {
-                lo: u.bounds.x0,
-                hi: u.bounds.x1,
-            })
-            .collect::<Vec<_>>(),
-        0.0,
-    );
+    let spans = x_intervals(units, 0.0);
     let mut best = 0.0;
     let mut cut = 0.0;
     for w in spans.windows(2) {
@@ -853,13 +782,11 @@ mod tests {
                 .tables
                 .is_empty()
         );
-        shapes.strokes.push(super::super::super::ir::Stroke {
-            bounds: Rect::new(0.0, 108.0, 40.0, 108.5),
-            orientation: "h".into(),
-            width_pt: 0.5,
-            color: "000000".into(),
-            from_form: false,
-        });
+        shapes.strokes.push(super::super::super::ir::Stroke::test(
+            Rect::new(0.0, 108.0, 40.0, 108.5),
+            "h",
+            0.5,
+        ));
         assert_eq!(
             detect_stream_tables(&units, &shapes, &[], false, false)
                 .unwrap()

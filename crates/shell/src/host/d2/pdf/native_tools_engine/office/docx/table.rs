@@ -1,5 +1,6 @@
 //! Rebuild measured PDF tables as native DOCX table XML.
 
+use crate::host::d2::pdf::job_source::json_put;
 use docx_engine::{generate::table::generate_table_model_xml, model::TableModel};
 use jscompat::math_round;
 use serde_json::{Map, Value, json};
@@ -23,59 +24,6 @@ fn row_height_twips(row: &[TableCell]) -> Option<f64> {
         .map(|height| math_round(height * TWIPS).max(1.0))
 }
 
-fn row_boundaries(table: &TableBlock) -> Option<Vec<f64>> {
-    let n = table.rows.len();
-    if n == 0 {
-        return None;
-    }
-    let mut ys = vec![None; n + 1];
-    ys[0] = Some(table.bounds.y1);
-    ys[n] = Some(table.bounds.y0);
-    for row in 0..n {
-        for cell in &table.rows[row] {
-            if cell.v_merge.as_deref() == Some("continue") {
-                continue;
-            }
-            if ys[row].is_none() {
-                ys[row] = Some(cell.bounds.y1);
-            }
-            let mut span = 1;
-            while row + span < n
-                && table.rows[row + span].iter().any(|next| {
-                    next.v_merge.as_deref() == Some("continue")
-                        && (next.bounds.y0 - cell.bounds.y0).abs() < 0.1
-                        && (next.bounds.x0 - cell.bounds.x0).abs() < 0.1
-                })
-            {
-                span += 1;
-            }
-            if ys[row + span].is_none() {
-                ys[row + span] = Some(cell.bounds.y0);
-            }
-        }
-    }
-    for i in 1..n {
-        if ys[i].is_some() {
-            continue;
-        }
-        let mut hi = i + 1;
-        while hi < n && ys[hi].is_none() {
-            hi += 1;
-        }
-        let lo = i - 1;
-        let start = ys[lo]?;
-        let step = (ys[hi]? - start) / (hi - lo) as f64;
-        for (k, slot) in ys.iter_mut().enumerate().take(hi).skip(lo + 1) {
-            *slot = Some(start + step * (k - lo) as f64);
-        }
-    }
-    let ys = ys.into_iter().collect::<Option<Vec<_>>>()?;
-    if ys.windows(2).any(|pair| pair[1] >= pair[0] - 0.1) {
-        return None;
-    }
-    Some(ys)
-}
-
 pub(super) fn row_heights_pt(table: &TableBlock) -> Vec<Option<f64>> {
     let mut heights: Vec<_> = table
         .rows
@@ -85,7 +33,7 @@ pub(super) fn row_heights_pt(table: &TableBlock) -> Vec<Option<f64>> {
     if heights.iter().all(Option::is_some) {
         return heights;
     }
-    let Some(ys) = row_boundaries(table) else {
+    let Some(ys) = table.row_boundaries() else {
         return heights;
     };
     if ys.len() != table.rows.len() + 1 {
@@ -235,13 +183,11 @@ pub(super) fn table(
     let lattice = block.confidence.is_none();
     let strict = block.separator_rule.is_some();
     let mut model = Map::new();
-    model.insert("cellMarTwips".into(), json!({"left":15,"right":15}));
-    if let Some(pos) = float_pos {
-        model.insert("floatPos".into(), pos);
-    }
-    if indent_pt >= 2.0 {
-        model.insert("indentTwips".into(), json!(math_round(indent_pt * TWIPS)));
-    }
+    json_put!(model;
+        raw "cellMarTwips" => json!({"left": 15, "right": 15});
+        some_raw float_pos => "floatPos";
+        if indent_pt >= 2.0 => "indentTwips" => math_round(indent_pt * TWIPS);
+    );
     if !lattice {
         let mut borders = no_borders();
         if let Some(rule) = &block.separator_rule {
@@ -284,34 +230,14 @@ pub(super) fn table(
                 })
                 .collect();
             let mut output = Map::new();
-            output.insert(
-                "paras".into(),
-                if plain.is_empty() {
-                    json!([""])
-                } else {
-                    json!(plain)
-                },
+            json_put!(output;
+                raw "paras" => if plain.is_empty() { json!([""]) } else { json!(plain) };
+                raw "richParas" => if paragraphs.is_empty() { json!([{"spaceAfter":0,"lineRule":"exact","lineRawTwips":20,"runs":[]}]) } else { Value::Array(paragraphs) };
+                if cell.grid_span > 1 => "colSpan" => cell.grid_span;
+                some &cell.v_merge => "vMerge";
+                some &cell.fill => "fill";
+                some &cell.v_align => "vAlign";
             );
-            output.insert(
-                "richParas".into(),
-                if paragraphs.is_empty() {
-                    json!([{"spaceAfter":0,"lineRule":"exact","lineRawTwips":20,"runs":[]}])
-                } else {
-                    Value::Array(paragraphs)
-                },
-            );
-            if cell.grid_span > 1 {
-                output.insert("colSpan".into(), json!(cell.grid_span));
-            }
-            if let Some(merge) = &cell.v_merge {
-                output.insert("vMerge".into(), json!(merge));
-            }
-            if let Some(fill) = &cell.fill {
-                output.insert("fill".into(), json!(fill));
-            }
-            if let Some(align) = &cell.v_align {
-                output.insert("vAlign".into(), json!(align));
-            }
             if lattice && let Some(edges) = &cell.soft_edges {
                 let mut borders = Map::new();
                 for (key, enabled) in [
@@ -321,7 +247,7 @@ pub(super) fn table(
                     ("bottom", edges.bottom),
                 ] {
                     if enabled {
-                        borders.insert(key.into(), json!({"style":"none"}));
+                        borders.insert(key.into(), json!({"style": "none"}));
                     }
                 }
                 output.insert("borders".into(), Value::Object(borders));

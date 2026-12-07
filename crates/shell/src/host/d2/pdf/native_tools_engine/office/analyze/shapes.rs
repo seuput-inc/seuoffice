@@ -88,30 +88,39 @@ fn thin(r: Rect, color: &str) -> Option<Stroke> {
         stroke(false, r.y0, r.y1, r.center_x(), w, color)
     })
 }
+fn clip_edge(lo: f64, hi: f64, pos: f64, h: bool, p: &RawPath) -> Option<Stroke> {
+    let c = p.clip_box;
+    let (a, b) = if h {
+        if c.is_some_and(|c| pos < c.y0 - 0.5 || pos > c.y1 + 0.5) {
+            return None;
+        }
+        (
+            c.map_or(lo, |c| lo.max(c.x0)),
+            c.map_or(hi, |c| hi.min(c.x1)),
+        )
+    } else {
+        if c.is_some_and(|c| pos < c.x0 - 0.5 || pos > c.x1 + 0.5) {
+            return None;
+        }
+        (
+            c.map_or(lo, |c| lo.max(c.y0)),
+            c.map_or(hi, |c| hi.min(c.y1)),
+        )
+    };
+    (b > a).then(|| stroke(h, a, b, pos, p.stroke_width, &p.stroke_color))
+}
 fn edges(r: Rect, p: &RawPath, rounded: bool) -> Vec<Stroke> {
     let mut out = Vec::new();
-    let c = p.clip_box;
     let ys = if rounded { [r.y0, r.y1] } else { [r.y1, r.y0] };
-    for y in ys {
-        if c.is_some_and(|c| y < c.y0 - 0.5 || y > c.y1 + 0.5) {
-            continue;
-        }
-        let x0 = c.map_or(r.x0, |c| r.x0.max(c.x0));
-        let x1 = c.map_or(r.x1, |c| r.x1.min(c.x1));
-        if x1 > x0 {
-            out.push(stroke(true, x0, x1, y, p.stroke_width, &p.stroke_color));
-        }
-    }
-    for x in [r.x0, r.x1] {
-        if c.is_some_and(|c| x < c.x0 - 0.5 || x > c.x1 + 0.5) {
-            continue;
-        }
-        let y0 = c.map_or(r.y0, |c| r.y0.max(c.y0));
-        let y1 = c.map_or(r.y1, |c| r.y1.min(c.y1));
-        if y1 > y0 {
-            out.push(stroke(false, y0, y1, x, p.stroke_width, &p.stroke_color));
-        }
-    }
+    out.extend(
+        ys.into_iter()
+            .filter_map(|y| clip_edge(r.x0, r.x1, y, true, p)),
+    );
+    out.extend(
+        [r.x0, r.x1]
+            .into_iter()
+            .filter_map(|x| clip_edge(r.y0, r.y1, x, false, p)),
+    );
     out
 }
 fn rounded_edges(s: &RawSubpath, p: &RawPath) -> Option<Vec<Stroke>> {
@@ -314,30 +323,23 @@ pub(super) fn normalize_shapes(paths: &[RawPath], rounded_rect_edges: bool) -> P
                 let a = s.points[i - 1];
                 let b = s.points[i % n];
                 if approx_eq(a.1, b.1, 0.5) {
-                    if approx_eq(a.0, b.0, 0.5) {
-                        continue;
-                    }
-                    let y = (a.1 + b.1) / 2.0;
-                    if p.clip_box.is_some_and(|c| y < c.y0 - 0.5 || y > c.y1 + 0.5) {
-                        continue;
-                    }
-                    let x0 = p.clip_box.map_or(a.0.min(b.0), |c| a.0.min(b.0).max(c.x0));
-                    let x1 = p.clip_box.map_or(a.0.max(b.0), |c| a.0.max(b.0).min(c.x1));
-                    if x1 > x0 {
-                        out.strokes
-                            .push(stroke(true, x0, x1, y, p.stroke_width, &p.stroke_color));
+                    if !approx_eq(a.0, b.0, 0.5) {
+                        out.strokes.extend(clip_edge(
+                            a.0.min(b.0),
+                            a.0.max(b.0),
+                            (a.1 + b.1) / 2.0,
+                            true,
+                            p,
+                        ));
                     }
                 } else if approx_eq(a.0, b.0, 0.5) {
-                    let x = (a.0 + b.0) / 2.0;
-                    if p.clip_box.is_some_and(|c| x < c.x0 - 0.5 || x > c.x1 + 0.5) {
-                        continue;
-                    }
-                    let y0 = p.clip_box.map_or(a.1.min(b.1), |c| a.1.min(b.1).max(c.y0));
-                    let y1 = p.clip_box.map_or(a.1.max(b.1), |c| a.1.max(b.1).min(c.y1));
-                    if y1 > y0 {
-                        out.strokes
-                            .push(stroke(false, y0, y1, x, p.stroke_width, &p.stroke_color));
-                    }
+                    out.strokes.extend(clip_edge(
+                        a.1.min(b.1),
+                        a.1.max(b.1),
+                        (a.0 + b.0) / 2.0,
+                        false,
+                        p,
+                    ));
                 } else {
                     diagonal = true
                 }
@@ -371,9 +373,6 @@ pub(super) fn hex_luminance(hex: &str) -> f64 {
         (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0
     })
 }
-fn inside(r: Rect, b: Rect) -> bool {
-    r.center_x() >= b.x0 && r.center_x() <= b.x1 && r.center_y() >= b.y0 && r.center_y() <= b.y1
-}
 pub(super) fn extract_full_bleed_tiles(
     shapes: &mut PageShapes,
     char_count: usize,
@@ -401,10 +400,10 @@ pub(super) fn extract_full_bleed_tiles(
         for x in 0..24 {
             let cx = (x as f64 + 0.5) / 24.0 * width;
             let cy = (y as f64 + 0.5) / 24.0 * height;
-            if indices.iter().any(|&i| {
-                let b = shapes.fills[i].bounds;
-                cx >= b.x0 && cx <= b.x1 && cy >= b.y0 && cy <= b.y1
-            }) {
+            if indices
+                .iter()
+                .any(|&i| shapes.fills[i].bounds.contains_pt(cx, cy))
+            {
                 covered += 1;
             }
         }
@@ -423,12 +422,9 @@ pub(super) fn extract_full_bleed_tiles(
         !take
     });
     shapes.strokes.retain(|s| {
-        !tiles.iter().any(|f| {
-            s.bounds.x0 >= f.bounds.x0 - 2.0
-                && s.bounds.x1 <= f.bounds.x1 + 2.0
-                && s.bounds.y0 >= f.bounds.y0 - 2.0
-                && s.bounds.y1 <= f.bounds.y1 + 2.0
-        })
+        !tiles
+            .iter()
+            .any(|f| f.bounds.pad(2.0).contains_rect(s.bounds))
     });
     for f in &mut tiles {
         f.bounds.x0 = f.bounds.x0.max(0.0);
@@ -481,7 +477,12 @@ pub(super) fn extract_background_panels(
         if is_near_white(&f.color)
             || !(0.18..=0.85).contains(&share)
             || !(full_h || full_w)
-            || chars.iter().filter(|&&c| inside(c, b)).take(4).count() < 4
+            || chars
+                .iter()
+                .filter(|&&c| b.contains_center(c))
+                .take(4)
+                .count()
+                < 4
         {
             break;
         }
@@ -505,7 +506,7 @@ fn qualifies(
     if (!pool_eligible && !capsule)
         || area <= 0.0
         || area > 0.85 * page_area
-        || grids.iter().any(|&g| inside(b, g))
+        || grids.iter().any(|&g| g.contains_center(b))
     {
         return false;
     }
@@ -514,7 +515,7 @@ fn qualifies(
     let mut heights = Vec::new();
     let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
     for c in chars {
-        if c.code <= 0x20 || !inside(c.bounds, b) {
+        if c.code <= 0x20 || !b.contains_center(c.bounds) {
             continue;
         }
         lumas.push(hex_luminance(&c.color));
@@ -539,10 +540,7 @@ fn qualifies(
                 let r = o.bounds;
                 r.area() >= 600.0
                     && r.area() <= 0.85 * area
-                    && r.x0 >= b.x0 - 1.0
-                    && r.x1 <= b.x1 + 1.0
-                    && r.y0 >= b.y0 - 1.0
-                    && r.y1 <= b.y1 + 1.0
+                    && b.pad(1.0).contains_rect(r)
                     && hex_luminance(&o.color) - luma >= 0.3
             })
         {
@@ -591,34 +589,24 @@ pub(super) fn extract_text_backdrops(
         }
     }
     out.reverse();
-    for (i, f) in curved_fills.iter().enumerate() {
-        let group: Vec<_> = curved_fills
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.z == f.z)
-            .collect();
+    for f in curved_fills {
+        let group: Vec<_> = curved_fills.iter().filter(|o| o.z == f.z).collect();
         let mut overlaps = 0;
         if group.len() >= 3 {
             for a in 0..group.len() {
-                for b in a + 1..group.len() {
-                    let x = group[a].1.bounds;
-                    let y = group[b].1.bounds;
+                if (a + 1..group.len()).any(|b| {
+                    let (x, y) = (group[a].bounds, group[b].bounds);
                     let smaller = x.area().min(y.area());
-                    if smaller > 0.0 && x.intersection_area(y) >= 0.2 * smaller {
-                        overlaps += 1;
+                    smaller > 0.0 && x.intersection_area(y) >= 0.2 * smaller
+                }) {
+                    overlaps += 1;
+                    if overlaps >= 3 {
                         break;
                     }
                 }
-                if overlaps >= 3 {
-                    break;
-                }
             }
         }
-        let _ = i;
-        if overlaps + 1 >= 3 {
-            continue;
-        }
-        if qualifies(f, true, chars, grids, area, &pool, has_page_backdrop) {
+        if overlaps + 1 < 3 && qualifies(f, true, chars, grids, area, &pool, has_page_backdrop) {
             out.push(f.clone());
         }
     }

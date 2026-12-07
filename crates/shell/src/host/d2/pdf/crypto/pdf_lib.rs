@@ -66,6 +66,9 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    fn keyword_any(&mut self, keywords: &[&[u8]]) -> bool {
+        keywords.iter().any(|k| self.keyword(k))
+    }
     fn skip_whitespace(&mut self) {
         while self.peek().is_some_and(whitespace) {
             self.offset += 1;
@@ -225,11 +228,7 @@ impl<'a> Parser<'a> {
         {
             let key = self.name()?;
             let value = self.object()?;
-            if let Some((_, previous)) = entries.iter_mut().find(|(name, _)| *name == key) {
-                *previous = value;
-            } else {
-                entries.push((key, value));
-            }
+            set(&mut entries, &key, value);
             self.skip_space();
         }
         self.skip_space();
@@ -243,11 +242,12 @@ impl<'a> Parser<'a> {
             let end = self.offset;
             if self.keyword(b"stream") {
                 nesting += 1;
-            } else if self.keyword(b"\r\nendstream")
-                || self.keyword(b"\rendstream")
-                || self.keyword(b"\nendstream")
-                || self.keyword(b"endstream")
-            {
+            } else if self.keyword_any(&[
+                b"\r\nendstream",
+                b"\rendstream",
+                b"\nendstream",
+                b"endstream",
+            ]) {
                 nesting -= 1;
             } else {
                 self.offset += 1;
@@ -261,43 +261,36 @@ impl<'a> Parser<'a> {
     fn dictionary_or_stream(&mut self) -> Result<Object, String> {
         let dict = self.dictionary()?;
         self.skip_space();
-        if !self.keyword(b"stream \r\n")
-            && !self.keyword(b"stream\r\n")
-            && !self.keyword(b"stream\r")
-            && !self.keyword(b"stream\n")
-            && !self.keyword(b"stream")
-        {
+        if !self.keyword_any(&[
+            b"stream \r\n",
+            b"stream\r\n",
+            b"stream\r",
+            b"stream\n",
+            b"stream",
+        ]) {
             return Ok(Object::Dictionary(dict));
         }
         let start = self.offset;
-        let declared = dict
-            .iter()
-            .find(|(key, _)| key == b"Length")
-            .map(|(_, value)| value);
-        let end = if let Some(Object::Number(length)) = declared {
-            if *length >= 0.0 && length.fract() == 0.0 && *length <= usize::MAX as f64 {
-                if let Some(end) = start
-                    .checked_add(*length as usize)
-                    .filter(|end| *end <= self.bytes.len())
-                {
-                    self.offset = end;
-                    self.skip_space();
-                    if self.keyword(b"endstream") {
-                        end
-                    } else {
-                        self.offset = start;
-                        self.stream_end()?
-                    }
-                } else {
-                    self.offset = start;
-                    self.stream_end()?
+        let end = field(&dict, b"Length")
+            .and_then(|v| match v {
+                Object::Number(l) if *l >= 0.0 && l.fract() == 0.0 && *l <= usize::MAX as f64 => {
+                    start
+                        .checked_add(*l as usize)
+                        .filter(|&end| end <= self.bytes.len())
                 }
-            } else {
+                _ => None,
+            })
+            .filter(|&end| {
+                self.offset = end;
+                self.skip_space();
+                self.keyword(b"endstream")
+            });
+        let end = match end {
+            Some(end) => end,
+            None => {
                 self.offset = start;
                 self.stream_end()?
             }
-        } else {
-            self.stream_end()?
         };
         Ok(Object::Stream(dict, self.bytes[start..end].to_vec()))
     }
@@ -363,13 +356,42 @@ pub(in crate::host::d2::pdf) struct Context {
     pub(in crate::host::d2::pdf) largest_object_number: f64,
 }
 
-fn field<'a>(dict: &'a [(Vec<u8>, Object)], key: &[u8]) -> Option<&'a Object> {
+pub(in crate::host::d2::pdf) fn field<'a>(
+    dict: &'a [(Vec<u8>, Object)],
+    key: &[u8],
+) -> Option<&'a Object> {
     dict.iter()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value)
 }
+pub(in crate::host::d2::pdf) fn set(dict: &mut Vec<(Vec<u8>, Object)>, key: &[u8], value: Object) {
+    if let Some((_, old)) = dict.iter_mut().find(|(name, _)| name == key) {
+        *old = value;
+    } else {
+        dict.push((key.to_vec(), value));
+    }
+}
 
 impl Context {
+    pub(in crate::host::d2::pdf) fn is_encrypted(&self) -> bool {
+        self.encrypt
+            .as_ref()
+            .and_then(|value| self.lookup(value))
+            .is_some()
+    }
+    fn apply_trailer(&mut self, dict: &[(Vec<u8>, Object)], overwrite: bool) {
+        for (slot, key) in [
+            (&mut self.root, b"Root".as_slice()),
+            (&mut self.encrypt, b"Encrypt"),
+            (&mut self.info, b"Info"),
+            (&mut self.id, b"ID"),
+        ] {
+            let found = field(dict, key).cloned();
+            if overwrite || found.is_some() {
+                *slot = found;
+            }
+        }
+    }
     pub(in crate::host::d2::pdf) fn assign(&mut self, object: f64, generation: f64, value: Object) {
         let key = RefKey::new(object, generation);
         if !self.objects.contains_key(&key) {
@@ -390,7 +412,7 @@ impl Context {
         }
     }
 
-    fn lookup_field<'a>(
+    pub(super) fn lookup_field<'a>(
         &'a self,
         dict: &'a [(Vec<u8>, Object)],
         name: &[u8],
@@ -479,10 +501,7 @@ impl Context {
         {
             return Err("invalid PDF xref stream widths".into());
         }
-        self.root = field(dict, b"Root").cloned();
-        self.encrypt = field(dict, b"Encrypt").cloned();
-        self.info = field(dict, b"Info").cloned();
-        self.id = field(dict, b"ID").cloned();
+        self.apply_trailer(dict, true);
         Ok(())
     }
 }
@@ -593,18 +612,7 @@ impl Parser<'_> {
         if self.keyword(b"trailer") {
             self.skip_space();
             let dict = self.dictionary()?;
-            if let Some(value) = field(&dict, b"Root") {
-                context.root = Some(value.clone());
-            }
-            if let Some(value) = field(&dict, b"Encrypt") {
-                context.encrypt = Some(value.clone());
-            }
-            if let Some(value) = field(&dict, b"Info") {
-                context.info = Some(value.clone());
-            }
-            if let Some(value) = field(&dict, b"ID") {
-                context.id = Some(value.clone());
-            }
+            context.apply_trailer(&dict, false);
         }
         self.skip_space();
         if self.keyword(b"startxref") {
