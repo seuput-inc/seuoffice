@@ -150,7 +150,7 @@ fn parse_face(face: &FaceRef) -> io::Result<Option<ParsedFace>> {
     }
     let directory = read_at(&mut file, offset + 12, 16 * count)?;
     let mut tables = HashMap::new();
-    for entry in directory.chunks_exact(16) {
+    for entry in directory.as_chunks::<16>().0 {
         let tag: [u8; 4] = entry[..4].try_into().expect("fixed table tag");
         tables.insert(
             tag,

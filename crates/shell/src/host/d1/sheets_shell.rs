@@ -188,9 +188,17 @@ impl SheetsShell for Shell {
             )
             .map(|prompt| Some(Box::new(Prompt(prompt)) as Box<dyn PasswordPrompt>))
     }
-    fn is_headless(&self) -> bool {
-        crate::headless::is_headless()
-    }
+    shells::delegate_fn!(
+        fn is_headless(&self) -> bool => crate::headless::is_headless();
+        fn open_generated_path(&self, path: &str) -> bool => crate::host::d2::docs_tabs::open_generated(path).unwrap_or(false);
+        fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) => super::save_guard::check(path, then);
+        fn is_path_open_elsewhere(&self, path: &str) -> bool => shells::open_elsewhere(path);
+        fn delimited_import_limit(&self) -> f64 => shells::delimited_import_limit();
+        fn now_ms(&self) -> f64 => main_core::packages::pdf_structure::files::system_now_ms();
+        fn random_uuid(&self) -> String => jscompat::random_uuid();
+        fn app_version(&self) -> String => self.cx.app.package_info().version.to_string();
+        fn template_fonts_dir(&self) -> String => self.fonts.clone();
+    );
     fn new_document_dir(&self, view: ViewId) -> Option<String> {
         assert!(
             !self.cx.ui.is_current() && !crate::host::w::on_core_local(|_| {}),
@@ -271,10 +279,6 @@ impl SheetsShell for Shell {
         );
     }
 
-    fn open_generated_path(&self, path: &str) -> bool {
-        crate::host::d2::docs_tabs::open_generated(path).unwrap_or(false)
-    }
-
     shells::delegate_shell_methods!(
         prepare_generated open_generated_path_owned,
         "generated",
@@ -287,13 +291,6 @@ impl SheetsShell for Shell {
         "The Sheets core services are unavailable",
         "The generated output was not prepared"
     );
-
-    fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) {
-        super::save_guard::check(path, then);
-    }
-    fn is_path_open_elsewhere(&self, path: &str) -> bool {
-        shells::open_elsewhere(path)
-    }
 
     fn short_date_pattern(&self) -> Result<String, String> {
         let locale = crate::host::system_info::system_locale()?;
@@ -337,25 +334,10 @@ impl SheetsShell for Shell {
             .requested
     }
 
-    fn delimited_import_limit(&self) -> f64 {
-        shells::delimited_import_limit()
-    }
-    fn now_ms(&self) -> f64 {
-        main_core::packages::pdf_structure::files::system_now_ms()
-    }
-    fn random_uuid(&self) -> String {
-        jscompat::random_uuid()
-    }
-    fn app_version(&self) -> String {
-        self.cx.app.package_info().version.to_string()
-    }
     fn after(&self, ms: u64, job: Box<dyn FnOnce() + Send>) {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             post_core(move |_, _| job());
         });
-    }
-    fn template_fonts_dir(&self) -> String {
-        self.fonts.clone()
     }
 }

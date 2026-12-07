@@ -106,33 +106,33 @@ struct Shell {
 struct Runtime(Arc<Shell>);
 
 pub(super) fn install(hosts: &mut shell_contract::Hosts, cx: &HostContext) -> Result<(), String> {
-    let dialogs = hosts
-        .get::<DialogsHost>()
-        .cloned()
-        .ok_or("Native dialogs must be installed before Slides")?;
-    let dialog_memory = hosts
-        .get::<shell_ipc_w::SharedDialogMemory>()
-        .cloned()
-        .ok_or("The shared dialog memory is unavailable")?;
-    let save_dir = hosts
-        .get::<shell_ipc_w::SharedSaveDirState>()
-        .cloned()
-        .ok_or("The shared default-save directory is unavailable")?;
-    let passwords = hosts
-        .get::<Arc<crate::host::document_password::DocumentPasswordService>>()
-        .cloned()
-        .ok_or("The shared Office password service is unavailable")?;
-    let effects = hosts
-        .get::<OwnedEffectsHost>()
-        .cloned()
-        .ok_or("The native owned effect host is unavailable")?;
+    macro_rules! req {
+        ($ty:ty, $msg:expr) => {
+            hosts.get::<$ty>().cloned().ok_or($msg)?
+        };
+    }
     let shell = Arc::new(Shell {
         cx: cx.clone(),
-        dialogs,
-        dialog_memory,
-        save_dir,
-        passwords,
-        effects,
+        dialogs: req!(
+            DialogsHost,
+            "Native dialogs must be installed before Slides"
+        ),
+        dialog_memory: req!(
+            shell_ipc_w::SharedDialogMemory,
+            "The shared dialog memory is unavailable"
+        ),
+        save_dir: req!(
+            shell_ipc_w::SharedSaveDirState,
+            "The shared default-save directory is unavailable"
+        ),
+        passwords: req!(
+            Arc<crate::host::document_password::DocumentPasswordService>,
+            "The shared Office password service is unavailable"
+        ),
+        effects: req!(
+            OwnedEffectsHost,
+            "The native owned effect host is unavailable"
+        ),
         headless: Arc::default(),
     });
     if !cx.app.manage(Runtime(shell.clone())) {
@@ -979,15 +979,26 @@ fn render_pdf(
         let timeout_ms = 300_000.0;
         let stop = CancelToken::default();
         let mut losses = Vec::new();
-        let mut watch = |loss: CancelToken| {
+        let watch = |losses: &mut Vec<_>, loss: CancelToken| {
             let stop = stop.clone();
             losses.push(loss.on_cancel(move || stop.cancel()));
         };
-        watch(cancel.clone());
-        watch(pending.clone());
+        watch(&mut losses, cancel.clone());
+        watch(&mut losses, pending.clone());
         for loss in additional {
-            watch(loss.clone());
+            watch(&mut losses, loss.clone());
         }
+        let watch_op =
+            |losses: &mut Vec<_>, op: &shell_contract::ipc::NativeInvocationOperation| {
+                for loss in [op.loss_token(), op.cancel().clone(), op.shutdown().clone()] {
+                    watch(losses, loss);
+                }
+            };
+        let watch_owner =
+            |losses: &mut Vec<_>, owner: &NativeRequestOwner, err: &str| -> Result<(), String> {
+                watch(losses, owner.loss_token().ok_or(err)?);
+                Ok(())
+            };
         match &authority {
             PdfAuthority::Renderer {
                 origin,
@@ -995,55 +1006,41 @@ fn render_pdf(
                 participants,
                 invocation,
             } => {
-                watch(
-                    origin
-                        .loss_token()
-                        .ok_or("Presentation PDF source lease is unavailable")?,
-                );
-                watch(
-                    destination
-                        .loss_token()
-                        .ok_or("Presentation PDF target lease is unavailable")?,
-                );
-                for owner in participants.iter() {
-                    watch(
-                        owner
-                            .loss_token()
-                            .ok_or("Presentation PDF participant lease is unavailable")?,
-                    );
+                watch_owner(
+                    &mut losses,
+                    origin,
+                    "Presentation PDF source lease is unavailable",
+                )?;
+                watch_owner(
+                    &mut losses,
+                    destination,
+                    "Presentation PDF target lease is unavailable",
+                )?;
+                for owner in *participants {
+                    watch_owner(
+                        &mut losses,
+                        owner,
+                        "Presentation PDF participant lease is unavailable",
+                    )?;
                 }
                 if let Some(document) = invocation {
-                    let operation = document.operation();
-                    for loss in [
-                        operation.loss_token(),
-                        operation.cancel().clone(),
-                        operation.shutdown().clone(),
-                    ] {
-                        watch(loss);
-                    }
+                    watch_op(&mut losses, document.operation());
                 }
             }
             PdfAuthority::Existing {
                 destination,
                 participants,
             } => {
-                let operation = destination.binding().operation();
-                for loss in [
-                    operation.loss_token(),
-                    operation.cancel().clone(),
-                    operation.shutdown().clone(),
-                ] {
-                    watch(loss);
-                }
+                watch_op(&mut losses, destination.binding().operation());
                 for owner in participants
                     .iter()
                     .chain(std::iter::once(destination.binding().owner()))
                 {
-                    watch(
-                        owner
-                            .loss_token()
-                            .ok_or("Presentation PDF owner lease is unavailable")?,
-                    );
+                    watch_owner(
+                        &mut losses,
+                        owner,
+                        "Presentation PDF owner lease is unavailable",
+                    )?;
                 }
             }
         }
@@ -1342,19 +1339,6 @@ impl OpenOwner {
     }
 
     fn loss_tokens(&self) -> Result<Vec<CancelToken>, String> {
-        let push_op = |tokens: &mut Vec<CancelToken>,
-                       op: &shell_contract::ipc::NativeInvocationOperation| {
-            tokens.extend([op.loss_token(), op.cancel().clone(), op.shutdown().clone()]);
-        };
-        let push_owners = |tokens: &mut Vec<CancelToken>,
-                           owners: &[NativeRequestOwner],
-                           err: &str|
-         -> Result<(), String> {
-            for owner in owners {
-                tokens.push(owner.loss_token().ok_or(err)?);
-            }
-            Ok(())
-        };
         match self {
             Self::Renderer {
                 source,
@@ -1371,71 +1355,7 @@ impl OpenOwner {
                 cancel.clone(),
                 pending.clone(),
             ]),
-            Self::Prepared { target, snapshot } => {
-                use shell_contract::ipc::RecoveryOpenContext;
-                let mut tokens = vec![
-                    target.created().loss_token(),
-                    snapshot.revision_loss_token(),
-                ];
-                match &snapshot.context {
-                    RecoveryOpenContext::NativeStartup(op) => push_op(&mut tokens, op),
-                    RecoveryOpenContext::Renderer {
-                        source,
-                        participants,
-                        cancel,
-                        pending,
-                    } => {
-                        tokens.push(
-                            source
-                                .loss_token()
-                                .ok_or("The recovery source lease is unavailable")?,
-                        );
-                        push_owners(
-                            &mut tokens,
-                            participants,
-                            "A recovery participant lease is unavailable",
-                        )?;
-                        tokens.extend([cancel.clone(), pending.clone()]);
-                    }
-                }
-                if let Some(req) = &snapshot.request {
-                    tokens.extend([req.cancel.clone(), req.pending.clone()]);
-                    tokens.push(
-                        req.source
-                            .loss_token()
-                            .ok_or("A recovery request participant is unavailable")?,
-                    );
-                    push_owners(
-                        &mut tokens,
-                        &req.participants,
-                        "A recovery request participant is unavailable",
-                    )?;
-                }
-                if let Some(st) = &snapshot.startup {
-                    push_op(&mut tokens, &st.startup);
-                    tokens.extend([st.cancel.clone(), st.pending.clone()]);
-                    tokens.push(
-                        st.shell
-                            .loss_token()
-                            .ok_or("A recovery startup participant is unavailable")?,
-                    );
-                    push_owners(
-                        &mut tokens,
-                        &st.participants,
-                        "A recovery startup participant is unavailable",
-                    )?;
-                }
-                if let Some(cmd) = &snapshot.command {
-                    push_op(&mut tokens, &cmd.command);
-                    tokens.extend([cmd.cancel.clone(), cmd.pending.clone()]);
-                    push_owners(
-                        &mut tokens,
-                        &cmd.participants,
-                        "A recovery command participant is unavailable",
-                    )?;
-                }
-                Ok(tokens)
-            }
+            Self::Prepared { snapshot, .. } => snapshot.preparation_loss_tokens(),
         }
     }
 
@@ -1661,54 +1581,44 @@ enum ImportText {
 }
 fn import_text(korean: bool, key: ImportText) -> &'static str {
     use ImportText::*;
-    match (korean, key) {
-        (false, PptDetail) => {
-            "SeuOffice rebuilds the deck as editable text boxes, in the original slide order and size; shape geometry, images and text formatting are not carried over yet. The original file is never changed; the converted .pptx is a separate copy that later saves write to."
-        }
-        (true, PptDetail) => {
-            "SeuOffice는 데크를 원본 슬라이드 순서와 크기대로 편집 가능한 텍스트 상자로 다시 만듭니다. 도형 위치, 이미지, 텍스트 서식은 아직 옮겨지지 않습니다. 원본 파일은 변경되지 않으며, 변환된 .pptx는 이후 저장이 기록되는 별도의 사본입니다."
-        }
-        (false, OdpDetail) => {
-            "SeuOffice edits .pptx, not ODF. Each page becomes a slide with its text boxes and pictures placed at their original positions; masters, placeholder layouts, tables and shape styling are not preserved. The original file is never changed; the converted .pptx is a separate copy that later saves write to."
-        }
-        (true, OdpDetail) => {
-            "SeuOffice는 ODF가 아니라 .pptx를 편집합니다. 각 페이지가 슬라이드가 되고 텍스트 상자와 이미지는 원래 위치에 배치됩니다. 마스터, 자리 표시자 레이아웃, 표, 도형 스타일은 유지되지 않습니다. 원본 파일은 변경되지 않으며, 변환된 .pptx는 이후 저장이 기록되는 독립적인 사본입니다."
-        }
-        (false, KeepOriginal) => {
-            "Choose a different name to keep the original presentation unchanged."
-        }
-        (true, KeepOriginal) => "원본 프레젠테이션을 보존하려면 다른 이름을 선택하세요.",
-        (false, PptFailed) => "Cannot convert this .ppt",
-        (true, PptFailed) => "이 .ppt를 변환할 수 없습니다",
-        (false, OdpFailed) => "Cannot convert this .odp",
-        (true, OdpFailed) => "이 .odp를 변환할 수 없습니다",
-        (false, PptFailedDetail) => {
-            "The file may be damaged or not a valid PowerPoint 97-2003 presentation."
-        }
-        (true, PptFailedDetail) => {
-            "파일이 손상되었거나 유효한 PowerPoint 97-2003 프레젠테이션이 아닐 수 있습니다."
-        }
-        (false, OdpFailedDetail) => "The file may be damaged or not a valid ODF presentation.",
-        (true, OdpFailedDetail) => {
-            "파일이 손상되었거나 유효한 ODF 프레젠테이션이 아닐 수 있습니다."
-        }
-        (false, Encrypted) => "Cannot open password-protected file",
-        (true, Encrypted) => "암호로 보호된 파일을 열 수 없음",
-        (false, EncryptedDetail) => {
-            "This file uses an encryption method this app cannot unlock. Open it in PowerPoint, remove the password (File → Info → Protect Presentation), save, and try again."
-        }
-        (true, EncryptedDetail) => {
-            "이 파일에 쓰인 암호 방식은 이 앱에서 풀 수 없습니다. PowerPoint에서 암호를 해제하고 저장한 후 다시 시도하세요."
-        }
-        (false, Legacy) => "Cannot open legacy .ppt",
-        (true, Legacy) => ".ppt 형식을 열 수 없음",
-        (false, LegacyDetail) => {
-            "This is a PowerPoint 97-2003 (.ppt) binary file. Only .pptx is supported. Open it in PowerPoint/WPS/Keynote and \"Save As .pptx\", then try again."
-        }
-        (true, LegacyDetail) => {
-            "PowerPoint 97-2003(.ppt) 이진 형식입니다. 이 앱은 .pptx만 지원합니다. PowerPoint 등에서 열어 \".pptx로 저장\" 후 다시 시도하세요."
-        }
-    }
+    let (en, ko) = match key {
+        PptDetail => (
+            "SeuOffice rebuilds the deck as editable text boxes, in the original slide order and size; shape geometry, images and text formatting are not carried over yet. The original file is never changed; the converted .pptx is a separate copy that later saves write to.",
+            "SeuOffice는 데크를 원본 슬라이드 순서와 크기대로 편집 가능한 텍스트 상자로 다시 만듭니다. 도형 위치, 이미지, 텍스트 서식은 아직 옮겨지지 않습니다. 원본 파일은 변경되지 않으며, 변환된 .pptx는 이후 저장이 기록되는 별도의 사본입니다.",
+        ),
+        OdpDetail => (
+            "SeuOffice edits .pptx, not ODF. Each page becomes a slide with its text boxes and pictures placed at their original positions; masters, placeholder layouts, tables and shape styling are not preserved. The original file is never changed; the converted .pptx is a separate copy that later saves write to.",
+            "SeuOffice는 ODF가 아니라 .pptx를 편집합니다. 각 페이지가 슬라이드가 되고 텍스트 상자와 이미지는 원래 위치에 배치됩니다. 마스터, 자리 표시자 레이아웃, 표, 도형 스타일은 유지되지 않습니다. 원본 파일은 변경되지 않으며, 변환된 .pptx는 이후 저장이 기록되는 독립적인 사본입니다.",
+        ),
+        KeepOriginal => (
+            "Choose a different name to keep the original presentation unchanged.",
+            "원본 프레젠테이션을 보존하려면 다른 이름을 선택하세요.",
+        ),
+        PptFailed => ("Cannot convert this .ppt", "이 .ppt를 변환할 수 없습니다"),
+        OdpFailed => ("Cannot convert this .odp", "이 .odp를 변환할 수 없습니다"),
+        PptFailedDetail => (
+            "The file may be damaged or not a valid PowerPoint 97-2003 presentation.",
+            "파일이 손상되었거나 유효한 PowerPoint 97-2003 프레젠테이션이 아닐 수 있습니다.",
+        ),
+        OdpFailedDetail => (
+            "The file may be damaged or not a valid ODF presentation.",
+            "파일이 손상되었거나 유효한 ODF 프레젠테이션이 아닐 수 있습니다.",
+        ),
+        Encrypted => (
+            "Cannot open password-protected file",
+            "암호로 보호된 파일을 열 수 없음",
+        ),
+        EncryptedDetail => (
+            "This file uses an encryption method this app cannot unlock. Open it in PowerPoint, remove the password (File → Info → Protect Presentation), save, and try again.",
+            "이 파일에 쓰인 암호 방식은 이 앱에서 풀 수 없습니다. PowerPoint에서 암호를 해제하고 저장한 후 다시 시도하세요.",
+        ),
+        Legacy => ("Cannot open legacy .ppt", ".ppt 형식을 열 수 없음"),
+        LegacyDetail => (
+            "This is a PowerPoint 97-2003 (.ppt) binary file. Only .pptx is supported. Open it in PowerPoint/WPS/Keynote and \"Save As .pptx\", then try again.",
+            "PowerPoint 97-2003(.ppt) 이진 형식입니다. 이 앱은 .pptx만 지원합니다. PowerPoint 등에서 열어 \".pptx로 저장\" 후 다시 시도하세요.",
+        ),
+    };
+    if korean { ko } else { en }
 }
 
 fn import_message(korean: bool, extension: &str) -> String {
@@ -2409,117 +2319,57 @@ fn spawn_answer<T: Send + 'static>(
     }
 }
 
+macro_rules! slides_shell_methods {
+    ($(fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? => $body:expr;)*) => {
+        $(fn $name(&$this $(, $arg: $ty)*) $(-> $ret)? { $body })*
+    };
+}
+
 impl SlidesShell for Shell {
-    fn opened(&self, view: ViewId, path: &str) {
-        let path = path.to_owned();
-        post_core(move |_, _| shells::file_saved(view, &path, true));
-    }
-
-    fn file_saved_owned(
-        &self,
-        origin: &RenderOwner,
-        destination: &RenderOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        effects: &OwnedEffectsHost,
-        path: PathBuf,
-        participants: &[RenderOwner],
-        additional: &[CancelToken],
-        done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
-    ) {
-        shells::file_saved_many_owned_extra(
-            origin.clone(),
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-            path,
-            true,
-            done,
-        );
-    }
-
     shells::delegate_shell_methods!(file_saved_existing_document true);
-
-    fn set_window_title_existing_document(
-        &self,
-        destination: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        additional: Vec<CancelToken>,
-        effects: OwnedEffectsHost,
-        title: String,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        shells::run_on_core_tabs(
-            "The presentation title must be changed on the core thread",
-            done,
-            |done, err| done(Err(err)),
-            move |tabs, done| {
-                tabs.set_slides_document_title_existing_document(
-                    title,
-                    destination,
-                    participants,
-                    cancel,
-                    pending,
-                    additional,
-                    effects,
-                    done,
-                );
-            },
-        );
-    }
-
-    fn set_window_title_owned(
-        &self,
-        origin: &RenderOwner,
-        destination: &RenderOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        title: String,
-        effects: &OwnedEffectsHost,
-        participants: &[RenderOwner],
-        additional: &[CancelToken],
-        done: Box<dyn FnOnce(Result<(), String>) + Send>,
-    ) {
-        let (origin, destination, participants, cancel, pending, additional, effects) = (
-            origin.clone(),
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-        );
-        shells::run_on_core_tabs(
-            "The presentation title must be changed on the core thread",
-            done,
-            |done, err| done(Err(err)),
-            move |tabs, done| {
-                tabs.set_slides_document_title_owned_extra(
-                    title,
-                    origin,
-                    destination,
-                    participants,
-                    cancel,
-                    pending,
-                    additional,
-                    effects,
-                    done,
-                );
-            },
-        );
-    }
-
     shells::delegate_shell_methods!(
         prepare_generated prepare_reveal_export,
         "pdf",
         "The exported presentation must be opened on the core thread",
         "The tab manager did not prepare the exported presentation"
     );
+    shells::delegate_shell_methods!(write_new_document_owned);
+
+    slides_shell_methods! {
+        fn opened(&self, view: ViewId, path: &str) => { let path = path.to_owned(); post_core(move |_, _| shells::file_saved(view, &path, true)); };
+        fn file_saved_owned(&self, o: &RenderOwner, d: &RenderOwner, c: &CancelToken, p: &CancelToken, e: &OwnedEffectsHost, path: PathBuf, ps: &[RenderOwner], a: &[CancelToken], done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>) => shells::file_saved_many_owned_extra(o.clone(), d.clone(), ps.to_vec(), c.clone(), p.clone(), a.to_vec(), e.clone(), path, true, done);
+        fn set_window_title_existing_document(&self, dst: shell_contract::ipc::NativeSaveDestination, ps: Vec<NativeRequestOwner>, c: CancelToken, p: CancelToken, a: Vec<CancelToken>, e: OwnedEffectsHost, title: String, done: Box<dyn FnOnce(Result<(), String>)>) => shells::run_on_core_tabs("The presentation title must be changed on the core thread", done, |d, err| d(Err(err)), move |tabs, d| tabs.set_slides_document_title_existing_document(title, dst, ps, c, p, a, e, d));
+        fn set_window_title_owned(&self, o: &RenderOwner, dst: &RenderOwner, c: &CancelToken, p: &CancelToken, title: String, e: &OwnedEffectsHost, ps: &[RenderOwner], a: &[CancelToken], done: Box<dyn FnOnce(Result<(), String>) + Send>) => {
+            let (o, dst, ps, c, p, a, e) = (o.clone(), dst.clone(), ps.to_vec(), c.clone(), p.clone(), a.to_vec(), e.clone());
+            shells::run_on_core_tabs("The presentation title must be changed on the core thread", done, |d, err| d(Err(err)), move |tabs, d| tabs.set_slides_document_title_owned_extra(title, o, dst, ps, c, p, a, e, d));
+        };
+        fn reload_view(&self, view: ViewId) => post_core(move |_, _| shells::reload_view(view));
+        fn host_window_for(&self, view: ViewId) -> Option<WindowId> => self.cx.views.sender_of(view).map(|sender| sender.window);
+        fn is_headless(&self) -> bool => std::env::args_os().any(|arg| arg == "--headless-export");
+        fn new_document_dir(&self, view: ViewId) -> Option<String> => shells::new_document_dir(view);
+        fn can_write_new_document(&self) -> bool => true;
+        fn prepare_for_open_owned(&self, parent: Option<WindowId>, path: &str, source: RenderOwner, destination: RenderOwner, cancel: CancelToken, pending: CancelToken, done: Box<dyn FnOnce(Result<PreparedOpen, String>) + Send>) => {
+            let (shell, path, owner) = (self.clone(), path.to_owned(), OpenOwner::Renderer { source, destination, cancel, pending });
+            spawn_answer("slides-prepare-open", move || shell.prepare_worker(parent, &path, &owner), done);
+        };
+        fn unlock_recovery_copy_prepared(&self, target: shell_contract::ipc::RecoveryOpenTarget, snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot, title: String, bytes: Vec<u8>, done: Box<dyn FnOnce(Result<Option<(Vec<u8>, String)>, String>) + Send>) => {
+            let service = self.passwords.clone();
+            spawn_answer("slides-unlock-recovery", move || crate::host::document_password::unlock_prepared(&service, target, &snapshot, title, &bytes), done);
+        };
+        fn unlock_saved_document(&self, document: shell_contract::ipc::NativeSavedDocument, title: String, done: Box<dyn FnOnce(Result<Option<(Vec<u8>, String)>, String>) + Send>) => {
+            let service = self.passwords.clone();
+            spawn_answer("slides-unlock-saved", move || crate::host::document_password::unlock_saved(&service, document, title), done);
+        };
+        fn export_pdf_owned(&self, op: &IpcValue, origin: &RenderOwner, destination: &RenderOwner, cancel: &CancelToken, pending: &CancelToken, participants: &[RenderOwner], additional: &[CancelToken], _e: &OwnedEffectsHost) -> PdfExportAnswer => render_pdf(&self.cx, op, PdfAuthority::Renderer { origin, destination, participants, invocation: None }, cancel, pending, additional);
+        fn export_pdf_native_invocation(&self, op: &IpcValue, doc: &shell_contract::ipc::NativeInvocationDocument, origin: &RenderOwner, destination: &RenderOwner, cancel: &CancelToken, pending: &CancelToken, participants: &[RenderOwner], additional: &[CancelToken], _e: &OwnedEffectsHost) -> PdfExportAnswer => render_pdf(&self.cx, op, PdfAuthority::Renderer { origin, destination, participants, invocation: Some(doc) }, cancel, pending, additional);
+        fn export_pdf_existing_document(&self, op: &IpcValue, destination: &shell_contract::ipc::NativeSaveDestination, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, additional: &[CancelToken], _e: &OwnedEffectsHost) -> PdfExportAnswer => render_pdf(&self.cx, op, PdfAuthority::Existing { destination, participants }, cancel, pending, additional);
+        fn ask_microphone(&self, done: Box<dyn FnOnce(Result<bool, String>) + Send>) => self.cx.ui.post(Box::new(move || microphone(done)));
+        fn displays(&self) -> Result<Vec<Display>, EngineError> => on_ui(&self.cx.ui, || display::all().map(|d| d.into_iter().map(|d| d.bounds).collect())).map_err(EngineError);
+        fn open_audience_window(&self, display: Display, source: RenderOwner, cancel: CancelToken, done: AudienceDone) => open_audience(&self.cx, display, source, cancel, done);
+        fn report_generate_run_started_owned(&self, consumer: &RenderOwner, cancel: &CancelToken, paths: &[String]) -> Result<bool, String> => shells::report_handoff(consumer, cancel, GenerateHandoffTarget::Slides, paths);
+        fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) => super::save_guard::check(path, then);
+        fn random_uuid(&self) -> String => jscompat::random_uuid();
+    }
 
     fn presenter_window_owned(
         &self,
@@ -2570,10 +2420,6 @@ impl SlidesShell for Shell {
         );
     }
 
-    fn reload_view(&self, view: ViewId) {
-        post_core(move |_, _| shells::reload_view(view));
-    }
-
     fn dialog_parent(&self) -> Option<WindowId> {
         let cx = self.cx.clone();
         on_ui(&self.cx.ui, move || {
@@ -2593,21 +2439,6 @@ impl SlidesShell for Shell {
             cx.views.main().map(|sender| sender.window)
         })
     }
-
-    fn host_window_for(&self, view: ViewId) -> Option<WindowId> {
-        self.cx.views.sender_of(view).map(|sender| sender.window)
-    }
-    fn is_headless(&self) -> bool {
-        std::env::args_os().any(|arg| arg == "--headless-export")
-    }
-    fn new_document_dir(&self, view: ViewId) -> Option<String> {
-        shells::new_document_dir(view)
-    }
-    fn can_write_new_document(&self) -> bool {
-        true
-    }
-
-    shells::delegate_shell_methods!(write_new_document_owned);
 
     fn is_path_open_elsewhere(&self, path: &str) -> Result<bool, EngineError> {
         let path = path.to_owned();
@@ -2756,31 +2587,6 @@ impl SlidesShell for Shell {
         );
     }
 
-    fn prepare_for_open_owned(
-        &self,
-        parent: Option<WindowId>,
-        path: &str,
-        source: RenderOwner,
-        destination: RenderOwner,
-        cancel: CancelToken,
-        pending: CancelToken,
-        done: Box<dyn FnOnce(Result<PreparedOpen, String>) + Send>,
-    ) {
-        let shell = self.clone();
-        let path = path.to_owned();
-        let owner = OpenOwner::Renderer {
-            source,
-            destination,
-            cancel,
-            pending,
-        };
-        spawn_answer(
-            "slides-prepare-open",
-            move || shell.prepare_worker(parent, &path, &owner),
-            done,
-        );
-    }
-
     fn prepare_for_recovery_open(
         &self,
         target: shell_contract::ipc::RecoveryOpenTarget,
@@ -2813,128 +2619,6 @@ impl SlidesShell for Shell {
         );
     }
 
-    fn unlock_recovery_copy_prepared(
-        &self,
-        target: shell_contract::ipc::RecoveryOpenTarget,
-        snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-        title: String,
-        bytes: Vec<u8>,
-        done: Box<dyn FnOnce(Result<Option<(Vec<u8>, String)>, String>) + Send>,
-    ) {
-        let service = self.passwords.clone();
-        spawn_answer(
-            "slides-unlock-recovery",
-            move || {
-                crate::host::document_password::unlock_prepared(
-                    &service, target, &snapshot, title, &bytes,
-                )
-            },
-            done,
-        );
-    }
-
-    fn unlock_saved_document(
-        &self,
-        document: shell_contract::ipc::NativeSavedDocument,
-        title: String,
-        done: Box<dyn FnOnce(Result<Option<(Vec<u8>, String)>, String>) + Send>,
-    ) {
-        let service = self.passwords.clone();
-        spawn_answer(
-            "slides-unlock-saved",
-            move || crate::host::document_password::unlock_saved(&service, document, title),
-            done,
-        );
-    }
-
-    fn export_pdf_owned(
-        &self,
-        op: &IpcValue,
-        origin: &RenderOwner,
-        destination: &RenderOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        participants: &[RenderOwner],
-        additional: &[CancelToken],
-        _effects: &OwnedEffectsHost,
-    ) -> PdfExportAnswer {
-        render_pdf(
-            &self.cx,
-            op,
-            PdfAuthority::Renderer {
-                origin,
-                destination,
-                participants,
-                invocation: None,
-            },
-            cancel,
-            pending,
-            additional,
-        )
-    }
-
-    fn export_pdf_native_invocation(
-        &self,
-        op: &IpcValue,
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        origin: &RenderOwner,
-        destination: &RenderOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        participants: &[RenderOwner],
-        additional: &[CancelToken],
-        _effects: &OwnedEffectsHost,
-    ) -> PdfExportAnswer {
-        render_pdf(
-            &self.cx,
-            op,
-            PdfAuthority::Renderer {
-                origin,
-                destination,
-                participants,
-                invocation: Some(document),
-            },
-            cancel,
-            pending,
-            additional,
-        )
-    }
-
-    fn export_pdf_existing_document(
-        &self,
-        op: &IpcValue,
-        destination: &shell_contract::ipc::NativeSaveDestination,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        _effects: &OwnedEffectsHost,
-    ) -> PdfExportAnswer {
-        render_pdf(
-            &self.cx,
-            op,
-            PdfAuthority::Existing {
-                destination,
-                participants,
-            },
-            cancel,
-            pending,
-            additional,
-        )
-    }
-
-    fn ask_microphone(&self, done: Box<dyn FnOnce(Result<bool, String>) + Send>) {
-        self.cx.ui.post(Box::new(move || microphone(done)));
-    }
-
-    fn displays(&self) -> Result<Vec<Display>, EngineError> {
-        on_ui(&self.cx.ui, || {
-            display::all()
-                .map(|displays| displays.into_iter().map(|display| display.bounds).collect())
-        })
-        .map_err(EngineError)
-    }
-
     fn display_of(&self, window: Option<WindowId>) -> Result<Display, EngineError> {
         let window = window
             .map(|id| {
@@ -2958,16 +2642,6 @@ impl SlidesShell for Shell {
             None => display::primary(),
         })
         .map_err(EngineError)
-    }
-
-    fn open_audience_window(
-        &self,
-        display: Display,
-        source: RenderOwner,
-        cancel: CancelToken,
-        done: AudienceDone,
-    ) {
-        open_audience(&self.cx, display, source, cancel, done);
     }
 
     fn close_audience_window(&self, window: WindowId) {
@@ -3029,20 +2703,6 @@ impl SlidesShell for Shell {
                     .collect(),
             })
         })
-    }
-    fn report_generate_run_started_owned(
-        &self,
-        consumer: &RenderOwner,
-        cancel: &CancelToken,
-        paths: &[String],
-    ) -> Result<bool, String> {
-        shells::report_handoff(consumer, cancel, GenerateHandoffTarget::Slides, paths)
-    }
-    fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) {
-        super::save_guard::check(path, then);
-    }
-    fn random_uuid(&self) -> String {
-        jscompat::random_uuid()
     }
 }
 

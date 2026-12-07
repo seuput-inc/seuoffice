@@ -619,7 +619,10 @@ mod tests {
             parse_page_ranges("1-3, 5, 8-").unwrap(),
             [1..=3, 5..=5, 8..=u32::MAX]
         );
-        assert_eq!(parse_page_ranges("-2").unwrap(), [1..=2]);
+        assert_eq!(
+            parse_page_ranges("-2").unwrap(),
+            [std::ops::RangeInclusive::new(1, 2)]
+        );
         assert!(parse_page_ranges("0").is_err());
         assert!(parse_page_ranges("3-1").is_err());
         assert!(parse_page_ranges("a").is_err());

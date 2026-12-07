@@ -11,7 +11,7 @@ fn declaration(input: &[u16]) -> (&[u16], Option<u16>) {
     if s.len() >= 6
         && s[0..3]
             .iter()
-            .zip([b's', b'e', b'p'])
+            .zip(*b"sep")
             .all(|(u, b)| *u == b as u16 || *u == b.to_ascii_uppercase() as u16)
         && s[3] == b'=' as u16
         && s[4] != b'\r' as u16
@@ -48,7 +48,7 @@ fn sniff(input: &[u16]) -> u16 {
                 quoted = !quoted;
             }
         } else if !quoted {
-            for (at, delimiter) in [b',', b';', b'\t'].into_iter().enumerate() {
+            for (at, delimiter) in (*b",;\t").into_iter().enumerate() {
                 if c == delimiter as u16 {
                     counts[at] += 1;
                 }
@@ -62,7 +62,7 @@ fn sniff(input: &[u16]) -> u16 {
             best = i;
         }
     }
-    [b',', b';', b'\t'][best] as u16
+    (*b",;\t")[best] as u16
 }
 
 fn parse(input: &[u16], delimiter: u16) -> Result<Vec<Vec<String>>, String> {

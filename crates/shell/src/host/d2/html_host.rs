@@ -56,16 +56,7 @@ macro_rules! impl_text_editor_shell {
             main_core::packages::pdf_structure::files::system_now_ms()
         }
         fn is_path_open_elsewhere(&self, path: &str) -> bool {
-            let path = path.to_owned();
-            crate::host::w::on_core(move |provided| {
-                provided
-                    .all::<TabsState>()
-                    .into_iter()
-                    .next()
-                    .map(|tabs| tabs.is_path_open_elsewhere(&path))
-            })
-            .flatten()
-            .unwrap_or(true)
+            crate::host::d1::shells::open_elsewhere(path)
         }
         fn open_generated_path(&self, path: &std::path::Path) -> bool {
             super::docs_tabs::open_generated(&path.to_string_lossy()).unwrap_or(false)
@@ -236,16 +227,7 @@ macro_rules! impl_text_editor_shell {
             )
         }
         fn file_saved(&self, view: ViewId, path: &std::path::Path) {
-            let path = path.to_string_lossy().into_owned();
-            crate::host::w::on_core(move |provided| {
-                if let Some(tabs) = provided.all::<TabsState>().into_iter().next()
-                    && tabs.details_of(view).is_some()
-                {
-                    tabs.file_saved(view, &path);
-                    crate::host::menu::note_document_saved(view, &path, false);
-                    tabs.apply_pending_dir(view, &path);
-                }
-            });
+            crate::host::d1::shells::file_saved(view, &path.to_string_lossy(), true);
         }
         fn file_saved_owned(
             &self,
@@ -340,137 +322,30 @@ pub(super) fn engine(cx: &HostContext) -> HtmlEngineHost {
 struct Engine(HostContext);
 
 impl HtmlEngine for Engine {
-    fn print_pdf(
-        &self,
-        view: ViewId,
-        html: &str,
-        doc_path: Option<&str>,
-        cancel: &shell_contract::runtime::CancelToken,
-    ) -> Result<Vec<u8>, String> {
-        crate::host::print::render_html_pdf(&self.0, view, html, doc_path, cancel)
-    }
-    fn print_pdf_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        html: &str,
-        doc_path: Option<&str>,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<Vec<u8>, String> {
-        crate::host::print::render_html_pdf_owned(
-            &self.0,
-            origin,
-            destination,
-            html,
-            doc_path,
-            cancel,
-            pending,
-        )
-    }
-    fn print_pdf_native(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        html: &str,
-        doc_path: Option<&str>,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-    ) -> Result<Vec<u8>, String> {
-        crate::host::print::render_html_pdf_existing_document(
-            &self.0,
-            binding,
-            participants,
-            html,
-            doc_path,
-            cancel,
-            pending,
-            additional,
-        )
-    }
-    fn print_pdf_invocation(
-        &self,
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        owner: &shell_contract::ipc::NativeRequestOwner,
-        html: &str,
-        doc_path: Option<&str>,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<Vec<u8>, String> {
-        crate::host::print::render_html_pdf_native_invocation(
-            &self.0, document, owner, html, doc_path, cancel, pending,
-        )
-    }
-    fn html_to_docx(
-        &self,
-        view: ViewId,
-        path: &Path,
-        cancel: &shell_contract::runtime::CancelToken,
-    ) -> Result<Vec<u8>, String> {
-        let path = path.to_str().ok_or("HTML export path is not UTF-8")?;
-        let reply = crate::engine_host::call_with_timeout_cancellable(
-            "docs.htmlToDocx",
-            &serde_json::json!({ "path": path, "naturalTableWidth": false, "ownerViewId": view.0 }),
-            Duration::from_secs(180),
-            cancel,
-        )
-        .map_err(|error| error.message)?;
-        decode_docx(reply)
-    }
-    fn html_to_docx_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        path: &Path,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<Vec<u8>, String> {
-        let path = path.to_str().ok_or("HTML export path is not UTF-8")?;
-        let reply=crate::engine_host::call_owned_pair("docs.htmlToDocx",&serde_json::json!({"path":path,"naturalTableWidth":false,"ownerViewId":destination.view.0}),origin,destination,cancel,pending).map_err(|error|error.message)?;
-        decode_docx(reply)
-    }
-    fn html_to_docx_native(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        path: &Path,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-    ) -> Result<Vec<u8>, String> {
-        let path = path.to_str().ok_or("HTML export path is not UTF-8")?;
-        let reply=crate::engine_host::call_existing_document_save_with_timeout("docs.htmlToDocx",&serde_json::json!({"path":path,"naturalTableWidth":false,"ownerViewId":binding.owner().view.0}),binding,participants,cancel,pending,additional,Duration::from_secs(180)).map_err(|error|error.message)?;
-        decode_docx(reply)
-    }
-    fn html_to_docx_invocation(
-        &self,
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        owner: &shell_contract::ipc::NativeRequestOwner,
-        path: &Path,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<Vec<u8>, String> {
-        let path = path.to_str().ok_or("HTML export path is not UTF-8")?;
-        let reply = crate::engine_host::call_native_invocation_with_timeout(
-            "docs.htmlToDocx",
-            &serde_json::json!({"path":path,"naturalTableWidth":false,"ownerViewId":owner.view.0}),
-            document.target(),
-            owner,
-            cancel,
-            pending,
-            Duration::from_secs(180),
-        )
-        .map_err(|error| error.message)?;
-        decode_docx(reply)
-    }
     impl_odt_fetch_engine!();
-    fn parse_file_to_text(&self, path: &Path) -> ParsedFile {
-        parse_file(path)
+    crate::host::d1::shells::delegate_fn! {
+        fn print_pdf(&self, view: ViewId, html: &str, doc_path: Option<&str>, c: &shell_contract::runtime::CancelToken) -> Result<Vec<u8>, String> => crate::host::print::render_html_pdf(&self.0, view, html, doc_path, c);
+        fn print_pdf_owned(&self, o: &shell_contract::ipc::NativeRequestOwner, d: &shell_contract::ipc::NativeRequestOwner, html: &str, doc_path: Option<&str>, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken) -> Result<Vec<u8>, String> => crate::host::print::render_html_pdf_owned(&self.0, o, d, html, doc_path, c, p);
+        fn print_pdf_native(&self, b: &shell_contract::ipc::NativeExistingDocumentBinding, ps: &[shell_contract::ipc::NativeRequestOwner], html: &str, doc_path: Option<&str>, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken, a: &[shell_contract::runtime::CancelToken]) -> Result<Vec<u8>, String> => crate::host::print::render_html_pdf_existing_document(&self.0, b, ps, html, doc_path, c, p, a);
+        fn print_pdf_invocation(&self, doc: &shell_contract::ipc::NativeInvocationDocument, o: &shell_contract::ipc::NativeRequestOwner, html: &str, doc_path: Option<&str>, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken) -> Result<Vec<u8>, String> => crate::host::print::render_html_pdf_native_invocation(&self.0, doc, o, html, doc_path, c, p);
+        fn html_to_docx(&self, view: ViewId, path: &Path, c: &shell_contract::runtime::CancelToken) -> Result<Vec<u8>, String> => html_to_docx_with(path, view, |arg| crate::engine_host::call_with_timeout_cancellable("docs.htmlToDocx", arg, Duration::from_secs(180), c));
+        fn html_to_docx_owned(&self, o: &shell_contract::ipc::NativeRequestOwner, d: &shell_contract::ipc::NativeRequestOwner, path: &Path, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken) -> Result<Vec<u8>, String> => html_to_docx_with(path, d.view, |arg| crate::engine_host::call_owned_pair("docs.htmlToDocx", arg, o, d, c, p));
+        fn html_to_docx_native(&self, b: &shell_contract::ipc::NativeExistingDocumentBinding, ps: &[shell_contract::ipc::NativeRequestOwner], path: &Path, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken, a: &[shell_contract::runtime::CancelToken]) -> Result<Vec<u8>, String> => html_to_docx_with(path, b.owner().view, |arg| crate::engine_host::call_existing_document_save_with_timeout("docs.htmlToDocx", arg, b, ps, c, p, a, Duration::from_secs(180)));
+        fn html_to_docx_invocation(&self, doc: &shell_contract::ipc::NativeInvocationDocument, o: &shell_contract::ipc::NativeRequestOwner, path: &Path, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken) -> Result<Vec<u8>, String> => html_to_docx_with(path, o.view, |arg| crate::engine_host::call_native_invocation_with_timeout("docs.htmlToDocx", arg, doc.target(), o, c, p, Duration::from_secs(180)));
+        fn parse_file_to_text(&self, path: &Path) -> ParsedFile => parse_file(path);
+        fn diagram_picture_ext_of(&self, path: &Path) -> Option<String> => diagram_picture_ext(path);
     }
-    fn diagram_picture_ext_of(&self, path: &Path) -> Option<String> {
-        diagram_picture_ext(path)
-    }
+}
+
+fn html_to_docx_with(
+    path: &Path,
+    view: ViewId,
+    call: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value, seu_host::HostError>,
+) -> Result<Vec<u8>, String> {
+    let path = path.to_str().ok_or("HTML export path is not UTF-8")?;
+    let arg =
+        serde_json::json!({ "path": path, "naturalTableWidth": false, "ownerViewId": view.0 });
+    decode_docx(call(&arg).map_err(|error| error.message)?)
 }
 
 fn decode_docx(reply: serde_json::Value) -> Result<Vec<u8>, String> {
@@ -502,106 +377,23 @@ struct Shell(HostContext);
 
 impl HtmlShell for Shell {
     impl_text_editor_shell!(Html);
-    fn reload(&self, view: ViewId) {
-        let cx = self.0.clone();
-        crate::host::on_ui(&self.0.ui, move || {
-            cx.windows.reload(view);
-        });
-    }
-    fn assert_file_saved(&self, path: &str, then: Box<dyn FnOnce(Result<(), String>)>) {
-        crate::host::d1::save_guard::check_local(path.to_owned(), then);
-    }
-    fn asset_present_owner(&self, view: ViewId, owner: Option<ViewId>) -> Result<(), String> {
-        crate::host::document_assets::set_present_owner(view, owner)
-    }
-    fn provisional_title(&self, view: ViewId, title: &str) {
-        let title = title.to_owned();
-        crate::host::w::on_core(move |provided| {
-            if let Some(tabs) = provided.all::<TabsState>().into_iter().next() {
-                tabs.set_document_title(view, &title);
-            }
-        });
-    }
-    fn docx_exported(&self, path: &Path) -> bool {
-        let _ = super::docs_tabs::open_generated(&path.to_string_lossy());
-        true
-    }
-    fn docx_export_prepare(&self, path: &Path, then: Box<dyn FnOnce(bool)>) {
-        prepare_docx(path, then);
-    }
-    fn docx_export_prepare_owned(
-        &self,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        path: PathBuf,
-        then: Box<dyn FnOnce(Result<bool, String>)>,
-    ) {
-        prepare_docx_owned(path, origin, destination, cancel, pending, effects, then)
-    }
-    fn docx_export_prepare_native(
-        &self,
-        selection: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        then: Box<dyn FnOnce(Result<bool, String>)>,
-    ) {
-        prepare_docx_native(
-            selection,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            then,
-        );
-    }
-    fn take_generate_handoff_owned(
-        &self,
-        consumer: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-    ) -> Result<Option<Handoff>, String> {
-        take_handoff(consumer, cancel)
-    }
-    fn report_generate_run_started_owned(
-        &self,
-        consumer: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        paths: &[String],
-    ) -> Result<bool, String> {
-        report_handoff(consumer, cancel, paths)
-    }
-    fn present_open_tab(&self, owner: ViewId, title: &str, then: Box<dyn FnOnce(bool)>) {
-        open_present_tab(owner, title, then)
-    }
-    fn present_host_window(&self, view: ViewId) -> Option<WindowId> {
-        self.0.views.sender_of(view).map(|sender| sender.window)
-    }
-    fn present_set_bleed(&self, view: ViewId, on: bool) {
-        set_present_bleed(view, on);
-    }
-    fn present_enter_full_screen(&self, window: WindowId) {
-        if let Err(error) = crate::host::w_tabs::set_html_simple_fullscreen(&self.0, window, true) {
-            eprintln!("HTML present fullscreen: {error}");
-        }
-    }
-    fn present_leave_full_screen(&self, window: WindowId) {
-        if let Err(error) = crate::host::w_tabs::set_html_simple_fullscreen(&self.0, window, false)
-        {
-            eprintln!("HTML present fullscreen: {error}");
-        }
-    }
-    fn is_window_destroyed(&self, window: WindowId) -> bool {
-        self.0
-            .views
-            .label_of_window(window)
-            .and_then(|label| self.0.app.get_window(&label))
-            .is_none()
+    crate::host::d1::shells::delegate_fn! {
+        fn reload(&self, view: ViewId) => { let cx = self.0.clone(); crate::host::on_ui(&self.0.ui, move || { cx.windows.reload(view); }); };
+        fn assert_file_saved(&self, path: &str, then: Box<dyn FnOnce(Result<(), String>)>) => crate::host::d1::save_guard::check_local(path.to_owned(), then);
+        fn asset_present_owner(&self, view: ViewId, owner: Option<ViewId>) -> Result<(), String> => crate::host::document_assets::set_present_owner(view, owner);
+        fn provisional_title(&self, view: ViewId, title: &str) => { let title = title.to_owned(); crate::host::w::on_core(move |p| { if let Some(tabs) = p.all::<TabsState>().into_iter().next() { tabs.set_document_title(view, &title); } }); };
+        fn docx_exported(&self, path: &Path) -> bool => { let _ = super::docs_tabs::open_generated(&path.to_string_lossy()); true };
+        fn docx_export_prepare(&self, path: &Path, then: Box<dyn FnOnce(bool)>) => prepare_docx(path, then);
+        fn docx_export_prepare_owned(&self, o: shell_contract::ipc::NativeRequestOwner, d: shell_contract::ipc::NativeRequestOwner, c: shell_contract::runtime::CancelToken, p: shell_contract::runtime::CancelToken, e: shell_contract::hosts::OwnedEffectsHost, path: PathBuf, then: Box<dyn FnOnce(Result<bool, String>)>) => prepare_docx_owned(path, o, d, c, p, e, then);
+        fn docx_export_prepare_native(&self, sel: shell_contract::ipc::NativeSaveDestination, ps: Vec<shell_contract::ipc::NativeRequestOwner>, c: shell_contract::runtime::CancelToken, p: shell_contract::runtime::CancelToken, a: Vec<shell_contract::runtime::CancelToken>, e: shell_contract::hosts::OwnedEffectsHost, then: Box<dyn FnOnce(Result<bool, String>)>) => prepare_docx_native(sel, ps, c, p, a, e, then);
+        fn take_generate_handoff_owned(&self, consumer: &shell_contract::ipc::NativeRequestOwner, cancel: &shell_contract::runtime::CancelToken) -> Result<Option<Handoff>, String> => take_handoff(consumer, cancel);
+        fn report_generate_run_started_owned(&self, consumer: &shell_contract::ipc::NativeRequestOwner, cancel: &shell_contract::runtime::CancelToken, paths: &[String]) -> Result<bool, String> => crate::host::d1::shells::report_handoff(consumer, cancel, GenerateHandoffTarget::Html, paths);
+        fn present_open_tab(&self, owner: ViewId, title: &str, then: Box<dyn FnOnce(bool)>) => open_present_tab(owner, title, then);
+        fn present_host_window(&self, view: ViewId) -> Option<WindowId> => self.0.views.sender_of(view).map(|s| s.window);
+        fn present_set_bleed(&self, view: ViewId, on: bool) => set_present_bleed(view, on);
+        fn present_enter_full_screen(&self, window: WindowId) => if let Err(e) = crate::host::w_tabs::set_html_simple_fullscreen(&self.0, window, true) { eprintln!("HTML present fullscreen: {e}"); };
+        fn present_leave_full_screen(&self, window: WindowId) => if let Err(e) = crate::host::w_tabs::set_html_simple_fullscreen(&self.0, window, false) { eprintln!("HTML present fullscreen: {e}"); };
+        fn is_window_destroyed(&self, window: WindowId) -> bool => self.0.views.label_of_window(window).and_then(|l| self.0.app.get_window(&l)).is_none();
     }
     fn open_present_window(
         &self,
@@ -635,16 +427,8 @@ fn take_handoff(
     consumer: &shell_contract::ipc::NativeRequestOwner,
     cancel: &shell_contract::runtime::CancelToken,
 ) -> Result<Option<Handoff>, String> {
-    let consumer = consumer.clone();
-    let cancel = cancel.clone();
-    crate::host::w::on_core(move |provided| {
-        shell_ipc_a::user_skills::take_generate_handoff_owned(
-            provided,
-            GenerateHandoffTarget::Html,
-            &consumer,
-            &cancel,
-        )
-        .map(|handoff| {
+    crate::host::d1::shells::take_handoff(consumer, cancel, GenerateHandoffTarget::Html).map(
+        |handoff| {
             handoff.map(|handoff| Handoff {
                 id: handoff.id,
                 text: handoff.text,
@@ -654,31 +438,8 @@ fn take_handoff(
                     .map(|item| (item.path, item.name))
                     .collect(),
             })
-        })
-    })
-    .ok_or_else(|| "Core services are not available".to_owned())?
-}
-
-fn report_handoff(
-    consumer: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &shell_contract::runtime::CancelToken,
-    paths: &[String],
-) -> Result<bool, String> {
-    let consumer = consumer.clone();
-    let cancel = cancel.clone();
-    let paths = paths.to_vec();
-    crate::host::w::on_core(move |provided| {
-        shell_ipc_a::user_skills::report_generate_run_started_owned(
-            provided,
-            GenerateHandoffTarget::Html,
-            &consumer,
-            &cancel,
-            &paths,
-            main_core::packages::pdf_structure::files::system_now_ms(),
-        )
-        .map(|event| event.is_some())
-    })
-    .ok_or_else(|| "Core services are not available".to_owned())?
+        },
+    )
 }
 
 fn prepare_docx(path: &Path, then: Box<dyn FnOnce(bool)>) {
@@ -887,32 +648,20 @@ pub(super) fn prepare_generated_output(
     accepted: shell_contract::hosts::PdfReloadAccepted,
     wake: shell_contract::hosts::GeneratedPathWake,
 ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-    let mut result = None;
-    let on_core = crate::host::w::on_core_local(|provided| {
-        result = Some(match provided.all::<TabsState>().into_iter().next() {
-            Some(tabs) => tabs
-                .prepare_generated_output(
-                    output,
-                    input,
-                    kind,
-                    participants,
-                    cancel,
-                    pending,
-                    additional,
-                    effects,
-                    accepted,
-                    wake,
-                )
-                .map(|prepared| {
-                    Box::new(prepared) as Box<dyn shell_contract::hosts::PreparedGeneratedPath>
-                }),
-            None => Err("The tab manager is unavailable".into()),
-        });
-    });
-    if !on_core {
-        return Err("The exported document must be prepared on the core thread".into());
-    }
-    result.ok_or_else(|| "The tab manager did not prepare the exported document".to_owned())?
+    crate::host::d1::shells::prepare_generated_output_on_core(
+        kind,
+        "The exported document must be prepared on the core thread",
+        "The tab manager did not prepare the exported document",
+        output,
+        input,
+        participants,
+        cancel,
+        pending,
+        additional,
+        effects,
+        accepted,
+        wake,
+    )
 }
 
 #[cfg(test)]

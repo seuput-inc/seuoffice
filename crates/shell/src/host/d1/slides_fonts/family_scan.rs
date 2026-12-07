@@ -54,7 +54,7 @@ pub(super) fn keys(path: &Path) -> (Vec<String>, Vec<String>) {
         };
         let mut name = None;
         let mut fvar = None;
-        for row in dir.chunks_exact(16) {
+        for row in dir.as_chunks::<16>().0 {
             let (Some(pos), Some(len)) = (u32_at(row, 8), u32_at(row, 12)) else {
                 continue;
             };
@@ -96,8 +96,10 @@ pub(super) fn keys(path: &Path) -> (Vec<String>, Vec<String>) {
                 }
                 String::from_utf16_lossy(
                     &bytes
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| u16::from_be_bytes(pair))
                         .collect::<Vec<_>>(),
                 )
             } else if platform == 1 && encoding == 0 {

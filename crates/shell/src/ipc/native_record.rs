@@ -455,7 +455,7 @@ mod tests {
         }
         let records = lines(&folder);
         assert_eq!(records.len(), 6);
-        for pair in records.chunks_exact(2) {
+        for pair in records.as_chunks::<2>().0 {
             assert_eq!(pair[0]["event"], "sheets-call");
             assert_eq!(pair[1]["event"], "sheets-reply");
             assert_eq!(pair[0]["seq"], pair[1]["seq"]);

@@ -24,25 +24,25 @@ struct App {
 }
 
 impl HomeApp for App {
-    fn version(&self) -> String {
-        self.version.clone()
-    }
-    fn is_packaged(&self) -> bool {
-        !cfg!(debug_assertions)
-    }
-    fn locale(&self) -> String {
-        super::super::menu::first_accept_language(&self.ui).unwrap_or_else(|| "en-US".to_owned())
-    }
-    fn os_release(&self) -> Result<String, String> {
-        sysinfo::System::kernel_version()
-            .ok_or_else(|| "operating system release unavailable".to_owned())
-    }
-    fn now_ms(&self) -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before Unix epoch")
-            .as_millis() as f64
-    }
+    crate::host::d1::shells::delegate_fn!(
+        fn version(&self) -> String => self.version.clone();
+        fn is_packaged(&self) -> bool => !cfg!(debug_assertions);
+        fn locale(&self) -> String => super::super::menu::first_accept_language(&self.ui).unwrap_or_else(|| "en-US".to_owned());
+        fn os_release(&self) -> Result<String, String> => sysinfo::System::kernel_version().ok_or_else(|| "operating system release unavailable".to_owned());
+        fn now_ms(&self) -> f64 => SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before Unix epoch").as_millis() as f64;
+        fn auto_update_check_changed(&self, _on: bool) => ();
+        fn delimited_import_limit_changed(&self, bytes: f64) => super::super::d1::shells::set_delimited_import_limit(bytes);
+        fn home_kinds_changed(&self) => super::super::menu::home_kinds_changed();
+        fn begin_save_dir_change(&self) -> Result<(), String> => super::super::document_assets::begin_vault_settings_change();
+        fn end_save_dir_change(&self) -> Result<(), String> => super::super::document_assets::end_vault_settings_change();
+        fn secrets(&self) -> Option<&dyn AiSecretCodec> => super::super::secrets::CODEC.get().map(|codec| codec.as_ref() as &dyn AiSecretCodec);
+        fn mcp_status(&self) -> McpStatus => self.mcp.status();
+        fn mcp_apply(&self, settings: McpSettings) -> Result<McpStatus, String> => self.mcp.apply(settings);
+        fn mcp_logs(&self) -> Vec<String> => self.mcp.logs();
+        fn mcp_clear_logs(&self) => self.mcp.clear_logs();
+        fn mcp_reveal_log_file(&self) => self.mcp.reveal_log_file();
+        fn mcp_log_file(&self) -> Option<PathBuf> => self.mcp.log_file();
+    );
     fn third_party_notices_path(&self) -> PathBuf {
         if self.is_packaged() {
             self.resources
@@ -84,21 +84,6 @@ impl HomeApp for App {
             done(Err("Help requires the registered core thread".into()));
         }
     }
-    fn auto_update_check_changed(&self, _on: bool) {
-        // The updater reads the persisted setting each time it checks.
-    }
-    fn delimited_import_limit_changed(&self, bytes: f64) {
-        super::super::d1::shells::set_delimited_import_limit(bytes);
-    }
-    fn home_kinds_changed(&self) {
-        super::super::menu::home_kinds_changed();
-    }
-    fn begin_save_dir_change(&self) -> Result<(), String> {
-        super::super::document_assets::begin_vault_settings_change()
-    }
-    fn end_save_dir_change(&self) -> Result<(), String> {
-        super::super::document_assets::end_vault_settings_change()
-    }
     fn folder_watchers_changed(
         &self,
         done: Box<dyn FnOnce(Result<(), shell_contract::IpcError>) + Send>,
@@ -129,11 +114,6 @@ impl HomeApp for App {
             }
         }
     }
-    fn secrets(&self) -> Option<&dyn AiSecretCodec> {
-        super::super::secrets::CODEC
-            .get()
-            .map(|codec| codec.as_ref() as &dyn AiSecretCodec)
-    }
     fn probe_decision(&self, settings: &FileSearchSettings) -> Result<(), String> {
         let options = DecisionCallOptions {
             endpoint: DecisionEndpoint::from_id(settings.endpoint)
@@ -160,24 +140,6 @@ impl HomeApp for App {
         evaluate("connection test", &docs, &options, &mut transport)
             .map(|_| ())
             .map_err(|error| error.0)
-    }
-    fn mcp_status(&self) -> McpStatus {
-        self.mcp.status()
-    }
-    fn mcp_apply(&self, settings: McpSettings) -> Result<McpStatus, String> {
-        self.mcp.apply(settings)
-    }
-    fn mcp_logs(&self) -> Vec<String> {
-        self.mcp.logs()
-    }
-    fn mcp_clear_logs(&self) {
-        self.mcp.clear_logs();
-    }
-    fn mcp_reveal_log_file(&self) {
-        self.mcp.reveal_log_file();
-    }
-    fn mcp_log_file(&self) -> Option<PathBuf> {
-        self.mcp.log_file()
     }
 }
 

@@ -7,7 +7,10 @@ mod index_sources;
 pub(crate) mod index_worker;
 mod recovery_saved;
 mod saved;
-pub(crate) use recovery_saved::docs_file_opened_recovery;
+pub(crate) use recovery_saved::{
+    AdmitFn, PendingMovePlan, ProjectRenamedFn, RevisionObserver, docs_file_opened_recovery,
+    no_native_revision_observer,
+};
 pub(crate) use saved::{
     project_file_renamed_existing_document, project_file_renamed_owned_extra,
     project_file_renamed_recovery,
@@ -197,6 +200,20 @@ struct ShellHome {
     ui: Arc<dyn shell_contract::runtime::Thread>,
 }
 
+macro_rules! delegate_recents_refresh {
+    ($(fn $name:ident($($arg:ident: $ty:ty),* ; $effects:ident) => $target:ident($($call:expr),*);)*) => {
+        $(
+            fn $name(
+                &self,
+                $($arg: $ty,)*
+                $effects: &shell_contract::hosts::OwnedEffectsHost,
+            ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
+                super::menu::$target($($call),*)
+            }
+        )*
+    };
+}
+
 impl HomeFiles for ShellHome {
     fn now_ms(&self) -> f64 {
         std::time::SystemTime::now()
@@ -343,113 +360,22 @@ impl HomeFiles for ShellHome {
     fn recents_changed(&self) {
         super::menu::rebuild_docs_menu();
     }
-    fn prepare_recents_changed_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_owned(origin, destination, cancel, pending, effects)
-    }
-    fn prepare_recents_changed_many_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_many_owned(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            effects,
-        )
-    }
-    fn prepare_recents_changed_many_owned_extra(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_many_owned_extra(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )
-    }
-    fn prepare_recents_changed_recovery(
-        &self,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_recovery(
-            receipt.clone(),
-            receiver.clone(),
-            cancel.clone(),
-            pending.clone(),
-            effects.clone(),
-        )
-    }
-    fn prepare_recents_changed_native(
-        &self,
-        operation: &shell_contract::ipc::NativeInvocationOperation,
-        expected: &shell_contract::ipc::NativeEditorCommand,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_native(operation, expected, effects)
-    }
-    fn prepare_recents_changed_existing_document(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_existing_document(
-            binding,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )
-    }
-    fn prepare_recents_changed_saved_document(
-        &self,
-        document: &shell_contract::ipc::NativeSavedDocument,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-        super::menu::prepare_docs_menu_refresh_saved_document(
-            document,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )
+
+    delegate_recents_refresh! {
+        fn prepare_recents_changed_owned(o: &shell_contract::ipc::NativeRequestOwner, d: &shell_contract::ipc::NativeRequestOwner, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken; effects)
+            => prepare_docs_menu_refresh_owned(o, d, c, p, effects);
+        fn prepare_recents_changed_many_owned(o: &shell_contract::ipc::NativeRequestOwner, d: &shell_contract::ipc::NativeRequestOwner, ps: &[shell_contract::ipc::NativeRequestOwner], c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken; effects)
+            => prepare_docs_menu_refresh_many_owned(o, d, ps, c, p, effects);
+        fn prepare_recents_changed_many_owned_extra(o: &shell_contract::ipc::NativeRequestOwner, d: &shell_contract::ipc::NativeRequestOwner, ps: &[shell_contract::ipc::NativeRequestOwner], c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken, a: &[shell_contract::runtime::CancelToken]; effects)
+            => prepare_docs_menu_refresh_many_owned_extra(o, d, ps, c, p, a, effects);
+        fn prepare_recents_changed_recovery(r: &shell_contract::ipc::RecoverySeedReceipt, recv: &shell_contract::ipc::NativeRequestOwner, c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken; effects)
+            => prepare_docs_menu_refresh_recovery(r.clone(), recv.clone(), c.clone(), p.clone(), effects.clone());
+        fn prepare_recents_changed_native(op: &shell_contract::ipc::NativeInvocationOperation, exp: &shell_contract::ipc::NativeEditorCommand; effects)
+            => prepare_docs_menu_refresh_native(op, exp, effects);
+        fn prepare_recents_changed_existing_document(b: &shell_contract::ipc::NativeExistingDocumentBinding, ps: &[shell_contract::ipc::NativeRequestOwner], c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken, a: &[shell_contract::runtime::CancelToken]; effects)
+            => prepare_docs_menu_refresh_existing_document(b, ps, c, p, a, effects);
+        fn prepare_recents_changed_saved_document(doc: &shell_contract::ipc::NativeSavedDocument, ps: &[shell_contract::ipc::NativeRequestOwner], c: &shell_contract::runtime::CancelToken, p: &shell_contract::runtime::CancelToken, a: &[shell_contract::runtime::CancelToken]; effects)
+            => prepare_docs_menu_refresh_saved_document(doc, ps, c, p, a, effects);
     }
 
     fn open_recycle_bin(&self) {

@@ -19,6 +19,12 @@ pub(super) fn engine(cx: &HostContext) -> MarkdownEngineHost {
 
 struct Engine(HostContext);
 
+fn wrap_window(surface: Box<dyn PrintSurface>) -> Box<dyn MarkdownPrintWindow> {
+    Box::new(Window {
+        surface: Arc::new(Mutex::new(surface)),
+    })
+}
+
 impl MarkdownEngine for Engine {
     fn print_window(&self) -> Box<dyn MarkdownPrintWindow> {
         print_window(&self.0)
@@ -30,16 +36,8 @@ impl MarkdownEngine for Engine {
         cancel: &shell_contract::runtime::CancelToken,
         pending: &shell_contract::runtime::CancelToken,
     ) -> Result<Box<dyn MarkdownPrintWindow>, String> {
-        let surface = crate::host::print::markdown_window_owned(
-            &self.0,
-            origin,
-            destination,
-            cancel,
-            pending,
-        )?;
-        Ok(Box::new(Window {
-            surface: Arc::new(Mutex::new(surface)),
-        }))
+        crate::host::print::markdown_window_owned(&self.0, origin, destination, cancel, pending)
+            .map(wrap_window)
     }
     fn print_window_native(
         &self,
@@ -49,17 +47,15 @@ impl MarkdownEngine for Engine {
         pending: &shell_contract::runtime::CancelToken,
         additional: &[shell_contract::runtime::CancelToken],
     ) -> Result<Box<dyn MarkdownPrintWindow>, String> {
-        let surface = crate::host::print::markdown_window_existing_document(
+        crate::host::print::markdown_window_existing_document(
             &self.0,
             binding,
             participants,
             cancel,
             pending,
             additional,
-        )?;
-        Ok(Box::new(Window {
-            surface: Arc::new(Mutex::new(surface)),
-        }))
+        )
+        .map(wrap_window)
     }
     fn print_window_invocation(
         &self,
@@ -68,12 +64,10 @@ impl MarkdownEngine for Engine {
         cancel: &shell_contract::runtime::CancelToken,
         pending: &shell_contract::runtime::CancelToken,
     ) -> Result<Box<dyn MarkdownPrintWindow>, String> {
-        let surface = crate::host::print::markdown_window_native_invocation(
+        crate::host::print::markdown_window_native_invocation(
             &self.0, document, owner, cancel, pending,
-        )?;
-        Ok(Box::new(Window {
-            surface: Arc::new(Mutex::new(surface)),
-        }))
+        )
+        .map(wrap_window)
     }
     super::html_host::impl_odt_fetch_engine!();
     fn net_fetch(
@@ -125,7 +119,6 @@ impl MarkdownEngine for Engine {
 use shell_contract::ViewId;
 use shell_ipc_d2::markdown::{MarkdownShell, MarkdownShellHost};
 use shell_ipc_w::editor_files::UiLanguage;
-use shell_ipc_w::tabs::TabsState;
 
 pub(super) fn shell(
     cx: &HostContext,
@@ -176,9 +169,7 @@ pub(super) fn print_window(cx: &HostContext) -> Box<dyn MarkdownPrintWindow> {
             dialog_chrome: false,
         },
     );
-    Box::new(Window {
-        surface: Arc::new(Mutex::new(surface)),
-    })
+    wrap_window(surface)
 }
 
 struct Window {
