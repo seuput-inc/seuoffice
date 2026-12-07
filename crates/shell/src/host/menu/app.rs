@@ -800,6 +800,23 @@ fn home_menus(ctx: &Ctx) -> Vec<Node> {
     shell_menus(ctx, file, vec![view, ctx.edit_menu()], true)
 }
 
+fn file_head(ctx: &Ctx, before_open: Option<Node>, after_open: Option<Node>) -> Vec<Node> {
+    let mut head = Vec::with_capacity(5);
+    head.extend(before_open);
+    head.push(shell_open(ctx));
+    head.extend(after_open);
+    head.extend([Node::Separator, ctx.back_to_home(), Node::Separator]);
+    head
+}
+
+fn export_print_section(ctx: &Ctx, exports: &[(&str, &'static str)]) -> Vec<Node> {
+    let mut out = Vec::with_capacity(exports.len() + 3);
+    out.push(Node::Separator);
+    out.extend(exports.iter().map(|&(k, f)| shell_export(ctx, k, f)));
+    out.extend([Node::Separator, shell_print(ctx)]);
+    out
+}
+
 fn pdf_menus(ctx: &Ctx) -> Vec<Node> {
     let convert = |format: &str, key| {
         emit(
@@ -809,37 +826,30 @@ fn pdf_menus(ctx: &Ctx) -> Vec<Node> {
             vec![IpcValue::Object(vec![("format".into(), text(format))])],
         )
     };
+    let mut export = vec![Node::Separator];
+    // PDF > Word / PowerPoint / Excel: D2's local conversions
+    if ctx.seams.conversions {
+        for (key, format) in [
+            ("menuExportDocx", PdfExport::Docx),
+            ("menuExportPptx", PdfExport::Pptx),
+            ("menuExportXlsx", PdfExport::Xlsx),
+        ] {
+            export.push(item(&ctx.tm(key), None, Act::ExportPdfAs(format)));
+        }
+    }
+    export.extend([
+        convert("md", "menuExportMd"),
+        convert("epub", "menuExportEpub"),
+        Node::Separator,
+        shell_print(ctx),
+    ]);
     let file = shell_file(
         ctx,
         vec![
-            vec![
-                shell_open(ctx),
-                Node::Separator,
-                ctx.back_to_home(),
-                Node::Separator,
-            ],
+            file_head(ctx, None, None),
             shell_save(ctx, true).into(),
             ctx.doc_links.clone(),
-            {
-                let mut export = vec![Node::Separator];
-                // PDF > Word / PowerPoint / Excel: D2's local conversions
-                if ctx.seams.conversions {
-                    for (key, format) in [
-                        ("menuExportDocx", PdfExport::Docx),
-                        ("menuExportPptx", PdfExport::Pptx),
-                        ("menuExportXlsx", PdfExport::Xlsx),
-                    ] {
-                        export.push(item(&ctx.tm(key), None, Act::ExportPdfAs(format)));
-                    }
-                }
-                export.extend([
-                    convert("md", "menuExportMd"),
-                    convert("epub", "menuExportEpub"),
-                    Node::Separator,
-                    shell_print(ctx),
-                ]);
-                export
-            },
+            export,
         ],
     );
     shell_menus(ctx, file, vec![ctx.edit_menu()], false)
@@ -849,24 +859,19 @@ fn markdown_menus(ctx: &Ctx) -> Vec<Node> {
     let file = shell_file(
         ctx,
         vec![
-            vec![
-                shell_open(ctx),
-                Node::Separator,
-                ctx.back_to_home(),
-                Node::Separator,
-            ],
+            file_head(ctx, None, None),
             shell_save(ctx, true).into(),
             ctx.doc_links.clone(),
-            vec![
-                Node::Separator,
-                shell_export(ctx, "menuExportDocx", "docx"),
-                shell_export(ctx, "menuExportOdt", "odt"),
-                shell_export(ctx, "menuExportPdf", "pdf"),
-                shell_export(ctx, "menuExportImages", "png"),
-                shell_export(ctx, "menuOpenInDocs", "docs"),
-                Node::Separator,
-                shell_print(ctx),
-            ],
+            export_print_section(
+                ctx,
+                &[
+                    ("menuExportDocx", "docx"),
+                    ("menuExportOdt", "odt"),
+                    ("menuExportPdf", "pdf"),
+                    ("menuExportImages", "png"),
+                    ("menuOpenInDocs", "docs"),
+                ],
+            ),
         ],
     );
     shell_menus(ctx, file, vec![ctx.edit_menu()], false)
@@ -881,17 +886,14 @@ fn hwp_menus(ctx: &Ctx) -> Vec<Node> {
             vec![text(action)],
         )
     };
+    let import = ctx
+        .seams
+        .conversions
+        .then(|| item(&ctx.tm("menuImportPdf"), None, Act::ImportPdf));
     let file = shell_file(
         ctx,
         vec![
-            {
-                let mut start = vec![shell_open(ctx)];
-                if ctx.seams.conversions {
-                    start.push(item(&ctx.tm("menuImportPdf"), None, Act::ImportPdf));
-                }
-                start.extend([Node::Separator, ctx.back_to_home(), Node::Separator]);
-                start
-            },
+            file_head(ctx, None, import),
             shell_save(ctx, false).into(),
             vec![
                 Node::Separator,
@@ -908,23 +910,18 @@ fn html_menus(ctx: &Ctx) -> Vec<Node> {
     let file = shell_file(
         ctx,
         vec![
-            vec![
-                shell_open(ctx),
-                Node::Separator,
-                ctx.back_to_home(),
-                Node::Separator,
-            ],
+            file_head(ctx, None, None),
             shell_save(ctx, true).into(),
             ctx.doc_links.clone(),
-            vec![
-                Node::Separator,
-                shell_export(ctx, "menuExportDocx", "docx"),
-                shell_export(ctx, "menuExportOdt", "odt"),
-                shell_export(ctx, "menuExportPdf", "pdf"),
-                shell_export(ctx, "menuExportHtml", "html"),
-                Node::Separator,
-                shell_print(ctx),
-            ],
+            export_print_section(
+                ctx,
+                &[
+                    ("menuExportDocx", "docx"),
+                    ("menuExportOdt", "odt"),
+                    ("menuExportPdf", "pdf"),
+                    ("menuExportHtml", "html"),
+                ],
+            ),
         ],
     );
     shell_menus(ctx, file, vec![ctx.edit_menu()], false)
@@ -955,11 +952,38 @@ fn own_history_edit(
     ];
     if !finds.is_empty() {
         items.push(Node::Separator);
-    }
-    for (label, accelerator, command) in finds {
-        items.push(key(&label, ctx.shown_only(accelerator), command));
+        items.extend(
+            finds
+                .into_iter()
+                .map(|(label, acc, cmd)| key(&label, ctx.shown_only(acc), cmd)),
+        );
     }
     submenu(ctx.labels.edit(), items)
+}
+
+fn zoom_view_menu(
+    ctx: &Ctx,
+    channel: &'static str,
+    reset_acc: Option<&'static str>,
+    extra: Option<Node>,
+) -> Node {
+    let r = &ctx.roles;
+    let z = |label: &str, acc: Option<&'static str>, cmd: &str| {
+        emit(
+            label,
+            acc.and_then(|a| ctx.shown_only(a)),
+            channel,
+            vec![text(cmd)],
+        )
+    };
+    let mut items = vec![
+        z(&r.actual_size, reset_acc, "zoom-reset"),
+        z(&r.zoom_in, Some("CmdOrCtrl+="), "zoom-in"),
+        z(&r.zoom_out, Some("CmdOrCtrl+-"), "zoom-out"),
+    ];
+    items.extend(extra);
+    items.extend([Node::Separator, role(Role::Fullscreen, &r.fullscreen)]);
+    submenu(ctx.labels.view(), items)
 }
 
 fn epub_menus(ctx: &Ctx) -> Vec<Node> {
@@ -967,12 +991,7 @@ fn epub_menus(ctx: &Ctx) -> Vec<Node> {
     let file = shell_file(
         ctx,
         vec![
-            vec![
-                shell_open(ctx),
-                Node::Separator,
-                ctx.back_to_home(),
-                Node::Separator,
-            ],
+            file_head(ctx, None, None),
             shell_save(ctx, true).into(),
             vec![
                 Node::Separator,
@@ -994,54 +1013,30 @@ fn epub_menus(ctx: &Ctx) -> Vec<Node> {
             (ctx.tm("menuReplace"), replace, "replace"),
         ],
     );
-    let r = &ctx.roles;
-    let zoom = |label: &str, accelerator, command| {
-        emit(
-            label,
-            ctx.shown_only(accelerator),
-            channel,
-            vec![text(command)],
-        )
-    };
-    let view = submenu(
-        ctx.labels.view(),
-        vec![
-            zoom(&r.actual_size, "CmdOrCtrl+0", "zoom-reset"),
-            zoom(&r.zoom_in, "CmdOrCtrl+=", "zoom-in"),
-            zoom(&r.zoom_out, "CmdOrCtrl+-", "zoom-out"),
-            Node::Separator,
-            role(Role::Fullscreen, &r.fullscreen),
-        ],
-    );
+    let view = zoom_view_menu(ctx, channel, Some("CmdOrCtrl+0"), None);
     shell_menus(ctx, file, vec![edit, view], false)
 }
 
 fn diagram_menus(ctx: &Ctx) -> Vec<Node> {
     let channel = "diagram:menu-command";
+    let new_item = item(
+        &ctx.tm("menuSectionNew"),
+        Some("CmdOrCtrl+N"),
+        Act::NewDocument("drawio".into()),
+    );
     let file = shell_file(
         ctx,
         vec![
-            vec![
-                // File > New (`newDiagramTab`)
-                item(
-                    &ctx.tm("menuSectionNew"),
-                    Some("CmdOrCtrl+N"),
-                    Act::NewDocument("drawio".into()),
-                ),
-                shell_open(ctx),
-                Node::Separator,
-                ctx.back_to_home(),
-                Node::Separator,
-            ],
+            file_head(ctx, Some(new_item), None),
             shell_save(ctx, true).into(),
-            vec![
-                Node::Separator,
-                shell_export(ctx, "menuExportMapImage", "png"),
-                shell_export(ctx, "menuExportSvg", "svg"),
-                shell_export(ctx, "menuExportPdf", "pdf"),
-                Node::Separator,
-                shell_print(ctx),
-            ],
+            export_print_section(
+                ctx,
+                &[
+                    ("menuExportMapImage", "png"),
+                    ("menuExportSvg", "svg"),
+                    ("menuExportPdf", "pdf"),
+                ],
+            ),
         ],
     );
     let edit = own_history_edit(
@@ -1049,63 +1044,37 @@ fn diagram_menus(ctx: &Ctx) -> Vec<Node> {
         channel,
         vec![(ctx.tm("menuFind"), "CmdOrCtrl+F", "find")],
     );
-    let r = &ctx.roles;
-    let view = submenu(
-        ctx.labels.view(),
-        vec![
-            emit(&r.actual_size, None, channel, vec![text("zoom-reset")]),
-            emit(
-                &r.zoom_in,
-                ctx.shown_only("CmdOrCtrl+="),
-                channel,
-                vec![text("zoom-in")],
-            ),
-            emit(
-                &r.zoom_out,
-                ctx.shown_only("CmdOrCtrl+-"),
-                channel,
-                vec![text("zoom-out")],
-            ),
-            emit(
-                &ctx.tm("menuZoomFit"),
-                None,
-                channel,
-                vec![text("zoom-fit")],
-            ),
-            Node::Separator,
-            role(Role::Fullscreen, &r.fullscreen),
-        ],
+    let fit = emit(
+        &ctx.tm("menuZoomFit"),
+        None,
+        channel,
+        vec![text("zoom-fit")],
     );
+    let view = zoom_view_menu(ctx, channel, None, Some(fit));
     shell_menus(ctx, file, vec![edit, view], false)
 }
 
 fn mindmap_menus(ctx: &Ctx) -> Vec<Node> {
+    let new_item = item(
+        &ctx.tm("menuSectionNew"),
+        Some("CmdOrCtrl+N"),
+        Act::NewDocument("xmind".into()),
+    );
     let file = shell_file(
         ctx,
         vec![
-            vec![
-                // File > New (`newMindmapTab`)
-                item(
-                    &ctx.tm("menuSectionNew"),
-                    Some("CmdOrCtrl+N"),
-                    Act::NewDocument("xmind".into()),
-                ),
-                shell_open(ctx),
-                Node::Separator,
-                ctx.back_to_home(),
-                Node::Separator,
-            ],
+            file_head(ctx, Some(new_item), None),
             shell_save(ctx, true).into(),
             ctx.doc_links.clone(),
-            vec![
-                Node::Separator,
-                shell_export(ctx, "menuExportMapImage", "png"),
-                shell_export(ctx, "menuExportMapSvg", "svg"),
-                shell_export(ctx, "menuExportPdf", "pdf"),
-                shell_export(ctx, "menuExportMapOutline", "markdown"),
-                Node::Separator,
-                shell_print(ctx),
-            ],
+            export_print_section(
+                ctx,
+                &[
+                    ("menuExportMapImage", "png"),
+                    ("menuExportMapSvg", "svg"),
+                    ("menuExportPdf", "pdf"),
+                    ("menuExportMapOutline", "markdown"),
+                ],
+            ),
         ],
     );
     let edit = own_history_edit(ctx, "mindmap:menu-command", Vec::new());
@@ -1116,6 +1085,22 @@ fn mindmap_menus(ctx: &Ctx) -> Vec<Node> {
 
 fn docs_menus(ctx: &Ctx) -> Vec<Node> {
     let d = |key: &str| ctx.docs(key);
+    let u = |key: &str, acc: Option<&str>| unbound(&d(key), acc);
+    let plain = |key: &str| u(key, None);
+    let plain_sub = |key: &str, keys: &[&str]| {
+        submenu(
+            &d(key),
+            keys.iter()
+                .map(|&k| {
+                    if k.is_empty() {
+                        Node::Separator
+                    } else {
+                        plain(k)
+                    }
+                })
+                .collect(),
+        )
+    };
     let recent = if ctx.recent.is_empty() {
         vec![Node::Item(Item {
             id: None,
@@ -1137,42 +1122,41 @@ fn docs_menus(ctx: &Ctx) -> Vec<Node> {
             })
             .collect()
     };
-    let name_with_ai = ctx.labels.name_with_ai();
     let file = submenu(
         &d("menuFile"),
         vec![
-            unbound(&d("menuNewDoc"), Some("CmdOrCtrl+N")),
+            u("menuNewDoc", Some("CmdOrCtrl+N")),
             // `shellHooks.openTab(undefined, { newBlank: true })`: a blank docs tab
             item(
                 &d("menuNewWindow"),
                 Some("Shift+CmdOrCtrl+N"),
                 Act::NewDocument("docx".into()),
             ),
-            unbound(&d("menuOpen"), Some("CmdOrCtrl+O")),
+            u("menuOpen", Some("CmdOrCtrl+O")),
             submenu(&d("menuOpenRecent"), recent),
             Node::Separator,
             ctx.back_to_home(),
             Node::Separator,
             item(&d("menuClose"), Some("CmdOrCtrl+W"), Act::Close),
-            unbound(&d("menuSave"), Some("CmdOrCtrl+S")),
-            unbound(&d("menuSaveAs"), Some("Shift+CmdOrCtrl+S")),
-            unbound(name_with_ai, None),
+            u("menuSave", Some("CmdOrCtrl+S")),
+            u("menuSaveAs", Some("Shift+CmdOrCtrl+S")),
+            unbound(ctx.labels.name_with_ai(), None),
             Node::Separator,
-            unbound(&d("menuPageSetup"), None),
-            unbound(&d("menuExportPdf"), None),
-            unbound(&d("menuExportHwp"), None),
-            unbound(&d("menuExportHtml"), None),
-            unbound(&d("menuExportMarkdown"), None),
-            unbound(&d("menuExportImages"), None),
-            unbound(&d("menuPrint"), Some("CmdOrCtrl+P")),
+            plain("menuPageSetup"),
+            plain("menuExportPdf"),
+            plain("menuExportHwp"),
+            plain("menuExportHtml"),
+            plain("menuExportMarkdown"),
+            plain("menuExportImages"),
+            u("menuPrint", Some("CmdOrCtrl+P")),
         ],
     );
     let goto = if ctx.mac() { "Alt+Cmd+G" } else { "Ctrl+G" };
     let edit = submenu(
         &d("menuEdit"),
         vec![
-            unbound(&d("menuUndo"), Some("CmdOrCtrl+Z")),
-            unbound(&d("menuRedo"), Some("Shift+CmdOrCtrl+Z")),
+            u("menuUndo", Some("CmdOrCtrl+Z")),
+            u("menuRedo", Some("Shift+CmdOrCtrl+Z")),
             Node::Separator,
             role(Role::Cut, &d("menuCut")),
             role(Role::Copy, &d("menuCopy")),
@@ -1183,20 +1167,20 @@ fn docs_menus(ctx: &Ctx) -> Vec<Node> {
                 Act::Frame(FrameEdit::PasteAndMatchStyle),
             ),
             Node::Separator,
-            unbound(&d("menuFindReplace"), Some("CmdOrCtrl+F")),
-            unbound(&d("menuGoTo"), Some(goto)),
+            u("menuFindReplace", Some("CmdOrCtrl+F")),
+            u("menuGoTo", Some(goto)),
             Node::Separator,
             role(Role::SelectAll, &d("menuSelectAll")),
         ],
     );
-    let checkbox = |name: &'static str, label: String, checked: bool| {
+    let named_item = |name: &'static str, key: &str, enabled: bool, checked: Option<bool>| {
         Node::Item(Item {
             id: None,
             name: Some(name),
-            label,
+            label: d(key),
             accelerator: None,
-            enabled: true,
-            checked: Some(checked),
+            enabled,
+            checked,
             act: Some(Act::Unbound),
         })
     };
@@ -1204,100 +1188,99 @@ fn docs_menus(ctx: &Ctx) -> Vec<Node> {
         .iter()
         .map(|pct| unbound(&format!("{pct}%"), None))
         .collect();
-    zoom.extend([
-        unbound(&d("menuPageWidth"), None),
-        unbound(&d("menuWholePage"), None),
-        unbound(&d("menuMultiPage"), None),
-    ]);
+    zoom.extend(["menuPageWidth", "menuWholePage", "menuMultiPage"].map(plain));
     let mut view = vec![
-        unbound(&d("menuZoomIn"), Some("CmdOrCtrl+=")),
-        unbound(&d("menuZoomOut"), Some("CmdOrCtrl+-")),
-        unbound(&d("menuZoom100"), Some("CmdOrCtrl+0")),
+        u("menuZoomIn", Some("CmdOrCtrl+=")),
+        u("menuZoomOut", Some("CmdOrCtrl+-")),
+        u("menuZoom100", Some("CmdOrCtrl+0")),
         submenu(&d("menuZoom"), zoom),
         Node::Separator,
-        checkbox(AI_SIDEBAR, d("menuAiSidebar"), ctx.docs_view.ai_sidebar),
-        checkbox(DARK_MODE, d("menuDarkMode"), ctx.docs_view.dark_canvas),
+        named_item(
+            AI_SIDEBAR,
+            "menuAiSidebar",
+            true,
+            Some(ctx.docs_view.ai_sidebar),
+        ),
+        named_item(
+            DARK_MODE,
+            "menuDarkMode",
+            true,
+            Some(ctx.docs_view.dark_canvas),
+        ),
         Node::Separator,
         role(Role::Fullscreen, &d("menuFullscreen")),
     ];
     view.extend(ctx.dev_tools_item());
     let view = submenu(&d("menuView"), view);
     // an ODT document switches off what it cannot hold
-    let odt_off = |name: &'static str, label: String, act: Act| {
-        Node::Item(Item {
-            id: None,
-            name: Some(name),
-            label,
-            accelerator: None,
-            enabled: !ctx.docs_view.odt,
-            checked: None,
-            act: Some(act),
-        })
-    };
     let insert = submenu(
         &d("menuInsert"),
         vec![
-            unbound(&d("menuInsertTable"), None),
-            unbound(&d("menuInsertImage"), None),
-            unbound(&d("menuInsertPageBreak"), None),
-            unbound(&d("menuInsertLink"), Some("CmdOrCtrl+K")),
-            odt_off(INSERT_EQUATION, d("menuInsertEquation"), Act::Unbound),
+            plain("menuInsertTable"),
+            plain("menuInsertImage"),
+            plain("menuInsertPageBreak"),
+            u("menuInsertLink", Some("CmdOrCtrl+K")),
+            named_item(
+                INSERT_EQUATION,
+                "menuInsertEquation",
+                !ctx.docs_view.odt,
+                None,
+            ),
             Node::Separator,
-            odt_off(INSERT_COMMENT, d("menuComment"), Act::Unbound),
+            named_item(INSERT_COMMENT, "menuComment", !ctx.docs_view.odt, None),
         ],
     );
     let format = submenu(
         &d("menuFormat"),
         vec![
-            unbound(&d("menuBold"), Some("CmdOrCtrl+B")),
-            unbound(&d("menuItalic"), Some("CmdOrCtrl+I")),
-            unbound(&d("menuUnderline"), Some("CmdOrCtrl+U")),
+            u("menuBold", Some("CmdOrCtrl+B")),
+            u("menuItalic", Some("CmdOrCtrl+I")),
+            u("menuUnderline", Some("CmdOrCtrl+U")),
             Node::Separator,
-            submenu(
-                &d("menuAlign"),
-                vec![
-                    unbound(&d("menuAlignLeft"), None),
-                    unbound(&d("menuAlignCenter"), None),
-                    unbound(&d("menuAlignRight"), None),
-                    unbound(&d("menuAlignJustify"), None),
+            plain_sub(
+                "menuAlign",
+                &[
+                    "menuAlignLeft",
+                    "menuAlignCenter",
+                    "menuAlignRight",
+                    "menuAlignJustify",
                 ],
             ),
             Node::Separator,
-            unbound(&d("menuFont"), Some("CmdOrCtrl+D")),
-            unbound(&d("menuParagraph"), Some("Alt+CmdOrCtrl+M")),
+            u("menuFont", Some("CmdOrCtrl+D")),
+            u("menuParagraph", Some("Alt+CmdOrCtrl+M")),
         ],
     );
-    let plain = |key: &str| unbound(&d(key), None);
     let table = submenu(
         &d("menuTable"),
         vec![
-            submenu(
-                &d("menuTableInsert"),
-                vec![
-                    plain("menuTableInsertTable"),
-                    plain("menuTableColsLeft"),
-                    plain("menuTableColsRight"),
-                    plain("menuTableRowsAbove"),
-                    plain("menuTableRowsBelow"),
-                    plain("menuTableCells"),
+            plain_sub(
+                "menuTableInsert",
+                &[
+                    "menuTableInsertTable",
+                    "menuTableColsLeft",
+                    "menuTableColsRight",
+                    "menuTableRowsAbove",
+                    "menuTableRowsBelow",
+                    "menuTableCells",
                 ],
             ),
-            submenu(
-                &d("menuTableDelete"),
-                vec![
-                    plain("menuTableDeleteTable"),
-                    plain("menuTableDeleteColumns"),
-                    plain("menuTableDeleteRows"),
-                    plain("menuTableCells"),
+            plain_sub(
+                "menuTableDelete",
+                &[
+                    "menuTableDeleteTable",
+                    "menuTableDeleteColumns",
+                    "menuTableDeleteRows",
+                    "menuTableCells",
                 ],
             ),
-            submenu(
-                &d("menuTableSelect"),
-                vec![
-                    plain("menuTableSelectTable"),
-                    plain("menuTableSelectColumn"),
-                    plain("menuTableSelectRow"),
-                    plain("menuTableSelectCell"),
+            plain_sub(
+                "menuTableSelect",
+                &[
+                    "menuTableSelectTable",
+                    "menuTableSelectColumn",
+                    "menuTableSelectRow",
+                    "menuTableSelectCell",
                 ],
             ),
             Node::Separator,
@@ -1305,15 +1288,15 @@ fn docs_menus(ctx: &Ctx) -> Vec<Node> {
             plain("menuTableSplitCells"),
             plain("menuTableSplitTable"),
             Node::Separator,
-            submenu(
-                &d("menuTableAutoFit"),
-                vec![
-                    plain("menuTableAutoFitContents"),
-                    plain("menuTableAutoFitWindow"),
-                    plain("menuTableFixedWidth"),
-                    Node::Separator,
-                    plain("menuTableDistributeRows"),
-                    plain("menuTableDistributeColumns"),
+            plain_sub(
+                "menuTableAutoFit",
+                &[
+                    "menuTableAutoFitContents",
+                    "menuTableAutoFitWindow",
+                    "menuTableFixedWidth",
+                    "",
+                    "menuTableDistributeRows",
+                    "menuTableDistributeColumns",
                 ],
             ),
             plain("menuTableRepeatHeader"),
@@ -1327,13 +1310,9 @@ fn docs_menus(ctx: &Ctx) -> Vec<Node> {
     if !ctx.mac() {
         tools.push(ctx.settings());
     }
-    tools.push(Node::Separator);
-    tools.push(plain("menuAiProofread"));
+    tools.extend([Node::Separator, plain("menuAiProofread")]);
     let tools = submenu(&d("menuTools"), tools);
-    let mut help_items = vec![
-        unbound(&d("menuShortcuts"), Some("CmdOrCtrl+/")),
-        Node::Separator,
-    ];
+    let mut help_items = vec![u("menuShortcuts", Some("CmdOrCtrl+/")), Node::Separator];
     help_items.extend(ctx.check_updates_items());
     help_items.push(ctx.about());
     let help = Node::Menu {
@@ -1342,9 +1321,17 @@ fn docs_menus(ctx: &Ctx) -> Vec<Node> {
         items: help_items,
     };
     let mut menus: Vec<Node> = ctx.app_menu().into_iter().collect();
-    menus.extend([file, edit, view, insert, format, table, tools]);
-    menus.push(ctx.window_menu());
-    menus.push(help);
+    menus.extend([
+        file,
+        edit,
+        view,
+        insert,
+        format,
+        table,
+        tools,
+        ctx.window_menu(),
+        help,
+    ]);
     menus
 }
 
@@ -2422,290 +2409,148 @@ pub(crate) fn prepare_docs_menu_refresh_many_owned_extra(
     }))
 }
 
-#[derive(Clone)]
-pub(crate) struct ExistingDocumentSavedMenu {
-    binding: shell_contract::ipc::NativeExistingDocumentBinding,
-    participants: Arc<Vec<shell_contract::ipc::NativeRequestOwner>>,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    additional: Vec<shell_contract::runtime::CancelToken>,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-    app: AppHandle,
-    services: Services,
-}
+macro_rules! define_saved_menu_handle {
+    ($name:ident, $prep:ident, $key_ty:ty, $with_fn:ident, $with_cb:expr, $emit_fn:ident, $post_fn:ident) => {
+        #[derive(Clone)]
+        pub(crate) struct $name {
+            key: $key_ty,
+            participants: Arc<Vec<shell_contract::ipc::NativeRequestOwner>>,
+            cancel: shell_contract::runtime::CancelToken,
+            pending: shell_contract::runtime::CancelToken,
+            additional: Vec<shell_contract::runtime::CancelToken>,
+            effects: shell_contract::hosts::OwnedEffectsHost,
+            app: AppHandle,
+            services: Services,
+        }
 
-impl ExistingDocumentSavedMenu {
-    pub(crate) fn capture(
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<Self>, String> {
-        let extra: Vec<_> = additional.iter().collect();
-        effects.with_existing_document_save_effect_extra(
-            binding,
-            participants,
-            cancel,
-            pending,
-            &extra,
-            &mut || Ok(()),
-        )?;
-        let Some((app, services, recipient)) = capture_menu_shell(
-            effects,
-            "saved menu capture requires the registered core thread",
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut captured = participants.to_vec();
-        captured.push(recipient);
-        effects.with_existing_document_save_effect_extra(
-            binding,
-            &captured,
-            cancel,
-            pending,
-            &extra,
-            &mut || Ok(()),
-        )?;
-        Ok(Some(Self {
-            binding: binding.clone(),
-            participants: Arc::new(captured),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-            effects: effects.clone(),
-            app,
-            services,
-        }))
-    }
+        impl $name {
+            pub(crate) fn capture(
+                key: &$key_ty,
+                participants: &[shell_contract::ipc::NativeRequestOwner],
+                cancel: &shell_contract::runtime::CancelToken,
+                pending: &shell_contract::runtime::CancelToken,
+                additional: &[shell_contract::runtime::CancelToken],
+                effects: &shell_contract::hosts::OwnedEffectsHost,
+            ) -> Result<Option<Self>, String> {
+                let extra: Vec<_> = additional.iter().collect();
+                effects.$with_fn(key, participants, cancel, pending, &extra, $with_cb)?;
+                let Some((app, services, recipient)) = capture_menu_shell(
+                    effects,
+                    "saved menu capture requires the registered core thread",
+                )?
+                else {
+                    return Ok(None);
+                };
+                let mut captured = participants.to_vec();
+                captured.push(recipient);
+                effects.$with_fn(key, &captured, cancel, pending, &extra, $with_cb)?;
+                Ok(Some(Self {
+                    key: key.clone(),
+                    participants: Arc::new(captured),
+                    cancel: cancel.clone(),
+                    pending: pending.clone(),
+                    additional: additional.to_vec(),
+                    effects: effects.clone(),
+                    app,
+                    services,
+                }))
+            }
 
-    pub(crate) fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), String> {
-        let extra: Vec<_> = self.additional.iter().collect();
-        self.effects.emit_existing_document_save_many_extra(
-            &self.binding,
-            &self.participants,
-            self.participants.len() - 1,
-            &self.cancel,
-            &self.pending,
-            &extra,
-            channel,
-            args,
-        )
-    }
-
-    pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
-        let (app, services) = (self.app.clone(), self.services.clone());
-        refresh_captured_menu(
-            self,
-            app,
-            services,
-            kind,
-            "saved menu refresh requires the registered core thread",
-            "saved menu snapshot is unavailable",
-            false,
-            |s| {
-                let extra: Vec<_> = s.additional.iter().collect();
-                s.effects.with_existing_document_save_effect_extra(
-                    &s.binding,
-                    &s.participants,
-                    &s.cancel,
-                    &s.pending,
+            pub(crate) fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), String> {
+                let extra: Vec<_> = self.additional.iter().collect();
+                self.effects.$emit_fn(
+                    &self.key,
+                    &self.participants,
+                    self.participants.len() - 1,
+                    &self.cancel,
+                    &self.pending,
                     &extra,
-                    &mut || Ok(()),
+                    channel,
+                    args,
                 )
-            },
-            |_| Ok(()),
-            |s, action, completion| {
-                s.effects.post_ui_existing_document_save_extra(
-                    s.binding,
-                    Arc::unwrap_or_clone(s.participants),
-                    s.cancel,
-                    s.pending,
-                    s.additional,
-                    action,
-                    completion,
+            }
+
+            pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
+                let (app, services) = (self.app.clone(), self.services.clone());
+                refresh_captured_menu(
+                    self,
+                    app,
+                    services,
+                    kind,
+                    "saved menu refresh requires the registered core thread",
+                    "saved menu snapshot is unavailable",
+                    false,
+                    |s| {
+                        let extra: Vec<_> = s.additional.iter().collect();
+                        s.effects.$with_fn(
+                            &s.key,
+                            &s.participants,
+                            &s.cancel,
+                            &s.pending,
+                            &extra,
+                            $with_cb,
+                        )
+                    },
+                    |_| Ok(()),
+                    |s, action, completion| {
+                        s.effects.$post_fn(
+                            s.key,
+                            Arc::unwrap_or_clone(s.participants),
+                            s.cancel,
+                            s.pending,
+                            s.additional,
+                            action,
+                            completion,
+                        );
+                    },
+                    done,
                 );
-            },
-            done,
-        );
-    }
+            }
+        }
+
+        pub(crate) fn $prep(
+            key: &$key_ty,
+            participants: &[shell_contract::ipc::NativeRequestOwner],
+            cancel: &shell_contract::runtime::CancelToken,
+            pending: &shell_contract::runtime::CancelToken,
+            additional: &[shell_contract::runtime::CancelToken],
+            effects: &shell_contract::hosts::OwnedEffectsHost,
+        ) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
+            let extra: Vec<_> = additional.iter().collect();
+            effects.$with_fn(key, participants, cancel, pending, &extra, $with_cb)?;
+            if *lock(&KIND) != Some(TabKind::Docs) {
+                return Ok(None);
+            }
+            Ok(
+                $name::capture(key, participants, cancel, pending, additional, effects)?.map(
+                    |menu| {
+                        Box::new(move |done| menu.refresh(TabKind::Docs, done))
+                            as shell_ipc_w::home_files::OwnedHomeRefresh
+                    },
+                ),
+            )
+        }
+    };
 }
 
-pub(crate) fn prepare_docs_menu_refresh_existing_document(
-    binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
-    additional: &[shell_contract::runtime::CancelToken],
-    effects: &shell_contract::hosts::OwnedEffectsHost,
-) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-    let extra: Vec<_> = additional.iter().collect();
-    effects.with_existing_document_save_effect_extra(
-        binding,
-        participants,
-        cancel,
-        pending,
-        &extra,
-        &mut || Ok(()),
-    )?;
-    if *lock(&KIND) != Some(TabKind::Docs) {
-        return Ok(None);
-    }
-    Ok(ExistingDocumentSavedMenu::capture(
-        binding,
-        participants,
-        cancel,
-        pending,
-        additional,
-        effects,
-    )?
-    .map(|menu| {
-        Box::new(move |done| menu.refresh(TabKind::Docs, done))
-            as shell_ipc_w::home_files::OwnedHomeRefresh
-    }))
-}
-
-#[derive(Clone)]
-pub(crate) struct SavedDocumentMenu {
-    document: shell_contract::ipc::NativeSavedDocument,
-    participants: Arc<Vec<shell_contract::ipc::NativeRequestOwner>>,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    additional: Vec<shell_contract::runtime::CancelToken>,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-    app: AppHandle,
-    services: Services,
-}
-
-impl SavedDocumentMenu {
-    pub(crate) fn capture(
-        document: &shell_contract::ipc::NativeSavedDocument,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<Option<Self>, String> {
-        let extra: Vec<_> = additional.iter().collect();
-        effects.with_native_saved_document_input(
-            document,
-            participants,
-            cancel,
-            pending,
-            &extra,
-            &mut |_| Ok(()),
-        )?;
-        let Some((app, services, recipient)) = capture_menu_shell(
-            effects,
-            "saved menu capture requires the registered core thread",
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut captured = participants.to_vec();
-        captured.push(recipient);
-        effects.with_native_saved_document_input(
-            document,
-            &captured,
-            cancel,
-            pending,
-            &extra,
-            &mut |_| Ok(()),
-        )?;
-        Ok(Some(Self {
-            document: document.clone(),
-            participants: Arc::new(captured),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-            effects: effects.clone(),
-            app,
-            services,
-        }))
-    }
-
-    pub(crate) fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), String> {
-        let extra: Vec<_> = self.additional.iter().collect();
-        self.effects.emit_native_saved_document_input(
-            &self.document,
-            &self.participants,
-            self.participants.len() - 1,
-            &self.cancel,
-            &self.pending,
-            &extra,
-            channel,
-            args,
-        )
-    }
-
-    pub(crate) fn refresh(self, kind: TabKind, done: Box<dyn FnOnce(Result<(), String>)>) {
-        let (app, services) = (self.app.clone(), self.services.clone());
-        refresh_captured_menu(
-            self,
-            app,
-            services,
-            kind,
-            "saved menu refresh requires the registered core thread",
-            "saved menu snapshot is unavailable",
-            false,
-            |s| {
-                let extra: Vec<_> = s.additional.iter().collect();
-                s.effects.with_native_saved_document_input(
-                    &s.document,
-                    &s.participants,
-                    &s.cancel,
-                    &s.pending,
-                    &extra,
-                    &mut |_| Ok(()),
-                )
-            },
-            |_| Ok(()),
-            |s, action, completion| {
-                s.effects.post_ui_native_saved_document_input(
-                    s.document,
-                    Arc::unwrap_or_clone(s.participants),
-                    s.cancel,
-                    s.pending,
-                    s.additional,
-                    action,
-                    completion,
-                );
-            },
-            done,
-        );
-    }
-}
-
-pub(crate) fn prepare_docs_menu_refresh_saved_document(
-    document: &shell_contract::ipc::NativeSavedDocument,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
-    additional: &[shell_contract::runtime::CancelToken],
-    effects: &shell_contract::hosts::OwnedEffectsHost,
-) -> Result<Option<shell_ipc_w::home_files::OwnedHomeRefresh>, String> {
-    let extra: Vec<_> = additional.iter().collect();
-    effects.with_native_saved_document_input(
-        document,
-        participants,
-        cancel,
-        pending,
-        &extra,
-        &mut |_| Ok(()),
-    )?;
-    if *lock(&KIND) != Some(TabKind::Docs) {
-        return Ok(None);
-    }
-    Ok(
-        SavedDocumentMenu::capture(document, participants, cancel, pending, additional, effects)?
-            .map(|menu| {
-                Box::new(move |done| menu.refresh(TabKind::Docs, done))
-                    as shell_ipc_w::home_files::OwnedHomeRefresh
-            }),
-    )
-}
+define_saved_menu_handle!(
+    ExistingDocumentSavedMenu,
+    prepare_docs_menu_refresh_existing_document,
+    shell_contract::ipc::NativeExistingDocumentBinding,
+    with_existing_document_save_effect_extra,
+    &mut || Ok(()),
+    emit_existing_document_save_many_extra,
+    post_ui_existing_document_save_extra
+);
+define_saved_menu_handle!(
+    SavedDocumentMenu,
+    prepare_docs_menu_refresh_saved_document,
+    shell_contract::ipc::NativeSavedDocument,
+    with_native_saved_document_input,
+    &mut |_| Ok(()),
+    emit_native_saved_document_input,
+    post_ui_native_saved_document_input
+);
 
 #[derive(Clone)]
 pub(crate) struct RecoverySavedMenu {

@@ -962,85 +962,79 @@ fn matches_native_command(
         && matches!(operation.selection(), NativeInvocationSelection::NativeCommand(command) if command == expected)
 }
 
-pub(crate) fn with_command_recovery_preparation_effect<R>(
+fn is_command_recovery(
     command: &NativeInvocationOperation,
     child: &NativeInvocationOperation,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !command.is_root_native_command()
-        || !child.is_child_of(command)
-        || child.purpose() != NativeInvocationPurpose::Recovery
-    {
-        return None;
-    }
-    with_optional_owners(
-        participants,
-        None,
-        &[command.authority_generation(), child.authority_generation()],
-        &[
-            command.cancel(),
-            command.shutdown(),
-            child.cancel(),
-            child.shutdown(),
-        ],
-        cancel,
-        pending,
-        effect,
-    )
+) -> bool {
+    command.is_root_native_command()
+        && child.is_child_of(command)
+        && child.purpose() == NativeInvocationPurpose::Recovery
 }
 
-pub(crate) fn with_command_recovery_target_effect<R>(
-    command: &NativeInvocationOperation,
-    child: &NativeInvocationDocument,
+fn with_startup_target_fences<R>(
+    startup: &NativeInvocationOperation,
+    shell: &NativeRequestOwner,
+    target: &NativeInvocationTarget,
     owner: &NativeRequestOwner,
     participants: &[NativeRequestOwner],
+    extra_gens: &[&RendererGeneration],
+    extra_controls: &[&CancelToken],
     cancel: &CancelToken,
     pending: &CancelToken,
     effect: impl FnOnce() -> R,
 ) -> Option<R> {
-    let operation = child.operation();
-    if !command.is_root_native_command()
-        || !operation.is_child_of(command)
-        || operation.purpose() != NativeInvocationPurpose::Recovery
-    {
-        return None;
-    }
+    let original = same_startup_origin(startup, shell)?;
+    let mut captured = Vec::with_capacity(participants.len() + 2);
+    captured.extend([shell.clone(), original.clone()]);
+    captured.extend_from_slice(participants);
     with_native_invocation_fences(
-        child.target(),
+        target,
         owner,
-        participants,
+        &captured,
         None,
-        &[command.authority_generation()],
-        &[command.cancel(), command.shutdown()],
+        extra_gens,
+        extra_controls,
         cancel,
         pending,
         effect,
     )
 }
 
-pub(crate) fn with_native_command_preparation_effect<R>(
-    operation: &NativeInvocationOperation,
-    expected: &NativeEditorCommand,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !operation.is_root_native_command() || !matches_native_command(operation, expected) {
-        return None;
-    }
-    with_optional_owners(
-        participants,
-        None,
-        &[operation.authority_generation()],
-        &[operation.cancel(), operation.shutdown()],
-        cancel,
-        pending,
-        effect,
-    )
+gate_fns! {
+    pub(crate) fn with_command_recovery_preparation_effect(command: &NativeInvocationOperation, child: &NativeInvocationOperation, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => is_command_recovery(command, child).then(|| with_optional_owners(participants, None, &[command.authority_generation(), child.authority_generation()], &[command.cancel(), command.shutdown(), child.cancel(), child.shutdown()], cancel, pending, effect)).flatten();
+    pub(crate) fn with_command_recovery_target_effect(command: &NativeInvocationOperation, child: &NativeInvocationDocument, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => is_command_recovery(command, child.operation()).then(|| with_native_invocation_fences(child.target(), owner, participants, None, &[command.authority_generation()], &[command.cancel(), command.shutdown()], cancel, pending, effect)).flatten();
+    pub(crate) fn with_native_command_preparation_effect(operation: &NativeInvocationOperation, expected: &NativeEditorCommand, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (operation.is_root_native_command() && matches_native_command(operation, expected)).then(|| with_optional_owners(participants, None, &[operation.authority_generation()], &[operation.cancel(), operation.shutdown()], cancel, pending, effect)).flatten();
+    pub(crate) fn with_native_command_creation_effect(operation: &NativeInvocationOperation, expected: &NativeEditorCommand, created: &RendererGeneration, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (operation.is_root_native_command() && matches_native_command(operation, expected)).then(|| with_optional_owners(participants, None, &[operation.authority_generation(), created], &[operation.cancel(), operation.shutdown()], cancel, pending, effect)).flatten();
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_native_command_target_effect(operation: &NativeInvocationOperation, expected: &NativeEditorCommand, document: &NativeInvocationDocument, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (operation.is_root_native_command() && matches_native_command(operation, expected) && operation.authority_generation().same_generation(document.operation().authority_generation())).then(|| with_native_invocation_fences(document.target(), owner, participants, None, &[operation.authority_generation()], &[operation.cancel(), operation.shutdown()], cancel, pending, effect)).flatten();
+    pub(crate) fn with_startup_operation_effect(operation: &NativeInvocationOperation, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => same_startup_origin(operation, owner).and_then(|original| { let mut c = Vec::with_capacity(participants.len() + 1); c.push(original.clone()); c.extend_from_slice(participants); with_many_owner_generations_transition(owner, &c, None, &[operation.authority_generation()], &[operation.cancel(), operation.shutdown()], cancel, pending, |_| effect()) });
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_startup_command_preparation_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, child: &NativeInvocationOperation, expected: &NativeEditorCommand, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (child.is_child_of(startup) && matches_native_command(child, expected)).then(|| with_startup_child_fences(startup, shell, child, None, participants, cancel, pending, effect)).flatten();
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_startup_command_creation_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, child: &NativeInvocationOperation, expected: &NativeEditorCommand, created: &RendererGeneration, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (child.is_child_of(startup) && matches_native_command(child, expected)).then(|| with_startup_child_fences(startup, shell, child, Some(created), participants, cancel, pending, effect)).flatten();
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_startup_command_target_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, child: &NativeInvocationOperation, expected: &NativeEditorCommand, document: &NativeInvocationDocument, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (child.is_child_of(startup) && matches_native_command(child, expected) && child.authority_generation().same_generation(document.operation().authority_generation())).then(|| with_startup_target_fences(startup, shell, document.target(), owner, participants, &[startup.authority_generation(), child.authority_generation()], &[startup.cancel(), startup.shutdown(), child.cancel(), child.shutdown()], cancel, pending, effect)).flatten();
+    pub(crate) fn with_startup_recovery_preparation_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, child: &NativeInvocationOperation, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (child.is_child_of(startup) && child.purpose() == NativeInvocationPurpose::Recovery).then(|| with_startup_child_fences(startup, shell, child, None, participants, cancel, pending, effect)).flatten();
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_startup_recovery_creation_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, child: &NativeInvocationOperation, created: &RendererGeneration, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (child.is_child_of(startup) && child.purpose() == NativeInvocationPurpose::Recovery).then(|| with_startup_child_fences(startup, shell, child, Some(created), participants, cancel, pending, effect)).flatten();
+    pub(crate) fn with_startup_recovery_seed_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, target: &NativeInvocationTarget, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => with_startup_recovery_creation_effect(startup, shell, target.operation(), target.created(), participants, cancel, pending, || target.with_reserved_state(effect)).flatten();
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_startup_recovery_effect(startup: &NativeInvocationOperation, shell: &NativeRequestOwner, child: &NativeInvocationDocument, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => (child.operation().purpose() == NativeInvocationPurpose::Recovery && child.operation().is_child_of(startup)).then(|| with_startup_target_fences(startup, shell, child.target(), owner, participants, &[startup.authority_generation()], &[startup.cancel(), startup.shutdown()], cancel, pending, effect)).flatten();
+    pub(crate) fn with_recovery_dialog_effect(target: &RecoveryOpenTarget, dialog: &NativeRequestOwner, created: &RendererGeneration, cancel: &CancelToken, pending: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
+        => dialog.context.renderer()?.same_generation(created).then(|| with_recovery_pre_navigation_effect(target, Some(created), Some(dialog), Some((cancel, pending)), effect)).flatten();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1099,61 +1093,6 @@ pub(crate) fn with_command_preparation_service_effect<R>(
             effect,
         )
     }
-}
-
-pub(crate) fn with_native_command_creation_effect<R>(
-    operation: &NativeInvocationOperation,
-    expected: &NativeEditorCommand,
-    created: &RendererGeneration,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !operation.is_root_native_command() || !matches_native_command(operation, expected) {
-        return None;
-    }
-    with_optional_owners(
-        participants,
-        None,
-        &[operation.authority_generation(), created],
-        &[operation.cancel(), operation.shutdown()],
-        cancel,
-        pending,
-        effect,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn with_native_command_target_effect<R>(
-    operation: &NativeInvocationOperation,
-    expected: &NativeEditorCommand,
-    document: &NativeInvocationDocument,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !operation.is_root_native_command()
-        || !matches_native_command(operation, expected)
-        || !operation
-            .authority_generation()
-            .same_generation(document.operation().authority_generation())
-    {
-        return None;
-    }
-    with_native_invocation_fences(
-        document.target(),
-        owner,
-        participants,
-        None,
-        &[operation.authority_generation()],
-        &[operation.cancel(), operation.shutdown()],
-        cancel,
-        pending,
-        effect,
-    )
 }
 
 fn check_startup_origin<'a>(
@@ -1238,150 +1177,6 @@ fn with_startup_child_fences<R>(
     )
 }
 
-pub(crate) fn with_startup_operation_effect<R>(
-    operation: &NativeInvocationOperation,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    let original = same_startup_origin(operation, owner)?;
-    let mut captured = Vec::with_capacity(participants.len() + 1);
-    captured.push(original.clone());
-    captured.extend_from_slice(participants);
-    with_many_owner_generations_transition(
-        owner,
-        &captured,
-        None,
-        &[operation.authority_generation()],
-        &[operation.cancel(), operation.shutdown()],
-        cancel,
-        pending,
-        |_| effect(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn with_startup_command_preparation_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &NativeInvocationOperation,
-    expected: &NativeEditorCommand,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !child.is_child_of(startup) || !matches_native_command(child, expected) {
-        return None;
-    }
-    with_startup_child_fences(
-        startup,
-        shell,
-        child,
-        None,
-        participants,
-        cancel,
-        pending,
-        effect,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn with_startup_command_creation_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &NativeInvocationOperation,
-    expected: &NativeEditorCommand,
-    created: &RendererGeneration,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !child.is_child_of(startup) || !matches_native_command(child, expected) {
-        return None;
-    }
-    with_startup_child_fences(
-        startup,
-        shell,
-        child,
-        Some(created),
-        participants,
-        cancel,
-        pending,
-        effect,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn with_startup_command_target_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &NativeInvocationOperation,
-    expected: &NativeEditorCommand,
-    document: &NativeInvocationDocument,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    let original = same_startup_origin(startup, shell)?;
-    if !child.is_child_of(startup)
-        || !matches_native_command(child, expected)
-        || !child
-            .authority_generation()
-            .same_generation(document.operation().authority_generation())
-    {
-        return None;
-    }
-    let mut captured = Vec::with_capacity(participants.len() + 2);
-    captured.extend([shell.clone(), original.clone()]);
-    captured.extend_from_slice(participants);
-    with_native_invocation_fences(
-        document.target(),
-        owner,
-        &captured,
-        None,
-        &[startup.authority_generation(), child.authority_generation()],
-        &[
-            startup.cancel(),
-            startup.shutdown(),
-            child.cancel(),
-            child.shutdown(),
-        ],
-        cancel,
-        pending,
-        effect,
-    )
-}
-
-pub(crate) fn with_startup_recovery_preparation_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &NativeInvocationOperation,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !child.is_child_of(startup) || child.purpose() != NativeInvocationPurpose::Recovery {
-        return None;
-    }
-    with_startup_child_fences(
-        startup,
-        shell,
-        child,
-        None,
-        participants,
-        cancel,
-        pending,
-        effect,
-    )
-}
-
 pub(crate) fn with_startup_command_recovery_preparation_effect<R>(
     startup: &StartupRecoveryConstraint,
     command: &CommandRecoveryConstraint,
@@ -1435,106 +1230,6 @@ pub(crate) fn with_startup_command_recovery_preparation_effect<R>(
         &startup.cancel,
         &startup.pending,
         |_| effect(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn with_startup_recovery_creation_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &NativeInvocationOperation,
-    created: &RendererGeneration,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !child.is_child_of(startup) || child.purpose() != NativeInvocationPurpose::Recovery {
-        return None;
-    }
-    with_startup_child_fences(
-        startup,
-        shell,
-        child,
-        Some(created),
-        participants,
-        cancel,
-        pending,
-        effect,
-    )
-}
-
-pub(crate) fn with_startup_recovery_seed_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    target: &NativeInvocationTarget,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    with_startup_recovery_creation_effect(
-        startup,
-        shell,
-        target.operation(),
-        target.created(),
-        participants,
-        cancel,
-        pending,
-        || target.with_reserved_state(effect),
-    )
-    .flatten()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn with_startup_recovery_effect<R>(
-    startup: &NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &NativeInvocationDocument,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    let original_shell = same_startup_origin(startup, shell)?;
-    let child_op = child.operation();
-    if child_op.purpose() != NativeInvocationPurpose::Recovery || !child_op.is_child_of(startup) {
-        return None;
-    }
-    let mut captured = Vec::with_capacity(participants.len() + 2);
-    captured.extend([shell.clone(), original_shell.clone()]);
-    captured.extend_from_slice(participants);
-    with_native_invocation_fences(
-        child.target(),
-        owner,
-        &captured,
-        None,
-        &[startup.authority_generation()],
-        &[startup.cancel(), startup.shutdown()],
-        cancel,
-        pending,
-        effect,
-    )
-}
-
-pub(crate) fn with_recovery_dialog_effect<R>(
-    target: &RecoveryOpenTarget,
-    dialog: &NativeRequestOwner,
-    created: &RendererGeneration,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    effect: impl FnOnce() -> R,
-) -> Option<R> {
-    if !dialog.context.renderer()?.same_generation(created) {
-        return None;
-    }
-    with_recovery_pre_navigation_effect(
-        target,
-        Some(created),
-        Some(dialog),
-        Some((cancel, pending)),
-        effect,
     )
 }
 
@@ -2261,15 +1956,30 @@ impl NativeOwnedEffects {
 }
 
 macro_rules! delegate_effect {
-    (
+    ($(
+        $name:ident ($($arg:ident : $ty:ty),*) => $call:expr ; $err:expr ;
+    )*) => {
         $(
-            fn $name:ident ( &self $(, $arg:ident : $ty:ty )* ) -> Result<(), String>
-            => $call:expr ; $err:expr ;
+            fn $name(
+                &self,
+                $($arg: $ty,)*
+                effect: &mut dyn FnMut() -> Result<(), String>,
+            ) -> Result<(), String> {
+                let _ = &effect;
+                ($call)(effect).ok_or_else(|| $err.to_owned())?
+            }
         )*
-    ) => {
+    };
+    (transition $(
+        $name:ident ($($arg:ident : $ty:ty),*) => $call:expr ; $err:expr ;
+    )*) => {
         $(
-            fn $name(&self $(, $arg: $ty)*) -> Result<(), String> {
-                $call.ok_or_else(|| $err.to_owned())?
+            fn $name(
+                &self,
+                $($arg: $ty,)*
+                effect: &mut dyn FnMut(&mut AdmittedDocumentRetirement<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                ($call)(effect).ok_or_else(|| $err.to_owned())?
             }
         )*
     };
@@ -2589,253 +2299,69 @@ impl OwnedEffects for NativeOwnedEffects {
     }
 
     delegate_effect! {
-        fn with_native_command_preparation_effect(
-            &self, operation: &NativeInvocationOperation, expected: &NativeEditorCommand,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_native_command_preparation_effect(operation, expected, participants, cancel, pending, effect);
-            "The captured native command is no longer available.";
-
-        fn with_startup_command_target_effect(
-            &self, startup: &NativeInvocationOperation, shell: &NativeRequestOwner,
-            child: &NativeInvocationOperation, expected: &NativeEditorCommand,
-            document: &NativeInvocationDocument, owner: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_command_target_effect(startup, shell, child, expected, document, owner, participants, cancel, pending, effect);
-            "The captured startup command target is no longer available.";
-
-        fn with_startup_command_creation_effect(
-            &self, startup: &NativeInvocationOperation, shell: &NativeRequestOwner,
-            child: &NativeInvocationOperation, expected: &NativeEditorCommand,
-            created: &RendererGeneration, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_command_creation_effect(startup, shell, child, expected, created, participants, cancel, pending, effect);
-            "The captured startup command constructor is no longer available.";
-
-        fn with_startup_command_preparation_effect(
-            &self, startup: &NativeInvocationOperation, shell: &NativeRequestOwner,
-            child: &NativeInvocationOperation, expected: &NativeEditorCommand,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_command_preparation_effect(startup, shell, child, expected, participants, cancel, pending, effect);
-            "The captured startup command is no longer available.";
-
-        fn with_native_command_creation_effect(
-            &self, operation: &NativeInvocationOperation, expected: &NativeEditorCommand,
-            created: &RendererGeneration, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_native_command_creation_effect(operation, expected, created, participants, cancel, pending, effect);
-            "The captured native command is no longer available.";
-
-        fn with_native_command_target_effect(
-            &self, operation: &NativeInvocationOperation, expected: &NativeEditorCommand,
-            document: &NativeInvocationDocument, owner: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_native_command_target_effect(operation, expected, document, owner, participants, cancel, pending, effect);
-            "The captured native command target is no longer available.";
-
-        fn with_created_effect(
-            &self, source: &NativeRequestOwner, created: &RendererGeneration,
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => super::with_created_effect(source, created, cancel, pending, effect);
-            "Renderer document is no longer available.";
-
-        fn with_created_many_effect(
-            &self, source: &NativeRequestOwner, participants: &[NativeRequestOwner],
-            created: &RendererGeneration, cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_created_many_effect(source, participants, created, cancel, pending, effect);
-            "Renderer document is no longer available.";
-
-        fn with_owned_effect(
-            &self, origin: &NativeRequestOwner, destination: &NativeRequestOwner,
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_paired_effect(origin, destination, cancel, pending, effect);
-            "Renderer document is no longer available.";
-
-        fn with_owned_transition(
-            &self, origin: &NativeRequestOwner, destination: &NativeRequestOwner,
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut(&mut AdmittedDocumentRetirement<'_>) -> Result<(), String>
-        ) -> Result<(), String>
-        => with_many_owner_transition(origin, std::slice::from_ref(destination), cancel, pending, effect);
-            "Renderer document is no longer available.";
-
-        fn with_owned_transition_many(
-            &self, origin: &NativeRequestOwner, destinations: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut(&mut AdmittedDocumentRetirement<'_>) -> Result<(), String>
-        ) -> Result<(), String>
-        => with_many_owner_transition(origin, destinations, cancel, pending, effect);
-            "Renderer document is no longer available.";
-
-        fn with_owned_effect_many(
-            &self, origin: &NativeRequestOwner, destinations: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_many_owner_transition(origin, destinations, cancel, pending, |_| effect());
-            "Renderer document is no longer available.";
-
-        fn with_owned_effect_many_extra(
-            &self, origin: &NativeRequestOwner, destinations: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken, additional: &[&CancelToken],
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_many_owner_effect_extra(origin, destinations, cancel, pending, additional, effect);
-            "Renderer document is no longer available.";
-
-        fn with_native_invocation_effect(
-            &self, document: &NativeInvocationDocument, origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_native_invocation_many_effect(document.target(), origin, participants, cancel, pending, effect);
-            "The native invocation document is no longer available.";
-
-        fn with_native_invocation_effect_extra(
-            &self, document: &NativeInvocationDocument, origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            additional: &[&CancelToken], effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_native_invocation_fences(document.target(), origin, participants, None, &[], additional, cancel, pending, effect);
-            "The native invocation document is no longer available.";
-
-        fn with_native_operation_effect(
-            &self, operation: &NativeInvocationOperation, origin: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_operation_effect(operation, origin, participants, cancel, pending, effect);
-            "The startup operation is no longer available.";
-
-        fn with_existing_document_save_effect(
-            &self, binding: &NativeExistingDocumentBinding, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_native_invocation_operation_effect(binding.operation(), binding.owner(), participants, cancel, pending, effect);
-            "The existing document save is no longer available.";
-
-        fn with_existing_document_save_effect_extra(
-            &self, binding: &NativeExistingDocumentBinding, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken, additional: &[&CancelToken],
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_existing_document_save_many_effect(binding, participants, cancel, pending, additional, effect);
-            "The existing document save is no longer available.";
-
-        fn with_startup_recovery_creation_effect(
-            &self, startup: &NativeInvocationOperation, shell: &NativeRequestOwner,
-            child: &NativeInvocationOperation, created: &RendererGeneration,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_recovery_creation_effect(startup, shell, child, created, participants, cancel, pending, effect);
-            "The startup recovery constructor is no longer available.";
-
-        fn with_startup_recovery_seed_effect(
-            &self, startup: &NativeInvocationOperation, shell: &NativeRequestOwner,
-            target: &NativeInvocationTarget, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_recovery_seed_effect(startup, shell, target, participants, cancel, pending, effect);
-            "The startup recovery seed is no longer available.";
-
-        fn with_startup_recovery_effect(
-            &self, startup: &NativeInvocationOperation, shell: &NativeRequestOwner,
-            child: &NativeInvocationDocument, owner: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_startup_recovery_effect(startup, shell, child, owner, participants, cancel, pending, effect);
-            "The startup recovery document is no longer available.";
-
-        fn with_command_recovery_target_effect(
-            &self, command: &NativeInvocationOperation, child: &NativeInvocationDocument,
-            owner: &NativeRequestOwner, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_command_recovery_target_effect(command, child, owner, participants, cancel, pending, effect);
-            "The command recovery document is no longer available.";
-
-        fn with_recovery_seed_effect(
-            &self, target: &RecoveryOpenTarget, effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_seed_effect(target, effect);
-            "The recovery constructor is no longer available.";
-
-        fn with_recovery_seed_snapshot(
-            &self, target: &RecoveryOpenTarget, snapshot: &RecoveryAuthoritySnapshot,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_seed_snapshot(target, snapshot, effect);
-            "The recovery constructor is no longer available.";
-
-        fn with_recovery_open_effect(
-            &self, receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner,
-            cancel: &CancelToken, effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_open_effect(receipt, receiver, cancel, effect);
-            "The recovery document is no longer available.";
-
-        fn with_recovery_open_snapshot(
-            &self, receipt: &RecoverySeedReceipt, snapshot: &RecoveryAuthoritySnapshot,
-            receiver: &NativeRequestOwner, participants: &[NativeRequestOwner],
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_open_service_snapshot(receipt, snapshot, receiver, participants, None, None, cancel, Some(pending), &[], effect);
-            "The recovery document is no longer available.";
-
-        fn with_recovery_open_effect_pending(
-            &self, receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner,
-            cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_open_service_effect(receipt, receiver, &[], None, None, cancel, Some(pending), effect);
-            "The recovery document is no longer available.";
-
-        fn with_recovery_open_effect_many(
-            &self, receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_open_service_effect(receipt, receiver, participants, None, None, cancel, Some(pending), effect);
-            "The recovery document is no longer available.";
-
-        fn with_recovery_open_effect_many_extra(
-            &self, receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner,
-            participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken,
-            additional: &[&CancelToken], effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_open_service_effect_extra(receipt, receiver, participants, None, None, cancel, Some(pending), additional, effect);
-            "The recovery document is no longer available.";
-
-        fn with_recovery_dialog_effect(
-            &self, target: &RecoveryOpenTarget, dialog: &NativeRequestOwner,
-            dialog_generation: &RendererGeneration, cancel: &CancelToken, pending: &CancelToken,
-            effect: &mut dyn FnMut() -> Result<(), String>
-        ) -> Result<(), String>
-        => with_recovery_dialog_effect(target, dialog, dialog_generation, cancel, pending, effect);
-            "The protected recovery dialog is no longer available.";
+        with_native_command_preparation_effect(op: &NativeInvocationOperation, exp: &NativeEditorCommand, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_native_command_preparation_effect(op, exp, p, c, d, e); "The captured native command is no longer available.";
+        with_startup_command_target_effect(st: &NativeInvocationOperation, sh: &NativeRequestOwner, ch: &NativeInvocationOperation, exp: &NativeEditorCommand, doc: &NativeInvocationDocument, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_command_target_effect(st, sh, ch, exp, doc, o, p, c, d, e); "The captured startup command target is no longer available.";
+        with_startup_command_creation_effect(st: &NativeInvocationOperation, sh: &NativeRequestOwner, ch: &NativeInvocationOperation, exp: &NativeEditorCommand, cr: &RendererGeneration, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_command_creation_effect(st, sh, ch, exp, cr, p, c, d, e); "The captured startup command constructor is no longer available.";
+        with_startup_command_preparation_effect(st: &NativeInvocationOperation, sh: &NativeRequestOwner, ch: &NativeInvocationOperation, exp: &NativeEditorCommand, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_command_preparation_effect(st, sh, ch, exp, p, c, d, e); "The captured startup command is no longer available.";
+        with_native_command_creation_effect(op: &NativeInvocationOperation, exp: &NativeEditorCommand, cr: &RendererGeneration, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_native_command_creation_effect(op, exp, cr, p, c, d, e); "The captured native command is no longer available.";
+        with_native_command_target_effect(op: &NativeInvocationOperation, exp: &NativeEditorCommand, doc: &NativeInvocationDocument, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_native_command_target_effect(op, exp, doc, o, p, c, d, e); "The captured native command target is no longer available.";
+        with_created_effect(src: &NativeRequestOwner, cr: &RendererGeneration, c: &CancelToken, d: &CancelToken)
+            => |e| super::with_created_effect(src, cr, c, d, e); "Renderer document is no longer available.";
+        with_created_many_effect(src: &NativeRequestOwner, p: &[NativeRequestOwner], cr: &RendererGeneration, c: &CancelToken, d: &CancelToken)
+            => |e| with_created_many_effect(src, p, cr, c, d, e); "Renderer document is no longer available.";
+        with_owned_effect(o: &NativeRequestOwner, dst: &NativeRequestOwner, c: &CancelToken, d: &CancelToken)
+            => |e| with_paired_effect(o, dst, c, d, e); "Renderer document is no longer available.";
+        with_owned_effect_many(o: &NativeRequestOwner, dst: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e: &mut dyn FnMut() -> Result<(), String>| with_many_owner_transition(o, dst, c, d, |_| e()); "Renderer document is no longer available.";
+        with_owned_effect_many_extra(o: &NativeRequestOwner, dst: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken])
+            => |e| with_many_owner_effect_extra(o, dst, c, d, a, e); "Renderer document is no longer available.";
+        with_native_invocation_effect(doc: &NativeInvocationDocument, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_native_invocation_many_effect(doc.target(), o, p, c, d, e); "The native invocation document is no longer available.";
+        with_native_invocation_effect_extra(doc: &NativeInvocationDocument, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken])
+            => |e| with_native_invocation_fences(doc.target(), o, p, None, &[], a, c, d, e); "The native invocation document is no longer available.";
+        with_native_operation_effect(op: &NativeInvocationOperation, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_operation_effect(op, o, p, c, d, e); "The startup operation is no longer available.";
+        with_existing_document_save_effect(b: &NativeExistingDocumentBinding, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_native_invocation_operation_effect(b.operation(), b.owner(), p, c, d, e); "The existing document save is no longer available.";
+        with_existing_document_save_effect_extra(b: &NativeExistingDocumentBinding, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken])
+            => |e| with_existing_document_save_many_effect(b, p, c, d, a, e); "The existing document save is no longer available.";
+        with_startup_recovery_creation_effect(st: &NativeInvocationOperation, sh: &NativeRequestOwner, ch: &NativeInvocationOperation, cr: &RendererGeneration, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_recovery_creation_effect(st, sh, ch, cr, p, c, d, e); "The startup recovery constructor is no longer available.";
+        with_startup_recovery_seed_effect(st: &NativeInvocationOperation, sh: &NativeRequestOwner, t: &NativeInvocationTarget, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_recovery_seed_effect(st, sh, t, p, c, d, e); "The startup recovery seed is no longer available.";
+        with_startup_recovery_effect(st: &NativeInvocationOperation, sh: &NativeRequestOwner, ch: &NativeInvocationDocument, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_startup_recovery_effect(st, sh, ch, o, p, c, d, e); "The startup recovery document is no longer available.";
+        with_command_recovery_target_effect(cmd: &NativeInvocationOperation, ch: &NativeInvocationDocument, o: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_command_recovery_target_effect(cmd, ch, o, p, c, d, e); "The command recovery document is no longer available.";
+        with_recovery_seed_effect(t: &RecoveryOpenTarget)
+            => |e| with_recovery_seed_effect(t, e); "The recovery constructor is no longer available.";
+        with_recovery_seed_snapshot(t: &RecoveryOpenTarget, s: &RecoveryAuthoritySnapshot)
+            => |e| with_recovery_seed_snapshot(t, s, e); "The recovery constructor is no longer available.";
+        with_recovery_open_effect(r: &RecoverySeedReceipt, recv: &NativeRequestOwner, c: &CancelToken)
+            => |e| with_recovery_open_effect(r, recv, c, e); "The recovery document is no longer available.";
+        with_recovery_open_snapshot(r: &RecoverySeedReceipt, s: &RecoveryAuthoritySnapshot, recv: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_recovery_open_service_snapshot(r, s, recv, p, None, None, c, Some(d), &[], e); "The recovery document is no longer available.";
+        with_recovery_open_effect_pending(r: &RecoverySeedReceipt, recv: &NativeRequestOwner, c: &CancelToken, d: &CancelToken)
+            => |e| with_recovery_open_service_effect(r, recv, &[], None, None, c, Some(d), e); "The recovery document is no longer available.";
+        with_recovery_open_effect_many(r: &RecoverySeedReceipt, recv: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_recovery_open_service_effect(r, recv, p, None, None, c, Some(d), e); "The recovery document is no longer available.";
+        with_recovery_open_effect_many_extra(r: &RecoverySeedReceipt, recv: &NativeRequestOwner, p: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken, a: &[&CancelToken])
+            => |e| with_recovery_open_service_effect_extra(r, recv, p, None, None, c, Some(d), a, e); "The recovery document is no longer available.";
+        with_recovery_dialog_effect(t: &RecoveryOpenTarget, dlg: &NativeRequestOwner, g: &RendererGeneration, c: &CancelToken, d: &CancelToken)
+            => |e| with_recovery_dialog_effect(t, dlg, g, c, d, e); "The protected recovery dialog is no longer available.";
+    }
+    delegate_effect! {
+        transition
+        with_owned_transition(o: &NativeRequestOwner, dst: &NativeRequestOwner, c: &CancelToken, d: &CancelToken)
+            => |e| with_many_owner_transition(o, std::slice::from_ref(dst), c, d, e); "Renderer document is no longer available.";
+        with_owned_transition_many(o: &NativeRequestOwner, dst: &[NativeRequestOwner], c: &CancelToken, d: &CancelToken)
+            => |e| with_many_owner_transition(o, dst, c, d, e); "Renderer document is no longer available.";
     }
 
     fn stage_saved_docs_media(
