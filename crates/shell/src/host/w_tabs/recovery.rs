@@ -18,32 +18,7 @@ use crate::host::HostContext;
 use crate::ipc::native_owner::{self, NativeOwnerAuthority};
 
 struct PdfRetirement(shell_ipc_d2::pdf::editor::editors::PdfRecoveryRetirement);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for PdfRetirement {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.0.retire_closed(proof, done);
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.0.retire_adopted(proof, done);
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.0.retire_superseded(proof, done);
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        self.0.rollback(done);
-    }
-}
+super::hooks::impl_editor_seed_rollback!(async_delegate PdfRetirement);
 
 type BeforeLoad = Box<dyn FnOnce(ViewId, &RecoveryOpenTarget, RecoveryOpenDone)>;
 pub(crate) type RecoveryCleanup = shell_ipc_w::tabs::host::ViewCreationCleanup;
