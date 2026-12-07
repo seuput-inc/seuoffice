@@ -66,10 +66,9 @@ fn run_authorized<T>(
     let mut action = Some(action);
     let mut outcome = None;
     let guarded = authorize(&mut || {
-        let action = action.take().ok_or_else(|| NodeError {
-            code: None,
-            message: "project publish effect repeated".into(),
-        })?;
+        let action = action
+            .take()
+            .ok_or_else(|| NodeError::plain("project publish effect repeated"))?;
         let result = action();
         let status = result.as_ref().map(|_| ()).map_err(Clone::clone);
         outcome = Some(result);
@@ -79,10 +78,7 @@ fn run_authorized<T>(
         (Ok(()), Some(result)) => result,
         (Err(_), Some(Err(actual))) => Err(actual),
         (Err(error), _) => Err(error),
-        (Ok(()), None) => Err(NodeError {
-            code: None,
-            message: "project owner guard did not run".into(),
-        }),
+        (Ok(()), None) => Err(NodeError::plain("project owner guard did not run")),
     }
 }
 #[cfg(unix)]
@@ -109,10 +105,7 @@ fn stage_authorized_data(
         if !staging_windows::handle_matches_path(project, root)?
             || !staging_windows::handle_matches_path(data, data_path)?
         {
-            return Err(NodeError {
-                code: None,
-                message: "project data folder changed".into(),
-            });
+            return Err(NodeError::plain("project data folder changed"));
         }
         staged = Some(staging_windows::create_project_data_stage(
             data, data_path, root, name,
@@ -130,10 +123,7 @@ fn stage_authorized_data(
         }
         return Err(error);
     }
-    let mut stage = staged.ok_or_else(|| NodeError {
-        code: None,
-        message: "project data staging did not run".into(),
-    })?;
+    let mut stage = staged.ok_or_else(|| NodeError::plain("project data staging did not run"))?;
     if let Err(mut error) = staging_windows::write_project_data_stage(&mut stage, bytes) {
         if let Err(cleanup) = stage.cancel() {
             error.message = format!(
@@ -169,10 +159,9 @@ fn create_private_stage_dir(
         .map_err(|error| node_error(&error, "fstat", path))?;
     // SAFETY: geteuid has no arguments or side effects.
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-        return Err(NodeError {
-            code: None,
-            message: format!("private staging permissions or owner changed: {path}"),
-        });
+        return Err(NodeError::plain(format!(
+            "private staging permissions or owner changed: {path}"
+        )));
     }
     Ok(file)
 }
@@ -185,10 +174,8 @@ fn create_stage_child(
     mode: libc::mode_t,
 ) -> Result<fs::File, NodeError> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    let name = std::ffi::CString::new(name).map_err(|_| NodeError {
-        code: None,
-        message: "staging name contains NUL".into(),
-    })?;
+    let name =
+        std::ffi::CString::new(name).map_err(|_| NodeError::plain("staging name contains NUL"))?;
     // SAFETY: the parent descriptor and C string remain live throughout both calls.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
         return Err(node_error(&std::io::Error::last_os_error(), "mkdir", path));
@@ -348,10 +335,8 @@ fn publish_staged_directory(
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     let source = c"project";
-    let target = std::ffi::CString::new(name).map_err(|_| NodeError {
-        code: None,
-        message: "project name contains NUL".into(),
-    })?;
+    let target =
+        std::ffi::CString::new(name).map_err(|_| NodeError::plain("project name contains NUL"))?;
     let held = staged
         .metadata()
         .map_err(|error| node_error(&error, "fstat", from))?;
@@ -374,10 +359,7 @@ fn publish_staged_directory(
         || current.st_ino != held.ino()
         || (current.st_mode & libc::S_IFMT) != libc::S_IFDIR
     {
-        return Err(NodeError {
-            code: None,
-            message: "staged project identity changed".into(),
-        });
+        return Err(NodeError::plain("staged project identity changed"));
     }
     #[cfg(target_os = "macos")]
     // SAFETY: both directory descriptors and C strings are live.
@@ -403,10 +385,9 @@ fn publish_staged_directory(
         )
     } as i64;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let result = return Err(NodeError {
-        code: None,
-        message: "exclusive directory publication is unavailable on this platform".into(),
-    });
+    let result = return Err(NodeError::plain(
+        "exclusive directory publication is unavailable on this platform",
+    ));
     if result == 0 {
         Ok(())
     } else {
@@ -441,27 +422,11 @@ pub enum ProjectWriteRefusal {
     HardLink,
 }
 
-impl ProjectWriteRefusal {
-    /// the text the message and `reason` carry
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BadPath => "bad-path",
-            Self::Outside => "outside",
-            Self::Link => "link",
-            Self::NotAFolder => "not-a-folder",
-            Self::RootMoved => "root-moved",
-            Self::Exists => "exists",
-            Self::MissingFolder => "missing-folder",
-            Self::HardLink => "hard-link",
-        }
-    }
-}
+impl_str_enum!(as_str ProjectWriteRefusal { BadPath => "bad-path", Outside => "outside", Link => "link", NotAFolder => "not-a-folder", RootMoved => "root-moved", Exists => "exists", MissingFolder => "missing-folder", HardLink => "hard-link" });
 
-/// `ProjectWriteRefused`: an `Error` named `ProjectWriteRefused`, with no `code`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectWriteRefused {
-    pub reason: ProjectWriteRefusal,
-    pub detail: String,
+dto! {
+    /// `ProjectWriteRefused`: an `Error` named `ProjectWriteRefused`, with no `code`
+    #[derive(Debug, Clone, PartialEq)] pub struct ProjectWriteRefused { pub reason: ProjectWriteRefusal, pub detail: String }
 }
 
 impl ProjectWriteRefused {
@@ -486,11 +451,7 @@ impl ProjectWriteRefused {
     }
 }
 
-impl std::fmt::Display for ProjectWriteRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message())
-    }
-}
+impl_display!(ProjectWriteRefused : |s, f| f.write_str(&s.message()));
 
 impl std::error::Error for ProjectWriteRefused {}
 
@@ -532,17 +493,9 @@ impl WriteGuardError {
     }
 }
 
-impl From<ProjectWriteRefused> for WriteGuardError {
-    fn from(refused: ProjectWriteRefused) -> Self {
-        Self::Refused(refused)
-    }
-}
+impl_from_err!(ProjectWriteRefused => WriteGuardError : |refused| Self::Refused(refused));
 
-impl From<NodeError> for WriteGuardError {
-    fn from(error: NodeError) -> Self {
-        Self::Fs(error)
-    }
-}
+impl_from_err!(NodeError => WriteGuardError : |error| Self::Fs(error));
 
 /// The `change` of `updateData`: the current text (`None` when absent) to the
 /// new text, `None` to leave the file alone, or what the change fails with
@@ -760,10 +713,7 @@ pub struct PreparedProjectFolder {
     staged_handle: fs::File,
 }
 
-pub struct PublishedProjectFolder {
-    pub path: String,
-    pub retained_private_dir: Option<String>,
-}
+dto! { pub struct PublishedProjectFolder { pub path: String, pub retained_private_dir: Option<String> } }
 
 #[cfg(unix)]
 impl PreparedProjectFolder {
@@ -777,17 +727,11 @@ impl PreparedProjectFolder {
         let mut published = false;
         let mut effect = || {
             if called {
-                return Err(NodeError {
-                    code: None,
-                    message: "project publish effect repeated".into(),
-                });
+                return Err(NodeError::plain("project publish effect repeated"));
             }
             called = true;
             if !stage_handle_matches(&self.parent_handle, &self.parent_path)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project destination parent changed".into(),
-                });
+                return Err(NodeError::plain("project destination parent changed"));
             }
             publish_staged_directory(
                 &self.private_handle,
@@ -801,7 +745,6 @@ impl PreparedProjectFolder {
             Ok(())
         };
         let result = authorize(&mut effect);
-        drop(effect);
         match result {
             Ok(()) if published => {
                 let removed = remove_private_stage(
@@ -1052,10 +995,9 @@ impl ProjectWriteGuard {
                     result => {
                         let error = match result {
                             Err(error) => error,
-                            _ => WriteGuardError::Fs(NodeError {
-                                code: None,
-                                message: "project data changed before update".into(),
-                            }),
+                            _ => WriteGuardError::Fs(NodeError::plain(
+                                "project data changed before update",
+                            )),
                         };
                         let answer = NodeError {
                             code: error.code(),
@@ -1138,10 +1080,7 @@ impl ProjectWriteGuard {
                 || !staging_windows::handle_matches_path(&data, &join(&[root, &data_name]))?
                 || !staging_windows::data_delete_target_matches(&data, rel_name, root, &target)?
             {
-                return Err(NodeError {
-                    code: None,
-                    message: "project data changed before removal".into(),
-                });
+                return Err(NodeError::plain("project data changed before removal"));
             }
             match &mut target {
                 staging_windows::DataDeleteTarget::File(file) => {
@@ -1176,21 +1115,14 @@ impl ProjectWriteGuard {
         }
         let data_path = join(&[root, &data_name]);
         let target = join(&[&data_path, rel_name]);
-        let data_c = std::ffi::CString::new(data_name).map_err(|_| NodeError {
-            code: None,
-            message: "data folder contains NUL".into(),
-        })?;
-        let file_c = std::ffi::CString::new(rel_name).map_err(|_| NodeError {
-            code: None,
-            message: "data filename contains NUL".into(),
-        })?;
+        let data_c = std::ffi::CString::new(data_name)
+            .map_err(|_| NodeError::plain("data folder contains NUL"))?;
+        let file_c = std::ffi::CString::new(rel_name)
+            .map_err(|_| NodeError::plain("data filename contains NUL"))?;
         let mut refusal = None;
         let result = run_authorized(authorize, || {
             if !stage_handle_matches(&root_handle, root)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project root changed".into(),
-                });
+                return Err(NodeError::plain("project root changed"));
             }
             let mut directory_info = std::mem::MaybeUninit::<libc::stat>::uninit();
             // SAFETY: root/name are live; fstatat initializes directory_info on success.
@@ -1217,10 +1149,7 @@ impl ProjectWriteGuard {
                 } else {
                     ProjectWriteRefusal::NotAFolder
                 });
-                return Err(NodeError {
-                    code: None,
-                    message: "project data folder refused".into(),
-                });
+                return Err(NodeError::plain("project data folder refused"));
             }
             // SAFETY: root_handle and the child name are live; openat creates an owned descriptor.
             let fd = unsafe {
@@ -1264,10 +1193,7 @@ impl ProjectWriteGuard {
                 } else {
                     ProjectWriteRefusal::NotAFolder
                 });
-                return Err(NodeError {
-                    code: None,
-                    message: "project data target refused".into(),
-                });
+                return Err(NodeError::plain("project data target refused"));
             }
             // SAFETY: unlinkat names a direct child of the pinned, no-follow data directory.
             if unsafe { libc::unlinkat(data.as_raw_fd(), file_c.as_ptr(), 0) } != 0 {
@@ -1302,10 +1228,7 @@ impl ProjectWriteGuard {
                 if let Some(scope) = scope
                     && !scope.matches()?
                 {
-                    return Err(NodeError {
-                        code: None,
-                        message: "chat directory binding changed".into(),
-                    });
+                    return Err(NodeError::plain("chat directory binding changed"));
                 }
                 effect()
             })
@@ -1333,19 +1256,13 @@ impl ProjectWriteGuard {
             return Err(ProjectWriteRefused::new(ProjectWriteRefusal::BadPath, data_name).into());
         }
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|error| NodeError {
-            code: None,
-            message: error.to_string(),
-        })?;
+        getrandom::fill(&mut random).map_err(|error| NodeError::plain(error.to_string()))?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let private_name = format!(".seuoffice-stage-{suffix}");
         let private_path = join(&[root, &private_name]);
         let private = run_authorized(authorize, || {
             if !stage_handle_matches(root_handle, root)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project root changed".into(),
-                });
+                return Err(NodeError::plain("project root changed"));
             }
             create_private_stage_dir(&private_path, root_handle, &private_name)
         })
@@ -1366,10 +1283,7 @@ impl ProjectWriteGuard {
         let payload_name = c"payload";
         let mut payload = run_authorized(authorize, || {
             if !stage_handle_matches(root_handle, root)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project root changed".into(),
-                });
+                return Err(NodeError::plain("project root changed"));
             }
             // SAFETY: private is an open directory and payload_name is a live C string.
             let fd = unsafe {
@@ -1406,14 +1320,10 @@ impl ProjectWriteGuard {
         {
             return Err(retained(node_error(&error, "fsync", &private_path)).into());
         }
-        let data_c = std::ffi::CString::new(data_name.as_str()).map_err(|_| NodeError {
-            code: None,
-            message: "data folder contains NUL".into(),
-        })?;
-        let file_c = std::ffi::CString::new(rel_name).map_err(|_| NodeError {
-            code: None,
-            message: "data filename contains NUL".into(),
-        })?;
+        let data_c = std::ffi::CString::new(data_name.as_str())
+            .map_err(|_| NodeError::plain("data folder contains NUL"))?;
+        let file_c = std::ffi::CString::new(rel_name)
+            .map_err(|_| NodeError::plain("data filename contains NUL"))?;
         let inferred_data_path;
         let data_path = match scope {
             Some(scope) => scope.directory_path.as_str(),
@@ -1427,10 +1337,7 @@ impl ProjectWriteGuard {
             Some({
                 let data = run_authorized(authorize, || {
                     if !stage_handle_matches(root_handle, root)? {
-                        return Err(NodeError {
-                            code: None,
-                            message: "project root changed".into(),
-                        });
+                        return Err(NodeError::plain("project root changed"));
                     }
                     // SAFETY: root_handle and data_c are live and mkdirat creates only a direct child.
                     if unsafe { libc::mkdirat(root_handle.as_raw_fd(), data_c.as_ptr(), 0o777) }
@@ -1466,10 +1373,7 @@ impl ProjectWriteGuard {
                         } else {
                             ProjectWriteRefusal::NotAFolder
                         });
-                        return Err(NodeError {
-                            code: None,
-                            message: "project data folder refused".into(),
-                        });
+                        return Err(NodeError::plain("project data folder refused"));
                     }
                     // SAFETY: root_handle and data_c are live; openat returns a new owned directory descriptor.
                     let fd = unsafe {
@@ -1519,10 +1423,7 @@ impl ProjectWriteGuard {
             let mut refusal = None;
             let result = run_authorized(authorize, || {
                 if !stage_handle_matches(root_handle, root)? {
-                    return Err(NodeError {
-                        code: None,
-                        message: "project root changed".into(),
-                    });
+                    return Err(NodeError::plain("project root changed"));
                 }
                 if scope.is_none() {
                     let mut current = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -1551,10 +1452,7 @@ impl ProjectWriteGuard {
                         || current.st_ino != held.ino()
                         || current.st_mode & libc::S_IFMT != libc::S_IFDIR
                     {
-                        return Err(NodeError {
-                            code: None,
-                            message: "project data folder changed".into(),
-                        });
+                        return Err(NodeError::plain("project data folder changed"));
                     }
                 }
                 let target = join(&[data_path, rel_name]);
@@ -1570,10 +1468,10 @@ impl ProjectWriteGuard {
                 } == 0
                 {
                     if exclusive {
-                        return Err(NodeError {
-                            code: Some("EEXIST"),
-                            message: format!("project data target already exists: {target}"),
-                        });
+                        return Err(NodeError::with_code(
+                            "EEXIST",
+                            format!("project data target already exists: {target}"),
+                        ));
                     }
                     // SAFETY: fstatat succeeded.
                     let existing = unsafe { existing.assume_init() };
@@ -1583,10 +1481,7 @@ impl ProjectWriteGuard {
                         } else {
                             ProjectWriteRefusal::NotAFolder
                         });
-                        return Err(NodeError {
-                            code: None,
-                            message: "project data target refused".into(),
-                        });
+                        return Err(NodeError::plain("project data target refused"));
                     }
                 } else {
                     let error = std::io::Error::last_os_error();
@@ -1732,10 +1627,7 @@ impl ProjectWriteGuard {
                 if let Some(scope) = scope
                     && !scope.matches()?
                 {
-                    return Err(NodeError {
-                        code: None,
-                        message: "chat directory binding changed".into(),
-                    });
+                    return Err(NodeError::plain("chat directory binding changed"));
                 }
                 effect()
             })
@@ -1773,16 +1665,10 @@ impl ProjectWriteGuard {
             Some(
                 run_authorized(authorize, || {
                     if !staging_windows::handle_matches_path(&project, root)? {
-                        return Err(NodeError {
-                            code: None,
-                            message: "project root changed".into(),
-                        });
+                        return Err(NodeError::plain("project root changed"));
                     }
                     staging_windows::open_data_directory(&project, &data_name, root, true)?
-                        .ok_or_else(|| NodeError {
-                            code: None,
-                            message: "project data folder was not created".into(),
-                        })
+                        .ok_or_else(|| NodeError::plain("project data folder was not created"))
                 })
                 .map_err(|error| match error.code {
                     Some("ELOOP") => WriteGuardError::Refused(ProjectWriteRefused::new(
@@ -1814,17 +1700,14 @@ impl ProjectWriteGuard {
                 if !staging_windows::handle_matches_path(&project, root)?
                     || !staging_windows::handle_matches_path(&data, &data_path)?
                 {
-                    return Err(NodeError {
-                        code: None,
-                        message: "project data folder changed".into(),
-                    });
+                    return Err(NodeError::plain("project data folder changed"));
                 }
                 let current = staging_windows::inspect_data_target(&data, rel_name, root)?;
                 if exclusive && current != staging_windows::DataTarget::Missing {
-                    return Err(NodeError {
-                        code: Some("EEXIST"),
-                        message: format!("project data target already exists: {target}"),
-                    });
+                    return Err(NodeError::with_code(
+                        "EEXIST",
+                        format!("project data target already exists: {target}"),
+                    ));
                 }
                 match current {
                     staging_windows::DataTarget::Missing
@@ -1837,10 +1720,7 @@ impl ProjectWriteGuard {
                     }
                 }
                 if refusal.is_some() {
-                    return Err(NodeError {
-                        code: None,
-                        message: "project data target refused".into(),
-                    });
+                    return Err(NodeError::plain("project data target refused"));
                 }
                 if exclusive {
                     staging_windows::publish_project_data_exclusive(&mut stage)?;
@@ -1919,10 +1799,7 @@ impl ProjectWriteGuard {
         let mut created = false;
         let project = match run_authorized(authorize, || {
             if !staging_windows::handle_matches_path(&parent_handle, &parent_path)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project destination parent changed".into(),
-                });
+                return Err(NodeError::plain("project destination parent changed"));
             }
             let project =
                 staging_windows::create_final_directory(&parent_handle, name, &target_path)?;
@@ -1958,10 +1835,7 @@ impl ProjectWriteGuard {
         };
         let data = run_authorized(authorize, || {
             if !staging_windows::handle_matches_path(&project, &target_path)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project folder changed".into(),
-                });
+                return Err(NodeError::plain("project folder changed"));
             }
             staging_windows::create_metadata_directory(&project, &target_path)
         })
@@ -1985,10 +1859,7 @@ impl ProjectWriteGuard {
             if !staging_windows::handle_matches_path(&project, &target_path)?
                 || !staging_windows::handle_matches_path(&data, &data_path)?
             {
-                return Err(NodeError {
-                    code: None,
-                    message: "project folder changed".into(),
-                });
+                return Err(NodeError::plain("project folder changed"));
             }
             if staging_windows::inspect_data_target(
                 &data,
@@ -1996,10 +1867,10 @@ impl ProjectWriteGuard {
                 &target_path,
             )? != staging_windows::DataTarget::Missing
             {
-                return Err(NodeError {
-                    code: Some("EEXIST"),
-                    message: "project metadata already exists".into(),
-                });
+                return Err(NodeError::with_code(
+                    "EEXIST",
+                    "project metadata already exists",
+                ));
             }
             staging_windows::publish_project_metadata(&mut stage)?;
             metadata_published = true;
@@ -2060,19 +1931,13 @@ impl ProjectWriteGuard {
             return Err(ProjectWriteRefused::new(ProjectWriteRefusal::Exists, target_path).into());
         }
         let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|error| NodeError {
-            code: None,
-            message: error.to_string(),
-        })?;
+        getrandom::fill(&mut bytes).map_err(|error| NodeError::plain(error.to_string()))?;
         let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let private_name = format!(".seuoffice-stage-{suffix}");
         let private_path = join(&[&parent_path, &private_name]);
         let private_handle = run_authorized(authorize, || {
             if !stage_handle_matches(&parent_handle, &parent_path)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "project destination parent changed".into(),
-                });
+                return Err(NodeError::plain("project destination parent changed"));
             }
             create_private_stage_dir(&private_path, &parent_handle, &private_name)
         })
@@ -2087,10 +1952,7 @@ impl ProjectWriteGuard {
         let mut stage_authorize = |effect: &mut dyn FnMut() -> Result<(), NodeError>| {
             authorize(&mut || {
                 if !stage_handle_matches(&parent_handle, &parent_path)? {
-                    return Err(NodeError {
-                        code: None,
-                        message: "project destination parent changed".into(),
-                    });
+                    return Err(NodeError::plain("project destination parent changed"));
                 }
                 effect()
             })
@@ -2451,12 +2313,7 @@ mod guarded_publish_tests {
             .stage_project_folder(parent.to_str().unwrap(), "created", b"project")
             .unwrap();
         let private = stage.private_path.clone();
-        let result = stage.publish(|_| {
-            Err(NodeError {
-                code: None,
-                message: "owner revoked".into(),
-            })
-        });
+        let result = stage.publish(|_| Err(NodeError::plain("owner revoked")));
         assert!(result.is_err());
         assert!(!parent.join("created").exists());
         assert_eq!(

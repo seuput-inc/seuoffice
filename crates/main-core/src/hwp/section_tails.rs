@@ -45,11 +45,7 @@ pub struct TailList {
     pub memo: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Caption {
-    pub bytes: Vec<u8>,
-    pub level: u32,
-}
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct Caption { pub bytes: Vec<u8>, pub level: u32 } }
 
 /// What is kept of an opened file to put its section tails back on save.
 #[derive(Debug, Clone)]
@@ -66,24 +62,7 @@ pub struct SectionTails {
     pub captions: JsMap<Caption>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreSkip {
-    Unreadable,
-    Sections,
-    Ids,
-    BinData,
-}
-
-impl RestoreSkip {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RestoreSkip::Unreadable => "unreadable",
-            RestoreSkip::Sections => "sections",
-            RestoreSkip::Ids => "ids",
-            RestoreSkip::BinData => "bin-data",
-        }
-    }
-}
+str_enum!(pub enum RestoreSkip (as_str) { Unreadable => "unreadable", Sections => "sections", Ids => "ids", BinData => "bin-data" });
 
 pub struct RestoreResult<'a> {
     /// the bytes to write: the saved bytes themselves when nothing was put back
@@ -320,10 +299,7 @@ fn shift_levels(bytes: &[u8], by: i64) -> Res<Option<Vec<u8>>> {
     Ok(Some(out))
 }
 
-struct Captioned<'a> {
-    data: Cow<'a, [u8]>,
-    added: usize,
-}
+dto! { struct Captioned<'a> { data: Cow<'a, [u8]>, added: usize } }
 
 /// The section with the kept captions put back under the equations that lost
 /// theirs, and how many were put back; `None` when one cannot be.
@@ -486,10 +462,7 @@ pub fn section_tails_of(file: &[u8]) -> Option<SectionTails> {
 /// Every record the lists can refer to is where it was: the saved lists start with the kept ones.
 fn ids_kept(kept: &JsMap<Vec<String>>, saved: &JsMap<Vec<String>>) -> bool {
     for (kind, digests) in kept.iter() {
-        let now: &[String] = match saved.get(kind) {
-            Some(list) => list,
-            None => &[],
-        };
+        let now: &[String] = saved.get(kind).map_or(&[], Vec::as_slice);
         if now.len() < digests.len() {
             return false;
         }

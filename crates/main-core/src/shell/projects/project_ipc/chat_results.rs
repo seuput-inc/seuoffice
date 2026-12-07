@@ -1,14 +1,10 @@
 use super::*;
 
-pub struct ChatDocumentOpen {
-    pub path: Option<String>,
+dto! {
+    pub struct ChatDocumentOpen { pub path: Option<String> }
 }
 
-pub struct ChatAppendOwner {
-    pub sender: i64,
-    pub window: ProjectWindow,
-    pub chat_ref: ProjectChatRef,
-}
+dto! { pub struct ChatAppendOwner { pub sender: i64, pub window: ProjectWindow, pub chat_ref: ProjectChatRef } }
 
 impl ChatAppendRequest {
     pub fn into_io_parts(self) -> (super::super::chat_store::ChatOperation, ChatAppendOwner) {

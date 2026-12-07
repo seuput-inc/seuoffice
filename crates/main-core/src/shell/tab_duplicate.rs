@@ -7,11 +7,9 @@ use jscompat::node_path::host::{basename, dirname, extname, join};
 use crate::node_fs::NodeError;
 use crate::packages::electron_utils::atomic_write::atomic_copy_file;
 
-/// `DuplicateFileDeps`
-pub struct DuplicateFileDeps<'a> {
-    pub copy_suffix: &'a str,
-    pub record_recent_file: &'a mut dyn FnMut(&str),
-    pub on_error: &'a mut dyn FnMut(&NodeError),
+dto! {
+    /// `DuplicateFileDeps`
+    pub struct DuplicateFileDeps<'a> { pub copy_suffix: &'a str, pub record_recent_file: &'a mut dyn FnMut(&str), pub on_error: &'a mut dyn FnMut(&NodeError) }
 }
 
 /// `duplicateDocumentFile`: copies `path` to the first free

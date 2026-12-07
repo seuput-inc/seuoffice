@@ -15,10 +15,9 @@ const RETRY_DELAYS_MS: [f64; 2] = [500.0, 1500.0];
 /// Cap for a single downloaded picture; the model can point any insert path at an arbitrary URL.
 pub const MAX_REMOTE_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
-/// `ResponseTooLargeError`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResponseTooLargeError {
-    pub max_bytes: f64,
+dto! {
+    /// `ResponseTooLargeError`
+    #[derive(Debug, Clone, PartialEq)] pub struct ResponseTooLargeError { pub max_bytes: f64 }
 }
 
 impl ResponseTooLargeError {
@@ -99,12 +98,10 @@ pub fn remote_image_headers() -> Vec<(String, String)> {
     ]
 }
 
-/// A `Response` over bytes in memory, as `new Response(bytes, { status: 200,
-/// headers })` is.
-pub struct MemoryResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    bytes: Option<Vec<u8>>,
+dto! {
+    /// A `Response` over bytes in memory, as `new Response(bytes, { status: 200,
+    /// headers })` is.
+    pub struct MemoryResponse { status: u16, headers: Vec<(String, String)>, bytes: Option<Vec<u8>> }
 }
 
 impl MemoryResponse {

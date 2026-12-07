@@ -9,25 +9,11 @@ use serde_json::{Map, Number, Value};
 use super::extract::{Extracted, FileParser, extract_text};
 use super::scan::{ScanLimits, ScannedFile, scan_files};
 
-/// `WorkerRequest`
-#[derive(Debug, Clone, PartialEq)]
-pub enum WorkerRequest {
-    Extract { id: f64, path: String },
-    Scan { id: f64, root: String },
-}
-
-/// `WorkerResponse`
-#[derive(Debug, Clone, PartialEq)]
-pub enum WorkerResponse {
-    Extract {
-        id: f64,
-        result: Extracted,
-    },
-    Scan {
-        id: f64,
-        files: Vec<ScannedFile>,
-        truncated: bool,
-    },
+dto! {
+    /// `WorkerRequest`
+    #[derive(Debug, Clone, PartialEq)] pub enum WorkerRequest { Extract { id: f64, path: String }, Scan { id: f64, root: String }, }
+    /// `WorkerResponse`
+    #[derive(Debug, Clone, PartialEq)] pub enum WorkerResponse { Extract { id: f64, result: Extracted, }, Scan { id: f64, files: Vec<ScannedFile>, truncated: bool, }, }
 }
 
 fn number(id: f64) -> Value {
@@ -40,22 +26,14 @@ impl WorkerResponse {
         let mut out = Map::new();
         match self {
             WorkerResponse::Extract { id, result } => {
-                out.insert("id".into(), number(*id));
-                out.insert("type".into(), Value::from("extract"));
-                out.insert("result".into(), result.to_value());
+                sset!(out, "id" => number(*id), "type" => "extract", "result" => result.to_value());
             }
             WorkerResponse::Scan {
                 id,
                 files,
                 truncated,
             } => {
-                out.insert("id".into(), number(*id));
-                out.insert("type".into(), Value::from("scan"));
-                out.insert(
-                    "files".into(),
-                    serde_json::to_value(files).expect("scanned files serialize"),
-                );
-                out.insert("truncated".into(), Value::Bool(*truncated));
+                sset!(out, "id" => number(*id), "type" => "scan", "files" => serde_json::to_value(files).expect("scanned files serialize"), "truncated" => *truncated);
             }
         }
         Value::Object(out)

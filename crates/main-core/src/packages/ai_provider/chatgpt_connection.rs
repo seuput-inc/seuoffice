@@ -29,7 +29,7 @@ use super::chatgpt_oauth::{
     wait_for_chatgpt_callback,
 };
 use super::fetch::AiFetch;
-use super::jsval::{Obj, object, text};
+use super::jsval::{Obj, text};
 use super::run_error::ai_run_error;
 use super::task::{Id, JsError, Rt, Signal, Wait};
 
@@ -50,25 +50,17 @@ pub struct ChatGptConnectionDeps {
     pub verifier: Rc<dyn JwtSignatureVerifier>,
 }
 
-/// `ChatGptSignInOptions`. `openBrowser` is [`super::chatgpt_oauth::OPEN_BROWSER_CALL`].
-#[derive(Clone)]
-pub struct ChatGptSignInOptions {
-    pub pages: ChatGptPages,
-    pub signal: Option<Signal>,
-    pub timeout_ms: Option<f64>,
-}
-
-/// `ChatGptSignInResult`
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChatGptSignInResult {
-    Ok,
-    Failed(ChatGptSignInFailed),
+dto! {
+    /// `ChatGptSignInOptions`. `openBrowser` is [`super::chatgpt_oauth::OPEN_BROWSER_CALL`].
+    #[derive(Clone)] pub struct ChatGptSignInOptions { pub pages: ChatGptPages, pub signal: Option<Signal>, pub timeout_ms: Option<f64> }
+    /// `ChatGptSignInResult`
+    #[derive(Debug, Clone, PartialEq)] pub enum ChatGptSignInResult { Ok, Failed(ChatGptSignInFailed), }
 }
 
 impl ChatGptSignInResult {
     pub fn to_json(&self) -> JsonValue {
         match self {
-            ChatGptSignInResult::Ok => object(vec![("ok", JsonValue::Bool(true))]),
+            ChatGptSignInResult::Ok => jobj! { "ok" => true },
             ChatGptSignInResult::Failed(failed) => failed.to_json(),
         }
     }
@@ -146,10 +138,7 @@ struct Local {
     queue: Option<Wait<()>>,
 }
 
-struct Shared {
-    deps: ChatGptConnectionDeps,
-    local: RefCell<Local>,
-}
+dto! { struct Shared { deps: ChatGptConnectionDeps, local: RefCell<Local> } }
 
 /// `ChatGptConnection`, as `createChatGptConnection(deps)` makes it. Cloning
 /// shares the one connection.
@@ -600,10 +589,9 @@ impl ChatGptConnection {
     }
 }
 
-/// The module variable `current` of connection.ts, which the caller owns.
-#[derive(Default)]
-pub struct ChatGptConnectionModuleState {
-    current: Option<ChatGptConnection>,
+dto! {
+    /// The module variable `current` of connection.ts, which the caller owns.
+    #[derive(Default)] pub struct ChatGptConnectionModuleState { current: Option<ChatGptConnection> }
 }
 
 impl ChatGptConnectionModuleState {

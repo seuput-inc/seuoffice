@@ -63,15 +63,13 @@ pub fn merge_index_roots(
     out
 }
 
-/// `createProjectNameOnly(options)`: the indexer's `nameOnly` source: of a
-/// scan's batch, the files inside a project folder that are not on this PC.
-/// One detector run per batch, and none when no path is inside a project. A
-/// detector that fails leaves every project path name-only (nothing gets
-/// downloaded by mistake).
-pub struct ProjectNameOnly<R> {
-    project_roots: Box<dyn FnMut() -> Vec<String>>,
-    resolve: R,
-    platform: String,
+dto! {
+    /// `createProjectNameOnly(options)`: the indexer's `nameOnly` source: of a
+    /// scan's batch, the files inside a project folder that are not on this PC.
+    /// One detector run per batch, and none when no path is inside a project. A
+    /// detector that fails leaves every project path name-only (nothing gets
+    /// downloaded by mistake).
+    pub struct ProjectNameOnly<R> { project_roots: Box<dyn FnMut() -> Vec<String>>, resolve: R, platform: String }
 }
 
 impl<R: CloudOnlyResolver> ProjectNameOnly<R> {
@@ -133,12 +131,11 @@ pub trait ProjectIndexGuide {
     fn ai_visibility(&mut self, id: &str) -> Result<Option<ProjectAiVisibility>, Thrown>;
 }
 
-/// `createRerankIgnoreFilter(options)`: the reranker's `sendable` filter: drops
-/// each path that some project's `ignore` matches (read fresh per call). Paths
-/// outside every project pass.
-pub struct RerankIgnoreFilter<G> {
-    guide: G,
-    platform: String,
+dto! {
+    /// `createRerankIgnoreFilter(options)`: the reranker's `sendable` filter: drops
+    /// each path that some project's `ignore` matches (read fresh per call). Paths
+    /// outside every project pass.
+    pub struct RerankIgnoreFilter<G> { guide: G, platform: String }
 }
 
 impl<G: ProjectIndexGuide> RerankIgnoreFilter<G> {

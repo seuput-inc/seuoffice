@@ -20,20 +20,13 @@ pub trait CacheClock {
     fn now(&mut self) -> f64;
 }
 
-struct Known {
-    at: f64,
-    cloud_only: bool,
-}
-
-/// `createCachedCloudResolver(resolve, options)`: `resolve` with each path's
-/// verdict remembered for `ttl_ms`. One call asks the detector once, for the
-/// paths without a fresh verdict only. A failed run is not remembered (the
-/// caller treats it as "not on this PC", the safe side).
-pub struct CachedCloudResolver<R, C> {
-    resolve: R,
-    ttl: f64,
-    clock: C,
-    known: JsMap<Known>,
+dto! {
+    struct Known { at: f64, cloud_only: bool }
+    /// `createCachedCloudResolver(resolve, options)`: `resolve` with each path's
+    /// verdict remembered for `ttl_ms`. One call asks the detector once, for the
+    /// paths without a fresh verdict only. A failed run is not remembered (the
+    /// caller treats it as "not on this PC", the safe side).
+    pub struct CachedCloudResolver<R, C> { resolve: R, ttl: f64, clock: C, known: JsMap<Known> }
 }
 
 impl<R: CloudOnlyResolver, C: CacheClock> CachedCloudResolver<R, C> {

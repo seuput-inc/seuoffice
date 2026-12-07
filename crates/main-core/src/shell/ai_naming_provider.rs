@@ -4,7 +4,7 @@
 //! subscription provider before the first-connection notice was acknowledged
 //! in its current wording.
 
-use crate::packages::ai_provider::jsval::{coalesce, object, prop, text};
+use crate::packages::ai_provider::jsval::{coalesce, prop, text};
 use crate::packages::ai_provider::legacy_settings::normalize_ai_settings;
 use crate::packages::ai_provider::provider_selection::{
     AiProviderChoice, is_subscription_provider, select_ai_provider,
@@ -37,31 +37,16 @@ impl NamingTarget {
     /// The object the TypeScript builds, its keys in the order it writes them.
     pub fn to_json(&self) -> JsonValue {
         match self {
-            NamingTarget::Ok { provider, config } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("provider", text(provider.as_str())),
-                ("config", config.clone()),
-            ]),
+            NamingTarget::Ok { provider, config } => {
+                jobj! { "ok" => true, "provider" => text(provider.as_str()), "config" => config.clone() }
+            }
             NamingTarget::NotConnected {
                 error_kind,
                 provider,
             } => {
-                let mut entries = vec![
-                    ("ok", JsonValue::Bool(false)),
-                    ("reason", text("not-connected")),
-                ];
-                if let Some(k) = error_kind {
-                    entries.push(("errorKind", text(*k)));
-                }
-                if let Some(p) = provider {
-                    entries.push(("provider", text(p.as_str())));
-                }
-                object(entries)
+                jobj! { "ok" => false, "reason" => "not-connected", ?"errorKind" => error_kind, ?"provider" => provider }
             }
-            NamingTarget::Notice => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("reason", text("notice")),
-            ]),
+            NamingTarget::Notice => jobj! { "ok" => false, "reason" => "notice" },
         }
     }
 }
@@ -109,6 +94,6 @@ pub fn resolve_naming_provider(
     let config = prop(&settings, "providers")
         .and_then(|p| prop(p, &provider))
         .cloned()
-        .unwrap_or_else(|| object(vec![("apiKey", text("")), ("model", text(""))]));
+        .unwrap_or_else(|| jobj! { "apiKey" => "", "model" => "" });
     NamingTarget::Ok { provider, config }
 }

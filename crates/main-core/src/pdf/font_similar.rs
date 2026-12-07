@@ -29,11 +29,7 @@ pub struct SourceFace {
     pub embedded: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Os2Traits {
-    pub weight: Option<f64>,
-    pub style: Option<FontStyleClass>,
-}
+dto! { #[derive(Debug, Clone, Copy, PartialEq, Default)] pub struct Os2Traits { pub weight: Option<f64>, pub style: Option<FontStyleClass> } }
 
 /// usWeightClass and the PANOSE classification of an sfnt's OS/2 table.
 pub fn os2_traits(font: Option<&[u8]>) -> Os2Traits {
@@ -99,13 +95,9 @@ fn flag_style(flags: i32, script: FontScript) -> Option<FontStyleClass> {
     })
 }
 
-/// `FontClass & { style: FontStyleClass }`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceTraits {
-    pub script: Option<FontScript>,
-    pub style: FontStyleClass,
-    pub bold: bool,
-    pub italic: bool,
+dto! {
+    /// `FontClass & { style: FontStyleClass }`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct SourceTraits { pub script: Option<FontScript>, pub style: FontStyleClass, pub bold: bool, pub italic: bool }
 }
 
 /// What the document face looks like: the name first (explicit), then the
@@ -127,12 +119,9 @@ pub fn source_traits(face: &SourceFace, script: Option<FontScript>) -> SourceTra
     }
 }
 
-/// `{ bytes, bold, sourceBold }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SimilarFont {
-    pub bytes: Vec<u8>,
-    pub bold: bool,
-    pub source_bold: bool,
+dto! {
+    /// `{ bytes, bold, sourceBold }`
+    #[derive(Debug, Clone, PartialEq)] pub struct SimilarFont { pub bytes: Vec<u8>, pub bold: bool, pub source_bold: bool }
 }
 
 /// Installed face that looks most like the document face and draws every char

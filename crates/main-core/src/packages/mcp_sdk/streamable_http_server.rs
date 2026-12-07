@@ -18,7 +18,7 @@
 //! response mode, the stateless mode, `onsessionclosed`, and the outer
 //! `catch` of `handlePostRequest` (nothing it guards can throw here).
 
-use jscompat::{JsMap, JsObject, JsonValue, json_parse, json_stringify, to_number, trim};
+use jscompat::{JsMap, JsonValue, json_parse, json_stringify, to_number, trim};
 
 use super::server::{
     Command, Io, MessageExtra, Outgoing, ResponseId, SessionServer, TimerId, in_send_order,
@@ -54,14 +54,6 @@ impl HttpRequest {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
-}
-
-fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
-    let mut out = JsObject::new();
-    for (key, value) in entries {
-        out.set(key, value);
-    }
-    JsonValue::Object(out)
 }
 
 fn is_token_char(c: char) -> bool {
@@ -218,10 +210,7 @@ pub struct StreamableOptions {
     pub on_session_initialized: Option<SessionInitialized>,
 }
 
-struct Stream {
-    res: ResponseId,
-    keep_alive: Option<TimerId>,
-}
+dto! { struct Stream { res: ResponseId, keep_alive: Option<TimerId> } }
 
 /// `JsMap` keys of the request ids: a string and a number stay apart
 fn id_key(id: &JsonValue) -> String {
@@ -293,17 +282,7 @@ impl StreamableHttpServerTransport {
 
     /// `createJsonErrorResponse(status, code, message)`
     fn json_error(&self, res: ResponseId, status: u16, code: f64, message: &str) {
-        let body = object(vec![
-            ("jsonrpc", JsonValue::String("2.0".into())),
-            (
-                "error",
-                object(vec![
-                    ("code", JsonValue::Number(code)),
-                    ("message", JsonValue::String(message.to_owned())),
-                ]),
-            ),
-            ("id", JsonValue::Null),
-        ]);
+        let body = jobj! { "jsonrpc" => "2.0", "error" => jobj! { "code" => code, "message" => JsonValue::String(message.to_owned()) }, "id" => JsonValue::Null };
         self.io.push(Command::Respond {
             res,
             status,
@@ -469,17 +448,7 @@ impl StreamableHttpServerTransport {
 
     /// `handleUnsupportedRequest()`
     fn handle_unsupported_request(&self, res: ResponseId) {
-        let body = object(vec![
-            ("jsonrpc", JsonValue::String("2.0".into())),
-            (
-                "error",
-                object(vec![
-                    ("code", JsonValue::Number(-32000.0)),
-                    ("message", JsonValue::String("Method not allowed.".into())),
-                ]),
-            ),
-            ("id", JsonValue::Null),
-        ]);
+        let body = jobj! { "jsonrpc" => "2.0", "error" => jobj! { "code" => -32000.0, "message" => "Method not allowed." }, "id" => JsonValue::Null };
         self.io.push(Command::Respond {
             res,
             status: 405,

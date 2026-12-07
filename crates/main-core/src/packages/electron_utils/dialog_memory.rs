@@ -7,15 +7,15 @@
 //! `canceled`, `filePaths` and `filePath` are read. The `await`s are plain
 //! calls.
 
+use crate::common::JsonExt;
 use jscompat::node_path::host::{basename, dirname, join};
 use jscompat::{JsObject, JsonValue};
 
 use super::default_save_dir::Thrown;
 
-/// `lastUsedDirectoryByDialog.get(dialog)`
-#[derive(Debug, Default, Clone)]
-pub struct DialogMemory {
-    last_used: Option<String>,
+dto! {
+    /// `lastUsedDirectoryByDialog.get(dialog)`
+    #[derive(Debug, Default, Clone)] pub struct DialogMemory { last_used: Option<String> }
 }
 
 impl DialogMemory {
@@ -41,11 +41,10 @@ pub trait Dialog {
     ) -> JsonValue;
 }
 
-/// `fallbackDir`: a folder, or a function that answers one (and may throw or
-/// answer nothing).
-pub enum FallbackDir<'a> {
-    Dir(&'a str),
-    Resolve(&'a dyn Fn() -> Result<Option<String>, Thrown>),
+dto! {
+    /// `fallbackDir`: a folder, or a function that answers one (and may throw or
+    /// answer nothing).
+    pub enum FallbackDir<'a> { Dir(&'a str), Resolve(&'a dyn Fn() -> Result<Option<String>, Thrown>), }
 }
 
 /// `withRememberedDirectory(dialog, options, fallbackDir)`
@@ -54,10 +53,7 @@ pub fn prepare_dialog_options(
     options: &JsObject<JsonValue>,
     fallback_dir: Option<&FallbackDir<'_>>,
 ) -> JsObject<JsonValue> {
-    let default_path = match options.get("defaultPath") {
-        Some(JsonValue::String(path)) => Some(path.as_str()),
-        _ => None,
-    };
+    let default_path = options.str_field("defaultPath");
     // No pick confirmed yet this session: anchor in the caller's fallback (the
     // configurable default save folder) instead of Electron's Downloads pin.
     if let Some(path) = default_path

@@ -5,51 +5,13 @@
 use super::font_locate::nfkc;
 use jscompat::{JsRegex, is_js_space, js_regex};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontScript {
-    Ko,
-    Ja,
-    Zh,
-    Latin,
-}
+str_enum!(pub enum FontScript (as_str) { Ko => "ko", Ja => "ja", Zh => "zh", Latin => "latin" });
 
-impl FontScript {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FontScript::Ko => "ko",
-            FontScript::Ja => "ja",
-            FontScript::Zh => "zh",
-            FontScript::Latin => "latin",
-        }
-    }
-}
+str_enum!(pub enum FontStyleClass (as_str) { Serif => "serif", Sans => "sans", Mono => "mono", Brush => "brush" });
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontStyleClass {
-    Serif,
-    Sans,
-    Mono,
-    Brush,
-}
-
-impl FontStyleClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FontStyleClass::Serif => "serif",
-            FontStyleClass::Sans => "sans",
-            FontStyleClass::Mono => "mono",
-            FontStyleClass::Brush => "brush",
-        }
-    }
-}
-
-/// `FontClass`: unknown parts stay `None`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FontClass {
-    pub script: Option<FontScript>,
-    pub style: Option<FontStyleClass>,
-    pub bold: bool,
-    pub italic: bool,
+dto! {
+    /// `FontClass`: unknown parts stay `None`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct FontClass { pub script: Option<FontScript>, pub style: Option<FontStyleClass>, pub bold: bool, pub italic: bool }
 }
 
 /// Font names arrive as raw bytes: a PDF name is a byte string, and Korean

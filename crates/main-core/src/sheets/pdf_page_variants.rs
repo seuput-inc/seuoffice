@@ -2,29 +2,13 @@
 
 use jscompat::number_to_string;
 
+str_enum!(
 /// `PageVariant`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageVariant {
-    Odd,
-    Even,
-    First,
-}
+    pub enum PageVariant (as_str) { Odd => "odd", Even => "even", First => "first" });
 
-impl PageVariant {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PageVariant::Odd => "odd",
-            PageVariant::Even => "even",
-            PageVariant::First => "first",
-        }
-    }
-}
-
-/// `VariantFlags`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VariantFlags {
-    pub has_first: bool,
-    pub has_even: bool,
+dto! {
+    /// `VariantFlags`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct VariantFlags { pub has_first: bool, pub has_even: bool }
 }
 
 /// Which pass prints the given 1-based page.

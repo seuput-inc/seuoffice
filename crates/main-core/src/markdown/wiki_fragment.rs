@@ -9,9 +9,8 @@ use jscompat::JsMap;
 /// paths whose fragment is still waiting; a click whose note is never opened must not pile up
 pub const MAX_PENDING: usize = 32;
 
-#[derive(Default)]
-pub struct WikiFragments {
-    pending: JsMap<String>,
+dto! {
+    #[derive(Default)] pub struct WikiFragments { pending: JsMap<String> }
 }
 
 impl WikiFragments {

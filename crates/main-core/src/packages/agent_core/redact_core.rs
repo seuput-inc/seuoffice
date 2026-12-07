@@ -89,24 +89,9 @@ pub fn collect_placeholders(text: &str) -> Vec<String> {
         .collect()
 }
 
+str_enum!(
 /// `PlaceholderIssue['reason']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaceholderReason {
-    Missing,
-    Unknown,
-    Split,
-}
-
-impl PlaceholderReason {
-    /// the word the TypeScript writes
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PlaceholderReason::Missing => "missing",
-            PlaceholderReason::Unknown => "unknown",
-            PlaceholderReason::Split => "split",
-        }
-    }
-}
+    pub enum PlaceholderReason (as_str) { Missing => "missing", Unknown => "unknown", Split => "split" });
 
 /// `PlaceholderIssue`, its fields in the order the TypeScript builds them.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,11 +2,10 @@
 
 use crate::packages::xlsx_gateway::CSV_IMPORT_DEFAULT_LIMIT_MB;
 
-/// The module state of csv-import-limit.ts (`let limitBytes`): the ceiling a
-/// delimited import (a .csv/.tsv opened as a workbook) may reach.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DelimitedImportLimit {
-    limit_bytes: f64,
+dto! {
+    /// The module state of csv-import-limit.ts (`let limitBytes`): the ceiling a
+    /// delimited import (a .csv/.tsv opened as a workbook) may reach.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct DelimitedImportLimit { limit_bytes: f64 }
 }
 
 impl Default for DelimitedImportLimit {

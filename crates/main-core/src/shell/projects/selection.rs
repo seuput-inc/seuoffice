@@ -12,21 +12,10 @@ use super::paths::{RefusalContext, is_inside_folder, location_refusal, path_api,
 use crate::packages::project_store::{ProjectId, ProjectSelection, UnregisteredProjectHint};
 use crate::shell::app_settings::{OutsideDocumentChoice, ProjectListEntry, StoredProjectsSettings};
 
-/// `ResolvedSelectionTarget`: whose AI panel asks, with a saved document's
-/// path already canonical
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ResolvedSelectionTarget {
-    #[serde(rename_all = "camelCase")]
-    Document {
-        doc_key: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Untitled {
-        #[serde(default)]
-        project_id: Option<ProjectId>,
-    },
-    Home,
+plain_enum! {
+    /// `ResolvedSelectionTarget`: whose AI panel asks, with a saved document's
+    /// path already canonical
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "lowercase")] pub enum ResolvedSelectionTarget { #[serde(rename_all = "camelCase")] Document { doc_key: String, }, #[serde(rename_all = "camelCase")] Untitled { #[serde(default)] project_id: Option<ProjectId>, }, Home, }
 }
 
 /// `delete record[key]` on an object kept as a [`JsObject`] (it has no

@@ -32,34 +32,13 @@ pub const MAX_OPEN_BYTES: f64 = 300.0 * 1024.0 * 1024.0;
 /// `MAX_READ_BYTES`: the most the AI may read in one go.
 pub const MAX_READ_BYTES: f64 = 30.0 * 1024.0 * 1024.0;
 
+str_enum!(
 /// `DriveErrorKind`. `NotConnected`: no Drive connection, or Google ended it;
 /// `NotFound`: the file is gone or this account cannot see it; `Forbidden`:
 /// the account may see the file but not do this; `TooLarge`: past the app's
 /// limit, or past Google's export limit for its own documents; `RateLimit`:
 /// Google asked to slow down; `Network`: anything else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DriveErrorKind {
-    NotConnected,
-    NotFound,
-    Forbidden,
-    TooLarge,
-    RateLimit,
-    Network,
-}
-
-impl DriveErrorKind {
-    /// the kind as the TypeScript spells it
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DriveErrorKind::NotConnected => "not-connected",
-            DriveErrorKind::NotFound => "not-found",
-            DriveErrorKind::Forbidden => "forbidden",
-            DriveErrorKind::TooLarge => "too-large",
-            DriveErrorKind::RateLimit => "rate-limit",
-            DriveErrorKind::Network => "network",
-        }
-    }
-}
+    pub enum DriveErrorKind (as_str) { NotConnected => "not-connected", NotFound => "not-found", Forbidden => "forbidden", TooLarge => "too-large", RateLimit => "rate-limit", Network => "network" });
 
 /// What a `DriveResult` answers where it is not `{ ok: true }`.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,26 +59,16 @@ impl DriveFailure {
     }
 }
 
-impl From<DriveErrorKind> for DriveFailure {
-    fn from(kind: DriveErrorKind) -> Self {
-        DriveFailure::Kind(kind)
-    }
-}
+impl_from_err!(DriveErrorKind => DriveFailure : |kind| DriveFailure::Kind(kind));
 
-impl From<JsError> for DriveFailure {
-    fn from(error: JsError) -> Self {
-        DriveFailure::Thrown(error)
-    }
-}
+impl_from_err!(JsError => DriveFailure : |error| DriveFailure::Thrown(error));
 
 /// `DriveResult<T>`: the `{ ok: true } & T` side is `Ok(T)`.
 pub type DriveResult<T> = Result<T, DriveFailure>;
 
-/// `DriveFile['shortcutTarget']`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShortcutTarget {
-    pub id: String,
-    pub mime_type: String,
+dto! {
+    /// `DriveFile['shortcutTarget']`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct ShortcutTarget { pub id: String, pub mime_type: String }
 }
 
 /// `DriveFile`
@@ -121,26 +90,21 @@ pub struct DriveFile {
     pub shortcut_target: Option<ShortcutTarget>,
 }
 
-/// `DriveAccount`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DriveAccount {
-    pub display_name: String,
-    pub email_address: String,
+dto! {
+    /// `DriveAccount`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct DriveAccount { pub display_name: String, pub email_address: String }
 }
 
 /// `AccessTokenSource`: gives a valid access token, refreshing when needed;
 /// `None` when not connected.
 pub type AccessTokenSource = Rc<dyn Fn(Rt, Option<Signal>) -> LocalBoxFuture<Option<String>>>;
 
-/// `DriveApiOptions`. `fetch` serves every call but a file's bytes and must
-/// not follow a redirect: each call carries the token. `download` serves a
-/// file's bytes (`alt=media`, an export) and may follow one, provided it
-/// leaves the token behind when it leaves the origin; `fetch` when absent.
-#[derive(Clone)]
-pub struct DriveApiOptions {
-    pub token: AccessTokenSource,
-    pub fetch: Fetcher,
-    pub download: Option<Fetcher>,
+dto! {
+    /// `DriveApiOptions`. `fetch` serves every call but a file's bytes and must
+    /// not follow a redirect: each call carries the token. `download` serves a
+    /// file's bytes (`alt=media`, an export) and may follow one, provided it
+    /// leaves the token behind when it leaves the origin; `fetch` when absent.
+    #[derive(Clone)] pub struct DriveApiOptions { pub token: AccessTokenSource, pub fetch: Fetcher, pub download: Option<Fetcher> }
 }
 
 const FILE_FIELDS: &str =
@@ -286,15 +250,13 @@ pub fn query_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// `DriveListing`: what a list shows: the files the app may open, most
-/// recently viewed first, or a search among them. With the `drive.file`
-/// scope Google answers only with files the person picked in its picker or
-/// the app made (decision 0085), so neither list reaches the rest of the
-/// Drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DriveListing {
-    Recent,
-    Search { text: String },
+dto! {
+    /// `DriveListing`: what a list shows: the files the app may open, most
+    /// recently viewed first, or a search among them. With the `drive.file`
+    /// scope Google answers only with files the person picked in its picker or
+    /// the app made (decision 0085), so neither list reaches the rest of the
+    /// Drive.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum DriveListing { Recent, Search { text: String }, }
 }
 
 /// `listingQuery(listing)`: `(q, orderBy)`.
@@ -325,39 +287,17 @@ fn query(pairs: &[(&str, &str)]) -> String {
         .finish()
 }
 
-/// What `list` answers besides its files.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DriveList {
-    pub files: Vec<DriveFile>,
-    pub next_page_token: Option<String>,
-}
-
-/// The `options` of `list`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ListOptions {
-    pub page_token: Option<String>,
-    pub page_size: Option<f64>,
-}
-
-/// Where `upload` puts the bytes: `existingId` replaces that file's content
-/// (keeping its id, sharing and history); without it a new file is made in
-/// `parentId`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UploadTarget {
-    Existing {
-        id: String,
-    },
-    New {
-        name: String,
-        parent_id: Option<String>,
-    },
-}
-
-/// The `init` of a call: what `RequestInit` carries but the signal.
-struct CallInit {
-    method: Option<&'static str>,
-    headers: Vec<(String, String)>,
-    body: Option<RequestBody>,
+dto! {
+    /// What `list` answers besides its files.
+    #[derive(Debug, Clone, PartialEq)] pub struct DriveList { pub files: Vec<DriveFile>, pub next_page_token: Option<String> }
+    /// The `options` of `list`.
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct ListOptions { pub page_token: Option<String>, pub page_size: Option<f64> }
+    /// Where `upload` puts the bytes: `existingId` replaces that file's content
+    /// (keeping its id, sharing and history); without it a new file is made in
+    /// `parentId`.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum UploadTarget { Existing { id: String, }, New { name: String, parent_id: Option<String>, }, }
+    /// The `init` of a call: what `RequestInit` carries but the signal.
+    struct CallInit { method: Option<&'static str>, headers: Vec<(String, String)>, body: Option<RequestBody> }
 }
 
 impl CallInit {
@@ -444,10 +384,9 @@ async fn read_capped(response: &Response, max_bytes: f64) -> DriveResult<Vec<u8>
     Ok(bytes)
 }
 
-/// `DriveApi`
-#[derive(Clone)]
-pub struct DriveApi {
-    options: DriveApiOptions,
+dto! {
+    /// `DriveApi`
+    #[derive(Clone)] pub struct DriveApi { options: DriveApiOptions }
 }
 
 impl DriveApi {

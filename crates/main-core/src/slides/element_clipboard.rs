@@ -10,12 +10,10 @@ use jscompat::{JsonValue, base64, buffer_from_base64, encode_uri_component, js_r
 /// `ELEMENT_CLIPBOARD_FORMAT`
 pub const ELEMENT_CLIPBOARD_FORMAT: &str = "io.seuoffice.slides.elements";
 
-/// `ElementClipboardIdentity`: the token of the last copy and the renderer
-/// (`senderId`, a `webContents.id`) that made it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ElementClipboardIdentity {
-    pub token: String,
-    pub sender_id: f64,
+dto! {
+    /// `ElementClipboardIdentity`: the token of the last copy and the renderer
+    /// (`senderId`, a `webContents.id`) that made it.
+    #[derive(Debug, Clone, PartialEq)] pub struct ElementClipboardIdentity { pub token: String, pub sender_id: f64 }
 }
 
 const MAX_TOKEN_LENGTH: usize = 256;

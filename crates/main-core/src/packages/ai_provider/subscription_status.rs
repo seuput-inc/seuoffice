@@ -154,8 +154,7 @@ impl SubscriptionDetection {
     /// comparison writes this one on both sides).
     pub fn to_json(&self) -> JsonValue {
         let mut out = JsObject::new();
-        out.set("provider", JsonValue::String(self.provider.clone()));
-        out.set("state", JsonValue::String(self.state.clone()));
+        jset!(out, "provider" => &self.provider, "state" => &self.state);
         for (key, value) in [
             ("version", &self.version),
             ("loginMethod", &self.login_method),
@@ -216,14 +215,10 @@ pub fn set_codex_account_source(state: &StatusState, source: Option<CodexAccount
     state.borrow_mut().codex_account_source = source;
 }
 
-/// `options.codexAccount`: `undefined` (the registered source), `null` (none)
-/// or a source of its own.
-#[derive(Clone, Default)]
-pub enum CodexAccountOption {
-    #[default]
-    Registered,
-    Off,
-    Source(CodexAccountSource),
+dto! {
+    /// `options.codexAccount`: `undefined` (the registered source), `null` (none)
+    /// or a source of its own.
+    #[derive(Clone, Default)] pub enum CodexAccountOption { #[default] Registered, Off, Source(CodexAccountSource), }
 }
 
 /// `SubscriptionDetectOptions`
@@ -657,11 +652,9 @@ fn runner_of(state: &StatusState, run: &Option<SubscriptionRunner>) -> Subscript
     })
 }
 
-/// What the three readings of the Codex branch settle to.
-enum Reading {
-    Version(Option<SubscriptionCommandResult>),
-    Status(SubscriptionCommandResult),
-    Account(Option<JsonValue>),
+dto! {
+    /// What the three readings of the Codex branch settle to.
+    enum Reading { Version(Option<SubscriptionCommandResult>), Status(SubscriptionCommandResult), Account(Option<JsonValue>), }
 }
 
 const UNKNOWN_COMMAND_PATTERN: &str =

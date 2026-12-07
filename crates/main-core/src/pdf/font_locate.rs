@@ -23,11 +23,9 @@ pub enum Platform {
     Other,
 }
 
-/// What `sfnt.ts` reads from the process: the platform and `homedir()`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FontEnv {
-    pub platform: Platform,
-    pub home: String,
+dto! {
+    /// What `sfnt.ts` reads from the process: the platform and `homedir()`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct FontEnv { pub platform: Platform, pub home: String }
 }
 
 /// `s.normalize('NFKC')`
@@ -111,11 +109,7 @@ const SFNT_FLAVORS: [i64; 3] = [0x0001_0000, 0x7472_7565, OTTO_TAG];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Thrown;
 
-impl From<OutOfRange> for Thrown {
-    fn from(_: OutOfRange) -> Self {
-        Thrown
-    }
-}
+impl_from_err!(OutOfRange => Thrown : |_| Thrown);
 
 /// `readAt(fd, pos, len)`: one `pread`, a short read throws
 pub(crate) fn read_at(file: &fs::File, pos: i64, len: i64) -> Result<Vec<u8>, Thrown> {
@@ -139,20 +133,10 @@ pub(crate) fn read_at(file: &fs::File, pos: i64, len: i64) -> Result<Vec<u8>, Th
     }
 }
 
-/// One family-name record of a face's name table
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FamilyNameRecord {
-    pub name: String,
-    pub name_id: i64,
-    pub platform: i64,
-    pub language: i64,
-}
-
-struct FaceNames {
-    ps: Vec<String>,
-    families: Vec<String>,
-    subfamilies: Vec<String>,
-    family_records: Vec<FamilyNameRecord>,
+dto! {
+    /// One family-name record of a face's name table
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct FamilyNameRecord { pub name: String, pub name_id: i64, pub platform: i64, pub language: i64 }
+    struct FaceNames { ps: Vec<String>, families: Vec<String>, subfamilies: Vec<String>, family_records: Vec<FamilyNameRecord> }
 }
 
 /// A family-name record that spells the face's family in English (or in the Unicode default)
@@ -308,13 +292,10 @@ pub struct FaceRef {
     pub family_records: Vec<FamilyNameRecord>,
 }
 
-/// `FontIndex`: the faces by PostScript name and by family, both in the
-/// order they were first indexed. The maps hold indexes into `faces`.
-#[derive(Default, Clone)]
-pub struct FontIndex {
-    pub(crate) faces: Vec<FaceRef>,
-    pub(crate) by_ps: JsMap<usize>,
-    pub(crate) by_family: JsMap<Vec<usize>>,
+dto! {
+    /// `FontIndex`: the faces by PostScript name and by family, both in the
+    /// order they were first indexed. The maps hold indexes into `faces`.
+    #[derive(Default, Clone)] pub struct FontIndex { pub(crate) faces: Vec<FaceRef>, pub(crate) by_ps: JsMap<usize>, pub(crate) by_family: JsMap<Vec<usize>> }
 }
 
 /// every font file under `dir`, `depth` levels down
@@ -505,12 +486,7 @@ fn extract_face(buf: Vec<u8>, offset: i64) -> Result<Vec<u8>, Thrown> {
     }
     let num_tables = u16_at(&buf, offset + 4)?;
     let mut total: i64 = 12 + 16 * num_tables;
-    struct Entry {
-        dir_pos: i64,
-        t_off: i64,
-        t_len: i64,
-        new_off: i64,
-    }
+    dto! { struct Entry { dir_pos: i64, t_off: i64, t_len: i64, new_off: i64 } }
     let mut entries: Vec<Entry> = Vec::new();
     for t in 0..num_tables {
         let e = offset + 12 + 16 * t;
@@ -670,11 +646,9 @@ fn maps_codepoint(cmap: &[u8], sub: (i64, i64), cp: i64) -> Result<bool, Thrown>
 /// Color-emoji faces display in the browser but cannot embed as PDF text objects
 const COLOR_FONT_TABLES: [&str; 4] = ["sbix", "COLR", "CBDT", "CBLC"];
 
-/// The module state of `sfnt.ts` and `font-locate.ts`
-pub struct FontLocator {
-    env: FontEnv,
-    index: Option<FontIndex>,
-    face_cache: JsMap<Vec<u8>>,
+dto! {
+    /// The module state of `sfnt.ts` and `font-locate.ts`
+    pub struct FontLocator { env: FontEnv, index: Option<FontIndex>, face_cache: JsMap<Vec<u8>> }
 }
 
 impl FontLocator {

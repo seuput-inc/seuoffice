@@ -20,23 +20,18 @@
 //! array of tables leads to its last table), so a later pair lands where the
 //! reference would.
 
-use std::fmt;
-
 use jscompat::{JsObject, JsonValue, js_regex, to_number};
 
 /// How deep arrays and inline tables nest before the reader gives up with the
 /// `RangeError` V8 throws when its stack is full ([`TomlError::stack_overflow`])
 const MAX_NESTING: usize = 2000;
 
-/// `TomlError`: `message` already ends in ` (line N)`. `stack_overflow` is
-/// the `RangeError` ("Maximum call stack size exceeded") the TypeScript
-/// throws instead on text nested that deep: not a `TomlError` there, so the
-/// paste names no line for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TomlError {
-    pub message: String,
-    pub line: usize,
-    pub stack_overflow: bool,
+dto! {
+    /// `TomlError`: `message` already ends in ` (line N)`. `stack_overflow` is
+    /// the `RangeError` ("Maximum call stack size exceeded") the TypeScript
+    /// throws instead on text nested that deep: not a `TomlError` there, so the
+    /// paste names no line for it.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct TomlError { pub message: String, pub line: usize, pub stack_overflow: bool }
 }
 
 impl TomlError {
@@ -57,11 +52,7 @@ impl TomlError {
     }
 }
 
-impl fmt::Display for TomlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TomlError: {}", self.message)
-    }
-}
+impl_display!(TomlError : |s, f| write!(f, "TomlError: {}", s.message));
 
 type Table = JsObject<JsonValue>;
 

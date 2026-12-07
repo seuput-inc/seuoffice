@@ -16,55 +16,23 @@ pub const MAX_VERSION_CHARS: usize = 64;
 
 const SKIP_TAGS: [&str; 3] = ["script", "style", "img"];
 
-/// `UpdateNoteRun`: `strong` and `code` are only written when true.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct UpdateNoteRun {
-    pub text: String,
-    #[serde(skip_serializing_if = "is_false")]
-    pub strong: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub code: bool,
+dto! {
+    /// `UpdateNoteRun`: `strong` and `code` are only written when true.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct UpdateNoteRun { pub text: String, #[serde(skip_serializing_if = "is_false")] pub strong: bool, #[serde(skip_serializing_if = "is_false")] pub code: bool }
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// `UpdateNoteBlock`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum UpdateNoteBlock {
-    Heading {
-        level: u8,
-        runs: Vec<UpdateNoteRun>,
-    },
-    Paragraph {
-        runs: Vec<UpdateNoteRun>,
-    },
-    List {
-        ordered: bool,
-        items: Vec<Vec<UpdateNoteRun>>,
-    },
-}
-
-/// `UpdateNoteSection`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct UpdateNoteSection {
-    pub version: Option<String>,
-    pub blocks: Vec<UpdateNoteBlock>,
-}
-
-/// `UpdateReleaseNotes`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct UpdateReleaseNotes {
-    pub sections: Vec<UpdateNoteSection>,
-    pub truncated: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct RunFlags {
-    strong: bool,
-    code: bool,
+dto! {
+    /// `UpdateNoteBlock`
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(tag = "kind", rename_all = "lowercase")] pub enum UpdateNoteBlock { Heading { level: u8, runs: Vec<UpdateNoteRun>, }, Paragraph { runs: Vec<UpdateNoteRun>, }, List { ordered: bool, items: Vec<Vec<UpdateNoteRun>>, }, }
+    /// `UpdateNoteSection`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct UpdateNoteSection { pub version: Option<String>, pub blocks: Vec<UpdateNoteBlock> }
+    /// `UpdateReleaseNotes`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct UpdateReleaseNotes { pub sections: Vec<UpdateNoteSection>, pub truncated: bool }
+    #[derive(Clone, Copy, Default)] struct RunFlags { strong: bool, code: bool }
 }
 
 fn run(text: &str, strong: bool, code: bool) -> UpdateNoteRun {

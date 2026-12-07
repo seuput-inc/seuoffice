@@ -125,12 +125,9 @@ pub fn cleanup_stale_markdown_conversions(
     Ok(removed)
 }
 
-/// `createMarkdownConversionSession`'s `options`
-#[derive(Default)]
-pub struct SessionOptions<'a> {
-    pub now: Option<f64>,
-    pub id: Option<&'a str>,
-    pub ttl_ms: Option<f64>,
+dto! {
+    /// `createMarkdownConversionSession`'s `options`
+    #[derive(Default)] pub struct SessionOptions<'a> { pub now: Option<f64>, pub id: Option<&'a str>, pub ttl_ms: Option<f64> }
 }
 
 /// `createMarkdownConversionSession(root, options)`; `clock_now` is

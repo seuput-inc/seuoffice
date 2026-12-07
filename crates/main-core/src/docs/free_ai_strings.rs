@@ -2,9 +2,7 @@
 //! the OpenRouter sign-in hands it back to this PC. `en` defines the key
 //! set. Non-ASCII text is written as escapes.
 
-use jscompat::JsObject;
-
-use crate::packages::i18n::{I18n, create_i18n};
+use crate::packages::i18n::I18n;
 
 /// `FREE_AI_PAGE_STRINGS` as `(key, en, ko)`, the keys in the order of the
 /// TypeScript's dictionaries (both list them alike).
@@ -34,11 +32,5 @@ pub const FREE_AI_PAGE_STRINGS: &[(&str, &str, &str)] = &[
 /// `defineStrings({ en, ko })`: the two dictionaries of
 /// [`FREE_AI_PAGE_STRINGS`], for `I18n::t` and the callers that read a key.
 pub fn free_ai_page_i18n() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in FREE_AI_PAGE_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(FREE_AI_PAGE_STRINGS)
 }

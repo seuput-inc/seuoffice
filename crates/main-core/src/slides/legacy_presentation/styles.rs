@@ -7,24 +7,9 @@ use pptx_engine::types::TextAlign;
 use std::collections::{HashMap, HashSet};
 
 pub(super) const FAMILIES: &[&str] = &["presentation", "graphic", "paragraph", "text"];
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Caps {
-    All,
-    Small,
-    Reset,
-}
-#[derive(Debug, Default, Clone, PartialEq)]
-pub(super) struct TextProps {
-    pub bold: Option<bool>,
-    pub italic: Option<bool>,
-    pub underline: Option<bool>,
-    pub strike: Option<bool>,
-    pub size: Option<f64>,
-    pub color: Option<String>,
-    pub font: Option<String>,
-    pub vertical: Option<&'static str>,
-    pub caps: Option<Caps>,
-    pub shading: Option<String>,
+dto! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub(super) enum Caps { All, Small, Reset, }
+    #[derive(Debug, Default, Clone, PartialEq)] pub(super) struct TextProps { pub bold: Option<bool>, pub italic: Option<bool>, pub underline: Option<bool>, pub strike: Option<bool>, pub size: Option<f64>, pub color: Option<String>, pub font: Option<String>, pub vertical: Option<&'static str>, pub caps: Option<Caps>, pub shading: Option<String> }
 }
 impl TextProps {
     pub fn overlay(&mut self, source: &Self) {
@@ -63,12 +48,7 @@ impl TextProps {
         out
     }
 }
-#[derive(Debug, Default, Clone)]
-pub(super) struct ParaProps {
-    pub align: Option<TextAlign>,
-    pub before: Option<f64>,
-    pub after: Option<f64>,
-}
+dto! { #[derive(Debug, Default, Clone)] pub(super) struct ParaProps { pub align: Option<TextAlign>, pub before: Option<f64>, pub after: Option<f64> } }
 impl ParaProps {
     fn overlay(&mut self, source: &Self) {
         if let Some(value) = source.align {
@@ -82,17 +62,10 @@ impl ParaProps {
         }
     }
 }
-struct Style {
-    parent: Option<String>,
-    text: TextProps,
-    para: ParaProps,
-}
-#[derive(Default)]
-pub(super) struct Styles {
-    defs: HashMap<String, HashMap<String, Style>>,
-    fonts: HashMap<String, String>,
-    text: TextProps,
-    para: ParaProps,
+
+dto! {
+    struct Style { parent: Option<String>, text: TextProps, para: ParaProps }
+    #[derive(Default)] pub(super) struct Styles { defs: HashMap<String, HashMap<String, Style>>, fonts: HashMap<String, String>, text: TextProps, para: ParaProps }
 }
 // Property readers use the literal qualified keys, just like nodeAttrs in the
 // source. Only references and geometry use ODF's local-name attribute fallback.

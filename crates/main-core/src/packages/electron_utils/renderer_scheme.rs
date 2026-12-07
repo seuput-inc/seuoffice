@@ -8,26 +8,12 @@ use url::Url;
 /// Origin the built renderers are served from (`genoffice-app://<module>/index.html`).
 pub const RENDERER_SCHEME: &str = "genoffice-app";
 
-/// The privileges of an Electron `CustomScheme`, in the order the TypeScript
-/// writes them; a field the TypeScript leaves out is `None`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SchemePrivileges {
-    pub standard: bool,
-    pub secure: bool,
-    #[serde(rename = "supportFetchAPI")]
-    pub support_fetch_api: bool,
-    #[serde(rename = "corsEnabled")]
-    pub cors_enabled: bool,
-    pub stream: bool,
-    #[serde(rename = "codeCache", skip_serializing_if = "Option::is_none")]
-    pub code_cache: Option<bool>,
-}
-
-/// Electron's `CustomScheme`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CustomScheme {
-    pub scheme: &'static str,
-    pub privileges: SchemePrivileges,
+dto! {
+    /// The privileges of an Electron `CustomScheme`, in the order the TypeScript
+    /// writes them; a field the TypeScript leaves out is `None`.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct SchemePrivileges { pub standard: bool, pub secure: bool, #[serde(rename = "supportFetchAPI")] pub support_fetch_api: bool, #[serde(rename = "corsEnabled")] pub cors_enabled: bool, pub stream: bool, #[serde(rename = "codeCache", skip_serializing_if = "Option::is_none")] pub code_cache: Option<bool> }
+    /// Electron's `CustomScheme`.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct CustomScheme { pub scheme: &'static str, pub privileges: SchemePrivileges }
 }
 
 /// Chromium persists V8 code caches only for http(s) and for privileged custom

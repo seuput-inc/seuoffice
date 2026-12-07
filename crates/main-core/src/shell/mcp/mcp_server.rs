@@ -56,37 +56,35 @@ pub use crate::packages::mcp_sdk::server::{
     ListenerId, SdkHost as McpHost, SessionServer as McpSessionServer,
 };
 
-/// what a tool handler asks the host to do and wait for: the TS interface
-/// (`"DocsControl"`, `"SlidesControl"`, `"SheetsControl"`, `"OpenDocumentsControl"`,
-/// `"DiagramControl"`, `"FamilyDriver"`, `"TargetResolver"`, `"AgentSkillToolHooks"`, ...),
-/// its method as the TS names it, and the arguments in TS order as JSON
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostCall {
-    pub control: &'static str,
-    pub method: &'static str,
-    pub args: Vec<JsonValue>,
+dto! {
+    /// what a tool handler asks the host to do and wait for: the TS interface
+    /// (`"DocsControl"`, `"SlidesControl"`, `"SheetsControl"`, `"OpenDocumentsControl"`,
+    /// `"DiagramControl"`, `"FamilyDriver"`, `"TargetResolver"`, `"AgentSkillToolHooks"`, ...),
+    /// its method as the TS names it, and the arguments in TS order as JSON
+    #[derive(Debug, Clone, PartialEq)] pub struct HostCall { pub control: &'static str, pub method: &'static str, pub args: Vec<JsonValue> }
+}
+
+impl HostCall {
+    pub(crate) fn new(control: &'static str, method: &'static str, args: Vec<JsonValue>) -> Self {
+        Self {
+            control,
+            method,
+            args,
+        }
+    }
 }
 
 /// how the awaited call settled: its value (None = undefined) or the message it threw
 pub type Settled = Result<Option<JsonValue>, String>;
 
-pub enum ToolStep<'h> {
-    Done(Settled),
-    Await {
-        call: HostCall,
-        then: Box<dyn FnOnce(Settled) -> ToolStep<'h> + 'h>,
-    },
-}
+plain_enum! { pub enum ToolStep<'h> { Done(Settled), Await { call: HostCall, then: Box<dyn FnOnce(Settled) -> ToolStep<'h> + 'h>, }, } }
 
 /// a tool handler: the parsed arguments (`args ?? {}`) in, the steps of the tool out
 pub type ToolHandler<'h> = Box<dyn FnMut(JsonValue) -> ToolStep<'h> + 'h>;
 
-/// `McpToolDefinition`
-pub struct McpToolDefinition<'h> {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Option<ZodShape>,
-    pub handler: ToolHandler<'h>,
+dto! {
+    /// `McpToolDefinition`
+    pub struct McpToolDefinition<'h> { pub name: String, pub description: String, pub input_schema: Option<ZodShape>, pub handler: ToolHandler<'h> }
 }
 
 pub const DEFAULT_MCP_PORT: f64 = 3093.0;
@@ -109,12 +107,9 @@ pub struct McpServerServiceOptions<'h> {
     pub token: Option<String>,
 }
 
-/// a tool the sessions share
-struct SharedTool<'h> {
-    name: String,
-    description: String,
-    input_schema: Option<Rc<ZodShape>>,
-    handler: Rc<RefCell<ToolHandler<'h>>>,
+dto! {
+    /// a tool the sessions share
+    struct SharedTool<'h> { name: String, description: String, input_schema: Option<Rc<ZodShape>>, handler: Rc<RefCell<ToolHandler<'h>>> }
 }
 
 impl Clone for SharedTool<'_> {
@@ -153,11 +148,10 @@ impl SessionServer for NullServer {
     fn on_close(&mut self) {}
 }
 
-/// `answeringOldToolNames(server, renamed)`: a call by an old tool name runs
-/// the tool under its new name
-struct AnsweringOldToolNames<'h> {
-    inner: Box<dyn SessionServer + 'h>,
-    renamed: Vec<(String, String)>,
+dto! {
+    /// `answeringOldToolNames(server, renamed)`: a call by an old tool name runs
+    /// the tool under its new name
+    struct AnsweringOldToolNames<'h> { inner: Box<dyn SessionServer + 'h>, renamed: Vec<(String, String)> }
 }
 
 impl SessionServer for AnsweringOldToolNames<'_> {
@@ -224,15 +218,9 @@ impl SessionServer for AnsweringOldToolNames<'_> {
     }
 }
 
-struct StreamableSession<'h> {
-    transport: StreamableHttpServerTransport,
-    server: Box<dyn SessionServer + 'h>,
-}
-
-struct LegacySession<'h> {
-    transport: SseServerTransport,
-    server: Box<dyn SessionServer + 'h>,
-    res: ResponseId,
+dto! {
+    struct StreamableSession<'h> { transport: StreamableHttpServerTransport, server: Box<dyn SessionServer + 'h> }
+    struct LegacySession<'h> { transport: SseServerTransport, server: Box<dyn SessionServer + 'h>, res: ResponseId }
 }
 
 /// the heartbeat of one SSE response
@@ -243,17 +231,10 @@ struct Heartbeat {
     ended: bool,
 }
 
-enum Phase {
-    Listening(ListenerId),
-    Waiting(TimerId),
-}
-
-/// one call of `start` under way
-struct StartOp {
-    id: StartId,
-    generation: u32,
-    attempt: f64,
-    phase: Phase,
+dto! {
+    enum Phase { Listening(ListenerId), Waiting(TimerId), }
+    /// one call of `start` under way
+    struct StartOp { id: StartId, generation: u32, attempt: f64, phase: Phase }
 }
 
 /// `stringifyResult(result)`: `None` is `undefined`
@@ -312,7 +293,7 @@ fn wrapped<'h>(io: Io, name: String, started: f64, step: ToolStep<'h>) -> CallSt
                         block.push(("text", JsonValue::String(text)));
                     }
                     ToolReturn {
-                        result: object(vec![("content", JsonValue::Array(vec![object(block)]))]),
+                        result: jobj! { "content" => JsonValue::Array(vec![object(block)]) },
                         log: Some(line),
                         rejected: false,
                     }
@@ -320,16 +301,7 @@ fn wrapped<'h>(io: Io, name: String, started: f64, step: ToolStep<'h>) -> CallSt
                 Err(message) => {
                     let line = format!("[mcp] tool {name} error ({elapsed}ms): {message}");
                     ToolReturn {
-                        result: object(vec![
-                            (
-                                "content",
-                                JsonValue::Array(vec![object(vec![
-                                    ("type", JsonValue::String("text".into())),
-                                    ("text", JsonValue::String(message)),
-                                ])]),
-                            ),
-                            ("isError", JsonValue::Bool(true)),
-                        ]),
+                        result: jobj! { "content" => JsonValue::Array(vec![jobj! { "type" => "text", "text" => message }]), "isError" => true },
                         log: Some(line),
                         rejected: true,
                     }
@@ -470,10 +442,7 @@ impl<'h> McpServerService<'h> {
             return Ok(factory());
         }
         let mut server = McpServer::new(
-            object(vec![
-                ("name", JsonValue::String(PRODUCT_NAME.into())),
-                ("version", JsonValue::String(self.version.clone())),
-            ]),
+            jobj! { "name" => JsonValue::String(PRODUCT_NAME.into()), "version" => &self.version },
             McpServerOptions {
                 server: ServerOptions::default(),
                 max_tool_input_elements: None,
@@ -545,11 +514,7 @@ impl<'h> McpServerService<'h> {
                 )
             });
             if !sent {
-                self.json(
-                    res,
-                    500,
-                    &object(vec![("error", JsonValue::String("internal error".into()))]),
-                );
+                self.json(res, 500, &jobj! { "error" => "internal error" });
             }
         }
         self.io.take()
@@ -573,15 +538,7 @@ impl<'h> McpServerService<'h> {
             self.json(
                 res,
                 200,
-                &object(vec![
-                    ("status", JsonValue::String("ok".into())),
-                    ("server", JsonValue::String(PRODUCT_NAME.into())),
-                    (
-                        "transport",
-                        JsonValue::String("StreamableHTTP + SSE".into()),
-                    ),
-                    ("port", JsonValue::Number(self.port)),
-                ]),
+                &jobj! { "status" => "ok", "server" => JsonValue::String(PRODUCT_NAME.into()), "transport" => "StreamableHTTP + SSE", "port" => self.port },
             );
             return Ok(());
         }
@@ -594,11 +551,7 @@ impl<'h> McpServerService<'h> {
         if path == "/messages" && req.method == "POST" {
             return self.handle_legacy_message(res, req, body, &url);
         }
-        self.json(
-            res,
-            404,
-            &object(vec![("error", JsonValue::String("not found".into()))]),
-        );
+        self.json(res, 404, &jobj! { "error" => "not found" });
         Ok(())
     }
 
@@ -632,30 +585,14 @@ impl<'h> McpServerService<'h> {
                 self.json(
                     res,
                     if given { 404 } else { 400 },
-                    &object(vec![
-                        ("jsonrpc", JsonValue::String("2.0".into())),
-                        (
-                            "error",
-                            object(vec![
-                                (
-                                    "code",
-                                    JsonValue::Number(if given { -32001.0 } else { -32000.0 }),
-                                ),
-                                (
-                                    "message",
-                                    JsonValue::String(
+                    &jobj! { "jsonrpc" => "2.0", "error" => jobj! { "code" => if given { -32001.0 } else { -32000.0 }, "message" => JsonValue::String(
                                         if given {
                                             "Session not found"
                                         } else {
                                             "Mcp-Session-Id header is required"
                                         }
                                         .into(),
-                                    ),
-                                ),
-                            ]),
-                        ),
-                        ("id", JsonValue::Null),
-                    ]),
+                                    ) }, "id" => JsonValue::Null },
                 );
                 return Ok(());
             };
@@ -677,20 +614,7 @@ impl<'h> McpServerService<'h> {
             self.json(
                 res,
                 404,
-                &object(vec![
-                    ("jsonrpc", JsonValue::String("2.0".into())),
-                    (
-                        "error",
-                        object(vec![
-                            ("code", JsonValue::Number(-32001.0)),
-                            (
-                                "message",
-                                JsonValue::String(format!("Session not found: {id}")),
-                            ),
-                        ]),
-                    ),
-                    ("id", JsonValue::Null),
-                ]),
+                &jobj! { "jsonrpc" => "2.0", "error" => jobj! { "code" => -32001.0, "message" => JsonValue::String(format!("Session not found: {id}")) }, "id" => JsonValue::Null },
             );
             return Ok(());
         }
@@ -698,22 +622,9 @@ impl<'h> McpServerService<'h> {
             self.json(
                 res,
                 400,
-                &object(vec![
-                    ("jsonrpc", JsonValue::String("2.0".into())),
-                    (
-                        "error",
-                        object(vec![
-                            ("code", JsonValue::Number(-32000.0)),
-                            (
-                                "message",
-                                JsonValue::String(
+                &jobj! { "jsonrpc" => "2.0", "error" => jobj! { "code" => -32000.0, "message" => JsonValue::String(
                                     "Initialize the session before sending MCP messages".into(),
-                                ),
-                            ),
-                        ]),
-                    ),
-                    ("id", JsonValue::Null),
-                ]),
+                                ) }, "id" => JsonValue::Null },
             );
             return Ok(());
         }
@@ -722,10 +633,7 @@ impl<'h> McpServerService<'h> {
             Some(key) => key,
             None => {
                 // `sessionId ?? randomUUID()`: an empty header is kept
-                let new_session_id = match session_id {
-                    Some(id) => id,
-                    None => self.io.random_uuid(),
-                };
+                let new_session_id = (session_id).unwrap_or_else(|| self.io.random_uuid());
                 let log_io = Rc::clone(&self.io);
                 let created = StreamableHttpServerTransport::new(
                     Rc::clone(&self.io),
@@ -899,10 +807,7 @@ impl<'h> McpServerService<'h> {
             self.json(
                 res,
                 400,
-                &object(vec![(
-                    "error",
-                    JsonValue::String("Missing sessionId parameter".into()),
-                )]),
+                &jobj! { "error" => "Missing sessionId parameter" },
             );
             return Ok(());
         };
@@ -910,10 +815,7 @@ impl<'h> McpServerService<'h> {
             self.json(
                 res,
                 400,
-                &object(vec![(
-                    "error",
-                    JsonValue::String(format!("No transport found for sessionId {session_id}")),
-                )]),
+                &jobj! { "error" => JsonValue::String(format!("No transport found for sessionId {session_id}")) },
             );
             return Ok(());
         }
@@ -958,20 +860,7 @@ impl<'h> McpServerService<'h> {
                 self.json(
                     res,
                     if too_large { 413 } else { 400 },
-                    &object(vec![
-                        ("jsonrpc", JsonValue::String("2.0".into())),
-                        (
-                            "error",
-                            object(vec![
-                                ("code", JsonValue::Number(-32700.0)),
-                                (
-                                    "message",
-                                    JsonValue::String(format!("Parse error: {message}")),
-                                ),
-                            ]),
-                        ),
-                        ("id", JsonValue::Null),
-                    ]),
+                    &jobj! { "jsonrpc" => "2.0", "error" => jobj! { "code" => -32700.0, "message" => JsonValue::String(format!("Parse error: {message}")) }, "id" => JsonValue::Null },
                 );
                 None
             }
@@ -993,11 +882,7 @@ impl<'h> McpServerService<'h> {
             "[mcp] rejected invalid Host header: {}",
             host.unwrap_or("(missing)")
         ));
-        self.json(
-            res,
-            403,
-            &object(vec![("error", JsonValue::String("Invalid host".into()))]),
-        );
+        self.json(res, 403, &jobj! { "error" => "Invalid host" });
         false
     }
 
@@ -1012,11 +897,7 @@ impl<'h> McpServerService<'h> {
         }
         self.io
             .log("[mcp] rejected a request without the session token");
-        self.json(
-            res,
-            401,
-            &object(vec![("error", JsonValue::String("Unauthorized".into()))]),
-        );
+        self.json(res, 401, &jobj! { "error" => "Unauthorized" });
         false
     }
 
@@ -1035,11 +916,7 @@ impl<'h> McpServerService<'h> {
         }
         self.io
             .log(format!("[mcp] rejected invalid Origin header: {origin}"));
-        self.json(
-            res,
-            403,
-            &object(vec![("error", JsonValue::String("Invalid origin".into()))]),
-        );
+        self.json(res, 403, &jobj! { "error" => "Invalid origin" });
         false
     }
 

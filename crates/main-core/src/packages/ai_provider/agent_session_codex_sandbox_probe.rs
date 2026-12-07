@@ -28,24 +28,9 @@ use super::subscription_process::{
 };
 use super::task::{ChildEvent, Id, JsError, Rt, Stdio};
 
+str_enum!(
 /// `CodexSandboxProbeResult`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodexSandboxProbeResult {
-    Contained,
-    NotContained,
-    Unavailable,
-}
-
-impl CodexSandboxProbeResult {
-    /// the word the TypeScript writes
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CodexSandboxProbeResult::Contained => "contained",
-            CodexSandboxProbeResult::NotContained => "not-contained",
-            CodexSandboxProbeResult::Unavailable => "unavailable",
-        }
-    }
-}
+    pub enum CodexSandboxProbeResult (as_str) { Contained => "contained", NotContained => "not-contained", Unavailable => "unavailable" });
 
 const PROBE_PROFILE: &str = "seuoffice-probe";
 const MARKER: &str = "seuoffice-sandbox-probe";
@@ -66,12 +51,9 @@ pub fn toml_inline_table(values: &StringTable) -> String {
     format!("{{{}}}", entries.join(", "))
 }
 
-/// What `codexSandboxProbeArgs` answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodexSandboxProbeArgs {
-    pub args: Vec<String>,
-    pub readable: String,
-    pub denied: String,
+dto! {
+    /// What `codexSandboxProbeArgs` answers.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct CodexSandboxProbeArgs { pub args: Vec<String>, pub readable: String, pub denied: String }
 }
 
 /// `codexSandboxProbeArgs(filesystem, probeDir, network)`

@@ -96,11 +96,9 @@ pub fn plan_fingerprint_of(value: Option<&JsonValue>) -> Option<String> {
     }
 }
 
-/// `Read<T>`: a value, `undefined`, or the `BAD` marker
-enum Read {
-    Absent,
-    Bad,
-    Value(JsonValue),
+dto! {
+    /// `Read<T>`: a value, `undefined`, or the `BAD` marker
+    enum Read { Absent, Bad, Value(JsonValue), }
 }
 
 /// A record of text values where null means "keep the value held"
@@ -183,8 +181,7 @@ fn oauth_client_of(value: Option<&JsonValue>) -> Read {
         return Read::Bad;
     }
     let mut out = JsObject::new();
-    out.set("clientId", string(client_id));
-    out.set("clientSecret", secret.cloned().unwrap_or(JsonValue::Null));
+    jset!(out, "clientId" => string(client_id), "clientSecret" => secret.cloned().unwrap_or(JsonValue::Null));
     Read::Value(JsonValue::Object(out))
 }
 
@@ -204,8 +201,7 @@ fn paste_ref_of(value: Option<&JsonValue>) -> Read {
         return Read::Bad;
     };
     let mut out = JsObject::new();
-    out.set("token", JsonValue::String(token));
-    out.set("index", JsonValue::Number(index));
+    jset!(out, "token" => token, "index" => index);
     Read::Value(JsonValue::Object(out))
 }
 
@@ -265,8 +261,7 @@ pub fn mcp_server_input_of(raw: Option<&JsonValue>) -> Option<JsonValue> {
     if matches!(paste, Read::Bad) {
         return None;
     }
-    out.set("name", JsonValue::String(name));
-    out.set("kind", string(kind));
+    jset!(out, "name" => name, "kind" => string(kind));
     if let Read::Value(paste) = paste {
         out.set("paste", paste);
     }

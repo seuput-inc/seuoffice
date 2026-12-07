@@ -5,13 +5,9 @@
 
 use serde::Serialize;
 
-/// `MarkedOdtChoice`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MarkedOdtChoice {
-    Docx,
-    Clear,
-    Cancel,
+plain_enum! {
+    /// `MarkedOdtChoice`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum MarkedOdtChoice { Docx, Clear, Cancel, }
 }
 
 /// `MarkedOdtText`: the words of the box, in the app's language.
@@ -27,19 +23,9 @@ pub struct MarkedOdtText {
     pub cancel: String,
 }
 
-/// `MarkedOdtBox`, its keys in the order of the literal.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarkedOdtBox {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub title: String,
-    pub message: String,
-    pub detail: String,
-    pub buttons: Vec<String>,
-    pub default_id: u8,
-    pub cancel_id: usize,
-    pub no_link: bool,
+dto! {
+    /// `MarkedOdtBox`, its keys in the order of the literal.
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct MarkedOdtBox { #[serde(rename = "type")] pub kind: &'static str, pub title: String, pub message: String, pub detail: String, pub buttons: Vec<String>, pub default_id: u8, pub cancel_id: usize, pub no_link: bool }
 }
 
 /// `markedOdtBox(text)`

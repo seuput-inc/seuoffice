@@ -3,11 +3,9 @@
 
 use jscompat::{JsonValue, trim};
 
-/// `ReadUrlFailure`: `{ ok: false, error, errorCode }`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadUrlFailure {
-    pub error: &'static str,
-    pub error_code: &'static str,
+dto! {
+    /// `ReadUrlFailure`: `{ ok: false, error, errorCode }`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct ReadUrlFailure { pub error: &'static str, pub error_code: &'static str }
 }
 
 /// The answer to an exception the tool promised never to throw.
@@ -18,11 +16,9 @@ pub fn unexpected_read_url_failure() -> ReadUrlFailure {
     }
 }
 
-/// `ReadUrlRequest`
-#[derive(Debug, Clone, PartialEq)]
-pub enum ReadUrlRequest {
-    Ok { url: String, offset: f64 },
-    Failure(ReadUrlFailure),
+dto! {
+    /// `ReadUrlRequest`
+    #[derive(Debug, Clone, PartialEq)] pub enum ReadUrlRequest { Ok { url: String, offset: f64 }, Failure(ReadUrlFailure), }
 }
 
 /// A request with a usable address, or the refusal to answer with. The

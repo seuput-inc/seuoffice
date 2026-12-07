@@ -26,11 +26,7 @@ fn zip_error(message: String) -> Thrown {
     import_error(kind, message)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PathProblem {
-    Unsafe,
-    Unportable,
-}
+plain_enum! { #[derive(Clone, Copy, PartialEq, Eq)] enum PathProblem { Unsafe, Unportable, } }
 
 fn path_problem(name: &str) -> Option<PathProblem> {
     let path = name.strip_suffix('/').unwrap_or(name);

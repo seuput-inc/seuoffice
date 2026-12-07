@@ -52,8 +52,8 @@ use jscompat::{
 use crate::node_fs::NodeError;
 use crate::packages::ai_provider::ai_settings_guard::{GuardHost, sanitize_ai_settings};
 use crate::packages::ai_provider::jsval::{
-    Obj, as_str, coalesce, js_string_checked, js_string_or_empty_checked, length16, object, prop,
-    spread, text, thrown_message, thrown_to_string, without,
+    Obj, as_str, coalesce, js_string_checked, js_string_or_empty_checked, length16, prop, spread,
+    text, thrown_message, thrown_to_string, without,
 };
 use crate::packages::ai_provider::legacy_settings::normalize_ai_settings;
 use crate::packages::ai_provider::settings_secrets::{AiSecretCodec, seal_ai_secrets};
@@ -94,11 +94,9 @@ pub const EMU_PER_PX_96: f64 = 9525.0;
 /// (`onDestroyed` of `withMediaCallSignal`).
 pub const MEDIA_DESTROYED_LISTENER: u64 = 3;
 
-/// What a handler throws: the `code` and `message` of the error.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IpcError {
-    pub code: Option<String>,
-    pub message: String,
+dto! {
+    /// What a handler throws: the `code` and `message` of the error.
+    #[derive(Debug, Clone, PartialEq)] pub struct IpcError { pub code: Option<String>, pub message: String }
 }
 
 impl IpcError {
@@ -110,43 +108,19 @@ impl IpcError {
     }
 }
 
-impl From<std::convert::Infallible> for IpcError {
-    fn from(never: std::convert::Infallible) -> Self {
-        match never {}
-    }
+impl_from_err!(std::convert::Infallible => IpcError : |never| match never {});
+
+plain_enum! {
+    /// An ordinary engine exception is caught by the original picture handler;
+    /// a transport failure must be reported to its caller.
+    #[derive(Debug, Clone, PartialEq)] pub enum PictureError { Engine, Transport(IpcError), }
 }
 
-/// An ordinary engine exception is caught by the original picture handler;
-/// a transport failure must be reported to its caller.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PictureError {
-    Engine,
-    Transport(IpcError),
-}
+impl_from_err!(IpcError => PictureError : |error| Self::Transport(error));
 
-impl From<IpcError> for PictureError {
-    fn from(error: IpcError) -> Self {
-        Self::Transport(error)
-    }
-}
+impl_from_err!(JsTypeError => IpcError : |error| IpcError { code: None, message: error.0, });
 
-impl From<JsTypeError> for IpcError {
-    fn from(error: JsTypeError) -> Self {
-        IpcError {
-            code: None,
-            message: error.0,
-        }
-    }
-}
-
-impl From<NodeError> for IpcError {
-    fn from(error: NodeError) -> Self {
-        IpcError {
-            code: error.code.map(str::to_owned),
-            message: error.message,
-        }
-    }
-}
+impl_from_err!(NodeError => IpcError : |error| IpcError { code: error.code.map(str::to_owned), message: error.message, });
 
 /// The error a value thrown by a library call becomes in the handler that
 /// does not catch it (`err.message`).
@@ -213,11 +187,10 @@ pub trait AiSender: DestroyableSender {
     fn send(&mut self, channel: &str, payload: &JsonValue);
 }
 
-/// The `options` of `generateImageTool` and `analyzeMediaTool` (without the
-/// signal).
-pub struct MediaToolOptions {
-    pub media_roots: Vec<String>,
-    pub context: JsonValue,
+dto! {
+    /// The `options` of `generateImageTool` and `analyzeMediaTool` (without the
+    /// signal).
+    pub struct MediaToolOptions { pub media_roots: Vec<String>, pub context: JsonValue }
 }
 
 /// What the handlers call that is quick and local (paths, the window list,
@@ -441,10 +414,7 @@ pub fn broadcast_to_windows(host: &mut dyn AiIpcHost, channel: &str, payload: Op
 /// `screenToolContext()`: who is asking the image/media tools: a window of this
 /// process, with its subscription connections.
 fn screen_tool_context(host: &mut dyn AiIpcHost) -> JsonValue {
-    object(vec![
-        ("path", text("screen")),
-        ("statuses", host.shared_subscription_statuses()),
-    ])
+    jobj! { "path" => "screen", "statuses" => host.shared_subscription_statuses() }
 }
 
 /// `slidesMediaRoots(wcId)`: `session_path` is `sessions.get(wcId)?.path`.
@@ -490,8 +460,7 @@ fn write_run_failure(path: &str, entry: &JsonValue, now_ms: f64) -> Option<()> {
     let (instruction, _) = clipped(prop(entry, "instruction"))?;
     record.set("instruction", instruction);
     let (streamed, streamed_chars) = clipped(prop(entry, "streamed"))?;
-    record.set("streamed", streamed);
-    record.set("streamedChars", JsonValue::Number(streamed_chars));
+    jset!(record, "streamed" => streamed, "streamedChars" => streamed_chars);
     let mut line = json_stringify(&JsonValue::Object(record));
     line.push('\n');
     let mut file = OpenOptions::new()
@@ -583,13 +552,7 @@ pub fn ai_log_run_failure(host: &dyn AiIpcHost, entry: Option<&JsonValue>, now_m
 
 /// The error chunk `{ requestId, type: 'error', error }`.
 fn error_chunk(request_id: Option<&JsonValue>, error: &str) -> JsonValue {
-    let mut chunk = Obj::new();
-    if let Some(request_id) = request_id {
-        chunk.set("requestId", request_id.clone());
-    }
-    chunk.set("type", text("error"));
-    chunk.set("error", text(error));
-    JsonValue::Object(chunk)
+    jobj! { ?"requestId" => request_id, "type" => "error", "error" => text(error) }
 }
 
 /// `send(chunk)` of `ai:stream`: a window that went away gets nothing.
@@ -720,20 +683,13 @@ fn thrown_text(thrown: &JsonValue) -> Result<String, IpcError> {
 
 /// The answer of a search handler whose tool threw: `{ [list]: [], method: 'error', error }`
 fn search_failure(list: &str, error: String) -> JsonValue {
-    object(vec![
-        (list, JsonValue::Array(Vec::new())),
-        ("method", text("error")),
-        ("error", text(error)),
-    ])
+    jobj! { list => JsonValue::Array(Vec::new()), "method" => "error", "error" => text(error) }
 }
 
-/// What a search handler runs: `webSearchTool` or `imageSearchTool`
-/// `(settingsPath, query, maxResults)`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchRequest {
-    pub settings_path: String,
-    pub query: String,
-    pub max_results: f64,
+dto! {
+    /// What a search handler runs: `webSearchTool` or `imageSearchTool`
+    /// `(settingsPath, query, maxResults)`.
+    #[derive(Debug, Clone, PartialEq)] pub struct SearchRequest { pub settings_path: String, pub query: String, pub max_results: f64 }
 }
 
 /// What a search handler's first half comes to.
@@ -849,11 +805,7 @@ pub fn ai_read_url_finish(
     media_call_end(media_calls, sender, start.call);
     match outcome {
         Some(Ok(answer)) => answer,
-        _ => object(vec![
-            ("ok", JsonValue::Bool(false)),
-            ("error", text("The read failed.")),
-            ("errorCode", text("network")),
-        ]),
+        _ => jobj! { "ok" => false, "error" => "The read failed.", "errorCode" => "network" },
     }
 }
 
@@ -910,10 +862,7 @@ fn analyze_media_request(op: Option<&JsonValue>) -> Result<JsonValue, IpcError> 
         }
     };
     let requirements = js_string_or_empty_checked(prop_of(op, "requirements"))?;
-    Ok(object(vec![
-        ("mediaUrls", urls),
-        ("requirements", text(requirements)),
-    ]))
+    Ok(jobj! { "mediaUrls" => urls, "requirements" => text(requirements) })
 }
 
 /// What a media tool call runs: the tool of the handler and what it is given
@@ -939,13 +888,11 @@ pub enum MediaRequest {
     },
 }
 
-/// What `withMediaCallSignal(sender, run)` holds across the await of `run`:
-/// the call in flight, and the error the request's preparation threw (the
-/// callback failed before it reached the tool).
-#[derive(Debug)]
-pub struct MediaStart {
-    call: MediaCallId,
-    prep_error: Option<IpcError>,
+dto! {
+    /// What `withMediaCallSignal(sender, run)` holds across the await of `run`:
+    /// the call in flight, and the error the request's preparation threw (the
+    /// callback failed before it reached the tool).
+    #[derive(Debug)] pub struct MediaStart { call: MediaCallId, prep_error: Option<IpcError> }
 }
 
 impl MediaStart {
@@ -1119,7 +1066,7 @@ pub fn ai_save_sidecar(session_path: Option<&str>, data: Option<&JsonValue>) -> 
         let json = json_stringify_pretty(data?, 2);
         fs::write(sidecar_path, json).ok()
     })();
-    object(vec![("ok", JsonValue::Bool(saved.is_some()))])
+    jobj! { "ok" => JsonValue::Bool(saved.is_some()) }
 }
 
 /// `savedStyleBasedOn(value)`: a saved style's `basedOn` as it is stored and
@@ -1157,7 +1104,7 @@ fn style_templates_dir(host: &dyn AiIpcHost) -> String {
 }
 
 fn failure(error: String) -> JsonValue {
-    object(vec![("ok", JsonValue::Bool(false)), ("error", text(error))])
+    jobj! { "ok" => false, "error" => text(error) }
 }
 
 /// `ai:save-style-template`: stored in userData/style-templates/<name>.json
@@ -1191,15 +1138,13 @@ pub fn ai_save_style_template(
         };
         let based_on = saved_style_based_on(prop(data, "basedOn"));
         let mut record = without(&spread(Some(data)), &["basedOn"]);
-        if let Some(based_on) = based_on {
-            record.set("basedOn", text(based_on));
-        }
+        jset!(record, ?"basedOn" => based_on);
         record.set("name", text(safe_name.as_str()));
         write_json_atomic(
             &join(&[dir.as_str(), format!("{safe_name}.json").as_str()]),
             &JsonValue::Object(record),
         )?;
-        Ok(object(vec![("ok", JsonValue::Bool(true))]))
+        Ok(jobj! { "ok" => true })
     })();
     saved.unwrap_or_else(|error| failure(error.message))
 }
@@ -1241,11 +1186,7 @@ pub fn ai_list_style_templates(host: &dyn AiIpcHost) -> JsonValue {
             let created_at = coalesce(prop(&raw, "createdAt"), None)
                 .cloned()
                 .unwrap_or_else(|| text(""));
-            Some(object(vec![
-                ("name", name),
-                ("topic", topic),
-                ("createdAt", created_at),
-            ]))
+            Some(jobj! { "name" => name, "topic" => topic, "createdAt" => created_at })
         })
         .collect();
     JsonValue::Array(listed)
@@ -1277,35 +1218,18 @@ pub fn ai_load_style_template(host: &dyn AiIpcHost, name: Option<&JsonValue>) ->
         };
         // absent in files saved before the field existed, and in styles not saved from a template
         let based_on = saved_style_based_on(prop(&raw, "basedOn"));
-        let mut answer = Obj::new();
-        answer.set("ok", JsonValue::Bool(true));
-        answer.set("styleSkill", style_skill.clone());
-        answer.set(
-            "topic",
-            coalesce(prop(&raw, "topic"), None)
-                .cloned()
-                .unwrap_or_else(|| text("")),
-        );
-        if let Some(layout) = prop(&raw, "layout").filter(|layout| **layout != JsonValue::Null) {
-            answer.set("layout", layout.clone());
-        }
-        if let Some(based_on) = based_on {
-            answer.set("basedOn", text(based_on));
-        }
-        Ok(JsonValue::Object(answer))
+        Ok(
+            jobj! { "ok" => true, "styleSkill" => style_skill.clone(), "topic" => coalesce(prop(&raw, "topic"), None) .cloned() .unwrap_or_else(|| text("")), ?"layout" => prop(&raw, "layout").filter(|layout| **layout != JsonValue::Null), ?"basedOn" => based_on },
+        )
     })();
     loaded.unwrap_or_else(|error| failure(error.message))
 }
 
 // ---- picture insertion ----
 
-/// The `frame` of `addPicture`'s offset
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PictureOffset {
-    pub x: f64,
-    pub y: f64,
-    pub cx: f64,
-    pub cy: f64,
+dto! {
+    /// The `frame` of `addPicture`'s offset
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct PictureOffset { pub x: f64, pub y: f64, pub cx: f64, pub cy: f64 }
 }
 
 /// What the picture handlers use of the session's deck and the pptx engine. A
@@ -1538,7 +1462,7 @@ where
         Ok(session
             .deck
             .rebuild_slide(slide_index)?
-            .map(|slide| object(vec![("slide", slide), ("sourceId", text(id))])))
+            .map(|slide| jobj! { "slide" => slide, "sourceId" => text(id) }))
     })();
     match inserted {
         Ok(value) => {

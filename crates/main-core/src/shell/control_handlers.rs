@@ -109,10 +109,7 @@ fn fail(reason: &str, message: &str, detail: Option<JsonValue>) -> JsonValue {
     if let Some(detail) = detail {
         error.push(("detail", detail));
     }
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("error", object(error)),
-    ])
+    jobj! { "ok" => false, "error" => object(error) }
 }
 
 /// What the caller does next.
@@ -129,18 +126,11 @@ pub enum ControlStep<C> {
     Done(JsonValue),
 }
 
-/// The answer of the `await` the last step asked for.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ControlAnswer {
-    Script(Result<Option<JsonValue>, ScriptRejected>),
-    Waited,
-}
-
-/// `ask(wc, request, readyTimeoutMs)` between its `await`s.
-pub struct ControlRun<C> {
-    web_contents: C,
-    request: JsonValue,
-    deadline: f64,
+dto! {
+    /// The answer of the `await` the last step asked for.
+    #[derive(Debug, Clone, PartialEq)] pub enum ControlAnswer { Script(Result<Option<JsonValue>, ScriptRejected>), Waited, }
+    /// `ask(wc, request, readyTimeoutMs)` between its `await`s.
+    pub struct ControlRun<C> { web_contents: C, request: JsonValue, deadline: f64 }
 }
 
 fn not_ready() -> JsObject<JsonValue> {
@@ -237,9 +227,9 @@ impl<C: ControlContents + Clone> ControlRun<C> {
     }
 }
 
-/// the function `controlHandler(host)` returns
-pub struct ControlHandler<H: ControlHost> {
-    host: H,
+dto! {
+    /// the function `controlHandler(host)` returns
+    pub struct ControlHandler<H: ControlHost> { host: H }
 }
 
 /// `controlHandler(host)`
@@ -290,10 +280,9 @@ impl<H: ControlHost> ControlHandler<H> {
             }
             let target = field("target").unwrap_or(JsonValue::Null);
             if !target.truthy() {
-                return done(object(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    ("result", object(vec![("opened", string(&path))])),
-                ]));
+                return done(
+                    jobj! { "ok" => true, "result" => jobj! { "opened" => string(&path) } },
+                );
             }
             let tab = if had_existing {
                 existing
@@ -326,10 +315,10 @@ impl<H: ControlHost> ControlHandler<H> {
                         tab.kind,
                         flag_for(&expected)
                     ),
-                    Some(object(vec![("supported", JsonValue::Array(supported))])),
+                    Some(jobj! { "supported" => JsonValue::Array(supported) }),
                 ));
             }
-            let request = object(vec![("cmd", string("goto")), ("target", target)]);
+            let request = jobj! { "cmd" => string("goto"), "target" => target };
             let (run, step) =
                 ControlRun::begin(&mut self.host, tab.web_contents, request, ready_timeout);
             return (Some(run), step);
@@ -338,13 +327,10 @@ impl<H: ControlHost> ControlHandler<H> {
             return done(fail(
                 "file_not_open_in_gui",
                 &format!("{PRODUCT_NAME} does not have {path} open"),
-                Some(object(vec![(
-                    "suggestion",
-                    string(&format!("seuoffice open {path}")),
-                )])),
+                Some(jobj! { "suggestion" => string(&format!("seuoffice open {path}")) }),
             ));
         };
-        let request = object(vec![("cmd", string("selection"))]);
+        let request = jobj! { "cmd" => string("selection") };
         let (run, step) =
             ControlRun::begin(&mut self.host, tab.web_contents, request, ready_timeout);
         (Some(run), step)

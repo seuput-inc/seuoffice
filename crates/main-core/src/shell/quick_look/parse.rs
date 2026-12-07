@@ -204,12 +204,7 @@ fn slide_number(line: &str) -> Option<f64> {
 
 /// `parseSlidesFromText(text)`
 pub fn parse_slides_from_text(text: &str) -> (Vec<Slide>, bool) {
-    #[derive(PartialEq)]
-    enum Section {
-        Body,
-        Notes,
-        Other,
-    }
+    plain_enum! { #[derive(PartialEq)] enum Section { Body, Notes, Other, } }
     let mut slides: Vec<Slide> = Vec::new();
     let mut section = Section::Body;
 

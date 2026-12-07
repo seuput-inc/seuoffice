@@ -33,11 +33,10 @@ pub type GatewayTokenProvider =
 /// on every request.
 pub const GATEWAY_TOKEN_ENV: &str = "SEUOFFICE_AI_GATEWAY_TOKEN";
 
-/// The module state of `gateway-complete.ts`: `tokenProvider`. `None` is the
-/// environment variable.
-#[derive(Clone, Default)]
-pub struct GatewayState {
-    token_provider: Option<GatewayTokenProvider>,
+dto! {
+    /// The module state of `gateway-complete.ts`: `tokenProvider`. `None` is the
+    /// environment variable.
+    #[derive(Clone, Default)] pub struct GatewayState { token_provider: Option<GatewayTokenProvider> }
 }
 
 impl GatewayState {

@@ -11,13 +11,9 @@ pub use super::default_save_dir::PathProvider as SettingsPathProvider;
 /// `HWP_DEFAULT_FORMAT_KEY`
 pub const HWP_DEFAULT_FORMAT_KEY: &str = "hwpDefaultFormat";
 
-/// `HwpDefaultFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum HwpDefaultFormat {
-    #[serde(rename = "hwp")]
-    Hwp,
-    #[serde(rename = "hwpx")]
-    Hwpx,
+plain_enum! {
+    /// `HwpDefaultFormat`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)] pub enum HwpDefaultFormat { #[serde(rename = "hwp")] Hwp, #[serde(rename = "hwpx")] Hwpx, }
 }
 
 /// `normalizeHwpDefaultFormat(value)`

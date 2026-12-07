@@ -9,25 +9,9 @@
 //! The record keyed by platform is a [`PlatformTable`] whose fields follow the
 //! literal's key order. Sizes are `u64`.
 
+str_enum!(
 /// `McpRuntimePlatformKey`: the OS and chip pairs the app pins a download for
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpRuntimePlatformKey {
-    Win32X64,
-    DarwinArm64,
-    DarwinX64,
-    LinuxX64,
-}
-
-impl McpRuntimePlatformKey {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpRuntimePlatformKey::Win32X64 => "win32-x64",
-            McpRuntimePlatformKey::DarwinArm64 => "darwin-arm64",
-            McpRuntimePlatformKey::DarwinX64 => "darwin-x64",
-            McpRuntimePlatformKey::LinuxX64 => "linux-x64",
-        }
-    }
-}
+    pub enum McpRuntimePlatformKey (as_str) { Win32X64 => "win32-x64", DarwinArm64 => "darwin-arm64", DarwinX64 => "darwin-x64", LinuxX64 => "linux-x64" });
 
 /// `MCP_RUNTIME_PLATFORM_KEYS`
 pub const MCP_RUNTIME_PLATFORM_KEYS: [McpRuntimePlatformKey; 4] = [
@@ -37,13 +21,9 @@ pub const MCP_RUNTIME_PLATFORM_KEYS: [McpRuntimePlatformKey; 4] = [
     McpRuntimePlatformKey::LinuxX64,
 ];
 
-/// `Record<McpRuntimePlatformKey, T>`
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlatformTable<T> {
-    pub win32_x64: T,
-    pub darwin_arm64: T,
-    pub darwin_x64: T,
-    pub linux_x64: T,
+dto! {
+    /// `Record<McpRuntimePlatformKey, T>`
+    #[derive(Debug, Clone, PartialEq)] pub struct PlatformTable<T> { pub win32_x64: T, pub darwin_arm64: T, pub darwin_x64: T, pub linux_x64: T }
 }
 
 impl<T> PlatformTable<T> {
@@ -58,21 +38,9 @@ impl<T> PlatformTable<T> {
     }
 }
 
+str_enum!(
 /// `PinnedArchive['format']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArchiveFormat {
-    Zip,
-    TarGz,
-}
-
-impl ArchiveFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ArchiveFormat::Zip => "zip",
-            ArchiveFormat::TarGz => "tar.gz",
-        }
-    }
-}
+    pub enum ArchiveFormat (as_str) { Zip => "zip", TarGz => "tar.gz" });
 
 /// `PinnedArchive`
 #[derive(Debug, Clone, PartialEq)]
@@ -87,11 +55,9 @@ pub struct PinnedArchive {
     pub root: String,
 }
 
-/// `PinnedRuntime`
-#[derive(Debug, Clone, PartialEq)]
-pub struct PinnedRuntime {
-    pub version: String,
-    pub archives: PlatformTable<PinnedArchive>,
+dto! {
+    /// `PinnedRuntime`
+    #[derive(Debug, Clone, PartialEq)] pub struct PinnedRuntime { pub version: String, pub archives: PlatformTable<PinnedArchive> }
 }
 
 /// `PinnedPython`
@@ -103,12 +69,9 @@ pub struct PinnedPython {
     pub bytes: PlatformTable<u64>,
 }
 
-/// `McpRuntimePins`
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpRuntimePins {
-    pub node: PinnedRuntime,
-    pub uv: PinnedRuntime,
-    pub python: PinnedPython,
+dto! {
+    /// `McpRuntimePins`
+    #[derive(Debug, Clone, PartialEq)] pub struct McpRuntimePins { pub node: PinnedRuntime, pub uv: PinnedRuntime, pub python: PinnedPython }
 }
 
 const NODE_VERSION: &str = "26.13.0";

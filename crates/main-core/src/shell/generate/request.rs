@@ -17,32 +17,7 @@ use super::materials::{MaterialStatus, ext_of, material_key, summarize_materials
 use crate::packages::electron_utils::generate_handoff::GenerateHandoffTarget;
 use crate::shell::renderer_disposal::Failure;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestShapeError {
-    BadMode,
-    BadKind,
-    NoMaterial,
-    TooMany,
-    BadPath,
-    BadText,
-    ConvertNeedsOne,
-    ConvertSourceMismatch,
-}
-
-impl RequestShapeError {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RequestShapeError::BadMode => "bad-mode",
-            RequestShapeError::BadKind => "bad-kind",
-            RequestShapeError::NoMaterial => "no-material",
-            RequestShapeError::TooMany => "too-many",
-            RequestShapeError::BadPath => "bad-path",
-            RequestShapeError::BadText => "bad-text",
-            RequestShapeError::ConvertNeedsOne => "convert-needs-one",
-            RequestShapeError::ConvertSourceMismatch => "convert-source-mismatch",
-        }
-    }
-}
+str_enum!(pub enum RequestShapeError (as_str) { BadMode => "bad-mode", BadKind => "bad-kind", NoMaterial => "no-material", TooMany => "too-many", BadPath => "bad-path", BadText => "bad-text", ConvertNeedsOne => "convert-needs-one", ConvertSourceMismatch => "convert-source-mismatch" });
 
 /// `isAiTargetKind(value)`
 pub fn is_ai_target_kind(value: Option<&Value>) -> bool {
@@ -170,12 +145,9 @@ pub fn validate_generate_request(raw: &Value) -> Result<GenerateRequest, Request
     })
 }
 
-/// `PrepareError`: a shape error, or one of the two this step adds
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrepareError {
-    Shape(RequestShapeError),
-    NoReadableMaterial,
-    UnsavedMaterial,
+dto! {
+    /// `PrepareError`: a shape error, or one of the two this step adds
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum PrepareError { Shape(RequestShapeError), NoReadableMaterial, UnsavedMaterial, }
 }
 
 impl PrepareError {
@@ -188,19 +160,9 @@ impl PrepareError {
     }
 }
 
-/// What `prepareGenerateRequest` answers.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Prepared {
-    Ready {
-        request: GenerateRequest,
-        ready: Vec<MaterialStatus>,
-        excluded: Vec<MaterialStatus>,
-    },
-    Refused {
-        error: PrepareError,
-        unsaved: Option<Vec<MaterialStatus>>,
-        excluded: Option<Vec<MaterialStatus>>,
-    },
+dto! {
+    /// What `prepareGenerateRequest` answers.
+    #[derive(Debug, Clone, PartialEq)] pub enum Prepared { Ready { request: GenerateRequest, ready: Vec<MaterialStatus>, excluded: Vec<MaterialStatus>, }, Refused { error: PrepareError, unsaved: Option<Vec<MaterialStatus>>, excluded: Option<Vec<MaterialStatus>>, }, }
 }
 
 impl Prepared {
@@ -216,13 +178,7 @@ impl Prepared {
                 ready,
                 excluded,
             } => {
-                out.insert("ok".to_owned(), Value::Bool(true));
-                out.insert(
-                    "request".to_owned(),
-                    serde_json::to_value(request).expect("a request prints"),
-                );
-                out.insert("ready".to_owned(), list(ready));
-                out.insert("excluded".to_owned(), list(excluded));
+                sset!(out, "ok" => true, "request" => serde_json::to_value(request).expect("a request prints"), "ready" => list(ready), "excluded" => list(excluded));
             }
             Prepared::Refused {
                 error,
@@ -263,20 +219,11 @@ pub fn prepare_generate_request(
     }
 }
 
-/// A move-only inspection cursor. Every path is visited once, including after
-/// an earlier failure; the first failure in request order remains the result.
-#[derive(Debug)]
-pub struct PrepareRun {
-    request: GenerateRequest,
-    next: usize,
-    statuses: Vec<MaterialStatus>,
-    failure: Option<Failure>,
-}
-
-#[derive(Debug)]
-pub enum PrepareStep {
-    Done(Result<Prepared, Failure>),
-    Inspect { path: String, run: PrepareRun },
+dto! {
+    /// A move-only inspection cursor. Every path is visited once, including after
+    /// an earlier failure; the first failure in request order remains the result.
+    #[derive(Debug)] pub struct PrepareRun { request: GenerateRequest, next: usize, statuses: Vec<MaterialStatus>, failure: Option<Failure> }
+    #[derive(Debug)] pub enum PrepareStep { Done(Result<Prepared, Failure>), Inspect { path: String, run: PrepareRun }, }
 }
 
 pub fn prepare_generate_request_begin(raw: &Value) -> PrepareStep {

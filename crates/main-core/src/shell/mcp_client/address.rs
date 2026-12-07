@@ -30,16 +30,7 @@ pub enum AddressProblem {
     Unresolved,
 }
 
-impl AddressProblem {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AddressProblem::Invalid => "invalid",
-            AddressProblem::Scheme => "scheme",
-            AddressProblem::PublicHttp => "public-http",
-            AddressProblem::Unresolved => "unresolved",
-        }
-    }
-}
+impl_str_enum!(as_str AddressProblem { Invalid => "invalid", Scheme => "scheme", PublicHttp => "public-http", Unresolved => "unresolved" });
 
 /// `AddressCheck`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,10 +243,9 @@ pub fn plain_http_allowed_ip(ip: &str) -> bool {
     }
 }
 
-/// `Parsed`: the host of an http(s) URL with its brackets off, or the problem
-enum Parsed {
-    Url { https: bool, host: String },
-    Problem(AddressProblem),
+dto! {
+    /// `Parsed`: the host of an http(s) URL with its brackets off, or the problem
+    enum Parsed { Url { https: bool, host: String }, Problem(AddressProblem), }
 }
 
 fn parse(raw: &str) -> Parsed {

@@ -27,13 +27,10 @@ pub mod error_code {
     pub const URL_ELICITATION_REQUIRED: f64 = -32042.0;
 }
 
-/// `McpError`: `message` is the `Error`'s message, `MCP error ${code}:
-/// ${message}`; `data` is `undefined` when `None`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpError {
-    pub code: f64,
-    pub message: String,
-    pub data: Option<JsonValue>,
+dto! {
+    /// `McpError`: `message` is the `Error`'s message, `MCP error ${code}:
+    /// ${message}`; `data` is `undefined` when `None`.
+    #[derive(Debug, Clone, PartialEq)] pub struct McpError { pub code: f64, pub message: String, pub data: Option<JsonValue> }
 }
 
 impl McpError {
@@ -57,11 +54,7 @@ fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
 
 /// The answer to a request: `{ result, jsonrpc: '2.0', id }`
 pub fn result_response(id: JsonValue, result: JsonValue) -> JsonValue {
-    object(vec![
-        ("result", result),
-        ("jsonrpc", JsonValue::String(JSONRPC_VERSION.into())),
-        ("id", id),
-    ])
+    jobj! { "result" => result, "jsonrpc" => JsonValue::String(JSONRPC_VERSION.into()), "id" => id }
 }
 
 /// The error answer to a request: `{ jsonrpc: '2.0', id, error: { code,
@@ -79,33 +72,18 @@ pub fn error_response(
     if let Some(data) = data {
         error.push(("data", data));
     }
-    object(vec![
-        ("jsonrpc", JsonValue::String(JSONRPC_VERSION.into())),
-        ("id", id),
-        ("error", object(error)),
-    ])
+    jobj! { "jsonrpc" => JsonValue::String(JSONRPC_VERSION.into()), "id" => id, "error" => object(error) }
 }
 
 /// An outgoing request: `{ ...request, jsonrpc: '2.0', id }`, the request
 /// being `{ method, params }` with `params` left out when `None`
 pub fn request(method: &str, params: Option<JsonValue>, id: f64) -> JsonValue {
-    let mut entries = vec![("method", JsonValue::String(method.into()))];
-    if let Some(params) = params {
-        entries.push(("params", params));
-    }
-    entries.push(("jsonrpc", JsonValue::String(JSONRPC_VERSION.into())));
-    entries.push(("id", JsonValue::Number(id)));
-    object(entries)
+    jobj! { "method" => JsonValue::String(method.into()), ?"params" => params, "jsonrpc" => JsonValue::String(JSONRPC_VERSION.into()), "id" => id }
 }
 
 /// An outgoing notification: `{ ...notification, jsonrpc: '2.0' }`
 pub fn notification(method: &str, params: Option<JsonValue>) -> JsonValue {
-    let mut entries = vec![("method", JsonValue::String(method.into()))];
-    if let Some(params) = params {
-        entries.push(("params", params));
-    }
-    entries.push(("jsonrpc", JsonValue::String(JSONRPC_VERSION.into())));
-    object(entries)
+    jobj! { "method" => JsonValue::String(method.into()), ?"params" => params, "jsonrpc" => JsonValue::String(JSONRPC_VERSION.into()) }
 }
 
 /// zod 4.6.7 parsing as the SDK's schemas use it. What a peer sends is read as
@@ -300,12 +278,10 @@ pub mod schema {
             .collect()
     }
 
-    /// what is left of a key's absence: `optional` lets it be missing,
-    /// `defaulted` fills it in
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Rung {
-        Optional,
-        Defaulted,
+    plain_enum! {
+        /// what is left of a key's absence: `optional` lets it be missing,
+        /// `defaulted` fills it in
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Rung { Optional, Defaulted, }
     }
 
     /// what an object does with the keys its shape does not name
@@ -411,11 +387,7 @@ pub mod schema {
         }
     }
 
-    struct Payload {
-        value: Option<JsonValue>,
-        issues: Vec<Issue>,
-        aborted: bool,
-    }
+    dto! { struct Payload { value: Option<JsonValue>, issues: Vec<Issue>, aborted: bool } }
 
     impl Payload {
         fn ok(value: Option<JsonValue>) -> Payload {
@@ -1149,48 +1121,36 @@ pub mod schema {
     }
 
     fn request_meta() -> Schema {
-        loose_object(shape(vec![
-            ("progressToken", union(vec![string(), int()]).optional()),
-            (
-                "io.modelcontextprotocol/related-task",
-                object(shape(vec![("taskId", string())])).optional(),
-            ),
-        ]))
+        mcp_loose! { "progressToken" => union(vec![string(), int()]).optional(), "io.modelcontextprotocol/related-task" => mcp_obj! { "taskId" => string() }.optional() }
     }
 
     fn base_request_params() -> Schema {
-        object(shape(vec![("_meta", request_meta().optional())]))
+        mcp_obj! { "_meta" => request_meta().optional() }
     }
 
     /// `RequestSchema`
     fn request_schema() -> Schema {
-        object(shape(vec![
-            ("method", string()),
-            ("params", base_request_params().loose().optional()),
-        ]))
+        mcp_obj! { "method" => string(), "params" => base_request_params().loose().optional() }
     }
 
     fn notifications_params() -> Schema {
-        object(shape(vec![("_meta", request_meta().optional())]))
+        mcp_obj! { "_meta" => request_meta().optional() }
     }
 
     /// `NotificationSchema`
     fn notification_schema() -> Schema {
-        object(shape(vec![
-            ("method", string()),
-            ("params", notifications_params().loose().optional()),
-        ]))
+        mcp_obj! { "method" => string(), "params" => notifications_params().loose().optional() }
     }
 
     /// `ResultSchema`
     pub fn result() -> Schema {
-        loose_object(shape(vec![("_meta", request_meta().optional())]))
+        mcp_loose! { "_meta" => request_meta().optional() }
     }
 
     /// `JSONRPCRequestSchema`
     pub fn jsonrpc_request() -> Schema {
         object(
-            shape(vec![("jsonrpc", literal("2.0")), ("id", request_id())])
+            mcp_shape! { "jsonrpc" => literal("2.0"), "id" => request_id() }
                 .into_iter()
                 .chain(request_schema().shape())
                 .collect(),
@@ -1201,7 +1161,7 @@ pub mod schema {
     /// `JSONRPCNotificationSchema`
     pub fn jsonrpc_notification() -> Schema {
         object(
-            shape(vec![("jsonrpc", literal("2.0"))])
+            mcp_shape! { "jsonrpc" => literal("2.0") }
                 .into_iter()
                 .chain(notification_schema().shape())
                 .collect(),
@@ -1211,28 +1171,13 @@ pub mod schema {
 
     /// `JSONRPCResultResponseSchema`
     pub fn jsonrpc_result_response() -> Schema {
-        object(shape(vec![
-            ("jsonrpc", literal("2.0")),
-            ("id", request_id()),
-            ("result", result()),
-        ]))
-        .strict()
+        mcp_obj! { "jsonrpc" => literal("2.0"), "id" => request_id(), "result" => result() }
+            .strict()
     }
 
     /// `JSONRPCErrorResponseSchema`
     pub fn jsonrpc_error_response() -> Schema {
-        object(shape(vec![
-            ("jsonrpc", literal("2.0")),
-            ("id", request_id().optional()),
-            (
-                "error",
-                object(shape(vec![
-                    ("code", int()),
-                    ("message", string()),
-                    ("data", unknown().optional()),
-                ])),
-            ),
-        ]))
+        mcp_obj! { "jsonrpc" => literal("2.0"), "id" => request_id().optional(), "error" => mcp_obj! { "code" => int(), "message" => string(), "data" => unknown().optional() } }
         .strict()
     }
 
@@ -1252,89 +1197,36 @@ pub mod schema {
     }
 
     fn icons() -> Schema {
-        array(object(shape(vec![
-            ("src", string()),
-            ("mimeType", string().optional()),
-            ("sizes", array(string()).optional()),
-            ("theme", enum_of(&["light", "dark"]).optional()),
-        ])))
+        array(mcp_obj! { "src" => string(), "mimeType" => string().optional(), "sizes" => array(string()).optional(), "theme" => enum_of(&["light", "dark"]).optional() })
         .optional()
     }
 
     fn base_metadata() -> Shape {
-        shape(vec![("name", string()), ("title", string().optional())])
+        mcp_shape! { "name" => string(), "title" => string().optional() }
     }
 
     fn implementation() -> Schema {
-        object(base_metadata()).extend(shape(vec![
-            ("icons", icons()),
-            ("version", string()),
-            ("websiteUrl", string().optional()),
-            ("description", string().optional()),
-        ]))
+        object(base_metadata()).extend(mcp_shape! { "icons" => icons(), "version" => string(), "websiteUrl" => string().optional(), "description" => string().optional() })
     }
 
     fn server_tasks_capability() -> Schema {
-        loose_object(shape(vec![
-            ("list", object_like().optional()),
-            ("cancel", object_like().optional()),
-            (
-                "requests",
-                loose_object(shape(vec![(
-                    "tools",
-                    loose_object(shape(vec![("call", object_like().optional())])).optional(),
-                )]))
-                .optional(),
-            ),
-        ]))
+        mcp_loose! { "list" => object_like().optional(), "cancel" => object_like().optional(), "requests" => mcp_loose! { "tools" => mcp_loose! { "call" => object_like().optional() }.optional() }
+        .optional() }
     }
 
     /// `ServerCapabilitiesSchema`
     pub fn server_capabilities() -> Schema {
-        object(shape(vec![
-            ("experimental", record(object_like()).optional()),
-            ("logging", object_like().optional()),
-            ("completions", object_like().optional()),
-            (
-                "prompts",
-                object(shape(vec![("listChanged", boolean().optional())])).optional(),
-            ),
-            (
-                "resources",
-                object(shape(vec![
-                    ("subscribe", boolean().optional()),
-                    ("listChanged", boolean().optional()),
-                ]))
-                .optional(),
-            ),
-            (
-                "tools",
-                object(shape(vec![("listChanged", boolean().optional())])).optional(),
-            ),
-            ("tasks", server_tasks_capability().optional()),
-            ("extensions", record(object_like()).optional()),
-        ]))
+        mcp_obj! { "experimental" => record(object_like()).optional(), "logging" => object_like().optional(), "completions" => object_like().optional(), "prompts" => mcp_obj! { "listChanged" => boolean().optional() }.optional(), "resources" => mcp_obj! { "subscribe" => boolean().optional(), "listChanged" => boolean().optional() }
+        .optional(), "tools" => mcp_obj! { "listChanged" => boolean().optional() }.optional(), "tasks" => server_tasks_capability().optional(), "extensions" => record(object_like()).optional() }
     }
 
     /// `InitializeResultSchema`
     pub fn initialize_result() -> Schema {
-        result().extend(shape(vec![
-            ("protocolVersion", string()),
-            ("capabilities", server_capabilities()),
-            ("serverInfo", implementation()),
-            ("instructions", string().optional()),
-        ]))
+        result().extend(mcp_shape! { "protocolVersion" => string(), "capabilities" => server_capabilities(), "serverInfo" => implementation(), "instructions" => string().optional() })
     }
 
     fn annotations() -> Schema {
-        object(shape(vec![
-            (
-                "audience",
-                array(enum_of(&["user", "assistant"])).optional(),
-            ),
-            ("priority", number_between(0.0, 1.0).optional()),
-            ("lastModified", iso_datetime_offset().optional()),
-        ]))
+        mcp_obj! { "audience" => array(enum_of(&["user", "assistant"])).optional(), "priority" => number_between(0.0, 1.0).optional(), "lastModified" => iso_datetime_offset().optional() }
     }
 
     fn meta_record() -> Schema {
@@ -1342,54 +1234,20 @@ pub mod schema {
     }
 
     fn resource_contents() -> Shape {
-        shape(vec![
-            ("uri", string()),
-            ("mimeType", string().optional()),
-            ("_meta", meta_record()),
-        ])
+        mcp_shape! { "uri" => string(), "mimeType" => string().optional(), "_meta" => meta_record() }
     }
 
     fn content_block() -> Schema {
-        let text_content = object(shape(vec![
-            ("type", literal("text")),
-            ("text", string()),
-            ("annotations", annotations().optional()),
-            ("_meta", meta_record()),
-        ]));
-        let image_content = object(shape(vec![
-            ("type", literal("image")),
-            ("data", base64()),
-            ("mimeType", string()),
-            ("annotations", annotations().optional()),
-            ("_meta", meta_record()),
-        ]));
-        let audio_content = object(shape(vec![
-            ("type", literal("audio")),
-            ("data", base64()),
-            ("mimeType", string()),
-            ("annotations", annotations().optional()),
-            ("_meta", meta_record()),
-        ]));
+        let text_content = mcp_obj! { "type" => literal("text"), "text" => string(), "annotations" => annotations().optional(), "_meta" => meta_record() };
+        let image_content = mcp_obj! { "type" => literal("image"), "data" => base64(), "mimeType" => string(), "annotations" => annotations().optional(), "_meta" => meta_record() };
+        let audio_content = mcp_obj! { "type" => literal("audio"), "data" => base64(), "mimeType" => string(), "annotations" => annotations().optional(), "_meta" => meta_record() };
         let mut resource_shape = base_metadata();
         resource_shape.push(("icons".to_owned(), icons()));
-        resource_shape.extend(shape(vec![
-            ("uri", string()),
-            ("description", string().optional()),
-            ("mimeType", string().optional()),
-            ("size", number().optional()),
-            ("annotations", annotations().optional()),
-            ("_meta", loose_object(Vec::new()).optional()),
-            ("type", literal("resource_link")),
-        ]));
+        resource_shape.extend(mcp_shape! { "uri" => string(), "description" => string().optional(), "mimeType" => string().optional(), "size" => number().optional(), "annotations" => annotations().optional(), "_meta" => loose_object(Vec::new()).optional(), "type" => literal("resource_link") });
         let resource_link = object(resource_shape);
-        let text_resource = object(resource_contents()).extend(shape(vec![("text", string())]));
-        let blob_resource = object(resource_contents()).extend(shape(vec![("blob", base64())]));
-        let embedded = object(shape(vec![
-            ("type", literal("resource")),
-            ("resource", union(vec![text_resource, blob_resource])),
-            ("annotations", annotations().optional()),
-            ("_meta", meta_record()),
-        ]));
+        let text_resource = object(resource_contents()).extend(mcp_shape! { "text" => string() });
+        let blob_resource = object(resource_contents()).extend(mcp_shape! { "blob" => base64() });
+        let embedded = mcp_obj! { "type" => literal("resource"), "resource" => union(vec![text_resource, blob_resource]), "annotations" => annotations().optional(), "_meta" => meta_record() };
         union(vec![
             text_content,
             image_content,
@@ -1400,117 +1258,53 @@ pub mod schema {
     }
 
     fn tool_schema_object() -> Schema {
-        object(shape(vec![
-            ("type", literal("object")),
-            ("properties", record(object_like()).optional()),
-            ("required", array(string()).optional()),
-        ]))
+        mcp_obj! { "type" => literal("object"), "properties" => record(object_like()).optional(), "required" => array(string()).optional() }
         .catchall(unknown())
     }
 
     fn tool() -> Schema {
         let mut fields = base_metadata();
         fields.push(("icons".to_owned(), icons()));
-        fields.extend(shape(vec![
-            ("description", string().optional()),
-            ("inputSchema", tool_schema_object()),
-            ("outputSchema", tool_schema_object().optional()),
-            (
-                "annotations",
-                object(shape(vec![
-                    ("title", string().optional()),
-                    ("readOnlyHint", boolean().optional()),
-                    ("destructiveHint", boolean().optional()),
-                    ("idempotentHint", boolean().optional()),
-                    ("openWorldHint", boolean().optional()),
-                ]))
-                .optional(),
-            ),
-            (
-                "execution",
-                object(shape(vec![(
-                    "taskSupport",
-                    enum_of(&["required", "optional", "forbidden"]).optional(),
-                )]))
-                .optional(),
-            ),
-            ("_meta", meta_record()),
-        ]));
+        fields.extend(mcp_shape! { "description" => string().optional(), "inputSchema" => tool_schema_object(), "outputSchema" => tool_schema_object().optional(), "annotations" => mcp_obj! { "title" => string().optional(), "readOnlyHint" => boolean().optional(), "destructiveHint" => boolean().optional(), "idempotentHint" => boolean().optional(), "openWorldHint" => boolean().optional() }
+                .optional(), "execution" => mcp_obj! { "taskSupport" => enum_of(&["required", "optional", "forbidden"]).optional() }
+                .optional(), "_meta" => meta_record() });
         object(fields)
     }
 
     /// `ListToolsResultSchema`
     pub fn list_tools_result() -> Schema {
-        result().extend(shape(vec![
-            ("nextCursor", string().optional()),
-            ("tools", array(tool())),
-        ]))
+        result()
+            .extend(mcp_shape! { "nextCursor" => string().optional(), "tools" => array(tool()) })
     }
 
     /// `CallToolResultSchema`
     pub fn call_tool_result() -> Schema {
-        result().extend(shape(vec![
-            (
-                "content",
-                array(content_block()).default_value(JsonValue::Array(Vec::new())),
-            ),
-            ("structuredContent", record(unknown()).optional()),
-            ("isError", boolean().optional()),
-        ]))
+        result().extend(mcp_shape! { "content" => array(content_block()).default_value(JsonValue::Array(Vec::new())), "structuredContent" => record(unknown()).optional(), "isError" => boolean().optional() })
     }
 
     /// `ToolListChangedNotificationSchema`
     pub fn tool_list_changed_notification() -> Schema {
-        notification_schema().extend(shape(vec![
-            ("method", literal("notifications/tools/list_changed")),
-            ("params", notifications_params().optional()),
-        ]))
+        notification_schema().extend(mcp_shape! { "method" => literal("notifications/tools/list_changed"), "params" => notifications_params().optional() })
     }
 
     /// `InitializedNotificationSchema`
     pub fn initialized_notification() -> Schema {
-        notification_schema().extend(shape(vec![
-            ("method", literal("notifications/initialized")),
-            ("params", notifications_params().optional()),
-        ]))
+        notification_schema().extend(mcp_shape! { "method" => literal("notifications/initialized"), "params" => notifications_params().optional() })
     }
 
     /// `CancelledNotificationSchema`
     pub fn cancelled_notification() -> Schema {
-        notification_schema().extend(shape(vec![
-            ("method", literal("notifications/cancelled")),
-            (
-                "params",
-                notifications_params().extend(shape(vec![
-                    ("requestId", request_id().optional()),
-                    ("reason", string().optional()),
-                ])),
-            ),
-        ]))
+        notification_schema().extend(mcp_shape! { "method" => literal("notifications/cancelled"), "params" => notifications_params().extend(mcp_shape! { "requestId" => request_id().optional(), "reason" => string().optional() }) })
     }
 
     /// `ProgressNotificationSchema`
     pub fn progress_notification() -> Schema {
-        notification_schema().extend(shape(vec![
-            ("method", literal("notifications/progress")),
-            (
-                "params",
-                notifications_params().extend(shape(vec![
-                    ("progress", number()),
-                    ("total", number().optional()),
-                    ("message", string().optional()),
-                    ("progressToken", union(vec![string(), int()])),
-                ])),
-            ),
-        ]))
+        notification_schema().extend(mcp_shape! { "method" => literal("notifications/progress"), "params" => notifications_params().extend(mcp_shape! { "progress" => number(), "total" => number().optional(), "message" => string().optional(), "progressToken" => union(vec![string(), int()]) }) })
     }
 
     /// `PingRequestSchema`
     pub fn ping_request() -> Schema {
-        request_schema().extend(shape(vec![
-            ("method", literal("ping")),
-            ("params", base_request_params().optional()),
-        ]))
+        request_schema().extend(mcp_shape! { "method" => literal("ping"), "params" => base_request_params().optional() })
     }
 
     /// `isJSONRPCRequest(value)`

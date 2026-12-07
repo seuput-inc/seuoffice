@@ -1,47 +1,10 @@
 //! Owned, request-authorized mutations of project instructions and memory.
 use super::*;
+use crate::common::JsonExt;
 use crate::packages::project_store::ProjectChangedPart;
 use crate::shell::projects::write_guard::{Authorize, ProjectWriteGuard};
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum MutationRequest {
-    SaveInstructions {
-        project_id: String,
-        text: String,
-    },
-    SaveMemory {
-        project_id: String,
-        text: String,
-    },
-    EditMemory {
-        project_id: String,
-        change: ProjectMemoryOp,
-        by: MemoryEditor,
-    },
-    ApplyMemoryConsolidation {
-        project_id: String,
-        entries: Vec<JsonValue>,
-    },
-    UndoMemoryConsolidation {
-        project_id: String,
-        backup_name: String,
-    },
-    AddIgnore {
-        project_id: String,
-        rel_path: String,
-    },
-    RemoveIgnore {
-        project_id: String,
-        rel_path: String,
-    },
-    RenameProject {
-        project_id: String,
-        name: String,
-    },
-    RetryUnwritable {
-        project_id: String,
-    },
-}
+plain_enum! { #[derive(Debug, Clone, PartialEq)] pub enum MutationRequest { SaveInstructions { project_id: String, text: String, }, SaveMemory { project_id: String, text: String, }, EditMemory { project_id: String, change: ProjectMemoryOp, by: MemoryEditor, }, ApplyMemoryConsolidation { project_id: String, entries: Vec<JsonValue>, }, UndoMemoryConsolidation { project_id: String, backup_name: String, }, AddIgnore { project_id: String, rel_path: String, }, RemoveIgnore { project_id: String, rel_path: String, }, RenameProject { project_id: String, name: String, }, RetryUnwritable { project_id: String, }, } }
 impl MutationRequest {
     pub fn project_id(&self) -> &str {
         match self {
@@ -58,44 +21,12 @@ impl MutationRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct MutationResult {
-    pub reply: JsonValue,
-    pub changed: Option<ProjectChangedPart>,
-    pub warnings: Vec<(String, String)>,
-}
-pub enum MutationPreparation {
-    Done(MutationResult),
-    Write(Box<MutationWrite>),
-}
-
-/// A plan holds only owned, Send data; it never retains a guide or host callback.
-pub struct MutationWrite {
-    request: MutationRequest,
-    authority: ContextAuthority,
-    root: String,
-    data_dir: String,
-    platform: String,
-    fresh_identity: Option<String>,
-    rename_date: Option<Result<String, GuideError>>,
-    pending_id_fix: bool,
-    memory_context: Option<MemoryOpContext>,
-    backup_at: Option<f64>,
-    backup_name: Option<String>,
-    identity_done: bool,
-    retained: Vec<String>,
-    diagnostics: Vec<String>,
-}
-pub enum MutationAcknowledgement {
-    Done {
-        result: MutationResult,
-        authority: Box<ContextAuthority>,
-        unwritable: bool,
-        warning: Option<String>,
-        retained: Vec<String>,
-        identified: bool,
-    },
-    NeedBackupName(Box<MutationWrite>),
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct MutationResult { pub reply: JsonValue, pub changed: Option<ProjectChangedPart>, pub warnings: Vec<(String, String)> } }
+plain_enum! {
+    pub enum MutationPreparation { Done(MutationResult), Write(Box<MutationWrite>), }
+    /// A plan holds only owned, Send data; it never retains a guide or host callback.
+    pub struct MutationWrite { request: MutationRequest, authority: ContextAuthority, root: String, data_dir: String, platform: String, fresh_identity: Option<String>, rename_date: Option<Result<String, GuideError>>, pending_id_fix: bool, memory_context: Option<MemoryOpContext>, backup_at: Option<f64>, backup_name: Option<String>, identity_done: bool, retained: Vec<String>, diagnostics: Vec<String> }
+    pub enum MutationAcknowledgement { Done { result: MutationResult, authority: Box<ContextAuthority>, unwritable: bool, warning: Option<String>, retained: Vec<String>, identified: bool, }, NeedBackupName(Box<MutationWrite>), }
 }
 
 fn reply<T: serde::Serialize>(value: &T, changed: Option<ProjectChangedPart>) -> MutationResult {
@@ -388,10 +319,7 @@ impl MutationWrite {
         let authority = self.authority.clone();
         let mut guarded = |effect: &mut dyn FnMut() -> Result<(), NodeError>| {
             if !authority.is_current(&read_projects_settings(settings_path)) {
-                let error = NodeError {
-                    code: None,
-                    message: "project authority changed while writing".into(),
-                };
+                let error = NodeError::plain("project authority changed while writing");
                 owner_error = Some(error.clone());
                 return Err(error);
             }
@@ -413,7 +341,6 @@ impl MutationWrite {
             result
         };
         let performed = self.perform(&guard, settings_path, &mut guarded);
-        drop(guarded);
         if let Some(error) = owner_error {
             return Err(error.into());
         }
@@ -452,10 +379,7 @@ impl MutationWrite {
                 },
                 |from, to| {
                     if rejected.get() {
-                        return Err(NodeError {
-                            code: None,
-                            message: "project authority changed while writing".into(),
-                        });
+                        return Err(NodeError::plain("project authority changed while writing"));
                     }
                     commit(from, to)
                 },
@@ -478,10 +402,7 @@ impl MutationWrite {
     }
 }
 
-enum Performed {
-    Done(MutationResult, Option<(ProjectHashedFile, String)>),
-    BackupCollision,
-}
+plain_enum! { enum Performed { Done(MutationResult, Option<(ProjectHashedFile, String)>), BackupCollision, } }
 
 impl MutationWrite {
     fn write_text(
@@ -848,10 +769,7 @@ fn identity_needs_fix(
     platform: &str,
 ) -> bool {
     let file_id = match json_parse(text) {
-        Ok(JsonValue::Object(raw)) => match raw.get("id") {
-            Some(JsonValue::String(id)) => Some(id.clone()),
-            _ => None,
-        },
+        Ok(JsonValue::Object(raw)) => raw.str_field("id").map(str::to_owned),
         _ => None,
     };
     file_id
@@ -974,10 +892,7 @@ mod tests {
             &path,
             |effect| {
                 if identity_published {
-                    return Err(NodeError {
-                        code: None,
-                        message: "owner revoked".into(),
-                    });
+                    return Err(NodeError::plain("owner revoked"));
                 }
                 let result = effect();
                 identity_published = read_project_file(&root, Some(".seuoffice")).is_some();

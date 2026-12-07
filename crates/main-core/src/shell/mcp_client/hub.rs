@@ -56,6 +56,7 @@
 //! [`LocalConnection::abort_app`]), and `onToolsChanged` / `onStateChanged`
 //! unsubscribe handles (see above).
 
+use crate::common::JsonExt;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -114,43 +115,16 @@ pub type ConnId = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ticket(pub u64);
 
-/// What a public method that awaits answers: the value, or a ticket whose
-/// value [`McpHub::take_settled`] hands out later
-#[derive(Debug, Clone, PartialEq)]
-pub enum Reply<T> {
-    Now(T),
-    Later(Ticket),
-}
-
-/// `RemoteMcpError['reason']` (`RemoteMcpErrorReason`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteReason {
-    Unreachable,
-    HttpError,
-    Timeout,
-    Aborted,
-    RefusedRedirect,
-    InsecureAddress,
-    LoginRequired,
-    ServerError,
-}
-
-/// `LocalMcpError['reason']` (`LocalMcpErrorReason`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalReason {
-    Disabled,
-    ReviewRequired,
-    StartFailed,
-    RuntimeMissing,
-    Unreachable,
-    Timeout,
-}
-
-/// `LocalLaunchProblem | 'did-not-start'`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalProblem {
-    Launch(LocalLaunchProblem),
-    DidNotStart,
+dto! {
+    /// What a public method that awaits answers: the value, or a ticket whose
+    /// value [`McpHub::take_settled`] hands out later
+    #[derive(Debug, Clone, PartialEq)] pub enum Reply<T> { Now(T), Later(Ticket), }
+    /// `RemoteMcpError['reason']` (`RemoteMcpErrorReason`)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RemoteReason { Unreachable, HttpError, Timeout, Aborted, RefusedRedirect, InsecureAddress, LoginRequired, ServerError, }
+    /// `LocalMcpError['reason']` (`LocalMcpErrorReason`)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum LocalReason { Disabled, ReviewRequired, StartFailed, RuntimeMissing, Unreachable, Timeout, }
+    /// `LocalLaunchProblem | 'did-not-start'`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum LocalProblem { Launch(LocalLaunchProblem), DidNotStart, }
 }
 
 /// What an operation of a connection rejects with, as far as the hub tells the
@@ -348,7 +322,7 @@ fn quoted(value: &str) -> String {
 }
 
 fn refusal(error: String) -> JsonValue {
-    object(vec![("ok", JsonValue::Bool(false)), ("error", text(error))])
+    jobj! { "ok" => false, "error" => text(error) }
 }
 
 mod words {
@@ -409,13 +383,9 @@ mod words {
     }
 }
 
-/// `StopReason`: the keys of `TEXT.stopped`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopReason {
-    Cancelled,
-    Disabled,
-    Removed,
-    Closing,
+plain_enum! {
+    /// `StopReason`: the keys of `TEXT.stopped`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum StopReason { Cancelled, Disabled, Removed, Closing, }
 }
 
 /// What went wrong with a connection, a listing or a call
@@ -486,26 +456,20 @@ fn trouble_of(error: Option<&ConnError>, aborted: Option<StopReason>) -> Trouble
 
 fn answer_json(answer: &McpCallAnswer) -> JsonValue {
     match answer {
-        McpCallAnswer::Answered { output, is_error } => object(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("output", text(output.as_str())),
-            ("isError", JsonValue::Bool(*is_error)),
-        ]),
+        McpCallAnswer::Answered { output, is_error } => {
+            jobj! { "ok" => true, "output" => text(output.as_str()), "isError" => *is_error }
+        }
         McpCallAnswer::Failed { error } => refusal(error.clone()),
     }
 }
 
 /// `{ ok: false, problem, detail? }`
 fn invalid(problem: &str, detail: Option<&str>) -> JsonValue {
-    let mut entries = vec![("ok", JsonValue::Bool(false)), ("problem", text(problem))];
-    if let Some(detail) = detail {
-        entries.push(("detail", text(detail)));
-    }
-    object(entries)
+    jobj! { "ok" => false, "problem" => text(problem), ?"detail" => detail }
 }
 
 fn ok_json() -> JsonValue {
-    object(vec![("ok", JsonValue::Bool(true))])
+    jobj! { "ok" => true }
 }
 
 // ---- per-server state ----------------------------------------------------------
@@ -530,18 +494,11 @@ struct Live {
     unsubscribed: bool,
 }
 
-/// The `AbortController` of a sign-in
-struct SignInCtl {
-    op: OpId,
-    conn: ConnId,
-    aborted: bool,
-}
-
-/// `Call`
-struct CallEntry {
-    server_id: String,
-    caller: String,
-    run: u64,
+dto! {
+    /// The `AbortController` of a sign-in
+    struct SignInCtl { op: OpId, conn: ConnId, aborted: bool }
+    /// `Call`
+    struct CallEntry { server_id: String, caller: String, run: u64 }
 }
 
 /// One running `call(...)`: the controller and the coroutine
@@ -574,11 +531,7 @@ enum RunPhase {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopKind {
-    Disabled,
-    Removed,
-}
+plain_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum StopKind { Disabled, Removed, } }
 
 impl StopKind {
     fn reason(self) -> StopReason {
@@ -589,11 +542,7 @@ impl StopKind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Target {
-    Local(ConnId),
-    Remote(ConnId),
-}
+plain_enum! { #[derive(Debug, Clone, Copy)] enum Target { Local(ConnId), Remote(ConnId), } }
 
 /// who gets the end of a `relist`
 enum ListingOwner {
@@ -605,12 +554,9 @@ enum ListingOwner {
     Quiet,
 }
 
-/// the parts of a server the coroutines keep across an await
-#[derive(Clone)]
-struct SrvRef {
-    id: String,
-    name: String,
-    kind: McpServerKind,
+dto! {
+    /// the parts of a server the coroutines keep across an await
+    #[derive(Clone)] struct SrvRef { id: String, name: String, kind: McpServerKind }
 }
 
 impl SrvRef {
@@ -760,13 +706,10 @@ fn strings_of(value: Option<&JsonValue>) -> Vec<String> {
 
 /// a stored server read back from the form the listing functions work on
 fn config_of(json: &JsonValue) -> Option<McpServerConfig> {
-    normalize_mcp_servers_file(&object(vec![(
-        "servers",
-        JsonValue::Array(vec![json.clone()]),
-    )]))
-    .servers
-    .into_iter()
-    .next()
+    normalize_mcp_servers_file(&jobj! { "servers" => JsonValue::Array(vec![json.clone()]) })
+        .servers
+        .into_iter()
+        .next()
 }
 
 fn problem_key(problem: LocalProblem) -> McpLaunchProblemKey {
@@ -837,21 +780,19 @@ fn with_key(headers: &JsObject<String>, key: &str) -> JsObject<String> {
     out
 }
 
-/// What the hub keeps of one `parsePaste`
-struct HeldPaste {
-    servers: Vec<PastedServer>,
-    at: f64,
+dto! {
+    /// What the hub keeps of one `parsePaste`
+    struct HeldPaste { servers: Vec<PastedServer>, at: f64 }
 }
 
 /// `HubResult`: a method that writes the store; `Err` is the rejection
 pub type HubResult<T> = Result<T, NodeError>;
 
-/// One run of the microtask `notify()` queues: what the `onChanged` listeners
-/// read when it ran. `view` is `settingsView()` at that moment (the listener of
-/// `hub-ipc` sends it to the shell window and broadcasts `mcp-tools:changed`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChangedNotice {
-    pub view: JsonValue,
+dto! {
+    /// One run of the microtask `notify()` queues: what the `onChanged` listeners
+    /// read when it ran. `view` is `settingsView()` at that moment (the listener of
+    /// `hub-ipc` sends it to the shell window and broadcasts `mcp-tools:changed`).
+    #[derive(Debug, Clone, PartialEq)] pub struct ChangedNotice { pub view: JsonValue }
 }
 
 /// The hub: state of `createMcpHub(deps)`
@@ -1493,10 +1434,9 @@ impl<'h> McpHub<'h> {
                 }
                 let answer = match result {
                     SignInResult::Ok => ok_json(),
-                    SignInResult::Failed(reason) => object(vec![
-                        ("ok", JsonValue::Bool(false)),
-                        ("reason", text(reason)),
-                    ]),
+                    SignInResult::Failed(reason) => {
+                        jobj! { "ok" => false, "reason" => text(reason) }
+                    }
                 };
                 self.settle(ticket, HubAnswer::SignIn(answer));
             }
@@ -2018,15 +1958,8 @@ impl<'h> McpHub<'h> {
         for e in map_server_tool_names(&server.name, &names) {
             out.set(
                 e.original.as_str(),
-                object(vec![
-                    ("exposedName", text(e.name.as_str())),
-                    ("changed", JsonValue::Bool(e.changed)),
-                    (
-                        "problem",
-                        e.problem
-                            .map_or(JsonValue::Null, |p: ToolNameProblem| text(p.as_str())),
-                    ),
-                ]),
+                jobj! { "exposedName" => text(e.name.as_str()), "changed" => e.changed, "problem" => e.problem
+                            .map_or(JsonValue::Null, |p: ToolNameProblem| text(p.as_str())) },
             );
         }
         JsonValue::Object(out)
@@ -2062,10 +1995,7 @@ impl<'h> McpHub<'h> {
             .and_then(|l| l.local)
             .and_then(|conn| self.locals.get(&conn))
             .map_or(Vec::new(), |c| c.stderr_tail());
-        object(vec![
-            ("text", text(mcp_launch_problem_text(self.host.lang(), key))),
-            ("stderrTail", string_list(&tail)),
-        ])
+        jobj! { "text" => text(mcp_launch_problem_text(self.host.lang(), key)), "stderrTail" => string_list(&tail) }
     }
 
     /// `settingsView()`
@@ -2085,41 +2015,20 @@ impl<'h> McpHub<'h> {
                 let id = string_of(prop(view, "id")).unwrap_or_default().to_owned();
                 match self.server(&id) {
                     None => {
-                        out.set("status", McpServerStatusInfo::Disabled.to_json());
-                        out.set("review", JsonValue::Array(Vec::new()));
-                        out.set("toolNames", JsonValue::Object(JsObject::new()));
-                        out.set("failure", JsonValue::Null);
+                        jset!(out, "status" => McpServerStatusInfo::Disabled.to_json(), "review" => JsonValue::Array(Vec::new()), "toolNames" => JsonValue::Object(JsObject::new()), "failure" => JsonValue::Null);
                     }
                     Some(server) => {
                         out.set(
                             "launchReviewNeeded",
                             JsonValue::Bool(self.command_review_needed(&server)),
                         );
-                        out.set("status", self.status_of(&server).to_json());
-                        out.set(
-                            "review",
-                            JsonValue::Array(
-                                self.review_of(&server).iter().map(|r| text(*r)).collect(),
-                            ),
-                        );
-                        out.set("toolNames", self.tool_names_of(&server));
-                        out.set("failure", self.failure_of(&server));
+                        jset!(out, "status" => self.status_of(&server).to_json(), "review" => JsonValue::Array( self.review_of(&server).iter().map(|r| text(*r)).collect(), ), "toolNames" => self.tool_names_of(&server), "failure" => self.failure_of(&server));
                     }
                 }
                 JsonValue::Object(out)
             })
             .collect();
-        object(vec![
-            (
-                "sealing",
-                prop(&base, "sealing").cloned().unwrap_or(JsonValue::Null),
-            ),
-            (
-                "runtimes",
-                prop(&base, "runtimes").cloned().unwrap_or(JsonValue::Null),
-            ),
-            ("servers", JsonValue::Array(servers)),
-        ])
+        jobj! { "sealing" => prop(&base, "sealing").cloned().unwrap_or(JsonValue::Null), "runtimes" => prop(&base, "runtimes").cloned().unwrap_or(JsonValue::Null), "servers" => JsonValue::Array(servers) }
     }
 
     /// `checkName(name, exceptId)`
@@ -2246,44 +2155,11 @@ impl<'h> McpHub<'h> {
                     }
                     JsonValue::Object(out)
                 };
-                object(vec![
-                    ("pastedName", text(s.pasted_name.as_str())),
-                    ("name", text(s.name.as_str())),
-                    ("nameChanged", JsonValue::Bool(s.name_changed)),
-                    ("kind", text(s.kind.as_str())),
-                    ("url", text(s.url.as_str())),
-                    ("transport", text(s.transport.as_str())),
-                    ("headers", views(&s.headers)),
-                    ("command", text(s.command.as_str())),
-                    ("args", string_list(&s.args)),
-                    ("env", views(&s.env)),
-                    ("keyNeeded", JsonValue::Bool(s.key_needed)),
-                    (
-                        "keyEnvVar",
-                        s.key_env_var.as_deref().map_or(JsonValue::Null, text),
-                    ),
-                    ("headerVars", strings(&s.header_vars)),
-                    ("envVars", strings(&s.env_vars)),
-                    (
-                        "typeIgnored",
-                        s.type_ignored.as_deref().map_or(JsonValue::Null, text),
-                    ),
-                    ("ignored", string_list(&s.ignored)),
-                    (
-                        "problem",
-                        s.problem.map_or(JsonValue::Null, |p| text(p.as_str())),
-                    ),
-                ])
+                jobj! { "pastedName" => text(s.pasted_name.as_str()), "name" => text(s.name.as_str()), "nameChanged" => s.name_changed, "kind" => text(s.kind.as_str()), "url" => text(s.url.as_str()), "transport" => text(s.transport.as_str()), "headers" => views(&s.headers), "command" => text(s.command.as_str()), "args" => string_list(&s.args), "env" => views(&s.env), "keyNeeded" => s.key_needed, "keyEnvVar" => s.key_env_var.as_deref().map_or(JsonValue::Null, text), "headerVars" => strings(&s.header_vars), "envVars" => strings(&s.env_vars), "typeIgnored" => s.type_ignored.as_deref().map_or(JsonValue::Null, text), "ignored" => string_list(&s.ignored), "problem" => s.problem.map_or(JsonValue::Null, |p| text(p.as_str())) }
             })
             .collect();
         let token = self.remember_paste(servers);
-        object(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("token", text(token)),
-            ("format", text(format.as_str())),
-            ("ignored", string_list(&ignored)),
-            ("servers", JsonValue::Array(shown)),
-        ])
+        jobj! { "ok" => true, "token" => text(token), "format" => text(format.as_str()), "ignored" => string_list(&ignored), "servers" => JsonValue::Array(shown) }
     }
 
     /// `add(input)`: `McpSettingsResult<{ id }>`
@@ -2313,10 +2189,7 @@ impl<'h> McpHub<'h> {
         let held_env = pasted.as_ref().map(|p| p.env.clone()).unwrap_or_default();
         if string_of(prop(input, "kind")) == Some("remote") {
             let url = string_of(prop(input, "url")).unwrap_or_default().to_owned();
-            let allow = match prop(input, "allowPlainHttp") {
-                Some(JsonValue::Bool(b)) => Some(*b),
-                _ => None,
-            };
+            let allow = input.bool_field("allowPlainHttp");
             if let Some(problem) = self.check_remote(&url, allow) {
                 return Ok(problem);
             }
@@ -2361,10 +2234,7 @@ impl<'h> McpHub<'h> {
             });
             self.store_update(&mut |file| file.servers.push(server.clone()))?;
             self.notify();
-            return Ok(object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("id", text(server.id.as_str())),
-            ]));
+            return Ok(jobj! { "ok" => true, "id" => text(server.id.as_str()) });
         }
         let command = string_of(prop(input, "command"))
             .unwrap_or_default()
@@ -2390,10 +2260,7 @@ impl<'h> McpHub<'h> {
         });
         self.store_update(&mut |file| file.servers.push(server.clone()))?;
         self.notify();
-        Ok(object(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("id", text(server.id.as_str())),
-        ]))
+        Ok(jobj! { "ok" => true, "id" => text(server.id.as_str()) })
     }
 
     /// `edit(id, patch)`
@@ -2414,10 +2281,7 @@ impl<'h> McpHub<'h> {
             if let Some(url) = string_of(prop(patch, "url"))
                 && url != current.url
             {
-                let allow = match prop(patch, "allowPlainHttp") {
-                    Some(JsonValue::Bool(b)) => Some(*b),
-                    _ => None,
-                };
+                let allow = patch.bool_field("allowPlainHttp");
                 if let Some(problem) = self.check_remote(url, allow) {
                     return Ok(problem);
                 }
@@ -2654,81 +2518,44 @@ impl<'h> McpHub<'h> {
             .or_else(|| missing.downloads.first().map(|d| d.runtime))
             .unwrap_or(McpRuntimeId::Node);
         let total: f64 = missing.downloads.iter().map(|d| d.bytes).sum();
-        Some(object(vec![
-            ("command", text(command)),
-            ("runtime", text(runtime.as_str())),
-            (
-                "downloads",
-                JsonValue::Array(
-                    missing
-                        .downloads
-                        .iter()
-                        .map(|d| {
-                            object(vec![
-                                ("runtime", text(d.runtime.as_str())),
-                                ("version", text(d.version.as_str())),
-                                ("bytes", number(d.bytes)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            ("totalBytes", number(total)),
-            ("allowed", JsonValue::Bool(allowed)),
-        ]))
+        Some(
+            jobj! { "command" => text(command), "runtime" => text(runtime.as_str()), "downloads" => JsonValue::Array(
+                missing
+                    .downloads
+                    .iter()
+                    .map(|d| {
+                        jobj! { "runtime" => text(d.runtime.as_str()), "version" => text(d.version.as_str()), "bytes" => d.bytes }
+                    })
+                    .collect(),
+            ), "totalBytes" => total, "allowed" => allowed },
+        )
     }
 
     /// `launchView(server, plan)`
     fn launch_view(&self, server: &McpServerConfig, plan: &PlannedLaunch) -> JsonValue {
         match plan {
-            PlannedLaunch::Ready(ready) => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("fingerprint", text(plan_fingerprint(&plan_shape(ready)))),
-                ("command", text(ready.command.as_str())),
-                ("args", string_list(&ready.args)),
-                ("addedArgs", string_list(&ready.added_args)),
-                (
-                    "env",
-                    JsonValue::Array(
-                        ready
-                            .env
-                            .iter()
-                            .map(|e| {
-                                object(vec![
-                                    ("name", text(e.name.as_str())),
-                                    ("origin", text(e.origin.as_str())),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                ("droppedEnv", string_list(&ready.dropped_env)),
-                ("source", text(ready.source.as_str())),
-                (
-                    "runtime",
-                    ready.runtime.map_or(JsonValue::Null, |r| text(r.as_str())),
-                ),
-            ]),
-            PlannedLaunch::Blocked(blocked) => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("problem", text(blocked.problem.as_str())),
-                (
-                    "text",
-                    text(mcp_launch_problem_text(
-                        self.host.lang(),
-                        launch_key(blocked.problem),
-                    )),
-                ),
-                (
-                    "question",
-                    if blocked.problem == LocalLaunchProblem::RuntimeMissing {
-                        self.runtime_question(&server.command, blocked.runtime.as_ref())
-                            .unwrap_or(JsonValue::Null)
-                    } else {
-                        JsonValue::Null
-                    },
-                ),
-            ]),
+            PlannedLaunch::Ready(ready) => {
+                jobj! { "ok" => true, "fingerprint" => text(plan_fingerprint(&plan_shape(ready))), "command" => text(ready.command.as_str()), "args" => string_list(&ready.args), "addedArgs" => string_list(&ready.added_args), "env" => JsonValue::Array(
+                    ready
+                        .env
+                        .iter()
+                        .map(|e| {
+                            jobj! { "name" => text(e.name.as_str()), "origin" => text(e.origin.as_str()) }
+                        })
+                        .collect(),
+                ), "droppedEnv" => string_list(&ready.dropped_env), "source" => text(ready.source.as_str()), "runtime" => ready.runtime.map_or(JsonValue::Null, |r| text(r.as_str())) }
+            }
+            PlannedLaunch::Blocked(blocked) => {
+                jobj! { "ok" => false, "problem" => text(blocked.problem.as_str()), "text" => text(mcp_launch_problem_text(
+                    self.host.lang(),
+                    launch_key(blocked.problem),
+                )), "question" => if blocked.problem == LocalLaunchProblem::RuntimeMissing {
+                    self.runtime_question(&server.command, blocked.runtime.as_ref())
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    JsonValue::Null
+                } }
+            }
         }
     }
 
@@ -2741,10 +2568,7 @@ impl<'h> McpHub<'h> {
             return invalid_problem("not-local");
         }
         let plan = self.plan_of(&server);
-        object(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("launch", self.launch_view(&server, &plan)),
-        ])
+        jobj! { "ok" => true, "launch" => self.launch_view(&server, &plan) }
     }
 
     /// `test(id)`: the person's connection check (4.6)
@@ -2771,11 +2595,9 @@ impl<'h> McpHub<'h> {
                 if let Some(question) = &question
                     && prop(question, "allowed") != Some(&JsonValue::Bool(true))
                 {
-                    return Reply::Now(Ok(object(vec![
-                        ("ok", JsonValue::Bool(false)),
-                        ("problem", text("runtime-download")),
-                        ("question", question.clone()),
-                    ])));
+                    return Reply::Now(Ok(
+                        jobj! { "ok" => false, "problem" => "runtime-download", "question" => question.clone() },
+                    ));
                 }
                 if question.is_none() {
                     // the card shows it as the server's failure, with its reason, once
@@ -2788,18 +2610,12 @@ impl<'h> McpHub<'h> {
                     live.failure = Some(reason);
                     live.local_problem = Some(LocalProblem::Launch(blocked.problem));
                     self.notify();
-                    return Reply::Now(Ok(object(vec![
-                        ("ok", JsonValue::Bool(false)),
-                        ("problem", text("failed")),
-                        ("reason", text(reason.as_str())),
-                        (
-                            "text",
-                            text(mcp_launch_problem_text(
-                                self.host.lang(),
-                                launch_key(blocked.problem),
-                            )),
-                        ),
-                    ])));
+                    return Reply::Now(Ok(
+                        jobj! { "ok" => false, "problem" => "failed", "reason" => text(reason.as_str()), "text" => text(mcp_launch_problem_text(
+                            self.host.lang(),
+                            launch_key(blocked.problem),
+                        )) },
+                    ));
                 }
             }
             let conn = self.local_of(&server);
@@ -2852,22 +2668,15 @@ impl<'h> McpHub<'h> {
                             .unwrap_or(JsonValue::Null);
                         let failure_text =
                             prop(&failure, "text").cloned().unwrap_or(JsonValue::Null);
-                        Ok(object(vec![
-                            ("ok", JsonValue::Bool(false)),
-                            ("problem", text("failed")),
-                            ("reason", text(reason.as_str())),
-                            ("text", failure_text),
-                        ]))
+                        Ok(
+                            jobj! { "ok" => false, "problem" => "failed", "reason" => text(reason.as_str()), "text" => failure_text },
+                        )
                     }
                 }
             }
-            Ok(None) => Ok(object(vec![
-                ("ok", JsonValue::Bool(true)),
-                (
-                    "toolCount",
-                    number(self.server(id).map_or(0, |s| s.tools.len()) as f64),
-                ),
-            ])),
+            Ok(None) => Ok(
+                jobj! { "ok" => true, "toolCount" => number(self.server(id).map_or(0, |s| s.tools.len()) as f64) },
+            ),
         };
         self.settle(ticket, HubAnswer::Test(answer));
     }
@@ -3200,10 +3009,7 @@ impl<'h> McpHub<'h> {
 }
 
 fn invalid_problem(problem: &str) -> JsonValue {
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("problem", text(problem)),
-    ])
+    jobj! { "ok" => false, "problem" => text(problem) }
 }
 
 fn failed_problem(problem: &str) -> JsonValue {
@@ -3211,10 +3017,7 @@ fn failed_problem(problem: &str) -> JsonValue {
 }
 
 fn sign_in_refused(reason: &str) -> JsonValue {
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("reason", text(reason)),
-    ])
+    jobj! { "ok" => false, "reason" => text(reason) }
 }
 
 /// `redirectSafeFetch(base)(url, init)`: the network call behind remote servers.

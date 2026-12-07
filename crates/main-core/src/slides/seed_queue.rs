@@ -22,17 +22,11 @@ pub struct SlidesSeedOptions {
     pub password: Option<String>,
 }
 
-/// one queued deck and its options
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedEntry {
-    pub deck: Vec<u8>,
-    pub options: SlidesSeedOptions,
-}
-
-/// queued decks by webContents id: one per new tab at most
-#[derive(Debug, Default)]
-pub struct SeedQueue {
-    seeds: Vec<(f64, SeedEntry)>,
+dto! {
+    /// one queued deck and its options
+    #[derive(Debug, Clone, PartialEq)] pub struct SeedEntry { pub deck: Vec<u8>, pub options: SlidesSeedOptions }
+    /// queued decks by webContents id: one per new tab at most
+    #[derive(Debug, Default)] pub struct SeedQueue { seeds: Vec<(f64, SeedEntry)> }
 }
 
 /// `Map` keys compare by SameValueZero

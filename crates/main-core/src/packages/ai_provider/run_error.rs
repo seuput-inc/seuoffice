@@ -47,12 +47,7 @@ pub fn ai_stream_error_fields(err: &JsonValue, now_ms: f64) -> Obj {
             "errorCode",
             prop(err, "kind").cloned().unwrap_or(JsonValue::Null),
         );
-        if let Some(provider) = prop(err, "provider") {
-            out.set("errorProvider", provider.clone());
-        }
-        if let Some(resets_at) = prop(err, "resetsAt") {
-            out.set("errorResetsAt", resets_at.clone());
-        }
+        jset!(out, ?"errorProvider" => prop(err, "provider"), ?"errorResetsAt" => prop(err, "resetsAt"));
         return out;
     }
     if is_ai_timeout_error(err) {
@@ -74,10 +69,7 @@ pub fn ai_stream_error_fields(err: &JsonValue, now_ms: f64) -> Obj {
     }
     // a used-up daily free allowance is also a 429: tell it apart before "busy, try again shortly"
     if let Some(free_limit) = free_limit_of(err, now_ms) {
-        out.set("errorCode", text("free-limit"));
-        if let Some(at) = free_limit.resets_at {
-            out.set("errorResetsAt", number(at));
-        }
+        jset!(out, "errorCode" => "free-limit", ?"errorResetsAt" => free_limit.resets_at);
         return out;
     }
     if is_ai_overloaded_error(err) {

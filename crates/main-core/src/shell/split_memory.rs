@@ -29,17 +29,14 @@ impl SplitMemory {
     pub fn to_json(&self) -> JsonValue {
         let string = |text: &str| JsonValue::String(text.to_owned());
         let mut object = JsObject::new();
-        object.set("version", JsonValue::Number(1.0));
-        object.set("a", string(&self.a));
+        jset!(object, "version" => 1.0, "a" => string(&self.a));
         if let Some(b) = &self.b {
             object.set("b", string(b));
         }
         if let Some(orientation) = &self.orientation {
             object.set("orientation", string(orientation));
         }
-        if let Some(ratio) = self.ratio {
-            object.set("ratio", JsonValue::Number(ratio));
-        }
+        jset!(object, ?"ratio" => self.ratio);
         if let Some(focus) = &self.focus {
             object.set("focus", string(focus));
         }
@@ -47,30 +44,19 @@ impl SplitMemory {
     }
 }
 
-/// `SplitMemoryState`
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SplitMemoryState {
-    pub a_tab_id_path: Option<String>,
-    pub b_tab_id_path: Option<String>,
-    pub orientation: Option<String>,
-    pub ratio: Option<f64>,
-    pub focus: Option<String>,
-}
-
-/// `SplitMemoryOptions.settingsPath`: a path or a function giving it
-pub enum SettingsPath<'a> {
-    Fixed(String),
-    Lazy(&'a dyn Fn() -> String),
+dto! {
+    /// `SplitMemoryState`
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct SplitMemoryState { pub a_tab_id_path: Option<String>, pub b_tab_id_path: Option<String>, pub orientation: Option<String>, pub ratio: Option<f64>, pub focus: Option<String> }
+    /// `SplitMemoryOptions.settingsPath`: a path or a function giving it
+    pub enum SettingsPath<'a> { Fixed(String), Lazy(&'a dyn Fn() -> String), }
 }
 
 /// `SplitMemoryOptions.writeSetting`: (settings path, key, value or undefined)
 pub type WriteSetting<'a> = &'a dyn Fn(&str, &str, Option<JsonValue>) -> Result<(), NodeError>;
 
-/// `SplitMemoryOptions`
-pub struct SplitMemoryOptions<'a> {
-    pub settings_path: SettingsPath<'a>,
-    pub read_settings: Option<&'a dyn Fn(&str) -> Settings>,
-    pub write_setting: Option<WriteSetting<'a>>,
+dto! {
+    /// `SplitMemoryOptions`
+    pub struct SplitMemoryOptions<'a> { pub settings_path: SettingsPath<'a>, pub read_settings: Option<&'a dyn Fn(&str) -> Settings>, pub write_setting: Option<WriteSetting<'a>> }
 }
 
 fn resolve_settings_path(options: &SplitMemoryOptions) -> String {
@@ -203,19 +189,9 @@ pub fn read_split_memory(options: &SplitMemoryOptions) -> Option<SplitMemory> {
     normalize_stored_memory(settings.get(SPLIT_MEMORY_SETTING_KEY))
 }
 
-/// The remembered inputs, resolved on a worker before native tab construction.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RememberedSplitPlan {
-    Home,
-    Single(String),
-    Pair {
-        a: String,
-        b: String,
-        duplicate: bool,
-        orientation: super::split_layout::SplitOrientation,
-        ratio: f64,
-        focus: super::split_layout::Pane,
-    },
+dto! {
+    /// The remembered inputs, resolved on a worker before native tab construction.
+    #[derive(Debug, Clone, PartialEq)] pub enum RememberedSplitPlan { Home, Single(String), Pair { a: String, b: String, duplicate: bool, orientation: super::split_layout::SplitOrientation, ratio: f64, focus: super::split_layout::Pane, }, }
 }
 
 pub fn plan_remembered_split(

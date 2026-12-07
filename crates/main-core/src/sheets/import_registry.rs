@@ -37,10 +37,9 @@ fn same_owner(a: ImportOwner, b: ImportOwner) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
 
-/// `ImportRegistry`: the delimited imports running right now, one per tab.
-#[derive(Debug, Default)]
-pub struct ImportRegistry {
-    running: Vec<(ImportOwner, AbortController)>,
+dto! {
+    /// `ImportRegistry`: the delimited imports running right now, one per tab.
+    #[derive(Debug, Default)] pub struct ImportRegistry { running: Vec<(ImportOwner, AbortController)> }
 }
 
 impl ImportRegistry {

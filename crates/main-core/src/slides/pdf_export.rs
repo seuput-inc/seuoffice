@@ -18,21 +18,11 @@ use crate::packages::electron_utils::print_window::{
     wrong_answer,
 };
 
-/// one clickable overlay: fractions of the page box and the target
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExportPdfLink {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    pub href: String,
-}
-
-/// `ExportPdfPage`: vector SVG markup or a base64 PNG fallback
-#[derive(Debug, Clone, PartialEq)]
-pub enum ExportPdfPage {
-    Svg(String),
-    Png(String),
+dto! {
+    /// one clickable overlay: fractions of the page box and the target
+    #[derive(Debug, Clone, PartialEq)] pub struct ExportPdfLink { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub href: String }
+    /// `ExportPdfPage`: vector SVG markup or a base64 PNG fallback
+    #[derive(Debug, Clone, PartialEq)] pub enum ExportPdfPage { Svg(String), Png(String), }
 }
 
 /// `PdfExportWindow`: what the export calls on its hidden window without
@@ -41,12 +31,9 @@ pub trait PdfExportWindow {
     fn destroy(&mut self) -> Result<(), JsError>;
 }
 
-/// `ExportSlidesPdfResult`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExportSlidesPdfResult {
-    pub ok: bool,
-    pub path: Option<String>,
-    pub error: Option<String>,
+dto! {
+    /// `ExportSlidesPdfResult`
+    #[derive(Debug, Clone, PartialEq)] pub struct ExportSlidesPdfResult { pub ok: bool, pub path: Option<String>, pub error: Option<String> }
 }
 
 fn escape_attr(value: &str) -> String {
@@ -200,11 +187,7 @@ fn print_options(width_in: f64, height_in: f64) -> Value {
     }
     let mut options = Map::new();
     // The page size is already landscape (width > height); passing landscape would rotate a second time
-    options.insert("landscape".into(), Value::Bool(false));
-    options.insert("printBackground".into(), Value::Bool(true));
-    options.insert("pageSize".into(), Value::Object(page_size));
-    options.insert("margins".into(), Value::Object(margins));
-    options.insert("preferCSSPageSize".into(), Value::Bool(false));
+    sset!(options, "landscape" => false, "printBackground" => true, "pageSize" => Value::Object(page_size), "margins" => Value::Object(margins), "preferCSSPageSize" => false);
     Value::Object(options)
 }
 
@@ -213,25 +196,12 @@ fn error_text(error: &JsError) -> String {
     format!("Error: {}", error.message)
 }
 
-/// Where `exportSlidesPdf` waits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExportPhase {
-    Loading,
-    Probing,
-    Printing,
-}
-
-/// `exportSlidesPdf` between its awaits: the window, the temp folder, the
-/// page size and where the PDF goes.
-#[derive(Debug)]
-pub struct SlidesPdfJob<W> {
-    win: W,
-    temp_dir: String,
-    width_in: f64,
-    height_in: f64,
-    file_path: String,
-    timeout_ms: f64,
-    phase: ExportPhase,
+dto! {
+    /// Where `exportSlidesPdf` waits.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum ExportPhase { Loading, Probing, Printing, }
+    /// `exportSlidesPdf` between its awaits: the window, the temp folder, the
+    /// page size and where the PDF goes.
+    #[derive(Debug)] pub struct SlidesPdfJob<W> { win: W, temp_dir: String, width_in: f64, height_in: f64, file_path: String, timeout_ms: f64, phase: ExportPhase }
 }
 
 /// A step of `exportSlidesPdf`; [`WindowStep::Done`] holds the result once the

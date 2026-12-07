@@ -26,22 +26,11 @@ pub enum ReopenFailureKind {
     SidecarEnded,
 }
 
-impl ReopenFailureKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReopenFailureKind::Unreadable => "unreadable",
-            ReopenFailureKind::ReplyShape => "reply-shape",
-            ReopenFailureKind::Timeout => "timeout",
-            ReopenFailureKind::SidecarEnded => "sidecar-ended",
-        }
-    }
-}
+impl_str_enum!(as_str ReopenFailureKind { Unreadable => "unreadable", ReplyShape => "reply-shape", Timeout => "timeout", SidecarEnded => "sidecar-ended" });
 
-/// `ReopenFailure`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReopenFailure {
-    pub kind: ReopenFailureKind,
-    pub detail: String,
+dto! {
+    /// `ReopenFailure`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct ReopenFailure { pub kind: ReopenFailureKind, pub detail: String }
 }
 
 /// UTF-16 code units of a text (`text.length`)
@@ -73,11 +62,9 @@ pub fn scrub_detail(text: &str) -> String {
     }
 }
 
-/// One `issue` of a `ZodError`: its path (a string or a number each) and code.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ZodIssue {
-    pub path: Vec<Value>,
-    pub code: String,
+dto! {
+    /// One `issue` of a `ZodError`: its path (a string or a number each) and code.
+    #[derive(Debug, Clone, PartialEq)] pub struct ZodIssue { pub path: Vec<Value>, pub code: String }
 }
 
 /// What `describeReopenFailure` is given.

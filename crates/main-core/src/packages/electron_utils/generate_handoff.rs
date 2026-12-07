@@ -54,54 +54,19 @@ pub fn handoff_editor_for_file(file_name: &str) -> Option<HandoffEditor> {
         .map(|(_, editor)| *editor)
 }
 
-/// the editors the generate window's "make" opens
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GenerateHandoffTarget {
-    #[serde(rename = "slides")]
-    Slides,
-    #[serde(rename = "html")]
-    Html,
-    #[serde(rename = "mindmap")]
-    Mindmap,
+dto! {
+    /// the editors the generate window's "make" opens
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum GenerateHandoffTarget { #[serde(rename = "slides")] Slides, #[serde(rename = "html")] Html, #[serde(rename = "mindmap")] Mindmap, }
 }
 
-impl GenerateHandoffTarget {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "slides" => Some(Self::Slides),
-            "html" => Some(Self::Html),
-            "mindmap" => Some(Self::Mindmap),
-            _ => None,
-        }
-    }
-}
+impl_str_enum!(parse GenerateHandoffTarget { Slides => "slides", Html => "html", Mindmap => "mindmap" });
 
-/// the editors a conversion's result opens in, as a new unsaved tab
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GenerateConvertTarget {
-    #[serde(rename = "markdown")]
-    Markdown,
-    #[serde(rename = "slides")]
-    Slides,
-    #[serde(rename = "mindmap")]
-    Mindmap,
-}
-
-/// the conversions without AI (8.6)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GenerateConvertKind {
-    #[serde(rename = "mindmap-to-markdown")]
-    MindmapToMarkdown,
-    #[serde(rename = "mindmap-to-slides")]
-    MindmapToSlides,
-    #[serde(rename = "markdown-to-mindmap")]
-    MarkdownToMindmap,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Material {
-    pub path: String,
-    pub name: String,
+dto! {
+    /// the editors a conversion's result opens in, as a new unsaved tab
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum GenerateConvertTarget { #[serde(rename = "markdown")] Markdown, #[serde(rename = "slides")] Slides, #[serde(rename = "mindmap")] Mindmap, }
+    /// the conversions without AI (8.6)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum GenerateConvertKind { #[serde(rename = "mindmap-to-markdown")] MindmapToMarkdown, #[serde(rename = "mindmap-to-slides")] MindmapToSlides, #[serde(rename = "markdown-to-mindmap")] MarkdownToMindmap, }
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct Material { pub path: String, pub name: String }
 }
 
 /// What a new tab takes, once (8.5).
@@ -143,28 +108,11 @@ pub struct GenerateRunStarted {
     pub at: f64,
 }
 
-/// one "a conversion without AI opened this new tab" record (8.6, spec 9)
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct GenerateConverted {
-    #[serde(rename = "tabId", skip_serializing_if = "Option::is_none")]
-    pub tab_id: Option<String>,
-    #[serde(rename = "webContentsId")]
-    pub web_contents_id: f64,
-    pub target: GenerateConvertTarget,
-    pub kind: GenerateConvertKind,
-    pub mode: String,
-    pub sources: Vec<String>,
-    #[serde(rename = "conversionId")]
-    pub conversion_id: String,
-    pub at: f64,
-}
-
-/// a skill chip as it travels with a hand-off
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandoffSkillChip {
-    pub id: String,
-    pub source: String,
-    pub title: String,
+dto! {
+    /// one "a conversion without AI opened this new tab" record (8.6, spec 9)
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct GenerateConverted { #[serde(rename = "tabId", skip_serializing_if = "Option::is_none")] pub tab_id: Option<String>, #[serde(rename = "webContentsId")] pub web_contents_id: f64, pub target: GenerateConvertTarget, pub kind: GenerateConvertKind, pub mode: String, pub sources: Vec<String>, #[serde(rename = "conversionId")] pub conversion_id: String, pub at: f64 }
+    /// a skill chip as it travels with a hand-off
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct HandoffSkillChip { pub id: String, pub source: String, pub title: String }
 }
 
 /// What a new tab's AI panel takes, once (spec 5.6, 5.7).
@@ -251,42 +199,15 @@ pub trait HandoffWebContents {
     fn once_destroyed(&mut self);
 }
 
-/// one entry of `queuedSkillHandoffs()`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct QueuedSkillHandoff {
-    #[serde(rename = "webContentsId")]
-    pub web_contents_id: f64,
-    pub target: HandoffEditorName,
-    pub id: String,
-}
-
-/// one entry of `queuedGenerateHandoffs()`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct QueuedGenerateHandoff {
-    #[serde(rename = "webContentsId")]
-    pub web_contents_id: f64,
-    pub target: GenerateHandoffTarget,
-    pub id: String,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QueueStatus {
-    Queued,
-    Consumed,
-    RolledBack,
-    RetiredConsumed,
-}
-struct QueueIdentity {
-    status: Cell<QueueStatus>,
-    owned: bool,
-}
-
-/// Identity and displaced state for a single admitted handoff insertion.
-pub struct GenerateQueueReceipt {
-    id: f64,
-    token: Rc<QueueIdentity>,
-    previous_token: Option<Rc<QueueIdentity>>,
-    previous_queued: Option<(usize, GenerateHandoff)>,
-    previous_taken: Option<(usize, GenerateHandoff)>,
+dto! {
+    /// one entry of `queuedSkillHandoffs()`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct QueuedSkillHandoff { #[serde(rename = "webContentsId")] pub web_contents_id: f64, pub target: HandoffEditorName, pub id: String }
+    /// one entry of `queuedGenerateHandoffs()`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct QueuedGenerateHandoff { #[serde(rename = "webContentsId")] pub web_contents_id: f64, pub target: GenerateHandoffTarget, pub id: String }
+    #[derive(Clone, Copy, PartialEq, Eq)] enum QueueStatus { Queued, Consumed, RolledBack, RetiredConsumed, }
+    struct QueueIdentity { status: Cell<QueueStatus>, owned: bool }
+    /// Identity and displaced state for a single admitted handoff insertion.
+    pub struct GenerateQueueReceipt { id: f64, token: Rc<QueueIdentity>, previous_token: Option<Rc<QueueIdentity>>, previous_queued: Option<(usize, GenerateHandoff)>, previous_taken: Option<(usize, GenerateHandoff)> }
 }
 impl GenerateQueueReceipt {
     pub fn was_consumed(&self) -> bool {
@@ -297,28 +218,12 @@ impl GenerateQueueReceipt {
     }
 }
 
-/// Identity for a single conversion event, including events it displaced.
-pub struct ConvertedEventReceipt {
-    token: Rc<()>,
-    evicted: Vec<(Rc<()>, GenerateConverted)>,
-    done: bool,
-}
-pub struct PreparedConvertedEvent {
-    event: GenerateConverted,
-    returned: GenerateConverted,
-    token: Rc<()>,
-    evicted: Vec<(Rc<()>, GenerateConverted)>,
-}
-
-pub struct PreparedGenerateQueue {
-    id: f64,
-    handoff: GenerateHandoff,
-    token: Rc<QueueIdentity>,
-}
-pub struct PreparedGenerateRun {
-    id: f64,
-    token: Rc<QueueIdentity>,
-    result: Result<(GenerateRunStarted, GenerateRunStarted), String>,
+dto! {
+    /// Identity for a single conversion event, including events it displaced.
+    pub struct ConvertedEventReceipt { token: Rc<()>, evicted: Vec<(Rc<()>, GenerateConverted)>, done: bool }
+    pub struct PreparedConvertedEvent { event: GenerateConverted, returned: GenerateConverted, token: Rc<()>, evicted: Vec<(Rc<()>, GenerateConverted)> }
+    pub struct PreparedGenerateQueue { id: f64, handoff: GenerateHandoff, token: Rc<QueueIdentity> }
+    pub struct PreparedGenerateRun { id: f64, token: Rc<QueueIdentity>, result: Result<(GenerateRunStarted, GenerateRunStarted), String> }
 }
 
 /// `HandoffStore`

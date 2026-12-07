@@ -22,7 +22,7 @@ use std::rc::Rc;
 use jscompat::node_path::host;
 use jscompat::{JsonValue, json_parse, json_stringify, sha1_hex};
 
-use super::jsval::{as_integer, as_str, number, object, prop, text};
+use super::jsval::{as_integer, as_str, number, prop, text};
 use super::subscription_old_names::OLD_TRACKED_TEMP_PREFIXES;
 use super::task::{FileKind, FileStat, FsAnswer, FsOp, JsError, Rt};
 
@@ -214,15 +214,7 @@ pub async fn create_tracked_temp_dir(
             mode: None,
         })
         .await?;
-        let record = object(vec![
-            ("version", number(RECORD_VERSION)),
-            ("path", text(path.clone())),
-            (
-                "ownerPid",
-                number(options.owner_pid.unwrap_or_else(|| rt.pid())),
-            ),
-            ("ownerStartedAt", number(owner_started_at(rt, state))),
-        ]);
+        let record = jobj! { "version" => RECORD_VERSION, "path" => text(path.clone()), "ownerPid" => number(options.owner_pid.unwrap_or_else(|| rt.pid())), "ownerStartedAt" => number(owner_started_at(rt, state)) };
         rt.fs(FsOp::WriteFile {
             path: host::join(&[&dir, &record_name(&path)]),
             data: json_stringify(&record).into_bytes(),

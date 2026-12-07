@@ -5,7 +5,7 @@
 
 use jscompat::{JsObject, JsonValue};
 
-use super::reading::{is_segment, num, object, record, string};
+use super::reading::{is_segment, num, record, string};
 
 /// `noteLinkKey(pdfPath, platform)`: the key of a PDF, its `path.resolve()`d
 /// path, lower-cased on Windows (the module of the pdf editor's note links
@@ -29,18 +29,13 @@ pub struct NoteLink {
 impl NoteLink {
     /// `{ notePath, docHash, updatedAt }`
     pub fn to_value(&self) -> JsonValue {
-        object(vec![
-            ("notePath", JsonValue::String(self.note_path.clone())),
-            ("docHash", JsonValue::String(self.doc_hash.clone())),
-            ("updatedAt", JsonValue::Number(self.updated_at)),
-        ])
+        jobj! { "notePath" => &self.note_path, "docHash" => &self.doc_hash, "updatedAt" => self.updated_at }
     }
 }
 
-/// `NoteLinks`: `{ version: 1, links }`, the links keyed by `noteLinkKey(pdf path)`
-#[derive(Debug, Clone, PartialEq)]
-pub struct NoteLinks {
-    pub links: JsObject<NoteLink>,
+dto! {
+    /// `NoteLinks`: `{ version: 1, links }`, the links keyed by `noteLinkKey(pdf path)`
+    #[derive(Debug, Clone, PartialEq)] pub struct NoteLinks { pub links: JsObject<NoteLink> }
 }
 
 impl NoteLinks {
@@ -52,28 +47,13 @@ impl NoteLinks {
             .into_iter()
             .map(|(key, link)| (key.to_owned(), link.to_value()))
             .collect();
-        object(vec![
-            ("version", JsonValue::Number(1.0)),
-            ("links", JsonValue::Object(links)),
-        ])
+        jobj! { "version" => 1.0, "links" => JsonValue::Object(links) }
     }
 }
 
+str_enum!(
 /// `FoundNoteLink['matchedBy']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchedBy {
-    Path,
-    DocHash,
-}
-
-impl MatchedBy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MatchedBy::Path => "path",
-            MatchedBy::DocHash => "docHash",
-        }
-    }
-}
+    pub enum MatchedBy (as_str) { Path => "path", DocHash => "docHash" });
 
 /// `FoundNoteLink`: a link found for a PDF, and how it was found
 #[derive(Debug, Clone, PartialEq)]
@@ -87,16 +67,7 @@ pub struct FoundNoteLink {
 impl FoundNoteLink {
     /// `{ ...link, pdfKey, matchedBy }`
     pub fn to_value(&self) -> JsonValue {
-        object(vec![
-            ("notePath", JsonValue::String(self.link.note_path.clone())),
-            ("docHash", JsonValue::String(self.link.doc_hash.clone())),
-            ("updatedAt", JsonValue::Number(self.link.updated_at)),
-            ("pdfKey", JsonValue::String(self.pdf_key.clone())),
-            (
-                "matchedBy",
-                JsonValue::String(self.matched_by.as_str().to_owned()),
-            ),
-        ])
+        jobj! { "notePath" => &self.link.note_path, "docHash" => &self.link.doc_hash, "updatedAt" => self.link.updated_at, "pdfKey" => &self.pdf_key, "matchedBy" => JsonValue::String(self.matched_by.as_str().to_owned()) }
     }
 }
 

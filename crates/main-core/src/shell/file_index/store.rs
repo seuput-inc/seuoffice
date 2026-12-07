@@ -32,11 +32,7 @@ use crate::shell::app_routing::document_extension;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
 
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+impl_display!(StoreError : |s, f| f.write_str(&s.0));
 
 fn sql(e: rusqlite::Error) -> StoreError {
     match e {
@@ -56,15 +52,11 @@ const TOKENIZER_VERSION: u32 = 2;
 /// the extracted body.
 const EXTRACT_VERSION: u32 = 2;
 
-/// `IndexStatus`. `Cloud`: indexed by name only because the file is not on
-/// this PC and lies in a project folder (spec 5.8); a later scan looks again
-/// and extracts the body once the file is local.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexStatus {
-    Ok,
-    NameOnly,
-    Error,
-    Cloud,
+plain_enum! {
+    /// `IndexStatus`. `Cloud`: indexed by name only because the file is not on
+    /// this PC and lies in a project folder (spec 5.8); a later scan looks again
+    /// and extracts the body once the file is local.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum IndexStatus { Ok, NameOnly, Error, Cloud, }
 }
 
 impl IndexStatus {
@@ -88,13 +80,9 @@ impl IndexStatus {
     }
 }
 
-/// `IndexedFile`
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndexedFile {
-    pub path: String,
-    pub mtime_ms: f64,
-    pub size_bytes: f64,
-    pub status: IndexStatus,
+dto! {
+    /// `IndexedFile`
+    #[derive(Debug, Clone, PartialEq)] pub struct IndexedFile { pub path: String, pub mtime_ms: f64, pub size_bytes: f64, pub status: IndexStatus }
 }
 
 /// `SearchHit`, serialized with the keys of the TypeScript literal in its order
@@ -131,33 +119,18 @@ pub struct SearchOptions<'a> {
     pub within: Option<&'a dyn Fn(&str) -> bool>,
 }
 
-/// `SearchResult`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SearchResult {
-    pub hits: Vec<SearchHit>,
-    pub total: usize,
-}
-
-/// `{ path, name, excerpt }` of `excerptsFor`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ExcerptHit {
-    pub path: String,
-    pub name: String,
-    pub excerpt: String,
+dto! {
+    /// `SearchResult`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct SearchResult { pub hits: Vec<SearchHit>, pub total: usize }
+    /// `{ path, name, excerpt }` of `excerptsFor`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct ExcerptHit { pub path: String, pub name: String, pub excerpt: String }
 }
 
 /// a term with no phrase hit still matches a file covering more than this share of its characters
 const RELAXED_MIN_COVERAGE: f64 = 0.5;
 const RELAXED_MIN_TOKENS: usize = 3;
 
-struct Row {
-    id: i64,
-    path: String,
-    name: String,
-    ext: String,
-    mtime_ms: f64,
-    size_bytes: f64,
-}
+dto! { struct Row { id: i64, path: String, name: String, ext: String, mtime_ms: f64, size_bytes: f64 } }
 
 /// how one file fares against the whole query
 struct Candidate {
@@ -179,12 +152,11 @@ impl Candidate {
     }
 }
 
-/// A `Map<number, V>`: entries in the order they were first set. Only
-/// deletions come after the last insertion in `search`, so a deleted id is
-/// left in `order` and skipped.
-struct Ordered<V> {
-    order: Vec<i64>,
-    map: HashMap<i64, V>,
+dto! {
+    /// A `Map<number, V>`: entries in the order they were first set. Only
+    /// deletions come after the last insertion in `search`, so a deleted id is
+    /// left in `order` and skipped.
+    struct Ordered<V> { order: Vec<i64>, map: HashMap<i64, V> }
 }
 
 impl<V> Ordered<V> {
@@ -278,12 +250,12 @@ fn slice_range(len: usize, start: f64, end: f64) -> std::ops::Range<usize> {
     if from >= to { from..from } else { from..to }
 }
 
-/// SQLite FTS5 index over file names, folders and extracted text. FTS5 only
-/// sees pre-tokenized shadow text (see tokenize.rs); the raw body stays in
-/// `files` for snippets. Contentless FTS keeps the shadow text out of the
-/// database.
-pub struct FileIndexStore {
-    db: Connection,
+dto! {
+    /// SQLite FTS5 index over file names, folders and extracted text. FTS5 only
+    /// sees pre-tokenized shadow text (see tokenize.rs); the raw body stays in
+    /// `files` for snippets. Contentless FTS keeps the shadow text out of the
+    /// database.
+    pub struct FileIndexStore { db: Connection }
 }
 
 impl FileIndexStore {
@@ -867,8 +839,7 @@ impl FileIndexStore {
     }
 }
 
-/// `{ tokens, cover }` of `relaxedMatches`
-struct Relaxed {
-    tokens: Vec<String>,
-    cover: f64,
+dto! {
+    /// `{ tokens, cover }` of `relaxedMatches`
+    struct Relaxed { tokens: Vec<String>, cover: f64 }
 }

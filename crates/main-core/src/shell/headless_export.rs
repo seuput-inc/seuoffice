@@ -100,12 +100,9 @@ fn canonical(path: &str, fs: &mut dyn HeadlessFs) -> String {
     }
 }
 
-/// What `validateHeadlessPaths` answers when it is ok.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CheckedPaths {
-    pub input: String,
-    pub out_path: String,
-    pub module: &'static str,
+dto! {
+    /// What `validateHeadlessPaths` answers when it is ok.
+    #[derive(Debug, Clone, PartialEq)] pub struct CheckedPaths { pub input: String, pub out_path: String, pub module: &'static str }
 }
 
 /// `validateHeadlessPaths(request, fs)`: checks a caller-supplied path pair
@@ -217,11 +214,9 @@ fn diagram_switch_problem(request: &HeadlessExportRequest, module: &str) -> Opti
         .map(|wrong| format!("--{wrong} goes with --to drawio, dio, drawio.svg or drawio.png"))
 }
 
-/// what `hiddenContentRoute` answers besides `null`
-enum HiddenRoute {
-    Clear,
-    Placeholders,
-    Refused(HeadlessFailure),
+dto! {
+    /// what `hiddenContentRoute` answers besides `null`
+    enum HiddenRoute { Clear, Placeholders, Refused(HeadlessFailure), }
 }
 
 /// A copy this host writes carries the words a person hid from AI with no

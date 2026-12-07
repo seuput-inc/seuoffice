@@ -7,7 +7,7 @@
 use jscompat::{JsObject, JsonValue};
 use serde::Serialize;
 
-use crate::packages::i18n::{I18n, create_i18n, normalize_lang};
+use crate::packages::i18n::{I18n, normalize_lang};
 
 /// `RECOVERY_PROMPT_STRINGS` as `(key, en, ko)`.
 pub const RECOVERY_PROMPT_STRINGS: &[(&str, &str, &str)] = &[
@@ -37,13 +37,7 @@ pub const RECOVERY_PROMPT_STRINGS: &[(&str, &str, &str)] = &[
 
 /// `createI18n(RECOVERY_PROMPT_STRINGS)`
 fn translator() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in RECOVERY_PROMPT_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(RECOVERY_PROMPT_STRINGS)
 }
 
 /// `RecoveryPromptLabels`: the keys in the order the TypeScript builds them.

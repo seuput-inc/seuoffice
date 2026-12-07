@@ -13,7 +13,7 @@ use std::fs;
 use std::rc::Rc;
 
 use jscompat::node_path::host::{basename, resolve};
-use jscompat::{JsObject, JsonValue, json_parse, to_iso_string};
+use jscompat::{JsonValue, json_parse, to_iso_string};
 use serde::Serialize;
 
 use crate::packages::electron_utils::atomic_write::write_json_atomic;
@@ -22,22 +22,12 @@ use crate::shell::crash_log::InvalidTimeValue;
 
 pub const DOCUMENT_LINKS_FILE: &str = "document-links.json";
 
-/// `DocumentLinkVia`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DocumentLinkVia {
-    Ai,
-    Convert,
+plain_enum! {
+    /// `DocumentLinkVia`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum DocumentLinkVia { Ai, Convert, }
 }
 
-impl DocumentLinkVia {
-    fn as_str(self) -> &'static str {
-        match self {
-            DocumentLinkVia::Ai => "ai",
-            DocumentLinkVia::Convert => "convert",
-        }
-    }
-}
+impl_str_enum!(priv_as_str DocumentLinkVia { Ai => "ai", Convert => "convert" });
 
 /// `DocumentLink`, its keys in the order `validLink` builds them
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -54,21 +44,7 @@ pub struct DocumentLink {
 
 impl DocumentLink {
     fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("derived", JsonValue::String(self.derived.clone()));
-        object.set(
-            "sources",
-            JsonValue::Array(
-                self.sources
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        );
-        object.set("createdAt", JsonValue::String(self.created_at.clone()));
-        object.set("via", JsonValue::String(self.via.as_str().to_string()));
-        JsonValue::Object(object)
+        jobj! { "derived" => &self.derived, "sources" => JsonValue::Array( self.sources .iter() .cloned() .map(JsonValue::String) .collect(), ), "createdAt" => &self.created_at, "via" => JsonValue::String(self.via.as_str().to_string()) }
     }
 }
 
@@ -83,13 +59,7 @@ pub struct DocumentLinksFile {
 impl DocumentLinksFile {
     /// the value `writeJsonAtomic` writes
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("version", JsonValue::Number(f64::from(self.version)));
-        object.set(
-            "links",
-            JsonValue::Array(self.links.iter().map(DocumentLink::to_json).collect()),
-        );
-        JsonValue::Object(object)
+        jobj! { "version" => JsonValue::Number(f64::from(self.version)), "links" => JsonValue::Array(self.links.iter().map(DocumentLink::to_json).collect()) }
     }
 }
 
@@ -243,13 +213,12 @@ pub fn handoff_store_events(store: &HandoffStore) -> Vec<MakeEvent> {
     events
 }
 
-/// What `watchMakeEvents(tabIdFor, onEvent)` leaves behind: the resolver is
-/// installed in the hand-off store, and each record the store makes queues
-/// one `onEvent` (`queueMicrotask`) that [`MakeEventsWatch::flush`] runs once
-/// the shell's code of that turn is done.
-pub struct MakeEventsWatch {
-    queued: Rc<Cell<usize>>,
-    on_event: Box<dyn FnMut()>,
+dto! {
+    /// What `watchMakeEvents(tabIdFor, onEvent)` leaves behind: the resolver is
+    /// installed in the hand-off store, and each record the store makes queues
+    /// one `onEvent` (`queueMicrotask`) that [`MakeEventsWatch::flush`] runs once
+    /// the shell's code of that turn is done.
+    pub struct MakeEventsWatch { queued: Rc<Cell<usize>>, on_event: Box<dyn FnMut()> }
 }
 
 /// `watchMakeEvents(tabIdFor, onEvent)`: the hand-off store asks the shell for
@@ -282,11 +251,9 @@ impl MakeEventsWatch {
 
 const FRESH_WINDOW_MS: f64 = 10_000.0;
 
-/// the two times of a `statSync` result `isFreshlySavedPath` reads
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StatTimes {
-    pub birthtime_ms: f64,
-    pub mtime_ms: f64,
+dto! {
+    /// the two times of a `statSync` result `isFreshlySavedPath` reads
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct StatTimes { pub birthtime_ms: f64, pub mtime_ms: f64 }
 }
 
 /// the default `stat` of `isFreshlySavedPath`: `statSync(path)`; `Err` where it throws
@@ -336,13 +303,10 @@ struct TrackedTab {
     recorded: bool,
 }
 
-/// Sendable state for the original join algorithm on an IO worker. It contains
-/// neither callbacks nor authority and cannot publish itself.
-pub struct DocumentLinksSnapshot {
-    links: Option<Vec<DocumentLink>>,
-    tabs: Vec<(f64, TrackedTab)>,
-    version: u64,
-    revision: u64,
+dto! {
+    /// Sendable state for the original join algorithm on an IO worker. It contains
+    /// neither callbacks nor authority and cannot publish itself.
+    pub struct DocumentLinksSnapshot { links: Option<Vec<DocumentLink>>, tabs: Vec<(f64, TrackedTab)>, version: u64, revision: u64 }
 }
 
 impl DocumentLinksSnapshot {
@@ -371,15 +335,7 @@ fn same_value_zero(a: f64, b: f64) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListenerId(usize);
 
-pub struct DocumentLinks<D: DocumentLinksDeps> {
-    deps: D,
-    links: Option<Vec<DocumentLink>>,
-    tabs: Vec<(f64, TrackedTab)>,
-    listeners: Vec<(ListenerId, Box<dyn FnMut()>)>,
-    next_listener: usize,
-    version: u64,
-    revision: u64,
-}
+dto! { pub struct DocumentLinks<D: DocumentLinksDeps> { deps: D, links: Option<Vec<DocumentLink>>, tabs: Vec<(f64, TrackedTab)>, listeners: Vec<(ListenerId, Box<dyn FnMut()>)>, next_listener: usize, version: u64, revision: u64 } }
 
 impl<D: DocumentLinksDeps> DocumentLinks<D> {
     pub fn new(deps: D) -> Self {
@@ -717,14 +673,11 @@ impl<D: DocumentLinksDeps> DocumentLinks<D> {
 /// `console.warn(message, error)`.
 type WarnSink<'a> = Box<dyn FnMut(&str, &str) + 'a>;
 
-/// The dependencies of `documentLinksAt(filePath)`: the records kept in
-/// `file_path`, written like the other state files. The clock, the hand-off
-/// store and `console.warn` come from the caller.
-pub struct FileLinksDeps<'a> {
-    file_path: String,
-    events: Box<dyn FnMut() -> Vec<MakeEvent> + 'a>,
-    now_ms: Box<dyn FnMut() -> f64 + 'a>,
-    warn: WarnSink<'a>,
+dto! {
+    /// The dependencies of `documentLinksAt(filePath)`: the records kept in
+    /// `file_path`, written like the other state files. The clock, the hand-off
+    /// store and `console.warn` come from the caller.
+    pub struct FileLinksDeps<'a> { file_path: String, events: Box<dyn FnMut() -> Vec<MakeEvent> + 'a>, now_ms: Box<dyn FnMut() -> f64 + 'a>, warn: WarnSink<'a> }
 }
 
 impl FileLinksDeps<'_> {
@@ -788,11 +741,9 @@ pub struct LinkMenuEntry {
     pub missing: bool,
 }
 
-/// `DocumentLinkMenuModel`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DocumentLinkMenuModel {
-    pub sources: Vec<LinkMenuEntry>,
-    pub derived: Vec<LinkMenuEntry>,
+dto! {
+    /// `DocumentLinkMenuModel`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct DocumentLinkMenuModel { pub sources: Vec<LinkMenuEntry>, pub derived: Vec<LinkMenuEntry> }
 }
 
 /// `Pick<DocumentLinks, 'sourcesOf' | 'derivedFrom'>`

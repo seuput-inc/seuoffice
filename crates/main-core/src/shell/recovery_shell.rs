@@ -91,30 +91,14 @@ pub trait RecoveryEditors {
     fn set_hwp_recovery_title(&self, contents: &Self::Contents, title: &str);
 }
 
-/// `plannedUntitled`: untitled-copy identities of restored tabs, by tab id,
-/// until their editor answers itself
-#[derive(Debug, Default)]
-pub struct RecoveryShell {
-    planned_untitled: HashMap<String, RecoveryUntitledIdentity>,
-}
-
-/// `UnloadedTabSpec`'s `opener`
-#[derive(Debug, Clone, PartialEq)]
-pub enum RestoredTabOpener {
-    UntitledCopy {
-        copy: RecoveryIdentity,
-        save_as_default_path: Option<String>,
-    },
-    File,
-}
-
-/// `UnloadedTabSpec`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UnloadedTabSpec {
-    pub kind: String,
-    pub title: String,
-    pub file_path: Option<String>,
-    pub opener: RestoredTabOpener,
+dto! {
+    /// `plannedUntitled`: untitled-copy identities of restored tabs, by tab id,
+    /// until their editor answers itself
+    #[derive(Debug, Default)] pub struct RecoveryShell { planned_untitled: HashMap<String, RecoveryUntitledIdentity> }
+    /// `UnloadedTabSpec`'s `opener`
+    #[derive(Debug, Clone, PartialEq)] pub enum RestoredTabOpener { UntitledCopy { copy: RecoveryIdentity, save_as_default_path: Option<String>, }, File, }
+    /// `UnloadedTabSpec`
+    #[derive(Debug, Clone, PartialEq)] pub struct UnloadedTabSpec { pub kind: String, pub title: String, pub file_path: Option<String>, pub opener: RestoredTabOpener }
 }
 
 /// `RestoredTabOpenerDeps`
@@ -123,21 +107,11 @@ pub trait RestoredTabOpenerDeps {
     fn blocked(&self) -> bool;
 }
 
-/// the context the opener is called with (`UnloadedTabOpenContext`)
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenContext {
-    pub kind: String,
-    pub title: String,
-    pub file_path: Option<String>,
-}
-
-/// a tab of `manager.list()`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListedTab {
-    pub id: String,
-    pub kind: String,
-    pub title: String,
-    pub file_path: Option<String>,
+dto! {
+    /// the context the opener is called with (`UnloadedTabOpenContext`)
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenContext { pub kind: String, pub title: String, pub file_path: Option<String> }
+    /// a tab of `manager.list()`
+    #[derive(Debug, Clone, PartialEq)] pub struct ListedTab { pub id: String, pub kind: String, pub title: String, pub file_path: Option<String> }
 }
 
 /// the part of the `TabManager` this module drives

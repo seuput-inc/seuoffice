@@ -40,11 +40,9 @@ pub fn skill_editors_of(value: &JsonValue) -> Option<Vec<&'static str>> {
     (!editors.is_empty() && editors.len() < SKILL_EDITORS.len()).then_some(editors)
 }
 
-/// `SkillEditorsChoice`: every editor, or only these.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SkillEditorsChoice {
-    All,
-    Some(Vec<&'static str>),
+dto! {
+    /// `SkillEditorsChoice`: every editor, or only these.
+    #[derive(Debug, Clone, PartialEq)] pub enum SkillEditorsChoice { All, Some(Vec<&'static str>), }
 }
 
 impl SkillEditorsChoice {
@@ -83,12 +81,9 @@ pub fn is_valid_user_skill_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// `ParsedUserSkillId`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedUserSkillId {
-    pub source: String,
-    pub name: String,
-    pub plugin: Option<String>,
+dto! {
+    /// `ParsedUserSkillId`
+    #[derive(Debug, Clone, PartialEq)] pub struct ParsedUserSkillId { pub source: String, pub name: String, pub plugin: Option<String> }
 }
 
 /// `parseUserSkillId(id)`
@@ -133,13 +128,7 @@ pub struct UserSkillStateSetting {
 
 impl UserSkillStateSetting {
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        if let Some(enabled) = self.enabled {
-            object.set("enabled", JsonValue::Bool(enabled));
-        }
-        if let Some(invoke) = &self.invoke {
-            object.set("invoke", JsonValue::String(invoke.clone()));
-        }
+        let mut object = jobj! { #obj ?"enabled" => self.enabled, ?"invoke" => &self.invoke };
         if let Some(editors) = &self.editors {
             object.set("editors", editors.to_json());
         }
@@ -147,11 +136,9 @@ impl UserSkillStateSetting {
     }
 }
 
-/// `UserSkillSettings`
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct UserSkillSettings {
-    pub states: JsObject<UserSkillStateSetting>,
-    pub hidden_builtins: Vec<String>,
+dto! {
+    /// `UserSkillSettings`
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct UserSkillSettings { pub states: JsObject<UserSkillStateSetting>, pub hidden_builtins: Vec<String> }
 }
 
 impl UserSkillSettings {
@@ -160,18 +147,7 @@ impl UserSkillSettings {
         for (id, state) in self.states.entries() {
             states.set(id, state.to_json());
         }
-        let mut object = JsObject::new();
-        object.set("states", JsonValue::Object(states));
-        object.set(
-            "hiddenBuiltins",
-            JsonValue::Array(
-                self.hidden_builtins
-                    .iter()
-                    .map(|name| JsonValue::String(name.clone()))
-                    .collect(),
-            ),
-        );
-        JsonValue::Object(object)
+        jobj! { "states" => JsonValue::Object(states), "hiddenBuiltins" => JsonValue::Array( self.hidden_builtins .iter() .map(|name| JsonValue::String(name.clone())) .collect(), ) }
     }
 }
 
@@ -386,35 +362,11 @@ impl UserSkill {
 
     fn write_json(&self, object: &mut JsObject<JsonValue>) {
         let text = |value: &str| JsonValue::String(value.to_owned());
-        object.set("id", text(&self.id));
-        object.set("source", text(&self.source));
-        if let Some(plugin) = &self.plugin {
-            object.set("plugin", text(plugin));
-        }
-        object.set("name", text(&self.name));
-        object.set("folderName", text(&self.folder_name));
-        object.set("dir", text(&self.dir));
-        object.set("title", text(&self.title));
-        object.set("description", text(&self.description));
-        if let Some(template) = &self.template {
-            object.set("template", text(template));
-        }
-        object.set("templateExists", JsonValue::Bool(self.template_exists));
-        object.set("hasScripts", JsonValue::Bool(self.has_scripts));
-        object.set(
-            "mcpServers",
-            JsonValue::Array(self.mcp_servers.iter().map(|s| text(s)).collect()),
-        );
-        object.set("github", JsonValue::Bool(self.github));
-        object.set("agentOnly", JsonValue::Bool(self.agent_only));
+        jset!(*object, "id" => text(&self.id), "source" => text(&self.source), ?"plugin" => &self.plugin, "name" => text(&self.name), "folderName" => text(&self.folder_name), "dir" => text(&self.dir), "title" => text(&self.title), "description" => text(&self.description), ?"template" => &self.template, "templateExists" => self.template_exists, "hasScripts" => self.has_scripts, "mcpServers" => JsonValue::Array(self.mcp_servers.iter().map(|s| text(s)).collect()), "github" => self.github, "agentOnly" => self.agent_only);
         if let Some(editors) = &self.file_editors {
             object.set("fileEditors", editor_ids_json(editors));
         }
-        object.set("files", JsonValue::Number(self.files as f64));
-        object.set("bytes", JsonValue::Number(self.bytes as f64));
-        if let Some(reason) = self.unreadable {
-            object.set("unreadable", text(reason));
-        }
+        jset!(*object, "files" => self.files as f64, "bytes" => self.bytes as f64, ?"unreadable" => self.unreadable);
     }
 }
 
@@ -444,9 +396,7 @@ impl ResolvedUserSkill {
     pub fn to_json(&self) -> JsonValue {
         let mut object = JsObject::new();
         self.skill.write_json(&mut object);
-        object.set("enabled", JsonValue::Bool(self.enabled));
-        object.set("invoke", JsonValue::String(self.invoke.clone()));
-        object.set("hidden", JsonValue::Bool(self.hidden));
+        jset!(object, "enabled" => self.enabled, "invoke" => &self.invoke, "hidden" => self.hidden);
         if let Some(editors) = &self.editors {
             object.set("editors", editor_ids_json(editors));
         }

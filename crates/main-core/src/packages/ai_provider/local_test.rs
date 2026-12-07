@@ -18,7 +18,7 @@ use std::rc::Rc;
 use jscompat::{JsonValue, js_regex, math_round, trim};
 
 use super::fetch::AiFetch;
-use super::jsval::{Obj, as_record, length16, number, object, prop, text};
+use super::jsval::{as_record, length16, prop, text};
 use super::local_models::{
     AiLocalDiscoveryErrorCode, AiLocalDiscoveryRequest, AiLocalDiscoveryResult,
     AiLocalModelSummary, AiLocalRequestOptions, AiLocalServerKind, list_local_models,
@@ -34,38 +34,17 @@ use super::protocols_shared::StreamCallbacks;
 use super::task::{JsError, Rt, Signal};
 use super::watchdog::create_stream_watchdog;
 
+str_enum!(
 /// `AiLocalCheckStatus`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiLocalCheckStatus {
-    Pass,
-    Fail,
-    Skip,
-}
+    pub enum AiLocalCheckStatus (priv_as_str) { Pass => "pass", Fail => "fail", Skip => "skip" });
 
-impl AiLocalCheckStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            AiLocalCheckStatus::Pass => "pass",
-            AiLocalCheckStatus::Fail => "fail",
-            AiLocalCheckStatus::Skip => "skip",
-        }
-    }
-}
-
-/// `AiLocalCheckCode`: why a check did not pass. `Unreachable` nothing
-/// answered, `Timeout` the budget ran out, `Http` a route refused the
-/// request, `Shape` the answer was not an OpenAI-compatible body,
-/// `ModelMissing` the server does not list the chosen model, `NoChat` the
-/// model returned no text, `NoToolCall` the model did not call the probe tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiLocalCheckCode {
-    Unreachable,
-    Timeout,
-    Http,
-    Shape,
-    ModelMissing,
-    NoChat,
-    NoToolCall,
+plain_enum! {
+    /// `AiLocalCheckCode`: why a check did not pass. `Unreachable` nothing
+    /// answered, `Timeout` the budget ran out, `Http` a route refused the
+    /// request, `Shape` the answer was not an OpenAI-compatible body,
+    /// `ModelMissing` the server does not list the chosen model, `NoChat` the
+    /// model returned no text, `NoToolCall` the model did not call the probe tool.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AiLocalCheckCode { Unreachable, Timeout, Http, Shape, ModelMissing, NoChat, NoToolCall, }
 }
 
 impl AiLocalCheckCode {
@@ -92,11 +71,9 @@ impl AiLocalCheckCode {
     }
 }
 
-/// `AiLocalCheck`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AiLocalCheck {
-    pub status: AiLocalCheckStatus,
-    pub code: Option<AiLocalCheckCode>,
+dto! {
+    /// `AiLocalCheck`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct AiLocalCheck { pub status: AiLocalCheckStatus, pub code: Option<AiLocalCheckCode> }
 }
 
 impl AiLocalCheck {
@@ -117,11 +94,7 @@ impl AiLocalCheck {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![("status", text(self.status.as_str()))];
-        if let Some(code) = self.code {
-            entries.push(("code", text(code.as_str())));
-        }
-        object(entries)
+        jobj! { "status" => text(self.status.as_str()), ?"code" => self.code.map(AiLocalCheckCode::as_str) }
     }
 }
 
@@ -175,39 +148,15 @@ impl AiLocalTestResult {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![
-            ("server", self.server.to_json()),
-            ("model", self.model.to_json()),
-            ("chat", self.chat.to_json()),
-            ("tools", self.tools.to_json()),
-            ("checkedAt", number(self.checked_at)),
-            ("elapsedMs", number(self.elapsed_ms)),
-        ];
-        if let Some(models) = &self.models {
-            entries.push((
-                "models",
-                JsonValue::Array(models.iter().map(AiLocalModelSummary::to_json).collect()),
-            ));
-        }
-        if let Some(kind) = self.server_kind {
-            entries.push(("serverKind", text(kind.as_str())));
-        }
-        if self.input_error_shape {
-            entries.push(("inputError", text("shape")));
-        }
-        if self.cancelled {
-            entries.push(("cancelled", JsonValue::Bool(true)));
-        }
-        object(entries)
+        jobj! { "server" => self.server.to_json(), "model" => self.model.to_json(), "chat" => self.chat.to_json(), "tools" => self.tools.to_json(), "checkedAt" => self.checked_at, "elapsedMs" => self.elapsed_ms, ?"models" => self.models.as_ref().map(|models| JsonValue::Array(models.iter().map(AiLocalModelSummary::to_json).collect())), ?"serverKind" => self.server_kind.map(AiLocalServerKind::as_str), if self.input_error_shape => "inputError" => "shape", if self.cancelled => "cancelled" => true }
     }
 }
 
-/// `AiLocalTestOptions`: what a caller in the main process may add to a
-/// test. Aborting the signal ends the request in flight and sends no further
-/// check.
-#[derive(Clone, Default)]
-pub struct AiLocalTestOptions {
-    pub signal: Option<Signal>,
+dto! {
+    /// `AiLocalTestOptions`: what a caller in the main process may add to a
+    /// test. Aborting the signal ends the request in flight and sends no further
+    /// check.
+    #[derive(Clone, Default)] pub struct AiLocalTestOptions { pub signal: Option<Signal> }
 }
 
 /// the IPC layer's string limits, repeated so a direct caller gets the same answer
@@ -231,36 +180,14 @@ const PROBE_TOOL_NAME: &str = "seuoffice_probe";
 /// `PROBE_TOOL`: the single fake tool the tool check offers. It is not
 /// registered anywhere and the call is only observed.
 fn probe_tool() -> JsonValue {
-    object(vec![
-        ("name", text(PROBE_TOOL_NAME)),
-        (
-            "description",
-            text(
-                "Connection probe. Call this once with {\"ok\": true} to confirm tool calling works.",
-            ),
-        ),
-        (
-            "inputSchema",
-            object(vec![
-                ("type", text("object")),
-                (
-                    "properties",
-                    object(vec![("ok", object(vec![("type", text("boolean"))]))]),
-                ),
-                ("required", JsonValue::Array(vec![text("ok")])),
-                ("additionalProperties", JsonValue::Bool(false)),
-            ]),
-        ),
-    ])
+    jobj! { "name" => text(PROBE_TOOL_NAME), "description" => text(
+        "Connection probe. Call this once with {\"ok\": true} to confirm tool calling works.",
+    ), "inputSchema" => jobj! { "type" => "object", "properties" => jobj! { "ok" => jobj! { "type" => "boolean" } }, "required" => JsonValue::Array(vec![text("ok")]), "additionalProperties" => false } }
 }
 
-/// `ResolvedTestInput`
-struct ResolvedTestInput {
-    base_url: String,
-    api_key: String,
-    model: String,
-    typed: bool,
-    timeout_ms: f64,
+dto! {
+    /// `ResolvedTestInput`
+    struct ResolvedTestInput { base_url: String, api_key: String, model: String, typed: bool, timeout_ms: f64 }
 }
 
 /// `normalizedBaseOf(raw)` with the length bound
@@ -356,10 +283,7 @@ fn chat_failure_code(error: &str) -> AiLocalCheckCode {
 
 /// `{ apiKey, model }`, the provider config of the probes
 fn probe_config(input: &ResolvedTestInput) -> JsonValue {
-    let mut config = Obj::new();
-    config.set("apiKey", text(input.api_key.clone()));
-    config.set("model", text(input.model.clone()));
-    JsonValue::Object(config)
+    jobj! { "apiKey" => text(input.api_key.clone()), "model" => text(input.model.clone()) }
 }
 
 /// `runChatCheck(input, deadline, controller)`
@@ -435,10 +359,9 @@ async fn run_tools_check(
         return AiLocalCheck::fail(AiLocalCheckCode::Timeout);
     }
     let config = probe_config(input);
-    let messages = JsonValue::Array(vec![object(vec![
-        ("role", text("user")),
-        ("text", text(TOOL_USER_PROMPT)),
-    ])]);
+    let messages = JsonValue::Array(vec![
+        jobj! { "role" => "user", "text" => text(TOOL_USER_PROMPT) },
+    ]);
     let tools = JsonValue::Array(vec![probe_tool()]);
     let probe_called = Rc::new(Cell::new(false));
     let seen = probe_called.clone();

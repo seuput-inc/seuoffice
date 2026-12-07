@@ -6,22 +6,11 @@ use serde::Serialize;
 use super::remote_image::{MAX_REMOTE_IMAGE_BYTES, fetch_remote_image, read_body_capped};
 use super::safe_remote_url::{Fetcher, Resolver};
 
-/// The formats the editors' insert paths accept; anything else is downloaded as JPEG.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub enum FetchedImageMime {
-    #[serde(rename = "image/png")]
-    Png,
-    #[serde(rename = "image/jpeg")]
-    Jpeg,
-    #[serde(rename = "image/gif")]
-    Gif,
-}
-
-/// `FetchedImageBytes`; the fields in the order the TypeScript writes them.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct FetchedImageBytes {
-    pub base64: String,
-    pub mime: FetchedImageMime,
+dto! {
+    /// The formats the editors' insert paths accept; anything else is downloaded as JPEG.
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)] pub enum FetchedImageMime { #[serde(rename = "image/png")] Png, #[serde(rename = "image/jpeg")] Jpeg, #[serde(rename = "image/gif")] Gif, }
+    /// `FetchedImageBytes`; the fields in the order the TypeScript writes them.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct FetchedImageBytes { pub base64: String, pub mime: FetchedImageMime }
 }
 
 /// `fetchImageBytes(url)`; `url` is `None` where the TypeScript is given

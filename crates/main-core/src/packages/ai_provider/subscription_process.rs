@@ -36,22 +36,9 @@ use crate::packages::ai_provider::subscription_locate::EnvGet;
 /// `KILL_GRACE_MS`
 const KILL_GRACE_MS: f64 = 2_000.0;
 
+str_enum!(
 /// `NodeJS.Signals` as the TypeScript uses them here
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Signal {
-    Term,
-    Kill,
-}
-
-impl Signal {
-    /// `'SIGTERM'` or `'SIGKILL'`
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Signal::Term => "SIGTERM",
-            Signal::Kill => "SIGKILL",
-        }
-    }
-}
+    pub enum Signal (as_str) { Term => "SIGTERM", Kill => "SIGKILL" });
 
 /// The options of the process `taskkill` is started with:
 /// `{ cwd, stdio: 'ignore', windowsHide: true }`.
@@ -212,10 +199,7 @@ fn start_killer(
 ) -> Result<(), String> {
     let (tool, cwd) = {
         let process_env = |key: &str| host.env_var(key);
-        let env: EnvGet<'_> = match options.env {
-            Some(env) => env,
-            None => &process_env,
-        };
+        let env: EnvGet<'_> = options.env.unwrap_or(&process_env);
         (
             windows_system_tool(env, &["taskkill.exe"]),
             windows_system_dir(env),
@@ -284,13 +268,9 @@ pub struct TrackedChildInfo {
     pub started_at: Option<f64>,
 }
 
-/// `LeftoverChildRecord`: one line of a leftover record.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LeftoverChildRecord {
-    pub pid: f64,
-    pub provider: String,
-    pub command: String,
-    pub started_at: f64,
+dto! {
+    /// `LeftoverChildRecord`: one line of a leftover record.
+    #[derive(Debug, Clone, PartialEq)] pub struct LeftoverChildRecord { pub pid: f64, pub provider: String, pub command: String, pub started_at: f64 }
 }
 
 /// What the registry calls of the machine: the clock, the owner, killing, and
@@ -316,12 +296,11 @@ pub trait SubscriptionChildHost {
     fn remove(&mut self, path: &str) -> Result<(), String>;
 }
 
-/// What `track` answers: the child a later [`SubscriptionChildRegistry::forget`]
-/// forgets (the TypeScript's `forget` closure). It forgets only the entry it
-/// was made for, never a later child with the same pid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChildTicket {
-    pid_serial: (u64, u64),
+dto! {
+    /// What `track` answers: the child a later [`SubscriptionChildRegistry::forget`]
+    /// forgets (the TypeScript's `forget` closure). It forgets only the entry it
+    /// was made for, never a later child with the same pid.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct ChildTicket { pid_serial: (u64, u64) }
 }
 
 /// `SubscriptionChildRegistry`, as `createSubscriptionChildRegistry()` makes it.
@@ -352,24 +331,16 @@ impl SubscriptionChildRegistry {
         };
         let (owner_pid, owner_started_at) = host.owner();
         let mut owner = JsObject::new();
-        owner.set("pid", JsonValue::Number(owner_pid));
-        owner.set("startedAt", JsonValue::Number(owner_started_at));
+        jset!(owner, "pid" => owner_pid, "startedAt" => owner_started_at);
         let children: Vec<JsonValue> = self
             .children
             .values()
             .map(|(entry, _)| {
-                let mut child = JsObject::new();
-                child.set("pid", JsonValue::Number(entry.pid));
-                child.set("provider", JsonValue::String(entry.provider.clone()));
-                child.set("command", JsonValue::String(entry.command.clone()));
-                child.set("startedAt", JsonValue::Number(entry.started_at));
-                JsonValue::Object(child)
+                jobj! { "pid" => entry.pid, "provider" => &entry.provider, "command" => &entry.command, "startedAt" => entry.started_at }
             })
             .collect();
         let mut record = JsObject::new();
-        record.set("version", JsonValue::Number(1.0));
-        record.set("owner", JsonValue::Object(owner));
-        record.set("children", JsonValue::Array(children));
+        jset!(record, "version" => 1.0, "owner" => JsonValue::Object(owner), "children" => JsonValue::Array(children));
         let file = leftover_record_file(dir, owner_pid);
         let _ = (|| -> Result<(), String> {
             host.mkdir_p(dir)?;
@@ -389,10 +360,7 @@ impl SubscriptionChildRegistry {
         host: &mut dyn SubscriptionChildHost,
     ) -> Option<ChildTicket> {
         let pid = valid_pid(pid)?;
-        let started_at = match info.started_at {
-            Some(at) => at,
-            None => host.now_ms(),
-        };
+        let started_at = (info.started_at).unwrap_or_else(|| host.now_ms());
         let entry = LeftoverChildRecord {
             pid,
             provider: info.provider.clone(),
@@ -529,11 +497,9 @@ fn drain_writes(rt: &Rt, queue: &Rc<RefCell<WriteQueue>>) {
     });
 }
 
-/// What the registry calls of the machine, on the runtime
-struct RtChildHost<'a> {
-    rt: &'a Rt,
-    owner_started_at: f64,
-    queue: &'a RefCell<WriteQueue>,
+dto! {
+    /// What the registry calls of the machine, on the runtime
+    struct RtChildHost<'a> { rt: &'a Rt, owner_started_at: f64, queue: &'a RefCell<WriteQueue> }
 }
 
 impl RtChildHost<'_> {
@@ -605,17 +571,12 @@ impl SubscriptionChildHost for RtChildHost<'_> {
     }
 }
 
-struct SharedInner {
-    registry: RefCell<SubscriptionChildRegistry>,
-    queue: Rc<RefCell<WriteQueue>>,
-    owner_started_at: f64,
-}
+dto! { struct SharedInner { registry: RefCell<SubscriptionChildRegistry>, queue: Rc<RefCell<WriteQueue>>, owner_started_at: f64 } }
 
-/// `sharedSubscriptionChildRegistry()`: the registry of the app, which the
-/// caller owns (one per app; cloning it is cheap and shares it).
-#[derive(Clone)]
-pub struct SharedChildRegistry {
-    inner: Rc<SharedInner>,
+dto! {
+    /// `sharedSubscriptionChildRegistry()`: the registry of the app, which the
+    /// caller owns (one per app; cloning it is cheap and shares it).
+    #[derive(Clone)] pub struct SharedChildRegistry { inner: Rc<SharedInner> }
 }
 
 impl SharedChildRegistry {
@@ -774,9 +735,9 @@ pub fn kill_process_tree_rt(rt: &Rt, pid: Option<f64>, force: bool) {
     );
 }
 
-/// What `killProcessTree` calls of the process, on the runtime
-struct RtKillHost {
-    rt: Rt,
+dto! {
+    /// What `killProcessTree` calls of the process, on the runtime
+    struct RtKillHost { rt: Rt }
 }
 
 impl KillHost for RtKillHost {
@@ -967,15 +928,9 @@ fn abort_error() -> JsError {
     JsError::error("The command was cancelled").named("AbortError")
 }
 
-/// What a run has collected, and the two things that end it
-#[derive(Default)]
-struct RunState {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    size: usize,
-    settled: bool,
-    timer: Option<Id>,
-    abort_listener: Option<Id>,
+dto! {
+    /// What a run has collected, and the two things that end it
+    #[derive(Default)] struct RunState { stdout: Vec<u8>, stderr: Vec<u8>, size: usize, settled: bool, timer: Option<Id>, abort_listener: Option<Id> }
 }
 
 /// `runSubscriptionProgram(program, args, options)`: run a short CLI command

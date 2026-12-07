@@ -5,23 +5,12 @@ use crate::hwp::cfb::{self, Container};
 use crate::packages::compound_file;
 use std::io::Cursor;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OfficeDecryptReason {
-    WrongPassword,
-    Unsupported,
+dto! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum OfficeDecryptReason { WrongPassword, Unsupported, }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct OfficeDecryptError { pub reason: OfficeDecryptReason, pub message: String }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OfficeDecryptError {
-    pub reason: OfficeDecryptReason,
-    pub message: String,
-}
-
-impl std::fmt::Display for OfficeDecryptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
+impl_display!(OfficeDecryptError : |s, f| f.write_str(&s.message));
 
 impl std::error::Error for OfficeDecryptError {}
 

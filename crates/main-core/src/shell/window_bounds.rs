@@ -27,32 +27,21 @@ const TITLE_STRIP_HEIGHT: f64 = 40.0;
 pub const WINDOW_BOUNDS_SAVE_DEBOUNCE_MS: f64 = 500.0;
 pub const WINDOW_BOUNDS_SETTLE_MS: f64 = 100.0;
 
-/// `WindowRect`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindowRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
+dto! {
+    /// `WindowRect`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct WindowRect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 }
 
 impl WindowRect {
     /// `{ x, y, width, height }`
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("x", JsonValue::Number(self.x));
-        object.set("y", JsonValue::Number(self.y));
-        object.set("width", JsonValue::Number(self.width));
-        object.set("height", JsonValue::Number(self.height));
-        JsonValue::Object(object)
+        jobj! { "x" => self.x, "y" => self.y, "width" => self.width, "height" => self.height }
     }
 }
 
-/// `ShellWindowState`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShellWindowState {
-    pub rect: WindowRect,
-    pub maximized: bool,
+dto! {
+    /// `ShellWindowState`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct ShellWindowState { pub rect: WindowRect, pub maximized: bool }
 }
 
 impl ShellWindowState {
@@ -149,11 +138,9 @@ pub fn apply_shell_window_state(
     Some(bounds)
 }
 
-/// `ShellWindowLaunch`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShellWindowLaunch {
-    pub restored: Option<ShellWindowState>,
-    pub baseline: Option<WindowRect>,
+dto! {
+    /// `ShellWindowLaunch`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct ShellWindowLaunch { pub restored: Option<ShellWindowState>, pub baseline: Option<WindowRect> }
 }
 
 /// `ShellWindowSource` and what `installShellWindowBoundsPersistence` asks
@@ -177,23 +164,7 @@ pub fn write_shell_window_state(
     state: &ShellWindowState,
 ) -> Result<(), NodeError> {
     let mut object = JsObject::new();
-    object.set("x", JsonValue::Number(math_round(state.rect.x)));
-    object.set("y", JsonValue::Number(math_round(state.rect.y)));
-    object.set(
-        "width",
-        JsonValue::Number(math_max(
-            SHELL_WINDOW_MIN_WIDTH,
-            math_round(state.rect.width),
-        )),
-    );
-    object.set(
-        "height",
-        JsonValue::Number(math_max(
-            SHELL_WINDOW_MIN_HEIGHT,
-            math_round(state.rect.height),
-        )),
-    );
-    object.set("maximized", JsonValue::Bool(state.maximized));
+    jset!(object, "x" => JsonValue::Number(math_round(state.rect.x)), "y" => JsonValue::Number(math_round(state.rect.y)), "width" => JsonValue::Number(math_max( SHELL_WINDOW_MIN_WIDTH, math_round(state.rect.width), )), "height" => JsonValue::Number(math_max( SHELL_WINDOW_MIN_HEIGHT, math_round(state.rect.height), )), "maximized" => state.maximized);
     write_app_setting(
         settings_path,
         WINDOW_BOUNDS_KEY,

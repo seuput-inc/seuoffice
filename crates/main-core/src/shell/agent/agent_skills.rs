@@ -92,21 +92,9 @@ pub struct AgentSkillEntry {
     pub skill_md: String,
 }
 
-/// `AgentSessionSkill`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentSessionSkill {
-    pub id: String,
-    pub name: String,
-    pub source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<String>,
-    pub title: String,
-    pub description: String,
-    pub invoke: String,
-    pub skill_md: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub template: Option<String>,
+dto! {
+    /// `AgentSessionSkill`
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct AgentSessionSkill { pub id: String, pub name: String, pub source: String, #[serde(skip_serializing_if = "Option::is_none")] pub plugin: Option<String>, pub title: String, pub description: String, pub invoke: String, pub skill_md: String, #[serde(skip_serializing_if = "Option::is_none")] pub template: Option<String> }
 }
 
 /// `templateRelOf`: a template path as a skill names it, under `assets/`
@@ -168,57 +156,18 @@ pub struct AgentSkillListEntry {
     pub editors: Option<JsonValue>,
 }
 
-/// `AgentSessionSkillName`: a skill of the session's copy, by identifier and name there
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentSessionSkillName {
-    pub id: String,
-    pub name: String,
-}
-
-/// `AgentSkillProposalInput` of agent-mcp.ts: what `propose_skill` hands over
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentSkillProposalInput {
-    pub title: String,
-    pub name: String,
-    pub description: String,
-    pub body: String,
-    pub wants_template: bool,
-    pub target_id: String,
-    pub suggested_template_path: String,
-}
-
-/// the `target` of `SkillProposal`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SkillProposalTarget {
-    pub id: String,
-    pub name: String,
-    pub title: String,
-    pub owned: bool,
-    pub source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub editors: Option<Vec<&'static str>>,
-}
-
-/// `SkillProposal` of `packages/agent-core/src/user-skills-skill.ts`, a skill
-/// the model asked to make or change; its `editors` is never set here
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillProposal {
-    pub key: String,
-    pub title: String,
-    pub name: String,
-    pub description: String,
-    pub body: String,
-    pub wants_template: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SkillProposalTarget>,
-}
-
-/// `AgentSkillProposalResult`: the card, or why not (words for the model)
-#[derive(Debug, Clone, PartialEq)]
-pub enum AgentSkillProposalResult {
-    Ok(Box<SkillProposal>),
-    Refused(String),
+dto! {
+    /// `AgentSessionSkillName`: a skill of the session's copy, by identifier and name there
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentSessionSkillName { pub id: String, pub name: String }
+    /// `AgentSkillProposalInput` of agent-mcp.ts: what `propose_skill` hands over
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentSkillProposalInput { pub title: String, pub name: String, pub description: String, pub body: String, pub wants_template: bool, pub target_id: String, pub suggested_template_path: String }
+    /// the `target` of `SkillProposal`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct SkillProposalTarget { pub id: String, pub name: String, pub title: String, pub owned: bool, pub source: String, #[serde(skip_serializing_if = "Option::is_none")] pub editors: Option<Vec<&'static str>> }
+    /// `SkillProposal` of `packages/agent-core/src/user-skills-skill.ts`, a skill
+    /// the model asked to make or change; its `editors` is never set here
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct SkillProposal { pub key: String, pub title: String, pub name: String, pub description: String, pub body: String, pub wants_template: bool, #[serde(skip_serializing_if = "Option::is_none")] pub target: Option<SkillProposalTarget> }
+    /// `AgentSkillProposalResult`: the card, or why not (words for the model)
+    #[derive(Debug, Clone, PartialEq)] pub enum AgentSkillProposalResult { Ok(Box<SkillProposal>), Refused(String), }
 }
 
 /// `priorityOf`
@@ -340,23 +289,11 @@ pub struct AgentTemplateCandidate {
     pub unsaved: bool,
 }
 
-/// `AgentTemplateCandidateView`: what the window sees of a candidate
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentTemplateCandidateView {
-    pub id: String,
-    pub title: String,
-    pub file_name: String,
-    pub from: &'static str,
-    pub unsaved: bool,
-}
-
-/// `AgentOpenTab`: a document open in a tab, as the candidates need it
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentOpenTab {
-    pub title: String,
-    pub file_path: Option<String>,
-    pub dirty: bool,
+dto! {
+    /// `AgentTemplateCandidateView`: what the window sees of a candidate
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct AgentTemplateCandidateView { pub id: String, pub title: String, pub file_name: String, pub from: &'static str, pub unsaved: bool }
+    /// `AgentOpenTab`: a document open in a tab, as the candidates need it
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentOpenTab { pub title: String, pub file_path: Option<String>, pub dirty: bool }
 }
 
 /// `MAX_PROJECT_TEMPLATE_FILES`: project files offered at most
@@ -386,20 +323,11 @@ fn locale_compare(a: &str, b: &str) -> f64 {
     }
 }
 
-/// `limits` of `projectTemplateFiles`: a figure not given is the default
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ProjectTemplateLimits {
-    pub files: Option<f64>,
-    pub depth: Option<f64>,
-}
-
-/// what a folder entry is, as `readdir` with file types answers
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
-    Link,
-    Dir,
-    File,
-    Other,
+dto! {
+    /// `limits` of `projectTemplateFiles`: a figure not given is the default
+    #[derive(Debug, Clone, Copy, Default, PartialEq)] pub struct ProjectTemplateLimits { pub files: Option<f64>, pub depth: Option<f64> }
+    /// what a folder entry is, as `readdir` with file types answers
+    #[derive(Clone, Copy, PartialEq, Eq)] enum EntryKind { Link, Dir, File, Other, }
 }
 
 /// `readdir(dir, { withFileTypes: true })`, `None` where it throws
@@ -620,30 +548,16 @@ pub fn candidate_view(candidate: &AgentTemplateCandidate) -> AgentTemplateCandid
 /// `PPTX_REDACT_EXT_URI`: the extension URI of the deck engine's redaction mark
 const PPTX_REDACT_EXT_URI: &str = "{9F1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}";
 
-/// `AgentTemplateRedaction`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TemplateRedaction {
-    None,
-    Redacted,
-    Unknown,
+plain_enum! {
+    /// `AgentTemplateRedaction`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum TemplateRedaction { None, Redacted, Unknown, }
 }
 
-impl TemplateRedaction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TemplateRedaction::None => "none",
-            TemplateRedaction::Redacted => "redacted",
-            TemplateRedaction::Unknown => "unknown",
-        }
-    }
-}
+impl_str_enum!(as_str TemplateRedaction { None => "none", Redacted => "redacted", Unknown => "unknown" });
 
-/// one entry of `Object.values(zip.files)`
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeckEntry {
-    pub name: String,
-    pub dir: bool,
+dto! {
+    /// one entry of `Object.values(zip.files)`
+    #[derive(Debug, Clone, PartialEq)] pub struct DeckEntry { pub name: String, pub dir: bool }
 }
 
 /// What the deck check reads of JSZip (engine-waiting)
@@ -719,21 +633,9 @@ pub struct TemplateReadGuard {
     pub protected_paths: Vec<String>,
 }
 
+str_enum!(
 /// why a candidate was not read
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemplateReadRefusal {
-    Unreadable,
-    TooLarge,
-}
-
-impl TemplateReadRefusal {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TemplateReadRefusal::Unreadable => "unreadable",
-            TemplateReadRefusal::TooLarge => "too-large",
-        }
-    }
-}
+    pub enum TemplateReadRefusal (as_str) { Unreadable => "unreadable", TooLarge => "too-large" });
 
 /// `isProtectedPath(path, guard)`: whether a path, as written or where it
 /// really is, is in a protected folder or the Codex home

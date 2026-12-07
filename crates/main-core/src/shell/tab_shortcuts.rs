@@ -12,24 +12,9 @@ pub struct TabShortcutInput {
     pub shift: bool,
 }
 
+str_enum!(
 /// `TabShortcut`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TabShortcut {
-    Next,
-    Previous,
-    Close,
-}
-
-impl TabShortcut {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TabShortcut::Next => "next",
-            TabShortcut::Previous => "previous",
-            TabShortcut::Close => "close",
-        }
-    }
-}
+    pub enum TabShortcut (as_str) { Next => "next", Previous => "previous", Close => "close" });
 
 /// `tabShortcutOf(input, platform)`; `platform` is `process.platform`
 /// (`"darwin"`, `"win32"`, `"linux"`).

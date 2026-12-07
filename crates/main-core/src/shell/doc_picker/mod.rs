@@ -9,7 +9,7 @@ pub mod attachable;
 pub mod doc_list;
 pub mod picker;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// `DocItemGroup`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,36 +24,11 @@ pub enum DocItemGroup {
     Recent,
 }
 
-impl DocItemGroup {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DocItemGroup::Pane => "pane",
-            DocItemGroup::Open => "open",
-            DocItemGroup::Project => "project",
-            DocItemGroup::Recent => "recent",
-        }
-    }
-}
+impl_str_enum!(as_str DocItemGroup { Pane => "pane", Open => "open", Project => "project", Recent => "recent" });
 
+str_enum!(
 /// `DocItemState`: only `Ok` can be picked
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocItemState {
-    Ok,
-    Missing,
-    Unsaved,
-    Modified,
-}
-
-impl DocItemState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DocItemState::Ok => "ok",
-            DocItemState::Missing => "missing",
-            DocItemState::Unsaved => "unsaved",
-            DocItemState::Modified => "modified",
-        }
-    }
-}
+    pub enum DocItemState (as_str) { Ok => "ok", Missing => "missing", Unsaved => "unsaved", Modified => "modified" });
 
 /// `DocListItem`
 #[derive(Debug, Clone, PartialEq)]
@@ -69,12 +44,6 @@ pub struct DocListItem {
 
 impl DocListItem {
     pub fn to_json(&self) -> Value {
-        let mut o = Map::new();
-        o.insert("id".into(), self.id.clone().into());
-        o.insert("title".into(), self.title.clone().into());
-        o.insert("dir".into(), self.dir.clone().into());
-        o.insert("state".into(), self.state.as_str().into());
-        o.insert("group".into(), self.group.as_str().into());
-        Value::Object(o)
+        sobj! { "id" => &self.id, "title" => &self.title, "dir" => &self.dir, "state" => self.state.as_str(), "group" => self.group.as_str() }
     }
 }

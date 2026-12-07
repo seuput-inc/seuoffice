@@ -39,11 +39,10 @@ pub fn destroy_closed_view(target: &dyn ReleasableContents) {
     })();
 }
 
-/// `const closed = new Set<number>()`: webContents ids of closed views handed
-/// here, whose process ends on purpose
-#[derive(Debug, Default)]
-pub struct RendererDisposal {
-    closed: HashSet<i64>,
+dto! {
+    /// `const closed = new Set<number>()`: webContents ids of closed views handed
+    /// here, whose process ends on purpose
+    #[derive(Debug, Default)] pub struct RendererDisposal { closed: HashSet<i64> }
 }
 
 impl RendererDisposal {

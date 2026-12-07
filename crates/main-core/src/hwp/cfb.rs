@@ -68,11 +68,9 @@ impl Entry {
     }
 }
 
-/// `CFB$Container`: `FullPaths` and `FileIndex`, side by side.
-#[derive(Debug, Clone)]
-pub struct Container {
-    pub full_paths: Vec<String>,
-    pub file_index: Vec<Entry>,
+dto! {
+    /// `CFB$Container`: `FullPaths` and `FileIndex`, side by side.
+    #[derive(Debug, Clone)] pub struct Container { pub full_paths: Vec<String>, pub file_index: Vec<Entry> }
 }
 
 /// `Buffer.readInt32LE` where reading past the end is `NaN`, as the library's
@@ -110,17 +108,13 @@ fn utf16le_name(blob: &[u8], end: i64) -> String {
     String::from_utf16_lossy(&units).replace('\0', "")
 }
 
-/// The sector chains, by the sector each starts at. A chain is its bytes, the
-/// sectors joined; `Vec::new()` is the empty array the library falls back to.
-struct Chain {
-    data: Vec<u8>,
+dto! {
+    /// The sector chains, by the sector each starts at. A chain is its bytes, the
+    /// sectors joined; `Vec::new()` is the empty array the library falls back to.
+    struct Chain { data: Vec<u8> }
 }
 
-struct SectorList {
-    chains: HashMap<i64, Chain>,
-    fat_addrs: Vec<i32>,
-    ssz: usize,
-}
+dto! { struct SectorList { chains: HashMap<i64, Chain>, fat_addrs: Vec<i32>, ssz: usize } }
 
 /// `sectors[index]` of the library, undefined past either end.
 fn sector_at<'a>(sectors: &[&'a [u8]], index: i64) -> Option<&'a [u8]> {
@@ -878,11 +872,10 @@ fn rebuild_cfb(cfb: &mut Container, force: bool) -> Result<(), CfbError> {
     Ok(())
 }
 
-/// The output buffer of `_write`, with `write_shift`. A write past the end is
-/// dropped, as an index past the end of a typed array is.
-struct Out {
-    buf: Vec<u8>,
-    l: usize,
+dto! {
+    /// The output buffer of `_write`, with `write_shift`. A write past the end is
+    /// dropped, as an index past the end of a typed array is.
+    struct Out { buf: Vec<u8>, l: usize }
 }
 
 impl Out {
@@ -912,10 +905,9 @@ impl Out {
     }
 }
 
-/// The state of `chainit`
-struct Chaining {
-    i: i64,
-    t: i64,
+dto! {
+    /// The state of `chainit`
+    struct Chaining { i: i64, t: i64 }
 }
 
 impl Chaining {

@@ -13,37 +13,16 @@
 //!   [`DiskWatch::answer_read`]) with the outcome, whenever it likes, other
 //!   calls in between.
 
-/// What the view shows: the disk state when it last read or wrote the file
-#[derive(Debug, Clone, PartialEq)]
-pub struct DiskBaseline {
-    pub mtime_ms: f64,
-    pub size: f64,
-    pub hash: String,
+dto! {
+    /// What the view shows: the disk state when it last read or wrote the file
+    #[derive(Debug, Clone, PartialEq)] pub struct DiskBaseline { pub mtime_ms: f64, pub size: f64, pub hash: String }
 }
 
+str_enum!(
 /// `unchanged` only follows an earlier report: the file is back to what the view shows
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiskChangeKind {
-    Changed,
-    Missing,
-    Unchanged,
-}
+    pub enum DiskChangeKind (as_str) { Changed => "changed", Missing => "missing", Unchanged => "unchanged" });
 
-impl DiskChangeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DiskChangeKind::Changed => "changed",
-            DiskChangeKind::Missing => "missing",
-            DiskChangeKind::Unchanged => "unchanged",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FileStat {
-    pub mtime_ms: f64,
-    pub size: f64,
-}
+dto! { #[derive(Debug, Clone, Copy, PartialEq)] pub struct FileStat { pub mtime_ms: f64, pub size: f64 } }
 
 /// What a check waits for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,17 +86,9 @@ fn split_path(path: &str) -> (&str, &str) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Reported {
-    Changed(String),
-    Missing,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Stage {
-    Idle,
-    AwaitStat,
-    AwaitRead(FileStat),
+dto! {
+    #[derive(Debug, Clone, PartialEq)] enum Reported { Changed(String), Missing, }
+    #[derive(Debug, Clone, PartialEq)] enum Stage { Idle, AwaitStat, AwaitRead(FileStat), }
 }
 
 pub struct DiskWatch {

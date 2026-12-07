@@ -30,10 +30,9 @@ pub const SUBSCRIPTION_MODELS_TIMEOUT_MS: f64 = 20_000.0;
 pub type SubscriptionModelSource =
     Rc<dyn Fn(Option<String>, Signal) -> LocalBoxFuture<Result<Vec<JsonValue>, JsError>>>;
 
-/// The module state of `models.ts`
-#[derive(Default)]
-pub struct SubscriptionModelsState {
-    sources: JsMap<SubscriptionModelSource>,
+dto! {
+    /// The module state of `models.ts`
+    #[derive(Default)] pub struct SubscriptionModelsState { sources: JsMap<SubscriptionModelSource> }
 }
 
 /// `setSubscriptionModelSource(provider, source)`: let a bridge supply its

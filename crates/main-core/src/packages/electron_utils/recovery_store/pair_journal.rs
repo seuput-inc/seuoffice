@@ -3,12 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairImage {
-    pub copy_sha256: [u8; 32],
-    pub metadata_sha256: Option<[u8; 32]>,
-    pub metadata: Option<Vec<u8>>,
-}
+dto! { #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub struct PairImage { pub copy_sha256: [u8; 32], pub metadata_sha256: Option<[u8; 32]>, pub metadata: Option<Vec<u8>> } }
 
 impl PairImage {
     pub fn from_bytes(copy: &[u8], metadata: Option<Vec<u8>>) -> Self {
@@ -39,19 +34,11 @@ impl PairImage {
     }
 }
 
-/// Written durably before either public file is changed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairIntent {
-    pub generation: String,
-    pub previous: Option<PairImage>,
-    pub next: PairImage,
-}
-
-/// Written durably only after both public files match the next image.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairCommit {
-    pub generation: String,
-    pub image: PairImage,
+dto! {
+    /// Written durably before either public file is changed.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub struct PairIntent { pub generation: String, pub previous: Option<PairImage>, pub next: PairImage }
+    /// Written durably only after both public files match the next image.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub struct PairCommit { pub generation: String, pub image: PairImage }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

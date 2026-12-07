@@ -5,20 +5,7 @@ use std::fs;
 use jscompat::js_regex;
 use jscompat::node_path::host::join;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuildUpdateChannel {
-    Latest,
-    Stable,
-}
-
-impl BuildUpdateChannel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BuildUpdateChannel::Latest => "latest",
-            BuildUpdateChannel::Stable => "stable",
-        }
-    }
-}
+str_enum!(pub enum BuildUpdateChannel (as_str) { Latest => "latest", Stable => "stable" });
 
 /// `buildChannelFromAppUpdateYml`
 pub fn build_channel_from_app_update_yml(text: &str) -> BuildUpdateChannel {

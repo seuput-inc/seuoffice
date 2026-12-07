@@ -71,27 +71,18 @@ fn number(x: f64) -> Value {
 }
 
 fn size_value(size: (f64, f64)) -> Value {
-    let mut map = Map::new();
-    map.insert("cx".into(), number(size.0));
-    map.insert("cy".into(), number(size.1));
-    Value::Object(map)
+    sobj! { "cx" => number(size.0), "cy" => number(size.1) }
 }
 
-/// `OpenResult`: `{ path, slides, size, defaultFont? }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenResult {
-    pub path: String,
-    pub slides: Vec<Value>,
-    pub size: (f64, f64),
-    pub default_font: Option<String>,
+dto! {
+    /// `OpenResult`: `{ path, slides, size, defaultFont? }`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenResult { pub path: String, pub slides: Vec<Value>, pub size: (f64, f64), pub default_font: Option<String> }
 }
 
 impl OpenResult {
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
-        map.insert("path".into(), Value::from(self.path.as_str()));
-        map.insert("slides".into(), Value::Array(self.slides.clone()));
-        map.insert("size".into(), size_value(self.size));
+        sset!(map, "path" => Value::from(self.path.as_str()), "slides" => Value::Array(self.slides.clone()), "size" => size_value(self.size));
         if let Some(font) = &self.default_font {
             map.insert("defaultFont".into(), Value::from(font.as_str()));
         }
@@ -99,13 +90,11 @@ impl OpenResult {
     }
 }
 
-/// The `slides:deck-changed` message sent right after the open: an open shows
-/// the deck as clean; this one makes the renderer ask the session, which
-/// answers "unsaved".
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeckChanged {
-    pub slides: Vec<Value>,
-    pub size: (f64, f64),
+dto! {
+    /// The `slides:deck-changed` message sent right after the open: an open shows
+    /// the deck as clean; this one makes the renderer ask the session, which
+    /// answers "unsaved".
+    #[derive(Debug, Clone, PartialEq)] pub struct DeckChanged { pub slides: Vec<Value>, pub size: (f64, f64) }
 }
 
 impl DeckChanged {
@@ -120,11 +109,9 @@ impl DeckChanged {
     }
 }
 
-/// what `openSlidesSeed` answers when a deck was queued
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedOpen {
-    pub result: OpenResult,
-    pub deck_changed: DeckChanged,
+dto! {
+    /// what `openSlidesSeed` answers when a deck was queued
+    #[derive(Debug, Clone, PartialEq)] pub struct SeedOpen { pub result: OpenResult, pub deck_changed: DeckChanged }
 }
 
 /// `openSlidesSeed(wc, fitWidthPx, defaultFontOf)`: the pending-open step for

@@ -153,11 +153,9 @@ pub fn store_generated_image(
     Ok(path_to_file_url(&path).to_string())
 }
 
-/// A picture read back from the store.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GeneratedImage {
-    pub bytes: Vec<u8>,
-    pub mime: String,
+dto! {
+    /// A picture read back from the store.
+    #[derive(Debug, Clone, PartialEq)] pub struct GeneratedImage { pub bytes: Vec<u8>, pub mime: String }
 }
 
 /// Reads a `file:` URL back only when it names an image this store wrote:

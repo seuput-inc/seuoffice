@@ -23,40 +23,16 @@ use super::search_settings::{default_ai_search_settings, resolve_ai_search_setti
 use super::settings_secrets::{AiSecretCodec, open_ai_secrets};
 use jscompat::{JsonValue, trim};
 
-/// `AiProviderMeta`
-#[derive(Debug, Clone, Copy)]
-pub struct AiProviderMeta {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub models: &'static [&'static str],
-    pub default_model: &'static str,
-    pub key_placeholder: &'static str,
-    pub needs_base_url: bool,
-    pub needs_cli_path: bool,
-    pub request_token: bool,
+dto! {
+    /// `AiProviderMeta`
+    #[derive(Debug, Clone, Copy)] pub struct AiProviderMeta { pub id: &'static str, pub label: &'static str, pub models: &'static [&'static str], pub default_model: &'static str, pub key_placeholder: &'static str, pub needs_base_url: bool, pub needs_cli_path: bool, pub request_token: bool }
 }
 
 impl AiProviderMeta {
     /// The object the TypeScript literal is: the optional flags are there
     /// only where the literal has them.
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![
-            ("id", text(self.id)),
-            ("label", text(self.label)),
-            ("models", string_list(self.models)),
-            ("defaultModel", text(self.default_model)),
-            ("keyPlaceholder", text(self.key_placeholder)),
-        ];
-        if self.needs_base_url {
-            entries.push(("needsBaseUrl", JsonValue::Bool(true)));
-        }
-        if self.needs_cli_path {
-            entries.push(("needsCliPath", JsonValue::Bool(true)));
-        }
-        if self.request_token {
-            entries.push(("requestToken", JsonValue::Bool(true)));
-        }
-        object(entries)
+        jobj! { "id" => text(self.id), "label" => text(self.label), "models" => string_list(self.models), "defaultModel" => text(self.default_model), "keyPlaceholder" => text(self.key_placeholder), if self.needs_base_url => "needsBaseUrl" => true, if self.needs_cli_path => "needsCliPath" => true, if self.request_token => "requestToken" => true }
     }
 }
 
@@ -66,528 +42,67 @@ pub const DEEPSEEK_V41_FLASH: &str = "deep-seek-v4.1-flash";
 
 /// `AI_PROVIDERS` (the comments of the TypeScript catalog are in
 /// `packages/ai-provider/src/providers.ts`)
-pub const AI_PROVIDERS: &[AiProviderMeta] = &[
-    AiProviderMeta {
-        id: "claude-code",
-        label: "Claude Code",
-        models: &["opus", "sonnet", "haiku"],
-        default_model: "",
-        key_placeholder: "",
-        needs_base_url: false,
-        needs_cli_path: true,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "chatgpt",
-        label: "ChatGPT",
-        models: &[],
-        default_model: "",
-        key_placeholder: "",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "codex",
-        label: "Codex CLI",
-        models: &[],
-        default_model: "",
-        key_placeholder: "",
-        needs_base_url: false,
-        needs_cli_path: true,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "anthropic",
-        label: "Claude",
-        models: &[
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-fable-5-1",
-            "claude-haiku-5-5",
-            "claude-sonnet-5",
-            "claude-opus-5",
-            "claude-fable-5",
-            "claude-sonnet-4-6",
-        ],
-        default_model: "claude-sonnet-5-5",
-        key_placeholder: "sk-ant-api03-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "gemini",
-        label: "Gemini",
-        models: &[
-            "gemini-3.8-flash",
-            "gemini-4-argon",
-            "gemini-3.1-pro-preview",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
-        ],
-        default_model: "gemini-3.8-flash",
-        key_placeholder: "AIza...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "deepseek",
-        label: "DeepSeek",
-        models: &["deepseek-v4-pro", "deepseek-flash"],
-        default_model: "deepseek-v4-pro",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "openai",
-        label: "OpenAI",
-        models: &[
-            "gpt-6.1-terra",
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-5.5",
-            "gpt-5.4",
-            "gpt-5.4-mini",
-        ],
-        default_model: "gpt-6.1-terra",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "kimi",
-        label: "Kimi",
-        models: &["kimi-k3.1-pro", "kimi-k3"],
-        default_model: "kimi-k3.1-pro",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "glm",
-        label: "GLM",
-        models: &["glm-5.3", "glm-5.3-flash", "glm-5.2"],
-        default_model: "glm-5.3",
-        key_placeholder: "xxxxxxxx.xxxxxxxx",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "qwen",
-        label: "Qwen",
-        models: &[
-            "qwen3.8-max",
-            "qwen3.8-flash",
-            "qwen3.7-plus",
-            "qwen3.7-flash",
-        ],
-        default_model: "qwen3.8-max",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "doubao",
-        label: "Doubao",
-        models: &["doubao-seed-2-1-pro-260628", "doubao-seed-2-1-turbo-260628"],
-        default_model: "doubao-seed-2-1-pro-260628",
-        key_placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "mimo",
-        label: "MiMo",
-        models: &["mimo-v2.6-pro", "mimo-v2.6-flash"],
-        default_model: "mimo-v2.6-pro",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "hunyuan",
-        label: "Hunyuan",
-        models: &["hy4-preview", "hy3"],
-        default_model: "hy4-preview",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "ling",
-        label: "Ling",
-        models: &[
-            "Ling-3.0-flash",
-            "Ling-3.0-flash-VL",
-            "Ling-3.0-tiny",
-            "Ling-2.6-1T",
-            "Ring-2.6-1T",
-            "Ling-2.6-flash",
-        ],
-        default_model: "Ling-3.0-flash",
-        key_placeholder: "API Key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "spark",
-        label: "Spark",
-        models: &["spark-x2.5"],
-        default_model: "spark-x2.5",
-        key_placeholder: "ak-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "longcat",
-        label: "LongCat",
-        models: &["LongCat-2.5-Preview", "LongCat-2.0"],
-        default_model: "LongCat-2.0",
-        key_placeholder: "API Key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "minimax",
-        label: "MiniMax",
-        models: &["MiniMax-M3.1-Flash", "MiniMax-M3"],
-        default_model: "MiniMax-M3.1-Flash",
-        key_placeholder: "eyJ...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "xai",
-        label: "Grok",
-        models: &["grok-4.7", "grok-4.6", "grok-4.5"],
-        default_model: "grok-4.6",
-        key_placeholder: "xai-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "mistral",
-        label: "Mistral",
-        models: &[
-            "mistral-medium-latest",
-            "mistral-large-latest",
-            "mistral-small-latest",
-        ],
-        default_model: "mistral-medium-latest",
-        key_placeholder: "API Key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "upstage",
-        label: "Solar",
-        models: &["solar-pro4", "solar-pro3", "solar-mini4"],
-        default_model: "solar-pro4",
-        key_placeholder: "up_...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "exaone",
-        label: "EXAONE",
-        models: &["k-exaone_v2.5"],
-        default_model: "k-exaone_v2.5",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "openrouter",
-        label: "OpenRouter",
-        models: &[
-            "openrouter/auto",
-            "anthropic/claude-opus-5.5",
-            "anthropic/claude-sonnet-5",
-            "openai/gpt-6-astra",
-            "openai/gpt-6-sol",
-            "openai/gpt-6-luna",
-            "openai/gpt-5.6-sol",
-            "moonshotai/kimi-k3.1-pro",
-            "moonshotai/kimi-k3",
-            "minimax/minimax-m3",
-        ],
-        default_model: "openrouter/auto",
-        key_placeholder: "sk-or-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "requesty",
-        label: "Requesty",
-        models: &[
-            "claude-sonnet-5",
-            "claude-opus-5-5",
-            "claude-opus-4-8",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gemini-3.7-flash",
-            "deepseek-v4-pro",
-            "kimi-k3",
-        ],
-        default_model: "claude-sonnet-5",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "opper",
-        label: "Opper",
-        models: &[
-            "claude-sonnet-4-6",
-            "claude-opus-5",
-            "gpt-5.5",
-            "gpt-5.4-mini",
-            "gemini-3.8-flash",
-            "deepseek-v4-pro",
-            "kimi-k3",
-            "mistral-large-2512",
-        ],
-        default_model: "claude-sonnet-4-6",
-        key_placeholder: "API Key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "cheaperinference",
-        label: "Cheaper Inference",
-        models: &[
-            "gpt-5.4-mini",
-            "gpt-5.4",
-            "claude-sonnet-5",
-            "gemini-3.1-pro",
-        ],
-        default_model: "gpt-5.4-mini",
-        key_placeholder: "ci_live_...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "atlascloud",
-        label: "Atlas Cloud",
-        models: &[
-            "deepseek-ai/deepseek-v4-pro",
-            "deepseek-ai/deepseek-v4-flash",
-            "moonshotai/kimi-k3",
-            "moonshotai/kimi-k2.6",
-            "zai-org/glm-5.3",
-            "zai-org/glm-5.3-flash",
-            "qwen/qwen3.8-max",
-            "qwen/qwen3.5-flash",
-            "minimaxai/minimax-m3",
-        ],
-        default_model: "deepseek-ai/deepseek-v4-pro",
-        key_placeholder: "apikey-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "runcrate",
-        label: "Runcrate",
-        models: &[
-            "deepseek-ai/DeepSeek-V4.1-Flash",
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "zai-org/GLM-5.3",
-            "zai-org/GLM-5.3-Flash",
-            "moonshotai/Kimi-K2.6",
-            "Qwen/Qwen3.8-Flash",
-            "openai/gpt-oss-120b",
-        ],
-        default_model: "deepseek-ai/DeepSeek-V4.1-Flash",
-        key_placeholder: "rc_live_...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "cloudgpu",
-        label: "CloudGPU",
-        models: &[
-            "deepseek-v4.1-flash",
-            "deepseek-v4-pro",
-            "glm-5.3-flash",
-            "kimi-k2.6",
-            "minimax-m3",
-        ],
-        default_model: "deepseek-v4.1-flash",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "siliconflow",
-        label: "SiliconFlow",
-        models: &[
-            "deepseek-ai/DeepSeek-V4.1-Flash",
-            "deepseek-ai/DeepSeek-V4-Pro",
-            "deepseek-ai/DeepSeek-V3.2",
-            "zai-org/GLM-5.3",
-            "zai-org/GLM-5.3-Flash",
-            "moonshotai/Kimi-K2.7-Code",
-            "Qwen/Qwen3.8-27B",
-        ],
-        default_model: "deepseek-ai/DeepSeek-V4-Pro",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "ppio",
-        label: "PPIO",
-        models: &[
-            "deepseek/deepseek-v4.1-flash",
-            "deepseek/deepseek-v4-pro",
-            "moonshotai/kimi-k3",
-            "zai-org/glm-5.3",
-            "qwen/qwen3.8-max",
-            "minimax/minimax-m3.1-flash",
-        ],
-        default_model: "deepseek/deepseek-v4.1-flash",
-        key_placeholder: "sk-...",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "opencode-zen",
-        label: "OpenCode Zen",
-        models: &[
-            "claude-sonnet-5",
-            "claude-opus-5-5",
-            "claude-opus-5",
-            "claude-fable-5-1",
-            "claude-haiku-5-5",
-            "gemini-3.7-flash",
-            "gemini-3.1-pro",
-            "kimi-k3",
-            "kimi-k2.7-code",
-            "deepseek-v4-pro",
-            "deepseek-v4-flash",
-            "glm-5.2",
-            "minimax-m3.1-flash-free",
-            "minimax-m3",
-            "qwen3.6-plus",
-        ],
-        default_model: "claude-sonnet-5",
-        key_placeholder: "API Key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "opencode-go",
-        label: "OpenCode Go",
-        models: &[
-            "kimi-k2.7-code",
-            "kimi-k3",
-            "kimi-k2.6",
-            "glm-5.3",
-            "glm-5.3-flash",
-            "glm-5.2",
-            "deepseek-v4-pro",
-            "deepseek-v4-flash",
-            "deepseek-v4.1-flash",
-            "qwen3.8-max",
-            "qwen3.8-flash",
-            "minimax-m3",
-            "mimo-v2.5-pro",
-            "mimo-v2.6-pro",
-            "mimo-v2.6-flash",
-            "longcat-2.0",
-            "longcat-2.5-preview-free",
-            "hy4-preview",
-            "hy3",
-        ],
-        default_model: "kimi-k2.7-code",
-        key_placeholder: "API Key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "commandcode",
-        label: "Command Code",
-        models: &[
-            "zai-org/GLM-5.3",
-            "zai-org/GLM-5.2",
-            "deepseek/deepseek-v4-pro",
-            "deepseek/deepseek-v4.1-flash",
-            "deepseek/deepseek-v4-flash",
-            "moonshotai/Kimi-K2.7-Code",
-            "moonshotai/Kimi-K3",
-            "Qwen/Qwen3.8-Max",
-            "Qwen/Qwen3.8-27B",
-            "MiniMaxAI/MiniMax-M3",
-            "minimax/minimax-m3.1-flash",
-            "tencent/hy3-paid",
-            "google/gemini-3.8-flash",
-            "google/gemini-3.7-flash",
-        ],
-        default_model: "zai-org/GLM-5.3",
-        key_placeholder: "CMD API key",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "custom",
-        label: "Custom",
-        models: &[],
-        default_model: "",
-        key_placeholder: "API Key",
-        needs_base_url: true,
-        needs_cli_path: false,
-        request_token: false,
-    },
-    AiProviderMeta {
-        id: "gateway",
-        label: "AI Gateway",
-        models: &[],
-        default_model: "",
-        key_placeholder: "",
-        needs_base_url: false,
-        needs_cli_path: false,
-        request_token: true,
-    },
-];
+pub const AI_PROVIDERS: &[AiProviderMeta] = {
+    const fn p(
+        id: &'static str,
+        label: &'static str,
+        models: &'static [&'static str],
+        default_model: &'static str,
+        key_placeholder: &'static str,
+        flags: u8,
+    ) -> AiProviderMeta {
+        AiProviderMeta {
+            id,
+            label,
+            models,
+            default_model,
+            key_placeholder,
+            needs_base_url: flags & 1 != 0,
+            needs_cli_path: flags & 2 != 0,
+            request_token: flags & 4 != 0,
+        }
+    }
+    macro_rules! rows {
+        ($($id:literal, $label:literal, [$($m:literal),*], $def:literal, $ph:literal, $f:literal;)*) => { &[$(p($id, $label, &[$($m),*], $def, $ph, $f)),*] };
+    }
+    rows! {
+        "claude-code", "Claude Code", ["opus", "sonnet", "haiku"], "", "", 2;
+        "chatgpt", "ChatGPT", [], "", "", 0;
+        "codex", "Codex CLI", [], "", "", 2;
+        "anthropic", "Claude", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5", "claude-fable-5", "claude-sonnet-4-6"], "claude-sonnet-5-5", "sk-ant-api03-...", 0;
+        "gemini", "Gemini", ["gemini-3.8-flash", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"], "gemini-3.8-flash", "AIza...", 0;
+        "deepseek", "DeepSeek", ["deepseek-v4-pro", "deepseek-flash"], "deepseek-v4-pro", "sk-...", 0;
+        "openai", "OpenAI", ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini"], "gpt-6.1-terra", "sk-...", 0;
+        "kimi", "Kimi", ["kimi-k3.1-pro", "kimi-k3"], "kimi-k3.1-pro", "sk-...", 0;
+        "glm", "GLM", ["glm-5.3", "glm-5.3-flash", "glm-5.2"], "glm-5.3", "xxxxxxxx.xxxxxxxx", 0;
+        "qwen", "Qwen", ["qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus", "qwen3.7-flash"], "qwen3.8-max", "sk-...", 0;
+        "doubao", "Doubao", ["doubao-seed-2-1-pro-260628", "doubao-seed-2-1-turbo-260628"], "doubao-seed-2-1-pro-260628", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", 0;
+        "mimo", "MiMo", ["mimo-v2.6-pro", "mimo-v2.6-flash"], "mimo-v2.6-pro", "sk-...", 0;
+        "hunyuan", "Hunyuan", ["hy4-preview", "hy3"], "hy4-preview", "sk-...", 0;
+        "ling", "Ling", ["Ling-3.0-flash", "Ling-3.0-flash-VL", "Ling-3.0-tiny", "Ling-2.6-1T", "Ring-2.6-1T", "Ling-2.6-flash"], "Ling-3.0-flash", "API Key", 0;
+        "spark", "Spark", ["spark-x2.5"], "spark-x2.5", "ak-...", 0;
+        "longcat", "LongCat", ["LongCat-2.5-Preview", "LongCat-2.0"], "LongCat-2.0", "API Key", 0;
+        "minimax", "MiniMax", ["MiniMax-M3.1-Flash", "MiniMax-M3"], "MiniMax-M3.1-Flash", "eyJ...", 0;
+        "xai", "Grok", ["grok-4.7", "grok-4.6", "grok-4.5"], "grok-4.6", "xai-...", 0;
+        "mistral", "Mistral", ["mistral-medium-latest", "mistral-large-latest", "mistral-small-latest"], "mistral-medium-latest", "API Key", 0;
+        "upstage", "Solar", ["solar-pro4", "solar-pro3", "solar-mini4"], "solar-pro4", "up_...", 0;
+        "exaone", "EXAONE", ["k-exaone_v2.5"], "k-exaone_v2.5", "sk-...", 0;
+        "openrouter", "OpenRouter", ["openrouter/auto", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5", "openai/gpt-6-astra", "openai/gpt-6-sol", "openai/gpt-6-luna", "openai/gpt-5.6-sol", "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3", "minimax/minimax-m3"], "openrouter/auto", "sk-or-...", 0;
+        "requesty", "Requesty", ["claude-sonnet-5", "claude-opus-5-5", "claude-opus-4-8", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gemini-3.7-flash", "deepseek-v4-pro", "kimi-k3"], "claude-sonnet-5", "sk-...", 0;
+        "opper", "Opper", ["claude-sonnet-4-6", "claude-opus-5", "gpt-5.5", "gpt-5.4-mini", "gemini-3.8-flash", "deepseek-v4-pro", "kimi-k3", "mistral-large-2512"], "claude-sonnet-4-6", "API Key", 0;
+        "cheaperinference", "Cheaper Inference", ["gpt-5.4-mini", "gpt-5.4", "claude-sonnet-5", "gemini-3.1-pro"], "gpt-5.4-mini", "ci_live_...", 0;
+        "atlascloud", "Atlas Cloud", ["deepseek-ai/deepseek-v4-pro", "deepseek-ai/deepseek-v4-flash", "moonshotai/kimi-k3", "moonshotai/kimi-k2.6", "zai-org/glm-5.3", "zai-org/glm-5.3-flash", "qwen/qwen3.8-max", "qwen/qwen3.5-flash", "minimaxai/minimax-m3"], "deepseek-ai/deepseek-v4-pro", "apikey-...", 0;
+        "runcrate", "Runcrate", ["deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-1017", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash", "moonshotai/Kimi-K2.6", "Qwen/Qwen3.8-Flash", "openai/gpt-oss-120b"], "deepseek-ai/DeepSeek-V4.1-Flash", "rc_live_...", 0;
+        "cloudgpu", "CloudGPU", ["deepseek-v4.1-flash", "deepseek-v4-pro", "glm-5.3-flash", "kimi-k2.6", "minimax-m3"], "deepseek-v4.1-flash", "sk-...", 0;
+        "siliconflow", "SiliconFlow", ["deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4-Pro", "deepseek-ai/DeepSeek-V3.2", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash", "moonshotai/Kimi-K2.7-Code", "Qwen/Qwen3.8-27B"], "deepseek-ai/DeepSeek-V4-Pro", "sk-...", 0;
+        "ppio", "PPIO", ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro", "moonshotai/kimi-k3", "zai-org/glm-5.3", "qwen/qwen3.8-max", "minimax/minimax-m3.1-flash"], "deepseek/deepseek-v4.1-flash", "sk-...", 0;
+        "opencode-zen", "OpenCode Zen", ["claude-sonnet-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1", "claude-haiku-5-5", "gemini-3.7-flash", "gemini-3.1-pro", "kimi-k3", "kimi-k2.7-code", "deepseek-v4-pro", "deepseek-v4-flash", "glm-5.2", "minimax-m3.1-flash-free", "minimax-m3", "qwen3.6-plus"], "claude-sonnet-5", "API Key", 0;
+        "opencode-go", "OpenCode Go", ["kimi-k2.7-code", "kimi-k3", "kimi-k2.6", "glm-5.3", "glm-5.3-flash", "glm-5.2", "deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash", "qwen3.8-max", "qwen3.8-flash", "minimax-m3", "mimo-v2.5-pro", "mimo-v2.6-pro", "mimo-v2.6-flash", "longcat-2.0", "longcat-2.5-preview-free", "hy4-preview", "hy3"], "kimi-k2.7-code", "API Key", 0;
+        "commandcode", "Command Code", ["zai-org/GLM-5.3", "zai-org/GLM-5.2", "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-flash", "moonshotai/Kimi-K2.7-Code", "moonshotai/Kimi-K3", "Qwen/Qwen3.8-Max", "Qwen/Qwen3.8-27B", "MiniMaxAI/MiniMax-M3", "minimax/minimax-m3.1-flash", "tencent/hy3-paid", "google/gemini-3.8-flash", "google/gemini-3.7-flash"], "zai-org/GLM-5.3", "CMD API key", 0;
+        "custom", "Custom", [], "", "API Key", 1;
+        "gateway", "AI Gateway", [], "", "", 4;
+    }
+};
 
 /// `AI_PROVIDERS` as the objects the TypeScript holds.
 pub fn ai_providers_json() -> JsonValue {
@@ -616,18 +131,7 @@ pub fn default_ai_settings(default_api_keys: Option<&JsonValue>) -> JsonValue {
         }
         providers.set(meta.id, object(entries));
     }
-    object(vec![
-        ("provider", text("auto")),
-        ("providers", JsonValue::Object(providers)),
-        ("media", default_ai_media_settings()),
-        ("search", default_ai_search_settings()),
-        ("meteredAccepted", sanitize_metered_accepted(None)),
-        ("headlessSubscriptionEnabled", JsonValue::Bool(false)),
-        ("headlessSubscriptionConsentVersion", number(0.0)),
-        ("subscriptionNoticeSeen", JsonValue::Bool(false)),
-        ("subscriptionNoticeVersion", number(0.0)),
-        ("pdfSendNoticeSeen", number(0.0)),
-    ])
+    jobj! { "provider" => "auto", "providers" => JsonValue::Object(providers), "media" => default_ai_media_settings(), "search" => default_ai_search_settings(), "meteredAccepted" => sanitize_metered_accepted(None), "headlessSubscriptionEnabled" => false, "headlessSubscriptionConsentVersion" => 0.0, "subscriptionNoticeSeen" => false, "subscriptionNoticeVersion" => 0.0, "pdfSendNoticeSeen" => 0.0 }
 }
 
 /// `AI_SUBSCRIPTION_NOTICE_VERSION`: the current wording of the
@@ -725,10 +229,7 @@ pub fn sanitize_metered_accepted(stored: Option<&JsonValue>) -> JsonValue {
             Some(JsonValue::Bool(true))
         ))
     };
-    object(vec![
-        ("claude-code", flag("claude-code")),
-        ("codex", flag("codex")),
-    ])
+    jobj! { "claude-code" => flag("claude-code"), "codex" => flag("codex") }
 }
 
 /// `sanitizeSubscriptionOff(stored)`: the vendor CLIs turned off in this app,
@@ -749,7 +250,7 @@ pub fn sanitize_subscription_off(stored: Option<&JsonValue>) -> Option<JsonValue
 pub fn read_url_settings_of(value: Option<&JsonValue>) -> Option<JsonValue> {
     let record = as_record(value?)?;
     let token = str_trim(record.get("githubToken"));
-    (!token.is_empty()).then(|| object(vec![("githubToken", text(token))]))
+    (!token.is_empty()).then(|| jobj! { "githubToken" => text(token) })
 }
 
 /// Model ids a vendor has stopped serving, mapped to their replacement.
@@ -860,8 +361,7 @@ fn trim_configs(providers: &Obj) -> Obj {
         if let Some(JsonValue::String(effort)) = config.get("effort") {
             entry.set("effort", text(effort.as_str()));
         }
-        entry.set("apiKey", text(str_trim(config.get("apiKey"))));
-        entry.set("model", text(str_trim(config.get("model"))));
+        jset!(entry, "apiKey" => text(str_trim(config.get("apiKey"))), "model" => text(str_trim(config.get("model"))));
         if let Some(url) = config.get("baseUrl") {
             entry.set("baseUrl", text(str_trim(Some(url))));
         }
@@ -872,9 +372,7 @@ fn trim_configs(providers: &Obj) -> Obj {
             let refs: Vec<&str> = models.iter().map(String::as_str).collect();
             entry.set("models", string_list(&refs));
         }
-        if let Some(efforts) = model_efforts {
-            entry.set("modelEfforts", efforts);
-        }
+        jset!(entry, ?"modelEfforts" => model_efforts);
         if id != "__proto__" {
             trimmed.set(id, JsonValue::Object(entry));
         }
@@ -962,13 +460,7 @@ pub fn resolve_ai_settings(
         .cloned()
         .unwrap_or_default();
     let get_or_null = |key: &str| prop(&settings, key).cloned();
-    let mut next = Obj::new();
-    next.set(
-        "provider",
-        coalesce(prop(&settings, "provider"), prop(defaults, "provider"))
-            .cloned()
-            .unwrap_or(JsonValue::Null),
-    );
+    let mut next = jobj! { #obj "provider" => coalesce(prop(&settings, "provider"), prop(defaults, "provider")) .cloned() .unwrap_or(JsonValue::Null) };
     // an undefined value stays out of the JSON; the placeholders keep the
     // keys' places for `resolve_custom_endpoints`, which sets or removes both
     next.set(
@@ -979,9 +471,7 @@ pub fn resolve_ai_settings(
         "customEndpoint",
         get_or_null("customEndpoint").unwrap_or(JsonValue::Null),
     );
-    if let Some(r) = read_url {
-        next.set("readUrl", r);
-    }
+    jset!(next, ?"readUrl" => read_url);
     // Trim before migrating: a pasted " deepseek-reasoner " must still hit
     // the retired-id remap instead of being sent to the API verbatim.
     next.set(
@@ -1008,9 +498,7 @@ pub fn resolve_ai_settings(
             prop(defaults, "meteredAccepted"),
         )),
     );
-    if let Some(o) = subscription_off {
-        next.set("subscriptionOff", o);
-    }
+    jset!(next, ?"subscriptionOff" => subscription_off);
     let enabled = coalesce(
         prop(&settings, "headlessSubscriptionEnabled"),
         prop(defaults, "headlessSubscriptionEnabled"),

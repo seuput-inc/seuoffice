@@ -33,16 +33,13 @@ fn default_port(protocol: &str) -> f64 {
     }
 }
 
-struct NoProxyEntry {
-    hostname: String,
-    port: f64,
-}
+dto! { struct NoProxyEntry { hostname: String, port: f64 } }
 
-/// Whether a NO_PROXY list exempts a URL, by EnvHttpProxyAgent's rules: an
-/// entry matches the host exactly, or as a suffix when it starts with `.` or
-/// `*`, and an entry with a port only matches that port.
-pub struct NoProxyMatcher {
-    entries: Vec<NoProxyEntry>,
+dto! {
+    /// Whether a NO_PROXY list exempts a URL, by EnvHttpProxyAgent's rules: an
+    /// entry matches the host exactly, or as a suffix when it starts with `.` or
+    /// `*`, and an entry with a port only matches that port.
+    pub struct NoProxyMatcher { entries: Vec<NoProxyEntry> }
 }
 
 /// `noProxyMatcher(noProxy)`
@@ -154,24 +151,12 @@ fn open_proxy(uri: &str) -> Result<(), ProxyAgentError> {
     }
 }
 
-/// The variables `EnvHttpProxyAgent` reads, `None` where unset.
-#[derive(Debug, Clone, Default)]
-pub struct ProxyEnv {
-    pub http_proxy_lower: Option<String>,
-    pub http_proxy_upper: Option<String>,
-    pub https_proxy_lower: Option<String>,
-    pub https_proxy_upper: Option<String>,
-    pub no_proxy_lower: Option<String>,
-    pub no_proxy_upper: Option<String>,
-}
-
-/// The options of `new EnvHttpProxyAgent(opts)` the decision reads, `None`
-/// where undefined.
-#[derive(Debug, Clone, Default)]
-pub struct EnvHttpProxyOptions {
-    pub http_proxy: Option<String>,
-    pub https_proxy: Option<String>,
-    pub no_proxy: Option<String>,
+dto! {
+    /// The variables `EnvHttpProxyAgent` reads, `None` where unset.
+    #[derive(Debug, Clone, Default)] pub struct ProxyEnv { pub http_proxy_lower: Option<String>, pub http_proxy_upper: Option<String>, pub https_proxy_lower: Option<String>, pub https_proxy_upper: Option<String>, pub no_proxy_lower: Option<String>, pub no_proxy_upper: Option<String> }
+    /// The options of `new EnvHttpProxyAgent(opts)` the decision reads, `None`
+    /// where undefined.
+    #[derive(Debug, Clone, Default)] pub struct EnvHttpProxyOptions { pub http_proxy: Option<String>, pub https_proxy: Option<String>, pub no_proxy: Option<String> }
 }
 
 /// Which of the agent's three dispatchers carries a request. Where no proxy
@@ -188,12 +173,9 @@ pub enum ProxyAgentChoice {
     HttpsProxy,
 }
 
-/// The decision of `EnvHttpProxyAgent`.
-pub struct EnvHttpProxyDecision {
-    http: ProxyAgentChoice,
-    https: ProxyAgentChoice,
-    no_proxy: NoProxyMatcher,
-    no_proxy_value: String,
+dto! {
+    /// The decision of `EnvHttpProxyAgent`.
+    pub struct EnvHttpProxyDecision { http: ProxyAgentChoice, https: ProxyAgentChoice, no_proxy: NoProxyMatcher, no_proxy_value: String }
 }
 
 fn truthy(value: Option<&str>) -> Option<&str> {
@@ -263,10 +245,9 @@ impl EnvHttpProxyDecision {
     }
 }
 
-/// What `createMainProcessProxyDispatcher` builds, as far as it is a decision.
-pub struct MainProxy {
-    decision: EnvHttpProxyDecision,
-    exempt: NoProxyMatcher,
+dto! {
+    /// What `createMainProcessProxyDispatcher` builds, as far as it is a decision.
+    pub struct MainProxy { decision: EnvHttpProxyDecision, exempt: NoProxyMatcher }
 }
 
 /// `createMainProcessProxyDispatcher(proxyUrl)`: `no_proxy_lower` and

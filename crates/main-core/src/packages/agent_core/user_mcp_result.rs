@@ -12,11 +12,9 @@ use jscompat::{JsonValue, json_parse, json_stringify, number_to_string, slice_ut
 /// Longest result passed to the AI, in characters; a tunable default
 pub const MCP_RESULT_MAX_CHARS: f64 = 200_000.0;
 
-/// `ShapedMcpResult`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShapedMcpResult {
-    pub output: String,
-    pub is_error: bool,
+dto! {
+    /// `ShapedMcpResult`
+    #[derive(Debug, Clone, PartialEq)] pub struct ShapedMcpResult { pub output: String, pub is_error: bool }
 }
 
 pub const MCP_RESULT_UNREADABLE: &str = "The server returned a result this app could not read.";
@@ -141,13 +139,11 @@ pub fn shape_mcp_result(result: Option<&JsonValue>, max_chars: f64) -> ShapedMcp
     }
 }
 
-/// `McpCallAnswer`: the hub's answer to a call, the result already shaped
-/// for the AI, or the reason the call could not be made (English, naming the
-/// server).
-#[derive(Debug, Clone, PartialEq)]
-pub enum McpCallAnswer {
-    Answered { output: String, is_error: bool },
-    Failed { error: String },
+dto! {
+    /// `McpCallAnswer`: the hub's answer to a call, the result already shaped
+    /// for the AI, or the reason the call could not be made (English, naming the
+    /// server).
+    #[derive(Debug, Clone, PartialEq)] pub enum McpCallAnswer { Answered { output: String, is_error: bool }, Failed { error: String }, }
 }
 
 /// A shaped result as the hub answers it

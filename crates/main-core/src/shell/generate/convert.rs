@@ -143,17 +143,12 @@ fn read_source<E: ConvertEngines>(engines: &mut E, path: &str) -> Result<String,
     }
 }
 
-/// Why a conversion stopped
-enum Stop {
-    TooManySlides,
-    Failed,
+dto! {
+    /// Why a conversion stopped
+    enum Stop { TooManySlides, Failed, }
 }
 
-impl From<Failure> for Stop {
-    fn from(_: Failure) -> Self {
-        Stop::Failed
-    }
-}
+impl_from_err!(Failure => Stop : |_| Stop::Failed);
 
 fn build_content<E: ConvertEngines>(
     engines: &mut E,
@@ -199,12 +194,7 @@ pub fn convert_source<E: ConvertEngines>(
     }
 }
 
-#[derive(Debug)]
-pub struct ConversionJob {
-    pub kind: ConvertKind,
-    pub path: String,
-    pub untitled: String,
-}
+dto! { #[derive(Debug)] pub struct ConversionJob { pub kind: ConvertKind, pub path: String, pub untitled: String } }
 
 impl ConversionJob {
     pub fn execute<E: ConvertEngines>(self, engines: &mut E) -> ConvertResult {
@@ -340,10 +330,9 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// yes/no answers by path + size + mtime; never text
-#[derive(Debug, Default, Clone)]
-pub struct NoticeCache {
-    entries: Arc<Mutex<Vec<(String, bool)>>>,
+dto! {
+    /// yes/no answers by path + size + mtime; never text
+    #[derive(Debug, Default, Clone)] pub struct NoticeCache { entries: Arc<Mutex<Vec<(String, bool)>>> }
 }
 
 const NOTICE_CACHE_MAX: usize = 32;
@@ -362,11 +351,7 @@ pub trait NoticeHost: FileParser {
     fn injected_reader(&self) -> bool;
 }
 
-#[derive(Debug)]
-pub struct MarkdownNoticeJob {
-    pub path: String,
-    cache: NoticeCache,
-}
+dto! { #[derive(Debug)] pub struct MarkdownNoticeJob { pub path: String, cache: NoticeCache } }
 
 impl MarkdownNoticeJob {
     pub fn new(path: String, cache: NoticeCache) -> Self {

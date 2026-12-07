@@ -2,12 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use file_commit::{OwnedStage, PendingStage, PrivateDirectory};
 
-enum State {
-    Pending(PendingStage),
-    Stage(OwnedStage),
-    Directory(PrivateDirectory),
-    Done,
-}
+plain_enum! { enum State { Pending(PendingStage), Stage(OwnedStage), Directory(PrivateDirectory), Done, } }
 
 /// One transaction's retained cleanup. Clones share the same single operation.
 #[derive(Clone)]

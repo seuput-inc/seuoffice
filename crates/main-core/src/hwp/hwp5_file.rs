@@ -16,11 +16,7 @@ use crate::packages::compound_file::{Failure, assert_compound_file, has_ole2_sig
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thrown(pub String);
 
-impl From<CfbError> for Thrown {
-    fn from(error: CfbError) -> Self {
-        Thrown(error.0)
-    }
-}
+impl_from_err!(CfbError => Thrown : |error| Thrown(error.0));
 
 pub type Res<T> = Result<T, Thrown>;
 
@@ -156,11 +152,9 @@ pub fn records_of(data: &[u8]) -> Option<Vec<HwpRecord>> {
 
 // ---- the container ----
 
-/// `OpenedHwp`
-#[derive(Debug, Clone)]
-pub struct OpenedHwp {
-    pub cfb: Container,
-    pub compressed: bool,
+dto! {
+    /// `OpenedHwp`
+    #[derive(Debug, Clone)] pub struct OpenedHwp { pub cfb: Container, pub compressed: bool }
 }
 
 /// `readCompoundFile(bytes)`: the gate, then the container library.

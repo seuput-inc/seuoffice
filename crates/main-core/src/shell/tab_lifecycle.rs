@@ -86,19 +86,12 @@ impl CloseInOrder {
     }
 }
 
-/// `ClosedTabEntry`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ClosedTabEntry {
-    pub kind: String,
-    pub file_path: String,
-}
-
-/// `createRecentlyClosedTracker`: recently closed document files with a
-/// bounded history stack.
-#[derive(Debug, Clone)]
-pub struct RecentlyClosedTracker {
-    stack: Vec<ClosedTabEntry>,
-    max_entries: f64,
+dto! {
+    /// `ClosedTabEntry`
+    #[derive(Debug, Clone, PartialEq)] pub struct ClosedTabEntry { pub kind: String, pub file_path: String }
+    /// `createRecentlyClosedTracker`: recently closed document files with a
+    /// bounded history stack.
+    #[derive(Debug, Clone)] pub struct RecentlyClosedTracker { stack: Vec<ClosedTabEntry>, max_entries: f64 }
 }
 
 /// `createRecentlyClosedTracker(maxEntries)`; the default is

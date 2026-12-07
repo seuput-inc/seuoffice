@@ -5,14 +5,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 type Job = Box<dyn FnOnce(Completion) + Send + 'static>;
 
-#[derive(Default)]
-struct State {
-    jobs: VecDeque<Job>,
-    running: bool,
-}
+dto! { #[derive(Default)] struct State { jobs: VecDeque<Job>, running: bool } }
 
-pub struct SettingsQueue {
-    state: Mutex<State>,
+dto! {
+    pub struct SettingsQueue { state: Mutex<State> }
 }
 
 /// Move this into the final core continuation. Dropping it admits the next job.

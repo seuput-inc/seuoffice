@@ -118,12 +118,7 @@ impl MaterialStatus {
         if let Some(path) = &self.path {
             out.insert("path".to_owned(), Value::from(path.as_str()));
         }
-        out.insert("ext".to_owned(), Value::from(self.ext.as_str()));
-        out.insert("unsaved".to_owned(), Value::Bool(self.unsaved));
-        out.insert("textLength".to_owned(), Value::from(self.text_length));
-        if let Some(size) = self.size_bytes {
-            out.insert("sizeBytes".to_owned(), Value::from(size));
-        }
+        sset!(out, "ext" => Value::from(self.ext.as_str()), "unsaved" => self.unsaved, "textLength" => self.text_length, ?"sizeBytes" => self.size_bytes);
         if let Some(problem) = self.problem {
             out.insert(
                 "problem".to_owned(),
@@ -134,12 +129,9 @@ impl MaterialStatus {
     }
 }
 
-/// `(await stat(path))` as this module reads it
-#[derive(Debug, Clone, PartialEq)]
-pub struct FileStat {
-    pub is_file: bool,
-    pub size: f64,
-    pub mtime_ms: Option<f64>,
+dto! {
+    /// `(await stat(path))` as this module reads it
+    #[derive(Debug, Clone, PartialEq)] pub struct FileStat { pub is_file: bool, pub size: f64, pub mtime_ms: Option<f64> }
 }
 
 /// `InspectDeps`: the reads of one inspection. A call that rejects is a
@@ -152,11 +144,10 @@ pub trait InspectHost {
     fn injected_parse(&self) -> bool;
 }
 
-/// Text lengths by path + size + mtime, so reopening the status does not
-/// parse every file again. Holds numbers only, never text.
-#[derive(Debug, Default, Clone)]
-pub struct MaterialLengthCache {
-    entries: Arc<Mutex<Vec<(String, f64)>>>,
+dto! {
+    /// Text lengths by path + size + mtime, so reopening the status does not
+    /// parse every file again. Holds numbers only, never text.
+    #[derive(Debug, Default, Clone)] pub struct MaterialLengthCache { entries: Arc<Mutex<Vec<(String, f64)>>> }
 }
 
 const LENGTH_CACHE_MAX: usize = 64;
@@ -189,13 +180,10 @@ impl MaterialLengthCache {
     }
 }
 
-/// Send this owned job to a worker. Only numeric cache access is locked;
-/// filesystem and renderer calls never run under that lock.
-#[derive(Debug)]
-pub struct MaterialInspectJob {
-    pub path: String,
-    open_files: OpenFilesSnapshot,
-    cache: MaterialLengthCache,
+dto! {
+    /// Send this owned job to a worker. Only numeric cache access is locked;
+    /// filesystem and renderer calls never run under that lock.
+    #[derive(Debug)] pub struct MaterialInspectJob { pub path: String, open_files: OpenFilesSnapshot, cache: MaterialLengthCache }
 }
 
 impl MaterialInspectJob {
@@ -393,22 +381,7 @@ impl MaterialSummary {
         let list = |items: &[MaterialStatus]| {
             Value::Array(items.iter().map(MaterialStatus::to_value).collect())
         };
-        let mut out = Map::new();
-        out.insert("ready".to_owned(), list(&self.ready));
-        out.insert("unsaved".to_owned(), list(&self.unsaved));
-        out.insert("excluded".to_owned(), list(&self.excluded));
-        out.insert("totalBytes".to_owned(), Value::from(self.total_bytes));
-        out.insert(
-            "totalTextLength".to_owned(),
-            Value::from(self.total_text_length),
-        );
-        out.insert(
-            "notices".to_owned(),
-            serde_json::to_value(self.notices).expect("notices print"),
-        );
-        out.insert("tooMany".to_owned(), Value::Bool(self.too_many));
-        out.insert("canMake".to_owned(), Value::Bool(self.can_make));
-        Value::Object(out)
+        sobj! { "ready" => list(&self.ready), "unsaved" => list(&self.unsaved), "excluded" => list(&self.excluded), "totalBytes" => self.total_bytes, "totalTextLength" => self.total_text_length, "notices" => serde_json::to_value(self.notices).expect("notices print"), "tooMany" => self.too_many, "canMake" => self.can_make }
     }
 }
 
@@ -451,10 +424,7 @@ pub fn summarize_materials(statuses: &[MaterialStatus], kind: AiTargetKind) -> M
 mod worker_tests {
     use super::*;
 
-    struct Reads {
-        cache: MaterialLengthCache,
-        calls: Vec<&'static str>,
-    }
+    dto! { struct Reads { cache: MaterialLengthCache, calls: Vec<&'static str> } }
 
     impl InspectHost for Reads {
         fn stat(&mut self, _: &str) -> Result<FileStat, Failure> {

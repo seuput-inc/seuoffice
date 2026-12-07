@@ -56,32 +56,18 @@ pub struct McpOAuthConfig {
 
 impl McpOAuthConfig {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("clientId", text(self.client_id.as_str())),
-            ("clientSecret", text(self.client_secret.as_str())),
-            ("tokens", text(self.tokens.as_str())),
-        ])
+        jobj! { "clientId" => text(self.client_id.as_str()), "clientSecret" => text(self.client_secret.as_str()), "tokens" => text(self.tokens.as_str()) }
     }
 }
 
-/// `McpToolDefinition`
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpToolDefinition {
-    pub description: String,
-    pub input_schema: JsObject<JsonValue>,
-    pub annotations: Option<JsObject<JsonValue>>,
+dto! {
+    /// `McpToolDefinition`
+    #[derive(Debug, Clone, PartialEq)] pub struct McpToolDefinition { pub description: String, pub input_schema: JsObject<JsonValue>, pub annotations: Option<JsObject<JsonValue>> }
 }
 
 impl McpToolDefinition {
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![
-            ("description", text(self.description.as_str())),
-            ("inputSchema", JsonValue::Object(self.input_schema.clone())),
-        ];
-        if let Some(annotations) = &self.annotations {
-            entries.push(("annotations", JsonValue::Object(annotations.clone())));
-        }
-        object(entries)
+        jobj! { "description" => text(self.description.as_str()), "inputSchema" => JsonValue::Object(self.input_schema.clone()), ?"annotations" => self.annotations.as_ref() }
     }
 }
 
@@ -98,33 +84,20 @@ pub struct McpToolEntry {
 
 impl McpToolEntry {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("permission", text(self.permission.as_str())),
-            ("approved", text(self.approved.as_str())),
-            ("definition", self.definition.to_json()),
-            (
-                "pending",
-                self.pending
-                    .as_ref()
-                    .map_or(JsonValue::Null, McpToolDefinition::to_json),
-            ),
-        ])
+        jobj! { "permission" => text(self.permission.as_str()), "approved" => text(self.approved.as_str()), "definition" => self.definition.to_json(), "pending" => self.pending
+        .as_ref()
+        .map_or(JsonValue::Null, McpToolDefinition::to_json) }
     }
 }
 
-/// `McpInstructions`: the approved server instructions
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpInstructions {
-    pub approved: String,
-    pub text: String,
+dto! {
+    /// `McpInstructions`: the approved server instructions
+    #[derive(Debug, Clone, PartialEq)] pub struct McpInstructions { pub approved: String, pub text: String }
 }
 
 impl McpInstructions {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("approved", text(self.approved.as_str())),
-            ("text", text(self.text.as_str())),
-        ])
+        jobj! { "approved" => text(self.approved.as_str()), "text" => text(self.text.as_str()) }
     }
 }
 
@@ -191,54 +164,22 @@ impl McpServerConfig {
     /// The server in memory, every field, keys as `newMcpServerConfig` builds
     /// them; the form `fingerprint` reads.
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("id", text(self.id.as_str())),
-            ("name", text(self.name.as_str())),
-            ("kind", text(self.kind.as_str())),
-            ("enabled", JsonValue::Bool(self.enabled)),
-            (
-                "keepResultsInside",
-                JsonValue::Bool(self.keep_results_inside),
-            ),
-            ("url", text(self.url.as_str())),
-            ("transport", text(self.transport.as_str())),
-            ("headers", string_map_json(&self.headers)),
-            (
-                "oauth",
-                self.oauth
-                    .as_ref()
-                    .map_or(JsonValue::Null, McpOAuthConfig::to_json),
-            ),
-            ("command", text(self.command.as_str())),
-            ("args", string_list_json(&self.args)),
-            ("env", string_map_json(&self.env)),
-            ("approvedLaunch", optional_text(&self.approved_launch)),
-            ("approvedPlan", optional_text(&self.approved_plan)),
-            (
-                "instructions",
-                self.instructions
-                    .as_ref()
-                    .map_or(JsonValue::Null, McpInstructions::to_json),
-            ),
-            (
-                "pendingInstructions",
-                optional_text(&self.pending_instructions),
-            ),
-            ("tools", tools_json(&self.tools)),
-            ("newTools", string_list_json(&self.new_tools)),
-        ])
+        jobj! { "id" => text(self.id.as_str()), "name" => text(self.name.as_str()), "kind" => text(self.kind.as_str()), "enabled" => self.enabled, "keepResultsInside" => self.keep_results_inside, "url" => text(self.url.as_str()), "transport" => text(self.transport.as_str()), "headers" => string_map_json(&self.headers), "oauth" => self.oauth
+        .as_ref()
+        .map_or(JsonValue::Null, McpOAuthConfig::to_json), "command" => text(self.command.as_str()), "args" => string_list_json(&self.args), "env" => string_map_json(&self.env), "approvedLaunch" => optional_text(&self.approved_launch), "approvedPlan" => optional_text(&self.approved_plan), "instructions" => self.instructions
+        .as_ref()
+        .map_or(JsonValue::Null, McpInstructions::to_json), "pendingInstructions" => optional_text(&self.pending_instructions), "tools" => tools_json(&self.tools), "newTools" => string_list_json(&self.new_tools) }
     }
 }
 
-/// `runtimes[name]`: a runtime the person allowed the app to download
-#[derive(Debug, Clone, PartialEq)]
-pub struct RuntimeAllowance {
-    pub allowed: bool,
+dto! {
+    /// `runtimes[name]`: a runtime the person allowed the app to download
+    #[derive(Debug, Clone, PartialEq)] pub struct RuntimeAllowance { pub allowed: bool }
 }
 
 impl RuntimeAllowance {
     fn to_json(&self) -> JsonValue {
-        object(vec![("allowed", JsonValue::Bool(self.allowed))])
+        jobj! { "allowed" => self.allowed }
     }
 }
 
@@ -258,14 +199,7 @@ impl McpServersFile {
         for (name, r) in self.runtimes.entries() {
             runtimes.set(name, r.to_json());
         }
-        object(vec![
-            ("version", JsonValue::Number(MCP_SERVERS_FILE_VERSION)),
-            ("runtimes", JsonValue::Object(runtimes)),
-            (
-                "servers",
-                JsonValue::Array(self.servers.iter().map(McpServerConfig::to_json).collect()),
-            ),
-        ])
+        jobj! { "version" => MCP_SERVERS_FILE_VERSION, "runtimes" => JsonValue::Object(runtimes), "servers" => JsonValue::Array(self.servers.iter().map(McpServerConfig::to_json).collect()) }
     }
 }
 
@@ -277,18 +211,9 @@ pub fn empty_mcp_servers_file() -> McpServersFile {
     }
 }
 
-/// `NewMcpServerInput`
-#[derive(Debug, Clone, Default)]
-pub struct NewMcpServerInput {
-    pub name: String,
-    pub kind: Option<McpServerKind>,
-    pub url: Option<String>,
-    pub transport: Option<McpTransport>,
-    pub headers: Option<JsObject<String>>,
-    pub oauth: Option<McpOAuthConfig>,
-    pub command: Option<String>,
-    pub args: Option<Vec<String>>,
-    pub env: Option<JsObject<String>>,
+dto! {
+    /// `NewMcpServerInput`
+    #[derive(Debug, Clone, Default)] pub struct NewMcpServerInput { pub name: String, pub kind: Option<McpServerKind>, pub url: Option<String>, pub transport: Option<McpTransport>, pub headers: Option<JsObject<String>>, pub oauth: Option<McpOAuthConfig>, pub command: Option<String>, pub args: Option<Vec<String>>, pub env: Option<JsObject<String>> }
 }
 
 /// `newMcpServerConfig(input)`: a server as first registered (4.7): on,
@@ -579,11 +504,7 @@ pub fn serialize_mcp_servers_file(file: &McpServersFile) -> String {
     for (name, r) in file.runtimes.entries() {
         runtimes.set(name, r.to_json());
     }
-    let document = object(vec![
-        ("version", JsonValue::Number(MCP_SERVERS_FILE_VERSION)),
-        ("runtimes", JsonValue::Object(runtimes)),
-        ("servers", JsonValue::Array(servers)),
-    ]);
+    let document = jobj! { "version" => MCP_SERVERS_FILE_VERSION, "runtimes" => JsonValue::Object(runtimes), "servers" => JsonValue::Array(servers) };
     format!("{}\n", json_stringify_pretty(&document, 2))
 }
 
@@ -598,29 +519,14 @@ pub enum McpStoreLoadState {
     Damaged,
 }
 
-impl McpStoreLoadState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpStoreLoadState::Missing => "missing",
-            McpStoreLoadState::Ok => "ok",
-            McpStoreLoadState::Damaged => "damaged",
-        }
-    }
-}
+impl_str_enum!(as_str McpStoreLoadState { Missing => "missing", Ok => "ok", Damaged => "damaged" });
 
-/// one `McpStoreLoad['unreadable']` item: a secret sealed by another account or
-/// PC, now empty and to be entered again
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreadableSecret {
-    pub server_id: String,
-    pub secret: McpSecretRef,
-}
-
-/// `McpStoreLoad`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpStoreLoad {
-    pub state: McpStoreLoadState,
-    pub unreadable: Vec<UnreadableSecret>,
+dto! {
+    /// one `McpStoreLoad['unreadable']` item: a secret sealed by another account or
+    /// PC, now empty and to be entered again
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct UnreadableSecret { pub server_id: String, pub secret: McpSecretRef }
+    /// `McpStoreLoad`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct McpStoreLoad { pub state: McpStoreLoadState, pub unreadable: Vec<UnreadableSecret> }
 }
 
 /// `McpServersStore`, made by [`create_mcp_servers_store`]
@@ -689,54 +595,13 @@ impl McpServersStore<'_> {
             }
             JsonValue::Object(out)
         };
-        object(vec![
-            ("id", text(server.id.as_str())),
-            ("name", text(server.name.as_str())),
-            ("kind", text(server.kind.as_str())),
-            ("enabled", JsonValue::Bool(server.enabled)),
-            (
-                "keepResultsInside",
-                JsonValue::Bool(server.keep_results_inside),
-            ),
-            ("url", text(server.url.as_str())),
-            ("transport", text(server.transport.as_str())),
-            ("headers", views(&server.headers, "headers")),
-            (
-                "oauth",
-                server.oauth.as_ref().map_or(JsonValue::Null, |oauth| {
-                    object(vec![
-                        ("clientId", text(oauth.client_id.as_str())),
-                        (
-                            "clientSecret",
-                            secret_view(&oauth.client_secret, held.contains("oauth:clientSecret"))
-                                .to_json(),
-                        ),
-                        ("signedIn", JsonValue::Bool(!oauth.tokens.is_empty())),
-                    ])
-                }),
-            ),
-            ("command", text(server.command.as_str())),
-            ("args", string_list_json(&server.args)),
-            ("env", views(&server.env, "env")),
-            (
-                "launchReviewNeeded",
-                JsonValue::Bool(launch_review_needed(&server.to_json())),
-            ),
-            (
-                "instructions",
-                server
-                    .instructions
-                    .as_ref()
-                    .map_or(JsonValue::Null, McpInstructions::to_json),
-            ),
-            (
-                "pendingInstructions",
-                optional_text(&server.pending_instructions),
-            ),
-            ("tools", tools_json(&server.tools)),
-            ("newTools", string_list_json(&server.new_tools)),
-            ("secretsMemoryOnly", JsonValue::Bool(!held.is_empty())),
-        ])
+        jobj! { "id" => text(server.id.as_str()), "name" => text(server.name.as_str()), "kind" => text(server.kind.as_str()), "enabled" => server.enabled, "keepResultsInside" => server.keep_results_inside, "url" => text(server.url.as_str()), "transport" => text(server.transport.as_str()), "headers" => views(&server.headers, "headers"), "oauth" => server.oauth.as_ref().map_or(JsonValue::Null, |oauth| {
+            jobj! { "clientId" => text(oauth.client_id.as_str()), "clientSecret" => secret_view(&oauth.client_secret, held.contains("oauth:clientSecret"))
+                        .to_json(), "signedIn" => JsonValue::Bool(!oauth.tokens.is_empty()) }
+        }), "command" => text(server.command.as_str()), "args" => string_list_json(&server.args), "env" => views(&server.env, "env"), "launchReviewNeeded" => JsonValue::Bool(launch_review_needed(&server.to_json())), "instructions" => server
+            .instructions
+            .as_ref()
+            .map_or(JsonValue::Null, McpInstructions::to_json), "pendingInstructions" => optional_text(&server.pending_instructions), "tools" => tools_json(&server.tools), "newTools" => string_list_json(&server.new_tools), "secretsMemoryOnly" => JsonValue::Bool(!held.is_empty()) }
     }
 
     /// `load()`
@@ -829,20 +694,13 @@ impl McpServersStore<'_> {
         for (name, r) in self.state.runtimes.entries() {
             runtimes.set(name, r.to_json());
         }
-        object(vec![
-            ("sealing", JsonValue::Bool(self.codec.seals_here())),
-            ("runtimes", JsonValue::Object(runtimes)),
-            (
-                "servers",
-                JsonValue::Array(
-                    self.state
-                        .servers
-                        .iter()
-                        .map(|s| self.server_view(s))
-                        .collect(),
-                ),
-            ),
-        ])
+        jobj! { "sealing" => JsonValue::Bool(self.codec.seals_here()), "runtimes" => JsonValue::Object(runtimes), "servers" => JsonValue::Array(
+            self.state
+                .servers
+                .iter()
+                .map(|s| self.server_view(s))
+                .collect(),
+        ) }
     }
 }
 

@@ -270,11 +270,7 @@ pub fn atomic_write_file_with_backend(
     result
 }
 
-struct PathByteWriter<'p, 'a, 'f> {
-    path: &'p str,
-    tmp: String,
-    admit: &'a mut WriteAdmission<'f>,
-}
+dto! { struct PathByteWriter<'p, 'a, 'f> { path: &'p str, tmp: String, admit: &'a mut WriteAdmission<'f> } }
 
 impl AtomicByteWriteBackend for PathByteWriter<'_, '_, '_> {
     fn stage(&mut self, data: &[u8]) -> Result<(), NodeError> {
@@ -612,10 +608,7 @@ mod authorized_tests {
         let mut attempts = 0;
         let error = atomic_write_file_authorized(&target, b"after", &mut |_| {
             attempts += 1;
-            Err(NodeError {
-                code: Some("EACCES"),
-                message: "request owner was revoked".into(),
-            })
+            Err(NodeError::with_code("EACCES", "request owner was revoked"))
         })
         .unwrap_err();
         assert_eq!(attempts, 1);
@@ -637,10 +630,7 @@ mod authorized_tests {
                 effect();
                 Ok(())
             } else {
-                Err(NodeError {
-                    code: Some("EACCES"),
-                    message: "no replacement owner".into(),
-                })
+                Err(NodeError::with_code("EACCES", "no replacement owner"))
             }
         })
         .unwrap_err();

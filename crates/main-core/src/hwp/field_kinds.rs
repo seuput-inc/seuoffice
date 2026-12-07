@@ -112,10 +112,9 @@ pub fn field_kinds_of(file: &[u8]) -> Option<FieldKinds> {
     field_kinds_inner(file).unwrap_or(None)
 }
 
-/// `{ bytes, restored }`; the bytes are the saved ones themselves when nothing was written.
-pub struct RestoredKinds<'a> {
-    pub bytes: Cow<'a, [u8]>,
-    pub restored: usize,
+dto! {
+    /// `{ bytes, restored }`; the bytes are the saved ones themselves when nothing was written.
+    pub struct RestoredKinds<'a> { pub bytes: Cow<'a, [u8]>, pub restored: usize }
 }
 
 fn restore_inner<'a>(saved: &'a [u8], kept: &FieldKinds) -> Res<RestoredKinds<'a>> {

@@ -102,11 +102,9 @@ fn labels_of(lang: &str) -> Option<Labels> {
     }
 }
 
-/// `AppMenuLabels`: the context menu's labels and the menus' own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppMenuLabels {
-    pub context: ContextMenuLabels,
-    own: Labels,
+dto! {
+    /// `AppMenuLabels`: the context menu's labels and the menus' own.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct AppMenuLabels { pub context: ContextMenuLabels, own: Labels }
 }
 
 impl AppMenuLabels {
@@ -219,16 +217,10 @@ pub enum MenuClick<C> {
     App(C),
 }
 
-/// One entry of a menu template, its keys in the order the literals write
-/// them; the click is not part of what JSON shows.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MenuItem<C> {
-    pub separator: bool,
-    pub role: Option<&'static str>,
-    pub label: Option<String>,
-    pub accelerator: Option<&'static str>,
-    pub submenu: Option<Vec<MenuItem<C>>>,
-    pub click: Option<MenuClick<C>>,
+dto! {
+    /// One entry of a menu template, its keys in the order the literals write
+    /// them; the click is not part of what JSON shows.
+    #[derive(Debug, Clone, PartialEq)] pub struct MenuItem<C> { pub separator: bool, pub role: Option<&'static str>, pub label: Option<String>, pub accelerator: Option<&'static str>, pub submenu: Option<Vec<MenuItem<C>>>, pub click: Option<MenuClick<C>> }
 }
 
 impl<C> MenuItem<C> {
@@ -375,13 +367,12 @@ pub trait DevToolsHost<W> {
     fn open_dev_tools_detached(&mut self, contents: &W);
 }
 
-/// The click of the Developer Tools entry. `role: 'toggleDevTools'` docks
-/// them into the window, under the shell's stacked views, so they open
-/// detached; the last window they opened for is remembered, so the entry
-/// closes them again while their own window has the focus.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DevToolsToggle<W> {
-    last_detached_target: Option<W>,
+dto! {
+    /// The click of the Developer Tools entry. `role: 'toggleDevTools'` docks
+    /// them into the window, under the shell's stacked views, so they open
+    /// detached; the last window they opened for is remembered, so the entry
+    /// closes them again while their own window has the focus.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct DevToolsToggle<W> { last_detached_target: Option<W> }
 }
 
 impl<W> Default for DevToolsToggle<W> {

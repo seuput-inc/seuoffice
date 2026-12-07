@@ -1,15 +1,9 @@
 use super::*;
 use crate::shell::projects::project_ipc::WindowProjectLookup;
 
-pub struct NewDocumentIo {
-    settings_path: String,
-    platform: String,
-}
-
-pub struct NewDocumentAuthority {
-    settings_path: String,
-    platform: String,
-    snapshot: ContextAuthority,
+dto! {
+    pub struct NewDocumentIo { settings_path: String, platform: String }
+    pub struct NewDocumentAuthority { settings_path: String, platform: String, snapshot: ContextAuthority }
 }
 
 impl ProjectGuide {
@@ -94,10 +88,9 @@ impl NewDocumentAuthority {
         let checked = std::sync::Arc::new(
             move |effect: crate::packages::electron_utils::atomic_write::owned::ShortEffect| {
                 if !snapshot.is_current(&read_projects_settings(&settings_path)) {
-                    return Err(NodeError {
-                        code: None,
-                        message: "project authority changed while saving the document".into(),
-                    });
+                    return Err(NodeError::plain(
+                        "project authority changed while saving the document",
+                    ));
                 }
                 authorize(effect)
             },

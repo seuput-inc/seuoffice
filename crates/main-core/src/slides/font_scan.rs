@@ -22,11 +22,9 @@ pub enum ScanTask {
     Cloud { base: String, sub: String },
 }
 
-/// One cloud root: `{ root, families }`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CloudRoot {
-    pub root: String,
-    pub families: Vec<(String, Vec<String>)>,
+dto! {
+    /// One cloud root: `{ root, families }`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct CloudRoot { pub root: String, pub families: Vec<(String, Vec<String>)> }
 }
 
 /// `ScanResult`

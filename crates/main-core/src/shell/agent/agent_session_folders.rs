@@ -33,15 +33,10 @@ pub const PROCESS_QUERY_TIMEOUT_MS: u32 = 10_000;
 /// `maxBuffer` of the process queries
 pub const PROCESS_QUERY_MAX_BUFFER: u32 = 1 << 20;
 
-/// One `execFile` of the process queries: the options are `{ cwd, timeout, windowsHide: true,
-/// maxBuffer }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExecRequest {
-    pub file: String,
-    pub args: Vec<String>,
-    pub cwd: Option<String>,
-    pub timeout_ms: u32,
-    pub max_buffer: u32,
+dto! {
+    /// One `execFile` of the process queries: the options are `{ cwd, timeout, windowsHide: true,
+    /// maxBuffer }`
+    #[derive(Debug, Clone, PartialEq)] pub struct ExecRequest { pub file: String, pub args: Vec<String>, pub cwd: Option<String>, pub timeout_ms: u32, pub max_buffer: u32 }
 }
 
 /// What this module takes from Node and the system
@@ -121,11 +116,7 @@ struct FolderListing {
     changed_at: f64,
 }
 
-struct Running {
-    listing: FolderListing,
-    dir: String,
-    owner: FolderOwner,
-}
+dto! { struct Running { listing: FolderListing, dir: String, owner: FolderOwner } }
 
 /// Remove the session folders whose owner process is gone, and the unmarked ones nothing changed
 /// in for a day. A folder that is, or holds, a link is left, and so is one that cannot be listed
@@ -135,10 +126,7 @@ pub fn sweep_agent_session_folders<H: FolderHost + ?Sized>(host: &mut H, options
         Some(parent) => parent.clone(),
         None => host.tmpdir(),
     };
-    let now = match options.now {
-        Some(now) => now,
-        None => host.now_ms(),
-    };
+    let now = (options.now).unwrap_or_else(|| host.now_ms());
     // the system's temporary-file cleanup takes what is left
     let _ = sweep(host, options, &parent, now);
 }

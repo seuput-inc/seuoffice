@@ -10,39 +10,12 @@ type Authorize =
 type Commit = dyn FnMut(&str, &str) -> Result<(), NodeError> + Send;
 type Clock = dyn FnMut() -> Result<String, GuideError> + Send;
 
-/// Contains no guide callbacks, Rc, listeners, or mutable core state.
-pub struct ChatGuideSeed {
-    project_id: String,
-    authority: Option<ContextAuthority>,
-    settings: StoredProjectsSettings,
-    platform: String,
-    refusal: RefusalContext,
-    unwritable: bool,
-    pending_id_fix: bool,
-    install_id: Option<String>,
-    trash: Option<Arc<Mutex<ChatTrashScope>>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ChatGuideAuthority {
-    project_id: String,
-    snapshot: Option<ContextAuthority>,
-    platform: String,
-    trash: Option<Arc<Mutex<ChatTrashScope>>>,
-}
-
-#[derive(Debug)]
-struct ChatTrashScope {
-    chat_id: String,
-    targets: Vec<ChatTrashTarget>,
-}
-
-#[derive(Debug)]
-struct ChatTrashTarget {
-    data_dir: String,
-    name: String,
-    path: String,
-    consumed: bool,
+dto! {
+    /// Contains no guide callbacks, Rc, listeners, or mutable core state.
+    pub struct ChatGuideSeed { project_id: String, authority: Option<ContextAuthority>, settings: StoredProjectsSettings, platform: String, refusal: RefusalContext, unwritable: bool, pending_id_fix: bool, install_id: Option<String>, trash: Option<Arc<Mutex<ChatTrashScope>>> }
+    #[derive(Debug, Clone)] pub struct ChatGuideAuthority { project_id: String, snapshot: Option<ContextAuthority>, platform: String, trash: Option<Arc<Mutex<ChatTrashScope>>> }
+    #[derive(Debug)] struct ChatTrashScope { chat_id: String, targets: Vec<ChatTrashTarget> }
+    #[derive(Debug)] struct ChatTrashTarget { data_dir: String, name: String, path: String, consumed: bool }
 }
 
 fn is_chat_name(name: &str, chat_id: &str) -> bool {
@@ -116,10 +89,9 @@ impl ChatGuideAuthority {
         let guard = ProjectWriteGuard::new(&self.platform);
         let directory = guard
             .chats_directory(&authority.path, Some(&target.0), false, &mut |_effect| {
-                Err(NodeError {
-                    code: None,
-                    message: "trash validation cannot create directories".into(),
-                })
+                Err(NodeError::plain(
+                    "trash validation cannot create directories",
+                ))
             })?
             .ok_or_else(|| GuideError::plain("chat trash directory disappeared"))?;
         if directory.path(&target.1)? != path {
@@ -129,11 +101,7 @@ impl ChatGuideAuthority {
     }
 }
 
-struct ChatAuthorization {
-    settings_path: String,
-    authority: Option<ContextAuthority>,
-    authorize: RefCell<Box<Authorize>>,
-}
+dto! { struct ChatAuthorization { settings_path: String, authority: Option<ContextAuthority>, authorize: RefCell<Box<Authorize>> } }
 
 impl ChatAuthorization {
     fn check(&self) -> Result<(), GuideError> {
@@ -160,15 +128,7 @@ impl ChatAuthorization {
     }
 }
 
-pub struct OwnedChatGuide {
-    seed: ChatGuideSeed,
-    authorization: ChatAuthorization,
-    guard: ProjectWriteGuard,
-    commit: Box<Commit>,
-    now_iso: Box<Clock>,
-    changes: ChatGuideChanges,
-    warnings: ChatWarningSink,
-}
+dto! { pub struct OwnedChatGuide { seed: ChatGuideSeed, authorization: ChatAuthorization, guard: ProjectWriteGuard, commit: Box<Commit>, now_iso: Box<Clock>, changes: ChatGuideChanges, warnings: ChatWarningSink } }
 
 impl ChatGuideSeed {
     pub fn authority(&self) -> ChatGuideAuthority {
@@ -537,7 +497,6 @@ impl ChatStoreGuide for OwnedChatGuide {
                     },
                 }
             })();
-            drop(transform);
             if identified {
                 self.identified(retained_identity);
             }
@@ -731,12 +690,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    struct Fixture {
-        base: PathBuf,
-        root: String,
-        path: String,
-        seed: ChatGuideSeed,
-    }
+    dto! { struct Fixture { base: PathBuf, root: String, path: String, seed: ChatGuideSeed } }
 
     fn fixture() -> Fixture {
         let serial = std::time::SystemTime::now()
@@ -952,10 +906,7 @@ mod tests {
             path,
             move |effect| {
                 if revoked {
-                    return Err(NodeError {
-                        code: None,
-                        message: "owner revoked".into(),
-                    });
+                    return Err(NodeError::plain("owner revoked"));
                 }
                 let result = effect();
                 if identity.exists() {
@@ -1150,12 +1101,7 @@ mod tests {
         let sink = ChatWarningSink::default();
         let mut guide = seed.into_worker(
             path,
-            |_effect| {
-                Err(NodeError {
-                    code: Some("EACCES"),
-                    message: "owner refused".into(),
-                })
-            },
+            |_effect| Err(NodeError::with_code("EACCES", "owner refused")),
             unguarded_settings_commit,
             clock,
         );

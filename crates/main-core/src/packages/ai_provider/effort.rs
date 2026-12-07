@@ -1,6 +1,6 @@
 //! `packages/ai-provider/src/effort.ts`
 
-use super::jsval::{Obj, as_record, as_str, assign, length16, object, string_list, text};
+use super::jsval::{Obj, as_record, as_str, assign, length16, string_list};
 use jscompat::{JsonValue, trim};
 
 /// `AI_EFFORTS`
@@ -34,20 +34,14 @@ pub fn ai_efforts_of(value: Option<&JsonValue>) -> Option<Vec<&'static str>> {
     (!efforts.is_empty()).then_some(efforts)
 }
 
-/// `AiModelEffort`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AiModelEffort {
-    pub efforts: Vec<&'static str>,
-    pub default_effort: Option<&'static str>,
+dto! {
+    /// `AiModelEffort`
+    #[derive(Debug, Clone, PartialEq)] pub struct AiModelEffort { pub efforts: Vec<&'static str>, pub default_effort: Option<&'static str> }
 }
 
 impl AiModelEffort {
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![("efforts", string_list(&self.efforts))];
-        if let Some(d) = self.default_effort {
-            entries.push(("defaultEffort", text(d)));
-        }
-        object(entries)
+        jobj! { "efforts" => string_list(&self.efforts), ?"defaultEffort" => self.default_effort }
     }
 }
 

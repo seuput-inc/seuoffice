@@ -48,11 +48,9 @@ use crate::packages::electron_utils::generate_handoff::{
 use crate::packages::i18n::Lang;
 use crate::shell::renderer_disposal::Failure;
 
-/// where a row came from: a file, or an open document that was never saved
-#[derive(Debug, Clone, PartialEq)]
-pub enum MaterialRef {
-    Path(String),
-    Untitled { web_contents_id: f64, title: String },
+plain_enum! {
+    /// where a row came from: a file, or an open document that was never saved
+    #[derive(Debug, Clone, PartialEq)] pub enum MaterialRef { Path(String), Untitled { web_contents_id: f64, title: String }, }
 }
 
 /// `GenerateSessionDeps`. A call that rejects is a [`Failure`].
@@ -116,56 +114,15 @@ fn key_of(mref: &MaterialRef) -> String {
     }
 }
 
-/// Owned effects. No session, host reference or core borrow crosses a yield.
-#[derive(Debug)]
-pub enum SessionNeed {
-    Save(SaveNeed),
-    Reveal(String),
-    Sleep(f64),
-    Inspect(String),
-    Notice(String),
-    Convert {
-        kind: ConvertKind,
-        path: String,
-    },
-    OpenTarget {
-        handoff: GenerateHandoff,
-        token: OpenCommitToken,
-    },
-    OpenConverted {
-        document: ConvertedDocument,
-        token: OpenCommitToken,
-    },
-}
-
-#[derive(Debug)]
-pub enum SessionAnswer {
-    Save(SaveAnswer),
-    Revealed(Result<(), Failure>),
-    Slept,
-    Inspected(Result<MaterialStatus, Failure>),
-    Noticed(Result<bool, Failure>),
-    Converted(Result<ConvertResult, Failure>),
-    OpenFailed(Failure),
-    Dialog(Result<super::generate_window::OpenDialogResult, Failure>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionOutcome {
-    Unit,
-    Made(bool),
-}
-
-/// A move-only operation identity, not native authority. The host retains it
-/// through the actual constructor, immutable seed commit and load outcome.
-#[derive(Debug)]
-pub struct OpenCommitToken {
-    operation: Arc<()>,
-}
-
-#[derive(Debug)]
-pub struct OpenCommitReceipt {
-    operation: Arc<()>,
+dto! {
+    /// Owned effects. No session, host reference or core borrow crosses a yield.
+    #[derive(Debug)] pub enum SessionNeed { Save(SaveNeed), Reveal(String), Sleep(f64), Inspect(String), Notice(String), Convert { kind: ConvertKind, path: String, }, OpenTarget { handoff: GenerateHandoff, token: OpenCommitToken, }, OpenConverted { document: ConvertedDocument, token: OpenCommitToken, }, }
+    #[derive(Debug)] pub enum SessionAnswer { Save(SaveAnswer), Revealed(Result<(), Failure>), Slept, Inspected(Result<MaterialStatus, Failure>), Noticed(Result<bool, Failure>), Converted(Result<ConvertResult, Failure>), OpenFailed(Failure), Dialog(Result<super::generate_window::OpenDialogResult, Failure>), }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum SessionOutcome { Unit, Made(bool), }
+    /// A move-only operation identity, not native authority. The host retains it
+    /// through the actual constructor, immutable seed commit and load outcome.
+    #[derive(Debug)] pub struct OpenCommitToken { operation: Arc<()> }
+    #[derive(Debug)] pub struct OpenCommitReceipt { operation: Arc<()> }
 }
 
 impl OpenCommitToken {
@@ -179,16 +136,11 @@ impl OpenCommitToken {
     }
 }
 
-#[derive(Debug)]
-pub struct SessionRun {
-    stage: RunStage,
+dto! {
+    #[derive(Debug)] pub struct SessionRun { stage: RunStage }
 }
 
-#[derive(Debug)]
-pub enum SessionStep {
-    Done(Result<SessionOutcome, Failure>),
-    Need(SessionNeed, Box<SessionRun>),
-}
+plain_enum! { #[derive(Debug)] pub enum SessionStep { Done(Result<SessionOutcome, Failure>), Need(SessionNeed, Box<SessionRun>), } }
 
 impl SessionStep {
     fn need(need: SessionNeed, run: SessionRun) -> Self {
@@ -196,81 +148,13 @@ impl SessionStep {
     }
 }
 
-#[derive(Debug)]
-enum AfterInspection {
-    Unit,
-    Saved { id: u64, result: SaveOutcome },
-    Make { text: String },
-}
-
-#[derive(Debug)]
-struct InspectionRun {
-    rows: Vec<u64>,
-    next: usize,
-    failure: Option<Failure>,
-    after: AfterInspection,
-}
-
-#[derive(Debug)]
-enum InspectWait {
-    Status {
-        id: u64,
-        path: String,
-    },
-    Notice {
-        id: u64,
-        status: MaterialStatus,
-        save_action: Option<SaveAction>,
-    },
-}
-
-#[derive(Debug)]
-enum AfterPrepared {
-    Ai { text: String },
-    Convert { kind: ConvertKind },
-}
-
-#[derive(Debug)]
-enum RunStage {
-    Inspect {
-        run: InspectionRun,
-        waiting: InspectWait,
-    },
-    Saving {
-        id: u64,
-        row_key: String,
-        run: SaveMaterialRun,
-    },
-    Revealing {
-        saved: Option<(u64, String)>,
-    },
-    Waiting {
-        id: u64,
-    },
-    Preparing {
-        run: PrepareRun,
-        after: AfterPrepared,
-    },
-    Converting {
-        source: String,
-    },
-    Opening {
-        operation: Arc<()>,
-    },
-}
-
-pub struct GenerateSession {
-    rows: Vec<Row>,
-    next_row: u64,
-    kind: AiTargetKind,
-    making: bool,
-    closed: bool,
-    saving: Vec<String>,
-    failure: Option<Failed>,
-    convert_problem: Option<ConvertProblem>,
-    in_flight: u32,
-    mode: GenerateMode,
-    convert_kind: Option<ConvertKind>,
+dto! {
+    #[derive(Debug)] enum AfterInspection { Unit, Saved { id: u64, result: SaveOutcome }, Make { text: String }, }
+    #[derive(Debug)] struct InspectionRun { rows: Vec<u64>, next: usize, failure: Option<Failure>, after: AfterInspection }
+    #[derive(Debug)] enum InspectWait { Status { id: u64, path: String, }, Notice { id: u64, status: MaterialStatus, save_action: Option<SaveAction>, }, }
+    #[derive(Debug)] enum AfterPrepared { Ai { text: String }, Convert { kind: ConvertKind }, }
+    #[derive(Debug)] enum RunStage { Inspect { run: InspectionRun, waiting: InspectWait, }, Saving { id: u64, row_key: String, run: SaveMaterialRun, }, Revealing { saved: Option<(u64, String)>, }, Waiting { id: u64, }, Preparing { run: PrepareRun, after: AfterPrepared, }, Converting { source: String, }, Opening { operation: Arc<()>, }, }
+    pub struct GenerateSession { rows: Vec<Row>, next_row: u64, kind: AiTargetKind, making: bool, closed: bool, saving: Vec<String>, failure: Option<Failed>, convert_problem: Option<ConvertProblem>, in_flight: u32, mode: GenerateMode, convert_kind: Option<ConvertKind> }
 }
 
 impl GenerateSession {

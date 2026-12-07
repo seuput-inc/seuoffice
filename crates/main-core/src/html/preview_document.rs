@@ -32,11 +32,9 @@ pub fn asset_base_href(document_dir: &str) -> String {
     format!("{ASSET_SCHEME}://local{encoded}/")
 }
 
-/// `TagRange`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TagRange {
-    start: usize,
-    end: usize,
+dto! {
+    /// `TagRange`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] struct TagRange { start: usize, end: usize }
 }
 
 /// `tagEnd(text, start)`: where the tag that opens at `start` ends (after its

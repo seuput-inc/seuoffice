@@ -8,7 +8,7 @@
 use jscompat::JsonValue;
 
 use super::chatgpt_connection::ChatGptConnection;
-use super::jsval::{object, text};
+use super::jsval::text;
 use super::subscription_contract::subscription_status_error_text;
 use super::task::Rt;
 
@@ -23,39 +23,20 @@ pub async fn detect_chatgpt_connection(
 ) -> JsonValue {
     // a process without the connection (the terminal command) cannot run on it
     let Some(connection) = connection else {
-        return object(vec![
-            ("provider", text("chatgpt")),
-            ("state", text("signed-out")),
-        ]);
+        return jobj! { "provider" => "chatgpt", "state" => "signed-out" };
     };
     match connection.state(rt).await {
         Ok(state) => {
             if !state.signed_in {
-                return object(vec![
-                    ("provider", text("chatgpt")),
-                    ("state", text("signed-out")),
-                ]);
+                return jobj! { "provider" => "chatgpt", "state" => "signed-out" };
             }
-            let mut entries = vec![
-                ("provider", text("chatgpt")),
-                ("state", text("ready")),
-                ("loginMethod", text("subscription")),
-            ];
-            if let Some(account) = state.account.filter(|a| !a.is_empty()) {
-                entries.push(("account", text(account)));
-            }
-            object(entries)
+            jobj! { "provider" => "chatgpt", "state" => "ready", "loginMethod" => "subscription", ?"account" => state.account.filter(|a| !a.is_empty()) }
         }
-        Err(_) => object(vec![
-            ("provider", text("chatgpt")),
-            ("state", text("error")),
-            (
-                "error",
-                text(subscription_status_error_text(
-                    "failed",
-                    "The ChatGPT connection could not be read",
-                )),
-            ),
-        ]),
+        Err(_) => {
+            jobj! { "provider" => "chatgpt", "state" => "error", "error" => text(subscription_status_error_text(
+                "failed",
+                "The ChatGPT connection could not be read",
+            )) }
+        }
     }
 }

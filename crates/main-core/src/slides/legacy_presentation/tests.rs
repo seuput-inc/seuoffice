@@ -4,45 +4,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Deserialize)]
-struct Oracle {
-    cases: Vec<Case>,
-    xml: Vec<XmlCase>,
-    units: Vec<UnitCase>,
-}
-#[derive(Deserialize)]
-struct Case {
-    name: String,
-    legacy: bool,
-    input: Encoded,
-    expected: Expected,
-}
-#[derive(Deserialize)]
-struct Expected {
-    error: Option<String>,
-    slides: Option<usize>,
-    #[serde(default)]
-    warnings: Vec<String>,
-    #[serde(default)]
-    dropped: Vec<(String, usize)>,
-    #[serde(default)]
-    parts: BTreeMap<String, Encoded>,
-}
-#[derive(Deserialize)]
-struct XmlCase {
-    input: String,
-    expected: Value,
-}
-#[derive(Deserialize)]
-struct UnitCase {
-    input: String,
-    expected: Option<f64>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Encoded {
-    Text(String),
-    Chunks(Vec<String>),
+dto! {
+    #[derive(Deserialize)] struct Oracle { cases: Vec<Case>, xml: Vec<XmlCase>, units: Vec<UnitCase> }
+    #[derive(Deserialize)] struct Case { name: String, legacy: bool, input: Encoded, expected: Expected }
+    #[derive(Deserialize)] struct Expected { error: Option<String>, slides: Option<usize>, #[serde(default)] warnings: Vec<String>, #[serde(default)] dropped: Vec<(String, usize)>, #[serde(default)] parts: BTreeMap<String, Encoded> }
+    #[derive(Deserialize)] struct XmlCase { input: String, expected: Value }
+    #[derive(Deserialize)] struct UnitCase { input: String, expected: Option<f64> }
+    #[derive(Deserialize)] #[serde(untagged)] enum Encoded { Text(String), Chunks(Vec<String>), }
 }
 impl Encoded {
     fn into_text(self) -> String {

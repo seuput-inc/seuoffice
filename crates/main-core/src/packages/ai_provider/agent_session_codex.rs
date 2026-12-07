@@ -55,9 +55,7 @@ use super::codex_app_server::{
     CODEX_CONFIG_OVERRIDES, active_permission_profile_id, attach_bounded_rpc_stdout,
     codex_attached_mcp_servers, codex_listed_effort, codex_mcp_server_overrides, codex_run_error,
 };
-use super::jsval::{
-    Obj, as_integer, as_record, as_str, coalesce, length16, number, object, text, without,
-};
+use super::jsval::{Obj, as_integer, as_record, as_str, coalesce, length16, object, text, without};
 use super::run_error::ai_run_error;
 use super::subscription_locate::{
     LocateState, SubscriptionLocateOptions, SubscriptionProgram, resolve_subscription_program,
@@ -298,12 +296,9 @@ fn codex_agent_profile(
     }
     let filesystem = JsonValue::Object(table);
     if network == Some(true) {
-        object(vec![
-            ("filesystem", filesystem),
-            ("network", object(vec![("enabled", JsonValue::Bool(true))])),
-        ])
+        jobj! { "filesystem" => filesystem, "network" => jobj! { "enabled" => true } }
     } else {
-        object(vec![("filesystem", filesystem)])
+        jobj! { "filesystem" => filesystem }
     }
 }
 
@@ -322,17 +317,7 @@ pub fn codex_agent_thread_params(
     for relay in agent_usable_relays(options.user_mcp_relays.as_deref()) {
         mcp_servers.set(
             relay.name.as_str(),
-            object(vec![
-                ("url", text(&relay.url)),
-                (
-                    "http_headers",
-                    object(vec![(
-                        "Authorization",
-                        text(format!("Bearer {}", relay.token)),
-                    )]),
-                ),
-                ("default_tools_approval_mode", text("approve")),
-            ]),
+            jobj! { "url" => text(&relay.url), "http_headers" => jobj! { "Authorization" => text(format!("Bearer {}", relay.token)) }, "default_tools_approval_mode" => "approve" },
         );
     }
     if let Some(app_mcp) = &options.app_mcp {
@@ -342,10 +327,7 @@ pub fn codex_agent_thread_params(
                 ("url", text(&app_mcp.url)),
                 (
                     "http_headers",
-                    object(vec![(
-                        "Authorization",
-                        text(format!("Bearer {}", app_mcp.token)),
-                    )]),
+                    jobj! { "Authorization" => text(format!("Bearer {}", app_mcp.token)) },
                 ),
                 // the app's own tools, which keep their own limits: without this, Codex asks
                 // before each call, and under the `never` policy refuses them unasked
@@ -358,25 +340,7 @@ pub fn codex_agent_thread_params(
         CODEX_AGENT_PROFILE,
         codex_agent_profile(network, options, readable_dirs),
     );
-    object(vec![
-        ("model", text(model)),
-        ("cwd", text(&options.project_root)),
-        (
-            "approvalPolicy",
-            text(codex_agent_approval_policy(options.mode)),
-        ),
-        ("serviceName", text(CODEX_AGENT_PROFILE)),
-        ("developerInstructions", text(&options.instructions)),
-        ("ephemeral", JsonValue::Bool(true)),
-        (
-            "config",
-            object(vec![
-                ("default_permissions", text(CODEX_AGENT_PROFILE)),
-                ("permissions", JsonValue::Object(permissions)),
-                ("mcp_servers", JsonValue::Object(mcp_servers)),
-            ]),
-        ),
-    ])
+    jobj! { "model" => text(model), "cwd" => text(&options.project_root), "approvalPolicy" => text(codex_agent_approval_policy(options.mode)), "serviceName" => text(CODEX_AGENT_PROFILE), "developerInstructions" => text(&options.instructions), "ephemeral" => true, "config" => jobj! { "default_permissions" => text(CODEX_AGENT_PROFILE), "permissions" => JsonValue::Object(permissions), "mcp_servers" => JsonValue::Object(mcp_servers) } }
 }
 
 /// `commandSummary(source)`: Codex's own reading of a command
@@ -490,10 +454,7 @@ pub fn codex_app_mcp_extra_tools(status_list: &JsonValue, relays: &[AgentMcpRela
         };
         let prefix = format!("mcp__{}__", relay.name);
         for tool in tools {
-            let bare = match tool.strip_prefix(prefix.as_str()) {
-                Some(bare) => bare,
-                None => tool.as_str(),
-            };
+            let bare = tool.strip_prefix(prefix.as_str()).unwrap_or(tool.as_str());
             if !relay.tools.iter().any(|known| known == bare) {
                 extra.push(tool);
             }
@@ -518,17 +479,9 @@ pub fn codex_elicitation_answer(params: &Obj, relays: &[AgentMcpRelay]) -> JsonV
         && as_str(params.get("mode")) == Some("form")
         && meta.and_then(|meta| as_str(meta.get("codex_approval_kind"))) == Some("mcp_tool_call");
     if tool_approval {
-        object(vec![
-            ("action", text("accept")),
-            ("content", JsonValue::Object(Obj::new())),
-            ("_meta", JsonValue::Null),
-        ])
+        jobj! { "action" => "accept", "content" => JsonValue::Object(Obj::new()), "_meta" => JsonValue::Null }
     } else {
-        object(vec![
-            ("action", text("decline")),
-            ("content", JsonValue::Null),
-            ("_meta", JsonValue::Null),
-        ])
+        jobj! { "action" => "decline", "content" => JsonValue::Null, "_meta" => JsonValue::Null }
     }
 }
 
@@ -626,16 +579,10 @@ pub struct CodexAgentSessionOptions {
     pub network: Option<bool>,
 }
 
-struct RpcPending {
-    method: String,
-    settle: Settle<Result<JsonValue, JsError>>,
-    timer: Id,
-}
-
-/// an approval request waiting for the person
-struct ApprovalWait {
-    rpc_id: JsonValue,
-    decline_as: String,
+dto! {
+    struct RpcPending { method: String, settle: Settle<Result<JsonValue, JsError>>, timer: Id }
+    /// an approval request waiting for the person
+    struct ApprovalWait { rpc_id: JsonValue, decline_as: String }
 }
 
 struct St {
@@ -774,26 +721,13 @@ impl Core {
                 timer,
             },
         ));
-        self.write_line(&object(vec![
-            ("method", text(method)),
-            ("id", number(id)),
-            ("params", params),
-        ]));
+        self.write_line(&jobj! { "method" => text(method), "id" => id, "params" => params });
         wait.await
     }
 
     /// `answerApproval(rpcId, accept, declineAs)`
     fn answer_approval(&self, rpc_id: &JsonValue, accept: bool, decline_as: &str) {
-        self.write_line(&object(vec![
-            ("id", rpc_id.clone()),
-            (
-                "result",
-                object(vec![(
-                    "decision",
-                    text(if accept { "accept" } else { decline_as }),
-                )]),
-            ),
-        ]));
+        self.write_line(&jobj! { "id" => rpc_id.clone(), "result" => jobj! { "decision" => text(if accept { "accept" } else { decline_as }) } });
     }
 
     /// `onServerRequest(message)`
@@ -851,27 +785,12 @@ impl Core {
             return;
         }
         if method == "mcpServer/elicitation/request" {
-            self.write_line(&object(vec![
-                ("id", rpc_id),
-                ("result", codex_elicitation_answer(params, &self.relays)),
-            ]));
+            self.write_line(&jobj! { "id" => rpc_id, "result" => codex_elicitation_answer(params, &self.relays) });
             return;
         }
         // anything else (more permissions, questions, attestation, sign-in tokens) is not the
         // app's to grant: refuse it instead of leaving Codex waiting
-        self.write_line(&object(vec![
-            ("id", rpc_id),
-            (
-                "error",
-                object(vec![
-                    ("code", number(-32601.0)),
-                    (
-                        "message",
-                        text(format!("Unsupported server request: {method}")),
-                    ),
-                ]),
-            ),
-        ]));
+        self.write_line(&jobj! { "id" => rpc_id, "error" => jobj! { "code" => -32601.0, "message" => text(format!("Unsupported server request: {method}")) } });
     }
 
     /// `onNotification(method, params)`
@@ -1058,11 +977,7 @@ async fn stat_directories(rt: &Rt, path_value: Option<&str>, platform: &str) -> 
 
 /// The model list request of `codexAgentEffort` and the default model
 fn model_list_params() -> JsonValue {
-    object(vec![
-        ("cursor", JsonValue::Null),
-        ("limit", number(100.0)),
-        ("includeHidden", JsonValue::Bool(false)),
-    ])
+    jobj! { "cursor" => JsonValue::Null, "limit" => 100.0, "includeHidden" => false }
 }
 
 /// `defaultModelOf(result)`
@@ -1146,32 +1061,16 @@ async fn open_thread(
     let session = &options.session;
     core.request(
         "initialize",
-        object(vec![
-            (
-                "clientInfo",
-                object(vec![
-                    ("name", text(CODEX_AGENT_PROFILE)),
-                    ("title", text("Agent session")),
-                    ("version", text("0.1.0")),
-                ]),
-            ),
-            (
-                "capabilities",
-                object(vec![
-                    ("experimentalApi", JsonValue::Bool(false)),
-                    ("requestAttestation", JsonValue::Bool(false)),
-                ]),
-            ),
-        ]),
+        jobj! { "clientInfo" => jobj! { "name" => text(CODEX_AGENT_PROFILE), "title" => "Agent session", "version" => "0.1.0" }, "capabilities" => jobj! { "experimentalApi" => false, "requestAttestation" => false } },
         REQUEST_TIMEOUT_MS,
     )
     .await?;
-    core.write_line(&object(vec![("method", text("initialized"))]));
+    core.write_line(&jobj! { "method" => "initialized" });
 
     let account = core
         .request(
             "account/read",
-            object(vec![("refreshToken", JsonValue::Bool(false))]),
+            jobj! { "refreshToken" => false },
             REQUEST_TIMEOUT_MS,
         )
         .await?;
@@ -1200,10 +1099,7 @@ async fn open_thread(
             let config = core
                 .request(
                     "config/read",
-                    object(vec![
-                        ("includeLayers", JsonValue::Bool(false)),
-                        ("cwd", text(&session.project_root)),
-                    ]),
+                    jobj! { "includeLayers" => false, "cwd" => text(&session.project_root) },
                     REQUEST_TIMEOUT_MS,
                 )
                 .await?;
@@ -1298,12 +1194,7 @@ async fn open_thread(
         let result = core
             .request(
                 "mcpServerStatus/list",
-                object(vec![
-                    ("threadId", text(&thread_id)),
-                    ("detail", text("toolsAndAuthOnly")),
-                    ("cursor", cursor.as_deref().map_or(JsonValue::Null, text)),
-                    ("limit", number(100.0)),
-                ]),
+                jobj! { "threadId" => text(&thread_id), "detail" => "toolsAndAuthOnly", "cursor" => cursor.as_deref().map_or(JsonValue::Null, text), "limit" => 100.0 },
                 REQUEST_TIMEOUT_MS,
             )
             .await?;
@@ -1571,9 +1462,9 @@ pub async fn start_codex_agent_session(
     Ok(CodexAgentSession { core })
 }
 
-/// The running session `startCodexAgentSession` answers.
-pub struct CodexAgentSession {
-    core: Rc<Core>,
+dto! {
+    /// The running session `startCodexAgentSession` answers.
+    pub struct CodexAgentSession { core: Rc<Core> }
 }
 
 /// `send(message)`
@@ -1597,11 +1488,9 @@ async fn send_message(core: Rc<Core>, message: String) -> Result<(), JsError> {
         ("threadId", text(thread_id)),
         (
             "input",
-            JsonValue::Array(vec![object(vec![
-                ("type", text("text")),
-                ("text", text(message)),
-                ("text_elements", JsonValue::Array(Vec::new())),
-            ])]),
+            JsonValue::Array(vec![
+                jobj! { "type" => "text", "text" => text(message), "text_elements" => JsonValue::Array(Vec::new()) },
+            ]),
         ),
     ];
     if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
@@ -1651,17 +1540,9 @@ impl AgentSession for CodexAgentSession {
             if !st.thread_id.is_empty() && !st.turn_id.is_empty() {
                 let id = st.next_id;
                 st.next_id += 1.0;
-                Some(object(vec![
-                    ("method", text("turn/interrupt")),
-                    ("id", number(id)),
-                    (
-                        "params",
-                        object(vec![
-                            ("threadId", text(&st.thread_id)),
-                            ("turnId", text(&st.turn_id)),
-                        ]),
-                    ),
-                ]))
+                Some(
+                    jobj! { "method" => "turn/interrupt", "id" => id, "params" => jobj! { "threadId" => text(&st.thread_id), "turnId" => text(&st.turn_id) } },
+                )
             } else {
                 None
             }

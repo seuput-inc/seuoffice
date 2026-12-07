@@ -118,24 +118,11 @@ pub struct PlannedSplit {
     pub focus: String,
 }
 
-/// `RecoveryListItem`: one document with unsaved content left, as the list shows it
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveryListItem {
-    pub id: String,
-    pub editor_kind: String,
-    pub name: String,
-    pub folder: Option<String>,
-    pub last_copy_time: f64,
-    pub untitled: bool,
-    pub file_changed_after_copy: bool,
-    pub original_missing: bool,
-}
-
-/// `RecoveryChoice`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryChoice {
-    Restore,
-    Discard,
+dto! {
+    /// `RecoveryListItem`: one document with unsaved content left, as the list shows it
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveryListItem { pub id: String, pub editor_kind: String, pub name: String, pub folder: Option<String>, pub last_copy_time: f64, pub untitled: bool, pub file_changed_after_copy: bool, pub original_missing: bool }
+    /// `RecoveryChoice`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RecoveryChoice { Restore, Discard, }
 }
 
 impl RecoveryChoice {
@@ -208,21 +195,12 @@ pub struct LaunchOutcome {
     pub split_memory_or_home: bool,
 }
 
-/// `Pick<PreviousExitJudgment, 'abnormal' | 'crashLoop'>`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LaunchJudgment {
-    pub abnormal: bool,
-    pub crash_loop: bool,
+dto! {
+    /// `Pick<PreviousExitJudgment, 'abnormal' | 'crashLoop'>`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct LaunchJudgment { pub abnormal: bool, pub crash_loop: bool }
 }
 
-impl From<&PreviousExitJudgment> for LaunchJudgment {
-    fn from(judgment: &PreviousExitJudgment) -> Self {
-        LaunchJudgment {
-            abnormal: judgment.abnormal,
-            crash_loop: judgment.crash_loop,
-        }
-    }
-}
+impl_from_err!(&PreviousExitJudgment => LaunchJudgment : |judgment| LaunchJudgment { abnormal: judgment.abnormal, crash_loop: judgment.crash_loop, });
 
 /// `recoveryIdentityKey`: one key per document a copy belongs to (the store's
 /// own identity)
@@ -614,12 +592,9 @@ pub fn normalize_launch_list_result(
 
 // ---- the launch list over IPC ----
 
-/// `State` of `createLaunchListGate`
-#[derive(Debug, Clone, PartialEq)]
-enum GateState {
-    Unknown,
-    Asking(Vec<RecoveryListItem>),
-    Done,
+plain_enum! {
+    /// `State` of `createLaunchListGate`
+    #[derive(Debug, Clone, PartialEq)] enum GateState { Unknown, Asking(Vec<RecoveryListItem>), Done, }
 }
 
 /// what `get()` does
@@ -806,15 +781,12 @@ pub trait OsSessionEndDeps {
     fn clear_timeout(&mut self);
 }
 
-/// `createOsSessionEnd`: the OS is shutting down, restarting or logging out:
-/// no save prompt. The latch goes up first, then the session record stops
-/// without its clean mark, then every editor writes its copies at once as far
-/// as time allows, and the app ends. Runs once.
-#[derive(Debug, Default)]
-pub struct OsSessionEnd {
-    running: bool,
-    pending: usize,
-    finished: bool,
+dto! {
+    /// `createOsSessionEnd`: the OS is shutting down, restarting or logging out:
+    /// no save prompt. The latch goes up first, then the session record stops
+    /// without its clean mark, then every editor writes its copies at once as far
+    /// as time allows, and the app ends. Runs once.
+    #[derive(Debug, Default)] pub struct OsSessionEnd { running: bool, pending: usize, finished: bool }
 }
 
 impl OsSessionEnd {
@@ -889,12 +861,9 @@ impl OsSessionEnd {
 
 // ---- the live strip as the session record keeps it ----
 
-/// what `liveSessionSource` builds: the snapshot source for `noteSessionChanged`
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveSessionSource {
-    pub strip: Option<JsonValue>,
-    pub detached: Vec<JsonValue>,
-    untitled: HashMap<String, SessionUntitledCopy>,
+dto! {
+    /// what `liveSessionSource` builds: the snapshot source for `noteSessionChanged`
+    #[derive(Debug, Clone, PartialEq)] pub struct LiveSessionSource { pub strip: Option<JsonValue>, pub detached: Vec<JsonValue>, untitled: HashMap<String, SessionUntitledCopy> }
 }
 
 impl LiveSessionSource {
@@ -959,12 +928,9 @@ pub fn live_session_source(
 /// the failure an MCP / AI caller gets for a document that waits on the user's answer
 pub const LAUNCH_NEEDS_USER_MESSAGE: &str = "the user must open this document in the app first";
 
-/// `ensureLoaded(tabId)`'s answer
-#[derive(Debug, Clone, PartialEq)]
-pub enum EnsureLoaded<C> {
-    Ready(C),
-    NeedsUser,
-    Missing,
+plain_enum! {
+    /// `ensureLoaded(tabId)`'s answer
+    #[derive(Debug, Clone, PartialEq)] pub enum EnsureLoaded<C> { Ready(C), NeedsUser, Missing, }
 }
 
 /// `LiveTabContentsDeps<C>` without `ensureLoaded`: that one waits for the
@@ -986,14 +952,13 @@ pub enum LiveTabStep<C> {
     Done(Result<Option<C>, Failure>),
 }
 
-/// `liveTabContents`: the live webContents of an open document for a caller
-/// that cannot wait on a person. An unloaded tab is loaded first and its
-/// editor page waited for; a document that must first ask the user fails with
-/// a message the agent can relay (spec 5.3). `Ok(None)` when no such document
-/// is open.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveTabLookup {
-    tab_id: String,
+dto! {
+    /// `liveTabContents`: the live webContents of an open document for a caller
+    /// that cannot wait on a person. An unloaded tab is loaded first and its
+    /// editor page waited for; a document that must first ask the user fails with
+    /// a message the agent can relay (spec 5.3). `Ok(None)` when no such document
+    /// is open.
+    #[derive(Debug, Clone, PartialEq)] pub struct LiveTabLookup { tab_id: String }
 }
 
 impl LiveTabLookup {

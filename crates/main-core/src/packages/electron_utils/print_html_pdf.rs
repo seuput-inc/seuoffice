@@ -248,11 +248,7 @@ fn pdf_options() -> Value {
     for side in ["top", "bottom", "left", "right"] {
         margins.insert(side.into(), Value::from(0.6));
     }
-    let mut options = Map::new();
-    options.insert("pageSize".into(), Value::from("A4"));
-    options.insert("printBackground".into(), Value::Bool(true));
-    options.insert("margins".into(), Value::Object(margins));
-    Value::Object(options)
+    sobj! { "pageSize" => "A4", "printBackground" => true, "margins" => Value::Object(margins) }
 }
 
 /// `printHtmlToPdf(html, createWindow)` up to its first await: load the HTML in

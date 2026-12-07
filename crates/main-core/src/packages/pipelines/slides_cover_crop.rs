@@ -4,13 +4,9 @@
 
 use jscompat::math_max;
 
-/// `{ l, t, r, b }`: the fractions of the image cut off at each side.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CoverCrop {
-    pub l: f64,
-    pub t: f64,
-    pub r: f64,
-    pub b: f64,
+dto! {
+    /// `{ l, t, r, b }`: the fractions of the image cut off at each side.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct CoverCrop { pub l: f64, pub t: f64, pub r: f64, pub b: f64 }
 }
 
 /// `!(x > 0)`: zero, negative or NaN.
