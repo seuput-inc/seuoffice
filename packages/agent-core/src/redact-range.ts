@@ -24,6 +24,9 @@
  */
 
 import { OLD_REDACT_NS } from './old-names'
+import { placeholderSource } from './redact-core'
+
+export const DEFAULT_REDACT_MARK = 'redaction'
 
 export interface WithheldMark {
   /** TipTap serialises a mark's type as its schema object rather than the name */
@@ -232,3 +235,128 @@ export const REDACT_NAMESPACES: readonly string[] = [OWN_REDACT_NS, OLD_REDACT_N
  * Until then the old URI is written.
  */
 export const REDACT_NS_WRITTEN = OLD_REDACT_NS
+
+// ---- ProseMirror JSON tree walkers (total; never throw) ----
+
+export interface WithheldTreeOptions {
+  /** Mark name identifying withheld spans (defaults to `'redaction'`). */
+  readonly markName?: string
+  /** Formatter turning a withheld label into model-visible text (defaults to `placeholderSource`). */
+  readonly marker?: (label: string) => string
+  /** Block separator between top-level/nested block siblings (defaults to `'\n'`). */
+  readonly blockSeparator?: string
+  /** Optional whole-node withheld label extractor (e.g. docs' protected block node). */
+  readonly extraLabel?: (node: WithheldNode) => string | undefined
+  /** Optional character budget cap for UI-thread previews/excerpts. */
+  readonly maxChars?: number
+}
+
+/** True when `node` carries the withheld mark. */
+export function isWithheldNode(
+  node: WithheldNode,
+  markName: string = DEFAULT_REDACT_MARK,
+): boolean {
+  return (node.marks ?? []).some((m) => markNameOf(m, markName))
+}
+
+/** Label on `node`'s withheld mark, or `null` when not marked. */
+export function withheldLabelOf(
+  node: WithheldNode,
+  markName: string = DEFAULT_REDACT_MARK,
+): string | null {
+  const mark = (node.marks ?? []).find((m) => markNameOf(m, markName))
+  if (!mark) return null
+  const label = mark.attrs?.label
+  return typeof label === 'string' && label.length > 0 ? label : 'private'
+}
+
+/**
+ * Extract model-facing plain text from a ProseMirror JSON tree, replacing every
+ * withheld mark/node with its marker and separating blocks with `blockSeparator`.
+ * Total: never throws on malformed or partial trees.
+ */
+export function modelTextOfNode(node: WithheldNode, options: WithheldTreeOptions = {}): string {
+  const markName = options.markName ?? DEFAULT_REDACT_MARK
+  const marker = options.marker ?? placeholderSource
+  const blockSep = options.blockSeparator ?? DEFAULT_BLOCK_SEPARATOR
+  const maxChars = options.maxChars
+  const parts: string[] = []
+  let written = 0
+
+  const push = (chunk: string): boolean => {
+    if (!chunk) return true
+    if (maxChars !== undefined) {
+      const remaining = maxChars - written
+      if (remaining <= 0) return false
+      const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk
+      parts.push(slice)
+      written += slice.length
+      return written < maxChars
+    }
+    parts.push(chunk)
+    written += chunk.length
+    return true
+  }
+
+  const walk = (current: WithheldNode): boolean => {
+    const extra = options.extraLabel?.(current)
+    if (extra !== undefined) return push(marker(extra))
+    if (isWithheldNode(current, markName)) return push(marker(labelOf(current, markName)))
+    if (typeof current.text === 'string') return push(current.text)
+    if (!Array.isArray(current.content)) return true
+    let hasPrev = false
+    for (const child of current.content) {
+      const isBlockChild = Array.isArray(child.content) && typeof child.text !== 'string'
+      if (hasPrev && isBlockChild && !push(blockSep)) return false
+      if (!walk(child)) return false
+      hasPrev = true
+    }
+    return true
+  }
+
+  walk(node)
+  return parts.join('')
+}
+
+/** Collect all distinct withheld labels in document order across a ProseMirror JSON tree. */
+export function collectRedactedLabels(
+  node: WithheldNode,
+  options: WithheldTreeOptions = {},
+): string[] {
+  const markName = options.markName ?? DEFAULT_REDACT_MARK
+  const seen = new Set<string>()
+  const walk = (current: WithheldNode): void => {
+    const extra = options.extraLabel?.(current)
+    if (extra !== undefined) {
+      seen.add(extra)
+      return
+    }
+    const label = withheldLabelOf(current, markName)
+    if (label !== null) {
+      seen.add(label)
+      return
+    }
+    if (Array.isArray(current.content)) {
+      for (const child of current.content) walk(child)
+    }
+  }
+  walk(node)
+  return [...seen]
+}
+
+/** Count withheld nodes/spans in a ProseMirror JSON tree. */
+export function countRedactedNodes(node: WithheldNode, options: WithheldTreeOptions = {}): number {
+  const markName = options.markName ?? DEFAULT_REDACT_MARK
+  let count = 0
+  const walk = (current: WithheldNode): void => {
+    if (options.extraLabel?.(current) !== undefined || isWithheldNode(current, markName)) {
+      count += 1
+      return
+    }
+    if (Array.isArray(current.content)) {
+      for (const child of current.content) walk(child)
+    }
+  }
+  walk(node)
+  return count
+}
