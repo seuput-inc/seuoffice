@@ -14,7 +14,6 @@ members = [
   "office-wasm",
   "saxes",
   "seu-host",
-  "spike-one-run-save",
   "main-core",
   "main-node",
   "shell-contract",
@@ -26,8 +25,8 @@ members = [
   "ipc-probe",
 ]
 # vendor and .rhwp-source are third-party trees outside workspace checks;
-# spike-main-bridge and the CEF shell have their own workspaces and locks.
-exclude = ["vendor", ".rhwp-source", "spike-main-bridge", "shell"]
+# the CEF shell has its own workspace and lock.
+exclude = ["vendor", ".rhwp-source", "shell"]
 resolver = "3"
 
 [workspace.package]
