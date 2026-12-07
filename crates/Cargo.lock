@@ -3049,17 +3049,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spike-one-run-save"
-version = "0.1.0"
-dependencies = [
- "docx-engine",
- "flate2",
- "jscompat",
- "ooxml-pkg",
- "ooxml-xml",
-]
-
-[[package]]
 name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
