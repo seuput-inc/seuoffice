@@ -1,9 +1,33 @@
 //! Coordinate transformations used by row and column structural edits.
+use super::cells::{
+    SharedFragment, address, coordinate, decode_xml, serialize_styled_cell,
+    shared_formula_fragments, xml_text,
+};
+use super::package::PackageEditor;
+use super::sheets::{REFERENCE, descendants, qualifier_matches, set_attribute};
+use super::state::PlannerState;
+use super::style_entries::{Element, children};
+use super::styles::{StylesheetEditor, attr, esc};
+use super::xml::{JsonExt, apply_patches, decode_basic, insert_at, regex_flags, span_in, splice};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Span {
     pub start: i64,
     pub end: i64,
+}
+impl Span {
+    fn new(start: i64, end: i64) -> Self {
+        Self { start, end }
+    }
+    fn len(self) -> i64 {
+        self.end - self.start + 1
+    }
+    fn contains(self, pos: i64) -> bool {
+        pos >= self.start && pos <= self.end
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,52 +44,45 @@ pub(super) fn move_position(position: i64, shift: Shift) -> Option<i64> {
         } else {
             position
         }),
-        Shift::Delete { deleted } => {
-            if position >= deleted.start && position <= deleted.end {
-                None
-            } else if position > deleted.end {
-                Some(position - (deleted.end - deleted.start + 1))
-            } else {
-                Some(position)
-            }
-        }
-        Shift::Swap { first, second } => {
-            if position >= first.start && position <= first.end {
-                Some(position + second.end - second.start + 1)
-            } else if position >= second.start && position <= second.end {
-                Some(position - (first.end - first.start + 1))
-            } else {
-                Some(position)
-            }
-        }
+        Shift::Delete { deleted } if deleted.contains(position) => None,
+        Shift::Delete { deleted } => Some(if position > deleted.end {
+            position - deleted.len()
+        } else {
+            position
+        }),
+        Shift::Swap { first, second } => Some(if first.contains(position) {
+            position + second.len()
+        } else if second.contains(position) {
+            position - first.len()
+        } else {
+            position
+        }),
     }
 }
 
 pub(super) fn move_range(range: Span, shift: Shift) -> Result<Option<Span>, String> {
     match shift {
-        Shift::Insert { boundary, count } => Ok(Some(Span {
-            start: if range.start >= boundary {
+        Shift::Insert { boundary, count } => Ok(Some(Span::new(
+            if range.start >= boundary {
                 range.start + count
             } else {
                 range.start
             },
-            end: if range.end >= boundary {
+            if range.end >= boundary {
                 range.end + count
             } else {
                 range.end
             },
-        })),
+        ))),
         Shift::Delete { deleted } => {
             if range.start >= deleted.start && range.end <= deleted.end {
                 return Ok(None);
             }
-            let count = deleted.end - deleted.start + 1;
+            let count = deleted.len();
             let start = if range.start > deleted.end {
                 range.start - count
-            } else if range.start >= deleted.start {
-                deleted.start
             } else {
-                range.start
+                range.start.min(deleted.start)
             };
             let end = if range.end > deleted.end {
                 range.end - count
@@ -74,7 +91,7 @@ pub(super) fn move_range(range: Span, shift: Shift) -> Result<Option<Span>, Stri
             } else {
                 range.end
             };
-            Ok((end >= start).then_some(Span { start, end }))
+            Ok((end >= start).then_some(Span::new(start, end)))
         }
         Shift::Swap { first, second } => {
             if range.end < first.start
@@ -84,18 +101,12 @@ pub(super) fn move_range(range: Span, shift: Shift) -> Result<Option<Span>, Stri
                 return Ok(Some(range));
             }
             if range.start >= first.start && range.end <= first.end {
-                let delta = second.end - second.start + 1;
-                return Ok(Some(Span {
-                    start: range.start + delta,
-                    end: range.end + delta,
-                }));
+                let d = second.len();
+                return Ok(Some(Span::new(range.start + d, range.end + d)));
             }
             if range.start >= second.start && range.end <= second.end {
-                let delta = first.end - first.start + 1;
-                return Ok(Some(Span {
-                    start: range.start - delta,
-                    end: range.end - delta,
-                }));
+                let d = first.len();
+                return Ok(Some(Span::new(range.start - d, range.end - d)));
             }
             Err("A range partially overlaps the moved rows — the move cannot be saved.".into())
         }
@@ -108,23 +119,15 @@ pub(super) enum Axis {
     Column,
 }
 
-pub(super) fn parse_shift(op: &serde_json::Value) -> Result<Option<(Axis, Shift)>, String> {
-    let Some(kind) = op.get("kind").and_then(serde_json::Value::as_str) else {
-        return Err("Structural operation has no kind.".into());
-    };
+pub(super) fn parse_shift(op: &Value) -> Result<Option<(Axis, Shift)>, String> {
+    let kind = op.req_str("kind", "Structural operation has no kind.")?;
     let axis = match kind {
         "insert-rows" | "remove-rows" | "move-rows" => Axis::Row,
         "insert-cols" | "remove-cols" => Axis::Column,
         _ => return Ok(None),
     };
-    let index = op
-        .get("index")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or("Invalid structural index.")?;
-    let count = op
-        .get("count")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or("Invalid structural count.")?;
+    let index = op.req_i64("index", "Invalid structural index.")?;
+    let count = op.req_i64("count", "Invalid structural count.")?;
     let end = index
         .checked_add(count)
         .ok_or("Structural coordinate is too large.")?;
@@ -134,46 +137,44 @@ pub(super) fn parse_shift(op: &serde_json::Value) -> Result<Option<(Axis, Shift)
             count,
         },
         "remove-rows" | "remove-cols" => Shift::Delete {
-            deleted: Span {
-                start: index,
-                end: end - 1,
-            },
+            deleted: Span::new(index, end - 1),
         },
         "move-rows" => {
-            let before = op
-                .get("before")
-                .and_then(serde_json::Value::as_i64)
-                .ok_or("Invalid row move target.")?;
+            let before = op.req_i64("before", "Invalid row move target.")?;
             if before >= index && before <= end {
                 return Err("A row move has a target inside the moved block — aborted.".into());
             }
             if before > index {
                 Shift::Swap {
-                    first: Span {
-                        start: index,
-                        end: end - 1,
-                    },
-                    second: Span {
-                        start: end,
-                        end: before - 1,
-                    },
+                    first: Span::new(index, end - 1),
+                    second: Span::new(end, before - 1),
                 }
             } else {
                 Shift::Swap {
-                    first: Span {
-                        start: before,
-                        end: index - 1,
-                    },
-                    second: Span {
-                        start: index,
-                        end: end - 1,
-                    },
+                    first: Span::new(before, index - 1),
+                    second: Span::new(index, end - 1),
                 }
             }
         }
         _ => unreachable!(),
     };
     Ok(Some((axis, shift)))
+}
+
+fn all_nodes(xml: &str) -> Vec<Element<'_>> {
+    let mut out = Vec::new();
+    descendants(xml, &mut out);
+    out
+}
+fn splice_slice(xml: &str, target: &str, replacement: &str) -> String {
+    let (a, b) = span_in(xml, target);
+    splice(xml, a, b, replacement)
+}
+fn root_element<'a>(xml: &'a str, err: &str) -> Result<Element<'a>, String> {
+    children(xml)
+        .into_iter()
+        .next()
+        .ok_or_else(|| err.to_owned())
 }
 
 fn column_index(letters: &str) -> Option<i64> {
@@ -191,8 +192,9 @@ fn column_name(mut column: i64) -> String {
     let mut letters = Vec::new();
     column += 1;
     while column > 0 {
-        let digit = u8::try_from((column - 1) % 26).unwrap_or(0);
-        letters.push(char::from(b'A' + digit));
+        letters.push(char::from(
+            b'A' + u8::try_from((column - 1) % 26).unwrap_or(0),
+        ));
         column = (column - 1) / 26;
     }
     letters.into_iter().rev().collect()
@@ -203,22 +205,37 @@ struct CellReference {
     column_dollar: bool,
     row_dollar: bool,
 }
+impl CellReference {
+    fn coord(&self, axis: Axis) -> i64 {
+        if axis == Axis::Row {
+            self.row
+        } else {
+            self.column
+        }
+    }
+    fn set_coord(&mut self, axis: Axis, val: i64) {
+        if axis == Axis::Row {
+            self.row = val;
+        } else {
+            self.column = val;
+        }
+    }
+    fn clear_dollars(&mut self) {
+        self.row_dollar = false;
+        self.column_dollar = false;
+    }
+}
 fn parse_cell(token: &str) -> Option<CellReference> {
     let bytes = token.as_bytes();
-    let mut at = 0;
     let column_dollar = bytes.first() == Some(&b'$');
-    if column_dollar {
-        at += 1;
-    }
-    let start = at;
+    let start = usize::from(column_dollar);
+    let mut at = start;
     while bytes.get(at).is_some_and(u8::is_ascii_uppercase) {
         at += 1;
     }
     let column = column_index(&token[start..at])?;
     let row_dollar = bytes.get(at) == Some(&b'$');
-    if row_dollar {
-        at += 1;
-    }
+    at += usize::from(row_dollar);
     let row = token.get(at..)?.parse::<i64>().ok()? - 1;
     Some(CellReference {
         column,
@@ -236,98 +253,69 @@ fn render_cell(cell: &CellReference) -> String {
         cell.row + 1
     )
 }
-fn shift_reference(token: &str, shift: Shift, axis: Axis) -> Result<Option<String>, String> {
-    let parts: Vec<_> = token.split(':').collect();
-    if parts.len() == 2 {
-        let first = parts[0].strip_prefix('$').unwrap_or(parts[0]);
-        let second = parts[1].strip_prefix('$').unwrap_or(parts[1]);
-        let dollars = (parts[0].starts_with('$'), parts[1].starts_with('$'));
-        if let (Some(a), Some(b)) = (column_index(first), column_index(second)) {
-            if axis == Axis::Row {
-                return Ok(Some(token.to_owned()));
-            }
-            return Ok(move_range(Span { start: a, end: b }, shift)?.map(|range| {
-                format!(
-                    "{}{}:{}{}",
-                    if dollars.0 { "$" } else { "" },
-                    column_name(range.start),
-                    if dollars.1 { "$" } else { "" },
-                    column_name(range.end)
-                )
-            }));
-        }
-        if let (Ok(a), Ok(b)) = (first.parse::<i64>(), second.parse::<i64>()) {
-            if axis == Axis::Column {
-                return Ok(Some(token.to_owned()));
-            }
-            return Ok(move_range(
-                Span {
-                    start: a - 1,
-                    end: b - 1,
-                },
-                shift,
-            )?
-            .map(|range| {
-                format!(
-                    "{}{}:{}{}",
-                    if dollars.0 { "$" } else { "" },
-                    range.start + 1,
-                    if dollars.1 { "$" } else { "" },
-                    range.end + 1
-                )
-            }));
-        }
-    }
-    let Some(mut first) = parse_cell(parts[0]) else {
-        return Ok(Some(token.to_owned()));
+fn shift_cells(
+    first_raw: &str,
+    second_raw: Option<&str>,
+    shift: Shift,
+    axis: Axis,
+    strip_dollars: bool,
+    original: &str,
+) -> Result<Option<String>, String> {
+    let Some(mut first) = parse_cell(first_raw) else {
+        return Ok(Some(original.to_owned()));
     };
-    if parts.len() == 1 {
-        let Some(position) = move_position(
-            if axis == Axis::Row {
-                first.row
-            } else {
-                first.column
-            },
-            shift,
-        ) else {
+    if strip_dollars {
+        first.clear_dollars();
+    }
+    let Some(second_raw) = second_raw else {
+        let Some(pos) = move_position(first.coord(axis), shift) else {
             return Ok(None);
         };
-        if axis == Axis::Row {
-            first.row = position;
-        } else {
-            first.column = position;
-        }
+        first.set_coord(axis, pos);
         return Ok(Some(render_cell(&first)));
+    };
+    let Some(mut second) = parse_cell(second_raw) else {
+        return Ok(Some(original.to_owned()));
+    };
+    if strip_dollars {
+        second.clear_dollars();
     }
-    let Some(mut second) = parse_cell(parts[1]) else {
-        return Ok(Some(token.to_owned()));
-    };
-    let range = if axis == Axis::Row {
-        Span {
-            start: first.row,
-            end: second.row,
-        }
-    } else {
-        Span {
-            start: first.column,
-            end: second.column,
-        }
-    };
-    let Some(moved) = move_range(range, shift)? else {
+    let Some(moved) = move_range(Span::new(first.coord(axis), second.coord(axis)), shift)? else {
         return Ok(None);
     };
-    if axis == Axis::Row {
-        first.row = moved.start;
-        second.row = moved.end;
-    } else {
-        first.column = moved.start;
-        second.column = moved.end;
-    }
+    first.set_coord(axis, moved.start);
+    second.set_coord(axis, moved.end);
     Ok(Some(format!(
         "{}:{}",
         render_cell(&first),
         render_cell(&second)
     )))
+}
+fn shift_reference(token: &str, shift: Shift, axis: Axis) -> Result<Option<String>, String> {
+    let parts: Vec<_> = token.split(':').collect();
+    if parts.len() == 2 {
+        let first = parts[0].strip_prefix('$').unwrap_or(parts[0]);
+        let second = parts[1].strip_prefix('$').unwrap_or(parts[1]);
+        let d0 = if parts[0].starts_with('$') { "$" } else { "" };
+        let d1 = if parts[1].starts_with('$') { "$" } else { "" };
+        if let (Some(a), Some(b)) = (column_index(first), column_index(second)) {
+            return if axis == Axis::Row {
+                Ok(Some(token.to_owned()))
+            } else {
+                Ok(move_range(Span::new(a, b), shift)?
+                    .map(|r| format!("{d0}{}:{d1}{}", column_name(r.start), column_name(r.end))))
+            };
+        }
+        if let (Ok(a), Ok(b)) = (first.parse::<i64>(), second.parse::<i64>()) {
+            return if axis == Axis::Column {
+                Ok(Some(token.to_owned()))
+            } else {
+                Ok(move_range(Span::new(a - 1, b - 1), shift)?
+                    .map(|r| format!("{d0}{}:{d1}{}", r.start + 1, r.end + 1)))
+            };
+        }
+    }
+    shift_cells(parts[0], parts.get(1).copied(), shift, axis, false, token)
 }
 
 pub(super) fn move_ref_range(
@@ -336,60 +324,8 @@ pub(super) fn move_ref_range(
     axis: Axis,
 ) -> Result<Option<String>, String> {
     let mut parts = reference.split(':');
-    let Some(mut first) = parts.next().and_then(parse_cell) else {
-        return Ok(Some(reference.to_owned()));
-    };
-    first.row_dollar = false;
-    first.column_dollar = false;
-    let Some(second) = parts.next() else {
-        let Some(position) = move_position(
-            if axis == Axis::Row {
-                first.row
-            } else {
-                first.column
-            },
-            shift,
-        ) else {
-            return Ok(None);
-        };
-        if axis == Axis::Row {
-            first.row = position;
-        } else {
-            first.column = position;
-        }
-        return Ok(Some(render_cell(&first)));
-    };
-    let Some(mut second) = parse_cell(second) else {
-        return Ok(Some(reference.to_owned()));
-    };
-    second.row_dollar = false;
-    second.column_dollar = false;
-    let range = if axis == Axis::Row {
-        Span {
-            start: first.row,
-            end: second.row,
-        }
-    } else {
-        Span {
-            start: first.column,
-            end: second.column,
-        }
-    };
-    let Some(moved) = move_range(range, shift)? else {
-        return Ok(None);
-    };
-    if axis == Axis::Row {
-        first.row = moved.start;
-        second.row = moved.end;
-    } else {
-        first.column = moved.start;
-        second.column = moved.end;
-    }
-    Ok(Some(format!(
-        "{}:{}",
-        render_cell(&first),
-        render_cell(&second)
-    )))
+    let first = parts.next().unwrap_or("");
+    shift_cells(first, parts.next(), shift, axis, true, reference)
 }
 
 pub(super) fn shift_formula_text(
@@ -399,8 +335,7 @@ pub(super) fn shift_formula_text(
     axis: Axis,
     qualified_only: bool,
 ) -> Result<String, String> {
-    let regex =
-        jscompat::TryJsRegex::new(super::sheets::REFERENCE, "gu").map_err(|e| e.to_string())?;
+    let regex = regex_flags(REFERENCE, "gu")?;
     let mut output = String::new();
     for (index, segment) in formula.split('"').enumerate() {
         if index != 0 {
@@ -415,7 +350,7 @@ pub(super) fn shift_formula_text(
             .try_replace_all(segment, |matched| {
                 let qualifier = matched.get(2);
                 if qualifier.is_none() && qualified_only
-                    || qualifier.is_some_and(|q| !super::sheets::qualifier_matches(q, sheet_name))
+                    || qualifier.is_some_and(|q| !qualifier_matches(q, sheet_name))
                 {
                     return matched.as_str().to_owned();
                 }
@@ -469,9 +404,9 @@ fn axis_ordinal(part: &str, axis: Axis) -> Option<(i64, bool)> {
         None => (false, part),
     };
     if axis == Axis::Column {
-        column_index(body).map(|column| (column, !absolute))
+        column_index(body).map(|c| (c, !absolute))
     } else {
-        body.parse::<i64>().ok().map(|row| (row - 1, !absolute))
+        body.parse::<i64>().ok().map(|r| (r - 1, !absolute))
     }
 }
 fn axis_references(
@@ -480,8 +415,7 @@ fn axis_references(
     axis: Axis,
     qualified_only: bool,
 ) -> Result<Vec<AxisReference>, String> {
-    let regex =
-        jscompat::TryJsRegex::new(super::sheets::REFERENCE, "gu").map_err(|e| e.to_string())?;
+    let regex = regex_flags(REFERENCE, "gu")?;
     let mut refs = Vec::new();
     for (index, segment) in formula.split('"').enumerate() {
         if index % 2 == 1 {
@@ -490,17 +424,15 @@ fn axis_references(
         for found in regex.try_find_iter(segment) {
             let found = found.map_err(|e| e.to_string())?;
             let parts: Vec<_> = found.get(3).unwrap_or("").split(':').collect();
-            let Some((start, start_relative)) = parts.first().and_then(|p| axis_ordinal(p, axis))
-            else {
-                continue;
-            };
-            let Some((end, end_relative)) = parts.last().and_then(|p| axis_ordinal(p, axis)) else {
+            let (Some((start, start_relative)), Some((end, end_relative))) = (
+                parts.first().and_then(|p| axis_ordinal(p, axis)),
+                parts.last().and_then(|p| axis_ordinal(p, axis)),
+            ) else {
                 continue;
             };
             let shifts = found
                 .get(2)
-                .map(|q| super::sheets::qualifier_matches(q, sheet))
-                .unwrap_or(!qualified_only);
+                .map_or(!qualified_only, |q| qualifier_matches(q, sheet));
             refs.push(AxisReference {
                 shifts,
                 range: parts.len() > 1,
@@ -513,8 +445,8 @@ fn axis_references(
     }
     Ok(refs)
 }
-fn fragment_axis(fragment: &super::cells::SharedFragment<'_>, axis: Axis) -> Result<i64, String> {
-    let coordinate = if axis == Axis::Row {
+fn fragment_axis(fragment: &SharedFragment<'_>, axis: Axis) -> Result<i64, String> {
+    let coord = if axis == Axis::Row {
         fragment
             .row
             .checked_sub(1)
@@ -522,7 +454,7 @@ fn fragment_axis(fragment: &super::cells::SharedFragment<'_>, axis: Axis) -> Res
     } else {
         fragment.column
     };
-    i64::try_from(coordinate).map_err(|_| "Shared formula coordinate is too large.".into())
+    i64::try_from(coord).map_err(|_| "Shared formula coordinate is too large.".into())
 }
 
 pub(super) fn materialize_broken_shared_formulas(
@@ -535,115 +467,72 @@ pub(super) fn materialize_broken_shared_formulas(
     if matches!(shift, Shift::Swap { .. }) {
         return Ok(xml.to_owned());
     }
-    let fragments = super::cells::shared_formula_fragments(xml);
-    let mut masters = std::collections::HashMap::new();
-    for fragment in &fragments {
-        if fragment.anchor && !fragment.body.is_empty() {
-            masters.insert(fragment.si, fragment);
+    let fragments = shared_formula_fragments(xml);
+    let masters: HashMap<_, _> = fragments
+        .iter()
+        .filter(|f| f.anchor && !f.body.is_empty())
+        .map(|f| (f.si, f))
+        .collect();
+    let mut broken = HashSet::new();
+    let max = if axis == Axis::Row { 1_048_575 } else { 16_383 };
+    let maybe_move = |pos, do_move| {
+        if do_move {
+            move_position(pos, shift)
+        } else {
+            Some(pos)
         }
-    }
-    let mut broken = std::collections::HashSet::new();
+    };
+    let maybe_move_span = |span, do_move| {
+        if do_move {
+            move_range(span, shift)
+        } else {
+            Ok(Some(span))
+        }
+    };
     for (si, master) in &masters {
         let position = fragment_axis(master, axis)?;
-        let anchor_to = if cells_move {
-            move_position(position, shift)
-        } else {
-            Some(position)
-        };
-        let Some(anchor_to) = anchor_to else {
+        let Some(anchor_to) = maybe_move(position, cells_move) else {
             broken.insert(*si);
             continue;
         };
-        let references = axis_references(
-            &super::cells::decode_xml(master.body),
-            sheet,
-            axis,
-            !cells_move,
-        )?;
-        let max = if axis == Axis::Row { 1_048_575 } else { 16_383 };
+        let references = axis_references(&decode_xml(master.body), sheet, axis, !cells_move)?;
         for follower in fragments
             .iter()
-            .filter(|fragment| fragment.si == *si && !fragment.anchor && fragment.body.is_empty())
+            .filter(|f| f.si == *si && !f.anchor && f.body.is_empty())
         {
-            let follower_position = fragment_axis(follower, axis)?;
-            let target = if cells_move {
-                move_position(follower_position, shift)
-            } else {
-                Some(follower_position)
+            let fpos = fragment_axis(follower, axis)?;
+            let Some(target) = maybe_move(fpos, cells_move) else {
+                continue;
             };
-            let Some(target) = target else { continue };
-            let offset = follower_position - position;
-            let moved_offset = target - anchor_to;
+            let (offset, moved_offset) = (fpos - position, target - anchor_to);
             let mut safe = true;
-            for reference in &references {
-                let start = reference.start + if reference.start_relative { offset } else { 0 };
-                let end = reference.end + if reference.end_relative { offset } else { 0 };
+            for r in &references {
+                let start = r.start + if r.start_relative { offset } else { 0 };
+                let end = r.end + if r.end_relative { offset } else { 0 };
                 if !(0..=max).contains(&start) || !(0..=max).contains(&end) {
                     safe = false;
                     break;
                 }
-                if !reference.range {
-                    let before = if reference.shifts {
-                        move_position(reference.start, shift)
-                    } else {
-                        Some(reference.start)
-                    };
-                    let after = if reference.shifts {
-                        move_position(start, shift)
-                    } else {
-                        Some(start)
-                    };
-                    if before.is_none()
-                        || after
-                            != before.map(|p| {
-                                p + if reference.start_relative {
-                                    moved_offset
-                                } else {
-                                    0
-                                }
-                            })
-                    {
-                        safe = false;
-                        break;
-                    }
+                let ok = if !r.range {
+                    let before = maybe_move(r.start, r.shifts);
+                    let after = maybe_move(start, r.shifts);
+                    before.is_some()
+                        && after
+                            == before.map(|p| p + if r.start_relative { moved_offset } else { 0 })
                 } else {
-                    let before = if reference.shifts {
-                        move_range(
-                            Span {
-                                start: reference.start,
-                                end: reference.end,
-                            },
-                            shift,
-                        )?
-                    } else {
-                        Some(Span {
-                            start: reference.start,
-                            end: reference.end,
-                        })
-                    };
-                    let after = if reference.shifts {
-                        move_range(Span { start, end }, shift)?
-                    } else {
-                        Some(Span { start, end })
-                    };
-                    let expected = before.map(|p| Span {
-                        start: p.start
-                            + if reference.start_relative {
-                                moved_offset
-                            } else {
-                                0
-                            },
-                        end: p.end
-                            + if reference.end_relative {
-                                moved_offset
-                            } else {
-                                0
-                            },
+                    let before = maybe_move_span(Span::new(r.start, r.end), r.shifts)?;
+                    let after = maybe_move_span(Span::new(start, end), r.shifts)?;
+                    let expected = before.map(|p| {
+                        Span::new(
+                            p.start + if r.start_relative { moved_offset } else { 0 },
+                            p.end + if r.end_relative { moved_offset } else { 0 },
+                        )
                     });
-                    if before.is_none() || after != expected {
-                        safe = false;
-                        break;
-                    }
+                    before.is_some() && after == expected
+                };
+                if !ok {
+                    safe = false;
+                    break;
                 }
             }
             if !safe {
@@ -673,33 +562,29 @@ pub(super) fn materialize_broken_shared_formulas(
         let body = if fragment.anchor {
             fragment.body.to_owned()
         } else {
-            let row_delta = i64::try_from(fragment.row)
-                .map_err(|_| "Shared formula row is too large.")?
-                - i64::try_from(master.row).map_err(|_| "Shared formula row is too large.")?;
-            let col_delta = i64::try_from(fragment.column)
-                .map_err(|_| "Shared formula column is too large.")?
-                - i64::try_from(master.column)
-                    .map_err(|_| "Shared formula column is too large.")?;
-            let column = i64::try_from(fragment.column)
-                .map_err(|_| "Shared formula column is too large.")?;
+            let as_i64 = |v, err: &str| i64::try_from(v).map_err(|_| err.to_owned());
+            let row_delta = as_i64(fragment.row, "Shared formula row is too large.")?
+                - as_i64(master.row, "Shared formula row is too large.")?;
+            let col = as_i64(fragment.column, "Shared formula column is too large.")?;
+            let col_delta = col - as_i64(master.column, "Shared formula column is too large.")?;
             let translated = sheet_native::translate_shared_formula(
-                &super::cells::decode_xml(master.body),
+                &decode_xml(master.body),
                 row_delta,
                 col_delta,
             )
             .ok_or_else(|| {
                 format!(
                     "The shared formula in {}{} would reference cells outside the sheet — aborted.",
-                    column_name(column),
+                    column_name(col),
                     fragment.row
                 )
             })?;
-            super::cells::xml_text(&translated)
+            xml_text(&translated)
         };
         let mut open =
             fragment.xml[..fragment.xml.find('>').unwrap_or(fragment.xml.len()) + 1].to_owned();
         for key in ["t", "ref", "si"] {
-            open = super::sheets::set_attribute(&open, key, None);
+            open = set_attribute(&open, key, None);
         }
         if open.ends_with("/>") {
             open.truncate(open.len() - 2);
@@ -727,10 +612,8 @@ pub(super) fn shift_qualified_formulas(
     axis: Axis,
     part: FormulaPart,
 ) -> Result<String, String> {
-    let mut elements = Vec::new();
-    super::sheets::descendants(xml, &mut elements);
     let mut changes = Vec::new();
-    for element in elements {
+    for element in all_nodes(xml) {
         let is_formula = match part {
             FormulaPart::Worksheet => {
                 matches!(element.name, "f" | "formula" | "formula1" | "formula2")
@@ -739,46 +622,21 @@ pub(super) fn shift_qualified_formulas(
             FormulaPart::Chart => element.name == "c:f",
         };
         if is_formula && !element.inner.is_empty() {
-            let decoded = element
-                .inner
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&gt;", ">")
-                .replace("&lt;", "<")
-                .replace("&amp;", "&");
-            let shifted = shift_formula_text(&decoded, sheet, shift, axis, true)?;
-            let start = element.inner.as_ptr() as usize - xml.as_ptr() as usize;
-            changes.push((
-                start,
-                start + element.inner.len(),
-                super::cells::xml_text(&shifted),
-            ));
+            let shifted =
+                shift_formula_text(&decode_basic(element.inner), sheet, shift, axis, true)?;
+            let (a, b) = span_in(xml, element.inner);
+            changes.push((a, b, xml_text(&shifted)));
         }
         if matches!(part, FormulaPart::Worksheet)
             && element.name == "hyperlink"
-            && let Some(location) = super::styles::attr(element.xml, "location")
+            && let Some(location) = attr(element.xml, "location")
         {
-            let decoded = location
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&gt;", ">")
-                .replace("&lt;", "<")
-                .replace("&amp;", "&");
-            let shifted = shift_formula_text(&decoded, sheet, shift, axis, true)?;
-            let start = element.xml.as_ptr() as usize - xml.as_ptr() as usize;
-            changes.push((
-                start,
-                start + element.xml.len(),
-                super::sheets::set_attribute(element.xml, "location", Some(&shifted)),
-            ));
+            let shifted = shift_formula_text(&decode_basic(location), sheet, shift, axis, true)?;
+            let (a, b) = span_in(xml, element.xml);
+            changes.push((a, b, set_attribute(element.xml, "location", Some(&shifted))));
         }
     }
-    let mut result = xml.to_owned();
-    changes.sort_unstable_by_key(|(start, _, _)| *start);
-    for (start, end, replacement) in changes.into_iter().rev() {
-        result.replace_range(start..end, &replacement);
-    }
-    Ok(result)
+    Ok(apply_patches(xml, changes))
 }
 
 pub(super) fn shift_sheet_formulas(
@@ -787,58 +645,45 @@ pub(super) fn shift_sheet_formulas(
     shift: Shift,
     axis: Axis,
 ) -> Result<String, String> {
-    let mut elements = Vec::new();
-    super::sheets::descendants(xml, &mut elements);
     let mut changes = Vec::new();
-    for element in elements {
+    for element in all_nodes(xml) {
         if !matches!(element.name, "f" | "formula" | "formula1" | "formula2")
             || element.xml.ends_with("/>")
         {
             continue;
         }
-        let decoded = element
-            .inner
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&gt;", ">")
-            .replace("&lt;", "<")
-            .replace("&amp;", "&");
-        let shifted = shift_formula_text(&decoded, sheet, shift, axis, false)?;
+        let shifted = shift_formula_text(&decode_basic(element.inner), sheet, shift, axis, false)?;
         let open_end = element.xml.find('>').ok_or("Malformed formula element.")? + 1;
         let mut open = element.xml[..open_end].to_owned();
         if element.name == "f"
-            && let Some(reference) = super::styles::attr(element.xml, "ref")
+            && let Some(reference) = attr(element.xml, "ref")
         {
             if let Shift::Swap { first, second } = shift
                 && axis == Axis::Row
-            {
-                let mut refs = reference.split(':');
-                if let (Some(start), Some(end)) = (
-                    refs.next().and_then(parse_cell),
+                && let (Some(start), Some(end)) = (
+                    reference.split(':').next().and_then(parse_cell),
                     reference.rsplit(':').next().and_then(parse_cell),
-                ) {
-                    let outside = end.row < first.start || start.row > second.end;
-                    let in_first = start.row >= first.start && end.row <= first.end;
-                    let in_second = start.row >= second.start && end.row <= second.end;
-                    if !outside && !in_first && !in_second {
-                        return Err("A shared formula anchor overlaps the moved rows — the move cannot be saved.".into());
-                    }
+                )
+            {
+                let outside = end.row < first.start || start.row > second.end;
+                let in_first = start.row >= first.start && end.row <= first.end;
+                let in_second = start.row >= second.start && end.row <= second.end;
+                if !outside && !in_first && !in_second {
+                    return Err("A shared formula anchor overlaps the moved rows — the move cannot be saved.".into());
                 }
             }
             let moved = move_ref_range(reference, shift, axis)?
                 .ok_or("Deletion would remove a shared formula anchor — aborted.")?;
-            open = super::sheets::set_attribute(&open, "ref", Some(&moved));
+            open = set_attribute(&open, "ref", Some(&moved));
         }
-        let closing = format!("</{}>", element.name);
-        let rewritten = format!("{}{}{}", open, super::cells::xml_text(&shifted), closing);
-        let start = element.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        changes.push((start, start + element.xml.len(), rewritten));
+        let (a, b) = span_in(xml, element.xml);
+        changes.push((
+            a,
+            b,
+            format!("{open}{}</{}>", xml_text(&shifted), element.name),
+        ));
     }
-    let mut result = xml.to_owned();
-    for (start, end, replacement) in changes.into_iter().rev() {
-        result.replace_range(start..end, &replacement);
-    }
-    Ok(result)
+    Ok(apply_patches(xml, changes))
 }
 
 fn shift_row_xml(
@@ -847,10 +692,7 @@ fn shift_row_xml(
     axis: Axis,
     shift: Shift,
 ) -> Result<Option<(i64, String)>, String> {
-    let root = super::style_entries::children(row)
-        .into_iter()
-        .next()
-        .ok_or("Malformed worksheet row.")?;
+    let root = root_element(row, "Malformed worksheet row.")?;
     let row_position = if axis == Axis::Row {
         let Some(moved) = move_position(position, shift) else {
             return Ok(None);
@@ -860,14 +702,8 @@ fn shift_row_xml(
         position
     };
     let mut changes = Vec::new();
-    for cell in super::style_entries::children(root.inner)
-        .into_iter()
-        .filter(|e| e.name == "c")
-    {
-        let Some(reference) = super::styles::attr(cell.xml, "r") else {
-            continue;
-        };
-        let Some(mut parsed) = parse_cell(reference) else {
+    for cell in children(root.inner).into_iter().filter(|e| e.name == "c") {
+        let Some(mut parsed) = attr(cell.xml, "r").and_then(parse_cell) else {
             continue;
         };
         let next = if axis == Axis::Row {
@@ -875,29 +711,22 @@ fn shift_row_xml(
         } else {
             move_position(parsed.column, shift)
         };
-        let at = cell.xml.as_ptr() as usize - row.as_ptr() as usize;
-        if let Some(next) = next {
-            if axis == Axis::Row {
-                parsed.row = next;
-            } else {
-                parsed.column = next;
+        let (a, b) = span_in(row, cell.xml);
+        let value = match next {
+            Some(next) => {
+                parsed.set_coord(axis, next);
+                set_attribute(cell.xml, "r", Some(&render_cell(&parsed)))
             }
-            let value = super::sheets::set_attribute(cell.xml, "r", Some(&render_cell(&parsed)));
-            changes.push((at, at + cell.xml.len(), value));
-        } else {
-            changes.push((at, at + cell.xml.len(), String::new()));
-        }
+            None => String::new(),
+        };
+        changes.push((a, b, value));
     }
-    let mut updated = row.to_owned();
-    for (start, end, value) in changes.into_iter().rev() {
-        updated.replace_range(start..end, &value);
-    }
+    let mut updated = apply_patches(row, changes);
     if axis == Axis::Row && row_position != position {
-        updated =
-            super::sheets::set_attribute(&updated, "r", Some(&(row_position + 1).to_string()));
+        updated = set_attribute(&updated, "r", Some(&(row_position + 1).to_string()));
     }
     if axis == Axis::Column {
-        updated = super::sheets::set_attribute(&updated, "spans", None);
+        updated = set_attribute(&updated, "spans", None);
     }
     Ok(Some((row_position, updated)))
 }
@@ -907,79 +736,58 @@ fn local(name: &str) -> &str {
 }
 fn anchor_mark(position: i64, shift: Shift) -> (i64, bool) {
     match shift {
-        Shift::Delete { deleted } if position >= deleted.start && position <= deleted.end => {
-            (deleted.start, true)
-        }
+        Shift::Delete { deleted } if deleted.contains(position) => (deleted.start, true),
         _ => (move_position(position, shift).unwrap_or(position), false),
     }
 }
-fn anchor_child<'a>(
-    anchor: super::style_entries::Element<'a>,
-    name: &str,
-) -> Option<super::style_entries::Element<'a>> {
-    let mut nodes = Vec::new();
-    super::sheets::descendants(anchor.inner, &mut nodes);
-    nodes.into_iter().find(|node| local(node.name) == name)
+fn anchor_child<'a>(anchor: Element<'a>, name: &str) -> Option<Element<'a>> {
+    all_nodes(anchor.inner)
+        .into_iter()
+        .find(|n| local(n.name) == name)
 }
-fn anchor_value<'a>(
-    mark: super::style_entries::Element<'a>,
-    tag: &str,
-) -> Option<(super::style_entries::Element<'a>, i64)> {
+fn anchor_value<'a>(mark: Element<'a>, tag: &str) -> Option<(Element<'a>, i64)> {
     let child = anchor_child(mark, tag)?;
     Some((child, child.inner.parse().ok()?))
 }
 
-pub(super) fn shift_drawing_anchors(
-    xml: &str,
-    ops: &[serde_json::Value],
-) -> Result<String, String> {
+pub(super) fn shift_drawing_anchors(xml: &str, ops: &[Value]) -> Result<String, String> {
     let mut result = xml.to_owned();
     for op in ops {
         let Some((axis, shift)) = parse_shift(op)? else {
             continue;
         };
-        let tag = if axis == Axis::Row { "row" } else { "col" };
-        let offset_tag = if axis == Axis::Row {
-            "rowOff"
+        let (tag, offset_tag) = if axis == Axis::Row {
+            ("row", "rowOff")
         } else {
-            "colOff"
+            ("col", "colOff")
         };
-        let mut nodes = Vec::new();
-        super::sheets::descendants(&result, &mut nodes);
+        let nodes = all_nodes(&result);
         let mut changes = Vec::new();
         if matches!(shift, Shift::Swap { .. }) {
-            for anchor in nodes.iter().copied().filter(|node| {
-                matches!(
-                    local(node.name),
-                    "twoCellAnchor" | "oneCellAnchor" | "anchor"
-                )
-            }) {
-                let Some(from) =
-                    anchor_child(anchor, "from").and_then(|mark| anchor_value(mark, tag))
+            for anchor in nodes
+                .iter()
+                .copied()
+                .filter(|n| matches!(local(n.name), "twoCellAnchor" | "oneCellAnchor" | "anchor"))
+            {
+                let Some(from) = anchor_child(anchor, "from").and_then(|m| anchor_value(m, tag))
                 else {
                     continue;
                 };
-                let to = anchor_child(anchor, "to").and_then(|mark| anchor_value(mark, tag));
                 if local(anchor.name) == "oneCellAnchor" {
                     if let Some(moved) = move_position(from.1, shift)
                         && moved != from.1
                     {
-                        let start = from.0.inner.as_ptr() as usize - result.as_ptr() as usize;
-                        changes.push((start, start + from.0.inner.len(), moved.to_string()));
+                        let (a, b) = span_in(&result, from.0.inner);
+                        changes.push((a, b, moved.to_string()));
                     }
-                } else if let Some(to) = to
-                    && let Some(moved) = move_range(
-                        Span {
-                            start: from.1,
-                            end: to.1,
-                        },
-                        shift,
-                    )?
+                } else if let Some(to) =
+                    anchor_child(anchor, "to").and_then(|m| anchor_value(m, tag))
+                    && let Some(moved) = move_range(Span::new(from.1, to.1), shift)?
                     && (moved.start != from.1 || moved.end != to.1)
                 {
-                    for (element, value) in [(from.0, moved.start), (to.0, moved.end)] {
-                        let start = element.inner.as_ptr() as usize - result.as_ptr() as usize;
-                        changes.push((start, start + element.inner.len(), value.to_string()));
+                    for (el, val) in [(from.0, moved.start), (to.0, moved.end)] {
+                        let (a, b) = span_in(&result, el.inner);
+                        changes.push((a, b, val.to_string()));
                     }
                 }
             }
@@ -987,46 +795,38 @@ pub(super) fn shift_drawing_anchors(
             for mark in nodes
                 .iter()
                 .copied()
-                .filter(|node| matches!(local(node.name), "from" | "to"))
+                .filter(|n| matches!(local(n.name), "from" | "to"))
             {
-                let Some((element, value)) = anchor_value(mark, tag) else {
+                let Some((el, value)) = anchor_value(mark, tag) else {
                     continue;
                 };
                 let (moved, clamped) = anchor_mark(value, shift);
-                let start = element.inner.as_ptr() as usize - result.as_ptr() as usize;
-                changes.push((start, start + element.inner.len(), moved.to_string()));
+                let (a, b) = span_in(&result, el.inner);
+                changes.push((a, b, moved.to_string()));
                 if clamped
                     && let Some(offset) = anchor_child(mark, offset_tag)
                     && offset.inner.parse::<i64>().is_ok()
                 {
-                    let start = offset.inner.as_ptr() as usize - result.as_ptr() as usize;
-                    changes.push((start, start + offset.inner.len(), "0".into()));
+                    let (a, b) = span_in(&result, offset.inner);
+                    changes.push((a, b, "0".into()));
                 }
             }
         }
-        changes.sort_unstable_by_key(|(start, _, _)| *start);
-        for (start, end, value) in changes.into_iter().rev() {
-            result.replace_range(start..end, &value);
-        }
+        result = apply_patches(&result, changes);
     }
     Ok(result)
 }
 
-pub(super) fn shift_ole_anchors(xml: &str, ops: &[serde_json::Value]) -> Result<String, String> {
+pub(super) fn shift_ole_anchors(xml: &str, ops: &[Value]) -> Result<String, String> {
     if !xml.contains("<oleObjects") {
         return Ok(xml.to_owned());
     }
-    replace_xml_elements(xml, "oleObjects", |element| {
-        shift_drawing_anchors(element.xml, ops)
-    })
+    replace_xml_elements(xml, "oleObjects", |el| shift_drawing_anchors(el.xml, ops))
 }
 
 pub(super) fn shift_sheet_positions(xml: &str, shift: Shift, axis: Axis) -> Result<String, String> {
-    let root = super::style_entries::children(xml)
-        .into_iter()
-        .next()
-        .ok_or("Worksheet has no sheetData element.")?;
-    let Some(data) = super::style_entries::children(root.inner)
+    let root = root_element(xml, "Worksheet has no sheetData element.")?;
+    let Some(data) = children(root.inner)
         .into_iter()
         .find(|e| e.name == "sheetData")
     else {
@@ -1036,11 +836,8 @@ pub(super) fn shift_sheet_positions(xml: &str, shift: Shift, axis: Axis) -> Resu
     let mut cursor = 0;
     let mut sorted = Vec::new();
     let swap = matches!(shift, Shift::Swap { .. });
-    for row in super::style_entries::children(data.inner)
-        .into_iter()
-        .filter(|e| e.name == "row")
-    {
-        let start = row.xml.as_ptr() as usize - data.inner.as_ptr() as usize;
+    for row in children(data.inner).into_iter().filter(|e| e.name == "row") {
+        let (start, end) = span_in(data.inner, row.xml);
         let gap = &data.inner[cursor..start];
         if swap && !gap.trim().is_empty() {
             return Err("sheetData holds content other than rows — move aborted.".into());
@@ -1048,12 +845,10 @@ pub(super) fn shift_sheet_positions(xml: &str, shift: Shift, axis: Axis) -> Resu
         if !swap {
             inner.push_str(gap);
         }
-        if let Some(index) =
-            super::styles::attr(row.xml, "r").and_then(|value| value.parse::<i64>().ok())
-        {
-            if let Some((position, text)) = shift_row_xml(row.xml, index - 1, axis, shift)? {
+        if let Some(index) = attr(row.xml, "r").and_then(|v| v.parse::<i64>().ok()) {
+            if let Some((pos, text)) = shift_row_xml(row.xml, index - 1, axis, shift)? {
                 if swap {
-                    sorted.push((position, text));
+                    sorted.push((pos, text));
                 } else {
                     inner.push_str(&text);
                 }
@@ -1063,14 +858,14 @@ pub(super) fn shift_sheet_positions(xml: &str, shift: Shift, axis: Axis) -> Resu
         } else {
             inner.push_str(row.xml);
         }
-        cursor = start + row.xml.len();
+        cursor = end;
     }
     let remainder = &data.inner[cursor..];
     if swap {
         if !remainder.trim().is_empty() {
             return Err("sheetData holds content other than rows — move aborted.".into());
         }
-        sorted.sort_by_key(|(position, _)| *position);
+        sorted.sort_by_key(|(pos, _)| *pos);
         for (_, row) in sorted {
             inner.push_str(&row);
         }
@@ -1080,60 +875,39 @@ pub(super) fn shift_sheet_positions(xml: &str, shift: Shift, axis: Axis) -> Resu
     if data.xml.ends_with("/>") {
         return Ok(xml.to_owned());
     }
-    let start = data.inner.as_ptr() as usize - xml.as_ptr() as usize;
-    Ok(format!(
-        "{}{}{}",
-        &xml[..start],
-        inner,
-        &xml[start + data.inner.len()..]
-    ))
+    Ok(splice_slice(xml, data.inner, &inner))
 }
 
 fn replace_xml_elements<F>(xml: &str, tag: &str, mut edit: F) -> Result<String, String>
 where
-    F: FnMut(super::style_entries::Element<'_>) -> Result<String, String>,
+    F: FnMut(Element<'_>) -> Result<String, String>,
 {
-    let mut elements = Vec::new();
-    super::sheets::descendants(xml, &mut elements);
     let mut changes = Vec::new();
-    for element in elements.into_iter().filter(|e| e.name == tag) {
-        let at = element.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        changes.push((at, at + element.xml.len(), edit(element)?));
+    for element in all_nodes(xml).into_iter().filter(|e| e.name == tag) {
+        let (a, b) = span_in(xml, element.xml);
+        changes.push((a, b, edit(element)?));
     }
-    let mut result = xml.to_owned();
-    for (start, end, replacement) in changes.into_iter().rev() {
-        result.replace_range(start..end, &replacement);
-    }
-    Ok(result)
+    Ok(apply_patches(xml, changes))
 }
 
 pub(super) fn shift_column_definitions(xml: &str, shift: Shift) -> Result<String, String> {
-    replace_xml_elements(xml, "col", |element| {
-        if !element.xml.ends_with("/>") {
-            return Ok(element.xml.to_owned());
+    replace_xml_elements(xml, "col", |el| {
+        if !el.xml.ends_with("/>") {
+            return Ok(el.xml.to_owned());
         }
-        let start = super::styles::attr(element.xml, "min")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|v| *v > 0);
-        let end = super::styles::attr(element.xml, "max")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|v| *v > 0);
-        let (Some(start), Some(end)) = (start, end) else {
-            return Ok(element.xml.to_owned());
+        let parse_pos = |k| {
+            attr(el.xml, k)
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|v| *v > 0)
         };
-        let Some(moved) = move_range(
-            Span {
-                start: start - 1,
-                end: end - 1,
-            },
-            shift,
-        )?
-        else {
+        let (Some(start), Some(end)) = (parse_pos("min"), parse_pos("max")) else {
+            return Ok(el.xml.to_owned());
+        };
+        let Some(moved) = move_range(Span::new(start - 1, end - 1), shift)? else {
             return Ok(String::new());
         };
-        let changed =
-            super::sheets::set_attribute(element.xml, "min", Some(&(moved.start + 1).to_string()));
-        Ok(super::sheets::set_attribute(
+        let changed = set_attribute(el.xml, "min", Some(&(moved.start + 1).to_string()));
+        Ok(set_attribute(
             &changed,
             "max",
             Some(&(moved.end + 1).to_string()),
@@ -1142,148 +916,121 @@ pub(super) fn shift_column_definitions(xml: &str, shift: Shift) -> Result<String
 }
 
 fn shift_auto_filter(xml: &str, shift: Shift, axis: Axis) -> Result<String, String> {
-    let Some(reference) = super::styles::attr(xml, "ref") else {
+    let Some(reference) = attr(xml, "ref") else {
         return Ok(xml.to_owned());
     };
     let Some(moved) = move_ref_range(reference, shift, axis)? else {
         return Ok(xml.to_owned());
     };
-    let from = reference
-        .split(':')
-        .next()
-        .and_then(parse_cell)
-        .map(|c| c.column);
-    let to = moved
-        .split(':')
-        .next()
-        .and_then(parse_cell)
-        .map(|c| c.column);
-    let mut result = super::sheets::set_attribute(xml, "ref", Some(&moved));
-    if let (Some(from), Some(to)) = (from, to) {
-        result = replace_xml_elements(&result, "filterColumn", |element| {
+    let first_col = |r: &str| r.split(':').next().and_then(parse_cell).map(|c| c.column);
+    let mut result = set_attribute(xml, "ref", Some(&moved));
+    if let (Some(from), Some(to)) = (first_col(reference), first_col(&moved)) {
+        result = replace_xml_elements(&result, "filterColumn", |el| {
             if axis != Axis::Column {
-                return Ok(element.xml.to_owned());
+                return Ok(el.xml.to_owned());
             }
-            let Some(column) =
-                super::styles::attr(element.xml, "colId").and_then(|s| s.parse::<i64>().ok())
-            else {
-                return Ok(element.xml.to_owned());
+            let Some(column) = attr(el.xml, "colId").and_then(|s| s.parse::<i64>().ok()) else {
+                return Ok(el.xml.to_owned());
             };
-            let Some(next) = move_position(from + column, shift) else {
-                return Ok(String::new());
-            };
-            Ok(super::sheets::set_attribute(
-                element.xml,
-                "colId",
-                Some(&(next - to).to_string()),
-            ))
+            Ok(match move_position(from + column, shift) {
+                Some(next) => set_attribute(el.xml, "colId", Some(&(next - to).to_string())),
+                None => String::new(),
+            })
         })?;
     }
-    result = replace_xml_elements(&result, "sortCondition", |element| {
-        let Some(reference) = super::styles::attr(element.xml, "ref") else {
-            return Ok(element.xml.to_owned());
+    result = replace_xml_elements(&result, "sortCondition", |el| {
+        let Some(r) = attr(el.xml, "ref") else {
+            return Ok(el.xml.to_owned());
         };
-        Ok(match move_ref_range(reference, shift, axis)? {
-            Some(moved) => super::sheets::set_attribute(element.xml, "ref", Some(&moved)),
+        Ok(match move_ref_range(r, shift, axis)? {
+            Some(m) => set_attribute(el.xml, "ref", Some(&m)),
             None => String::new(),
         })
     })?;
-    replace_xml_elements(&result, "sortState", |element| {
-        let Some(reference) = super::styles::attr(element.xml, "ref") else {
-            return Ok(element.xml.to_owned());
+    replace_xml_elements(&result, "sortState", |el| {
+        let Some(r) = attr(el.xml, "ref") else {
+            return Ok(el.xml.to_owned());
         };
-        let moved = move_ref_range(reference, shift, axis)?;
-        let result = moved
-            .map(|value| super::sheets::set_attribute(element.xml, "ref", Some(&value)))
-            .unwrap_or_else(|| element.xml.to_owned());
-        let inner = super::style_entries::children(&result)
+        let res = move_ref_range(r, shift, axis)?
+            .map(|v| set_attribute(el.xml, "ref", Some(&v)))
+            .unwrap_or_else(|| el.xml.to_owned());
+        let empty = children(&res)
             .into_iter()
             .next()
-            .map(|e| e.inner.trim().is_empty() && !e.xml.ends_with("/>"))
-            .unwrap_or(false);
-        Ok(if inner { String::new() } else { result })
+            .is_some_and(|e| e.inner.trim().is_empty() && !e.xml.ends_with("/>"));
+        Ok(if empty { String::new() } else { res })
     })
 }
 
 pub(super) fn shift_ranged_features(xml: &str, shift: Shift, axis: Axis) -> Result<String, String> {
-    let mut result = replace_xml_elements(xml, "mergeCell", |element| {
-        let Some(reference) = super::styles::attr(element.xml, "ref") else {
-            return Ok(element.xml.to_owned());
+    let mut result = replace_xml_elements(xml, "mergeCell", |el| {
+        let Some(r) = attr(el.xml, "ref") else {
+            return Ok(el.xml.to_owned());
         };
-        Ok(match move_ref_range(reference, shift, axis)? {
-            Some(moved) => super::sheets::set_attribute(element.xml, "ref", Some(&moved)),
+        Ok(match move_ref_range(r, shift, axis)? {
+            Some(m) => set_attribute(el.xml, "ref", Some(&m)),
             None => String::new(),
         })
     })?;
-    result = replace_xml_elements(&result, "mergeCells", |element| {
-        let count = super::style_entries::children(element.inner)
+    result = replace_xml_elements(&result, "mergeCells", |el| {
+        let count = children(el.inner)
             .iter()
-            .filter(|child| child.name == "mergeCell")
+            .filter(|c| c.name == "mergeCell")
             .count();
         if count == 0 {
-            return Ok(String::new());
-        }
-        if super::styles::attr(element.xml, "count").is_some() {
-            Ok(super::sheets::set_attribute(
-                element.xml,
-                "count",
-                Some(&count.to_string()),
-            ))
+            Ok(String::new())
+        } else if attr(el.xml, "count").is_some() {
+            Ok(set_attribute(el.xml, "count", Some(&count.to_string())))
         } else {
-            Ok(element.xml.to_owned())
+            Ok(el.xml.to_owned())
         }
     })?;
-    result = replace_xml_elements(&result, "dimension", |element| {
-        let Some(reference) = super::styles::attr(element.xml, "ref") else {
-            return Ok(element.xml.to_owned());
+    result = replace_xml_elements(&result, "dimension", |el| {
+        let Some(r) = attr(el.xml, "ref") else {
+            return Ok(el.xml.to_owned());
         };
-        Ok(move_ref_range(reference, shift, axis)?
-            .map(|moved| super::sheets::set_attribute(element.xml, "ref", Some(&moved)))
-            .unwrap_or_else(|| element.xml.to_owned()))
+        Ok(move_ref_range(r, shift, axis)?
+            .map(|m| set_attribute(el.xml, "ref", Some(&m)))
+            .unwrap_or_else(|| el.xml.to_owned()))
     })?;
-    result = replace_xml_elements(&result, "autoFilter", |element| {
-        shift_auto_filter(element.xml, shift, axis)
+    result = replace_xml_elements(&result, "autoFilter", |el| {
+        shift_auto_filter(el.xml, shift, axis)
     })?;
-    for tag in ["hyperlink", "dataValidation", "conditionalFormatting"] {
-        let key = if tag == "hyperlink" { "ref" } else { "sqref" };
-        result = replace_xml_elements(&result, tag, |element| {
-            let Some(reference) = super::styles::attr(element.xml, key) else {
-                return Ok(element.xml.to_owned());
+    for (tag, key) in [
+        ("hyperlink", "ref"),
+        ("dataValidation", "sqref"),
+        ("conditionalFormatting", "sqref"),
+    ] {
+        result = replace_xml_elements(&result, tag, |el| {
+            let Some(r) = attr(el.xml, key) else {
+                return Ok(el.xml.to_owned());
             };
             let mut moved = Vec::new();
-            for item in reference.split(' ') {
+            for item in r.split(' ') {
                 if let Some(value) = move_ref_range(item, shift, axis)? {
                     moved.push(value);
                 }
             }
-            if moved.is_empty() {
-                Ok(String::new())
+            Ok(if moved.is_empty() {
+                String::new()
             } else {
-                Ok(super::sheets::set_attribute(
-                    element.xml,
-                    key,
-                    Some(&moved.join(" ")),
-                ))
-            }
+                set_attribute(el.xml, key, Some(&moved.join(" ")))
+            })
         })?;
     }
-    replace_xml_elements(&result, "dataValidations", |element| {
-        if super::styles::attr(element.xml, "count").is_none() || element.xml.ends_with("/>") {
-            return Ok(element.xml.to_owned());
+    replace_xml_elements(&result, "dataValidations", |el| {
+        if attr(el.xml, "count").is_none() || el.xml.ends_with("/>") {
+            return Ok(el.xml.to_owned());
         }
-        let count = super::style_entries::children(element.inner)
+        let count = children(el.inner)
             .iter()
-            .filter(|child| child.name == "dataValidation")
+            .filter(|c| c.name == "dataValidation")
             .count();
-        if count == 0 {
-            Ok(String::new())
+        Ok(if count == 0 {
+            String::new()
         } else {
-            Ok(super::sheets::set_attribute(
-                element.xml,
-                "count",
-                Some(&count.to_string()),
-            ))
-        }
+            set_attribute(el.xml, "count", Some(&count.to_string()))
+        })
     })
 }
 
@@ -1291,98 +1038,96 @@ fn append_attribute(xml: &str, name: &str, value: &str) -> String {
     let Some(end) = xml.find('>') else {
         return xml.to_owned();
     };
-    let position = if xml.as_bytes().get(end.wrapping_sub(1)) == Some(&b'/') {
-        end - 1
-    } else {
-        end
-    };
-    format!(
-        "{} {name}=\"{}\"{}",
-        &xml[..position],
-        super::styles::esc(value),
-        &xml[position..]
-    )
+    let pos = end - usize::from(xml.as_bytes().get(end.wrapping_sub(1)) == Some(&b'/'));
+    insert_at(xml, pos, &format!(" {name}=\"{}\"", esc(value)))
 }
-fn patch_row_attributes(row: &str, op: &serde_json::Value) -> Result<String, String> {
+fn replace_attr_at_end(xml: &str, name: &str, value: Option<&str>) -> String {
+    let cleared = set_attribute(xml, name, None);
+    match value {
+        Some(v) => append_attribute(&cleared, name, v),
+        None => cleared,
+    }
+}
+fn op_sets_attrs(op: &Value, include_style: bool) -> bool {
+    if include_style && op.get("style").is_some() {
+        true
+    } else if let Some(size) = op.get("size") {
+        !size.is_null()
+    } else if let Some(level) = op.get("level") {
+        level.as_u64().unwrap_or(0) > 0 || op.is_true("collapsed")
+    } else {
+        op.is_true("hidden")
+    }
+}
+fn patch_row_attributes(row: &str, op: &Value) -> Result<String, String> {
     let mut result = row.to_owned();
     if let Some(size) = op.get("size") {
-        result = super::sheets::set_attribute(&result, "ht", None);
-        result = super::sheets::set_attribute(&result, "customHeight", None);
+        result = set_attribute(&set_attribute(&result, "ht", None), "customHeight", None);
         if !size.is_null() {
             let number = size.as_f64().ok_or("Invalid row height.")?;
             let formatted =
                 jscompat::number_to_string(jscompat::math_round(number * 100.0) / 100.0);
-            result = append_attribute(&result, "ht", &formatted);
-            result = append_attribute(&result, "customHeight", "1");
+            result = append_attribute(
+                &append_attribute(&result, "ht", &formatted),
+                "customHeight",
+                "1",
+            );
         }
     } else if let Some(level) = op.get("level") {
-        result = super::sheets::set_attribute(&result, "outlineLevel", None);
         let level = level.as_u64().ok_or("Invalid row outline level.")?;
-        if level > 0 {
-            result = append_attribute(&result, "outlineLevel", &level.to_string());
-        }
+        result = replace_attr_at_end(
+            &result,
+            "outlineLevel",
+            (level > 0).then(|| level.to_string()).as_deref(),
+        );
         if let Some(collapsed) = op.get("collapsed") {
-            result = super::sheets::set_attribute(&result, "collapsed", None);
-            if collapsed.as_bool() == Some(true) {
-                result = append_attribute(&result, "collapsed", "1");
-            }
+            result = replace_attr_at_end(
+                &result,
+                "collapsed",
+                (collapsed.as_bool() == Some(true)).then_some("1"),
+            );
         }
     } else {
-        result = super::sheets::set_attribute(&result, "hidden", None);
-        if op.get("hidden").and_then(serde_json::Value::as_bool) == Some(true) {
-            result = append_attribute(&result, "hidden", "1");
-        }
+        result = replace_attr_at_end(&result, "hidden", op.is_true("hidden").then_some("1"));
     }
     Ok(result)
 }
 
-pub(super) fn apply_row_attributes(xml: &str, op: &serde_json::Value) -> Result<String, String> {
-    let start = super::cells::coordinate(op, "start")?;
-    let end = super::cells::coordinate(op, "end")?.min(1_048_575);
+pub(super) fn apply_row_attributes(xml: &str, op: &Value) -> Result<String, String> {
+    let start = coordinate(op, "start")?;
+    let end = coordinate(op, "end")?.min(1_048_575);
     if start > end {
         return Ok(xml.to_owned());
     }
-    let sets = if let Some(size) = op.get("size") {
-        !size.is_null()
-    } else if let Some(level) = op.get("level") {
-        level.as_u64().unwrap_or(0) > 0
-            || op.get("collapsed").and_then(serde_json::Value::as_bool) == Some(true)
-    } else {
-        op.get("hidden").and_then(serde_json::Value::as_bool) == Some(true)
-    };
-    let root = super::style_entries::children(xml)
-        .into_iter()
-        .next()
-        .ok_or("Worksheet has no sheetData element.")?;
-    let data = super::style_entries::children(root.inner)
+    let sets = op_sets_attrs(op, false);
+    let root = root_element(xml, "Worksheet has no sheetData element.")?;
+    let data = children(root.inner)
         .into_iter()
         .find(|e| e.name == "sheetData")
         .ok_or("Worksheet has no sheetData element.")?;
-    let rows = super::style_entries::children(data.inner);
-    let mut seen = std::collections::HashSet::new();
-    for row in rows.iter().filter(|row| row.name == "row") {
-        if let Some(index) = super::styles::attr(row.xml, "r")
-            .and_then(|value| value.parse::<usize>().ok())
+    let rows = children(data.inner);
+    let row_index = |xml: &str| {
+        attr(xml, "r")
+            .and_then(|v| v.parse::<usize>().ok())
             .and_then(|n| n.checked_sub(1))
-            && (start..=end).contains(&index)
-        {
-            seen.insert(index);
-        }
-    }
+    };
+    let seen: HashSet<_> = rows
+        .iter()
+        .filter(|r| r.name == "row")
+        .filter_map(|r| row_index(r.xml).filter(|i| (start..=end).contains(i)))
+        .collect();
     let mut missing = (start..=end)
-        .filter(|index| sets && !seen.contains(index))
+        .filter(|i| sets && !seen.contains(i))
         .peekable();
     let mut body = String::new();
     let mut cursor = 0;
-    for row in rows.into_iter().filter(|row| row.name == "row") {
-        let offset = row.xml.as_ptr() as usize - data.inner.as_ptr() as usize;
+    for row in rows.into_iter().filter(|r| r.name == "row") {
+        let (offset, row_end) = span_in(data.inner, row.xml);
         body.push_str(&data.inner[cursor..offset]);
-        let index = super::styles::attr(row.xml, "r")
-            .and_then(|value| value.parse::<usize>().ok())
-            .and_then(|n| n.checked_sub(1));
+        let index = row_index(row.xml);
         while missing
             .peek()
-            .is_some_and(|candidate| index.is_some_and(|value| *candidate < value))
+            .is_some_and(|c| index.is_some_and(|v| *c < v))
         {
             if let Some(next) = missing.next() {
                 body.push_str(&patch_row_attributes(
@@ -1391,12 +1136,12 @@ pub(super) fn apply_row_attributes(xml: &str, op: &serde_json::Value) -> Result<
                 )?);
             }
         }
-        if index.is_some_and(|index| (start..=end).contains(&index)) {
+        if index.is_some_and(|i| (start..=end).contains(&i)) {
             body.push_str(&patch_row_attributes(row.xml, op)?);
         } else {
             body.push_str(row.xml);
         }
-        cursor = offset + row.xml.len();
+        cursor = row_end;
     }
     body.push_str(&data.inner[cursor..]);
     for next in missing {
@@ -1405,7 +1150,9 @@ pub(super) fn apply_row_attributes(xml: &str, op: &serde_json::Value) -> Result<
             op,
         )?);
     }
-    let at = data.xml.as_ptr() as usize - xml.as_ptr() as usize;
+    if data.xml.ends_with("/>") && body.is_empty() {
+        return Ok(xml.to_owned());
+    }
     let open_end = data
         .xml
         .find('>')
@@ -1416,16 +1163,10 @@ pub(super) fn apply_row_attributes(xml: &str, op: &serde_json::Value) -> Result<
     } else {
         data.xml[..open_end].to_owned()
     };
-    if data.xml.ends_with("/>") && body.is_empty() {
-        return Ok(xml.to_owned());
-    }
-    Ok(format!(
-        "{}{}{}{}</sheetData>{}",
-        &xml[..at],
-        open,
-        body,
-        "",
-        &xml[at + data.xml.len()..]
+    Ok(splice_slice(
+        xml,
+        data.xml,
+        &format!("{open}{body}</sheetData>"),
     ))
 }
 
@@ -1448,8 +1189,8 @@ fn set_col_attr(attrs: &mut Vec<(String, String)>, name: &str, value: Option<Str
 }
 fn patch_col_attrs(
     attrs: &mut Vec<(String, String)>,
-    op: &serde_json::Value,
-    stylesheet: &mut Option<&mut super::styles::StylesheetEditor>,
+    op: &Value,
+    stylesheet: &mut Option<&mut StylesheetEditor>,
 ) -> Result<(), String> {
     if let Some(style) = op.get("style") {
         let editor = stylesheet
@@ -1457,8 +1198,8 @@ fn patch_col_attrs(
             .ok_or("Column style edit has no stylesheet.")?;
         let base = attrs
             .iter()
-            .find(|(name, _)| name == "style")
-            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .find(|(n, _)| n == "style")
+            .and_then(|(_, v)| v.parse::<usize>().ok())
             .unwrap_or(0);
         set_col_attr(
             attrs,
@@ -1475,71 +1216,58 @@ fn patch_col_attrs(
             set_col_attr(attrs, "customWidth", Some("1".into()));
         }
     } else if let Some(level) = op.get("level") {
-        set_col_attr(attrs, "outlineLevel", None);
         let level = level.as_u64().ok_or("Invalid column outline level.")?;
-        if level > 0 {
-            set_col_attr(attrs, "outlineLevel", Some(level.to_string()));
-        }
+        set_col_attr(
+            attrs,
+            "outlineLevel",
+            (level > 0).then(|| level.to_string()),
+        );
         if let Some(collapsed) = op.get("collapsed") {
-            set_col_attr(attrs, "collapsed", None);
-            if collapsed.as_bool() == Some(true) {
-                set_col_attr(attrs, "collapsed", Some("1".into()));
-            }
+            set_col_attr(
+                attrs,
+                "collapsed",
+                (collapsed.as_bool() == Some(true)).then(|| "1".into()),
+            );
         }
     } else {
-        set_col_attr(attrs, "hidden", None);
-        if op.get("hidden").and_then(serde_json::Value::as_bool) == Some(true) {
-            set_col_attr(attrs, "hidden", Some("1".into()));
-        }
+        set_col_attr(attrs, "hidden", op.is_true("hidden").then(|| "1".into()));
     }
     Ok(())
 }
 
 pub(super) fn apply_col_attributes(
     xml: &str,
-    op: &serde_json::Value,
-    mut stylesheet: Option<&mut super::styles::StylesheetEditor>,
+    op: &Value,
+    mut stylesheet: Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
-    let start = op
-        .get("start")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or("Invalid column start.")?;
-    let end = op
-        .get("end")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or("Invalid column end.")?;
-    let root = super::style_entries::children(xml)
-        .into_iter()
-        .next()
-        .ok_or("Worksheet has no sheetData element.")?;
-    let root_children = super::style_entries::children(root.inner);
+    let start = op.req_i64("start", "Invalid column start.")?;
+    let end = op.req_i64("end", "Invalid column end.")?;
+    let root = root_element(xml, "Worksheet has no sheetData element.")?;
+    let root_children = children(root.inner);
     let section = root_children
         .iter()
-        .find(|element| element.name == "cols" && !element.xml.ends_with("/>"));
-    let re =
-        jscompat::TryJsRegex::new(r#"([\w:]+)=\"([^\"]*)\""#, "g").map_err(|e| e.to_string())?;
+        .find(|el| el.name == "cols" && !el.xml.ends_with("/>"));
+    let re = regex_flags(r#"([\w:]+)=\"([^\"]*)\""#, "g")?;
     let mut existing = Vec::new();
     if let Some(section) = section {
-        for element in super::style_entries::children(section.inner)
+        for el in children(section.inner)
             .into_iter()
-            .filter(|element| element.name == "col" && element.xml.ends_with("/>"))
+            .filter(|el| el.name == "col" && el.xml.ends_with("/>"))
         {
             let mut attrs = Vec::new();
-            for hit in re.try_find_iter(element.xml) {
+            for hit in re.try_find_iter(el.xml) {
                 let hit = hit.map_err(|e| e.to_string())?;
                 if let (Some(name), Some(value)) = (hit.get(1), hit.get(2)) {
                     set_col_attr(&mut attrs, name, Some(value.into()));
                 }
             }
-            let min = attrs
-                .iter()
-                .find(|(key, _)| key == "min")
-                .and_then(|(_, value)| value.parse::<i64>().ok());
-            let max = attrs
-                .iter()
-                .find(|(key, _)| key == "max")
-                .and_then(|(_, value)| value.parse::<i64>().ok());
-            if let (Some(min), Some(max)) = (min, max) {
+            let take = |k| {
+                attrs
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .and_then(|(_, v)| v.parse::<i64>().ok())
+            };
+            if let (Some(min), Some(max)) = (take("min"), take("max")) {
                 set_col_attr(&mut attrs, "min", None);
                 set_col_attr(&mut attrs, "max", None);
                 existing.push(ColDefinition {
@@ -1578,25 +1306,14 @@ pub(super) fn apply_col_attributes(
             });
         }
     }
-    let sets = if op.get("style").is_some() {
-        true
-    } else if let Some(size) = op.get("size") {
-        !size.is_null()
-    } else if let Some(level) = op.get("level") {
-        level.as_u64().unwrap_or(0) > 0
-            || op.get("collapsed").and_then(serde_json::Value::as_bool) == Some(true)
-    } else {
-        op.get("hidden").and_then(serde_json::Value::as_bool) == Some(true)
-    };
-    if sets {
+    if op_sets_attrs(op, true) {
         let mut spans: Vec<_> = result
             .iter()
-            .filter(|col| col.max >= start && col.min <= end)
-            .map(|col| (col.min, col.max))
+            .filter(|c| c.max >= start && c.min <= end)
+            .map(|c| (c.min, c.max))
             .collect();
         spans.sort_by_key(|(min, _)| *min);
-        let mut cursor = start;
-        let mut gaps = Vec::new();
+        let (mut cursor, mut gaps) = (start, Vec::new());
         for (min, max) in spans {
             if min > cursor {
                 gaps.push((cursor, min - 1));
@@ -1612,8 +1329,8 @@ pub(super) fn apply_col_attributes(
             result.push(ColDefinition { min, max, attrs });
         }
     }
-    result.retain(|col| !col.attrs.is_empty());
-    result.sort_by_key(|col| col.min);
+    result.retain(|c| !c.attrs.is_empty());
+    result.sort_by_key(|c| c.min);
     let mut content = String::new();
     for col in &result {
         content.push_str(&format!(
@@ -1632,59 +1349,32 @@ pub(super) fn apply_col_attributes(
         format!("<cols>{content}</cols>")
     };
     if let Some(section) = section {
-        let at = section.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        return Ok(format!(
-            "{}{}{}",
-            &xml[..at],
-            new_section,
-            &xml[at + section.xml.len()..]
-        ));
+        return Ok(splice_slice(xml, section.xml, &new_section));
     }
     if new_section.is_empty() {
         return Ok(xml.to_owned());
     }
     let data = root_children
         .iter()
-        .find(|element| element.name == "sheetData")
+        .find(|el| el.name == "sheetData")
         .ok_or("Worksheet has no sheetData element.")?;
-    let at = data.xml.as_ptr() as usize - xml.as_ptr() as usize;
-    Ok(format!("{}{}{}", &xml[..at], new_section, &xml[at..]))
+    Ok(insert_at(xml, span_in(xml, data.xml).0, &new_section))
 }
 
-pub(super) fn apply_outline_properties(
-    xml: &str,
-    op: &serde_json::Value,
-) -> Result<String, String> {
-    let below = op
-        .get("summaryBelow")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("Invalid outline summaryBelow.")?;
-    let right = op
-        .get("summaryRight")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("Invalid outline summaryRight.")?;
-    let root = super::style_entries::children(xml)
-        .into_iter()
-        .next()
-        .ok_or("Worksheet has no root element.")?;
-    let sections = super::style_entries::children(root.inner);
+pub(super) fn apply_outline_properties(xml: &str, op: &Value) -> Result<String, String> {
+    let below = op.req_bool("summaryBelow", "Invalid outline summaryBelow.")?;
+    let right = op.req_bool("summaryRight", "Invalid outline summaryRight.")?;
+    let root = root_element(xml, "Worksheet has no root element.")?;
+    let sections = children(root.inner);
     let properties = sections.iter().find(|e| e.name == "sheetPr");
     let existing = properties.and_then(|p| {
-        super::style_entries::children(p.inner)
+        children(p.inner)
             .into_iter()
             .find(|e| e.name == "outlinePr")
     });
-    let mut element = existing
-        .map(|e| e.xml.to_owned())
-        .unwrap_or_else(|| "<outlinePr/>".into());
-    element = super::sheets::set_attribute(&element, "summaryBelow", None);
-    element = super::sheets::set_attribute(&element, "summaryRight", None);
-    if !below {
-        element = append_attribute(&element, "summaryBelow", "0");
-    }
-    if !right {
-        element = append_attribute(&element, "summaryRight", "0");
-    }
+    let mut element = existing.map_or_else(|| "<outlinePr/>".into(), |e| e.xml.to_owned());
+    element = replace_attr_at_end(&element, "summaryBelow", (!below).then_some("0"));
+    element = replace_attr_at_end(&element, "summaryRight", (!right).then_some("0"));
     let opening_end = element.find('>').ok_or("Malformed outline properties.")?;
     let attrs = element["<outlinePr".len()..opening_end]
         .trim_end_matches('/')
@@ -1698,22 +1388,14 @@ pub(super) fn apply_outline_properties(
         if element.is_empty() {
             return Ok(xml.to_owned());
         }
-        let start = root.inner.as_ptr() as usize - xml.as_ptr() as usize;
-        return Ok(format!(
-            "{}<sheetPr>{element}</sheetPr>{}",
-            &xml[..start],
-            &xml[start..]
+        return Ok(insert_at(
+            xml,
+            span_in(xml, root.inner).0,
+            &format!("<sheetPr>{element}</sheetPr>"),
         ));
     };
-    let at = properties.xml.as_ptr() as usize - xml.as_ptr() as usize;
     let replacement = if let Some(existing) = existing {
-        let local = existing.xml.as_ptr() as usize - properties.xml.as_ptr() as usize;
-        format!(
-            "{}{}{}",
-            &properties.xml[..local],
-            element,
-            &properties.xml[local + existing.xml.len()..]
-        )
+        splice_slice(properties.xml, existing.xml, &element)
     } else if element.is_empty() {
         properties.xml.to_owned()
     } else if properties.xml.ends_with("/>") {
@@ -1721,15 +1403,14 @@ pub(super) fn apply_outline_properties(
             "{}>{element}</sheetPr>",
             &properties.xml[..properties.xml.len() - 2]
         )
-    } else if let Some(page) = super::style_entries::children(properties.inner)
+    } else if let Some(page) = children(properties.inner)
         .into_iter()
         .find(|e| e.name == "pageSetUpPr")
     {
-        let local = page.xml.as_ptr() as usize - properties.xml.as_ptr() as usize;
-        format!(
-            "{}{element}{}",
-            &properties.xml[..local],
-            &properties.xml[local..]
+        insert_at(
+            properties.xml,
+            span_in(properties.xml, page.xml).0,
+            &element,
         )
     } else {
         properties
@@ -1741,46 +1422,36 @@ pub(super) fn apply_outline_properties(
     } else {
         replacement.as_str()
     };
-    Ok(format!(
-        "{}{}{}",
-        &xml[..at],
-        replacement,
-        &xml[at + properties.xml.len()..]
-    ))
+    Ok(splice_slice(xml, properties.xml, replacement))
 }
 
 pub(super) fn sync_outline_levels(xml: &str) -> Result<String, String> {
-    let mut elements = Vec::new();
-    super::sheets::descendants(xml, &mut elements);
-    let mut max_row = 0u64;
-    let mut max_col = 0u64;
+    let elements = all_nodes(xml);
+    let (mut max_row, mut max_col) = (0u64, 0u64);
     for element in &elements {
-        let level = super::styles::attr(element.xml, "outlineLevel")
+        let level = attr(element.xml, "outlineLevel")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
         if element.name == "row" {
             max_row = max_row.max(level);
-        }
-        if element.name == "col" {
+        } else if element.name == "col" {
             max_col = max_col.max(level);
         }
     }
+    let apply_levels = |base: &str| {
+        let s = replace_attr_at_end(
+            base,
+            "outlineLevelRow",
+            (max_row > 0).then(|| max_row.to_string()).as_deref(),
+        );
+        replace_attr_at_end(
+            &s,
+            "outlineLevelCol",
+            (max_col > 0).then(|| max_col.to_string()).as_deref(),
+        )
+    };
     if let Some(format) = elements.iter().find(|e| e.name == "sheetFormatPr") {
-        let mut replacement = super::sheets::set_attribute(format.xml, "outlineLevelRow", None);
-        replacement = super::sheets::set_attribute(&replacement, "outlineLevelCol", None);
-        if max_row > 0 {
-            replacement = append_attribute(&replacement, "outlineLevelRow", &max_row.to_string());
-        }
-        if max_col > 0 {
-            replacement = append_attribute(&replacement, "outlineLevelCol", &max_col.to_string());
-        }
-        let at = format.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        return Ok(format!(
-            "{}{}{}",
-            &xml[..at],
-            replacement,
-            &xml[at + format.xml.len()..]
-        ));
+        return Ok(splice_slice(xml, format.xml, &apply_levels(format.xml)));
     }
     if max_row == 0 && max_col == 0 {
         return Ok(xml.to_owned());
@@ -1791,138 +1462,112 @@ pub(super) fn sync_outline_levels(xml: &str) -> Result<String, String> {
     else {
         return Ok(xml.to_owned());
     };
-    let mut format = "<sheetFormatPr defaultRowHeight=\"15\"/>".to_owned();
-    if max_row > 0 {
-        format = append_attribute(&format, "outlineLevelRow", &max_row.to_string());
-    }
-    if max_col > 0 {
-        format = append_attribute(&format, "outlineLevelCol", &max_col.to_string());
-    }
-    let at = anchor.xml.as_ptr() as usize - xml.as_ptr() as usize;
-    Ok(format!("{}{format}{}", &xml[..at], &xml[at..]))
+    Ok(insert_at(
+        xml,
+        span_in(xml, anchor.xml).0,
+        &apply_levels("<sheetFormatPr defaultRowHeight=\"15\"/>"),
+    ))
 }
 
-pub(super) fn apply_merge(xml: &str, op: &serde_json::Value) -> Result<String, String> {
+fn rewrite_merge_section(
+    xml: &str,
+    section: Element<'_>,
+    inner: &str,
+    count: usize,
+) -> Result<String, String> {
+    let open_end = section
+        .xml
+        .find('>')
+        .ok_or("Malformed mergeCells element.")?
+        + 1;
+    let mut open = section.xml[..open_end].to_owned();
+    if let Some(old) = attr(&open, "count") {
+        open = open.replacen(
+            &format!("count=\"{old}\""),
+            &format!("count=\"{count}\""),
+            1,
+        );
+    }
+    Ok(splice_slice(
+        xml,
+        section.xml,
+        &format!("{open}{inner}</mergeCells>"),
+    ))
+}
+
+pub(super) fn apply_merge(xml: &str, op: &Value) -> Result<String, String> {
     let range = op.get("range").ok_or("Merge operation has no range.")?;
-    let from = super::cells::address(
-        super::cells::coordinate(range, "startRow")? + 1,
-        super::cells::coordinate(range, "startColumn")?,
+    let from = address(
+        coordinate(range, "startRow")? + 1,
+        coordinate(range, "startColumn")?,
     );
-    let to = super::cells::address(
-        super::cells::coordinate(range, "endRow")? + 1,
-        super::cells::coordinate(range, "endColumn")?,
+    let to = address(
+        coordinate(range, "endRow")? + 1,
+        coordinate(range, "endColumn")?,
     );
     let reference = format!("{from}:{to}");
-    let kind = op
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("Merge operation has no kind.")?;
-    let root = super::style_entries::children(xml)
-        .into_iter()
-        .next()
-        .ok_or("Worksheet has no sheetData element.")?;
-    let children = super::style_entries::children(root.inner);
-    let section = children.iter().find(|child| child.name == "mergeCells");
+    let kind = op.req_str("kind", "Merge operation has no kind.")?;
+    let root = root_element(xml, "Worksheet has no sheetData element.")?;
+    let root_children = children(root.inner);
+    let section = root_children.iter().find(|c| c.name == "mergeCells");
     if kind == "unmerge-cells" {
-        let Some(section) = section else {
+        let Some(&section) = section else {
             return Ok(xml.to_owned());
         };
-        let mut result_inner = String::new();
-        let mut cursor = 0;
-        let mut removed = false;
-        let mut count = 0;
-        for merge in super::style_entries::children(section.inner) {
-            let at = merge.xml.as_ptr() as usize - section.inner.as_ptr() as usize;
+        let (mut result_inner, mut cursor, mut removed, mut count) = (String::new(), 0, false, 0);
+        for merge in children(section.inner) {
+            let (at, end) = span_in(section.inner, merge.xml);
             result_inner.push_str(&section.inner[cursor..at]);
             if !removed
                 && merge.name == "mergeCell"
-                && super::styles::attr(merge.xml, "ref") == Some(reference.as_str())
+                && attr(merge.xml, "ref") == Some(reference.as_str())
             {
                 removed = true;
             } else {
-                if merge.name == "mergeCell" {
-                    count += 1;
-                }
+                count += usize::from(merge.name == "mergeCell");
                 result_inner.push_str(merge.xml);
             }
-            cursor = at + merge.xml.len();
+            cursor = end;
         }
         result_inner.push_str(&section.inner[cursor..]);
-        let at = section.xml.as_ptr() as usize - xml.as_ptr() as usize;
         if count == 0 {
-            return Ok(format!("{}{}", &xml[..at], &xml[at + section.xml.len()..]));
+            return Ok(splice_slice(xml, section.xml, ""));
         }
-        let open_end = section
-            .xml
-            .find('>')
-            .ok_or("Malformed mergeCells element.")?
-            + 1;
-        let mut open = section.xml[..open_end].to_owned();
-        if let Some(old) = super::styles::attr(&open, "count") {
-            open = open.replacen(
-                &format!("count=\"{old}\""),
-                &format!("count=\"{count}\""),
-                1,
-            );
-        }
-        return Ok(format!(
-            "{}{}{}{}</mergeCells>{}",
-            &xml[..at],
-            open,
-            result_inner,
-            "",
-            &xml[at + section.xml.len()..]
-        ));
+        return rewrite_merge_section(xml, section, &result_inner, count);
     }
     if kind != "merge-cells" {
         return Err("Invalid merge operation.".into());
     }
     let new_merge = format!("<mergeCell ref=\"{reference}\"/>");
-    if let Some(section) = section.filter(|section| !section.xml.ends_with("/>")) {
-        let count = super::style_entries::children(section.inner)
+    if let Some(&section) = section.filter(|s| !s.xml.ends_with("/>")) {
+        let count = children(section.inner)
             .iter()
             .filter(|e| e.name == "mergeCell")
             .count()
             + 1;
-        let at = section.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        let open_end = section
-            .xml
-            .find('>')
-            .ok_or("Malformed mergeCells element.")?
-            + 1;
-        let mut open = section.xml[..open_end].to_owned();
-        if let Some(old) = super::styles::attr(&open, "count") {
-            open = open.replacen(
-                &format!("count=\"{old}\""),
-                &format!("count=\"{count}\""),
-                1,
-            );
-        }
-        return Ok(format!(
-            "{}{}{}{new_merge}</mergeCells>{}",
-            &xml[..at],
-            open,
-            section.inner,
-            &xml[at + section.xml.len()..]
-        ));
+        return rewrite_merge_section(
+            xml,
+            section,
+            &format!("{}{new_merge}", section.inner),
+            count,
+        );
     }
-    let anchor = children
+    let anchor = root_children
         .iter()
-        .find(|child| child.name == "autoFilter")
-        .or_else(|| children.iter().find(|child| child.name == "sheetData"))
+        .find(|c| c.name == "autoFilter")
+        .or_else(|| root_children.iter().find(|c| c.name == "sheetData"))
         .ok_or("Worksheet has no sheetData element.")?;
-    let at = anchor.xml.as_ptr() as usize - xml.as_ptr() as usize + anchor.xml.len();
-    Ok(format!(
-        "{}<mergeCells count=\"1\">{new_merge}</mergeCells>{}",
-        &xml[..at],
-        &xml[at..]
+    Ok(insert_at(
+        xml,
+        span_in(xml, anchor.xml).1,
+        &format!("<mergeCells count=\"1\">{new_merge}</mergeCells>"),
     ))
 }
 
 fn shift_vml_values(values: &mut [f64], axis: Axis, shift: Shift) -> Result<(), String> {
     let first = if axis == Axis::Row { 2 } else { 0 };
     let second = first + 4;
-    let number = |n: i64| {
+    let num = |n: i64| {
         i32::try_from(n)
             .map(f64::from)
             .map_err(|_| "Structural coordinate is too large.".to_owned())
@@ -1933,29 +1578,24 @@ fn shift_vml_values(values: &mut [f64], axis: Axis, shift: Shift) -> Result<(), 
             second: b,
         } => {
             let (start, end) = (values[first], values[second]);
-            let (a0, a1, b0, b1) = (
-                number(a.start)?,
-                number(a.end)?,
-                number(b.start)?,
-                number(b.end)?,
-            );
+            let (a0, a1, b0, b1) = (num(a.start)?, num(a.end)?, num(b.start)?, num(b.end)?);
             if end < a0 || start > b1 || (start <= a0 && end >= b1) {
                 return Ok(());
             }
-            if start >= a0 && end <= a1 {
-                values[first] += b1 - b0 + 1.0;
-                values[second] += b1 - b0 + 1.0;
+            let delta = if start >= a0 && end <= a1 {
+                b1 - b0 + 1.0
             } else if start >= b0 && end <= b1 {
-                values[first] -= a1 - a0 + 1.0;
-                values[second] -= a1 - a0 + 1.0;
+                -(a1 - a0 + 1.0)
             } else {
                 return Err(
                     "A range partially overlaps the moved rows — the move cannot be saved.".into(),
                 );
-            }
+            };
+            values[first] += delta;
+            values[second] += delta;
         }
         Shift::Insert { boundary, count } => {
-            let (boundary, count) = (number(boundary)?, number(count)?);
+            let (boundary, count) = (num(boundary)?, num(count)?);
             for at in [first, second] {
                 if values[at] >= boundary {
                     values[at] += count;
@@ -1963,8 +1603,7 @@ fn shift_vml_values(values: &mut [f64], axis: Axis, shift: Shift) -> Result<(), 
             }
         }
         Shift::Delete { deleted } => {
-            let start = number(deleted.start)?;
-            let end = number(deleted.end)?;
+            let (start, end) = (num(deleted.start)?, num(deleted.end)?);
             for at in [first, second] {
                 if values[at] > end {
                     values[at] -= end - start + 1.0;
@@ -1977,32 +1616,23 @@ fn shift_vml_values(values: &mut [f64], axis: Axis, shift: Shift) -> Result<(), 
     }
     Ok(())
 }
-pub(super) fn shift_vml_object_anchors(
-    xml: &str,
-    ops: &[serde_json::Value],
-) -> Result<String, String> {
+pub(super) fn shift_vml_object_anchors(xml: &str, ops: &[Value]) -> Result<String, String> {
     if !xml.contains("ObjectType=\"Pict\"") {
         return Ok(xml.to_owned());
     }
-    let mut nodes = Vec::new();
-    super::sheets::descendants(xml, &mut nodes);
     let mut changes = Vec::new();
-    for shape in nodes.into_iter().filter(|e| e.name == "v:shape") {
-        let mut children = Vec::new();
-        super::sheets::descendants(shape.inner, &mut children);
-        if !children.iter().any(|e| {
-            e.name == "x:ClientData" && super::styles::attr(e.xml, "ObjectType") == Some("Pict")
-        }) {
+    for shape in all_nodes(xml).into_iter().filter(|e| e.name == "v:shape") {
+        let shape_children = all_nodes(shape.inner);
+        if !shape_children
+            .iter()
+            .any(|e| e.name == "x:ClientData" && attr(e.xml, "ObjectType") == Some("Pict"))
+        {
             continue;
         }
-        let Some(anchor) = children.iter().find(|e| e.name == "x:Anchor") else {
+        let Some(anchor) = shape_children.iter().find(|e| e.name == "x:Anchor") else {
             continue;
         };
-        let mut values = anchor
-            .inner
-            .split(',')
-            .map(jscompat::to_number)
-            .collect::<Vec<_>>();
+        let mut values: Vec<_> = anchor.inner.split(',').map(jscompat::to_number).collect();
         if values.len() != 8 || values.iter().any(|n| !n.is_finite()) {
             continue;
         }
@@ -2016,14 +1646,10 @@ pub(super) fn shift_vml_object_anchors(
             .map(jscompat::number_to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let start = anchor.inner.as_ptr() as usize - xml.as_ptr() as usize;
-        changes.push((start, start + anchor.inner.len(), replacement));
+        let (a, b) = span_in(xml, anchor.inner);
+        changes.push((a, b, replacement));
     }
-    let mut result = xml.to_owned();
-    for (start, end, value) in changes.into_iter().rev() {
-        result.replace_range(start..end, &value);
-    }
-    Ok(result)
+    Ok(apply_patches(xml, changes))
 }
 
 pub(super) struct PendingTableSync {
@@ -2035,8 +1661,8 @@ pub(super) struct PendingTableSync {
 fn structural_sheet(
     xml: &str,
     sheet: &str,
-    ops: &[serde_json::Value],
-    mut stylesheet: Option<&mut super::styles::StylesheetEditor>,
+    ops: &[Value],
+    mut stylesheet: Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
     if ops.is_empty() {
         return Ok(xml.to_owned());
@@ -2044,10 +1670,7 @@ fn structural_sheet(
     let mut xml = super::cells::infer_addresses(&super::normalize::canonical_xml_spelling(xml)?)?;
     let mut outline = false;
     for op in ops {
-        let kind = op
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Structural operation has no kind.")?;
+        let kind = op.req_str("kind", "Structural operation has no kind.")?;
         match kind {
             "set-row-size" | "set-rows-hidden" | "set-rows-outline" => {
                 outline |= kind == "set-rows-outline";
@@ -2078,7 +1701,7 @@ fn structural_sheet(
     shift_ole_anchors(&xml, ops)
 }
 
-fn shifting(ops: &[serde_json::Value]) -> bool {
+fn shifting(ops: &[Value]) -> bool {
     ops.iter()
         .any(|op| op.get("index").is_some() || op.get("range").is_some())
 }
@@ -2089,13 +1712,11 @@ fn part_rels_path(path: &str) -> String {
     }
 }
 fn pivot_reads_sheet(xml: &str, name: &str) -> bool {
-    let mut nodes = Vec::new();
-    super::sheets::descendants(xml, &mut nodes);
-    nodes
+    all_nodes(xml)
         .into_iter()
-        .filter(|node| node.name == "worksheetSource")
-        .filter_map(|node| super::styles::attr(node.xml, "sheet"))
-        .any(|value| super::cells::decode_xml(value).to_lowercase() == name.to_lowercase())
+        .filter(|n| n.name == "worksheetSource")
+        .filter_map(|n| attr(n.xml, "sheet"))
+        .any(|v| decode_xml(v).to_lowercase() == name.to_lowercase())
 }
 
 /// SpreadsheetML in the transitional format and in the strict one.
@@ -2111,19 +1732,17 @@ const SPREADSHEET_NAMESPACES: [&str; 2] = [
 /// is not well-formed, a target that is not a package path, and a part too
 /// large to rewrite stop the save.
 fn shift_anchored_parts(
-    pkg: &mut super::package::PackageEditor<'_>,
+    pkg: &mut PackageEditor<'_>,
     sheet_path: &str,
     sheet_xml: &str,
     sheet_name: &str,
-    ops: &[serde_json::Value],
-    touched: &mut std::collections::HashSet<String>,
+    ops: &[Value],
+    touched: &mut HashSet<String>,
     pending: &mut Vec<PendingTableSync>,
 ) -> Result<(), String> {
     if !shifting(ops) {
         return Ok(());
     }
-    // Relationship ids are read under whatever prefix the scope of each
-    // reference binds to the relationships namespace.
     let elements: Vec<_> = super::scoped_xml::elements(sheet_xml, false, &|local| {
         matches!(
             local,
@@ -2131,18 +1750,17 @@ fn shift_anchored_parts(
         )
     })?
     .into_iter()
-    .filter(|element| {
-        element
-            .namespace
+    .filter(|el| {
+        el.namespace
             .as_deref()
-            .is_none_or(|namespace| SPREADSHEET_NAMESPACES.contains(&namespace))
+            .is_none_or(|ns| SPREADSHEET_NAMESPACES.contains(&ns))
     })
     .collect();
     let ids = |local: &str| -> Vec<String> {
         elements
             .iter()
-            .filter(|element| element.local == local)
-            .filter_map(|element| element.relationship_id.clone())
+            .filter(|el| el.local == local)
+            .filter_map(|el| el.relationship_id.clone())
             .filter(|id| !id.is_empty())
             .collect()
     };
@@ -2153,7 +1771,7 @@ fn shift_anchored_parts(
     for id in ids("tablePart") {
         parts.push((id, "table"));
     }
-    if elements.iter().any(|element| element.local == "oleObjects")
+    if elements.iter().any(|el| el.local == "oleObjects")
         && let Some(id) = ids("legacyDrawing").into_iter().next()
     {
         parts.push((id, "vml"));
@@ -2162,28 +1780,27 @@ fn shift_anchored_parts(
         return Ok(());
     }
     let rels_path = part_rels_path(sheet_path);
-    if !pkg.has(&rels_path)? {
+    let Some(rels) = pkg.read_optional(&rels_path)? else {
         return Ok(());
-    }
-    let rels = pkg.read_text(&rels_path)?;
+    };
     let relationships = super::scoped_xml::elements(&rels, true, &|local| {
         matches!(local, "Relationships" | "Relationship")
     })
     .map_err(|error| {
         format!("{rels_path} {error}, so its sheet's rows and columns cannot move.")
     })?;
-    if relationships.first().map(|element| element.local.as_str()) != Some("Relationships") {
+    if relationships.first().map(|el| el.local.as_str()) != Some("Relationships") {
         return Err(format!(
             "{rels_path} is not a relationships part, so its sheet's rows and columns cannot move."
         ));
     }
     let records: Vec<_> = relationships
         .iter()
-        .filter(|rel| rel.local == "Relationship")
+        .filter(|r| r.local == "Relationship")
         .collect();
     if records
         .iter()
-        .any(|rel| rel.attribute("Id").is_none() || rel.attribute("Target").is_none())
+        .any(|r| r.attribute("Id").is_none() || r.attribute("Target").is_none())
     {
         return Err(format!(
             "{rels_path} has a relationship without its Id or Target, so its sheet's rows and columns cannot move."
@@ -2192,8 +1809,8 @@ fn shift_anchored_parts(
     for (id, kind) in parts {
         let Some(target) = records
             .iter()
-            .find(|rel| rel.attribute("Id") == Some(id.as_str()))
-            .and_then(|rel| rel.attribute("Target"))
+            .find(|r| r.attribute("Id") == Some(id.as_str()))
+            .and_then(|r| r.attribute("Target"))
         else {
             continue;
         };
@@ -2231,54 +1848,33 @@ fn shift_anchored_parts(
             }
             _ => unreachable!(),
         };
-        if shifted != *xml {
-            pkg.write(&path, shifted)?;
-            touched.insert(path);
-        }
+        pkg.write_if_changed(&path, &xml, shifted, touched)?;
     }
     Ok(())
 }
 
 pub(super) fn apply(
-    pkg: &mut super::package::PackageEditor<'_>,
-    state: &mut super::state::PlannerState,
-    resolved: &serde_json::Value,
-    mut stylesheet: Option<&mut super::styles::StylesheetEditor>,
-    touched: &mut std::collections::HashSet<String>,
+    pkg: &mut PackageEditor<'_>,
+    state: &mut PlannerState,
+    resolved: &Value,
+    mut stylesheet: Option<&mut StylesheetEditor>,
+    touched: &mut HashSet<String>,
 ) -> Result<Vec<PendingTableSync>, String> {
     let mut pending = Vec::new();
-    let Some(groups) = resolved
-        .get("structuralOps")
-        .and_then(serde_json::Value::as_array)
-    else {
+    let Some(groups) = resolved.arr_f("structuralOps") else {
         return Ok(pending);
     };
-    let pivot_paths = if groups.iter().any(|group| {
-        group
-            .get("ops")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|ops| shifting(ops))
-    }) {
-        pkg.paths()?
+    let pivot_paths = if groups.iter().any(|g| g.arr_f("ops").is_some_and(shifting)) {
+        pkg.xml_parts_in("xl/pivotCache/")?
             .into_iter()
-            .filter(|path| {
-                path.starts_with("xl/pivotCache/pivotCacheDefinition")
-                    && path.ends_with(".xml")
-                    && !path["xl/pivotCache/".len()..].contains('/')
-            })
-            .collect::<Vec<_>>()
+            .filter(|p| p.starts_with("xl/pivotCache/pivotCacheDefinition"))
+            .collect()
     } else {
         Vec::new()
     };
     for group in groups {
-        let name = group
-            .get("sheetName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Structural operation has no sheetName.")?;
-        let ops = group
-            .get("ops")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("Structural operation has no ops.")?;
+        let name = group.req_str("sheetName", "Structural operation has no sheetName.")?;
+        let ops = group.req_arr("ops", "Structural operation has no ops.")?;
         if ops.is_empty() {
             continue;
         }
@@ -2295,7 +1891,7 @@ pub(super) fn apply(
             .worksheet_mut(name)
             .ok_or_else(|| format!("Sheet \"{name}\" was not loaded."))?;
         let path = sheet.path.clone();
-        sheet.xml = std::sync::Arc::new(structural_sheet(
+        sheet.xml = Arc::new(structural_sheet(
             &sheet.xml,
             name,
             ops,
@@ -2310,10 +1906,7 @@ pub(super) fn apply(
             if !chart && !other_sheet {
                 continue;
             }
-            let index = state
-                .worksheets
-                .iter()
-                .position(|entry| entry.path == other_path);
+            let index = state.worksheets.iter().position(|e| e.path == other_path);
             if index.is_none() && !pkg.can_patch(&other_path)? {
                 if pkg.contains_text(&other_path, name)? {
                     return Err(format!(
@@ -2322,10 +1915,9 @@ pub(super) fn apply(
                 }
                 continue;
             }
-            let original = if let Some(index) = index {
-                state.worksheets[index].xml.clone()
-            } else {
-                pkg.read_text(&other_path)?
+            let original = match index {
+                Some(i) => state.worksheets[i].xml.clone(),
+                None => pkg.read_text(&other_path)?,
             };
             let mut shifted = original.to_string();
             for op in ops {
@@ -2334,25 +1926,19 @@ pub(super) fn apply(
                         shifted =
                             materialize_broken_shared_formulas(&shifted, name, shift, axis, false)?;
                     }
-                    shifted = shift_qualified_formulas(
-                        &shifted,
-                        name,
-                        shift,
-                        axis,
-                        if chart {
-                            FormulaPart::Chart
-                        } else {
-                            FormulaPart::Worksheet
-                        },
-                    )?;
+                    let part = if chart {
+                        FormulaPart::Chart
+                    } else {
+                        FormulaPart::Worksheet
+                    };
+                    shifted = shift_qualified_formulas(&shifted, name, shift, axis, part)?;
                 }
             }
             if shifted != *original {
-                if let Some(index) = index {
-                    state.worksheets[index].xml = std::sync::Arc::new(shifted);
+                if let Some(i) = index {
+                    state.worksheets[i].xml = Arc::new(shifted);
                 } else {
-                    pkg.write(&other_path, shifted)?;
-                    touched.insert(other_path);
+                    pkg.write_touched(&other_path, shifted, touched)?;
                 }
             }
         }
@@ -2364,7 +1950,7 @@ pub(super) fn apply(
             }
         }
         if workbook != *state.workbook_xml {
-            state.workbook_xml = std::sync::Arc::new(workbook);
+            state.workbook_xml = Arc::new(workbook);
             pkg.write_shared("xl/workbook.xml", state.workbook_xml.clone())?;
             touched.insert("xl/workbook.xml".into());
         }
@@ -2373,12 +1959,9 @@ pub(super) fn apply(
 }
 
 fn decode_cell_text(raw: &str) -> String {
-    let xml = super::cells::decode_xml(raw)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let xml = decode_xml(raw).replace("\r\n", "\n").replace('\r', "\n");
     let bytes = xml.as_bytes();
-    let mut out = String::new();
-    let mut cursor = 0;
+    let (mut out, mut cursor) = (String::new(), 0);
     while cursor < bytes.len() {
         if bytes[cursor] == b'_'
             && bytes.get(cursor + 1) == Some(&b'x')
@@ -2402,18 +1985,14 @@ fn decode_cell_text(raw: &str) -> String {
 }
 
 fn shared_strings(xml: &str) -> Vec<String> {
-    let mut nodes = Vec::new();
-    super::sheets::descendants(xml, &mut nodes);
-    nodes
+    all_nodes(xml)
         .into_iter()
-        .filter(|node| node.name == "si")
+        .filter(|n| n.name == "si")
         .map(|item| {
-            let mut children = Vec::new();
-            super::sheets::descendants(item.inner, &mut children);
-            children
+            all_nodes(item.inner)
                 .into_iter()
-                .filter(|node| node.name == "t" && !node.xml.ends_with("/>"))
-                .map(|node| decode_cell_text(node.inner))
+                .filter(|n| n.name == "t" && !n.xml.ends_with("/>"))
+                .map(|n| decode_cell_text(n.inner))
                 .collect()
         })
         .collect()
@@ -2424,195 +2003,147 @@ enum Header {
     Text { text: String, plain: bool },
 }
 fn header_value(xml: &str, address: &str, strings: &[String]) -> Header {
-    let mut nodes = Vec::new();
-    super::sheets::descendants(xml, &mut nodes);
-    let Some(cell) = nodes
+    let Some(cell) = all_nodes(xml)
         .into_iter()
-        .find(|node| node.name == "c" && super::styles::attr(node.xml, "r") == Some(address))
+        .find(|n| n.name == "c" && attr(n.xml, "r") == Some(address))
     else {
         return Header::Blank;
     };
-    let mut content = Vec::new();
-    super::sheets::descendants(cell.inner, &mut content);
-    if content.iter().any(|node| node.name == "f") {
+    let content = all_nodes(cell.inner);
+    let kind = attr(cell.xml, "t");
+    if content.iter().any(|n| n.name == "f") || kind == Some("e") {
         return Header::Opaque;
     }
-    let kind = super::styles::attr(cell.xml, "t");
-    if kind == Some("e") {
-        return Header::Opaque;
-    }
+    let text_or_blank = |text: String, plain: bool| {
+        if text.is_empty() {
+            Header::Blank
+        } else {
+            Header::Text { text, plain }
+        }
+    };
     if kind == Some("inlineStr") {
         let text: String = content
             .iter()
-            .filter(|node| node.name == "t" && !node.xml.ends_with("/>"))
-            .map(|node| decode_cell_text(node.inner))
+            .filter(|n| n.name == "t" && !n.xml.ends_with("/>"))
+            .map(|n| decode_cell_text(n.inner))
             .collect();
-        return if text.is_empty() {
-            Header::Blank
-        } else {
-            Header::Text { text, plain: true }
-        };
+        return text_or_blank(text, true);
     }
     let Some(raw) = content
         .iter()
-        .find(|node| node.name == "v" && !node.xml.ends_with("/>"))
-        .map(|node| node.inner)
+        .find(|n| n.name == "v" && !n.xml.ends_with("/>"))
+        .map(|n| n.inner)
     else {
         return Header::Blank;
     };
-    if kind == Some("s") {
-        let text = raw
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| strings.get(index))
-            .cloned()
-            .unwrap_or_default();
-        return if text.is_empty() {
-            Header::Blank
-        } else {
-            Header::Text { text, plain: true }
-        };
-    }
-    if kind == Some("b") {
-        return Header::Text {
-            text: if raw == "1" {
-                "TRUE".into()
-            } else {
-                "FALSE".into()
-            },
+    match kind {
+        Some("s") => text_or_blank(
+            raw.parse::<usize>()
+                .ok()
+                .and_then(|i| strings.get(i))
+                .cloned()
+                .unwrap_or_default(),
+            true,
+        ),
+        Some("b") => Header::Text {
+            text: if raw == "1" { "TRUE" } else { "FALSE" }.into(),
             plain: false,
-        };
-    }
-    let text = if kind == Some("str") {
-        decode_cell_text(raw)
-    } else {
-        super::cells::decode_xml(raw)
-    };
-    if text.is_empty() {
-        Header::Blank
-    } else {
-        Header::Text {
-            text,
-            plain: kind == Some("str"),
-        }
+        },
+        Some("str") => text_or_blank(decode_cell_text(raw), true),
+        _ => text_or_blank(decode_xml(raw), false),
     }
 }
 fn write_header(xml: &str, row: usize, column: usize, text: &str) -> Result<String, String> {
-    let address = super::cells::address(row + 1, column);
-    let mut nodes = Vec::new();
-    super::sheets::descendants(xml, &mut nodes);
-    let existing = nodes.iter().find(|node| {
-        node.name == "c" && super::styles::attr(node.xml, "r") == Some(address.as_str())
-    });
-    let style = existing.and_then(|cell| super::styles::attr(cell.xml, "s"));
-    let value = serde_json::json!({"value":text});
-    let replacement = super::cells::serialize_styled_cell(&address, &value, style, None, None)?;
+    let addr = address(row + 1, column);
+    let nodes = all_nodes(xml);
+    let existing = nodes
+        .iter()
+        .find(|n| n.name == "c" && attr(n.xml, "r") == Some(addr.as_str()));
+    let style = existing.and_then(|c| attr(c.xml, "s"));
+    let replacement = serialize_styled_cell(
+        &addr,
+        &serde_json::json!({"value": text}),
+        style,
+        None,
+        None,
+    )?;
     if let Some(cell) = existing {
-        let at = cell.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        return Ok(format!(
-            "{}{}{}",
-            &xml[..at],
-            replacement,
-            &xml[at + cell.xml.len()..]
-        ));
+        return Ok(splice_slice(xml, cell.xml, &replacement));
     }
-    if let Some(target_row) = nodes.iter().find(|node| {
-        node.name == "row"
-            && super::styles::attr(node.xml, "r").and_then(|v| v.parse::<usize>().ok())
-                == Some(row + 1)
+    if let Some(target_row) = nodes.iter().find(|n| {
+        n.name == "row" && attr(n.xml, "r").and_then(|v| v.parse::<usize>().ok()) == Some(row + 1)
     }) {
-        let at = target_row.xml.as_ptr() as usize - xml.as_ptr() as usize;
         if target_row.xml.ends_with("/>") {
             let opened = &target_row.xml[..target_row.xml.len() - 2];
-            return Ok(format!(
-                "{}{}>{replacement}</row>{}",
-                &xml[..at],
-                opened,
-                &xml[at + target_row.xml.len()..]
+            return Ok(splice_slice(
+                xml,
+                target_row.xml,
+                &format!("{opened}>{replacement}</row>"),
             ));
         }
-        let siblings = super::style_entries::children(target_row.inner);
-        let column_number = i64::try_from(column).map_err(|_| "Invalid table header column.")?;
-        let insert = siblings
+        let col_num = i64::try_from(column).map_err(|_| "Invalid table header column.")?;
+        let insert = children(target_row.inner)
             .iter()
-            .find(|cell| {
-                cell.name == "c"
-                    && super::styles::attr(cell.xml, "r")
+            .find(|c| {
+                c.name == "c"
+                    && attr(c.xml, "r")
                         .and_then(parse_cell)
-                        .is_some_and(|coord| coord.column > column_number)
+                        .is_some_and(|coord| coord.column > col_num)
             })
-            .map(|cell| cell.xml.as_ptr() as usize - xml.as_ptr() as usize)
-            .unwrap_or(
-                target_row.inner.as_ptr() as usize - xml.as_ptr() as usize + target_row.inner.len(),
-            );
-        return Ok(format!("{}{replacement}{}", &xml[..insert], &xml[insert..]));
+            .map(|c| span_in(xml, c.xml).0)
+            .unwrap_or(span_in(xml, target_row.inner).1);
+        return Ok(insert_at(xml, insert, &replacement));
     }
     let data = nodes
         .iter()
-        .find(|node| node.name == "sheetData")
+        .find(|n| n.name == "sheetData")
         .ok_or("Worksheet has no sheetData element.")?;
-    let at = data.xml.as_ptr() as usize - xml.as_ptr() as usize;
     let new_row = format!("<row r=\"{}\">{replacement}</row>", row + 1);
     if data.xml.ends_with("/>") {
         let opened = &data.xml[..data.xml.len() - 2];
-        Ok(format!(
-            "{}{}>{new_row}</sheetData>{}",
-            &xml[..at],
-            opened,
-            &xml[at + data.xml.len()..]
+        Ok(splice_slice(
+            xml,
+            data.xml,
+            &format!("{opened}>{new_row}</sheetData>"),
         ))
     } else {
-        let insert = data.inner.as_ptr() as usize - xml.as_ptr() as usize + data.inner.len();
-        Ok(format!("{}{new_row}{}", &xml[..insert], &xml[insert..]))
+        Ok(insert_at(xml, span_in(xml, data.inner).1, &new_row))
     }
 }
 fn rename_table_column(xml: &str, id: u64, name: &str) -> String {
-    let mut nodes = Vec::new();
-    super::sheets::descendants(xml, &mut nodes);
-    if let Some(column) = nodes.into_iter().find(|node| {
-        node.name == "tableColumn"
-            && super::styles::attr(node.xml, "id").and_then(|s| s.parse::<u64>().ok()) == Some(id)
-    }) && super::styles::attr(column.xml, "name").is_some()
+    if let Some(col) = all_nodes(xml).into_iter().find(|n| {
+        n.name == "tableColumn" && attr(n.xml, "id").and_then(|s| s.parse::<u64>().ok()) == Some(id)
+    }) && attr(col.xml, "name").is_some()
     {
-        let start = column.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        let replacement = super::sheets::set_attribute(column.xml, "name", Some(name));
-        return format!(
-            "{}{}{}",
-            &xml[..start],
-            replacement,
-            &xml[start + column.xml.len()..]
-        );
+        return splice_slice(xml, col.xml, &set_attribute(col.xml, "name", Some(name)));
     }
     xml.to_owned()
 }
 
 pub(super) fn sync_tables(
-    pkg: &mut super::package::PackageEditor<'_>,
-    state: &mut super::state::PlannerState,
+    pkg: &mut PackageEditor<'_>,
+    state: &mut PlannerState,
     pending: Vec<PendingTableSync>,
-    touched: &mut std::collections::HashSet<String>,
+    touched: &mut HashSet<String>,
 ) -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
-    let strings = if pkg.has("xl/sharedStrings.xml")? {
-        shared_strings(&pkg.read_text("xl/sharedStrings.xml")?)
-    } else {
-        Vec::new()
-    };
+    let strings = pkg
+        .read_optional("xl/sharedStrings.xml")?
+        .map(|s| shared_strings(&s))
+        .unwrap_or_default();
     for sync in pending {
         let Some(sheet) = state.worksheet_mut(&sync.sheet_name) else {
             continue;
         };
         let mut worksheet = sheet.xml.to_string();
         let mut table = pkg.read_text(&sync.part_path)?.to_string();
-        let mut nodes = Vec::new();
-        super::sheets::descendants(&table, &mut nodes);
-        let mut names: std::collections::HashSet<String> = nodes
+        let mut names: HashSet<String> = all_nodes(&table)
             .into_iter()
-            .filter(|node| node.name == "tableColumn")
-            .filter_map(|node| super::styles::attr(node.xml, "name"))
-            .map(|name| super::cells::decode_xml(name).to_lowercase())
+            .filter(|n| n.name == "tableColumn")
+            .filter_map(|n| attr(n.xml, "name"))
+            .map(|n| decode_xml(n).to_lowercase())
             .collect();
         for insertion in sync.insertions {
             let Some(row) = insertion.header_row else {
@@ -2622,25 +2153,24 @@ pub(super) fn sync_tables(
             for column in insertion.columns {
                 let index =
                     usize::try_from(column.column).map_err(|_| "Invalid table header column.")?;
-                let address = super::cells::address(row + 1, index);
-                match header_value(&worksheet, &address, &strings) {
+                let addr = address(row + 1, index);
+                match header_value(&worksheet, &addr, &strings) {
                     Header::Blank => {
                         worksheet = write_header(&worksheet, row, index, &column.name)?
                     }
                     Header::Opaque => {}
                     Header::Text { text, plain } => {
-                        let available = |candidate: &str| {
-                            candidate.to_lowercase() == column.name.to_lowercase()
-                                || !names.contains(&candidate.to_lowercase())
+                        let available = |c: &str| {
+                            c.to_lowercase() == column.name.to_lowercase()
+                                || !names.contains(&c.to_lowercase())
                         };
                         let mut unique = text.clone();
                         if !available(&unique) {
                             let mut suffix = 2usize;
-                            loop {
+                            while {
                                 unique = format!("{text}{suffix}");
-                                if available(&unique) {
-                                    break;
-                                }
+                                !available(&unique)
+                            } {
                                 suffix += 1;
                             }
                         }
@@ -2659,9 +2189,8 @@ pub(super) fn sync_tables(
                 }
             }
         }
-        sheet.xml = std::sync::Arc::new(worksheet);
-        pkg.write(&sync.part_path, table)?;
-        touched.insert(sync.part_path);
+        sheet.xml = Arc::new(worksheet);
+        pkg.write_touched(&sync.part_path, table, touched)?;
     }
     Ok(())
 }
@@ -2758,39 +2287,14 @@ mod tests {
         assert!(result.contains("<c r=\"B4\"><v>2</v></c>"));
         assert!(result.contains("<mergeCell ref=\"A1:A4\"/>"));
     }
-    struct Source {
-        entries: Vec<(String, String)>,
-        too_large: Vec<String>,
-    }
-    impl super::super::package::EntrySource for Source {
-        fn paths(&mut self) -> Result<Vec<String>, String> {
-            Ok(self.entries.iter().map(|(path, _)| path.clone()).collect())
-        }
-        fn read_text(&mut self, path: &str) -> Result<std::sync::Arc<String>, String> {
-            self.entries
-                .iter()
-                .find(|(name, _)| name == path)
-                .map(|(_, xml)| std::sync::Arc::new(xml.clone()))
-                .ok_or_else(|| format!("missing {path}"))
-        }
-        fn can_patch(&mut self, path: &str) -> Result<bool, String> {
-            Ok(!self.too_large.iter().any(|large| large == path))
-        }
-        fn contains_text(&mut self, path: &str, needle: &str) -> Result<bool, String> {
-            Ok(self.read_text(path)?.contains(needle))
-        }
-        fn release_text(&mut self, _: &str) {}
-        fn short_date_pattern(&mut self) -> Result<String, String> {
-            Ok("m/d/yyyy".into())
-        }
-    }
+    use super::super::package::MemSource;
 
     const DRAWING: &str = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to></xdr:twoCellAnchor></xdr:wsDr>"#;
     const TABLE: &str = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A3:B5"><autoFilter ref="A3:B5"/><tableColumns count="2"><tableColumn id="1" name="A"/><tableColumn id="2" name="B"/></tableColumns></table>"#;
 
     /// A one-sheet package whose worksheet points at a drawing and a table
     /// through `prefix:id`, with `rels` as its relationship part (or none).
-    fn package(prefix: &str, rels: Option<&str>) -> Source {
+    fn package(prefix: &str, rels: Option<&str>) -> MemSource {
         package_with_sheet(
             format!(
                 r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:{prefix}="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="3"><c r="A3"><v>7</v></c></row></sheetData><drawing {prefix}:id="rId1"/><tableParts count="1"><tablePart {prefix}:id="rId2"/></tableParts></worksheet>"#
@@ -2799,7 +2303,7 @@ mod tests {
         )
     }
 
-    fn package_with_sheet(sheet: String, rels: Option<&str>) -> Source {
+    fn package_with_sheet(sheet: String, rels: Option<&str>) -> MemSource {
         let mut entries = vec![
             ("xl/workbook.xml".to_string(), r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_string()),
             ("xl/_rels/workbook.xml.rels".to_string(), r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string()),
@@ -2810,25 +2314,19 @@ mod tests {
         if let Some(rels) = rels {
             entries.push(("xl/worksheets/_rels/sheet1.xml.rels".into(), rels.into()));
         }
-        Source {
-            entries,
-            too_large: Vec::new(),
-        }
+        MemSource::new(entries)
     }
 
     const BOTH_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
 
     /// Replays `ops` on sheet "Data" and returns the sheet, drawing and
     /// table parts as the save would write them.
-    fn replay(
-        source: &mut Source,
-        ops: serde_json::Value,
-    ) -> Result<(String, String, String), String> {
-        let mut pkg = super::super::package::PackageEditor::new(source);
-        let mut state = super::super::state::PlannerState::new(&mut pkg)?;
+    fn replay(source: &mut MemSource, ops: Value) -> Result<(String, String, String), String> {
+        let mut pkg = PackageEditor::new(source);
+        let mut state = PlannerState::new(&mut pkg)?;
         let request = serde_json::json!({"structuralOps":[{"sheetName":"Data","ops":ops}]});
         state.load_referenced_sheets(&mut pkg, &request)?;
-        let mut touched = std::collections::HashSet::new();
+        let mut touched = HashSet::new();
         apply(&mut pkg, &mut state, &request, None, &mut touched)?;
         let sheet = state.worksheet("Data").unwrap().xml.to_string();
         let drawing = pkg.read_text("xl/drawings/drawing1.xml")?.to_string();

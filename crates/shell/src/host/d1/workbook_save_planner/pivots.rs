@@ -1,7 +1,12 @@
-use jscompat::TryJsRegex;
-use std::collections::HashSet;
-
 use super::package::PackageEditor;
+use super::state::{PlannerState, resolve_rel_target};
+use super::xml::{
+    JsonExt, ensure_root_xmlns_r, escape, find_cap, find_span, insert_at, is_match, max_u64_cap,
+    parse_rels, regex, splice,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::Arc;
 pub(super) mod formula;
 mod model;
 mod records;
@@ -9,14 +14,7 @@ mod relayout;
 mod table;
 mod validation;
 
-pub(super) fn escape_attribute(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
+pub(super) use super::xml::escape as escape_attribute;
 
 pub(super) fn allocate_part_path(
     pkg: &mut PackageEditor<'_>,
@@ -35,9 +33,7 @@ pub(super) fn allocate_part_path(
             max = max.max(value);
         }
     }
-    let next = max
-        .checked_add(1)
-        .ok_or_else(|| "Part number overflow.".to_owned())?;
+    let next = max.checked_add(1).ok_or("Part number overflow.")?;
     Ok(format!("{prefix}{next}{suffix}"))
 }
 
@@ -73,25 +69,21 @@ pub(super) fn append_relationship(
     target: &str,
     external: bool,
 ) -> Result<String, String> {
-    let exists = pkg.has(path)?;
-    let xml = if exists {
-        pkg.read_text(path)?.as_str().to_owned()
-    } else {
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>".to_owned()
-    };
-    let re = regex(r#"\bId\s*=\s*(["'])rId(\d+)\1"#)?;
+    let existing = pkg.read_optional(path)?;
+    let exists = existing.is_some();
+    let xml = existing.as_deref().map_or(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>",
+        String::as_str,
+    );
     let mut used = HashSet::new();
-    for found in re.try_find_iter(&xml) {
-        let found = found.map_err(|e| e.to_string())?;
-        if let Some(number) = found.get(2) {
+    for found in regex(r#"\bId\s*=\s*(["'])rId(\d+)\1"#)?.try_find_iter(xml) {
+        if let Some(number) = found.map_err(|e| e.to_string())?.get(2) {
             used.insert(format!("rId{number}"));
         }
     }
     let mut n = 1_u64;
     while used.contains(&format!("rId{n}")) {
-        n = n
-            .checked_add(1)
-            .ok_or_else(|| "Relationship id overflow.".to_owned())?;
+        n = n.checked_add(1).ok_or("Relationship id overflow.")?;
     }
     let id = format!("rId{n}");
     let index = xml
@@ -99,15 +91,15 @@ pub(super) fn append_relationship(
         .ok_or_else(|| format!("{path} is not a relationships part."))?;
     let element = format!(
         "<Relationship Id=\"{id}\" Type=\"{}\" Target=\"{}\"{}/>",
-        escape_attribute(kind),
-        escape_attribute(target),
+        escape(kind),
+        escape(target),
         if external {
             " TargetMode=\"External\""
         } else {
             ""
         }
     );
-    let patched = format!("{}{element}{}", &xml[..index], &xml[index..]);
+    let patched = insert_at(xml, index, &element);
     if exists {
         pkg.write(path, patched)?;
     } else {
@@ -130,15 +122,13 @@ pub(super) fn register_content_type_override(
     }
     let index = xml
         .rfind("</Types>")
-        .ok_or_else(|| "[Content_Types].xml is malformed.".to_owned())?;
+        .ok_or("[Content_Types].xml is malformed.")?;
     let element = format!(
         "<Override PartName=\"{}\" ContentType=\"{}\"/>",
-        escape_attribute(&part_name),
-        escape_attribute(content_type)
+        escape(&part_name),
+        escape(content_type)
     );
-    pkg.write(PATH, format!("{}{element}{}", &xml[..index], &xml[index..]))?;
-    touched.insert(PATH.to_owned());
-    Ok(())
+    pkg.write_touched(PATH, insert_at(&xml, index, &element), touched)
 }
 
 const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -150,50 +140,17 @@ const PIVOT_RECORDS_CONTENT: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";
 
 fn add_workbook_cache(xml: &str, cache_id: u64, rel_id: &str) -> Result<String, String> {
-    let root = regex(r#"<(?![?!])(?:[^>"']|"[^"]*"|'[^']*')*?/?>"#)?;
-    let found = root
-        .try_find_iter(xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let mut xml = if let Some(found) = found {
-        let tag = found.as_str();
-        let has_r = regex(r#"\bxmlns:r\s*="#)?
-            .try_test(tag)
-            .map_err(|e| e.to_string())?;
-        if has_r {
-            xml.to_owned()
-        } else {
-            let name_end = tag
-                .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-                .unwrap_or(tag.len());
-            let tag = format!(
-                "{} xmlns:r=\"{OFFICE_REL}\"{}",
-                &tag[..name_end],
-                &tag[name_end..]
-            );
-            format!("{}{}{}", &xml[..found.start()], tag, &xml[found.end()..])
-        }
-    } else {
-        xml.to_owned()
-    };
+    let mut xml = ensure_root_xmlns_r(xml, OFFICE_REL)?;
     let entry = format!("<pivotCache cacheId=\"{cache_id}\" r:id=\"{rel_id}\"/>");
     if let Some(index) = xml.find("</pivotCaches>") {
         xml.insert_str(index, &entry);
         return Ok(xml);
     }
-    let element = format!("<pivotCaches>{entry}</pivotCaches>");
-    let ext = regex(r#"<extLst\b"#)?;
-    let ext_at = ext
-        .try_find_iter(&xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?
-        .map(|m| m.start());
-    let index = ext_at
+    let index = find_span(&xml, r#"<extLst\b"#)?
+        .map(|m| m.0)
         .or_else(|| xml.rfind("</workbook>"))
-        .ok_or_else(|| "xl/workbook.xml is malformed.".to_owned())?;
-    xml.insert_str(index, &element);
+        .ok_or("xl/workbook.xml is malformed.")?;
+    xml.insert_str(index, &format!("<pivotCaches>{entry}</pivotCaches>"));
     Ok(xml)
 }
 
@@ -213,57 +170,57 @@ pub(super) fn install_pivot_parts<F>(
 where
     F: FnOnce(&str) -> Result<String, String>,
 {
+    let link = |pkg: &mut PackageEditor<'_>,
+                from: &str,
+                kind: &str,
+                to: &str,
+                touched: &mut HashSet<String>|
+     -> Result<String, String> {
+        let rels = rels_path_for(from);
+        let id = append_relationship(
+            pkg,
+            &rels,
+            &format!("{OFFICE_REL}/{kind}"),
+            &relative_target(from, to),
+            false,
+        )?;
+        touched.insert(rels);
+        Ok(id)
+    };
     let records_path = allocate_part_path(pkg, "xl/pivotCache/pivotCacheRecords", ".xml")?;
-    pkg.add(&records_path, records_xml);
-    touched.insert(records_path.clone());
+    pkg.add_touched(&records_path, records_xml, touched);
     register_content_type_override(pkg, &records_path, PIVOT_RECORDS_CONTENT, touched)?;
 
     let cache_path = allocate_part_path(pkg, "xl/pivotCache/pivotCacheDefinition", ".xml")?;
-    let cache_rels = rels_path_for(&cache_path);
-    let records_id = append_relationship(
+    let records_id = link(
         pkg,
-        &cache_rels,
-        &format!("{OFFICE_REL}/pivotCacheRecords"),
-        &relative_target(&cache_path, &records_path),
-        false,
+        &cache_path,
+        "pivotCacheRecords",
+        &records_path,
+        touched,
     )?;
-    touched.insert(cache_rels);
-    pkg.add(&cache_path, cache_xml(&records_id)?);
-    touched.insert(cache_path.clone());
+    pkg.add_touched(&cache_path, cache_xml(&records_id)?, touched);
     register_content_type_override(pkg, &cache_path, PIVOT_CACHE_CONTENT, touched)?;
 
     let table_path = allocate_part_path(pkg, "xl/pivotTables/pivotTable", ".xml")?;
-    let table_rels = rels_path_for(&table_path);
-    append_relationship(
+    link(
         pkg,
-        &table_rels,
-        &format!("{OFFICE_REL}/pivotCacheDefinition"),
-        &relative_target(&table_path, &cache_path),
-        false,
+        &table_path,
+        "pivotCacheDefinition",
+        &cache_path,
+        touched,
     )?;
-    touched.insert(table_rels);
-    pkg.add(&table_path, table_xml);
-    touched.insert(table_path.clone());
+    pkg.add_touched(&table_path, table_xml, touched);
     register_content_type_override(pkg, &table_path, PIVOT_TABLE_CONTENT, touched)?;
 
-    let sheet_rels = rels_path_for(worksheet_path);
-    append_relationship(
+    link(pkg, worksheet_path, "pivotTable", &table_path, touched)?;
+    let id = link(
         pkg,
-        &sheet_rels,
-        &format!("{OFFICE_REL}/pivotTable"),
-        &relative_target(worksheet_path, &table_path),
-        false,
+        "xl/workbook.xml",
+        "pivotCacheDefinition",
+        &cache_path,
+        touched,
     )?;
-    touched.insert(sheet_rels);
-    let workbook_rels = "xl/_rels/workbook.xml.rels";
-    let id = append_relationship(
-        pkg,
-        workbook_rels,
-        &format!("{OFFICE_REL}/pivotCacheDefinition"),
-        &relative_target("xl/workbook.xml", &cache_path),
-        false,
-    )?;
-    touched.insert(workbook_rels.to_owned());
     add_workbook_cache(workbook_xml, cache_id, &id)
 }
 
@@ -291,10 +248,10 @@ pub(super) fn build_cache_definition(
     for field in fields {
         let items = match field.items {
             Some(items) if !items.is_empty() => {
-                let mut children = String::new();
-                for item in items {
-                    children.push_str(&format!("<s v=\"{}\"/>", escape_attribute(item)));
-                }
+                let children: String = items
+                    .iter()
+                    .map(|i| format!("<s v=\"{}\"/>", escape(i)))
+                    .collect();
                 format!(
                     "<sharedItems count=\"{}\">{children}</sharedItems>",
                     items.len()
@@ -304,19 +261,19 @@ pub(super) fn build_cache_definition(
         };
         body.push_str(&format!(
             "<cacheField name=\"{}\" numFmtId=\"0\">{items}</cacheField>",
-            escape_attribute(field.name)
+            escape(field.name)
         ));
     }
     for field in calculated {
         body.push_str(&format!(
             "<cacheField name=\"{}\" formula=\"{}\" databaseField=\"0\" numFmtId=\"0\"/>",
-            escape_attribute(field.name),
-            escape_attribute(field.formula)
+            escape(field.name),
+            escape(field.formula)
         ));
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{OFFICE_REL}\" r:id=\"{records_id}\" refreshedBy=\"seuoffice\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" recordCount=\"{record_count}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{source_ref}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{body}</cacheFields></pivotCacheDefinition>",
-        escape_attribute(source_sheet),
+        escape(source_sheet),
         fields.len() + calculated.len()
     )
 }
@@ -355,59 +312,36 @@ pub(super) fn build_pivot_filters(filters: &[PivotFilter<'_>]) -> String {
     if filters.is_empty() {
         return String::new();
     }
-    let mut entries = String::new();
-    for (index, filter) in filters.iter().enumerate() {
-        let id = index + 1;
-        let number = jscompat::number_to_string;
-        let entry = match filter {
-            PivotFilter::Label { field, op, value } => {
-                let (kind, wildcard) = match op {
-                    LabelOp::Equal => ("captionEqual", (*value).to_owned()),
-                    LabelOp::Contains => ("captionContains", format!("*{value}*")),
-                    LabelOp::BeginsWith => ("captionBeginsWith", format!("{value}*")),
-                };
-                format!(
-                    "<filter fld=\"{}\" type=\"{kind}\" evalOrder=\"-1\" id=\"{id}\" stringValue1=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters><customFilter val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
-                    number(*field),
-                    escape_attribute(value),
-                    escape_attribute(&wildcard)
-                )
+    let num = jscompat::number_to_string;
+    let entries: String = filters
+        .iter()
+        .enumerate()
+        .map(|(i, filter)| {
+            let id = i + 1;
+            match filter {
+                PivotFilter::Label { field, op, value } => {
+                    let (kind, wc) = match op {
+                        LabelOp::Equal => ("captionEqual", (*value).to_owned()),
+                        LabelOp::Contains => ("captionContains", format!("*{value}*")),
+                        LabelOp::BeginsWith => ("captionBeginsWith", format!("{value}*")),
+                    };
+                    format!("<filter fld=\"{}\" type=\"{kind}\" evalOrder=\"-1\" id=\"{id}\" stringValue1=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters><customFilter val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>", num(*field), escape(value), escape(&wc))
+                }
+                PivotFilter::Top { field, data_field, count } => format!(
+                    "<filter fld=\"{}\" type=\"count\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><top10 val=\"{}\"/></filterColumn></autoFilter></filter>",
+                    num(*field), num(*data_field), num(*count)
+                ),
+                PivotFilter::Greater { field, data_field, from } => format!(
+                    "<filter fld=\"{}\" type=\"valueGreaterThan\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters><customFilter operator=\"greaterThan\" val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
+                    num(*field), num(*data_field), num(*from)
+                ),
+                PivotFilter::Between { field, data_field, from, to } => format!(
+                    "<filter fld=\"{}\" type=\"valueBetween\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/><customFilter operator=\"lessThanOrEqual\" val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
+                    num(*field), num(*data_field), num(*from), num(*to)
+                ),
             }
-            PivotFilter::Top {
-                field,
-                data_field,
-                count,
-            } => format!(
-                "<filter fld=\"{}\" type=\"count\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><top10 val=\"{}\"/></filterColumn></autoFilter></filter>",
-                number(*field),
-                number(*data_field),
-                number(*count)
-            ),
-            PivotFilter::Greater {
-                field,
-                data_field,
-                from,
-            } => format!(
-                "<filter fld=\"{}\" type=\"valueGreaterThan\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters><customFilter operator=\"greaterThan\" val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
-                number(*field),
-                number(*data_field),
-                number(*from)
-            ),
-            PivotFilter::Between {
-                field,
-                data_field,
-                from,
-                to,
-            } => format!(
-                "<filter fld=\"{}\" type=\"valueBetween\" evalOrder=\"-1\" id=\"{id}\" iMeasureFld=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/><customFilter operator=\"lessThanOrEqual\" val=\"{}\"/></customFilters></filterColumn></autoFilter></filter>",
-                number(*field),
-                number(*data_field),
-                number(*from),
-                number(*to)
-            ),
-        };
-        entries.push_str(&entry);
-    }
+        })
+        .collect();
     format!("<filters count=\"{}\">{entries}</filters>", filters.len())
 }
 
@@ -417,8 +351,8 @@ pub(super) struct AxisLine {
 }
 
 pub(super) fn build_axis_items(lines: &[AxisLine], levels: usize, tag: &str) -> String {
-    let mut carried: Vec<Option<usize>> = vec![None; levels];
-    let mut children = String::new();
+    let (mut carried, mut children): (Vec<Option<usize>>, String) =
+        (vec![None; levels], String::new());
     for line in lines {
         let mut repeat = 0;
         while repeat + 1 < line.members.len()
@@ -461,24 +395,21 @@ pub(super) fn build_axis_pivot_field(
     tabular: bool,
     hidden: &HashSet<usize>,
 ) -> String {
-    let mut items = String::new();
-    for index in 0..item_count {
-        items.push_str(&format!(
-            "<item x=\"{index}\"{}/>",
-            if hidden.contains(&index) {
-                " h=\"1\""
-            } else {
-                ""
-            }
-        ));
-    }
+    let items: String = (0..item_count)
+        .map(|i| {
+            format!(
+                "<item x=\"{i}\"{}/>",
+                if hidden.contains(&i) { " h=\"1\"" } else { "" }
+            )
+        })
+        .collect();
+    let shape = if tabular {
+        " compact=\"0\" outline=\"0\""
+    } else {
+        ""
+    };
     format!(
-        "<pivotField axis=\"{axis}\" showAll=\"0\"{}><items count=\"{}\">{items}<item t=\"default\"/></items></pivotField>",
-        if tabular {
-            " compact=\"0\" outline=\"0\""
-        } else {
-            ""
-        },
+        "<pivotField axis=\"{axis}\" showAll=\"0\"{shape}><items count=\"{}\">{items}<item t=\"default\"/></items></pivotField>",
         item_count + 1
     )
 }
@@ -488,7 +419,6 @@ struct Cell {
     col: i64,
     row: i64,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Area {
     start: Cell,
@@ -521,8 +451,7 @@ fn parse_cell(input: &str) -> Result<Cell, String> {
 fn parse_area(input: &str) -> Result<Area, String> {
     let value = input.trim().to_ascii_uppercase();
     let mut parts = value.split(':');
-    let first = parts.next().unwrap_or("");
-    let Some(second) = parts.next() else {
+    let (first, Some(second)) = (parts.next().unwrap_or(""), parts.next()) else {
         return Err(format!("Cannot parse area ref \"{input}\"."));
     };
     if parts.next().is_some() {
@@ -535,8 +464,7 @@ fn parse_area(input: &str) -> Result<Area, String> {
 }
 
 fn cell_label(cell: Cell) -> String {
-    let mut col = cell.col + 1;
-    let mut letters = Vec::new();
+    let (mut col, mut letters) = (cell.col + 1, Vec::new());
     while col > 0 {
         col -= 1;
         letters.push((b'A' + (col % 26) as u8) as char);
@@ -548,7 +476,6 @@ fn cell_label(cell: Cell) -> String {
         cell.row + 1
     )
 }
-
 fn area_label(area: Area) -> String {
     format!("{}:{}", cell_label(area.start), cell_label(area.end))
 }
@@ -579,55 +506,33 @@ fn added_areas(old: Area, new: Area) -> Vec<Area> {
     result
 }
 
-fn regex(pattern: &str) -> Result<TryJsRegex, String> {
-    TryJsRegex::new(pattern, "").map_err(|e| e.to_string())
-}
-
 fn has_content(xml: &str, area: Area) -> Result<bool, String> {
     let rows = regex(r#"<row\b([^>]*?)>([\s\S]*?)</row>"#)?;
-    let row_ref = regex(r#"\br="(\d+)""#)?;
     let cells = regex(r#"<c\b([^>]*?)(?:/>|>[\s\S]*?</c>)"#)?;
-    let cell_ref = regex(r#"\br="([A-Z]+\d+)""#)?;
-    let content = regex(r#"<v[^>]*>|<is>"#)?;
     for row in rows.try_find_iter(xml) {
         let row = row.map_err(|e| e.to_string())?;
-        let attrs = row.get(1).unwrap_or("");
-        let Some(r) = row_ref
-            .try_find_iter(attrs)
-            .next()
-            .transpose()
-            .map_err(|e| e.to_string())?
+        let Some(index) = find_cap(row.get(1).unwrap_or(""), r#"\br="(\d+)""#, 1)?
+            .and_then(|v| v.parse::<i64>().ok())
         else {
             continue;
         };
-        let Some(index) = r.get(1).and_then(|v| v.parse::<i64>().ok()) else {
-            continue;
-        };
-        let index = index - 1;
-        if index < area.start.row || index > area.end.row {
+        if index - 1 < area.start.row || index - 1 > area.end.row {
             continue;
         }
         for cell in cells.try_find_iter(row.get(2).unwrap_or("")) {
             let cell = cell.map_err(|e| e.to_string())?;
-            let Some(address) = cell_ref
-                .try_find_iter(cell.get(1).unwrap_or(""))
-                .next()
-                .transpose()
-                .map_err(|e| e.to_string())?
+            let Some(reference) = find_cap(cell.get(1).unwrap_or(""), r#"\br="([A-Z]+\d+)""#, 1)?
             else {
                 continue;
             };
-            let Some(reference) = address.get(1) else {
-                continue;
-            };
-            let parsed = parse_cell(reference)?;
+            let parsed = parse_cell(&reference)?;
             if parsed.col < area.start.col
                 || parsed.col > area.end.col
                 || cell.as_str().ends_with("/>")
             {
                 continue;
             }
-            if content.try_test(cell.as_str()).map_err(|e| e.to_string())? {
+            if is_match(cell.as_str(), r#"<v[^>]*>|<is>"#)? {
                 return Ok(true);
             }
         }
@@ -642,16 +547,14 @@ pub(super) fn validate_pivot_growth(
     new_ref: &str,
     worksheet_xml: Option<&str>,
 ) -> Result<(), String> {
-    let old = parse_area(current_ref)?;
-    let new = parse_area(new_ref)?;
+    let (old, new) = (parse_area(current_ref)?, parse_area(new_ref)?);
     if old.start != new.start {
         return Err(format!(
             "Pivot \"{new_ref}\" cannot change its top-left cell during refresh."
         ));
     }
     if new.end.row > old.end.row || new.end.col > old.end.col {
-        let xml = worksheet_xml
-            .ok_or_else(|| "Pivot expansion needs a resolved worksheet path.".to_owned())?;
+        let xml = worksheet_xml.ok_or("Pivot expansion needs a resolved worksheet path.")?;
         for area in added_areas(old, new) {
             if has_content(xml, area)? {
                 return Err(format!(
@@ -666,8 +569,7 @@ pub(super) fn validate_pivot_growth(
 
 /// Replaces only the location reference, preserving the rest of the pivot part.
 pub(super) fn update_pivot_location(xml: &str, new_ref: &str) -> Result<String, String> {
-    let location = regex(r#"<location\b([^>]*)\bref="[^"]*"([^>]*)>"#)?;
-    let Some(found) = location
+    let Some(found) = regex(r#"<location\b([^>]*)\bref="[^"]*"([^>]*)>"#)?
         .try_find_iter(xml)
         .next()
         .transpose()
@@ -675,55 +577,38 @@ pub(super) fn update_pivot_location(xml: &str, new_ref: &str) -> Result<String, 
     else {
         return Ok(xml.to_owned());
     };
-    let mut output = String::with_capacity(xml.len() + new_ref.len());
-    output.push_str(&xml[..found.start()]);
-    output.push_str("<location");
-    output.push_str(found.get(1).unwrap_or(""));
-    output.push_str("ref=\"");
-    output.push_str(new_ref);
-    output.push('"');
-    output.push_str(found.get(2).unwrap_or(""));
-    output.push('>');
-    output.push_str(&xml[found.end()..]);
-    Ok(output)
+    Ok(splice(
+        xml,
+        found.start(),
+        found.end(),
+        &format!(
+            "<location{}ref=\"{new_ref}\"{}>",
+            found.get(1).unwrap_or(""),
+            found.get(2).unwrap_or("")
+        ),
+    ))
 }
 
 fn pivot_table_for_cache(
     pkg: &mut PackageEditor<'_>,
     cache_path: &str,
 ) -> Result<Option<String>, String> {
-    let tag_re = regex(r#"<Relationship\b[^>]*>"#)?;
-    let target_re = regex(r#"\bTarget="([^"]+)""#)?;
-    let type_re = regex(r#"\bType="[^"]*pivotCacheDefinition[^"]*""#)?;
     for rels_path in pkg.paths()? {
-        let Some(filename) = rels_path.strip_prefix("xl/pivotTables/_rels/") else {
-            continue;
-        };
-        let Some(filename) = filename.strip_suffix(".rels") else {
+        let Some(filename) = rels_path
+            .strip_prefix("xl/pivotTables/_rels/")
+            .and_then(|f| f.strip_suffix(".rels"))
+        else {
             continue;
         };
         if filename.contains('/') {
             continue;
         }
         let table_path = format!("xl/pivotTables/{filename}");
-        let xml = pkg.read_text(&rels_path)?;
-        for tag in tag_re.try_find_iter(&xml) {
-            let tag = tag.map_err(|e| e.to_string())?;
-            if !type_re.try_test(tag.as_str()).map_err(|e| e.to_string())? {
-                continue;
-            }
-            let Some(target) = target_re
-                .try_find_iter(tag.as_str())
-                .next()
-                .transpose()
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            let Some(target) = target.get(1) else {
-                continue;
-            };
-            if super::state::resolve_rel_target(&table_path, target)? == cache_path {
+        for rel in parse_rels(&pkg.read_text(&rels_path)?)? {
+            if rel.kind.contains("pivotCacheDefinition")
+                && !rel.target.is_empty()
+                && resolve_rel_target(&table_path, &rel.target)? == cache_path
+            {
                 return Ok(Some(table_path));
             }
         }
@@ -733,24 +618,18 @@ fn pivot_table_for_cache(
 
 pub(super) fn apply_refresh_phase(
     pkg: &mut PackageEditor<'_>,
-    state: &mut super::state::PlannerState,
-    resolved: &serde_json::Value,
+    state: &mut PlannerState,
+    resolved: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let Some(updates) = resolved
-        .get("pivotRefreshUpdates")
-        .and_then(serde_json::Value::as_array)
-    else {
+    let Some(updates) = resolved.arr_f("pivotRefreshUpdates") else {
         return Ok(());
     };
     let mut paths = Vec::with_capacity(updates.len());
     for update in updates {
-        let path = if let Some(path) = update
-            .get("worksheetPath")
-            .and_then(serde_json::Value::as_str)
-        {
+        let path = if let Some(path) = update.str_f("worksheetPath") {
             Some(path.to_owned())
-        } else if let Some(name) = update.get("sheetName").and_then(serde_json::Value::as_str) {
+        } else if let Some(name) = update.str_f("sheetName") {
             Some(state.path_for(pkg, name)?)
         } else {
             None
@@ -758,33 +637,17 @@ pub(super) fn apply_refresh_phase(
         paths.push(path);
     }
     for (update, worksheet) in updates.iter().zip(paths) {
-        let cache = update
-            .get("cachePath")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Pivot refresh is missing cachePath.")?;
-        let new_ref = update
-            .get("newOutputRef")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Pivot refresh is missing newOutputRef.")?;
+        let cache = update.req_str("cachePath", "Pivot refresh is missing cachePath.")?;
+        let new_ref = update.req_str("newOutputRef", "Pivot refresh is missing newOutputRef.")?;
         let Some(path) = pivot_table_for_cache(pkg, cache)? else {
             continue;
         };
         let xml = pkg.read_text(&path)?;
-        let location = regex(r#"<location\b[^>]*\bref="([^"]+)""#)?;
-        let Some(found) = location
-            .try_find_iter(&xml)
-            .next()
-            .transpose()
-            .map_err(|e| e.to_string())?
-        else {
+        let Some(current_ref) = find_cap(&xml, r#"<location\b[^>]*\bref="([^"]+)""#, 1)? else {
             continue;
         };
-        let Some(current_ref) = found.get(1) else {
-            continue;
-        };
-        let old = parse_area(current_ref)?;
-        let new = parse_area(new_ref)?;
-        let relayout = update.get("relayout").filter(|value| !value.is_null());
+        let (old, new) = (parse_area(&current_ref)?, parse_area(new_ref)?);
+        let relayout = update.non_null("relayout");
         if old == new && relayout.is_none() {
             continue;
         }
@@ -794,15 +657,15 @@ pub(super) fn apply_refresh_phase(
             ));
         }
         let worksheet_xml = if new.end.row > old.end.row || new.end.col > old.end.col {
-            let worksheet = worksheet
+            let ws = worksheet
                 .as_deref()
-                .ok_or_else(|| "Pivot expansion needs a resolved worksheet path.".to_owned())?;
-            Some(pkg.read_text(worksheet)?)
+                .ok_or("Pivot expansion needs a resolved worksheet path.")?;
+            Some(pkg.read_text(ws)?)
         } else {
             None
         };
         validate_pivot_growth(
-            current_ref,
+            &current_ref,
             new_ref,
             worksheet_xml.as_deref().map(String::as_str),
         )?;
@@ -811,13 +674,10 @@ pub(super) fn apply_refresh_phase(
             let object = addition.as_object_mut().ok_or("Invalid pivot relayout.")?;
             object.insert(
                 "location".into(),
-                serde_json::json!({
-                    "startRow": new.start.row, "startColumn": new.start.col,
-                    "endRow": new.end.row, "endColumn": new.end.col,
-                }),
+                serde_json::json!({ "startRow": new.start.row, "startColumn": new.start.col, "endRow": new.end.row, "endColumn": new.end.col }),
             );
-            if let Some(path) = worksheet.as_deref() {
-                object.insert("worksheetPath".into(), path.into());
+            if let Some(p) = worksheet.as_deref() {
+                object.insert("worksheetPath".into(), p.into());
             }
             let short_date = pkg.short_date_pattern()?;
             relayout::apply_parts(
@@ -834,39 +694,20 @@ pub(super) fn apply_refresh_phase(
                 |records_id| model::Model::parse_unchecked(&addition)?.cache_xml(records_id, 0),
             )?;
         } else {
-            pkg.write(&path, update_pivot_location(&xml, new_ref)?)?;
-            touched.insert(path);
+            pkg.write_touched(&path, update_pivot_location(&xml, new_ref)?, touched)?;
         }
     }
     Ok(())
 }
 
 fn refresh_on_load(xml: &str) -> Result<String, String> {
-    let root = regex(r#"<pivotCacheDefinition\b[^>]*>"#)?;
-    let Some(found) = root
-        .try_find_iter(xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("pivotCacheDefinition part has no root element.".to_owned());
-    };
-    let tag = found.as_str();
+    let (a, b) = find_span(xml, r#"<pivotCacheDefinition\b[^>]*>"#)?
+        .ok_or("pivotCacheDefinition part has no root element.")?;
+    let tag = &xml[a..b];
     let updated = if tag.contains(" refreshOnLoad=\"") {
-        let attr = regex(r#" refreshOnLoad="[^"]*""#)?;
-        if let Some(value) = attr
-            .try_find_iter(tag)
-            .next()
-            .transpose()
-            .map_err(|e| e.to_string())?
-        {
-            format!(
-                "{} refreshOnLoad=\"1\"{}",
-                &tag[..value.start()],
-                &tag[value.end()..]
-            )
-        } else {
-            tag.to_owned()
+        match find_span(tag, r#" refreshOnLoad="[^"]*""#)? {
+            Some((x, y)) => splice(tag, x, y, " refreshOnLoad=\"1\""),
+            None => tag.to_owned(),
         }
     } else {
         tag.replacen(
@@ -875,12 +716,7 @@ fn refresh_on_load(xml: &str) -> Result<String, String> {
             1,
         )
     };
-    Ok(format!(
-        "{}{}{}",
-        &xml[..found.start()],
-        updated,
-        &xml[found.end()..]
-    ))
+    Ok(splice(xml, a, b, &updated))
 }
 
 pub(super) fn refresh_caches(
@@ -890,71 +726,47 @@ pub(super) fn refresh_caches(
 ) -> Result<(), String> {
     for path in paths {
         let xml = pkg.read_text(path)?;
-        pkg.write(path, refresh_on_load(&xml)?)?;
-        touched.insert(path.clone());
+        pkg.write_touched(path, refresh_on_load(&xml)?, touched)?;
     }
     Ok(())
 }
 
 pub(super) fn apply_additions_phase(
     pkg: &mut PackageEditor<'_>,
-    state: &mut super::state::PlannerState,
-    resolved: &serde_json::Value,
+    state: &mut PlannerState,
+    resolved: &Value,
     touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let Some(additions) = resolved
-        .get("pivotAdditions")
-        .and_then(serde_json::Value::as_array)
-    else {
+    let Some(additions) = resolved.arr_f("pivotAdditions").filter(|a| !a.is_empty()) else {
         return Ok(());
     };
-    if additions.is_empty() {
-        return Ok(());
-    }
     let mut worksheet_paths = Vec::with_capacity(additions.len());
     for addition in additions {
-        let sheet = addition
-            .get("sheetName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Pivot is missing sheetName.")?;
-        worksheet_paths.push(state.path_for(pkg, sheet)?);
+        worksheet_paths.push(state.path_for(
+            pkg,
+            addition.req_str("sheetName", "Pivot is missing sheetName.")?,
+        )?);
     }
-    let name_re = regex(r#"<pivotTableDefinition\b[^>]*\bname="([^"]+)""#)?;
     let mut names = HashSet::new();
-    for path in pkg.paths()? {
-        let Some(name) = path.strip_prefix("xl/pivotTables/") else {
-            continue;
-        };
-        if name.contains('/') || !name.ends_with(".xml") {
-            continue;
-        }
-        let xml = pkg.read_text(&path)?;
-        if let Some(found) = name_re
-            .try_find_iter(&xml)
-            .next()
-            .transpose()
-            .map_err(|e| e.to_string())?
-            && let Some(name) = found.get(1)
-        {
+    for path in pkg.xml_parts_in("xl/pivotTables/")? {
+        if let Some(name) = find_cap(
+            &pkg.read_text(&path)?,
+            r#"<pivotTableDefinition\b[^>]*\bname="([^"]+)""#,
+            1,
+        )? {
             names.insert(name.to_lowercase());
         }
     }
-    let cache_re = regex(r#"<pivotCache\b[^>]*\bcacheId="(\d+)""#)?;
-    let mut cache_id = 0_u64;
-    for found in cache_re.try_find_iter(&state.workbook_xml) {
-        let found = found.map_err(|e| e.to_string())?;
-        if let Some(id) = found.get(1).and_then(|v| v.parse::<u64>().ok()) {
-            cache_id = cache_id.max(id);
-        }
-    }
+    let mut cache_id = max_u64_cap(
+        &state.workbook_xml,
+        r#"<pivotCache\b[^>]*\bcacheId="(\d+)""#,
+        0,
+    )?;
     let short_date = pkg.short_date_pattern()?;
     let mut workbook = state.workbook_xml.as_str().to_owned();
     for (addition, worksheet_path) in additions.iter().zip(&worksheet_paths) {
         let model = model::Model::parse(addition)?;
-        let name = addition
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Pivot is missing name.")?;
+        let name = addition.req_str("name", "Pivot is missing name.")?;
         if !names.insert(name.to_lowercase()) {
             return Err(format!(
                 "Pivot name \"{name}\" is already taken in this workbook."
@@ -963,10 +775,9 @@ pub(super) fn apply_additions_phase(
         cache_id = cache_id.checked_add(1).ok_or("Pivot cache id overflow.")?;
         let source_path = state.path_for(pkg, model.source_sheet()?)?;
         let source_xml = pkg.read_text(&source_path)?;
-        let strings = if pkg.has("xl/sharedStrings.xml")? {
-            records::shared_strings(&pkg.read_text("xl/sharedStrings.xml")?)?
-        } else {
-            Vec::new()
+        let strings = match pkg.read_optional("xl/sharedStrings.xml")? {
+            Some(xml) => records::shared_strings(&xml)?,
+            None => Vec::new(),
         };
         let (r1, c1, r2, c2) = model.source_area()?;
         let source_rows = records::source_rows(&source_xml, &strings, r1, c1, r2, c2)?;
@@ -983,49 +794,31 @@ pub(super) fn apply_additions_phase(
             touched,
         )?;
     }
-    state.workbook_xml = std::sync::Arc::new(workbook);
+    state.workbook_xml = Arc::new(workbook);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::package::{EntrySource, PackageEditor};
+    use super::super::package::{MemSource, PackageEditor};
     use super::{refresh_on_load, update_pivot_location, validate_pivot_growth};
-    use std::{collections::HashSet, sync::Arc};
-
-    struct Source(Vec<(String, String)>);
-    impl EntrySource for Source {
-        fn paths(&mut self) -> Result<Vec<String>, String> {
-            Ok(self.0.iter().map(|(path, _)| path.clone()).collect())
-        }
-        fn read_text(&mut self, path: &str) -> Result<Arc<String>, String> {
-            self.0
-                .iter()
-                .find(|(name, _)| name == path)
-                .map(|(_, xml)| Arc::new(xml.clone()))
-                .ok_or_else(|| format!("missing {path}"))
-        }
-        fn can_patch(&mut self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn contains_text(&mut self, path: &str, needle: &str) -> Result<bool, String> {
-            Ok(self.read_text(path)?.contains(needle))
-        }
-        fn release_text(&mut self, _: &str) {}
-        fn short_date_pattern(&mut self) -> Result<String, String> {
-            Ok("m/d/yyyy".into())
-        }
-    }
+    use std::collections::HashSet;
 
     #[test]
     fn additions_and_refresh_mutate_linked_pivot_parts() {
         let workbook =
             r#"<workbook><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
-        let mut source = Source(vec![
-            ("[Content_Types].xml".into(), "<Types></Types>".into()),
-            ("xl/workbook.xml".into(), workbook.into()),
-            ("xl/_rels/workbook.xml.rels".into(), r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.into()),
-            ("xl/worksheets/sheet1.xml".into(), r#"<worksheet><sheetData><row r="2"><c r="A2" t="inlineStr"><is><t>Paris</t></is></c><c r="B2"><v>4</v></c></row></sheetData></worksheet>"#.into()),
+        let mut source = MemSource::new([
+            ("[Content_Types].xml", "<Types></Types>"),
+            ("xl/workbook.xml", workbook),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetData><row r="2"><c r="A2" t="inlineStr"><is><t>Paris</t></is></c><c r="B2"><v>4</v></c></row></sheetData></worksheet>"#,
+            ),
         ]);
         let mut pkg = PackageEditor::new(&mut source);
         let mut state = super::super::state::PlannerState::new(&mut pkg).unwrap();
@@ -1105,9 +898,12 @@ mod tests {
 
     #[test]
     fn pivot_install_wires_parts_and_keeps_existing_relationship_ids() {
-        let mut source = Source(vec![
-            ("[Content_Types].xml".into(), "<Types></Types>".into()),
-            ("xl/_rels/workbook.xml.rels".into(), r#"<Relationships><Relationship Id='rId1'/><Relationship Id="rId3"/></Relationships>"#.into()),
+        let mut source = MemSource::new([
+            ("[Content_Types].xml", "<Types></Types>"),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id='rId1'/><Relationship Id="rId3"/></Relationships>"#,
+            ),
         ]);
         let mut pkg = PackageEditor::new(&mut source);
         let mut touched = HashSet::new();

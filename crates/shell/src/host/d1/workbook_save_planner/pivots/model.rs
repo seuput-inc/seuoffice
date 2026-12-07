@@ -1,23 +1,21 @@
+use super::super::xml::JsonExt;
 use super::table::{PivotTable, PivotValue};
 use super::{AxisLine, CacheField, CalculatedCacheField, LabelOp, PivotFilter};
 use serde_json::Value;
 
 fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+    value.arr_f(key).unwrap_or(&[])
 }
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value
-        .get(key)
-        .and_then(Value::as_str)
+        .str_f(key)
         .ok_or_else(|| format!("Pivot is missing {key}."))
 }
 fn index(value: &Value) -> Result<usize, String> {
-    let value = value.as_u64().ok_or("Invalid pivot index.")?;
-    usize::try_from(value).map_err(|_| "Invalid pivot index.".to_owned())
+    value
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| "Invalid pivot index.".into())
 }
 fn indices(value: &Value, key: &str) -> Result<Vec<usize>, String> {
     array(value, key).iter().map(index).collect()
@@ -42,7 +40,7 @@ fn hidden(value: &Value, key: &str) -> Result<Vec<Vec<usize>>, String> {
         .iter()
         .map(|v| {
             v.as_array()
-                .ok_or_else(|| "Invalid pivot hidden items.".to_owned())?
+                .ok_or("Invalid pivot hidden items.")?
                 .iter()
                 .map(index)
                 .collect()
@@ -50,13 +48,11 @@ fn hidden(value: &Value, key: &str) -> Result<Vec<Vec<usize>>, String> {
         .collect()
 }
 fn lines(value: &Value, key: &str, defaults: &[String]) -> Result<Vec<AxisLine>, String> {
-    if value.get(key).is_none_or(Value::is_null) {
-        return Ok(defaults
-            .iter()
-            .enumerate()
-            .map(|(index, _)| AxisLine {
+    if value.non_null(key).is_none() {
+        return Ok((0..defaults.len())
+            .map(|i| AxisLine {
                 kind: "data".into(),
-                members: vec![index],
+                members: vec![i],
             })
             .collect());
     }
@@ -70,7 +66,7 @@ fn lines(value: &Value, key: &str, defaults: &[String]) -> Result<Vec<AxisLine>,
         })
         .collect()
 }
-fn column_label(mut col: usize) -> String {
+pub(super) fn column_label(mut col: usize) -> String {
     let mut chars = Vec::new();
     loop {
         chars.push((b'A' + (col % 26) as u8) as char);
@@ -135,15 +131,11 @@ impl<'a> Model<'a> {
                 .ok_or("Pivot is missing fieldNames.")?,
         )?;
         let rows = indices(addition, "rowFieldIndices")?;
-        let columns = if addition
-            .get("columnFieldIndices")
-            .is_some_and(|v| !v.is_null())
-        {
+        let columns = if addition.non_null("columnFieldIndices").is_some() {
             indices(addition, "columnFieldIndices")?
         } else {
             addition
-                .get("columnFieldIndex")
-                .filter(|v| !v.is_null())
+                .non_null("columnFieldIndex")
                 .map(index)
                 .transpose()?
                 .into_iter()
@@ -156,19 +148,18 @@ impl<'a> Model<'a> {
                 .ok_or("Pivot is missing rowItems.")?,
         )?;
         let default_cols = addition
-            .get("columnItems")
-            .filter(|v| !v.is_null())
+            .non_null("columnItems")
             .map(strings)
             .transpose()?
             .unwrap_or_default();
-        let row_items = if addition.get("rowLevelItems").is_some_and(|v| !v.is_null()) {
+        let row_items = if addition.non_null("rowLevelItems").is_some() {
             levels(addition, "rowLevelItems")?
         } else {
             vec![default_rows.clone()]
         };
-        let col_items = if addition.get("colLevelItems").is_some_and(|v| !v.is_null()) {
+        let col_items = if addition.non_null("colLevelItems").is_some() {
             levels(addition, "colLevelItems")?
-        } else if addition.get("columnItems").is_some_and(|v| !v.is_null()) {
+        } else if addition.non_null("columnItems").is_some() {
             vec![default_cols.clone()]
         } else {
             Vec::new()
@@ -190,13 +181,9 @@ impl<'a> Model<'a> {
             .collect::<Result<_, _>>()?;
         let mut calculated = Vec::new();
         for value in array(addition, "values") {
-            if let Some(formula) = value.get("formula").and_then(Value::as_str) {
+            if let Some(formula) = value.str_f("formula") {
                 calculated.push((
-                    value
-                        .get("calcName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    value.str_f("calcName").unwrap_or("").to_owned(),
                     super::formula::normalize(formula, &fields)?,
                 ));
             }
@@ -237,9 +224,9 @@ impl<'a> Model<'a> {
             .fields
             .iter()
             .enumerate()
-            .map(|(index, name)| CacheField {
+            .map(|(i, name)| CacheField {
                 name,
-                items: items[index],
+                items: items[i],
             })
             .collect();
         let calculated: Vec<_> = self
@@ -259,11 +246,9 @@ impl<'a> Model<'a> {
     pub fn table_xml(&self, cache_id: u64, short_date: &str) -> Result<String, String> {
         let mut values = Vec::new();
         for value in array(self.addition, "values") {
-            let calculated_name = if value.get("formula").is_some_and(|v| !v.is_null()) {
-                Some(value.get("calcName").and_then(Value::as_str).unwrap_or(""))
-            } else {
-                None
-            };
+            let calculated_name = value
+                .non_null("formula")
+                .map(|_| value.str_f("calcName").unwrap_or(""));
             values.push(PivotValue {
                 field_index: if calculated_name.is_some() {
                     0
@@ -271,9 +256,9 @@ impl<'a> Model<'a> {
                     index(&value["fieldIndex"])?
                 },
                 aggregation: text(value, "agg")?,
-                caption: value.get("name").and_then(Value::as_str),
-                number_format: value.get("numFmt").and_then(Value::as_str),
-                show_data_as: value.get("showDataAs").and_then(Value::as_str),
+                caption: value.str_f("name"),
+                number_format: value.str_f("numFmt"),
+                show_data_as: value.str_f("showDataAs"),
                 base_field: value.get("baseFieldIndex").map(index).transpose()?,
                 base_item: value.get("baseItemIndex").map(index).transpose()?,
                 calculated_name,
@@ -284,6 +269,11 @@ impl<'a> Model<'a> {
             let field = filter["field"]
                 .as_f64()
                 .ok_or("Invalid pivot filter field.")?;
+            let data_field = || {
+                filter["dataField"]
+                    .as_f64()
+                    .ok_or_else(|| "Invalid pivot filter data field.".to_owned())
+            };
             match (text(filter, "kind")?, text(filter, "op")?) {
                 ("label", op) => filters.push(PivotFilter::Label {
                     field,
@@ -296,23 +286,17 @@ impl<'a> Model<'a> {
                 }),
                 ("value", "top") => filters.push(PivotFilter::Top {
                     field,
-                    data_field: filter["dataField"]
-                        .as_f64()
-                        .ok_or("Invalid pivot filter data field.")?,
+                    data_field: data_field()?,
                     count: filter["count"].as_f64().unwrap_or(10.0),
                 }),
                 ("value", "greaterThan") => filters.push(PivotFilter::Greater {
                     field,
-                    data_field: filter["dataField"]
-                        .as_f64()
-                        .ok_or("Invalid pivot filter data field.")?,
+                    data_field: data_field()?,
                     from: filter["from"].as_f64().unwrap_or(0.0),
                 }),
                 ("value", _) => filters.push(PivotFilter::Between {
                     field,
-                    data_field: filter["dataField"]
-                        .as_f64()
-                        .ok_or("Invalid pivot filter data field.")?,
+                    data_field: data_field()?,
                     from: filter["from"].as_f64().unwrap_or(0.0),
                     to: filter["to"].as_f64().unwrap_or(0.0),
                 }),

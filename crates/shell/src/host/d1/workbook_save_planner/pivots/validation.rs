@@ -1,24 +1,15 @@
+use super::super::xml::JsonExt;
 use serde_json::Value;
 use std::collections::HashSet;
 
 fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+    value.arr_f(key).unwrap_or(&[])
 }
 fn number(value: &Value) -> f64 {
     value.as_f64().unwrap_or(f64::NAN)
 }
-fn optional_number(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64)
-}
 fn string<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-fn index_of(values: &[Value], needle: f64) -> Option<usize> {
-    values.iter().position(|value| number(value) == needle)
+    value.str_f(key).unwrap_or("")
 }
 fn member_count(levels: &[Value], index: usize) -> usize {
     levels
@@ -35,15 +26,11 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
     let fields = array(addition, "fieldNames");
     let rows = array(addition, "rowFieldIndices");
     let columns_owned;
-    let columns = if addition
-        .get("columnFieldIndices")
-        .is_some_and(|v| !v.is_null())
-    {
+    let columns = if addition.non_null("columnFieldIndices").is_some() {
         array(addition, "columnFieldIndices")
     } else {
         columns_owned = addition
-            .get("columnFieldIndex")
-            .filter(|v| !v.is_null())
+            .non_null("columnFieldIndex")
             .cloned()
             .into_iter()
             .collect::<Vec<_>>();
@@ -53,9 +40,11 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
     let values = array(addition, "values");
     let in_bounds = |v: &Value| matches_index(number(v), fields.len());
     if rows.is_empty()
-        || rows.iter().any(|v| !in_bounds(v))
-        || columns.iter().any(|v| !in_bounds(v))
-        || pages.iter().any(|v| !in_bounds(v))
+        || rows
+            .iter()
+            .chain(columns)
+            .chain(pages)
+            .any(|v| !in_bounds(v))
         || values
             .iter()
             .any(|v| v.get("formula").is_none() && !v.get("fieldIndex").is_some_and(in_bounds))
@@ -66,9 +55,8 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
     }
     let page_levels = array(addition, "pageLevelItems");
     let page_items = array(addition, "pageItems");
-    if (addition.get("pageLevelItems").is_some_and(|v| !v.is_null())
-        && page_levels.len() != pages.len())
-        || (addition.get("pageItems").is_some_and(|v| !v.is_null())
+    if (addition.non_null("pageLevelItems").is_some() && page_levels.len() != pages.len())
+        || (addition.non_null("pageItems").is_some()
             && (page_items.len() != pages.len()
                 || page_items.iter().enumerate().any(|(i, v)| {
                     !v.is_null() && !matches_index(number(v), member_count(page_levels, i))
@@ -85,12 +73,9 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         .collect();
     let mut used_names: HashSet<String> = field_names
         .iter()
-        .map(|name| name.trim().to_lowercase())
+        .map(|n| n.trim().to_lowercase())
         .collect();
-    for value in values
-        .iter()
-        .filter(|value| value.get("formula").is_some_and(|v| !v.is_null()))
-    {
+    for value in values.iter().filter(|v| v.non_null("formula").is_some()) {
         let calc_name = string(value, "calcName").trim();
         if calc_name.is_empty()
             || !used_names.insert(calc_name.to_lowercase())
@@ -110,7 +95,7 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         ));
     }
     let row_levels_owned;
-    let row_levels = if addition.get("rowLevelItems").is_some_and(|v| !v.is_null()) {
+    let row_levels = if addition.non_null("rowLevelItems").is_some() {
         array(addition, "rowLevelItems")
     } else {
         row_levels_owned = vec![
@@ -122,12 +107,11 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         &row_levels_owned
     };
     let col_levels_owned;
-    let col_levels = if addition.get("colLevelItems").is_some_and(|v| !v.is_null()) {
+    let col_levels = if addition.non_null("colLevelItems").is_some() {
         array(addition, "colLevelItems")
     } else {
         col_levels_owned = addition
-            .get("columnItems")
-            .filter(|v| !v.is_null())
+            .non_null("columnItems")
             .cloned()
             .into_iter()
             .collect::<Vec<_>>();
@@ -149,25 +133,28 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         {
             continue;
         }
-        let Some(base) =
-            optional_number(value, "baseFieldIndex").filter(|v| matches_index(*v, fields.len()))
+        let Some(base) = value
+            .f64_f("baseFieldIndex")
+            .filter(|v| matches_index(*v, fields.len()))
         else {
             return Err(format!("Pivot \"{name}\" has a missing base field."));
         };
-        let row_level = index_of(rows, base);
-        let col_level = index_of(columns, base);
+        let row_level = rows.iter().position(|v| number(v) == base);
+        let col_level = columns.iter().position(|v| number(v) == base);
         if row_level.is_none() && col_level.is_none() {
             return Err(format!(
                 "Pivot \"{name}\" has a base field outside the row/column dimensions."
             ));
         }
         if ["percentOf", "difference", "percentDiff"].contains(&mode) {
-            let size = if let Some(level) = row_level {
-                member_count(row_levels, level)
-            } else {
-                member_count(col_levels, col_level.unwrap_or(0))
+            let size = match row_level {
+                Some(level) => member_count(row_levels, level),
+                None => member_count(col_levels, col_level.unwrap_or(0)),
             };
-            if !optional_number(value, "baseItemIndex").is_some_and(|v| matches_index(v, size)) {
+            if !value
+                .f64_f("baseItemIndex")
+                .is_some_and(|v| matches_index(v, size))
+            {
                 return Err(format!("Pivot \"{name}\" has a missing base item."));
             }
         }
@@ -179,9 +166,8 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         if fields.len() < 2 {
             continue;
         }
-        let levels = addition.get(levels_key).and_then(Value::as_array);
-        let lines = addition.get(lines_key).and_then(Value::as_array);
-        let (Some(levels), Some(lines)) = (levels, lines) else {
+        let (Some(levels), Some(lines)) = (addition.arr_f(levels_key), addition.arr_f(lines_key))
+        else {
             return Err(format!(
                 "Pivot \"{name}\" has {} {axis} levels but no per-level items/lines.",
                 fields.len()
@@ -198,9 +184,10 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
             if members.is_empty()
                 || members.len() > fields.len()
                 || (string(line, "t") == "data" && members.len() != fields.len())
-                || members.iter().enumerate().any(|(level, value)| {
-                    !matches_index(number(value), member_count(levels, level))
-                })
+                || members
+                    .iter()
+                    .enumerate()
+                    .any(|(lvl, v)| !matches_index(number(v), member_count(levels, lvl)))
             {
                 return Err(format!("Pivot \"{name}\" has an inconsistent {axis} line."));
             }
@@ -208,11 +195,13 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
     }
     let dimensions: Vec<f64> = rows.iter().chain(columns).map(number).collect();
     for grouping in array(addition, "groupings") {
-        let field = optional_number(grouping, "fieldIndex").unwrap_or(f64::NAN);
+        let field = grouping.f64_f("fieldIndex").unwrap_or(f64::NAN);
         let valid = match string(grouping, "kind") {
             "date" => ["year", "quarter", "month"].contains(&string(grouping, "dateUnit")),
             "range" => {
-                optional_number(grouping, "rangeStep").is_some_and(|n| n.is_finite() && n > 0.0)
+                grouping
+                    .f64_f("rangeStep")
+                    .is_some_and(|n| n.is_finite() && n > 0.0)
                     && grouping
                         .get("rangeStart")
                         .is_none_or(|v| v.as_f64().is_some_and(f64::is_finite))
@@ -225,24 +214,23 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
     }
     let mut filtered = Vec::new();
     for filter in array(addition, "filters") {
-        let field = optional_number(filter, "field").unwrap_or(f64::NAN);
+        let field = filter.f64_f("field").unwrap_or(f64::NAN);
         let valid = match string(filter, "kind") {
             "label" => {
                 ["equal", "contains", "beginsWith"].contains(&string(filter, "op"))
                     && filter.get("value").is_some_and(Value::is_string)
             }
             "value" => {
-                let data = optional_number(filter, "dataField");
                 let op_valid = match string(filter, "op") {
-                    "top" => optional_number(filter, "count").is_some_and(|n| n >= 1.0),
-                    "greaterThan" => optional_number(filter, "from").is_some(),
-                    "between" => {
-                        optional_number(filter, "from").is_some()
-                            && optional_number(filter, "to").is_some()
-                    }
+                    "top" => filter.f64_f("count").is_some_and(|n| n >= 1.0),
+                    "greaterThan" => filter.f64_f("from").is_some(),
+                    "between" => filter.f64_f("from").is_some() && filter.f64_f("to").is_some(),
                     _ => false,
                 };
-                data.is_some_and(|n| matches_index(n, values.len())) && op_valid
+                filter
+                    .f64_f("dataField")
+                    .is_some_and(|n| matches_index(n, values.len()))
+                    && op_valid
             }
             _ => false,
         };
@@ -259,15 +247,15 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
             if hidden.as_array().is_some_and(|items| {
                 items
                     .iter()
-                    .any(|item| !matches_index(number(item), member_count(levels, level)))
+                    .any(|i| !matches_index(number(i), member_count(levels, level)))
             }) {
                 return Err(format!("Pivot \"{name}\" has an out-of-range hidden item."));
             }
         }
     }
     let source = &addition["sourceArea"];
-    let width = optional_number(source, "endColumn").unwrap_or(f64::NAN)
-        - optional_number(source, "startColumn").unwrap_or(f64::NAN)
+    let width = source.f64_f("endColumn").unwrap_or(f64::NAN)
+        - source.f64_f("startColumn").unwrap_or(f64::NAN)
         + 1.0;
     if width != fields.len() as f64 {
         return Err(format!(

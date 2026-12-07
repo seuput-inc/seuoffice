@@ -172,6 +172,67 @@ impl<'a> PackageEditor<'a> {
     pub fn short_date_pattern(&mut self) -> Result<String, String> {
         self.source.short_date_pattern()
     }
+    pub fn read_optional(&mut self, path: &str) -> Result<Option<Arc<String>>, String> {
+        if self.has(path)? {
+            Ok(Some(self.read_text(path)?))
+        } else {
+            Ok(None)
+        }
+    }
+    pub fn write_touched(
+        &mut self,
+        path: &str,
+        content: String,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        self.write(path, content)?;
+        touched.insert(path.to_owned());
+        Ok(())
+    }
+    pub fn add_touched(&mut self, path: &str, content: String, touched: &mut HashSet<String>) {
+        self.add(path, content);
+        touched.insert(path.to_owned());
+    }
+    pub fn upsert_touched(
+        &mut self,
+        path: &str,
+        content: String,
+        exists: bool,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if exists {
+            self.write_touched(path, content, touched)
+        } else {
+            self.add_touched(path, content, touched);
+            Ok(())
+        }
+    }
+    pub fn write_if_changed(
+        &mut self,
+        path: &str,
+        original: &str,
+        updated: String,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if updated != original {
+            self.write_touched(path, updated, touched)?;
+        }
+        Ok(())
+    }
+    pub fn remove_touched(&mut self, path: &str, touched: &mut HashSet<String>) {
+        self.remove(path);
+        touched.insert(path.to_owned());
+    }
+    pub fn xml_parts_in(&mut self, dir: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .paths()?
+            .into_iter()
+            .filter(|path| {
+                path.strip_prefix(dir)
+                    .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".xml"))
+            })
+            .collect())
+    }
     pub fn into_plan(self, touched: HashSet<String>) -> MutationPlan {
         let mut plan = MutationPlan::default();
         for (path, text) in self.overlay.into_entries() {
@@ -200,30 +261,66 @@ impl<'a> PackageEditor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    struct Source;
-    impl EntrySource for Source {
-        fn paths(&mut self) -> Result<Vec<String>, String> {
-            Ok(vec!["a".into(), "b".into()])
-        }
-        fn read_text(&mut self, path: &str) -> Result<Arc<String>, String> {
-            Ok(Arc::new(format!("source:{path}")))
-        }
-        fn can_patch(&mut self, _: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn contains_text(&mut self, _: &str, needle: &str) -> Result<bool, String> {
-            Ok(needle == "source")
-        }
-        fn release_text(&mut self, _: &str) {}
-        fn short_date_pattern(&mut self) -> Result<String, String> {
-            Ok("m/d/yyyy".into())
+pub(super) struct MemSource {
+    pub entries: Vec<(String, String)>,
+    pub too_large: Vec<String>,
+    pub short_date: String,
+    pub patchable: bool,
+}
+#[cfg(test)]
+impl MemSource {
+    pub fn new<I, K, V>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            too_large: Vec::new(),
+            short_date: "m/d/yyyy".into(),
+            patchable: true,
         }
     }
+}
+#[cfg(test)]
+impl EntrySource for MemSource {
+    fn paths(&mut self) -> Result<Vec<String>, String> {
+        Ok(self.entries.iter().map(|(path, _)| path.clone()).collect())
+    }
+    fn read_text(&mut self, path: &str) -> Result<Arc<String>, String> {
+        self.entries
+            .iter()
+            .find(|(name, _)| name == path)
+            .map(|(_, xml)| Arc::new(xml.clone()))
+            .ok_or_else(|| format!("Workbook is missing {path}."))
+    }
+    fn can_patch(&mut self, path: &str) -> Result<bool, String> {
+        Ok(self.patchable && !self.too_large.iter().any(|large| large == path))
+    }
+    fn contains_text(&mut self, path: &str, needle: &str) -> Result<bool, String> {
+        Ok(self
+            .entries
+            .iter()
+            .find(|(name, _)| name == path)
+            .is_some_and(|(_, xml)| xml.contains(needle)))
+    }
+    fn release_text(&mut self, _: &str) {}
+    fn short_date_pattern(&mut self) -> Result<String, String> {
+        Ok(self.short_date.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
     #[test]
     fn overlay_reads_earlier_writes_and_preserves_plan_order() {
-        let mut source = Source;
+        let mut source = MemSource::new([("a", "source:a"), ("b", "source:b")]);
+        source.patchable = false;
         let mut editor = PackageEditor::new(&mut source);
         editor.write("b", "changed".into()).unwrap();
         editor.add("new", "first".into());
