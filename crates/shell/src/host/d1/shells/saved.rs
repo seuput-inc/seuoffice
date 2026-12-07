@@ -159,10 +159,21 @@ pub(crate) fn file_saved_many_owned(
     );
 }
 
+enum SavedMode {
+    Owned {
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+    },
+    Existing {
+        revision: shell_contract::ipc::NativeSaveRevisionAuthority,
+        snapshot: shell_contract::ipc::NativeSaveRevisionSnapshot,
+        on_revision: RevisionObserver,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn file_saved_many_owned_extra(
-    origin: NativeRequestOwner,
-    destination: NativeRequestOwner,
+fn file_saved_with(
+    mode: SavedMode,
     mut participants: Vec<NativeRequestOwner>,
     cancel: CancelToken,
     pending: CancelToken,
@@ -172,6 +183,34 @@ pub(crate) fn file_saved_many_owned_extra(
     document_links: bool,
     done: Done,
 ) {
+    let (origin, destination, existing, on_revision, core_err) = match &mode {
+        SavedMode::Owned {
+            origin,
+            destination,
+        } => (
+            origin.clone(),
+            destination.clone(),
+            None,
+            std::rc::Rc::new(|_: &shell_contract::ipc::NativeSaveRevisionReceipt| {
+                Err("renderer saved-file publication cannot accept a native revision".into())
+            }) as RevisionObserver,
+            "owned saved-file publication requires the registered core thread",
+        ),
+        SavedMode::Existing {
+            snapshot,
+            on_revision,
+            ..
+        } => {
+            let owner = snapshot.selection().binding().owner().clone();
+            (
+                owner.clone(),
+                owner,
+                Some((snapshot.clone(), path.clone())),
+                on_revision.clone(),
+                "existing-document saved-file publication requires the registered core thread",
+            )
+        }
+    };
     participants.push(destination.clone());
     let mut done = Some(done);
     let available = crate::host::w::on_core_services_local(|provided, services| {
@@ -179,19 +218,22 @@ pub(crate) fn file_saved_many_owned_extra(
             return;
         };
         let prepared = (|| {
-            let path = path
+            let path_str = path
                 .to_str()
                 .ok_or("the saved file path is not Unicode")?
                 .to_owned();
-            let extra: Vec<_> = additional.iter().collect();
-            effects.with_owned_effect_many_extra(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || Ok(()),
-            )?;
+            let request = Request {
+                origin: origin.clone(),
+                destination: destination.clone(),
+                participants: participants.clone(),
+                cancel: cancel.clone(),
+                pending: pending.clone(),
+                additional: additional.clone(),
+                effects: effects.clone(),
+                services: services.clone(),
+                existing,
+            };
+            request.admit(&mut || Ok(()))?;
             let tabs = provided
                 .all::<shell_ipc_w::tabs::TabsState>()
                 .into_iter()
@@ -206,29 +248,11 @@ pub(crate) fn file_saved_many_owned_extra(
                 .into_iter()
                 .next()
                 .ok_or("home services unavailable")?;
-            let metadata = home.prepare_moved_metadata_many_owned_extra(
-                &origin,
-                &destination,
-                &participants,
-                &cancel,
-                &pending,
-                &additional,
-                &effects,
-            )?;
-            let links = SavedLinks::capture_many_extra(
-                origin.clone(),
-                destination.clone(),
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-                services.clone(),
-            )?;
+            let is_pptx = path_str.to_ascii_lowercase().ends_with(".pptx");
             let mut templates = Vec::new();
-            let recent = if path.to_ascii_lowercase().ends_with(".pptx") {
-                for hooks in provided.all::<dyn SlidesTemplateSelectionHooks>() {
-                    templates.push(hooks.prepare_moved_many_owned_extra(
+            let (metadata, links, recent) = match &mode {
+                SavedMode::Owned { .. } => {
+                    let metadata = home.prepare_moved_metadata_many_owned_extra(
                         &origin,
                         &destination,
                         &participants,
@@ -236,43 +260,100 @@ pub(crate) fn file_saved_many_owned_extra(
                         &pending,
                         &additional,
                         &effects,
-                    )?);
+                    )?;
+                    let links = SavedLinks::capture_many_extra(
+                        origin.clone(),
+                        destination.clone(),
+                        participants.clone(),
+                        cancel.clone(),
+                        pending.clone(),
+                        additional.clone(),
+                        effects.clone(),
+                        services.clone(),
+                    )?;
+                    let recent = if is_pptx {
+                        for hooks in provided.all::<dyn SlidesTemplateSelectionHooks>() {
+                            templates.push(hooks.prepare_moved_many_owned_extra(
+                                &origin,
+                                &destination,
+                                &participants,
+                                &cancel,
+                                &pending,
+                                &additional,
+                                &effects,
+                            )?);
+                        }
+                        let recent = provided
+                            .all::<dyn SlidesRecentFiles>()
+                            .into_iter()
+                            .next()
+                            .ok_or("Slides recent-file service unavailable")?;
+                        Some(recent.prepare_moved_many_owned_extra(
+                            &origin,
+                            &destination,
+                            &participants,
+                            &cancel,
+                            &pending,
+                            &additional,
+                            &effects,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (metadata, links, recent)
                 }
-                let recent = provided
-                    .all::<dyn SlidesRecentFiles>()
-                    .into_iter()
-                    .next()
-                    .ok_or("Slides recent-file service unavailable")?;
-                Some(recent.prepare_moved_many_owned_extra(
-                    &origin,
-                    &destination,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &additional,
-                    &effects,
-                )?)
-            } else {
-                None
+                SavedMode::Existing { snapshot, .. } => {
+                    let dest = snapshot.selection();
+                    let metadata = home.prepare_moved_metadata_existing_document(
+                        dest,
+                        &participants,
+                        &cancel,
+                        &pending,
+                        &additional,
+                        &effects,
+                    )?;
+                    let links = SavedLinks::capture_existing_document(
+                        dest.clone(),
+                        participants.clone(),
+                        cancel.clone(),
+                        pending.clone(),
+                        additional.clone(),
+                        effects.clone(),
+                        services.clone(),
+                    )?;
+                    let recent = if is_pptx {
+                        for hooks in provided.all::<dyn SlidesTemplateSelectionHooks>() {
+                            templates.push(hooks.prepare_moved_existing_document(
+                                dest.binding(),
+                                &participants,
+                                &cancel,
+                                &pending,
+                                &additional,
+                                &effects,
+                            )?);
+                        }
+                        let recent = provided
+                            .all::<dyn SlidesRecentFiles>()
+                            .into_iter()
+                            .next()
+                            .ok_or("Slides recent-file service unavailable")?;
+                        Some(recent.prepare_moved_existing_document(
+                            dest.binding(),
+                            &participants,
+                            &cancel,
+                            &pending,
+                            &additional,
+                            &effects,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (metadata, links, recent)
+                }
             };
-            let request = Request {
-                origin,
-                destination,
-                participants,
-                cancel,
-                pending,
-                additional,
-                effects,
-                services: services.clone(),
-                existing: None,
-            };
-            let on_revision =
-                std::rc::Rc::new(|_: &shell_contract::ipc::NativeSaveRevisionReceipt| {
-                    Err("renderer saved-file publication cannot accept a native revision".into())
-                });
             Ok::<_, String>((
                 tabs,
-                path,
+                path_str,
                 Prepared {
                     request,
                     kind,
@@ -284,61 +365,97 @@ pub(crate) fn file_saved_many_owned_extra(
                 },
             ))
         })();
-        let (tabs, path, prepared) = match prepared {
+        let (tabs, saved_path, prepared) = match prepared {
             Ok(value) => value,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
+            Err(error) => return done(Err(error)),
         };
         let request = prepared.request.clone();
-        let saved_path = path.clone();
-        tabs.file_saved_many_owned_extra(
-            path,
-            request.origin,
-            request.destination,
-            request.participants,
-            request.cancel,
-            request.pending,
-            request.additional,
-            request.effects,
+        let after_path = saved_path.clone();
+        let on_stage: Box<dyn FnOnce(Result<SavedContinuation, String>)> =
             Box::new(move |result| {
                 let stage = match result {
                     Ok(stage) => stage,
-                    Err(error) => {
-                        done(Err(error));
-                        return;
-                    }
+                    Err(error) => return done(Err(error)),
                 };
                 if document_links {
                     let links = prepared.links.clone();
                     let may_be_open = prepared.kind == TabKind::Slides;
-                    let path = saved_path.clone();
+                    let next_path = after_path.clone();
                     links.note_saved(
-                        saved_path,
+                        after_path,
                         may_be_open,
                         Box::new(move |result| match result {
-                            Ok(()) => prepared.apply_pending(path, stage, done),
+                            Ok(()) => prepared.apply_pending(next_path, stage, done),
                             Err(error) => done(Err(error)),
                         }),
                     );
                 } else {
-                    prepared.apply_pending(saved_path, stage, done);
+                    prepared.apply_pending(after_path, stage, done);
                 }
-            }),
-        );
+            });
+        match mode {
+            SavedMode::Owned { .. } => tabs.file_saved_many_owned_extra(
+                saved_path,
+                request.origin,
+                request.destination,
+                request.participants,
+                request.cancel,
+                request.pending,
+                request.additional,
+                request.effects,
+                on_stage,
+            ),
+            SavedMode::Existing { revision, .. } => tabs.file_saved_existing_document(
+                revision,
+                path,
+                request.participants,
+                request.cancel,
+                request.pending,
+                request.additional,
+                request.effects,
+                on_stage,
+            ),
+        }
     });
     if !available && let Some(done) = done {
-        done(Err(
-            "owned saved-file publication requires the registered core thread".into(),
-        ));
+        done(Err(core_err.into()));
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn file_saved_many_owned_extra(
+    origin: NativeRequestOwner,
+    destination: NativeRequestOwner,
+    participants: Vec<NativeRequestOwner>,
+    cancel: CancelToken,
+    pending: CancelToken,
+    additional: Vec<CancelToken>,
+    effects: OwnedEffectsHost,
+    path: PathBuf,
+    document_links: bool,
+    done: Done,
+) {
+    file_saved_with(
+        SavedMode::Owned {
+            origin,
+            destination,
+        },
+        participants,
+        cancel,
+        pending,
+        additional,
+        effects,
+        path,
+        document_links,
+        done,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn file_saved_existing_document(
     revision: shell_contract::ipc::NativeSaveRevisionAuthority,
     expected_path: PathBuf,
-    mut participants: Vec<NativeRequestOwner>,
+    participants: Vec<NativeRequestOwner>,
     cancel: CancelToken,
     pending: CancelToken,
     additional: Vec<CancelToken>,
@@ -351,159 +468,21 @@ pub(crate) fn file_saved_existing_document(
         Ok(snapshot) => snapshot,
         Err(error) => return done(Err(error)),
     };
-    let destination = snapshot.selection().clone();
-    let owner = destination.binding().owner().clone();
-    participants.push(owner.clone());
-    let mut done = Some(done);
-    let available = crate::host::w::on_core_services_local(|provided, services| {
-        let Some(done) = done.take() else {
-            return;
-        };
-        let prepared = (|| {
-            let path = expected_path
-                .to_str()
-                .ok_or("the saved file path is not Unicode")?
-                .to_owned();
-            let extra: Vec<_> = additional.iter().collect();
-            effects.with_native_save_revision_snapshot_effect(
-                &snapshot,
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    if snapshot.selection().path() != expected_path {
-                        return Err("the saved destination changed after publication".into());
-                    }
-                    Ok(())
-                },
-            )?;
-            let tabs = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-                .ok_or("tab services unavailable")?;
-            let kind = tabs
-                .details_of(owner.view)
-                .ok_or("the saved document is no longer open")?
-                .kind;
-            let home = provided
-                .all::<Home>()
-                .into_iter()
-                .next()
-                .ok_or("home services unavailable")?;
-            let metadata = home.prepare_moved_metadata_existing_document(
-                &destination,
-                &participants,
-                &cancel,
-                &pending,
-                &additional,
-                &effects,
-            )?;
-            let links = SavedLinks::capture_existing_document(
-                destination.clone(),
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-                services.clone(),
-            )?;
-            let mut templates = Vec::new();
-            let recent = if path.to_ascii_lowercase().ends_with(".pptx") {
-                for hooks in provided.all::<dyn SlidesTemplateSelectionHooks>() {
-                    templates.push(hooks.prepare_moved_existing_document(
-                        destination.binding(),
-                        &participants,
-                        &cancel,
-                        &pending,
-                        &additional,
-                        &effects,
-                    )?);
-                }
-                let recent = provided
-                    .all::<dyn SlidesRecentFiles>()
-                    .into_iter()
-                    .next()
-                    .ok_or("Slides recent-file service unavailable")?;
-                Some(recent.prepare_moved_existing_document(
-                    destination.binding(),
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &additional,
-                    &effects,
-                )?)
-            } else {
-                None
-            };
-            let request = Request {
-                origin: owner.clone(),
-                destination: owner,
-                participants,
-                cancel,
-                pending,
-                additional,
-                effects,
-                services: services.clone(),
-                existing: Some((snapshot.clone(), expected_path.clone())),
-            };
-            Ok::<_, String>((
-                tabs,
-                path,
-                Prepared {
-                    request,
-                    kind,
-                    links,
-                    metadata,
-                    recent,
-                    templates,
-                    on_revision,
-                },
-            ))
-        })();
-        let (tabs, path, prepared) = match prepared {
-            Ok(value) => value,
-            Err(error) => return done(Err(error)),
-        };
-        let request = prepared.request.clone();
-        let saved_path = path.clone();
-        tabs.file_saved_existing_document(
+    file_saved_with(
+        SavedMode::Existing {
             revision,
-            expected_path,
-            request.participants,
-            request.cancel,
-            request.pending,
-            request.additional,
-            request.effects,
-            Box::new(move |result| {
-                let stage = match result {
-                    Ok(stage) => stage,
-                    Err(error) => return done(Err(error)),
-                };
-                if document_links {
-                    let links = prepared.links.clone();
-                    let may_be_open = prepared.kind == TabKind::Slides;
-                    let path = saved_path.clone();
-                    links.note_saved(
-                        saved_path,
-                        may_be_open,
-                        Box::new(move |result| match result {
-                            Ok(()) => prepared.apply_pending(path, stage, done),
-                            Err(error) => done(Err(error)),
-                        }),
-                    );
-                } else {
-                    prepared.apply_pending(saved_path, stage, done);
-                }
-            }),
-        );
-    });
-    if !available && let Some(done) = done {
-        done(Err(
-            "existing-document saved-file publication requires the registered core thread".into(),
-        ));
-    }
+            snapshot,
+            on_revision,
+        },
+        participants,
+        cancel,
+        pending,
+        additional,
+        effects,
+        expected_path,
+        document_links,
+        done,
+    );
 }
 
 impl Prepared {

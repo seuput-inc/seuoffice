@@ -19,6 +19,320 @@ use shell_ipc_w::tabs::TabsState;
 use std::time::Duration;
 use tauri::Manager;
 
+macro_rules! impl_odt_fetch_engine {
+    () => {
+        fn docx_to_odt_cancellable(
+            &self,
+            docx: Vec<u8>,
+            cancel: &shell_contract::runtime::CancelToken,
+        ) -> Result<OdtConversion, String> {
+            super::odt_export::convert_cancellable(&docx, cancel)
+        }
+        fn docx_to_odt(&self, docx: Vec<u8>) -> Result<OdtConversion, String> {
+            super::odt_export::convert(&docx)
+        }
+        fn resolver(&self) -> Box<dyn Resolver + Send> {
+            crate::host::net::ai::fetch::guarded_resolver()
+        }
+        fn fetcher(&self) -> Box<dyn Fetcher + Send> {
+            crate::host::net::ai::fetch::guarded_fetcher()
+        }
+    };
+}
+pub(super) use impl_odt_fetch_engine;
+
+macro_rules! impl_text_editor_shell {
+    ($asset_kind:ident) => {
+        fn is_headless(&self) -> bool {
+            crate::headless::is_headless()
+        }
+        fn ui_lang(&self) -> String {
+            crate::host::w_files::ShellLanguage(self.0.ui.clone())
+                .lang()
+                .as_str()
+                .to_owned()
+        }
+        fn now_ms(&self) -> f64 {
+            main_core::packages::pdf_structure::files::system_now_ms()
+        }
+        fn is_path_open_elsewhere(&self, path: &str) -> bool {
+            let path = path.to_owned();
+            crate::host::w::on_core(move |provided| {
+                provided
+                    .all::<TabsState>()
+                    .into_iter()
+                    .next()
+                    .map(|tabs| tabs.is_path_open_elsewhere(&path))
+            })
+            .flatten()
+            .unwrap_or(true)
+        }
+        fn open_generated_path(&self, path: &std::path::Path) -> bool {
+            super::docs_tabs::open_generated(&path.to_string_lossy()).unwrap_or(false)
+        }
+        fn new_document_dir(&self, view: ViewId) -> Option<std::path::PathBuf> {
+            crate::host::d1::shells::new_document_dir(view).map(Into::into)
+        }
+        fn write_new_document(
+            &self,
+            view: ViewId,
+            file_name: &str,
+            bytes: &[u8],
+        ) -> Result<Option<std::path::PathBuf>, String> {
+            crate::host::d1::shells::write_new_document(view, file_name, bytes)
+                .map(|path| path.map(Into::into))
+        }
+        fn write_new_document_owned(
+            &self,
+            origin: &shell_contract::ipc::NativeRequestOwner,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            cancel: &shell_contract::runtime::CancelToken,
+            pending: &shell_contract::runtime::CancelToken,
+            effects: &shell_contract::hosts::OwnedEffectsHost,
+            admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
+            file_name: &str,
+            bytes: &[u8],
+        ) -> Result<Option<std::path::PathBuf>, String> {
+            crate::host::w_projects::write_new_document_owned(
+                origin,
+                destination,
+                cancel,
+                pending,
+                effects,
+                admission,
+                file_name,
+                bytes,
+            )
+            .map(|path| path.map(Into::into))
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn write_new_document_existing_document(
+            &self,
+            binding: &shell_contract::ipc::NativeExistingDocumentBinding,
+            participants: &[shell_contract::ipc::NativeRequestOwner],
+            cancel: &shell_contract::runtime::CancelToken,
+            pending: &shell_contract::runtime::CancelToken,
+            additional: &[shell_contract::runtime::CancelToken],
+            effects: &shell_contract::hosts::OwnedEffectsHost,
+            admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
+            file_name: &str,
+            bytes: &[u8],
+        ) -> Result<Option<std::path::PathBuf>, String> {
+            crate::host::w_projects::write_new_document_existing_document(
+                binding,
+                participants,
+                cancel,
+                pending,
+                additional,
+                effects,
+                admission,
+                file_name,
+                bytes,
+            )
+            .map(|path| path.map(Into::into))
+        }
+        fn asset_paths_changed(
+            &self,
+            view: ViewId,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<(), String> {
+            use crate::host::document_assets::{self, AssetKind};
+            if tracked {
+                document_assets::set_paths(view, AssetKind::$asset_kind, open, save)
+            } else {
+                document_assets::revoke_kind(view, AssetKind::$asset_kind)
+            }
+        }
+        fn asset_paths_changed_owned(
+            &self,
+            origin: &shell_contract::ipc::NativeRequestOwner,
+            captured: &[shell_contract::ipc::NativeRequestOwner],
+            cancel: &shell_contract::runtime::CancelToken,
+            pending: &shell_contract::runtime::CancelToken,
+            additional: &[shell_contract::runtime::CancelToken],
+            effects: &shell_contract::hosts::OwnedEffectsHost,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<(), String> {
+            crate::host::document_assets::set_paths_many_owned(
+                origin,
+                captured,
+                cancel,
+                pending,
+                additional,
+                effects,
+                crate::host::document_assets::AssetKind::$asset_kind,
+                tracked,
+                open,
+                save,
+            )
+        }
+        fn prepare_native_save_asset_paths(
+            &self,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<shell_ipc_d2::html::RecoveryAssetStage, String> {
+            crate::host::document_assets::prepare_native_save_paths(
+                destination,
+                crate::host::document_assets::AssetKind::$asset_kind,
+                tracked,
+                open,
+                save,
+            )
+        }
+        fn prepare_saved_document_asset_paths(
+            &self,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<shell_ipc_d2::html::SavedAssetStage, String> {
+            crate::host::document_assets::prepare_saved_document_paths(
+                destination,
+                crate::host::document_assets::AssetKind::$asset_kind,
+                open,
+                save,
+            )
+        }
+        fn prepare_recovery_asset_paths(
+            &self,
+            target: &shell_contract::ipc::RecoveryOpenTarget,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<Box<dyn FnMut() -> Result<(), String> + Send>, String> {
+            crate::host::document_assets::prepare_recovery_paths(
+                target,
+                crate::host::document_assets::AssetKind::$asset_kind,
+                tracked,
+                open,
+                save,
+            )
+        }
+        fn prepare_rename_asset_paths_recovery(
+            &self,
+            receipt: &shell_contract::ipc::RecoverySeedReceipt,
+            receiver: &shell_contract::ipc::NativeRequestOwner,
+            destination: &shell_contract::ipc::NativeRequestOwner,
+            _participants: &[shell_contract::ipc::NativeRequestOwner],
+            _cancel: &shell_contract::runtime::CancelToken,
+            _pending: &shell_contract::runtime::CancelToken,
+            tracked: bool,
+            open: Option<&str>,
+            save: Option<&str>,
+        ) -> Result<shell_ipc_d2::html::RecoveryAssetStage, String> {
+            crate::host::document_assets::prepare_rename_recovery_paths(
+                receipt,
+                receiver,
+                destination,
+                crate::host::document_assets::AssetKind::$asset_kind,
+                tracked,
+                open,
+                save,
+            )
+        }
+        fn file_saved(&self, view: ViewId, path: &std::path::Path) {
+            let path = path.to_string_lossy().into_owned();
+            crate::host::w::on_core(move |provided| {
+                if let Some(tabs) = provided.all::<TabsState>().into_iter().next()
+                    && tabs.details_of(view).is_some()
+                {
+                    tabs.file_saved(view, &path);
+                    crate::host::menu::note_document_saved(view, &path, false);
+                    tabs.apply_pending_dir(view, &path);
+                }
+            });
+        }
+        fn file_saved_owned(
+            &self,
+            origin: shell_contract::ipc::NativeRequestOwner,
+            destination: shell_contract::ipc::NativeRequestOwner,
+            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
+            cancel: shell_contract::runtime::CancelToken,
+            pending: shell_contract::runtime::CancelToken,
+            additional: Vec<shell_contract::runtime::CancelToken>,
+            effects: shell_contract::hosts::OwnedEffectsHost,
+            path: std::path::PathBuf,
+            then: Box<
+                dyn FnOnce(Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>),
+            >,
+        ) {
+            crate::host::d1::shells::file_saved_many_owned_extra(
+                origin,
+                destination,
+                participants,
+                cancel,
+                pending,
+                additional,
+                effects,
+                path,
+                true,
+                then,
+            )
+        }
+        fn file_saved_native(
+            &self,
+            destination: shell_contract::ipc::NativeSaveDestination,
+            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
+            cancel: shell_contract::runtime::CancelToken,
+            pending: shell_contract::runtime::CancelToken,
+            additional: Vec<shell_contract::runtime::CancelToken>,
+            effects: shell_contract::hosts::OwnedEffectsHost,
+            then: Box<
+                dyn FnOnce(Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>),
+            >,
+        ) {
+            super::native_save::file_saved_existing_document(
+                destination,
+                participants,
+                cancel,
+                pending,
+                additional,
+                effects,
+                true,
+                then,
+            )
+        }
+        fn prepare_generated_output(
+            &self,
+            output: shell_contract::ipc::SavedPublication,
+            input: Option<shell_contract::ipc::NativeSavedInput>,
+            kind: &'static str,
+            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
+            cancel: shell_contract::runtime::CancelToken,
+            pending: shell_contract::runtime::CancelToken,
+            additional: Vec<shell_contract::runtime::CancelToken>,
+            effects: shell_contract::hosts::OwnedEffectsHost,
+            accepted: shell_contract::hosts::PdfReloadAccepted,
+            wake: shell_contract::hosts::GeneratedPathWake,
+        ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
+            super::html_host::prepare_generated_output(
+                output,
+                input,
+                kind,
+                participants,
+                cancel,
+                pending,
+                additional,
+                effects,
+                accepted,
+                wake,
+            )
+        }
+        fn register_generated_actor_cleanup(
+            &self,
+            wake: shell_ipc_d2::docs::hosts::GeneratedActorWake,
+        ) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> {
+            super::docs_shell::cleanup::register(&self.0.headless_cleanup, wake)
+        }
+    };
+}
+pub(super) use impl_text_editor_shell;
+
 pub(super) fn engine(cx: &HostContext) -> HtmlEngineHost {
     Arc::new(Engine(cx.clone()))
 }
@@ -150,27 +464,12 @@ impl HtmlEngine for Engine {
         .map_err(|error| error.message)?;
         decode_docx(reply)
     }
-    fn docx_to_odt_cancellable(
-        &self,
-        docx: Vec<u8>,
-        cancel: &shell_contract::runtime::CancelToken,
-    ) -> Result<OdtConversion, String> {
-        super::odt_export::convert_cancellable(&docx, cancel)
-    }
-    fn docx_to_odt(&self, docx: Vec<u8>) -> Result<OdtConversion, String> {
-        super::odt_export::convert(&docx)
-    }
+    impl_odt_fetch_engine!();
     fn parse_file_to_text(&self, path: &Path) -> ParsedFile {
         parse_file(path)
     }
     fn diagram_picture_ext_of(&self, path: &Path) -> Option<String> {
         diagram_picture_ext(path)
-    }
-    fn resolver(&self) -> Box<dyn Resolver + Send> {
-        crate::host::net::ai::fetch::guarded_resolver()
-    }
-    fn fetcher(&self) -> Box<dyn Fetcher + Send> {
-        crate::host::net::ai::fetch::guarded_fetcher()
     }
 }
 
@@ -202,267 +501,18 @@ pub(super) fn shell(cx: &HostContext) -> HtmlShellHost {
 struct Shell(HostContext);
 
 impl HtmlShell for Shell {
-    fn is_headless(&self) -> bool {
-        crate::headless::is_headless()
-    }
-    fn ui_lang(&self) -> String {
-        crate::host::w_files::ShellLanguage(self.0.ui.clone())
-            .lang()
-            .as_str()
-            .to_owned()
-    }
-    fn now_ms(&self) -> f64 {
-        main_core::packages::pdf_structure::files::system_now_ms()
-    }
+    impl_text_editor_shell!(Html);
     fn reload(&self, view: ViewId) {
         let cx = self.0.clone();
         crate::host::on_ui(&self.0.ui, move || {
             cx.windows.reload(view);
         });
     }
-    fn is_path_open_elsewhere(&self, path: &str) -> bool {
-        let path = path.to_owned();
-        crate::host::w::on_core(move |provided| {
-            provided
-                .all::<TabsState>()
-                .into_iter()
-                .next()
-                .map(|tabs| tabs.is_path_open_elsewhere(&path))
-        })
-        .flatten()
-        .unwrap_or(true)
-    }
     fn assert_file_saved(&self, path: &str, then: Box<dyn FnOnce(Result<(), String>)>) {
         crate::host::d1::save_guard::check_local(path.to_owned(), then);
     }
-    fn open_generated_path(&self, path: &Path) -> bool {
-        super::docs_tabs::open_generated(&path.to_string_lossy()).unwrap_or(false)
-    }
-    fn new_document_dir(&self, view: ViewId) -> Option<PathBuf> {
-        crate::host::d1::shells::new_document_dir(view).map(Into::into)
-    }
-    fn write_new_document(
-        &self,
-        view: ViewId,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<Option<PathBuf>, String> {
-        crate::host::d1::shells::write_new_document(view, file_name, bytes)
-            .map(|path| path.map(Into::into))
-    }
-    fn write_new_document_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<Option<PathBuf>, String> {
-        crate::host::w_projects::write_new_document_owned(
-            origin,
-            destination,
-            cancel,
-            pending,
-            effects,
-            admission,
-            file_name,
-            bytes,
-        )
-        .map(|path| path.map(Into::into))
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn write_new_document_existing_document(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<Option<PathBuf>, String> {
-        crate::host::w_projects::write_new_document_existing_document(
-            binding,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            admission,
-            file_name,
-            bytes,
-        )
-        .map(|path| path.map(Into::into))
-    }
-    fn asset_paths_changed(
-        &self,
-        view: ViewId,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<(), String> {
-        use crate::host::document_assets::{self, AssetKind};
-        if tracked {
-            document_assets::set_paths(view, AssetKind::Html, open, save)
-        } else {
-            document_assets::revoke_kind(view, AssetKind::Html)
-        }
-    }
-    fn asset_paths_changed_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        captured: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<(), String> {
-        crate::host::document_assets::set_paths_many_owned(
-            origin,
-            captured,
-            cancel,
-            pending,
-            additional,
-            effects,
-            crate::host::document_assets::AssetKind::Html,
-            tracked,
-            open,
-            save,
-        )
-    }
-    fn prepare_native_save_asset_paths(
-        &self,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<shell_ipc_d2::html::RecoveryAssetStage, String> {
-        crate::host::document_assets::prepare_native_save_paths(
-            destination,
-            crate::host::document_assets::AssetKind::Html,
-            tracked,
-            open,
-            save,
-        )
-    }
-    fn prepare_saved_document_asset_paths(
-        &self,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<shell_ipc_d2::html::SavedAssetStage, String> {
-        crate::host::document_assets::prepare_saved_document_paths(
-            destination,
-            crate::host::document_assets::AssetKind::Html,
-            open,
-            save,
-        )
-    }
-    fn prepare_recovery_asset_paths(
-        &self,
-        target: &shell_contract::ipc::RecoveryOpenTarget,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<Box<dyn FnMut() -> Result<(), String> + Send>, String> {
-        crate::host::document_assets::prepare_recovery_paths(
-            target,
-            crate::host::document_assets::AssetKind::Html,
-            tracked,
-            open,
-            save,
-        )
-    }
-    fn prepare_rename_asset_paths_recovery(
-        &self,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        _participants: &[shell_contract::ipc::NativeRequestOwner],
-        _cancel: &shell_contract::runtime::CancelToken,
-        _pending: &shell_contract::runtime::CancelToken,
-        tracked: bool,
-        open: Option<&str>,
-        save: Option<&str>,
-    ) -> Result<shell_ipc_d2::html::RecoveryAssetStage, String> {
-        crate::host::document_assets::prepare_rename_recovery_paths(
-            receipt,
-            receiver,
-            destination,
-            crate::host::document_assets::AssetKind::Html,
-            tracked,
-            open,
-            save,
-        )
-    }
     fn asset_present_owner(&self, view: ViewId, owner: Option<ViewId>) -> Result<(), String> {
         crate::host::document_assets::set_present_owner(view, owner)
-    }
-    fn file_saved(&self, view: ViewId, path: &Path) {
-        let path = path.to_string_lossy().into_owned();
-        crate::host::w::on_core(move |provided| {
-            if let Some(tabs) = provided.all::<TabsState>().into_iter().next()
-                && tabs.details_of(view).is_some()
-            {
-                tabs.file_saved(view, &path);
-                crate::host::menu::note_document_saved(view, &path, false);
-                tabs.apply_pending_dir(view, &path);
-            }
-        });
-    }
-    fn file_saved_owned(
-        &self,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        path: PathBuf,
-        then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
-    ) {
-        crate::host::d1::shells::file_saved_many_owned_extra(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            path,
-            true,
-            then,
-        )
-    }
-    fn file_saved_native(
-        &self,
-        destination: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<PathBuf>, String>)>,
-    ) {
-        super::native_save::file_saved_existing_document(
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            true,
-            then,
-        )
     }
     fn provisional_title(&self, view: ViewId, title: &str) {
         let title = title.to_owned();
@@ -510,38 +560,6 @@ impl HtmlShell for Shell {
             effects,
             then,
         );
-    }
-    fn prepare_generated_output(
-        &self,
-        output: shell_contract::ipc::SavedPublication,
-        input: Option<shell_contract::ipc::NativeSavedInput>,
-        kind: &'static str,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        accepted: shell_contract::hosts::PdfReloadAccepted,
-        wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-        prepare_generated_output(
-            output,
-            input,
-            kind,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            accepted,
-            wake,
-        )
-    }
-    fn register_generated_actor_cleanup(
-        &self,
-        wake: shell_ipc_d2::docs::hosts::GeneratedActorWake,
-    ) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> {
-        super::docs_shell::cleanup::register(&self.0.headless_cleanup, wake)
     }
     fn take_generate_handoff_owned(
         &self,

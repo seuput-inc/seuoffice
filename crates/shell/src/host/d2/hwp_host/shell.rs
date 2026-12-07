@@ -7,7 +7,6 @@ use shell_contract::runtime::Views;
 use shell_contract::{Surface, ViewId, WindowId};
 use shell_ipc_d2::hwp::{HwpEditors, HwpShell};
 use shell_ipc_w::editor_files::UiLanguage;
-use shell_ipc_w::projects::Projects;
 use shell_ipc_w::tabs::TabsState;
 use tauri::Manager;
 
@@ -63,29 +62,7 @@ impl HwpShell for Shell {
         })
     }
     fn random_uuid(&self) -> String {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).expect("operating system random source failed");
-        bytes[6] = (bytes[6] & 15) | 0x40;
-        bytes[8] = (bytes[8] & 63) | 0x80;
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            bytes[3],
-            bytes[4],
-            bytes[5],
-            bytes[6],
-            bytes[7],
-            bytes[8],
-            bytes[9],
-            bytes[10],
-            bytes[11],
-            bytes[12],
-            bytes[13],
-            bytes[14],
-            bytes[15]
-        )
+        jscompat::random_uuid()
     }
     fn now_ms(&self) -> f64 {
         system_now_ms()
@@ -114,19 +91,7 @@ impl HwpShell for Shell {
         });
     }
     fn new_document_dir(&self, view: ViewId) -> Option<String> {
-        on_core(move |provided| {
-            let projects = provided.all::<Projects>().into_iter().next()?;
-            let placer = projects.new_documents();
-            let result = placer.borrow_mut().placement_for(i64::from(view.0));
-            match result {
-                Ok(placement) => placement.map(|placement| placement.dir),
-                Err(error) => {
-                    eprintln!("HWP project placement: {}", error.message);
-                    None
-                }
-            }
-        })
-        .flatten()
+        crate::host::d1::shells::new_document_dir(view)
     }
     fn file_saved(&self, view: ViewId, path: &str) {
         let path = path.to_owned();
