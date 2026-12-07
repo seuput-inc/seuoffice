@@ -108,127 +108,27 @@ fn missing(args: &Value) -> Result<bool, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "anchorOf" => {
-            let cell: CellRecord = required(args, "cell")?;
-            let row: usize = required(args, "row")?;
-            let col: usize = required(args, "col")?;
-            let (r, c) = anchor_of(&cell, row, col);
-            value([r, c])
-        }
-        "spanOf" => {
-            let cell: CellRecord = required(args, "cell")?;
-            value(span_of(&cell))
-        }
-        "constant" => match required::<String>(args, "name")?.as_str() {
-            "TABLE_OWNER" => value(TABLE_OWNER),
-            "TABLE_EXT_VERSION" => value(TABLE_EXT_VERSION),
-            "emptyTableExt" => Ok(Some(as_json(&empty_table_ext()))),
-            other => Err(format!("no constant {other}")),
-        },
-        "asJson" => Ok(args.get("value").cloned()),
-        "emptyTableExt" => Ok(Some(as_json(&empty_table_ext()))),
-        "elementRecord" => {
-            let n: ElementArg = required(args, "n")?;
-            let xml = IndexedText::new(text.to_string());
-            let range = ElementRange {
-                start: xml.to_byte(n.start),
-                end: xml.to_byte(n.end),
-                open_end: xml.to_byte(n.open_end),
-                close_start: xml.to_byte(n.close_start),
-                self_closing: n.self_closing,
-            };
-            value(element_record(&xml, &range))
-        }
-        "tcIndexes" => {
-            let cells: Vec<Vec<GridCellArg>> = required(args, "cells")?;
-            let grid: Vec<Vec<OdfGridCell<'_>>> = cells
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|c| OdfGridCell {
-                            node: None,
-                            kind: match c.kind {
-                                GridKind::Cell => OdfCellKind::Cell,
-                                GridKind::Covered => OdfCellKind::Covered,
-                                GridKind::Filler => OdfCellKind::Filler,
-                            },
-                            anchor: c.anchor,
-                            col_span: 1,
-                            row_span: 1,
-                        })
-                        .collect()
-                })
-                .collect();
-            value(tc_indexes(&grid))
-        }
-        "lengthCm" => value(length_cm((!missing(args)?).then_some(text)).map(JsNum)),
-        "segmentTable" => value(segment_table(text)),
-        "normalizedTcPr" => value(normalized_tc_pr(text)),
-        "withoutBridgeBookmarks" => value(without_bridge_bookmarks(text)),
-        "editedGrid" => {
-            let model: TableModel = required(args, "model")?;
-            let ox: OxTable = required(args, "ox")?;
-            value(edited_grid(&model, &ox))
-        }
-        "editedItems" => {
-            let anchor: AnchorArg = required(args, "anchor")?;
-            value(edited_items(&anchor.cell, anchor.ox.as_ref()))
-        }
-        "paraText" => {
-            let p: Option<ParaArg> = arg(args, "p")?;
-            let para = p.map(|p| {
-                let mut para = TableParagraph::default();
-                for run in p.runs {
-                    let mut r = docx_engine::model::Run::default();
-                    if let Some(t) = run.text {
-                        r.text.set(t);
-                    }
-                    para.runs.push(r);
-                }
-                para
-            });
-            value(para_text(para.as_ref()))
-        }
-        "borderFromOdf" => value(border_from_odf((!missing(args)?).then_some(text))),
-        "cellPropsFromOdf" => {
-            let props: JsObject<String> = required(args, "props")?;
-            value(cell_props_from_odf(&props))
-        }
-        "cellBordersXml" => {
-            let borders: CellBorders = required(args, "borders")?;
-            value(cell_borders_xml(&borders))
-        }
-        "borderToOdf" => {
-            let b: Option<CellBorder> = arg(args, "b")?;
-            value(border_to_odf(b.as_ref()))
-        }
-        "mapSequence" => {
-            let original: Vec<String> = required(args, "original")?;
-            let edited: Vec<String> = required(args, "edited")?;
-            value(map_sequence(&original, &edited))
-        }
-        "protectedCellsOf" => value(protected_cells_of(&ext_of(args)?)),
-        "isProtectedCell" => {
-            let ext = ext_of(args)?;
-            let cell: CellArg = required(args, "cell")?;
-            let column = match (cell.col, cell.tc) {
-                (Some(col), _) => CellColumn::Col(col),
-                (None, Some(tc)) => CellColumn::Tc(tc),
-                (None, None) => {
-                    return Err("the cell argument names neither col nor tc".to_string());
-                }
-            };
-            value(is_protected_cell(
-                &ext,
-                &CellAddress {
-                    table: cell.table,
-                    path: cell.path,
-                    row: cell.row,
-                    column,
-                },
-            ))
-        }
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "anchorOf" => raw { let cell: CellRecord = required(args, "cell")?; let row: usize = required(args, "row")?; let col: usize = required(args, "col")?; let (r, c) = anchor_of(&cell, row, col); value([r, c]) };
+        "spanOf" => raw { let cell: CellRecord = required(args, "cell")?; value(span_of(&cell)) };
+        "constant" => call(match required::<String>(args, "name")?.as_str() { "TABLE_OWNER" => value(TABLE_OWNER), "TABLE_EXT_VERSION" => value(TABLE_EXT_VERSION), "emptyTableExt" => Ok(Some(as_json(&empty_table_ext()))), other => Err(format!("no constant {other}")), });
+        "asJson" => call(Ok(args.get("value").cloned()));
+        "emptyTableExt" => call(Ok(Some(as_json(&empty_table_ext()))));
+        "elementRecord" => raw { let n: ElementArg = required(args, "n")?; let xml = IndexedText::new(text.to_string()); let range = ElementRange { start: xml.to_byte(n.start), end: xml.to_byte(n.end), open_end: xml.to_byte(n.open_end), close_start: xml.to_byte(n.close_start), self_closing: n.self_closing, }; value(element_record(&xml, &range)) };
+        "tcIndexes" => raw { let cells: Vec<Vec<GridCellArg>> = required(args, "cells")?; let grid: Vec<Vec<OdfGridCell<'_>>> = cells .iter() .map(|row| { row.iter() .map(|c| OdfGridCell { node: None, kind: match c.kind { GridKind::Cell => OdfCellKind::Cell, GridKind::Covered => OdfCellKind::Covered, GridKind::Filler => OdfCellKind::Filler, }, anchor: c.anchor, col_span: 1, row_span: 1, }) .collect() }) .collect(); value(tc_indexes(&grid)) };
+        "lengthCm" => val(length_cm((!missing(args)?).then_some(text)).map(JsNum));
+        "segmentTable" => val(segment_table(text));
+        "normalizedTcPr" => val(normalized_tc_pr(text));
+        "withoutBridgeBookmarks" => val(without_bridge_bookmarks(text));
+        "editedGrid" => raw { let model: TableModel = required(args, "model")?; let ox: OxTable = required(args, "ox")?; value(edited_grid(&model, &ox)) };
+        "editedItems" => raw { let anchor: AnchorArg = required(args, "anchor")?; value(edited_items(&anchor.cell, anchor.ox.as_ref())) };
+        "paraText" => raw { let p: Option<ParaArg> = arg(args, "p")?; let para = p.map(|p| { let mut para = TableParagraph::default(); for run in p.runs { let mut r = docx_engine::model::Run::default(); if let Some(t) = run.text { r.text.set(t); } para.runs.push(r); } para }); value(para_text(para.as_ref())) };
+        "borderFromOdf" => val(border_from_odf((!missing(args)?).then_some(text)));
+        "cellPropsFromOdf" => raw { let props: JsObject<String> = required(args, "props")?; value(cell_props_from_odf(&props)) };
+        "cellBordersXml" => raw { let borders: CellBorders = required(args, "borders")?; value(cell_borders_xml(&borders)) };
+        "borderToOdf" => raw { let b: Option<CellBorder> = arg(args, "b")?; value(border_to_odf(b.as_ref())) };
+        "mapSequence" => raw { let original: Vec<String> = required(args, "original")?; let edited: Vec<String> = required(args, "edited")?; value(map_sequence(&original, &edited)) };
+        "protectedCellsOf" => val(protected_cells_of(&ext_of(args)?));
+        "isProtectedCell" => raw { let ext = ext_of(args)?; let cell: CellArg = required(args, "cell")?; let column = match (cell.col, cell.tc) { (Some(col), _) => CellColumn::Col(col), (None, Some(tc)) => CellColumn::Tc(tc), (None, None) => { return Err("the cell argument names neither col nor tc".to_string()); } }; value(is_protected_cell( &ext, &CellAddress { table: cell.table, path: cell.path, row: cell.row, column, }, )) };
     }
 }

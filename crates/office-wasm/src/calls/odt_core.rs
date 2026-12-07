@@ -74,332 +74,41 @@ use serde_json::{Map, Value, json};
 use super::{Returned, arg, byte_past_end, required, u16_past_end, value};
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "decodeXmlEntities" => value(decode_xml_entities(text)),
-        "escapeXmlText" => value(escape_xml_text(text)),
-        "escapeXmlAttr" => value(escape_xml_attr(text)),
-        "readAttributes" => {
-            let idx = IndexedText::new(text.to_owned());
-            let name_end = byte_arg(&idx, args, "nameEnd")?.unwrap_or(0);
-            let tag_end = byte_arg(&idx, args, "tagEnd")?.unwrap_or(0);
-            let attributes = read_attributes(&idx.text, name_end, tag_end);
-            value(
-                attributes
-                    .iter()
-                    .map(|a| attribute_json(&idx, a))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "attributeMap" => {
-            let idx = IndexedText::new(text.to_owned());
-            let name_end = byte_arg(&idx, args, "nameEnd")?.unwrap_or(0);
-            let tag_end = byte_arg(&idx, args, "tagEnd")?.unwrap_or(0);
-            let prefixes = prefix_map(args)?;
-            value(attribute_map(&idx.text, name_end, tag_end, &prefixes))
-        }
-        "readRoot" => {
-            let idx = IndexedText::new(text.to_owned());
-            let Some(root) = read_root(&idx.text) else {
-                return Ok(Some(Value::Null));
-            };
-            value(json!({
-                "name": root.name,
-                "tag": root.tag,
-                "start": u16_past_end(&idx, root.start),
-                "end": u16_past_end(&idx, root.end),
-                "attributes": root.attributes.iter().map(|a| attribute_json(&idx, a)).collect::<Vec<_>>(),
-                "prefixes": prefix_list(&root.attributes, &root.prefixes),
-            }))
-        }
-        "XmlScanner" => {
-            let idx = IndexedText::new(text.to_owned());
-            let from = byte_arg(&idx, args, "from")?.unwrap_or(0);
-            let to = byte_arg(&idx, args, "to")?.unwrap_or(idx.text.len());
-            let mut scanner = XmlScanner::new(&idx.text, from, to);
-            let mut tokens = Vec::new();
-            while scanner.next() {
-                tokens.push(json!({
-                    "kind": scanner.kind.as_str(),
-                    "start": u16_past_end(&idx, scanner.start),
-                    "end": u16_past_end(&idx, scanner.end),
-                    "name": scanner.name,
-                    "nameEnd": u16_past_end(&idx, scanner.name_end),
-                }));
-            }
-            value(tokens)
-        }
-        "walkElements" => walk_record(text, args),
-        "scanOdtBody" => {
-            let idx = Rc::new(IndexedText::new(text.to_owned()));
-            let body = scan_odt_body(Rc::clone(&idx)).map_err(|e| e.message().to_owned())?;
-            let root_attributes = read_root(&idx.text)
-                .map(|r| r.attributes)
-                .unwrap_or_default();
-            value(json!({
-                "text": range_json(&idx, &body.text),
-                "blocks": body.blocks.iter().map(|n| node_json(&idx, n)).collect::<Vec<_>>(),
-                "warnings": body.warnings,
-                "prefixes": prefix_list(&root_attributes, &body.prefixes),
-            }))
-        }
-        "sliceNode" => {
-            // `xml.slice(node.start, node.end)`: negative offsets count from the end
-            let node: Value = required(args, "node")?;
-            let idx = IndexedText::new(text.to_owned());
-            let len = idx.len_u16().0 as f64;
-            let rel = |key: &str| -> usize {
-                let n = node.get(key).and_then(Value::as_f64).unwrap_or(0.0).trunc();
-                let units = if n < 0.0 {
-                    (len + n).max(0.0)
-                } else {
-                    n.min(len)
-                };
-                idx.to_byte(U16(units as u32))
-            };
-            let range = ElementRange {
-                start: rel("start"),
-                end: rel("end"),
-                ..ElementRange::default()
-            };
-            value(slice_range(&idx.text, &range))
-        }
-        "nodesOfKind" => {
-            let (idx, body) = scan(text)?;
-            let kind: OdtNodeKind = serde_json::from_value(Value::String(required(args, "kind")?))
-                .unwrap_or(OdtNodeKind::Opaque);
-            let known = required::<String>(args, "kind")?;
-            if !is_kind(&known) {
-                return value(Vec::<Value>::new());
-            }
-            value(
-                nodes_of_kind(&body.blocks, kind)
-                    .iter()
-                    .map(|n| node_json(&idx, n))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "walkNodes" => {
-            let (idx, body) = scan(text)?;
-            let skip: Vec<String> = arg(args, "skipKinds")?.unwrap_or_default();
-            let mut visited = Vec::new();
-            walk_nodes(&body.blocks, |node| {
-                visited.push(u16_past_end(&idx, node.start));
-                !skip.iter().any(|k| k == node.kind.as_str())
-            });
-            value(visited)
-        }
-        "pairBookmarks" => {
-            let (idx, body) = scan(text)?;
-            value(
-                pair_bookmarks(&body)
-                    .iter()
-                    .map(|p| bookmark_pair_json(&idx, p))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "pairAnnotations" => {
-            let (idx, body) = scan(text)?;
-            value(
-                pair_annotations(&body)
-                    .iter()
-                    .map(|p| annotation_pair_json(&idx, p))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "anchorType" => {
-            let node = node_with_attrs(args)?;
-            value(anchor_type(&node.1[0]))
-        }
-        "bookmarkName" => {
-            let node = node_with_attrs(args)?;
-            value(bookmark_name(&node.1[0]))
-        }
-        "cellSpan" => {
-            let node = node_with_attrs(args)?;
-            let span = cell_span(&node.1[0]);
-            value(json!({ "columns": span.columns, "rows": span.rows }))
-        }
-        "readManifest" => {
-            let idx = IndexedText::new(text.to_owned());
-            let manifest = read_manifest(Some(&idx.text));
-            value(json!({
-                "entries": manifest.entries.iter().map(|e| json!({
-                    "fullPath": e.full_path,
-                    "mediaType": e.media_type,
-                    "version": e.version,
-                    "encrypted": e.encrypted,
-                    "start": u16_past_end(&idx, e.start),
-                    "end": u16_past_end(&idx, e.end),
-                })).collect::<Vec<_>>(),
-                "rootMediaType": manifest.root_media_type,
-                "encrypted": manifest.encrypted,
-            }))
-        }
-        "classifyGenerator" => {
-            let missing = arg::<bool>(args, "missing")?.unwrap_or(false);
-            value(classify_generator((!missing).then_some(text)).as_str())
-        }
-        "detectGenerator" => {
-            let missing = arg::<bool>(args, "missing")?.unwrap_or(false);
-            let generator = detect_generator((!missing).then_some(text));
-            value(json!({ "name": generator.name, "producer": generator.producer.as_str() }))
-        }
-        "readOdtStyles" => {
-            let missing = arg::<bool>(args, "missing")?.unwrap_or(false);
-            let content: String = required(args, "contentXml")?;
-            let table = read_odt_styles((!missing).then_some(text), &content);
-            let texts = PartTexts::new(&content, (!missing).then_some(text));
-            value(json!({
-                "all": table.all.iter().map(|s| style_json(&texts, s)).collect::<Vec<_>>(),
-                "masterPages": table.master_pages.iter().map(|m| master_page_json(&texts, m)).collect::<Vec<_>>(),
-                "containers": json!({
-                    "styles": containers_json(&texts, OdtStylePart::StylesXml, &table.containers.styles),
-                    "content": containers_json(&texts, OdtStylePart::ContentXml, &table.containers.content),
-                }),
-            }))
-        }
-        "OdtStyleTable.resolve" => {
-            let content: String = required(args, "contentXml")?;
-            let table = read_odt_styles(Some(text), &content);
-            let texts = PartTexts::new(&content, Some(text));
-            let name: String = required(args, "name")?;
-            let family: String = required(args, "family")?;
-            let scope = match required::<String>(args, "scope")?.as_str() {
-                "content" => OdtStyleScope::Content,
-                _ => OdtStyleScope::Styles,
-            };
-            let Some(resolved) = table.resolve(&name, &family, scope) else {
-                return Ok(Some(Value::Null));
-            };
-            value(json!({
-                "style": style_json(&texts, &resolved.style),
-                "chain": resolved.chain.iter().map(|s| style_json(&texts, s)).collect::<Vec<_>>(),
-                "defaultStyle": resolved.default_style.as_ref().map(|s| style_json(&texts, s)),
-                "properties": resolved.properties,
-                "tabStops": resolved.tab_stops,
-                "missingParent": resolved.missing_parent,
-            }))
-        }
-        "createBridgeMap" => {
-            let generator: Value = required::<Value>(args, "doc")?
-                .get("generator")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let name = generator
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let generator = OdtGenerator {
-                name,
-                producer: OdtProducer::Unknown,
-            };
-            value(create_bridge_map(&generator))
-        }
-        "paragraphIdentityName" => {
-            let id: f64 = required(args, "id")?;
-            value(match as_index(id) {
-                Some(id) => paragraph_identity_name(id),
-                None => format!("_odtp{}", number_to_string(id)),
-            })
-        }
-        "markerBookmarkName" => {
-            let id: f64 = required(args, "id")?;
-            let index: f64 = required(args, "index")?;
-            value(match (as_index(id), as_index(index)) {
-                (Some(id), Some(index)) => marker_bookmark_name(id, index),
-                _ => format!("_odtm{}_{}", number_to_string(id), number_to_string(index)),
-            })
-        }
-        "paragraphIdFromBookmarks" => {
-            let names: Option<Vec<String>> = arg(args, "names")?;
-            match paragraph_id_from_bookmarks(names.as_deref()) {
-                Some(id) => value(id),
-                None => {
-                    // an id past `usize` names no paragraph; the TypeScript answers its `Number`
-                    let overflow = names.as_deref().unwrap_or_default().iter().find_map(|n| {
-                        let digits = n.strip_prefix("_odtp")?;
-                        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-                            .then(|| parse_float(digits))
-                    });
-                    match overflow {
-                        Some(number) => value(JsNum(number)),
-                        None => value(Option::<usize>::None),
-                    }
-                }
-            }
-        }
-        "constant" => constant(&required::<String>(args, "name")?),
-        "unquoteFamily" => value(unquote_family(text)),
-        "applyTextPatches" => {
-            let idx = IndexedText::new(text.to_owned());
-            let raw: Vec<PatchArg> = required(args, "patches")?;
-            let patches: Vec<TextPatch> = raw
-                .iter()
-                .map(|p| TextPatch {
-                    part: p.part,
-                    start: byte_past_end(&idx, p.start),
-                    end: byte_past_end(&idx, p.end),
-                    xml: p.xml.clone(),
-                })
-                .collect();
-            match apply_text_patches_checked(&idx.text, &patches) {
-                Ok(out) => value(out),
-                Err(start) => {
-                    let shown = if start > idx.text.len() {
-                        idx.len_u16().0 as usize + (start - idx.text.len())
-                    } else {
-                        idx.to_u16(start).0 as usize
-                    };
-                    Err(format!("odt: overlapping patches at {shown}"))
-                }
-            }
-        }
-        "readDocxPart" => {
-            let bytes: Bytes = required(args, "bytes")?;
-            read_docx_part(&bytes.0, text)
-                .map_err(|e| e.message().to_owned())
-                .and_then(value)
-        }
-        "crc32" => {
-            let bytes: Bytes = required(args, "bytes")?;
-            value(odt_zip::crc32(&bytes.0))
-        }
-        "dosDateTime" => {
-            let ms: f64 = required(args, "ms")?;
-            value(odt_zip::dos_date_time(HostNow {
-                ms,
-                offset_minutes: 0.0,
-            }))
-        }
-        "editedItems" => {
-            let edited: Value = required(args, "edited")?;
-            let blocks = blocks_of(edited.get("blocks"))?;
-            let items = edited_items_of_blocks(&blocks);
-            value(
-                items
-                    .iter()
-                    .map(|item| {
-                        let item = item.borrow();
-                        json!({ "index": item.index, "xml": item.xml, "blocks": item.blocks.iter().map(block_json).collect::<Vec<_>>() })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "paragraphBlockOf" => {
-            let item: Value = required(args, "item")?;
-            let blocks = blocks_of(item.get("blocks"))?;
-            let item = EditedItem {
-                index: item.get("index").and_then(Value::as_i64).unwrap_or(-1),
-                xml: item
-                    .get("xml")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                blocks,
-            };
-            value(paragraph_block_of(&item).map(block_json))
-        }
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "decodeXmlEntities" => val(decode_xml_entities(text));
+        "escapeXmlText" => val(escape_xml_text(text));
+        "escapeXmlAttr" => val(escape_xml_attr(text));
+        "readAttributes" => raw { let idx = IndexedText::new(text.to_owned()); let name_end = byte_arg(&idx, args, "nameEnd")?.unwrap_or(0); let tag_end = byte_arg(&idx, args, "tagEnd")?.unwrap_or(0); let attributes = read_attributes(&idx.text, name_end, tag_end); value( attributes .iter() .map(|a| attribute_json(&idx, a)) .collect::<Vec<_>>(), ) };
+        "attributeMap" => raw { let idx = IndexedText::new(text.to_owned()); let name_end = byte_arg(&idx, args, "nameEnd")?.unwrap_or(0); let tag_end = byte_arg(&idx, args, "tagEnd")?.unwrap_or(0); let prefixes = prefix_map(args)?; value(attribute_map(&idx.text, name_end, tag_end, &prefixes)) };
+        "readRoot" => raw { let idx = IndexedText::new(text.to_owned()); let Some(root) = read_root(&idx.text) else { return Ok(Some(Value::Null)); }; value(json!({ "name": root.name, "tag": root.tag, "start": u16_past_end(&idx, root.start), "end": u16_past_end(&idx, root.end), "attributes": root.attributes.iter().map(|a| attribute_json(&idx, a)).collect::<Vec<_>>(), "prefixes": prefix_list(&root.attributes, &root.prefixes), })) };
+        "XmlScanner" => raw { let idx = IndexedText::new(text.to_owned()); let from = byte_arg(&idx, args, "from")?.unwrap_or(0); let to = byte_arg(&idx, args, "to")?.unwrap_or(idx.text.len()); let mut scanner = XmlScanner::new(&idx.text, from, to); let mut tokens = Vec::new(); while scanner.next() { tokens.push(json!({ "kind": scanner.kind.as_str(), "start": u16_past_end(&idx, scanner.start), "end": u16_past_end(&idx, scanner.end), "name": scanner.name, "nameEnd": u16_past_end(&idx, scanner.name_end), })); } value(tokens) };
+        "walkElements" => call(walk_record(text, args));
+        "scanOdtBody" => raw { let idx = Rc::new(IndexedText::new(text.to_owned())); let body = scan_odt_body(Rc::clone(&idx)).map_err(|e| e.message().to_owned())?; let root_attributes = read_root(&idx.text) .map(|r| r.attributes) .unwrap_or_default(); value(json!({ "text": range_json(&idx, &body.text), "blocks": body.blocks.iter().map(|n| node_json(&idx, n)).collect::<Vec<_>>(), "warnings": body.warnings, "prefixes": prefix_list(&root_attributes, &body.prefixes), })) };
+        "sliceNode" => raw { let node: Value = required(args, "node")?; let idx = IndexedText::new(text.to_owned()); let len = idx.len_u16().0 as f64; let rel = |key: &str| -> usize { let n = node.get(key).and_then(Value::as_f64).unwrap_or(0.0).trunc(); let units = if n < 0.0 { (len + n).max(0.0) } else { n.min(len) }; idx.to_byte(U16(units as u32)) }; let range = ElementRange { start: rel("start"), end: rel("end"), ..ElementRange::default() }; value(slice_range(&idx.text, &range)) };
+        "nodesOfKind" => raw { let (idx, body) = scan(text)?; let kind: OdtNodeKind = serde_json::from_value(Value::String(required(args, "kind")?)) .unwrap_or(OdtNodeKind::Opaque); let known = required::<String>(args, "kind")?; if !is_kind(&known) { return value(Vec::<Value>::new()); } value( nodes_of_kind(&body.blocks, kind) .iter() .map(|n| node_json(&idx, n)) .collect::<Vec<_>>(), ) };
+        "walkNodes" => raw { let (idx, body) = scan(text)?; let skip: Vec<String> = arg(args, "skipKinds")?.unwrap_or_default(); let mut visited = Vec::new(); walk_nodes(&body.blocks, |node| { visited.push(u16_past_end(&idx, node.start)); !skip.iter().any(|k| k == node.kind.as_str()) }); value(visited) };
+        "pairBookmarks" => raw { let (idx, body) = scan(text)?; value( pair_bookmarks(&body) .iter() .map(|p| bookmark_pair_json(&idx, p)) .collect::<Vec<_>>(), ) };
+        "pairAnnotations" => raw { let (idx, body) = scan(text)?; value( pair_annotations(&body) .iter() .map(|p| annotation_pair_json(&idx, p)) .collect::<Vec<_>>(), ) };
+        "anchorType" => raw { let node = node_with_attrs(args)?; value(anchor_type(&node.1[0])) };
+        "bookmarkName" => raw { let node = node_with_attrs(args)?; value(bookmark_name(&node.1[0])) };
+        "cellSpan" => raw { let node = node_with_attrs(args)?; let span = cell_span(&node.1[0]); value(json!({ "columns": span.columns, "rows": span.rows })) };
+        "readManifest" => raw { let idx = IndexedText::new(text.to_owned()); let manifest = read_manifest(Some(&idx.text)); value(json!({ "entries": manifest.entries.iter().map(|e| json!({ "fullPath": e.full_path, "mediaType": e.media_type, "version": e.version, "encrypted": e.encrypted, "start": u16_past_end(&idx, e.start), "end": u16_past_end(&idx, e.end), })).collect::<Vec<_>>(), "rootMediaType": manifest.root_media_type, "encrypted": manifest.encrypted, })) };
+        "classifyGenerator" => raw { let missing = arg::<bool>(args, "missing")?.unwrap_or(false); value(classify_generator((!missing).then_some(text)).as_str()) };
+        "detectGenerator" => raw { let missing = arg::<bool>(args, "missing")?.unwrap_or(false); let generator = detect_generator((!missing).then_some(text)); value(json!({ "name": generator.name, "producer": generator.producer.as_str() })) };
+        "readOdtStyles" => raw { let missing = arg::<bool>(args, "missing")?.unwrap_or(false); let content: String = required(args, "contentXml")?; let table = read_odt_styles((!missing).then_some(text), &content); let texts = PartTexts::new(&content, (!missing).then_some(text)); value(json!({ "all": table.all.iter().map(|s| style_json(&texts, s)).collect::<Vec<_>>(), "masterPages": table.master_pages.iter().map(|m| master_page_json(&texts, m)).collect::<Vec<_>>(), "containers": json!({ "styles": containers_json(&texts, OdtStylePart::StylesXml, &table.containers.styles), "content": containers_json(&texts, OdtStylePart::ContentXml, &table.containers.content), }), })) };
+        "OdtStyleTable.resolve" => raw { let content: String = required(args, "contentXml")?; let table = read_odt_styles(Some(text), &content); let texts = PartTexts::new(&content, Some(text)); let name: String = required(args, "name")?; let family: String = required(args, "family")?; let scope = match required::<String>(args, "scope")?.as_str() { "content" => OdtStyleScope::Content, _ => OdtStyleScope::Styles, }; let Some(resolved) = table.resolve(&name, &family, scope) else { return Ok(Some(Value::Null)); }; value(json!({ "style": style_json(&texts, &resolved.style), "chain": resolved.chain.iter().map(|s| style_json(&texts, s)).collect::<Vec<_>>(), "defaultStyle": resolved.default_style.as_ref().map(|s| style_json(&texts, s)), "properties": resolved.properties, "tabStops": resolved.tab_stops, "missingParent": resolved.missing_parent, })) };
+        "createBridgeMap" => raw { let generator: Value = required::<Value>(args, "doc")? .get("generator") .cloned() .unwrap_or(Value::Null); let name = generator .get("name") .and_then(Value::as_str) .map(str::to_owned); let generator = OdtGenerator { name, producer: OdtProducer::Unknown, }; value(create_bridge_map(&generator)) };
+        "paragraphIdentityName" => raw { let id: f64 = required(args, "id")?; value(match as_index(id) { Some(id) => paragraph_identity_name(id), None => format!("_odtp{}", number_to_string(id)), }) };
+        "markerBookmarkName" => raw { let id: f64 = required(args, "id")?; let index: f64 = required(args, "index")?; value(match (as_index(id), as_index(index)) { (Some(id), Some(index)) => marker_bookmark_name(id, index), _ => format!("_odtm{}_{}", number_to_string(id), number_to_string(index)), }) };
+        "paragraphIdFromBookmarks" => raw { let names: Option<Vec<String>> = arg(args, "names")?; match paragraph_id_from_bookmarks(names.as_deref()) { Some(id) => value(id), None => {  let overflow = names.as_deref().unwrap_or_default().iter().find_map(|n| { let digits = n.strip_prefix("_odtp")?; (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) .then(|| parse_float(digits)) }); match overflow { Some(number) => value(JsNum(number)), None => value(Option::<usize>::None), } } } };
+        "constant" => call(constant(&required::<String>(args, "name")?));
+        "unquoteFamily" => val(unquote_family(text));
+        "applyTextPatches" => raw { let idx = IndexedText::new(text.to_owned()); let raw: Vec<PatchArg> = required(args, "patches")?; let patches: Vec<TextPatch> = raw .iter() .map(|p| TextPatch { part: p.part, start: byte_past_end(&idx, p.start), end: byte_past_end(&idx, p.end), xml: p.xml.clone(), }) .collect(); match apply_text_patches_checked(&idx.text, &patches) { Ok(out) => value(out), Err(start) => { let shown = if start > idx.text.len() { idx.len_u16().0 as usize + (start - idx.text.len()) } else { idx.to_u16(start).0 as usize }; Err(format!("odt: overlapping patches at {shown}")) } } };
+        "readDocxPart" => raw { let bytes: Bytes = required(args, "bytes")?; read_docx_part(&bytes.0, text) .map_err(|e| e.message().to_owned()) .and_then(value) };
+        "crc32" => raw { let bytes: Bytes = required(args, "bytes")?; value(odt_zip::crc32(&bytes.0)) };
+        "dosDateTime" => raw { let ms: f64 = required(args, "ms")?; value(odt_zip::dos_date_time(HostNow { ms, offset_minutes: 0.0, })) };
+        "editedItems" => raw { let edited: Value = required(args, "edited")?; let blocks = blocks_of(edited.get("blocks"))?; let items = edited_items_of_blocks(&blocks); value( items .iter() .map(|item| { let item = item.borrow(); json!({ "index": item.index, "xml": item.xml, "blocks": item.blocks.iter().map(block_json).collect::<Vec<_>>() }) }) .collect::<Vec<_>>(), ) };
+        "paragraphBlockOf" => raw { let item: Value = required(args, "item")?; let blocks = blocks_of(item.get("blocks"))?; let item = EditedItem { index: item.get("index").and_then(Value::as_i64).unwrap_or(-1), xml: item .get("xml") .and_then(Value::as_str) .unwrap_or("") .to_owned(), blocks, }; value(paragraph_block_of(&item).map(block_json)) };
     }
 }
 

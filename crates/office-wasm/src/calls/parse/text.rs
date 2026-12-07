@@ -26,36 +26,35 @@ use super::super::resolve::with_ctx;
 use super::super::{Returned, arg, optional, package, required, value};
 
 /// None: not a function of this module.
-pub fn dispatch(function: &str, text_arg: &str, args: &Value) -> Option<Returned> {
-    let call: fn(&str, &Value) -> Returned = match function {
-        "breakCharOf" => break_char_of,
-        "wtText" => wt_text,
-        "emuToPx" => emu_to_px,
-        "listRefOf" => list_ref_of,
-        "listKindOf" => list_kind_of,
-        "headingLevelOf" => heading_level_of,
-        "styleBidiOf" => style_bidi_of,
-        "normalSizeHalfPoints" => normal_size_half_points,
-        "paraStyleDisplay" => para_style_display,
-        "defaultParaStyle" => default_para_style,
-        "inlineContentControlsOf" => inline_content_controls_of,
-        "crossParagraphZoteroFields" => cross_paragraph_zotero_fields,
-        "mathParaAlign" => math_para_align,
-        "mathSizeHalfPoints" => math_size_half_points,
-        "mathSourceXmlOf" => math_source_xml_of,
-        "effectiveRunOf" => effective_run_of,
-        "markSizeOf" => mark_size_of,
-        "foldEffectiveFormat" => fold_effective_format,
-        "legacyDirectRunFormat" => legacy_direct_run_format,
-        "frameBoxOf" => frame_box_of,
-        "paraFrameOf" => para_frame_of,
-        "propChangeInfo" => prop_change_info,
-        "mergeTabStops" => merge_tab_stops,
-        "noteRunOf" => note_run_of,
-        "noteNumbersOf" => note_numbers_of,
-        _ => return None,
-    };
-    Some(call(text_arg, args))
+pub fn dispatch(function: &str, text: &str, args: &Value) -> Option<Returned> {
+    let _ = (text, args);
+    wasm_fn! { opt; function;
+        "breakCharOf" => call(break_char_of(text, args));
+        "wtText" => call(wt_text(text, args));
+        "emuToPx" => call(emu_to_px(text, args));
+        "listRefOf" => call(list_ref_of(text, args));
+        "listKindOf" => call(list_kind_of(text, args));
+        "headingLevelOf" => call(heading_level_of(text, args));
+        "styleBidiOf" => call(style_bidi_of(text, args));
+        "normalSizeHalfPoints" => call(normal_size_half_points(text, args));
+        "paraStyleDisplay" => call(para_style_display(text, args));
+        "defaultParaStyle" => call(default_para_style(text, args));
+        "inlineContentControlsOf" => call(inline_content_controls_of(text, args));
+        "crossParagraphZoteroFields" => call(cross_paragraph_zotero_fields(text, args));
+        "mathParaAlign" => call(math_para_align(text, args));
+        "mathSizeHalfPoints" => call(math_size_half_points(text, args));
+        "mathSourceXmlOf" => call(math_source_xml_of(text, args));
+        "effectiveRunOf" => call(effective_run_of(text, args));
+        "markSizeOf" => call(mark_size_of(text, args));
+        "foldEffectiveFormat" => call(fold_effective_format(text, args));
+        "legacyDirectRunFormat" => call(legacy_direct_run_format(text, args));
+        "frameBoxOf" => call(frame_box_of(text, args));
+        "paraFrameOf" => call(para_frame_of(text, args));
+        "propChangeInfo" => call(prop_change_info(text, args));
+        "mergeTabStops" => call(merge_tab_stops(text, args));
+        "noteRunOf" => call(note_run_of(text, args));
+        "noteNumbersOf" => call(note_numbers_of(text, args));
+    }
 }
 
 fn break_char_of(_text: &str, args: &Value) -> Returned {

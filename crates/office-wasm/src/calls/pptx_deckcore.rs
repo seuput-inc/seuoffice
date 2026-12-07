@@ -220,116 +220,20 @@ fn saved_entries(opened: &mut OpenedPptx) -> Result<Value, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "index.openPptx" => deck_op(text, args, |_| Ok(Value::Null)),
-        "index.reparseDeck" => deck_op(text, args, |opened| {
-            apply_edits(opened, edits(args)?)?;
-            reparse_deck(opened)?;
-            Ok(Value::Null)
-        }),
-        "index.savePptx" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                saved_entries(opened)
-            })
-        }),
-        "index.commitSaved" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                if arg::<bool>(args, "save")? != Some(false) {
-                    save_pptx(opened)?;
-                }
-                // an edit made while the stream was running stays dirty
-                apply_edits(opened, arg(args, "afterSave")?)?;
-                commit_saved(opened);
-                // a second save writes what the commit baked in
-                if arg::<bool>(args, "again")? == Some(true) {
-                    saved_entries(opened)
-                } else {
-                    Ok(Value::Null)
-                }
-            })
-        }),
-        "index.patchSlideXml" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                let at = index(args, "slide")?;
-                let slide = opened
-                    .deck
-                    .slides
-                    .get_mut(at)
-                    .ok_or_else(|| missing("slide", at))?;
-                Ok(Value::String(patch_slide_xml(slide)))
-            })
-        }),
-        "index.patchedElementXml" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                let (s, e) = (index(args, "slide")?, index(args, "element")?);
-                let el = opened
-                    .deck
-                    .slides
-                    .get_mut(s)
-                    .ok_or_else(|| missing("slide", s))?
-                    .elements
-                    .as_mut()
-                    .and_then(|elements| elements.get_mut(e))
-                    .ok_or_else(|| missing("element", e))?;
-                Ok(Value::String(patched_element_xml(el)))
-            })
-        }),
-        "index.setSlideBackground" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                let fill: SlideBackgroundFill = required(args, "fill")?;
-                set_slide_background(opened, index(args, "slide")?, &fill)?;
-                Ok(Value::Null)
-            })
-        }),
-        "index.setSlideBackgroundImage" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                let source: BackgroundImageSource = required(args, "source")?;
-                let tile: Option<bool> = arg(args, "tile")?;
-                let used =
-                    set_slide_background_image(opened, index(args, "slide")?, &source, tile)?;
-                serde_json::to_value(used).map_err(|error| error.to_string())
-            })
-        }),
-        "index.resetSlideBackground" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                reset_slide_background(opened, index(args, "slide")?)?;
-                Ok(Value::Null)
-            })
-        }),
-        "index.setSlideBgGraphicsHidden" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                let hidden: bool = required(args, "hidden")?;
-                set_slide_bg_graphics_hidden(opened, index(args, "slide")?, hidden)?;
-                Ok(Value::Null)
-            })
-        }),
-        "index.materializeSlide" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                apply_edits(opened, edits(args)?)?;
-                let found = materialize_slide(opened, index(args, "slide")?)?;
-                Ok(Value::Bool(found))
-            })
-        }),
-        "index.appendRawElements" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                let xmls: Vec<String> = required(args, "xmls")?;
-                let ids = append_raw_elements(opened, index(args, "slide")?, &xmls)?;
-                serde_json::to_value(ids).map_err(|error| error.to_string())
-            })
-        }),
-        "index.addTable" => deck_op(text, args, |opened| {
-            with_uuid(UUID, || {
-                let opts: NewTableOptions = required(args, "opts")?;
-                let id = add_table(opened, index(args, "slide")?, &opts)?;
-                serde_json::to_value(id).map_err(|error| error.to_string())
-            })
-        }),
-        _ => Err(format!("no function named {function}")),
+    wasm_fn! { function;
+        "index.openPptx" => call(deck_op(text, args, |_| Ok(Value::Null)));
+        "index.reparseDeck" => call(deck_op(text, args, |opened| { apply_edits(opened, edits(args)?)?; reparse_deck(opened)?; Ok(Value::Null) }));
+        "index.savePptx" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; saved_entries(opened) }) }));
+        "index.commitSaved" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; if arg::<bool>(args, "save")? != Some(false) { save_pptx(opened)?; }  apply_edits(opened, arg(args, "afterSave")?)?; commit_saved(opened);  if arg::<bool>(args, "again")? == Some(true) { saved_entries(opened) } else { Ok(Value::Null) } }) }));
+        "index.patchSlideXml" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; let at = index(args, "slide")?; let slide = opened .deck .slides .get_mut(at) .ok_or_else(|| missing("slide", at))?; Ok(Value::String(patch_slide_xml(slide))) }) }));
+        "index.patchedElementXml" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; let (s, e) = (index(args, "slide")?, index(args, "element")?); let el = opened .deck .slides .get_mut(s) .ok_or_else(|| missing("slide", s))? .elements .as_mut() .and_then(|elements| elements.get_mut(e)) .ok_or_else(|| missing("element", e))?; Ok(Value::String(patched_element_xml(el))) }) }));
+        "index.setSlideBackground" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; let fill: SlideBackgroundFill = required(args, "fill")?; set_slide_background(opened, index(args, "slide")?, &fill)?; Ok(Value::Null) }) }));
+        "index.setSlideBackgroundImage" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { let source: BackgroundImageSource = required(args, "source")?; let tile: Option<bool> = arg(args, "tile")?; let used = set_slide_background_image(opened, index(args, "slide")?, &source, tile)?; serde_json::to_value(used).map_err(|error| error.to_string()) }) }));
+        "index.resetSlideBackground" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; reset_slide_background(opened, index(args, "slide")?)?; Ok(Value::Null) }) }));
+        "index.setSlideBgGraphicsHidden" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { let hidden: bool = required(args, "hidden")?; set_slide_bg_graphics_hidden(opened, index(args, "slide")?, hidden)?; Ok(Value::Null) }) }));
+        "index.materializeSlide" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { apply_edits(opened, edits(args)?)?; let found = materialize_slide(opened, index(args, "slide")?)?; Ok(Value::Bool(found)) }) }));
+        "index.appendRawElements" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { let xmls: Vec<String> = required(args, "xmls")?; let ids = append_raw_elements(opened, index(args, "slide")?, &xmls)?; serde_json::to_value(ids).map_err(|error| error.to_string()) }) }));
+        "index.addTable" => call(deck_op(text, args, |opened| { with_uuid(UUID, || { let opts: NewTableOptions = required(args, "opts")?; let id = add_table(opened, index(args, "slide")?, &opts)?; serde_json::to_value(id).map_err(|error| error.to_string()) }) }));
+        _ => Err(format!("no function named {function}"));
     }
 }

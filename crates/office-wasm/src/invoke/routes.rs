@@ -18,13 +18,10 @@ use docx_engine::styles::{self, DocDefaults, StyleDisplay};
 use docx_engine::theme::{self, ThemeColors, ThemeFonts};
 use jscompat::{JsMap, JsNum};
 use ooxml_pkg::Package;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::InvokeEnv;
-
-/// What a route answers: `None` is `undefined`.
-pub type Out = Result<Option<Value>, String>;
+use super::{InvokeEnv, Out, put as some, to_json};
 
 /// The argument `index` of `args`, as `T`; absent and `null` are `None`.
 fn opt<T: serde::de::DeserializeOwned>(args: &[Value], index: usize) -> Result<Option<T>, String> {
@@ -38,13 +35,6 @@ fn opt<T: serde::de::DeserializeOwned>(args: &[Value], index: usize) -> Result<O
 
 fn req<T: serde::de::DeserializeOwned>(args: &[Value], index: usize) -> Result<T, String> {
     opt(args, index)?.ok_or_else(|| format!("TypeError: argument {index} is missing"))
-}
-
-/// The answer as JSON, a non-finite number as the host revives it.
-fn some(value: impl Serialize) -> Out {
-    jscompat::writing_for_host(|| serde_json::to_value(value))
-        .map(Some)
-        .map_err(|error| error.to_string())
 }
 
 /// `deobfuscateOdttf(bytes, fontKey)`
@@ -121,11 +111,7 @@ pub fn read_embedded_fonts(env: &mut InvokeEnv<'_>, args: &[Value]) -> Out {
         object.insert("italic".to_owned(), Value::Bool(font.italic));
         object.insert("data".to_owned(), env.put_blob(font.data));
         if let Some(metrics) = font.line_metrics {
-            object.insert(
-                "lineMetrics".to_owned(),
-                jscompat::writing_for_host(|| serde_json::to_value(metrics))
-                    .map_err(|error| error.to_string())?,
-            );
+            object.insert("lineMetrics".to_owned(), to_json(&metrics)?);
         }
         out.push(Value::Object(object));
     }
@@ -374,22 +360,12 @@ pub fn preview_font_settings(env: &mut InvokeEnv<'_>, args: &[Value]) -> Out {
     let styles: Vec<Value> = preview
         .styles
         .iter()
-        .map(|(id, info)| {
-            Ok(json!([
-                id,
-                jscompat::writing_for_host(|| serde_json::to_value(info))
-                    .map_err(|e: serde_json::Error| e.to_string())?
-            ]))
-        })
+        .map(|(id, info)| Ok(json!([id, to_json(info)?])))
         .collect::<Result<_, String>>()?;
     let mut object = serde_json::Map::new();
     object.insert("styles".to_owned(), Value::Array(styles));
     if let Some(defaults) = &preview.doc_defaults {
-        object.insert(
-            "docDefaults".to_owned(),
-            jscompat::writing_for_host(|| serde_json::to_value(defaults))
-                .map_err(|error| error.to_string())?,
-        );
+        object.insert("docDefaults".to_owned(), to_json(defaults)?);
     }
     Ok(Some(Value::Object(object)))
 }

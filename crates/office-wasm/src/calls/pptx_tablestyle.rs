@@ -45,63 +45,15 @@ fn cell(args: &Value) -> Result<Cell, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "table-style.BUILTIN_TABLE_STYLES" => optional(element_at(
-            BUILTIN_TABLE_STYLES.as_slice(),
-            required(args, "index")?,
-        )),
-        "table-style.BUILTIN_TABLE_STYLES.length" => {
-            let mut count = 0_u32;
-            for style in BUILTIN_TABLE_STYLES.iter() {
-                let family = serde_json::to_value(style.family).map_err(|e| e.to_string())?;
-                if text.is_empty() || family.as_str() == Some(text) {
-                    count += 1;
-                }
-            }
-            value(count)
-        }
-        "table-style.LEGACY_NO_STYLE" => {
-            optional((text == "LEGACY_NO_STYLE").then_some(LEGACY_NO_STYLE))
-        }
-        "table-style.builtinTableStyleName" => {
-            let undefined: Option<bool> = arg(args, "undefined")?;
-            optional(builtin_table_style_name(
-                (undefined != Some(true)).then_some(text),
-            ))
-        }
-        "table-style.resolveBuiltinTableStyleId" => optional(resolve_builtin_table_style_id(text)),
-        "table-style.resolveTableStyle" => {
-            let style_id: Option<String> = arg(args, "styleId")?;
-            let no_xml: Option<bool> = arg(args, "noXml")?;
-            let theme: Option<Theme> = arg(args, "theme")?;
-            optional(resolve_table_style(
-                style_id.as_deref(),
-                (no_xml != Some(true)).then_some(text),
-                theme.as_ref(),
-            ))
-        }
-        "table-style.cellStyleBorders" => {
-            let Cell {
-                def,
-                flags,
-                r,
-                c,
-                n_rows,
-                n_cols,
-            } = cell(args)?;
-            value(cell_style_borders(&def, &flags, r, c, n_rows, n_cols))
-        }
-        "table-style.cellPartStyle" => {
-            let Cell {
-                def,
-                flags,
-                r,
-                c,
-                n_rows,
-                n_cols,
-            } = cell(args)?;
-            value(cell_part_style(&def, &flags, r, c, n_rows, n_cols))
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "table-style.BUILTIN_TABLE_STYLES" => opt(element_at( BUILTIN_TABLE_STYLES.as_slice(), required(args, "index")?, ));
+        "table-style.BUILTIN_TABLE_STYLES.length" => raw { let mut count = 0_u32; for style in BUILTIN_TABLE_STYLES.iter() { let family = serde_json::to_value(style.family).map_err(|e| e.to_string())?; if text.is_empty() || family.as_str() == Some(text) { count += 1; } } value(count) };
+        "table-style.LEGACY_NO_STYLE" => raw { optional((text == "LEGACY_NO_STYLE").then_some(LEGACY_NO_STYLE)) };
+        "table-style.builtinTableStyleName" => raw { let undefined: Option<bool> = arg(args, "undefined")?; optional(builtin_table_style_name( (undefined != Some(true)).then_some(text), )) };
+        "table-style.resolveBuiltinTableStyleId" => opt(resolve_builtin_table_style_id(text));
+        "table-style.resolveTableStyle" => raw { let style_id: Option<String> = arg(args, "styleId")?; let no_xml: Option<bool> = arg(args, "noXml")?; let theme: Option<Theme> = arg(args, "theme")?; optional(resolve_table_style( style_id.as_deref(), (no_xml != Some(true)).then_some(text), theme.as_ref(), )) };
+        "table-style.cellStyleBorders" => raw { let Cell { def, flags, r, c, n_rows, n_cols, } = cell(args)?; value(cell_style_borders(&def, &flags, r, c, n_rows, n_cols)) };
+        "table-style.cellPartStyle" => raw { let Cell { def, flags, r, c, n_rows, n_cols, } = cell(args)?; value(cell_part_style(&def, &flags, r, c, n_rows, n_cols)) };
+        _ => Err(format!("unknown function {function}"));
     }
 }

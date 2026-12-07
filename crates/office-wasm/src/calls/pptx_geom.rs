@@ -28,42 +28,14 @@ fn number_form(x: f64) -> Value {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "custgeom.evalGuides" => {
-            let gds: Vec<Guide> = required(args, "gds")?;
-            let env = eval_guides(&gds, required(args, "w")?, required(args, "h")?);
-            let mut out = Map::new();
-            for (key, x) in env.entries() {
-                out.insert(key.to_owned(), number_form(*x));
-            }
-            value(out)
-        }
-        "custgeom.parseCustGeom" => optional(
-            parse_cust_geom(text, required(args, "shapeW")?, required(args, "shapeH")?)
-                .map_err(|limit| limit.to_string())?,
-        ),
-        "custgeom.CUST_GEOM_PT_COUNT" => {
-            let op: String = required(args, "op")?;
-            optional(
-                CUST_GEOM_PT_COUNT
-                    .iter()
-                    .find(|(key, _)| *key == op)
-                    .map(|(_, count)| *count),
-            )
-        }
-        "custgeom.validCustGeomPath" => value(valid_cust_geom_path(args.get("p"))?),
-        "custgeom.custGeomXml" => {
-            let p: CustGeomPath = required(args, "p")?;
-            value(cust_geom_xml(&p))
-        }
-        "preset-shape-types.PRESET_SHAPE_TYPES" => {
-            let index: f64 = required(args, "index")?;
-            let at = (index >= 0.0 && index.fract() == 0.0)
-                .then(|| PRESET_SHAPE_TYPES.get(index as usize))
-                .flatten();
-            optional(at)
-        }
-        "preset-shape-types.isPresetShapeType" => value(is_preset_shape_type(text)),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "custgeom.evalGuides" => raw { let gds: Vec<Guide> = required(args, "gds")?; let env = eval_guides(&gds, required(args, "w")?, required(args, "h")?); let mut out = Map::new(); for (key, x) in env.entries() { out.insert(key.to_owned(), number_form(*x)); } value(out) };
+        "custgeom.parseCustGeom" => opt(parse_cust_geom(text, required(args, "shapeW")?, required(args, "shapeH")?) .map_err(|limit| limit.to_string())?,);
+        "custgeom.CUST_GEOM_PT_COUNT" => raw { let op: String = required(args, "op")?; optional( CUST_GEOM_PT_COUNT .iter() .find(|(key, _)| *key == op) .map(|(_, count)| *count), ) };
+        "custgeom.validCustGeomPath" => val(valid_cust_geom_path(args.get("p"))?);
+        "custgeom.custGeomXml" => raw { let p: CustGeomPath = required(args, "p")?; value(cust_geom_xml(&p)) };
+        "preset-shape-types.PRESET_SHAPE_TYPES" => raw { let index: f64 = required(args, "index")?; let at = (index >= 0.0 && index.fract() == 0.0) .then(|| PRESET_SHAPE_TYPES.get(index as usize)) .flatten(); optional(at) };
+        "preset-shape-types.isPresetShapeType" => val(is_preset_shape_type(text));
+        _ => Err(format!("unknown function {function}"));
     }
 }

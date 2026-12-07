@@ -27,44 +27,13 @@ enum Name {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "findStartTag" => {
-            let map = Utf16Map::new(text);
-            let from = byte_at_unit(text, arg::<usize>(args, "from")?.unwrap_or(0));
-            let pattern;
-            let name = match arg::<Name>(args, "name")? {
-                None => TagName::Any,
-                Some(Name::Exact(name)) => {
-                    pattern = name;
-                    TagName::Exact(&pattern)
-                }
-                Some(Name::Pattern { regex }) if regex == "settingsRoot" => {
-                    TagName::Matching(js_regex!(r"^(?:[A-Za-z0-9._-]+:)?settings$"))
-                }
-                Some(Name::Pattern { regex }) => return Err(format!("no pattern {regex}")),
-            };
-            value(find_start_tag(text, name, from).map(|tag| tag_json(&map, &tag)))
-        }
-        "removeElements" => value(remove_elements(
-            text,
-            &required::<String>(args, "name")?,
-            arg::<usize>(args, "limit")?,
-        )),
-        "elementInner" => value(element_inner(text)),
-        "removeSegments" => value(remove_segments(text, &required::<String>(args, "tag")?)),
-        "replaceSegments" => {
-            let tag: String = required(args, "tag")?;
-            let mode: String = required(args, "mode")?;
-            let replace: fn(&str) -> String = match mode.as_str() {
-                "drop" => |_| String::new(),
-                "wrap" => |element| format!("<<{element}>>"),
-                "length" => |element| element.encode_utf16().count().to_string(),
-                _ => return Err(format!("no mode {mode}")),
-            };
-            value(replace_segments(text, &tag, replace))
-        }
-        "canonicalXmlSyntax" => value(ooxml_pkg::canonical_xml_syntax(text)),
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "findStartTag" => raw { let map = Utf16Map::new(text); let from = byte_at_unit(text, arg::<usize>(args, "from")?.unwrap_or(0)); let pattern; let name = match arg::<Name>(args, "name")? { None => TagName::Any, Some(Name::Exact(name)) => { pattern = name; TagName::Exact(&pattern) } Some(Name::Pattern { regex }) if regex == "settingsRoot" => { TagName::Matching(js_regex!(r"^(?:[A-Za-z0-9._-]+:)?settings$")) } Some(Name::Pattern { regex }) => return Err(format!("no pattern {regex}")), }; value(find_start_tag(text, name, from).map(|tag| tag_json(&map, &tag))) };
+        "removeElements" => val(remove_elements( text, &required::<String>(args, "name")?, arg::<usize>(args, "limit")?, ));
+        "elementInner" => val(element_inner(text));
+        "removeSegments" => val(remove_segments(text, &required::<String>(args, "tag")?));
+        "replaceSegments" => raw { let tag: String = required(args, "tag")?; let mode: String = required(args, "mode")?; let replace: fn(&str) -> String = match mode.as_str() { "drop" => |_| String::new(), "wrap" => |element| format!("<<{element}>>"), "length" => |element| element.encode_utf16().count().to_string(), _ => return Err(format!("no mode {mode}")), }; value(replace_segments(text, &tag, replace)) };
+        "canonicalXmlSyntax" => val(ooxml_pkg::canonical_xml_syntax(text));
     }
 }
 

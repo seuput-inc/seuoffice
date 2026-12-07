@@ -14,15 +14,10 @@ use pptx_engine::zip::PackageArchive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{InvokeEnv, pptx};
-
-/// What a route answers: `None` is `undefined`.
-pub type Out = Result<Option<Value>, String>;
+use super::{InvokeEnv, Out, pptx, to_json};
 
 fn reply(value: impl Serialize) -> Out {
-    let value = jscompat::writing_for_host(|| serde_json::to_value(value))
-        .map_err(|error| error.to_string())?;
-    Ok(Some(pptx::answer(Some(value), Vec::new())))
+    Ok(Some(pptx::answer(Some(to_json(&value)?), Vec::new())))
 }
 
 fn archive_of(env: &InvokeEnv<'_>, args: &[Value]) -> Result<PackageArchive, String> {

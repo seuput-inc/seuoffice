@@ -8,7 +8,7 @@ use docx_engine::package::RelInfo;
 use jscompat::JsMap;
 use serde_json::Value;
 
-use super::{Returned, arg, required, value};
+use super::{Returned, arg, required};
 
 fn bytes_of<'a>(text: &'a str, args: &Value) -> Result<Cow<'a, [u8]>, String> {
     Ok(match arg::<Vec<u8>>(args, "bytes")? {
@@ -35,20 +35,11 @@ fn rels_of(args: &Value) -> Result<JsMap<RelInfo>, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "altChunkKind" => value(alt_chunk::alt_chunk_kind(
-            &required::<String>(args, "path")?,
-            arg::<String>(args, "contentType")?.as_deref(),
-            &bytes_of(text, args)?,
-        )),
-        "decodeHtmlBytes" => value(alt_chunk::decode_html_bytes(&bytes_of(text, args)?)),
-        "decodeQuotedPrintable" => value(alt_chunk::decode_quoted_printable(text)),
-        "decodeMhtToHtml" => value(alt_chunk::decode_mht_to_html(&bytes_of(text, args)?)?),
-        "altChunkPartPath" => value(alt_chunk::alt_chunk_part_path(
-            &rels_of(args)?,
-            &required::<String>(args, "rId")?,
-            arg::<String>(args, "sourcePath")?.as_deref(),
-        )),
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "altChunkKind" => val(alt_chunk::alt_chunk_kind( &required::<String>(args, "path")?, arg::<String>(args, "contentType")?.as_deref(), &bytes_of(text, args)?, ));
+        "decodeHtmlBytes" => val(alt_chunk::decode_html_bytes(&bytes_of(text, args)?));
+        "decodeQuotedPrintable" => val(alt_chunk::decode_quoted_printable(text));
+        "decodeMhtToHtml" => val(alt_chunk::decode_mht_to_html(&bytes_of(text, args)?)?);
+        "altChunkPartPath" => val(alt_chunk::alt_chunk_part_path( &rels_of(args)?, &required::<String>(args, "rId")?, arg::<String>(args, "sourcePath")?.as_deref(), ));
     }
 }
