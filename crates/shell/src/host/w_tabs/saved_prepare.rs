@@ -23,41 +23,35 @@ use crate::ipc::native_owner::{self, NativeOwnerAuthority};
 pub(super) struct SavedActorReceipt(
     pub(super) Rc<dyn shell_contract::editors::SavedActorRegistration>,
 );
+fn map_ipc(
+    done: Box<dyn FnOnce(Result<(), String>)>,
+) -> Box<dyn FnOnce(Result<(), shell_contract::IpcError>)> {
+    Box::new(move |result| done(result.map_err(|error| error.message)))
+}
 impl shell_ipc_w::tabs::host::EditorSeedRollback for SavedActorReceipt {
     fn retire_closed(
         &self,
         proof: shell_contract::ipc::NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_closed(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_closed(proof, map_ipc(done));
     }
     fn retire_adopted(
         &self,
         proof: shell_contract::ipc::NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_closed(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_closed(proof, map_ipc(done));
     }
     fn retire_superseded(
         &self,
         proof: shell_contract::ipc::NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_superseded(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_superseded(proof, map_ipc(done));
     }
     fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        self.0.rollback(Box::new(move |result| {
-            done(result.map_err(|error| error.message))
-        }));
+        self.0.rollback(map_ipc(done));
     }
 }
 
