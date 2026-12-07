@@ -11,7 +11,7 @@ use pptx_engine::glb_bounds::{glb_bounds, glb_json};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Returned, optional, required, value};
+use super::{Returned, required, value};
 
 /// `args.data` as the spec writes it. A series value is a number, `null`, or
 /// one of the names `"NaN"`, `"Infinity"`, `"-Infinity"`, which JSON cannot
@@ -72,20 +72,14 @@ fn data(args: &Value) -> Result<ChartWorkbookData, String> {
 }
 
 pub fn dispatch(function: &str, _text: &str, args: &Value) -> Returned {
-    match function {
-        "glb-bounds.glbJson" => value(glb_json(&required::<Vec<u8>>(args, "bytes")?)?),
-        "glb-bounds.glbBounds" => value(glb_bounds(&required::<Vec<u8>>(args, "bytes")?)?),
-        "chart-workbook.constant" => optional(match required::<String>(args, "name")?.as_str() {
-            "CHART_WORKBOOK_REL_TYPE" => Some(CHART_WORKBOOK_REL_TYPE),
-            "XLSX_CONTENT_TYPE" => Some(XLSX_CONTENT_TYPE),
-            _ => None,
-        }),
-        "chart-workbook.colLetter" => value(col_letter(required::<f64>(args, "i")?)),
-        "chart-workbook.chartWorkbookParts" => value(chart_workbook_parts(&data(args)?)),
-        "chart-workbook.storedZip" => {
-            value(stored_zip(&required::<JsObject<String>>(args, "files")?)?)
-        }
-        "chart-workbook.chartWorkbookXlsx" => value(chart_workbook_xlsx(&data(args)?)?),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "glb-bounds.glbJson" => val(glb_json(&required::<Vec<u8>>(args, "bytes")?)?);
+        "glb-bounds.glbBounds" => val(glb_bounds(&required::<Vec<u8>>(args, "bytes")?)?);
+        "chart-workbook.constant" => opt(match required::<String>(args, "name")?.as_str() { "CHART_WORKBOOK_REL_TYPE" => Some(CHART_WORKBOOK_REL_TYPE), "XLSX_CONTENT_TYPE" => Some(XLSX_CONTENT_TYPE), _ => None, });
+        "chart-workbook.colLetter" => val(col_letter(required::<f64>(args, "i")?));
+        "chart-workbook.chartWorkbookParts" => val(chart_workbook_parts(&data(args)?));
+        "chart-workbook.storedZip" => raw { value(stored_zip(&required::<JsObject<String>>(args, "files")?)?) };
+        "chart-workbook.chartWorkbookXlsx" => val(chart_workbook_xlsx(&data(args)?)?);
+        _ => Err(format!("unknown function {function}"));
     }
 }

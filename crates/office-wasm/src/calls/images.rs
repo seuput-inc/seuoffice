@@ -37,14 +37,10 @@ fn constant(name: &str) -> Returned {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "constants" => constant(&required::<String>(args, "name")?),
-        "isTiffMime" => value(image_kinds::is_tiff_mime(mime_of(text, args)?)),
-        "tiffDimsOk" => value(image_kinds::tiff_dims_ok(
-            number_of(args.get("width")),
-            number_of(args.get("height")),
-        )),
-        "isMetafileMime" => value(image_kinds::is_metafile_mime(mime_of(text, args)?)),
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "constants" => call(constant(&required::<String>(args, "name")?));
+        "isTiffMime" => val(image_kinds::is_tiff_mime(mime_of(text, args)?));
+        "tiffDimsOk" => val(image_kinds::tiff_dims_ok( number_of(args.get("width")), number_of(args.get("height")), ));
+        "isMetafileMime" => val(image_kinds::is_metafile_mime(mime_of(text, args)?));
     }
 }

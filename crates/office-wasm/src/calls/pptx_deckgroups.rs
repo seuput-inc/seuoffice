@@ -107,203 +107,36 @@ fn utf16_at(text: &str, byte: usize) -> usize {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "index.groupChildSlices" => {
-            let slices: Vec<Slice> = group_child_slices(text)?
-                .into_iter()
-                .map(|s| Slice {
-                    start: utf16_at(text, s.start),
-                    end: utf16_at(text, s.end),
-                    xml: s.xml,
-                    nv_id: s.nv_id,
-                })
-                .collect();
-            value(slices)
-        }
-        "index.strokePatchToModel" => value(stroke_patch_to_model(&required::<StrokePatch>(
-            args, "stroke",
-        )?)),
-        _ => deck_op(text, args, |opened| {
-            with_uuid(UUID, || deck_function(function, opened, args))
-        }),
+    wasm_fn! { function;
+        "index.groupChildSlices" => raw { let slices: Vec<Slice> = group_child_slices(text)? .into_iter() .map(|s| Slice { start: utf16_at(text, s.start), end: utf16_at(text, s.end), xml: s.xml, nv_id: s.nv_id, }) .collect(); value(slices) };
+        "index.strokePatchToModel" => val(stroke_patch_to_model(&required::<StrokePatch>( args, "stroke", )?));
+        _ => deck_op(text, args, |opened| { with_uuid(UUID, || deck_function(function, opened, args)) });
     }
 }
 
 fn deck_function(function: &str, opened: &mut OpenedPptx, args: &Value) -> Result<Value, String> {
-    match function {
-        "index.copyElementData" => {
-            let item = copy_element_data(opened, index(args, "slide")?, index(args, "element")?)?;
-            v(item)
-        }
-        "index.pasteElements" => {
-            let items: Vec<ElementClipboardItem> = required(args, "items")?;
-            let shift: ShiftEmu = required(args, "shift")?;
-            v(paste_elements(
-                opened,
-                index(args, "slide")?,
-                &items,
-                shift,
-            )?)
-        }
-        "index.setSlideTransition" => {
-            let kind: SlideTransitionKind = required(args, "kind")?;
-            set_slide_transition(slide_mut(opened, args)?, kind);
-            Ok(Value::Null)
-        }
-        "index.getSlideTransition" => v(get_slide_transition(slide_mut(opened, args)?)),
-        "index.setSlideAdvanceTime" => {
-            let ms: Option<f64> = arg(args, "ms")?;
-            set_slide_advance_time(slide_mut(opened, args)?, ms);
-            Ok(Value::Null)
-        }
-        "index.getSlideAdvanceTime" => {
-            v(get_slide_advance_time(slide_mut(opened, args)?).map(JsNum))
-        }
-        "index.setSlideHidden" => {
-            let hidden: bool = required(args, "hidden")?;
-            set_slide_hidden(slide_mut(opened, args)?, hidden);
-            Ok(Value::Null)
-        }
-        "index.getSlideHidden" => v(get_slide_hidden(slide_mut(opened, args)?)),
-        "index.reassembleSlideXml" => v(reassemble_slide_xml(slide_mut(opened, args)?)),
-        "index.groupElements" => {
-            let slide = index(args, "slide")?;
-            let mut ids: Vec<String> = arg::<Vec<usize>>(args, "elements")?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|e| element_id(opened, slide, e))
-                .collect();
-            ids.extend(arg::<Vec<String>>(args, "refs")?.unwrap_or_default());
-            v(group_elements(opened, slide, &ids)?)
-        }
-        "index.ungroupElement" => {
-            let slide = index(args, "slide")?;
-            let id = match arg::<String>(args, "sourceId")? {
-                Some(id) => id,
-                None => element_id(opened, slide, index(args, "element")?),
-            };
-            v(ungroup_element(opened, slide, &id)?)
-        }
-        "index.patchGroupChildXml" => {
-            let child = index(args, "child")?;
-            let grp = group_mut(opened, args)?;
-            let nv_id = (*grp.children)
-                .as_deref()
-                .and_then(|all| all.get(child))
-                .map(|c| pptx_engine::with_element!(c, e => (*e.nv_id).clone()))
-                .ok_or_else(|| "no such child".to_owned())?;
-            v(patch_group_child_xml(grp, nv_id.as_deref(), |xml| {
-                Ok(format!("<!--patched-->{xml}"))
-            })?)
-        }
-        "index.findGroupChild" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let slide = slide_mut(opened, args)?;
-            let found = find_group_child(slide, &gid, &cid).and_then(|(gi, ci)| {
-                let group = (*slide.elements).as_deref()?.get(gi)?;
-                let SlideElement::Group(group) = group else {
-                    return None;
-                };
-                let child = (*group.children).as_deref()?.get(ci)?;
-                Some([
-                    group.id.as_deref().unwrap_or("").to_owned(),
-                    child.id().to_owned(),
-                ])
-            });
-            v(found)
-        }
-        "index.editGroupChildTransform" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let offset: EmuRect = required(args, "offset")?;
-            let rotation: f64 = required(args, "rotationDeg")?;
-            v(edit_group_child_transform(
-                slide_mut(opened, args)?,
-                &gid,
-                &cid,
-                offset,
-                rotation,
-            )?)
-        }
-        "index.patchGroupChildText" => {
-            let gid = group_id(opened, args)?;
-            let child = index(args, "child")?;
-            let model: TextElement = match (*group_mut(opened, args)?.children)
-                .as_deref()
-                .and_then(|all| all.get(child))
-            {
-                Some(SlideElement::Text(text)) => (**text).clone(),
-                _ => return Err("the child is not a text element".to_owned()),
-            };
-            v(patch_group_child_text(
-                slide_mut(opened, args)?,
-                &gid,
-                &model,
-            )?)
-        }
-        "index.setGroupChildFont" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let patch: ElementFontPatch = required(args, "patch")?;
-            let grow: Option<f64> = arg(args, "grow")?;
-            let size_map = grow.map(|grow| move |pt: Option<f64>| pt.unwrap_or(18.0) + grow);
-            let slide = slide_mut(opened, args)?;
-            v(set_group_child_font(
-                slide,
-                &gid,
-                &cid,
-                &patch,
-                size_map.as_ref().map(|f| f as &dyn Fn(Option<f64>) -> f64),
-            )?)
-        }
-        "index.editGroupChildFill" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let fill: FillPatch = required(args, "fill")?;
-            v(edit_group_child_fill(
-                slide_mut(opened, args)?,
-                &gid,
-                &cid,
-                &fill,
-            )?)
-        }
-        "index.editGroupChildStroke" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let stroke: Option<StrokePatch> = arg(args, "stroke")?;
-            v(edit_group_child_stroke(
-                slide_mut(opened, args)?,
-                &gid,
-                &cid,
-                stroke.as_ref(),
-            )?)
-        }
-        "index.setGroupChildShapeAdjustValues" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let adjust: JsObject<JsNum> = required(args, "adjust")?;
-            v(set_group_child_shape_adjust_values(
-                slide_mut(opened, args)?,
-                &gid,
-                &cid,
-                &adjust,
-            )?)
-        }
-        "index.setGroupChildShapePresetGeometry" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let prst: String = required(args, "prst")?;
-            v(set_group_child_shape_preset_geometry(
-                slide_mut(opened, args)?,
-                &gid,
-                &cid,
-                &prst,
-            )?)
-        }
-        "index.setGroupChildShapeCustomGeometry" => {
-            let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?);
-            let geom = args.get("geom").cloned().unwrap_or(Value::Null);
-            v(set_group_child_shape_custom_geometry(
-                slide_mut(opened, args)?,
-                &gid,
-                &cid,
-                &geom,
-            )?)
-        }
-        other => Err(format!("no function {other} in deckgroups")),
+    wasm_fn! { deck; function;
+        "index.copyElementData" => raw { let item = copy_element_data(opened, index(args, "slide")?, index(args, "element")?)?; v(item) };
+        "index.pasteElements" => raw { let items: Vec<ElementClipboardItem> = required(args, "items")?; let shift: ShiftEmu = required(args, "shift")?; v(paste_elements( opened, index(args, "slide")?, &items, shift, )?) };
+        "index.setSlideTransition" => raw { let kind: SlideTransitionKind = required(args, "kind")?; set_slide_transition(slide_mut(opened, args)?, kind); Ok(Value::Null) };
+        "index.getSlideTransition" => call(v(get_slide_transition(slide_mut(opened, args)?)));
+        "index.setSlideAdvanceTime" => raw { let ms: Option<f64> = arg(args, "ms")?; set_slide_advance_time(slide_mut(opened, args)?, ms); Ok(Value::Null) };
+        "index.getSlideAdvanceTime" => raw { v(get_slide_advance_time(slide_mut(opened, args)?).map(JsNum)) };
+        "index.setSlideHidden" => raw { let hidden: bool = required(args, "hidden")?; set_slide_hidden(slide_mut(opened, args)?, hidden); Ok(Value::Null) };
+        "index.getSlideHidden" => call(v(get_slide_hidden(slide_mut(opened, args)?)));
+        "index.reassembleSlideXml" => call(v(reassemble_slide_xml(slide_mut(opened, args)?)));
+        "index.groupElements" => raw { let slide = index(args, "slide")?; let mut ids: Vec<String> = arg::<Vec<usize>>(args, "elements")? .unwrap_or_default() .into_iter() .map(|e| element_id(opened, slide, e)) .collect(); ids.extend(arg::<Vec<String>>(args, "refs")?.unwrap_or_default()); v(group_elements(opened, slide, &ids)?) };
+        "index.ungroupElement" => raw { let slide = index(args, "slide")?; let id = match arg::<String>(args, "sourceId")? { Some(id) => id, None => element_id(opened, slide, index(args, "element")?), }; v(ungroup_element(opened, slide, &id)?) };
+        "index.patchGroupChildXml" => raw { let child = index(args, "child")?; let grp = group_mut(opened, args)?; let nv_id = (*grp.children) .as_deref() .and_then(|all| all.get(child)) .map(|c| pptx_engine::with_element!(c, e => (*e.nv_id).clone())) .ok_or_else(|| "no such child".to_owned())?; v(patch_group_child_xml(grp, nv_id.as_deref(), |xml| { Ok(format!("<!--patched-->{xml}")) })?) };
+        "index.findGroupChild" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let slide = slide_mut(opened, args)?; let found = find_group_child(slide, &gid, &cid).and_then(|(gi, ci)| { let group = (*slide.elements).as_deref()?.get(gi)?; let SlideElement::Group(group) = group else { return None; }; let child = (*group.children).as_deref()?.get(ci)?; Some([ group.id.as_deref().unwrap_or("").to_owned(), child.id().to_owned(), ]) }); v(found) };
+        "index.editGroupChildTransform" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let offset: EmuRect = required(args, "offset")?; let rotation: f64 = required(args, "rotationDeg")?; v(edit_group_child_transform( slide_mut(opened, args)?, &gid, &cid, offset, rotation, )?) };
+        "index.patchGroupChildText" => raw { let gid = group_id(opened, args)?; let child = index(args, "child")?; let model: TextElement = match (*group_mut(opened, args)?.children) .as_deref() .and_then(|all| all.get(child)) { Some(SlideElement::Text(text)) => (**text).clone(), _ => return Err("the child is not a text element".to_owned()), }; v(patch_group_child_text( slide_mut(opened, args)?, &gid, &model, )?) };
+        "index.setGroupChildFont" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let patch: ElementFontPatch = required(args, "patch")?; let grow: Option<f64> = arg(args, "grow")?; let size_map = grow.map(|grow| move |pt: Option<f64>| pt.unwrap_or(18.0) + grow); let slide = slide_mut(opened, args)?; v(set_group_child_font( slide, &gid, &cid, &patch, size_map.as_ref().map(|f| f as &dyn Fn(Option<f64>) -> f64), )?) };
+        "index.editGroupChildFill" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let fill: FillPatch = required(args, "fill")?; v(edit_group_child_fill( slide_mut(opened, args)?, &gid, &cid, &fill, )?) };
+        "index.editGroupChildStroke" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let stroke: Option<StrokePatch> = arg(args, "stroke")?; v(edit_group_child_stroke( slide_mut(opened, args)?, &gid, &cid, stroke.as_ref(), )?) };
+        "index.setGroupChildShapeAdjustValues" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let adjust: JsObject<JsNum> = required(args, "adjust")?; v(set_group_child_shape_adjust_values( slide_mut(opened, args)?, &gid, &cid, &adjust, )?) };
+        "index.setGroupChildShapePresetGeometry" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let prst: String = required(args, "prst")?; v(set_group_child_shape_preset_geometry( slide_mut(opened, args)?, &gid, &cid, &prst, )?) };
+        "index.setGroupChildShapeCustomGeometry" => raw { let (gid, cid) = (group_id(opened, args)?, child_id(opened, args)?); let geom = args.get("geom").cloned().unwrap_or(Value::Null); v(set_group_child_shape_custom_geometry( slide_mut(opened, args)?, &gid, &cid, &geom, )?) };
+        _ => Err(format!("no function {function} in deckgroups"));
     }
 }

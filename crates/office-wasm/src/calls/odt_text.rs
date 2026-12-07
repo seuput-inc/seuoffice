@@ -85,270 +85,46 @@ use serde_json::{Value, json};
 use super::{Returned, arg, optional, required, value};
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "constant" => constant(&required::<String>(args, "name")?),
-
-        // ---- units
-        "lengthToTwips" => optional(length_to_twips(string_arg(text, args)?).map(JsNum)),
-        "twips" => optional(twips(string_arg(text, args)?).map(JsNum)),
-        "percent" => optional(percent(string_arg(text, args)?).map(JsNum)),
-        "twipsToCm" => value(twips_to_cm(required::<JsNum>(args, "value")?.0)),
-        "twipsToPt" => value(twips_to_pt(required::<JsNum>(args, "value")?.0)),
-        "halfPointsToPt" => value(half_points_to_pt(required::<JsNum>(args, "value")?.0)),
-
-        // ---- align
-        "alignTexts" => {
-            let edited: String = required(args, "edited")?;
-            let alignment = align_texts(text, &edited);
-            let maps: Vec<(JsNum, String)> = arg(args, "maps")?.unwrap_or_default();
-            let original_of: Vec<JsNum> = arg(args, "originalOf")?.unwrap_or_default();
-            let intact: Vec<(JsNum, JsNum)> = arg(args, "intact")?.unwrap_or_default();
-            value(json!({
-                "maps": maps.iter().map(|(offset, bias)| {
-                    let bias = if bias == "start" { Bias::Start } else { Bias::End };
-                    JsNum(f64::from(alignment.map(unit(*offset), bias).0))
-                }).collect::<Vec<_>>(),
-                "originalOf": original_of.iter()
-                    .map(|i| JsNum(alignment.original_of_at(i.0 as i64)))
-                    .collect::<Vec<_>>(),
-                "intact": intact.iter()
-                    .map(|(start, length)| intact_query(&alignment, start.0, length.0))
-                    .collect::<Vec<_>>(),
-            }))
-        }
-
-        // ---- props
-        "tabStopsFromOdf" => {
-            let stops: Option<Vec<OdfAttrs>> = arg(args, "stops")?;
-            let margin: JsNum = required(args, "marginLeftTwips")?;
-            optional(tab_stops_from_odf(stops.as_deref(), margin.0))
-        }
-        "paraFormatFromOdf" => {
-            let pp: OdfAttrs = arg(args, "pp")?.unwrap_or_default();
-            let stops: Option<Vec<OdfAttrs>> = arg(args, "tabStops")?;
-            let margin: JsNum = required(args, "marginLeftTwips")?;
-            value(para_format_from_odf(&pp, stops.as_deref(), margin.0))
-        }
-        "paraKeys" => {
-            let f: Option<ParaFormat> = arg(args, "f")?;
-            value(para_keys(f.as_ref()))
-        }
-        "changedParaKeys" => {
-            let original: ParaKeys = required(args, "original")?;
-            let edited: ParaKeys = required(args, "edited")?;
-            value(changed_para_keys(&original, &edited))
-        }
-        "tabStopsToOdf" => {
-            let stops: Vec<docx_engine::model::TabStop> = required(args, "stops")?;
-            let margin: JsNum = required(args, "marginLeftTwips")?;
-            value(tab_stops_to_odf(&stops, margin.0))
-        }
-        "paraOverrides" => {
-            let keys: Vec<ParaKey> = required(args, "keys")?;
-            let edited: ParaFormat = required(args, "edited")?;
-            let margin: JsNum = required(args, "marginLeftTwips")?;
-            let original: ParaKeys = required(args, "original")?;
-            value(para_overrides(&keys, &edited, margin.0, &original))
-        }
-        "textFormatFromOdf" => {
-            let tp: OdfAttrs = arg(args, "tp")?.unwrap_or_default();
-            value(text_format_from_odf(&tp, &font_faces(args)?))
-        }
-        "textKeys" => {
-            // a `TextFormat` is a `Pick<Run, ...>`: it has no `text`, which `Run` requires
-            let f: Option<Run> = match args.get("f") {
-                None | Some(Value::Null) => None,
-                Some(Value::Object(fields)) => {
-                    let mut fields = fields.clone();
-                    fields.entry("text").or_insert_with(|| json!(""));
-                    Some(
-                        serde_json::from_value(Value::Object(fields))
-                            .map_err(|error| format!("the f argument: {error}"))?,
-                    )
-                }
-                Some(other) => Some(
-                    serde_json::from_value(other.clone())
-                        .map_err(|error| format!("the f argument: {error}"))?,
-                ),
-            };
-            value(text_keys(f.as_ref()))
-        }
-        "changedTextKeys" => {
-            let original: TextKeys = required(args, "original")?;
-            let edited: TextKeys = required(args, "edited")?;
-            value(changed_text_keys(&original, &edited))
-        }
-        "clearedToInherited" => {
-            let changed: Vec<TextKey> = required(args, "changed")?;
-            let edited: TextKeys = required(args, "edited")?;
-            let inherited: TextKeys = required(args, "inherited")?;
-            value(cleared_to_inherited(&changed, &edited, &inherited))
-        }
-        "textOverrides" => {
-            let keys: Vec<TextKey> = required(args, "keys")?;
-            let edited: TextKeys = required(args, "edited")?;
-            let mut faces: Vec<String> = Vec::new();
-            let overrides = text_overrides(&keys, &edited, &mut |family: &str| {
-                faces.push(family.to_owned());
-                format!("{family}|face")
-            });
-            value(json!({ "overrides": overrides, "faces": faces }))
-        }
-        "quoteFamily" => value(quote_family(text)),
-
-        // ---- style-xml
-        "patchStartTag" => {
-            let overrides: AttrOverrides = arg(args, "overrides")?.unwrap_or_default();
-            patch_start_tag(text, &prefix_map(args)?, &overrides)
-                .map_err(|e| e.message().to_owned())
-                .and_then(value)
-        }
-        "editStyleXml" => {
-            let edit: StyleXmlEdit = required(args, "edit")?;
-            edit_style_xml(text, &prefix_map(args)?, &edit)
-                .map_err(|e| e.message().to_owned())
-                .and_then(value)
-        }
-        "newStyleXml" => {
-            let family: String = required(args, "family")?;
-            let parent: Option<String> = arg(args, "parent")?;
-            value(new_style_xml(text, &family, parent.as_deref()))
-        }
-
-        // ---- styles
-        "readOoxmlPPr" => value(read_ooxml_p_pr(text)),
-        "readOoxmlRPr" => value(read_ooxml_r_pr(text)),
-        "docxStylesById" => {
-            let styles = docx_styles_by_id(text);
-            value(styles.iter().collect::<Vec<(&str, &String)>>())
-        }
-        "styleEntryForOdf" => {
-            let map = style_map(args)?;
-            let odf_name: Option<String> = arg(args, "odfName")?;
-            value(style_entry_for_odf(&map, odf_name.as_deref()))
-        }
-        "styleEntryById" => {
-            let map = style_map(args)?;
-            let style_id: Option<String> = arg(args, "styleId")?;
-            value(style_entry_by_id(&map, style_id.as_deref()))
-        }
-
-        // ---- lists
-        "numFmtFromOdf" => value(num_fmt_from_odf(string_arg(text, args)?)),
-        "numFmtToOdf" => value(num_fmt_to_odf(text)),
-
-        // ---- markers
-        "placeMarkers" => {
-            let originals: Vec<BridgeParagraph> = required(args, "originals")?;
-            let edited: Vec<String> = required(args, "edited")?;
-            let xml = Rc::new(IndexedText::new(text.to_owned()));
-            let refs: Vec<&BridgeParagraph> = originals.iter().collect();
-            let (placed, warnings) = place_markers_in(&|_| Rc::clone(&xml), &refs, &edited);
-            let placements: Vec<Vec<Value>> = placed
-                .placements
-                .iter()
-                .map(|piece| {
-                    piece
-                        .iter()
-                        .map(|p| {
-                            let mut o = serde_json::Map::new();
-                            o.insert("offset".to_owned(), json!(p.offset));
-                            o.insert("xml".to_owned(), json!(p.xml));
-                            o.insert(
-                                "attach".to_owned(),
-                                json!(match p.attach {
-                                    odt_engine::core::convert::Attach::Prev => "prev",
-                                    odt_engine::core::convert::Attach::Next => "next",
-                                }),
-                            );
-                            o.insert("seq".to_owned(), json!(p.seq));
-                            if let Some(replaces) = p.replaces {
-                                o.insert("replaces".to_owned(), json!(replaces));
-                            }
-                            Value::Object(o)
-                        })
-                        .collect()
-                })
-                .collect();
-            value(json!({ "placements": placements, "warnings": warnings }))
-        }
-        "keptCharacters" => {
-            let originals: Vec<BridgeParagraph> = required(args, "originals")?;
-            let edited: Vec<String> = required(args, "edited")?;
-            let refs: Vec<&BridgeParagraph> = originals.iter().collect();
-            value(kept_characters(&refs, &edited))
-        }
-
-        // ---- paragraph-model
-        "isInvisibleInline" => value(is_invisible_inline(text)),
-        "isFormFieldName" => value(is_form_field_name(text)),
-        "pairMarkers" => {
-            let mut markers: Vec<BridgeMarker> = required(args, "markers")?;
-            pair_markers(&mut markers);
-            value(markers)
-        }
-        "textStyleAttrs" => {
-            let info = part_info(text);
-            let styles = read_odt_styles(args_styles(args)?.as_deref(), text);
-            let name: Option<String> = arg(args, "name")?;
-            value(text_style_attrs(
-                &ReadParagraphSource {
-                    info: &info,
-                    styles: &styles,
-                },
-                name.as_deref(),
-            ))
-        }
-        "readParagraph" => {
-            let info = part_info(text);
-            let styles = read_odt_styles(args_styles(args)?.as_deref(), text);
-            let range_json: Value = required(args, "range")?;
-            let at = |key: &str| -> Result<usize, String> {
-                let n = range_json
-                    .get(key)
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| format!("the range.{key} argument is missing"))?;
-                Ok(info.xml.to_byte(U16(n as u32)))
-            };
-            let range = ElementRange {
-                start: at("start")?,
-                open_end: at("openEnd")?,
-                close_start: at("closeStart")?,
-                end: at("end")?,
-                self_closing: range_json
-                    .get("selfClosing")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            };
-            let record: Option<BridgeParagraph> = arg(args, "record")?;
-            let model = read_paragraph(
-                &ReadParagraphSource {
-                    info: &info,
-                    styles: &styles,
-                },
-                range,
-                ReadParagraphOptions {
-                    forward: None,
-                    record: record.as_ref(),
-                },
-            )
-            .map_err(|e| e.message().to_owned())?;
-            value(model_json(&model, &info.xml, &range_json))
-        }
-
-        // ---- paragraph-odf
-        "editedParagraphFromBlock" => {
-            let block: Block = required(args, "b")?;
-            value(edited_json(&edited_paragraph_from_block(&block), true))
-        }
-        "editedParagraphFromTableParagraph" => {
-            let paragraph: TableParagraph = required(args, "p")?;
-            value(edited_json(
-                &edited_paragraph_from_table_paragraph(&paragraph),
-                false,
-            ))
-        }
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "constant" => call(constant(&required::<String>(args, "name")?));
+        "lengthToTwips" => opt(length_to_twips(string_arg(text, args)?).map(JsNum));
+        "twips" => opt(twips(string_arg(text, args)?).map(JsNum));
+        "percent" => opt(percent(string_arg(text, args)?).map(JsNum));
+        "twipsToCm" => val(twips_to_cm(required::<JsNum>(args, "value")?.0));
+        "twipsToPt" => val(twips_to_pt(required::<JsNum>(args, "value")?.0));
+        "halfPointsToPt" => val(half_points_to_pt(required::<JsNum>(args, "value")?.0));
+        "alignTexts" => raw { let edited: String = required(args, "edited")?; let alignment = align_texts(text, &edited); let maps: Vec<(JsNum, String)> = arg(args, "maps")?.unwrap_or_default(); let original_of: Vec<JsNum> = arg(args, "originalOf")?.unwrap_or_default(); let intact: Vec<(JsNum, JsNum)> = arg(args, "intact")?.unwrap_or_default(); value(json!({ "maps": maps.iter().map(|(offset, bias)| { let bias = if bias == "start" { Bias::Start } else { Bias::End }; JsNum(f64::from(alignment.map(unit(*offset), bias).0)) }).collect::<Vec<_>>(), "originalOf": original_of.iter() .map(|i| JsNum(alignment.original_of_at(i.0 as i64))) .collect::<Vec<_>>(), "intact": intact.iter() .map(|(start, length)| intact_query(&alignment, start.0, length.0)) .collect::<Vec<_>>(), })) };
+        "tabStopsFromOdf" => raw { let stops: Option<Vec<OdfAttrs>> = arg(args, "stops")?; let margin: JsNum = required(args, "marginLeftTwips")?; optional(tab_stops_from_odf(stops.as_deref(), margin.0)) };
+        "paraFormatFromOdf" => raw { let pp: OdfAttrs = arg(args, "pp")?.unwrap_or_default(); let stops: Option<Vec<OdfAttrs>> = arg(args, "tabStops")?; let margin: JsNum = required(args, "marginLeftTwips")?; value(para_format_from_odf(&pp, stops.as_deref(), margin.0)) };
+        "paraKeys" => raw { let f: Option<ParaFormat> = arg(args, "f")?; value(para_keys(f.as_ref())) };
+        "changedParaKeys" => raw { let original: ParaKeys = required(args, "original")?; let edited: ParaKeys = required(args, "edited")?; value(changed_para_keys(&original, &edited)) };
+        "tabStopsToOdf" => raw { let stops: Vec<docx_engine::model::TabStop> = required(args, "stops")?; let margin: JsNum = required(args, "marginLeftTwips")?; value(tab_stops_to_odf(&stops, margin.0)) };
+        "paraOverrides" => raw { let keys: Vec<ParaKey> = required(args, "keys")?; let edited: ParaFormat = required(args, "edited")?; let margin: JsNum = required(args, "marginLeftTwips")?; let original: ParaKeys = required(args, "original")?; value(para_overrides(&keys, &edited, margin.0, &original)) };
+        "textFormatFromOdf" => raw { let tp: OdfAttrs = arg(args, "tp")?.unwrap_or_default(); value(text_format_from_odf(&tp, &font_faces(args)?)) };
+        "textKeys" => raw { let f: Option<Run> = match args.get("f") { None | Some(Value::Null) => None, Some(Value::Object(fields)) => { let mut fields = fields.clone(); fields.entry("text").or_insert_with(|| json!("")); Some( serde_json::from_value(Value::Object(fields)) .map_err(|error| format!("the f argument: {error}"))?, ) } Some(other) => Some( serde_json::from_value(other.clone()) .map_err(|error| format!("the f argument: {error}"))?, ), }; value(text_keys(f.as_ref())) };
+        "changedTextKeys" => raw { let original: TextKeys = required(args, "original")?; let edited: TextKeys = required(args, "edited")?; value(changed_text_keys(&original, &edited)) };
+        "clearedToInherited" => raw { let changed: Vec<TextKey> = required(args, "changed")?; let edited: TextKeys = required(args, "edited")?; let inherited: TextKeys = required(args, "inherited")?; value(cleared_to_inherited(&changed, &edited, &inherited)) };
+        "textOverrides" => raw { let keys: Vec<TextKey> = required(args, "keys")?; let edited: TextKeys = required(args, "edited")?; let mut faces: Vec<String> = Vec::new(); let overrides = text_overrides(&keys, &edited, &mut |family: &str| { faces.push(family.to_owned()); format!("{family}|face") }); value(json!({ "overrides": overrides, "faces": faces })) };
+        "quoteFamily" => val(quote_family(text));
+        "patchStartTag" => raw { let overrides: AttrOverrides = arg(args, "overrides")?.unwrap_or_default(); patch_start_tag(text, &prefix_map(args)?, &overrides) .map_err(|e| e.message().to_owned()) .and_then(value) };
+        "editStyleXml" => raw { let edit: StyleXmlEdit = required(args, "edit")?; edit_style_xml(text, &prefix_map(args)?, &edit) .map_err(|e| e.message().to_owned()) .and_then(value) };
+        "newStyleXml" => raw { let family: String = required(args, "family")?; let parent: Option<String> = arg(args, "parent")?; value(new_style_xml(text, &family, parent.as_deref())) };
+        "readOoxmlPPr" => val(read_ooxml_p_pr(text));
+        "readOoxmlRPr" => val(read_ooxml_r_pr(text));
+        "docxStylesById" => raw { let styles = docx_styles_by_id(text); value(styles.iter().collect::<Vec<(&str, &String)>>()) };
+        "styleEntryForOdf" => raw { let map = style_map(args)?; let odf_name: Option<String> = arg(args, "odfName")?; value(style_entry_for_odf(&map, odf_name.as_deref())) };
+        "styleEntryById" => raw { let map = style_map(args)?; let style_id: Option<String> = arg(args, "styleId")?; value(style_entry_by_id(&map, style_id.as_deref())) };
+        "numFmtFromOdf" => val(num_fmt_from_odf(string_arg(text, args)?));
+        "numFmtToOdf" => val(num_fmt_to_odf(text));
+        "placeMarkers" => raw { let originals: Vec<BridgeParagraph> = required(args, "originals")?; let edited: Vec<String> = required(args, "edited")?; let xml = Rc::new(IndexedText::new(text.to_owned())); let refs: Vec<&BridgeParagraph> = originals.iter().collect(); let (placed, warnings) = place_markers_in(&|_| Rc::clone(&xml), &refs, &edited); let placements: Vec<Vec<Value>> = placed .placements .iter() .map(|piece| { piece .iter() .map(|p| { let mut o = serde_json::Map::new(); o.insert("offset".to_owned(), json!(p.offset)); o.insert("xml".to_owned(), json!(p.xml)); o.insert( "attach".to_owned(), json!(match p.attach { odt_engine::core::convert::Attach::Prev => "prev", odt_engine::core::convert::Attach::Next => "next", }), ); o.insert("seq".to_owned(), json!(p.seq)); if let Some(replaces) = p.replaces { o.insert("replaces".to_owned(), json!(replaces)); } Value::Object(o) }) .collect() }) .collect(); value(json!({ "placements": placements, "warnings": warnings })) };
+        "keptCharacters" => raw { let originals: Vec<BridgeParagraph> = required(args, "originals")?; let edited: Vec<String> = required(args, "edited")?; let refs: Vec<&BridgeParagraph> = originals.iter().collect(); value(kept_characters(&refs, &edited)) };
+        "isInvisibleInline" => val(is_invisible_inline(text));
+        "isFormFieldName" => val(is_form_field_name(text));
+        "pairMarkers" => raw { let mut markers: Vec<BridgeMarker> = required(args, "markers")?; pair_markers(&mut markers); value(markers) };
+        "textStyleAttrs" => raw { let info = part_info(text); let styles = read_odt_styles(args_styles(args)?.as_deref(), text); let name: Option<String> = arg(args, "name")?; value(text_style_attrs( &ReadParagraphSource { info: &info, styles: &styles, }, name.as_deref(), )) };
+        "readParagraph" => raw { let info = part_info(text); let styles = read_odt_styles(args_styles(args)?.as_deref(), text); let range_json: Value = required(args, "range")?; let at = |key: &str| -> Result<usize, String> { let n = range_json .get(key) .and_then(Value::as_u64) .ok_or_else(|| format!("the range.{key} argument is missing"))?; Ok(info.xml.to_byte(U16(n as u32))) }; let range = ElementRange { start: at("start")?, open_end: at("openEnd")?, close_start: at("closeStart")?, end: at("end")?, self_closing: range_json .get("selfClosing") .and_then(Value::as_bool) .unwrap_or(false), }; let record: Option<BridgeParagraph> = arg(args, "record")?; let model = read_paragraph( &ReadParagraphSource { info: &info, styles: &styles, }, range, ReadParagraphOptions { forward: None, record: record.as_ref(), }, ) .map_err(|e| e.message().to_owned())?; value(model_json(&model, &info.xml, &range_json)) };
+        "editedParagraphFromBlock" => raw { let block: Block = required(args, "b")?; value(edited_json(&edited_paragraph_from_block(&block), true)) };
+        "editedParagraphFromTableParagraph" => raw { let paragraph: TableParagraph = required(args, "p")?; value(edited_json( &edited_paragraph_from_table_paragraph(&paragraph), false, )) };
     }
 }
 

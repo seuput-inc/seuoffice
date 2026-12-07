@@ -233,151 +233,32 @@ fn constant(name: &str) -> Returned {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "constant" => constant(&required::<String>(args, "name")?),
-        // media.ts
-        "sniffImage" => {
-            let bytes: Bytes = required(args, "bytes")?;
-            value(sniff_image(&bytes.0))
-        }
-        "base64Encode" => {
-            let bytes: Bytes = required(args, "bytes")?;
-            value(base64_encode(&bytes.0))
-        }
-        "base64Decode" => value(base64_decode(text).map(Bytes)),
-        "dataUrlBytes" => value(data_url_bytes(Some(text)).map(Bytes)),
-        "sameBytes" => {
-            let a: Bytes = required(args, "a")?;
-            let b: Bytes = required(args, "b")?;
-            value(same_bytes(&a.0, &b.0))
-        }
-        // geometry.ts
-        "lengthToEmu" => value(length_to_emu(Some(text)).map(JsNum)),
-        "emuToCm" => {
-            let emu: JsNum = required(args, "emu")?;
-            value(emu_to_cm(emu.0))
-        }
-        "drawingXml" => {
-            let spec: DrawingSpec = required(args, "spec")?;
-            value(drawing_xml(&spec))
-        }
-        "readDrawing" => value(read_drawing(text)),
-        "drawingsOf" => value(drawings_of(text)),
-        // model.ts
-        "keepName" => {
-            let kind: ObjectKind = required(args, "kind")?;
-            value(keep_name(text, kind))
-        }
-        "pictureName" => value(picture_name(text)),
-        "parseKeepName" => value(parse_keep_name(text)),
-        "parsePictureName" => value(parse_picture_name(text)),
-        "emptyObjectsExt" => value(empty_objects_ext()),
-        // state.ts
-        "noteKey" => {
-            let kind: NoteKind = serde_json::from_value(Value::String(text.to_string()))
-                .map_err(|error| format!("the kind argument: {error}"))?;
-            let id: String = required(args, "id")?;
-            value(note_key(kind, &id))
-        }
-        // analyze.ts
-        "subElements" => {
-            let from: U16 = required(args, "from")?;
-            let to: U16 = required(args, "to")?;
-            let xml = IndexedText::new(text.to_string());
-            let found = sub_elements(
-                &xml.text,
-                &prefixes_of(text),
-                byte_past_end(&xml, f64::from(from.0)),
-                byte_past_end(&xml, f64::from(to.0)),
-            );
-            value(
-                found
-                    .into_iter()
-                    .map(|sub| sub_element_wire(&xml, sub))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "plainTextOf" => {
-            let from: U16 = required(args, "from")?;
-            let to: U16 = required(args, "to")?;
-            let xml = IndexedText::new(text.to_string());
-            value(plain_text_of(
-                &xml.text,
-                &prefixes_of(text),
-                byte_past_end(&xml, f64::from(from.0)),
-                byte_past_end(&xml, f64::from(to.0)),
-            ))
-        }
-        "hrefPath" => value(href_path(text)),
-        "entriesOf" => {
-            let doc = doc_of(args)?;
-            value(entries_of(&doc, text))
-        }
-        "graphicProps" => {
-            let doc = doc_of(args)?;
-            let part: OdtStylePart = required(args, "part")?;
-            let style_name: Option<String> = arg(args, "styleName")?;
-            value(graphic_props(&doc, part, style_name.as_deref()))
-        }
-        "textWidthEmu" => {
-            let doc = doc_of(args)?;
-            value(JsNum(text_width_emu(&doc)))
-        }
-        "anchorOf" => {
-            let doc = doc_of(args)?;
-            let part: OdtStylePart = required(args, "part")?;
-            let facts: AnchorFactsArg = required(args, "facts")?;
-            value(anchor_of(
-                &doc,
-                part,
-                &ObjectAnchorFacts {
-                    r#type: facts.r#type,
-                    x_emu: facts.x_emu.map(|n| n.0),
-                    y_emu: facts.y_emu.map(|n| n.0),
-                    z: facts.z.0,
-                    style_name: facts.style_name,
-                },
-            ))
-        }
-        "analyzeObject" => {
-            let doc = doc_of(args)?;
-            let part: OdtStylePart = required(args, "part")?;
-            let el: ElementArg = required(args, "el")?;
-            let xml = IndexedText::new(text.to_string());
-            let analysis = analyze_object(
-                &doc,
-                part,
-                &xml.text,
-                &prefixes_of(text),
-                &ObjectElement {
-                    name: &el.name,
-                    start: xml.to_byte(el.start),
-                    name_end: xml.to_byte(el.name_end),
-                    open_end: xml.to_byte(el.open_end),
-                    close_start: xml.to_byte(el.close_start),
-                },
-            );
-            value(analysis_wire(&xml, analysis))
-        }
-        // package.ts
-        "patchManifestXml" => {
-            let changes: ChangesArg = required(args, "changes")?;
-            value(patch_manifest_xml(
-                text,
-                &OdtPackageChanges {
-                    add: changes
-                        .add
-                        .into_iter()
-                        .map(|a| AddedEntry {
-                            path: a.path,
-                            data: a.data.0,
-                            media_type: a.media_type,
-                        })
-                        .collect(),
-                    remove: changes.remove,
-                },
-            ))
-        }
-        _ => Err(format!("no function {function}")),
+    wasm_fn! { function;
+        "constant" => call(constant(&required::<String>(args, "name")?));
+        "sniffImage" => raw { let bytes: Bytes = required(args, "bytes")?; value(sniff_image(&bytes.0)) };
+        "base64Encode" => raw { let bytes: Bytes = required(args, "bytes")?; value(base64_encode(&bytes.0)) };
+        "base64Decode" => val(base64_decode(text).map(Bytes));
+        "dataUrlBytes" => val(data_url_bytes(Some(text)).map(Bytes));
+        "sameBytes" => raw { let a: Bytes = required(args, "a")?; let b: Bytes = required(args, "b")?; value(same_bytes(&a.0, &b.0)) };
+        "lengthToEmu" => val(length_to_emu(Some(text)).map(JsNum));
+        "emuToCm" => raw { let emu: JsNum = required(args, "emu")?; value(emu_to_cm(emu.0)) };
+        "drawingXml" => raw { let spec: DrawingSpec = required(args, "spec")?; value(drawing_xml(&spec)) };
+        "readDrawing" => val(read_drawing(text));
+        "drawingsOf" => val(drawings_of(text));
+        "keepName" => raw { let kind: ObjectKind = required(args, "kind")?; value(keep_name(text, kind)) };
+        "pictureName" => val(picture_name(text));
+        "parseKeepName" => val(parse_keep_name(text));
+        "parsePictureName" => val(parse_picture_name(text));
+        "emptyObjectsExt" => val(empty_objects_ext());
+        "noteKey" => raw { let kind: NoteKind = serde_json::from_value(Value::String(text.to_string())) .map_err(|error| format!("the kind argument: {error}"))?; let id: String = required(args, "id")?; value(note_key(kind, &id)) };
+        "subElements" => raw { let from: U16 = required(args, "from")?; let to: U16 = required(args, "to")?; let xml = IndexedText::new(text.to_string()); let found = sub_elements( &xml.text, &prefixes_of(text), byte_past_end(&xml, f64::from(from.0)), byte_past_end(&xml, f64::from(to.0)), ); value( found .into_iter() .map(|sub| sub_element_wire(&xml, sub)) .collect::<Vec<_>>(), ) };
+        "plainTextOf" => raw { let from: U16 = required(args, "from")?; let to: U16 = required(args, "to")?; let xml = IndexedText::new(text.to_string()); value(plain_text_of( &xml.text, &prefixes_of(text), byte_past_end(&xml, f64::from(from.0)), byte_past_end(&xml, f64::from(to.0)), )) };
+        "hrefPath" => val(href_path(text));
+        "entriesOf" => raw { let doc = doc_of(args)?; value(entries_of(&doc, text)) };
+        "graphicProps" => raw { let doc = doc_of(args)?; let part: OdtStylePart = required(args, "part")?; let style_name: Option<String> = arg(args, "styleName")?; value(graphic_props(&doc, part, style_name.as_deref())) };
+        "textWidthEmu" => raw { let doc = doc_of(args)?; value(JsNum(text_width_emu(&doc))) };
+        "anchorOf" => raw { let doc = doc_of(args)?; let part: OdtStylePart = required(args, "part")?; let facts: AnchorFactsArg = required(args, "facts")?; value(anchor_of( &doc, part, &ObjectAnchorFacts { r#type: facts.r#type, x_emu: facts.x_emu.map(|n| n.0), y_emu: facts.y_emu.map(|n| n.0), z: facts.z.0, style_name: facts.style_name, }, )) };
+        "analyzeObject" => raw { let doc = doc_of(args)?; let part: OdtStylePart = required(args, "part")?; let el: ElementArg = required(args, "el")?; let xml = IndexedText::new(text.to_string()); let analysis = analyze_object( &doc, part, &xml.text, &prefixes_of(text), &ObjectElement { name: &el.name, start: xml.to_byte(el.start), name_end: xml.to_byte(el.name_end), open_end: xml.to_byte(el.open_end), close_start: xml.to_byte(el.close_start), }, ); value(analysis_wire(&xml, analysis)) };
+        "patchManifestXml" => raw { let changes: ChangesArg = required(args, "changes")?; value(patch_manifest_xml( text, &OdtPackageChanges { add: changes .add .into_iter() .map(|a| AddedEntry { path: a.path, data: a.data.0, media_type: a.media_type, }) .collect(), remove: changes.remove, }, )) };
     }
 }

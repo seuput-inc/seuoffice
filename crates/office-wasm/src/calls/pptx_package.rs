@@ -50,31 +50,17 @@ fn declared(args: &Value) -> Result<(), String> {
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
     let path = || required::<String>(args, "path");
-    match function {
-        "open" => {
-            let bytes: Vec<u8> = required(args, "bytes")?;
-            let opened = PackageArchive::open(&bytes)?;
-            value(Opened {
-                entries: opened
-                    .entries()
-                    .iter()
-                    .map(|(name, bytes)| (name, bytes.as_slice()))
-                    .collect(),
-                original_hash: opened.original_hash(),
-            })
-        }
-        "has" => value(archive(text, args)?.has(&path()?)),
-        "readText" => value(archive(text, args)?.read_text(&path()?)),
-        "readBytes" => value(archive(text, args)?.read_bytes(&path()?)),
-        "readRels" => value(archive(text, args)?.read_rels(&path()?)?),
-        "readPresentation" => value(archive(text, args)?.read_presentation()?),
-        "resolveSlideChain" => value(archive(text, args)?.resolve_slide_chain(&path()?)?),
-        "relsPathFor" => value(zip::rels_path_for(text)),
-        "resolveTarget" => value(zip::resolve_target(
-            &required::<String>(args, "base")?,
-            text,
-        )),
-        "assertZipWithinLimits" => declared(args).map(|()| None),
-        _ => Err(format!("no function pptxPackage.{function}")),
+    wasm_fn! { function;
+        "open" => raw { let bytes: Vec<u8> = required(args, "bytes")?; let opened = PackageArchive::open(&bytes)?; value(Opened { entries: opened .entries() .iter() .map(|(name, bytes)| (name, bytes.as_slice())) .collect(), original_hash: opened.original_hash(), }) };
+        "has" => val(archive(text, args)?.has(&path()?));
+        "readText" => val(archive(text, args)?.read_text(&path()?));
+        "readBytes" => val(archive(text, args)?.read_bytes(&path()?));
+        "readRels" => val(archive(text, args)?.read_rels(&path()?)?);
+        "readPresentation" => val(archive(text, args)?.read_presentation()?);
+        "resolveSlideChain" => val(archive(text, args)?.resolve_slide_chain(&path()?)?);
+        "relsPathFor" => val(zip::rels_path_for(text));
+        "resolveTarget" => val(zip::resolve_target( &required::<String>(args, "base")?, text, ));
+        "assertZipWithinLimits" => call(declared(args).map(|()| None));
+        _ => Err(format!("no function pptxPackage.{function}"));
     }
 }

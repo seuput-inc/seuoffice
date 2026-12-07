@@ -84,113 +84,23 @@ struct Clip {
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
     let text_arg = |key: &str| required::<String>(args, key);
-    match function {
-        "layout.parseLayoutPlaceholders" => value(parse_layout_placeholders(text)),
-        "layout.listSlideLayouts" => value(list_slide_layouts(&archive(text, args)?)),
-        "layout.placeholderSpXml" => {
-            let ph: LayoutPlaceholder = required(args, "ph")?;
-            value(placeholder_sp_xml(&ph, required(args, "id")?))
-        }
-        "layout.prepareInsertSlideWithLayout" => {
-            let source_index = slide_index(required(args, "sourceIndex")?);
-            let layout_path = text_arg("layoutPath")?;
-            deck_op(text, args, |opened| {
-                let OpenedPptx { deck, archive, .. } = opened;
-                let path =
-                    prepare_insert_slide_with_layout(archive, deck, source_index, &layout_path)?;
-                serde_json::to_value(path).map_err(|error| error.to_string())
-            })
-        }
-        "constants" => match required::<String>(args, "name")?.as_str() {
-            "BUILTIN_LAYOUTS" => value(BUILTIN_LAYOUTS),
-            "BLANK_SLIDE_XML" => value(BLANK_SLIDE_XML),
-            name => Err(format!("no constant {name}")),
-        },
-        "builtin-layouts.shouldOfferBuiltinLayouts" => {
-            let layouts: Vec<SlideLayoutInfo> = required(args, "layouts")?;
-            value(should_offer_builtin_layouts(&layouts))
-        }
-        "builtin-layouts.builtinLayoutInfos" => {
-            let size: SlideSize = required(args, "size")?;
-            let existing: HashSet<String> = required::<Vec<String>>(args, "existing")?
-                .into_iter()
-                .collect();
-            value(builtin_layout_infos(&size, &existing))
-        }
-        "builtin-layouts.ensureBuiltinLayout" => {
-            let mut archive = archive(text, args)?;
-            let size: SlideSize = required(args, "size")?;
-            let path = ensure_builtin_layout(&mut archive, &size, &text_arg("key")?)?;
-            after_call(&archive, path)
-        }
-        "slide-transfer.collectPart" => {
-            let mut parts = JsObject::new();
-            let mut content_types = JsObject::new();
-            collect_part(
-                &archive(text, args)?,
-                &text_arg("partPath")?,
-                &mut parts,
-                &mut content_types,
-            )?;
-            let mut answer = Map::new();
-            answer.insert(
-                "parts".to_owned(),
-                serde_json::to_value(parts).map_err(|error| error.to_string())?,
-            );
-            answer.insert(
-                "contentTypes".to_owned(),
-                serde_json::to_value(content_types).map_err(|error| error.to_string())?,
-            );
-            Ok(Some(Value::Object(answer)))
-        }
-        "slide-transfer.collectSlideBundle" => value(collect_slide_bundle(
-            &archive(text, args)?,
-            &text_arg("slidePath")?,
-            &text_arg("slideXml")?,
-        )?),
-        "slide-transfer.listLayouts" => value(list_layouts(&archive(text, args)?)),
-        "slide-transfer.importClipboardParts" => {
-            let mut archive = archive(text, args)?;
-            let clip: Clip = required(args, "clip")?;
-            let path_map = import_clipboard_parts(&mut archive, &clip.parts, &clip.content_types)?;
-            after_call(&archive, path_map)
-        }
-        "slide-transfer.materializeSlideBundle" => {
-            let mut archive = archive(text, args)?;
-            let bundle: SlideBundle = required(args, "bundle")?;
-            let rels = materialize_slide_bundle(
-                &mut archive,
-                &bundle,
-                &text_arg("slidePath")?,
-                &text_arg("layoutPath")?,
-            )?;
-            after_call(&archive, rels)
-        }
-        "slide-transfer.importSourceLayout" => {
-            let mut archive = archive(text, args)?;
-            let bundle: SlideBundle = required(args, "bundle")?;
-            let path = import_source_layout(&mut archive, &bundle)?;
-            after_call(&archive, path)
-        }
-        "slide-transfer.chooseLayout" => {
-            let bundle: SlideBundle = required(args, "bundle")?;
-            let neighbour: Option<String> = arg(args, "neighbour")?;
-            value(choose_layout(
-                &archive(text, args)?,
-                &bundle,
-                neighbour.as_deref(),
-            )?)
-        }
-        "blank.createBlankPptx" => {
-            // the clock only stamps the zip entries; the entries are what is compared
-            let bytes = create_blank_pptx(1_700_000_000_000.0)?;
-            let entries = entries_of(&PackageArchive::open(&bytes)?);
-            let at = required::<f64>(args, "at")?;
-            let entry = (at >= 0.0 && at.fract() == 0.0)
-                .then(|| entries.get(at as usize))
-                .flatten();
-            value((entries.len(), entry))
-        }
-        _ => Err(format!("no function pptxLayouts.{function}")),
+    wasm_fn! { function;
+        "layout.parseLayoutPlaceholders" => val(parse_layout_placeholders(text));
+        "layout.listSlideLayouts" => val(list_slide_layouts(&archive(text, args)?));
+        "layout.placeholderSpXml" => raw { let ph: LayoutPlaceholder = required(args, "ph")?; value(placeholder_sp_xml(&ph, required(args, "id")?)) };
+        "layout.prepareInsertSlideWithLayout" => raw { let source_index = slide_index(required(args, "sourceIndex")?); let layout_path = text_arg("layoutPath")?; deck_op(text, args, |opened| { let OpenedPptx { deck, archive, .. } = opened; let path = prepare_insert_slide_with_layout(archive, deck, source_index, &layout_path)?; serde_json::to_value(path).map_err(|error| error.to_string()) }) };
+        "constants" => call(match required::<String>(args, "name")?.as_str() { "BUILTIN_LAYOUTS" => value(BUILTIN_LAYOUTS), "BLANK_SLIDE_XML" => value(BLANK_SLIDE_XML), name => Err(format!("no constant {name}")), });
+        "builtin-layouts.shouldOfferBuiltinLayouts" => raw { let layouts: Vec<SlideLayoutInfo> = required(args, "layouts")?; value(should_offer_builtin_layouts(&layouts)) };
+        "builtin-layouts.builtinLayoutInfos" => raw { let size: SlideSize = required(args, "size")?; let existing: HashSet<String> = required::<Vec<String>>(args, "existing")? .into_iter() .collect(); value(builtin_layout_infos(&size, &existing)) };
+        "builtin-layouts.ensureBuiltinLayout" => raw { let mut archive = archive(text, args)?; let size: SlideSize = required(args, "size")?; let path = ensure_builtin_layout(&mut archive, &size, &text_arg("key")?)?; after_call(&archive, path) };
+        "slide-transfer.collectPart" => raw { let mut parts = JsObject::new(); let mut content_types = JsObject::new(); collect_part( &archive(text, args)?, &text_arg("partPath")?, &mut parts, &mut content_types, )?; let mut answer = Map::new(); answer.insert( "parts".to_owned(), serde_json::to_value(parts).map_err(|error| error.to_string())?, ); answer.insert( "contentTypes".to_owned(), serde_json::to_value(content_types).map_err(|error| error.to_string())?, ); Ok(Some(Value::Object(answer))) };
+        "slide-transfer.collectSlideBundle" => val(collect_slide_bundle( &archive(text, args)?, &text_arg("slidePath")?, &text_arg("slideXml")?, )?);
+        "slide-transfer.listLayouts" => val(list_layouts(&archive(text, args)?));
+        "slide-transfer.importClipboardParts" => raw { let mut archive = archive(text, args)?; let clip: Clip = required(args, "clip")?; let path_map = import_clipboard_parts(&mut archive, &clip.parts, &clip.content_types)?; after_call(&archive, path_map) };
+        "slide-transfer.materializeSlideBundle" => raw { let mut archive = archive(text, args)?; let bundle: SlideBundle = required(args, "bundle")?; let rels = materialize_slide_bundle( &mut archive, &bundle, &text_arg("slidePath")?, &text_arg("layoutPath")?, )?; after_call(&archive, rels) };
+        "slide-transfer.importSourceLayout" => raw { let mut archive = archive(text, args)?; let bundle: SlideBundle = required(args, "bundle")?; let path = import_source_layout(&mut archive, &bundle)?; after_call(&archive, path) };
+        "slide-transfer.chooseLayout" => raw { let bundle: SlideBundle = required(args, "bundle")?; let neighbour: Option<String> = arg(args, "neighbour")?; value(choose_layout( &archive(text, args)?, &bundle, neighbour.as_deref(), )?) };
+        "blank.createBlankPptx" => raw { let bytes = create_blank_pptx(1_700_000_000_000.0)?; let entries = entries_of(&PackageArchive::open(&bytes)?); let at = required::<f64>(args, "at")?; let entry = (at >= 0.0 && at.fract() == 0.0) .then(|| entries.get(at as usize)) .flatten(); value((entries.len(), entry)) };
+        _ => Err(format!("no function pptxLayouts.{function}"));
     }
 }

@@ -10,26 +10,9 @@ use super::{Returned, package, value};
 
 pub fn dispatch(function: &str, _text: &str, args: &Value) -> Returned {
     let docx = generate(&package(args)?, 0.0).map_err(|error| error.to_string())?;
-    match function {
-        "docxHoldsHiddenContent" => value(docx_holds_hidden_content(&docx)?),
-        "clearHiddenMarks" => {
-            let cleared = clear_hidden_marks(&docx, 0.0)?;
-            let loaded = load_package(&cleared, &DEFAULT_ZIP_LIMITS, |_| Ok(()))?;
-            let entries: Vec<Value> = loaded
-                .parts()
-                .iter()
-                .map(|part| {
-                    let text = if part.is_dir {
-                        Ok(String::new())
-                    } else {
-                        part.text().map(str::to_owned)
-                    };
-                    text.map(|text| json!([part.name.as_str(), part.is_dir, text]))
-                        .map_err(|error| error.to_string())
-                })
-                .collect::<Result<_, _>>()?;
-            value(entries)
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "docxHoldsHiddenContent" => val(docx_holds_hidden_content(&docx)?);
+        "clearHiddenMarks" => raw { let cleared = clear_hidden_marks(&docx, 0.0)?; let loaded = load_package(&cleared, &DEFAULT_ZIP_LIMITS, |_| Ok(()))?; let entries: Vec<Value> = loaded .parts() .iter() .map(|part| { let text = if part.is_dir { Ok(String::new()) } else { part.text().map(str::to_owned) }; text.map(|text| json!([part.name.as_str(), part.is_dir, text])) .map_err(|error| error.to_string()) }) .collect::<Result<_, _>>()?; value(entries) };
+        _ => Err(format!("unknown function {function}"));
     }
 }

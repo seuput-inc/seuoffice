@@ -42,80 +42,16 @@ fn fresh(opened: &OpenedPptx, slide: usize, id: Option<String>) -> Result<Value,
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
     let s: usize = required(args, "slide")?;
     let e: usize = required(args, "element")?;
-    match function {
-        "index.editTableCellText" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            let paragraphs: Vec<Paragraph> = required(args, "paragraphs")?;
-            let done = edit_table_cell_text(
-                slide_mut(opened, s)?,
-                &id,
-                required(args, "row")?,
-                required(args, "col")?,
-                &paragraphs,
-            );
-            json(done)
-        }),
-        "index.editTableStyle" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            let edit: TableStyleEdit = required(args, "edit")?;
-            json(edit_table_style(slide_mut(opened, s)?, &id, &edit))
-        }),
-        "index.ensureTableStylePart" => deck_op(text, args, |opened| {
-            let style_id: String = required(args, "styleId")?;
-            let style_def: String = required(args, "styleDefXml")?;
-            ensure_table_style_part(opened, &style_id, &style_def);
-            Ok(Value::Null)
-        }),
-        "index.editTableStructure" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            let op: TableStructureOp = required(args, "op")?;
-            let result = edit_table_structure(opened, s, &id, &op)?;
-            fresh(opened, s, result)
-        }),
-        "index.mergeTableCells" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            let op: TableMergeOp = required(args, "op")?;
-            let result = merge_table_cells(opened, s, &id, &op)?;
-            fresh(opened, s, result)
-        }),
-        "index.setTableColWidth" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            json(set_table_col_width(
-                slide_mut(opened, s)?,
-                &id,
-                required(args, "col")?,
-                required(args, "wEmu")?,
-            ))
-        }),
-        "index.setTableRowHeight" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            json(set_table_row_height(
-                slide_mut(opened, s)?,
-                &id,
-                required(args, "row")?,
-                required(args, "hEmu")?,
-            ))
-        }),
-        "index.resizeTable" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            json(resize_table(
-                slide_mut(opened, s)?,
-                &id,
-                required(args, "cx")?,
-                required(args, "cy")?,
-            ))
-        }),
-        "index.setTableCellAnchor" => deck_op(text, args, |opened| {
-            let id = element_id(opened, s, e);
-            let anchor: TextAnchor = required(args, "anchor")?;
-            json(set_table_cell_anchor(
-                slide_mut(opened, s)?,
-                &id,
-                required(args, "row")?,
-                required(args, "col")?,
-                anchor,
-            ))
-        }),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "index.editTableCellText" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); let paragraphs: Vec<Paragraph> = required(args, "paragraphs")?; let done = edit_table_cell_text( slide_mut(opened, s)?, &id, required(args, "row")?, required(args, "col")?, &paragraphs, ); json(done) }));
+        "index.editTableStyle" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); let edit: TableStyleEdit = required(args, "edit")?; json(edit_table_style(slide_mut(opened, s)?, &id, &edit)) }));
+        "index.ensureTableStylePart" => call(deck_op(text, args, |opened| { let style_id: String = required(args, "styleId")?; let style_def: String = required(args, "styleDefXml")?; ensure_table_style_part(opened, &style_id, &style_def); Ok(Value::Null) }));
+        "index.editTableStructure" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); let op: TableStructureOp = required(args, "op")?; let result = edit_table_structure(opened, s, &id, &op)?; fresh(opened, s, result) }));
+        "index.mergeTableCells" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); let op: TableMergeOp = required(args, "op")?; let result = merge_table_cells(opened, s, &id, &op)?; fresh(opened, s, result) }));
+        "index.setTableColWidth" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); json(set_table_col_width( slide_mut(opened, s)?, &id, required(args, "col")?, required(args, "wEmu")?, )) }));
+        "index.setTableRowHeight" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); json(set_table_row_height( slide_mut(opened, s)?, &id, required(args, "row")?, required(args, "hEmu")?, )) }));
+        "index.resizeTable" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); json(resize_table( slide_mut(opened, s)?, &id, required(args, "cx")?, required(args, "cy")?, )) }));
+        "index.setTableCellAnchor" => call(deck_op(text, args, |opened| { let id = element_id(opened, s, e); let anchor: TextAnchor = required(args, "anchor")?; json(set_table_cell_anchor( slide_mut(opened, s)?, &id, required(args, "row")?, required(args, "col")?, anchor, )) }));
+        _ => Err(format!("unknown function {function}"));
     }
 }

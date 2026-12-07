@@ -3,30 +3,17 @@
 use docx_engine::revision_xml;
 use serde_json::Value;
 
-use super::{Returned, optional, value};
+use super::{Returned, optional};
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "countTrackedChangesXml" => value(revision_xml::count_tracked_changes_xml(text)),
-        "applyTrackedChangesXml" => value(revision_xml::apply_tracked_changes_xml(
-            text,
-            mode(args),
-            args.get("filter"),
-        )?),
-        "applyRevisionResolutions" => value(revision_xml::apply_revision_resolutions(
-            text,
-            args.get("resolutions"),
-        )?),
-        "readPropChangeXml" => {
-            optional(revision_xml::read_prop_change_xml(text, change_name(args)?))
-        }
-        "resolvePropChangeXml" => value(revision_xml::resolve_prop_change_xml(
-            text,
-            change_name(args)?,
-            mode(args),
-        )),
-        "cleanMoveRangeMarkers" => value(revision_xml::clean_move_range_markers(text)),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "countTrackedChangesXml" => val(revision_xml::count_tracked_changes_xml(text));
+        "applyTrackedChangesXml" => val(revision_xml::apply_tracked_changes_xml( text, mode(args), args.get("filter"), )?);
+        "applyRevisionResolutions" => val(revision_xml::apply_revision_resolutions( text, args.get("resolutions"), )?);
+        "readPropChangeXml" => raw { optional(revision_xml::read_prop_change_xml(text, change_name(args)?)) };
+        "resolvePropChangeXml" => val(revision_xml::resolve_prop_change_xml( text, change_name(args)?, mode(args), ));
+        "cleanMoveRangeMarkers" => val(revision_xml::clean_move_range_markers(text));
+        _ => Err(format!("unknown function {function}"));
     }
 }
 

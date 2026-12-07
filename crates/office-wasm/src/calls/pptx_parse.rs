@@ -86,62 +86,14 @@ fn convert_anchors(
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
     let uids = Uids::starting_at(0);
-    match function {
-        "parse.parseSlide" => {
-            let data = context_data(args)?;
-            let path: String = required(args, "path")?;
-            let layout_path: Option<String> = arg(args, "layoutPath")?;
-            let master_path: Option<String> = arg(args, "masterPath")?;
-            let slide = parse_slide(SlideParseInput {
-                path: &path,
-                slide_xml: text,
-                layout_path: layout_path.as_deref(),
-                master_path: master_path.as_deref(),
-                ctx: data.context(&uids),
-            })?;
-            // the anchors are offsets into the slide as it was read: its canonical spelling
-            let xml = slide.original_xml.as_deref().unwrap_or_default();
-            with_utf16_anchors(&slide, xml)
-        }
-        "parse.parseBackground" => {
-            let data = context_data(args)?;
-            optional(parse_background(text, &data.context(&uids)))
-        }
-        "parse.sliceGroupChildXmls" => value(slice_group_child_xmls(text)?),
-        "parse.layoutDiagramFallback" => {
-            let data = context_data(args)?;
-            let layout_id: Option<String> = arg(args, "layoutId")?;
-            let colors_xml: Option<String> = arg(args, "colorsXml")?;
-            let layout_xml: Option<String> = arg(args, "layoutXml")?;
-            let shapes = layout_diagram_fallback(
-                text,
-                &data.context(&uids),
-                required(args, "frameCx")?,
-                required(args, "frameCy")?,
-                layout_id.as_deref(),
-                colors_xml.as_deref(),
-                layout_xml.as_deref(),
-            )?;
-            with_utf16_anchors(&shapes, text)
-        }
-        "parse.parseDecorations" => {
-            let data = context_data(args)?;
-            let opts: DecorationOptions = arg(args, "opts")?.unwrap_or_default();
-            let elements = parse_decorations(text, &data.context(&uids), &opts)?;
-            with_utf16_anchors(&elements, text)
-        }
-        "master-edit.listMasterParts" => value(list_master_parts(&archive(text, args)?)?),
-        "master-edit.parseMasterPart" => {
-            let archive = archive(text, args)?;
-            let path: String = required(args, "path")?;
-            match parse_master_part(&archive, &path, &uids)? {
-                Some(slide) => {
-                    let xml = slide.original_xml.as_deref().unwrap_or_default();
-                    with_utf16_anchors(&slide, xml)
-                }
-                None => value(Value::Null),
-            }
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "parse.parseSlide" => raw { let data = context_data(args)?; let path: String = required(args, "path")?; let layout_path: Option<String> = arg(args, "layoutPath")?; let master_path: Option<String> = arg(args, "masterPath")?; let slide = parse_slide(SlideParseInput { path: &path, slide_xml: text, layout_path: layout_path.as_deref(), master_path: master_path.as_deref(), ctx: data.context(&uids), })?;  let xml = slide.original_xml.as_deref().unwrap_or_default(); with_utf16_anchors(&slide, xml) };
+        "parse.parseBackground" => raw { let data = context_data(args)?; optional(parse_background(text, &data.context(&uids))) };
+        "parse.sliceGroupChildXmls" => val(slice_group_child_xmls(text)?);
+        "parse.layoutDiagramFallback" => raw { let data = context_data(args)?; let layout_id: Option<String> = arg(args, "layoutId")?; let colors_xml: Option<String> = arg(args, "colorsXml")?; let layout_xml: Option<String> = arg(args, "layoutXml")?; let shapes = layout_diagram_fallback( text, &data.context(&uids), required(args, "frameCx")?, required(args, "frameCy")?, layout_id.as_deref(), colors_xml.as_deref(), layout_xml.as_deref(), )?; with_utf16_anchors(&shapes, text) };
+        "parse.parseDecorations" => raw { let data = context_data(args)?; let opts: DecorationOptions = arg(args, "opts")?.unwrap_or_default(); let elements = parse_decorations(text, &data.context(&uids), &opts)?; with_utf16_anchors(&elements, text) };
+        "master-edit.listMasterParts" => val(list_master_parts(&archive(text, args)?)?);
+        "master-edit.parseMasterPart" => raw { let archive = archive(text, args)?; let path: String = required(args, "path")?; match parse_master_part(&archive, &path, &uids)? { Some(slide) => { let xml = slide.original_xml.as_deref().unwrap_or_default(); with_utf16_anchors(&slide, xml) } None => value(Value::Null), } };
+        _ => Err(format!("unknown function {function}"));
     }
 }

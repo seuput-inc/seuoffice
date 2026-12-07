@@ -74,134 +74,28 @@ fn slide_index(args: &Value) -> Result<usize, String> {
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
     let string = |key: &str| required::<String>(args, key);
     let number = |key: &str| required::<f64>(args, key);
-    match function {
-        // notes.ts
-        "notes.unescapeXml" => value(unescape_xml(text)),
-        "notes.notesPathForSlide" => scrubbed(deck_op(text, args, |opened| {
-            json(notes_path_for_slide(&opened.archive, &string("path")?)?)
-        })),
-        "notes.getSlideNotes" => scrubbed(deck_op(text, args, |opened| {
-            json(get_slide_notes(&opened.archive, &string("path")?)?)
-        })),
-        "notes.setSlideNotes" => scrubbed(deck_op(text, args, |opened| {
-            json(set_slide_notes(
-                opened,
-                slide_index(args)?,
-                &string("notes")?,
-            )?)
-        })),
-        "notes.addContentTypeOverride" => scrubbed(deck_op(text, args, |opened| {
-            add_content_type_override(&mut opened.archive, &string("part")?, &string("type")?);
-            Ok(Value::Null)
-        })),
-        "notes.appendRelationship" => scrubbed(deck_op(text, args, |opened| {
-            json(append_relationship(
-                &mut opened.archive,
-                &string("part")?,
-                &string("type")?,
-                &string("target")?,
-            ))
-        })),
-
-        // sections.ts
-        "sections.getSections" => scrubbed(deck_op(text, args, |opened| {
-            json(get_sections(opened, &mut uuid)?)
-        })),
-        "sections.setSections" => scrubbed(deck_op(text, args, |opened| {
-            let sections: Vec<SectionInfo> = required(args, "sections")?;
-            set_sections(opened, &sections, &mut uuid)?;
-            Ok(Value::Null)
-        })),
-        "sections.normalizeSections" => {
-            let sections: Vec<SectionInfo> = required(args, "sections")?;
-            value(normalize_sections(&sections, required(args, "total")?))
-        }
-        "sections.addSection" => scrubbed(deck_op(text, args, |opened| {
-            json(add_section(
-                opened,
-                number("at")?,
-                &string("name")?,
-                &mut uuid,
-            )?)
-        })),
-        "sections.renameSection" => scrubbed(deck_op(text, args, |opened| {
-            json(rename_section(
-                opened,
-                &string("id")?,
-                &string("name")?,
-                &mut uuid,
-            )?)
-        })),
-        "sections.removeSection" => scrubbed(deck_op(text, args, |opened| {
-            json(remove_section(opened, &string("id")?, None, &mut uuid)?)
-        })),
-        "sections.moveSlide" => scrubbed(deck_op(text, args, |opened| {
-            json(move_slide(
-                opened,
-                number("from")?,
-                number("to")?,
-                &mut uuid,
-            )?)
-        })),
-        "sections.moveSection" => scrubbed(deck_op(text, args, |opened| {
-            let dir: SectionDirection = required(args, "dir")?;
-            json(move_section(opened, &string("id")?, dir, &mut uuid)?)
-        })),
-
-        // comments.ts
-        "comments.getSlideComments" => scrubbed(deck_op(text, args, |opened| {
-            json(get_slide_comments(&opened.archive, &string("path")?)?)
-        })),
-        "comments.addSlideComment" => scrubbed(deck_op(text, args, |opened| {
-            let opts: SlideCommentOptions = required(args, "opts")?;
-            json(add_slide_comment(opened, slide_index(args)?, &opts, NOW)?)
-        })),
-        "comments.deleteSlideComment" => scrubbed(deck_op(text, args, |opened| {
-            let reference: SlideCommentRef = required(args, "ref")?;
-            json(delete_slide_comment(
-                opened,
-                slide_index(args)?,
-                &reference,
-            )?)
-        })),
-
-        // resource-cleanup.ts
-        "resource-cleanup.cleanupSupersededSlideResources" => {
-            scrubbed(deck_op(text, args, |opened| {
-                json(cleanup_superseded_slide_resources(
-                    opened,
-                    slide_index(args)?,
-                    text,
-                    &string("current")?,
-                )?)
-            }))
-        }
-        "resource-cleanup.cleanupDeletedElementResources" => {
-            scrubbed(deck_op(text, args, |opened| {
-                json(cleanup_deleted_element_resources(
-                    opened,
-                    slide_index(args)?,
-                    text,
-                )?)
-            }))
-        }
-        "resource-cleanup.removeRelationshipAndCollectOwnedTarget" => {
-            scrubbed(deck_op(text, args, |opened| {
-                json(remove_relationship_and_collect_owned_target(
-                    &mut opened.archive,
-                    &string("source")?,
-                    &string("id")?,
-                )?)
-            }))
-        }
-        "resource-cleanup.removePartWithOwnedResources" => {
-            scrubbed(deck_op(text, args, |opened| {
-                json(remove_part_with_owned_resources(
-                    &mut opened.archive,
-                    &string("part")?,
-                )?)
-            }))
-        }
-        _ => Err(format!("no function pptxPackageparts.{function}")),
+    wasm_fn! { function;
+        "notes.unescapeXml" => val(unescape_xml(text));
+        "notes.notesPathForSlide" => call(scrubbed(deck_op(text, args, |opened| { json(notes_path_for_slide(&opened.archive, &string("path")?)?) })));
+        "notes.getSlideNotes" => call(scrubbed(deck_op(text, args, |opened| { json(get_slide_notes(&opened.archive, &string("path")?)?) })));
+        "notes.setSlideNotes" => call(scrubbed(deck_op(text, args, |opened| { json(set_slide_notes( opened, slide_index(args)?, &string("notes")?, )?) })));
+        "notes.addContentTypeOverride" => call(scrubbed(deck_op(text, args, |opened| { add_content_type_override(&mut opened.archive, &string("part")?, &string("type")?); Ok(Value::Null) })));
+        "notes.appendRelationship" => call(scrubbed(deck_op(text, args, |opened| { json(append_relationship( &mut opened.archive, &string("part")?, &string("type")?, &string("target")?, )) })));
+        "sections.getSections" => call(scrubbed(deck_op(text, args, |opened| { json(get_sections(opened, &mut uuid)?) })));
+        "sections.setSections" => call(scrubbed(deck_op(text, args, |opened| { let sections: Vec<SectionInfo> = required(args, "sections")?; set_sections(opened, &sections, &mut uuid)?; Ok(Value::Null) })));
+        "sections.normalizeSections" => raw { let sections: Vec<SectionInfo> = required(args, "sections")?; value(normalize_sections(&sections, required(args, "total")?)) };
+        "sections.addSection" => call(scrubbed(deck_op(text, args, |opened| { json(add_section( opened, number("at")?, &string("name")?, &mut uuid, )?) })));
+        "sections.renameSection" => call(scrubbed(deck_op(text, args, |opened| { json(rename_section( opened, &string("id")?, &string("name")?, &mut uuid, )?) })));
+        "sections.removeSection" => call(scrubbed(deck_op(text, args, |opened| { json(remove_section(opened, &string("id")?, None, &mut uuid)?) })));
+        "sections.moveSlide" => call(scrubbed(deck_op(text, args, |opened| { json(move_slide( opened, number("from")?, number("to")?, &mut uuid, )?) })));
+        "sections.moveSection" => call(scrubbed(deck_op(text, args, |opened| { let dir: SectionDirection = required(args, "dir")?; json(move_section(opened, &string("id")?, dir, &mut uuid)?) })));
+        "comments.getSlideComments" => call(scrubbed(deck_op(text, args, |opened| { json(get_slide_comments(&opened.archive, &string("path")?)?) })));
+        "comments.addSlideComment" => call(scrubbed(deck_op(text, args, |opened| { let opts: SlideCommentOptions = required(args, "opts")?; json(add_slide_comment(opened, slide_index(args)?, &opts, NOW)?) })));
+        "comments.deleteSlideComment" => call(scrubbed(deck_op(text, args, |opened| { let reference: SlideCommentRef = required(args, "ref")?; json(delete_slide_comment( opened, slide_index(args)?, &reference, )?) })));
+        "resource-cleanup.cleanupSupersededSlideResources" => raw { scrubbed(deck_op(text, args, |opened| { json(cleanup_superseded_slide_resources( opened, slide_index(args)?, text, &string("current")?, )?) })) };
+        "resource-cleanup.cleanupDeletedElementResources" => raw { scrubbed(deck_op(text, args, |opened| { json(cleanup_deleted_element_resources( opened, slide_index(args)?, text, )?) })) };
+        "resource-cleanup.removeRelationshipAndCollectOwnedTarget" => raw { scrubbed(deck_op(text, args, |opened| { json(remove_relationship_and_collect_owned_target( &mut opened.archive, &string("source")?, &string("id")?, )?) })) };
+        "resource-cleanup.removePartWithOwnedResources" => raw { scrubbed(deck_op(text, args, |opened| { json(remove_part_with_owned_resources( &mut opened.archive, &string("part")?, )?) })) };
+        _ => Err(format!("no function pptxPackageparts.{function}"));
     }
 }

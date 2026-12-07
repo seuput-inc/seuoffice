@@ -79,184 +79,30 @@ fn pixels_of_new_pngs<T>(
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        // ── media-insert.ts ──
-        "media-insert.solidPng" => {
-            let w: u32 = required(args, "w")?;
-            let h: u32 = required(args, "h")?;
-            let rgb: [u8; 3] = required(args, "rgb")?;
-            let png = solid_png(w, h, rgb)?;
-            let raw = solid_png_raw(w, h, rgb)?;
-            value(json!({
-                "head": hex(png.get(..33).unwrap_or_default()),
-                "raw": format!("{:x}", Sha256::digest(&raw)),
-                "rawLength": raw.len(),
-                "tail": hex(png.get(png.len().saturating_sub(12)..).unwrap_or_default()),
-            }))
-        }
-        "media-insert.ensureDefaultContentType" => deck_op(text, args, |opened| {
-            ensure_default_content_type(
-                opened,
-                &required::<String>(args, "ext")?,
-                &required::<String>(args, "mime")?,
-            )?;
-            Ok(Value::Null)
-        }),
-        "media-insert.addMedia" => deck_op(text, args, |opened| {
-            let opts: NewMediaOptions = required(args, "opts")?;
-            pixels_of_new_pngs(opened, |opened| {
-                opt_value(add_media(opened, slide_of(args)?, &opts, UUID)?)
-            })
-        }),
-        "media-insert.addModel3d" => deck_op(text, args, |opened| {
-            let opts: NewModel3dOptions = required(args, "opts")?;
-            pixels_of_new_pngs(opened, |opened| {
-                opt_value(add_model3d(opened, slide_of(args)?, &opts, UUID)?)
-            })
-        }),
-        "media-insert.setModel3dView" => deck_op(text, args, |opened| {
-            pixels_of_new_pngs(opened, |opened| {
-                let slide = slide_of(args)?;
-                let id = match args.get("model") {
-                    Some(Value::Bool(false)) => {
-                        element_id(opened, slide, arg::<usize>(args, "element")?.unwrap_or(0))
-                    }
-                    _ => {
-                        let model: NewModel3dOptions = required(args, "model")?;
-                        add_model3d(opened, slide, &model, UUID)?.unwrap_or_default()
-                    }
-                };
-                let view = Model3dView {
-                    rot: required(args, "rot")?,
-                    poster: arg(args, "poster")?,
-                };
-                opt_value(Some(set_model3d_view(opened, slide, &id, &view)?))
-            })
-        }),
-        "media-insert.model3dPartOf" => value(model3d_part_of(Some(text))),
-
-        // ── narration.ts ──
-        "narration.narrationSpids" => deck_op(text, args, |opened| {
-            let spids: Vec<JsNum> = opened
-                .deck
-                .slides
-                .get(slide_of(args)?)
-                .map(|s| narration_spids(s).into_iter().map(JsNum).collect())
-                .unwrap_or_default();
-            opt_value(Some(spids))
-        }),
-        "narration.clearNarration" => deck_op(text, args, |opened| {
-            opt_value(Some(clear_narration(opened, slide_of(args)?)?))
-        }),
-        "narration.addNarration" => deck_op(text, args, |opened| {
-            let audio: NarrationAudio = required(args, "audio")?;
-            pixels_of_new_pngs(opened, |opened| {
-                opt_value(add_narration(opened, slide_of(args)?, &audio, UUID)?)
-            })
-        }),
-        "narration.setShowNarration" => deck_op(text, args, |opened| {
-            if let Some(xml) = arg::<String>(args, "presProps")? {
-                opened
-                    .archive
-                    .entries_mut()
-                    .set("ppt/presProps.xml", xml.into_bytes());
-            }
-            if let Some(xml) = arg::<String>(args, "presRels")? {
-                opened
-                    .archive
-                    .entries_mut()
-                    .set("ppt/_rels/presentation.xml.rels", xml.into_bytes());
-            }
-            if arg::<bool>(args, "dropPresentation")? == Some(true) {
-                // `entries.delete`: the others keep their order
-                let kept: jscompat::JsMap<Vec<u8>> = opened
-                    .archive
-                    .entries()
-                    .iter()
-                    .filter(|(name, _)| *name != "ppt/presentation.xml")
-                    .map(|(name, bytes)| (name.to_owned(), bytes.clone()))
-                    .collect();
-                *opened.archive.entries_mut() = kept;
-            }
-            set_show_narration(opened)?;
-            Ok(Value::Null)
-        }),
-
-        // ── chart-insert.ts ──
-        "chart-insert.buildChartSpaceXml" => {
-            let opts: NewChartOptions = required(args, "opts")?;
-            let r_id: Option<String> = arg(args, "externalDataRId")?;
-            value(build_chart_space_xml(&opts, r_id.as_deref()))
-        }
-        "chart-insert.writeChartWorkbook" => deck_op(text, args, |opened| {
-            let chart_path: String = required(args, "chartPath")?;
-            if let Some(xml) = arg::<String>(args, "chartText")? {
-                opened
-                    .archive
-                    .entries_mut()
-                    .set(chart_path.clone(), xml.into_bytes());
-            }
-            if let Some(xml) = arg::<String>(args, "chartRels")? {
-                let name = chart_path.rsplit('/').next().unwrap_or(&chart_path);
-                opened
-                    .archive
-                    .entries_mut()
-                    .set(format!("ppt/charts/_rels/{name}.rels"), xml.into_bytes());
-            }
-            for (name, bytes) in arg::<Vec<(String, String)>>(args, "entries")?.unwrap_or_default()
-            {
-                let bytes = jscompat::atob(&bytes).map_err(|e| e.to_string())?;
-                opened.archive.entries_mut().set(name, bytes);
-            }
-            let opts: NewChartOptions = required(args, "opts")?;
-            opt_value(Some(write_chart_workbook(opened, &chart_path, &opts)?))
-        }),
-        "chart-insert.addChart" => deck_op(text, args, |opened| {
-            for (name, content) in
-                arg::<Vec<(String, String)>>(args, "entries")?.unwrap_or_default()
-            {
-                opened.archive.entries_mut().set(name, content.into_bytes());
-            }
-            let opts: NewChartOptions = required(args, "opts")?;
-            opt_value(add_chart(opened, slide_of(args)?, &opts, UUID)?)
-        }),
-
-        // ── hyperlink.ts ──
-        "hyperlink.setElementLink" => deck_op(text, args, |opened| {
-            prepare(opened, args)?;
-            let slide = slide_of(args)?;
-            let id = element_id(opened, slide, arg::<usize>(args, "element")?.unwrap_or(0));
-            let target: Option<LinkTarget> = arg(args, "target")?;
-            opt_value(Some(set_element_link(opened, slide, &id, target.as_ref())?))
-        }),
-        "hyperlink.decodeRunLink" => value(decode_run_link(text)),
-        "hyperlink.encodeRunLink" => {
-            let target: LinkTarget = required(args, "target")?;
-            value(encode_run_link(&target))
-        }
-        "hyperlink.ensureRunLinkRels" => deck_op(text, args, |opened| {
-            prepare(opened, args)?;
-            let mut paragraphs: Vec<Paragraph> = required(args, "paragraphs")?;
-            let changed = ensure_run_link_rels(opened, slide_of(args)?, &mut paragraphs);
-            Ok(json!({
-                "changed": changed,
-                "paragraphs": serde_json::to_value(&paragraphs).map_err(|e| e.to_string())?,
-            }))
-        }),
-        "hyperlink.getRunLinks" => deck_op(text, args, |opened| {
-            prepare(opened, args)?;
-            opt_value(Some(get_run_links(opened, slide_of(args)?)?))
-        }),
-        "hyperlink.getElementLink" => deck_op(text, args, |opened| {
-            prepare(opened, args)?;
-            let slide = slide_of(args)?;
-            let id = element_id(opened, slide, arg::<usize>(args, "element")?.unwrap_or(0));
-            opt_value(get_element_link(opened, slide, &id)?)
-        }),
-        "hyperlink.getSlideLinks" => deck_op(text, args, |opened| {
-            prepare(opened, args)?;
-            opt_value(Some(get_slide_links(opened, slide_of(args)?)?))
-        }),
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "media-insert.solidPng" => raw { let w: u32 = required(args, "w")?; let h: u32 = required(args, "h")?; let rgb: [u8; 3] = required(args, "rgb")?; let png = solid_png(w, h, rgb)?; let raw = solid_png_raw(w, h, rgb)?; value(json!({ "head": hex(png.get(..33).unwrap_or_default()), "raw": format!("{:x}", Sha256::digest(&raw)), "rawLength": raw.len(), "tail": hex(png.get(png.len().saturating_sub(12)..).unwrap_or_default()), })) };
+        "media-insert.ensureDefaultContentType" => call(deck_op(text, args, |opened| { ensure_default_content_type( opened, &required::<String>(args, "ext")?, &required::<String>(args, "mime")?, )?; Ok(Value::Null) }));
+        "media-insert.addMedia" => call(deck_op(text, args, |opened| { let opts: NewMediaOptions = required(args, "opts")?; pixels_of_new_pngs(opened, |opened| { opt_value(add_media(opened, slide_of(args)?, &opts, UUID)?) }) }));
+        "media-insert.addModel3d" => call(deck_op(text, args, |opened| { let opts: NewModel3dOptions = required(args, "opts")?; pixels_of_new_pngs(opened, |opened| { opt_value(add_model3d(opened, slide_of(args)?, &opts, UUID)?) }) }));
+        "media-insert.setModel3dView" => call(deck_op(text, args, |opened| { pixels_of_new_pngs(opened, |opened| { let slide = slide_of(args)?; let id = match args.get("model") { Some(Value::Bool(false)) => { element_id(opened, slide, arg::<usize>(args, "element")?.unwrap_or(0)) } _ => { let model: NewModel3dOptions = required(args, "model")?; add_model3d(opened, slide, &model, UUID)?.unwrap_or_default() } }; let view = Model3dView { rot: required(args, "rot")?, poster: arg(args, "poster")?, }; opt_value(Some(set_model3d_view(opened, slide, &id, &view)?)) }) }));
+        "media-insert.model3dPartOf" => val(model3d_part_of(Some(text)));
+        "narration.narrationSpids" => call(deck_op(text, args, |opened| { let spids: Vec<JsNum> = opened .deck .slides .get(slide_of(args)?) .map(|s| narration_spids(s).into_iter().map(JsNum).collect()) .unwrap_or_default(); opt_value(Some(spids)) }));
+        "narration.clearNarration" => call(deck_op(text, args, |opened| { opt_value(Some(clear_narration(opened, slide_of(args)?)?)) }));
+        "narration.addNarration" => call(deck_op(text, args, |opened| { let audio: NarrationAudio = required(args, "audio")?; pixels_of_new_pngs(opened, |opened| { opt_value(add_narration(opened, slide_of(args)?, &audio, UUID)?) }) }));
+        "narration.setShowNarration" => call(deck_op(text, args, |opened| { if let Some(xml) = arg::<String>(args, "presProps")? { opened .archive .entries_mut() .set("ppt/presProps.xml", xml.into_bytes()); }
+            if let Some(xml) = arg::<String>(args, "presRels")? { opened .archive .entries_mut() .set("ppt/_rels/presentation.xml.rels", xml.into_bytes()); }
+            if arg::<bool>(args, "dropPresentation")? == Some(true) {  let kept: jscompat::JsMap<Vec<u8>> = opened .archive .entries() .iter() .filter(|(name, _)| *name != "ppt/presentation.xml") .map(|(name, bytes)| (name.to_owned(), bytes.clone())) .collect(); *opened.archive.entries_mut() = kept; } set_show_narration(opened)?; Ok(Value::Null) }));
+        "chart-insert.buildChartSpaceXml" => raw { let opts: NewChartOptions = required(args, "opts")?; let r_id: Option<String> = arg(args, "externalDataRId")?; value(build_chart_space_xml(&opts, r_id.as_deref())) };
+        "chart-insert.writeChartWorkbook" => call(deck_op(text, args, |opened| { let chart_path: String = required(args, "chartPath")?; if let Some(xml) = arg::<String>(args, "chartText")? { opened .archive .entries_mut() .set(chart_path.clone(), xml.into_bytes()); }
+            if let Some(xml) = arg::<String>(args, "chartRels")? { let name = chart_path.rsplit('/').next().unwrap_or(&chart_path); opened .archive .entries_mut() .set(format!("ppt/charts/_rels/{name}.rels"), xml.into_bytes()); } for (name, bytes) in arg::<Vec<(String, String)>>(args, "entries")?.unwrap_or_default() { let bytes = jscompat::atob(&bytes).map_err(|e| e.to_string())?; opened.archive.entries_mut().set(name, bytes); } let opts: NewChartOptions = required(args, "opts")?; opt_value(Some(write_chart_workbook(opened, &chart_path, &opts)?)) }));
+        "chart-insert.addChart" => call(deck_op(text, args, |opened| { for (name, content) in arg::<Vec<(String, String)>>(args, "entries")?.unwrap_or_default() { opened.archive.entries_mut().set(name, content.into_bytes()); } let opts: NewChartOptions = required(args, "opts")?; opt_value(add_chart(opened, slide_of(args)?, &opts, UUID)?) }));
+        "hyperlink.setElementLink" => call(deck_op(text, args, |opened| { prepare(opened, args)?; let slide = slide_of(args)?; let id = element_id(opened, slide, arg::<usize>(args, "element")?.unwrap_or(0)); let target: Option<LinkTarget> = arg(args, "target")?; opt_value(Some(set_element_link(opened, slide, &id, target.as_ref())?)) }));
+        "hyperlink.decodeRunLink" => val(decode_run_link(text));
+        "hyperlink.encodeRunLink" => raw { let target: LinkTarget = required(args, "target")?; value(encode_run_link(&target)) };
+        "hyperlink.ensureRunLinkRels" => call(deck_op(text, args, |opened| { prepare(opened, args)?; let mut paragraphs: Vec<Paragraph> = required(args, "paragraphs")?; let changed = ensure_run_link_rels(opened, slide_of(args)?, &mut paragraphs); Ok(json!({ "changed": changed, "paragraphs": serde_json::to_value(&paragraphs).map_err(|e| e.to_string())?, })) }));
+        "hyperlink.getRunLinks" => call(deck_op(text, args, |opened| { prepare(opened, args)?; opt_value(Some(get_run_links(opened, slide_of(args)?)?)) }));
+        "hyperlink.getElementLink" => call(deck_op(text, args, |opened| { prepare(opened, args)?; let slide = slide_of(args)?; let id = element_id(opened, slide, arg::<usize>(args, "element")?.unwrap_or(0)); opt_value(get_element_link(opened, slide, &id)?) }));
+        "hyperlink.getSlideLinks" => call(deck_op(text, args, |opened| { prepare(opened, args)?; opt_value(Some(get_slide_links(opened, slide_of(args)?)?)) }));
+        _ => Err(format!("unknown function {function}"));
     }
 }

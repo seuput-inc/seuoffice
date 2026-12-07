@@ -38,75 +38,26 @@ fn text_reader(name: &str) -> Result<Reader, String> {
 }
 
 pub fn dispatch(function: &str, text: &str, args: &Value) -> Returned {
-    match function {
-        "withheldLabelOf" => {
-            let absent: Option<bool> = super::arg(args, "absent")?;
-            value(withheld_label_of((absent != Some(true)).then_some(text)))
-        }
-        "withheldPartLabel" => value(withheld_part_label(text)),
-        "withheldBlockLabel" => value(withheld_block_label(text)),
-        "hiddenRunProperties" => value(hidden_run_properties(text)),
-        "hasWithheldTrace" => value(has_withheld_trace(text)),
-        "hasMarkElement" => over_node(text, |node| value(has_mark_element(node))),
-        "withheldNode" => over_node(text, |node| {
-            value(withheld_node(node).as_ref().map(node_json))
-        }),
-        "runsText" => over_node(text, |node| value(runs_text(node))),
-        "parseEntry" => optional(parse_entry(text).as_ref().map(node_json)),
-        "withheldText" => {
-            let reader: String = required(args, "reader")?;
-            let reader = text_reader(&reader)?;
-            over_node(text, |node| optional(withheld_text(node, &*reader)))
-        }
-        "firstMarkLabel" => value(first_mark_label(text)),
-        "overWithheldModelText" => {
-            let label: String = required(args, "label")?;
-            value(over_withheld_model_text(text, &label))
-        }
-        "overWithheld" => {
-            let label: String = required(args, "label")?;
-            value(over_withheld(text, &label))
-        }
-        "withRedactRoot" => value(with_redact_root(text).into_owned()),
-        "commentEntries" => value(comment_entries(text).map_err(|limit| limit.to_string())?),
-        "editedCommentModelText" => {
-            let edited: String = required(args, "text")?;
-            optional(edited_comment_model_text(text, &edited).map_err(|limit| limit.to_string())?)
-        }
-        "patchParagraphTexts" => {
-            let new_text: String = required(args, "newText")?;
-            let strip: bool = required(args, "strip")?;
-            value(patch_paragraph_texts(text, &new_text, strip).map_err(|limit| limit.to_string())?)
-        }
-        "hfRootOpen" => {
-            let absent: Option<bool> = super::arg(args, "absent")?;
-            let root = match required::<String>(args, "root")?.as_str() {
-                "w:hdr" => HfRootName::Hdr,
-                _ => HfRootName::Ftr,
-            };
-            value(
-                hf_root_open(root, (absent != Some(true)).then_some(text))
-                    .map_err(|error| error.to_string())?,
-            )
-        }
-        "hfKeptRoot" => {
-            let root = match required::<String>(args, "root")?.as_str() {
-                "w:hdr" => HfRootName::Hdr,
-                _ => HfRootName::Ftr,
-            };
-            let kept = hf_kept_root(root, text).map_err(|limit| limit.to_string())?;
-            value(kept.map(|kept| {
-                json!({
-                    "before": kept.before,
-                    "open": kept.open,
-                    "children": kept
-                        .children
-                        .iter()
-                        .map(|(name, xml)| json!({ "name": name, "xml": xml, "textPara": is_text_para(name, xml) }))
-                        .collect::<Vec<_>>(),
-                })
-            }))
-        }
-        _ => Err(format!("unknown function {function}")),
+    wasm_fn! { function;
+        "withheldLabelOf" => raw { let absent: Option<bool> = super::arg(args, "absent")?; value(withheld_label_of((absent != Some(true)).then_some(text))) };
+        "withheldPartLabel" => val(withheld_part_label(text));
+        "withheldBlockLabel" => val(withheld_block_label(text));
+        "hiddenRunProperties" => val(hidden_run_properties(text));
+        "hasWithheldTrace" => val(has_withheld_trace(text));
+        "hasMarkElement" => call(over_node(text, |node| value(has_mark_element(node))));
+        "withheldNode" => call(over_node(text, |node| { value(withheld_node(node).as_ref().map(node_json)) }));
+        "runsText" => call(over_node(text, |node| value(runs_text(node))));
+        "parseEntry" => opt(parse_entry(text).as_ref().map(node_json));
+        "withheldText" => raw { let reader: String = required(args, "reader")?; let reader = text_reader(&reader)?; over_node(text, |node| optional(withheld_text(node, &*reader))) };
+        "firstMarkLabel" => val(first_mark_label(text));
+        "overWithheldModelText" => raw { let label: String = required(args, "label")?; value(over_withheld_model_text(text, &label)) };
+        "overWithheld" => raw { let label: String = required(args, "label")?; value(over_withheld(text, &label)) };
+        "withRedactRoot" => val(with_redact_root(text).into_owned());
+        "commentEntries" => val(comment_entries(text).map_err(|limit| limit.to_string())?);
+        "editedCommentModelText" => raw { let edited: String = required(args, "text")?; optional(edited_comment_model_text(text, &edited).map_err(|limit| limit.to_string())?) };
+        "patchParagraphTexts" => raw { let new_text: String = required(args, "newText")?; let strip: bool = required(args, "strip")?; value(patch_paragraph_texts(text, &new_text, strip).map_err(|limit| limit.to_string())?) };
+        "hfRootOpen" => raw { let absent: Option<bool> = super::arg(args, "absent")?; let root = match required::<String>(args, "root")?.as_str() { "w:hdr" => HfRootName::Hdr, _ => HfRootName::Ftr, }; value( hf_root_open(root, (absent != Some(true)).then_some(text)) .map_err(|error| error.to_string())?, ) };
+        "hfKeptRoot" => raw { let root = match required::<String>(args, "root")?.as_str() { "w:hdr" => HfRootName::Hdr, _ => HfRootName::Ftr, }; let kept = hf_kept_root(root, text).map_err(|limit| limit.to_string())?; value(kept.map(|kept| { json!({ "before": kept.before, "open": kept.open, "children": kept .children .iter() .map(|(name, xml)| json!({ "name": name, "xml": xml, "textPara": is_text_para(name, xml) })) .collect::<Vec<_>>(), }) })) };
+        _ => Err(format!("unknown function {function}"));
     }
 }
