@@ -40,14 +40,13 @@ fn with_projects<T: Send + 'static, E: Send + 'static>(
 }
 
 pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
-    let save_dir = hosts
-        .get::<SharedSaveDirState>()
-        .cloned()
-        .unwrap_or_default();
     let services: KbServicesHost = Arc::new(ShellKb {
         paths: ShellPaths::new(),
         resources: resources_path(&cx.app),
-        save_dir,
+        save_dir: hosts
+            .get::<SharedSaveDirState>()
+            .cloned()
+            .unwrap_or_default(),
         parser: hosts
             .get::<FileParseHost>()
             .cloned()
@@ -109,13 +108,9 @@ impl KbServices for ShellKb {
         &self,
         q: &str,
         limit: f64,
-        within: KbWithin<'_>,
+        mut within: KbWithin<'_>,
     ) -> Result<Vec<IndexedHit>, Thrown> {
-        let mut within = within;
-        let mut filter = |path: &str| match within.as_mut() {
-            Some(test) => test(path),
-            None => Ok(true),
-        };
+        let mut filter = |path: &str| within.as_mut().map_or(Ok(true), |test| test(path));
         let mut options = IndexSearchOptions {
             offset: 0.0,
             limit,
@@ -201,21 +196,18 @@ impl KbServices for ShellKb {
     }
 
     fn new_document_placement(&self, owner: ViewId) -> Result<Option<Placement>, String> {
-        with_projects(
-            |s| s,
-            move |projects| {
-                let result = projects
-                    .new_documents()
-                    .borrow_mut()
-                    .placement_for(i64::from(owner.0))
-                    .map_err(|error| error.message)?;
-                Ok(result.map(|placement| Placement {
-                    project_id: placement.project_id,
-                    root: placement.root,
-                    dir: placement.dir,
-                }))
-            },
-        )
+        with_projects(std::convert::identity, move |projects| {
+            let result = projects
+                .new_documents()
+                .borrow_mut()
+                .placement_for(i64::from(owner.0))
+                .map_err(|e| e.message)?;
+            Ok(result.map(|p| Placement {
+                project_id: p.project_id,
+                root: p.root,
+                dir: p.dir,
+            }))
+        })
     }
 
     fn write_project_document(
@@ -230,16 +222,13 @@ impl KbServices for ShellKb {
             dir: placement.dir.clone(),
         };
         let file_name = file_name.to_owned();
-        with_projects(
-            |s| s,
-            move |projects| {
-                projects
-                    .new_documents()
-                    .borrow_mut()
-                    .write(&placement, &file_name, &bytes)
-                    .map_err(|error| error.message())
-            },
-        )
+        with_projects(std::convert::identity, move |projects| {
+            projects
+                .new_documents()
+                .borrow_mut()
+                .write(&placement, &file_name, &bytes)
+                .map_err(|e| e.message())
+        })
     }
 
     /// `defaultSaveDir()` of docs-main

@@ -10,8 +10,8 @@ use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::registry::{
-    OpContext, bool_field, field, num, num_field, op_name, parse_emu_rect, record, resolve_slide,
-    resolve_slide_index, str_field, text,
+    OpContext, bool_field, map_str, num, num_field, op_name, opt_field, parse_emu_rect, record,
+    resolve_slide, resolve_slide_index, str_field, text,
 };
 
 fn dimensions(op: &IpcValue) -> Result<(f64, f64), String> {
@@ -26,8 +26,8 @@ fn dimensions(op: &IpcValue) -> Result<(f64, f64), String> {
 }
 
 fn sizes(op: &IpcValue, key: &str, count: f64, unit: &str) -> Result<Option<Vec<JsNum>>, String> {
-    match field(op, key) {
-        None | Some(IpcValue::Undefined) => Ok(None),
+    match opt_field(op, key) {
+        None => Ok(None),
         Some(IpcValue::Array(items))
             if items.len() == count as usize
                 && items
@@ -48,7 +48,7 @@ fn sizes(op: &IpcValue, key: &str, count: f64, unit: &str) -> Result<Option<Vec<
 }
 
 fn props(op: &IpcValue) -> Result<Option<Vec<Vec<Option<NewTableCellProps>>>>, String> {
-    let Some(value) = field(op, "cellProps").filter(|v| !matches!(v, IpcValue::Undefined)) else {
+    let Some(value) = opt_field(op, "cellProps") else {
         return Ok(None);
     };
     let IpcValue::Array(rows) = value else {
@@ -60,20 +60,16 @@ fn props(op: &IpcValue) -> Result<Option<Vec<Vec<Option<NewTableCellProps>>>>, S
                 IpcValue::Array(cells) => cells
                     .iter()
                     .map(|cell| {
-                        if matches!(cell, IpcValue::Null | IpcValue::Undefined) {
-                            return None;
-                        }
-                        Some(NewTableCellProps {
-                            grid_span: num_field(cell, "gridSpan").map(JsNum),
-                            row_span: num_field(cell, "rowSpan").map(JsNum),
-                            h_merge: bool_field(cell, "hMerge"),
-                            v_merge: bool_field(cell, "vMerge"),
-                            anchor: match str_field(cell, "anchor") {
-                                Some("t") => Some(CellAnchor::T),
-                                Some("ctr") => Some(CellAnchor::Ctr),
-                                Some("b") => Some(CellAnchor::B),
-                                _ => None,
-                            },
+                        (!matches!(cell, IpcValue::Null | IpcValue::Undefined)).then(|| {
+                            NewTableCellProps {
+                                grid_span: num_field(cell, "gridSpan").map(JsNum),
+                                row_span: num_field(cell, "rowSpan").map(JsNum),
+                                h_merge: bool_field(cell, "hMerge"),
+                                v_merge: bool_field(cell, "vMerge"),
+                                anchor: str_field(cell, "anchor").and_then(|s| {
+                                    map_str!(s, "t" => CellAnchor::T, "ctr" => CellAnchor::Ctr, "b" => CellAnchor::B)
+                                }),
+                            }
                         })
                     })
                     .collect(),
@@ -121,7 +117,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
         let index = resolve_slide_index(ctx, op)?;
         let opts = options(op)?;
         let id = pptx_engine::deck::add_table(ctx.opened, index, &opts)?
-            .ok_or_else(|| "op \"addTable\": the table could not be inserted.".to_owned())?;
+            .ok_or("op \"addTable\": the table could not be inserted.")?;
         let mut result = record(op);
         result.created = Some(vec![text(id)]);
         Ok(result)
@@ -130,7 +126,8 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
 
 #[cfg(test)]
 mod tests {
-    use super::super::registry::{ipc_obj, obj};
+    use super::super::registry::test_util::rect_v;
+    use super::super::registry::{ipc_obj, num_v, obj};
     use super::*;
 
     fn op(fields: Vec<(&str, IpcValue)>) -> IpcValue {
@@ -141,23 +138,17 @@ mod tests {
 
     fn sample_table() -> IpcValue {
         op(vec![
-            (
-                "offset",
-                ipc_obj! {
-                    "x" => IpcValue::Number(0.0), "y" => IpcValue::Number(0.0),
-                    "cx" => IpcValue::Number(100.0), "cy" => IpcValue::Number(100.0),
-                },
-            ),
-            ("rows", IpcValue::Number(1.0)),
-            ("cols", IpcValue::Number(2.0)),
+            ("offset", rect_v(0.0, 0.0, 100.0, 100.0)),
+            ("rows", num_v(1.0)),
+            ("cols", num_v(2.0)),
             (
                 "colWidthsEmu",
-                IpcValue::Array(vec![IpcValue::Number(40.0), IpcValue::Number(60.0)]),
+                IpcValue::Array(vec![num_v(40.0), num_v(60.0)]),
             ),
             (
                 "cellProps",
                 IpcValue::Array(vec![IpcValue::Array(vec![
-                    ipc_obj! { "gridSpan" => IpcValue::Number(2.0) },
+                    ipc_obj! { "gridSpan" => num_v(2.0) },
                     ipc_obj! { "hMerge" => IpcValue::Bool(true) },
                 ])]),
             ),
@@ -184,7 +175,7 @@ mod tests {
     fn invalid_grid_width_reports_source_field() {
         let input = op(vec![(
             "colWidthsEmu",
-            IpcValue::Array(vec![IpcValue::Number(f64::INFINITY)]),
+            IpcValue::Array(vec![num_v(f64::INFINITY)]),
         )]);
         assert!(
             sizes(&input, "colWidthsEmu", 1.0, "column")

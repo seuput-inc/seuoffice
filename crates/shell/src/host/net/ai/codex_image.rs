@@ -425,20 +425,20 @@ mod tests {
         assert!(argv.contains(&"features.image_generation=true".to_owned()));
     }
 
-    #[test]
-    fn missing_tool_disables_route_but_generic_failure_does_not() {
-        let result = SubscriptionCommandResult {
+    fn cmd_err(stderr: impl Into<String>) -> SubscriptionCommandResult {
+        SubscriptionCommandResult {
             code: Some(1.0),
             stdout: String::new(),
-            stderr: "image tool not exposed".into(),
-        };
-        let (error, disabled) = failure(&result);
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn missing_tool_disables_route_but_generic_failure_does_not() {
+        let (error, disabled) = failure(&cmd_err("image tool not exposed"));
         assert!(disabled);
         assert!(error.message.contains("ChatGPT Plus/Team/Enterprise"));
-        let (error, disabled) = failure(&SubscriptionCommandResult {
-            stderr: "network failure".into(),
-            ..result
-        });
+        let (error, disabled) = failure(&cmd_err("network failure"));
         assert!(!disabled);
         assert!(error.message.contains("Codex said: network failure"));
     }
@@ -446,54 +446,34 @@ mod tests {
     #[test]
     fn unsupported_model_orders_and_hint_only_cases_match_cli() {
         for text in ["model is not supported", "not supported by this model"] {
-            let result = SubscriptionCommandResult {
-                code: Some(1.0),
-                stdout: String::new(),
-                stderr: text.into(),
-            };
-            let (error, disabled) = failure(&result);
+            let (error, disabled) = failure(&cmd_err(text));
             assert!(disabled);
             assert!(error.message.contains("ChatGPT Plus/Team/Enterprise"));
         }
-        let result = SubscriptionCommandResult {
-            code: Some(1.0),
-            stdout: String::new(),
-            stderr: "image_gen unavailable".into(),
-        };
-        let (error, disabled) = failure(&result);
+        let (error, disabled) = failure(&cmd_err("image_gen unavailable"));
         assert!(!disabled);
         assert!(error.message.contains("ChatGPT Plus/Team/Enterprise"));
     }
 
     #[test]
     fn output_limit_keeps_crossing_chunk_and_failure_uses_its_tail() {
-        let mut state = Run::default();
-        collect(&mut state, &vec![b'x'; MAX_OUTPUT - 1], false);
-        collect(&mut state, b"\nnot supported by this model", false);
-        collect(&mut state, b"\nthis chunk is dropped", false);
-        let result = SubscriptionCommandResult {
-            code: Some(1.0),
-            stdout: String::new(),
-            stderr: String::from_utf8(state.stderr).unwrap(),
+        let run = |chunks: &[&[u8]]| {
+            let mut state = Run::default();
+            for chunk in chunks {
+                collect(&mut state, chunk, false);
+            }
+            failure(&cmd_err(String::from_utf8(state.stderr).unwrap()))
         };
-        let (error, disabled) = failure(&result);
+        let pad = vec![b'x'; MAX_OUTPUT - 1];
+        let (error, disabled) = run(&[
+            &pad,
+            b"\nnot supported by this model",
+            b"\nthis chunk is dropped",
+        ]);
         // The final eight lines are then sliced from the front, just as in JS.
         assert!(!disabled);
         assert!(!error.message.contains("this chunk is dropped"));
-
-        let mut state = Run::default();
-        collect(&mut state, &vec![b'x'; MAX_OUTPUT - 1], false);
-        collect(
-            &mut state,
-            b"\n1\n2\n3\n4\n5\n6\n7\nnot supported by this model",
-            false,
-        );
-        let result = SubscriptionCommandResult {
-            code: Some(1.0),
-            stdout: String::new(),
-            stderr: String::from_utf8(state.stderr).unwrap(),
-        };
-        assert!(failure(&result).1);
+        assert!(run(&[&pad, b"\n1\n2\n3\n4\n5\n6\n7\nnot supported by this model"]).1);
     }
 
     #[test]

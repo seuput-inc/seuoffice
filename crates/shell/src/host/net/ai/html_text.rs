@@ -16,49 +16,13 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom};
 const DROPPED: [&str; 5] = ["script", "style", "noscript", "template", "svg"];
 
 /// Elements whose edges become line breaks
-const BLOCK: [&str; 41] = [
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "caption",
-    "dd",
-    "details",
-    "dialog",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "li",
-    "main",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "summary",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "tr",
-    "ul",
-];
+const BLOCK_TAGS: &str = "address article aside blockquote caption dd details dialog div dl dt \
+    fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main nav ol p \
+    pre section summary table tbody td tfoot th thead tr ul";
+
+fn is_block(tag: &str) -> bool {
+    BLOCK_TAGS.split(' ').any(|t| t == tag)
+}
 
 /// The readable text of a page
 pub(super) struct HtmlText {
@@ -174,7 +138,7 @@ pub(super) fn html_to_text(html: &str, base: &reqwest::Url) -> HtmlText {
                             None => inner.to_owned(),
                         });
                     }
-                } else if BLOCK.contains(&tag.as_str()) {
+                } else if is_block(&tag) {
                     out.push("\n".to_owned());
                 }
                 continue;
@@ -220,7 +184,7 @@ pub(super) fn html_to_text(html: &str, base: &reqwest::Url) -> HtmlText {
                 });
             }
             _ => {
-                if BLOCK.contains(&kind.as_str()) {
+                if is_block(&kind) {
                     out.push("\n".to_owned());
                 }
                 if kind == "h1" && first_h1.is_empty() {

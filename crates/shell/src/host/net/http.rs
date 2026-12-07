@@ -31,14 +31,14 @@ use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use jscompat::{JsObject, JsonValue};
+use jscompat::JsonValue;
 use main_core::packages::ai_provider::task::{
     Answer, Fetcher, FormValue, HttpRequest, Id, JsError, Request, RequestBody, ResponseHead,
 };
 use shell_ipc_a::runtime::{Net, Sink};
 use tokio::sync::oneshot;
 
-use super::lock_mutex;
+use super::{json_obj, lock_mutex};
 
 /// Starts a future on the host's async runtime
 pub type Spawn = Arc<dyn Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>;
@@ -347,16 +347,16 @@ fn request_builder(url: &str, request: &Request) -> reqwest::RequestBuilder {
                         mime,
                         filename,
                     } => {
-                        let mut blob = reqwest::multipart::Part::bytes(bytes.clone());
-                        if !mime.is_empty()
-                            && let Ok(typed) = blob.mime_str(mime)
-                        {
-                            blob = typed;
+                        let blob = if !mime.is_empty() {
+                            reqwest::multipart::Part::bytes(bytes.clone())
+                                .mime_str(mime)
+                                .unwrap_or_else(|_| reqwest::multipart::Part::bytes(bytes.clone()))
                         } else {
-                            blob = reqwest::multipart::Part::bytes(bytes.clone());
-                        }
+                            reqwest::multipart::Part::bytes(bytes.clone())
+                        };
                         // `FormData.append(name, blob)` without a name sends `blob`
-                        blob = blob.file_name(filename.clone().unwrap_or_else(|| "blob".into()));
+                        let blob =
+                            blob.file_name(filename.clone().unwrap_or_else(|| "blob".into()));
                         form.part(part.name.clone(), blob)
                     }
                 };
@@ -367,7 +367,7 @@ fn request_builder(url: &str, request: &Request) -> reqwest::RequestBuilder {
 }
 
 /// Node's `code` and message of a transport failure, from reqwest's error chain
-fn node_cause(error: &reqwest::Error) -> (Option<&'static str>, String) {
+pub(in crate::host::net) fn node_cause(error: &reqwest::Error) -> (Option<&'static str>, String) {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     let mut text = error.to_string();
     while let Some(current) = source {
@@ -419,15 +419,14 @@ fn fetch_failure(via: Fetcher, error: &reqwest::Error) -> JsError {
     let (code, message) = node_cause(error);
     match via {
         Fetcher::Net => JsError::error(chromium_name(code, error)),
-        Fetcher::Node | Fetcher::Embed => {
-            let mut cause = JsObject::new();
-            cause.set("$class", JsonValue::String("Error".into()));
-            cause.set("message", JsonValue::String(message));
-            if let Some(code) = code {
-                cause.set("code", JsonValue::String(code.into()));
-            }
-            JsError::type_error("fetch failed").with("cause", JsonValue::Object(cause))
-        }
+        Fetcher::Node | Fetcher::Embed => JsError::type_error("fetch failed").with(
+            "cause",
+            json_obj!(
+                "$class" => JsonValue::String("Error".into()),
+                "message" => JsonValue::String(message)
+                ; ? "code" => code.map(|c| JsonValue::String(c.into()))
+            ),
+        ),
     }
 }
 
@@ -455,7 +454,7 @@ fn refused_redirect(via: Fetcher, redirect: Option<&str>) -> Option<JsError> {
 }
 
 /// Fetch: a null body for HEAD and the null-body statuses
-fn has_body(method: &str, status: u16) -> bool {
+pub(in crate::host::net) fn has_body(method: &str, status: u16) -> bool {
     !(method.eq_ignore_ascii_case("HEAD")
         || method.eq_ignore_ascii_case("CONNECT")
         || matches!(status, 101 | 103 | 204 | 205 | 304))
@@ -728,13 +727,16 @@ mod tests {
         fn emit(&self, _: Target, _: &'static str, _: Vec<IpcValue>) {}
     }
 
-    /// A raw HTTP/1.1 server answering every request with a chunked body
+    const CHUNKED_HELLO: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
+        connection: close\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
+
     /// A raw HTTP/1.1 server answering every request with a chunked body
     fn server() -> String {
-        serve(
+        serve_parts(
             b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\
               transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
             Duration::ZERO,
+            b"",
         )
     }
 
@@ -746,19 +748,22 @@ mod tests {
         }
     }
 
-    /// A raw HTTP/1.1 server writing `answer` to every request, then closing
-    /// the connection after `linger` (or when the client goes)
-    fn serve(answer: &'static [u8], linger: Duration) -> String {
+    /// A raw HTTP/1.1 server writing `first`, sleeping `pause`, then writing `tail`
+    fn serve_parts(first: &'static [u8], pause: Duration, tail: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            // each connection on its own thread: one that lingers holds up no other
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
+            for stream in listener.incoming().flatten() {
                 std::thread::spawn(move || {
+                    let mut stream = stream;
                     read_http_head(&mut stream);
-                    let _ = stream.write_all(answer);
-                    std::thread::sleep(linger);
+                    let _ = stream.write_all(first);
+                    if !pause.is_zero() {
+                        std::thread::sleep(pause);
+                    }
+                    if !tail.is_empty() {
+                        let _ = stream.write_all(tail);
+                    }
                 });
             }
         });
@@ -792,18 +797,16 @@ mod tests {
         }
 
         fn build(gate: Option<Arc<Gate>>) -> World {
-            let tokio_rt = if gate.is_some() {
-                tokio::runtime::Builder::new_multi_thread()
+            let tokio_rt = match gate {
+                Some(_) => tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
-                    .build()
-                    .unwrap()
-            } else {
-                tokio::runtime::Builder::new_current_thread()
+                    .build(),
+                None => tokio::runtime::Builder::new_current_thread()
                     .enable_all()
-                    .build()
-                    .unwrap()
-            };
+                    .build(),
+            }
+            .unwrap();
             let handle = tokio_rt.handle().clone();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let runner = std::thread::spawn(move || {
@@ -814,12 +817,13 @@ mod tests {
             let spawn: Spawn = Arc::new(move |future| {
                 handle.spawn(future);
             });
+            let core_raw = CoreThread::spawn("http-test-core");
             let core_thread: Arc<dyn Thread> = match gate {
                 Some(gate) => Arc::new(Gated {
-                    core: CoreThread::spawn("http-test-core"),
+                    core: core_raw,
                     gate,
                 }),
-                None => CoreThread::spawn("http-test-core") as Arc<dyn Thread>,
+                None => core_raw as Arc<dyn Thread>,
             };
             let views = Arc::new(ViewTable::new(
                 Arc::new(TauriOutlet::default()),
@@ -949,31 +953,21 @@ mod tests {
     #[test]
     fn every_read_waiting_on_a_failed_stream_rejects() {
         let w = World::new();
-        let url = serve(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\
-              transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
-            Duration::from_millis(300),
-        );
+        let url = serve_parts(CHUNKED_HELLO, Duration::from_millis(300), b"");
         let (first, waits) = w.run(move |rt| async move {
-            let response = std::rc::Rc::new(
-                rt.fetch(Fetcher::Node, &url, Request::default(), None)
-                    .await
-                    .unwrap(),
-            );
+            let response = std::rc::Rc::new(fetch_node(&rt, &url).await);
             let first = response.read().await.map_err(|e| e.message);
             let other: std::rc::Rc<std::cell::RefCell<Option<ReadOutcome>>> =
                 std::rc::Rc::default();
             let (reader, slot) = (response.clone(), other.clone());
             rt.spawn_local(async move {
-                let read = reader.read().await.map_err(|e| e.message);
-                *slot.borrow_mut() = Some(read);
+                *slot.borrow_mut() = Some(reader.read().await.map_err(|e| e.message));
             });
             let mine = response.read().await.map_err(|e| e.message);
             while other.borrow().is_none() {
                 rt.sleep(5.0).await;
             }
-            let theirs = other.take().unwrap();
-            (first, vec![mine, theirs])
+            (first, vec![mine, other.take().unwrap()])
         });
         assert_eq!(first, Ok(Some(b"hello".to_vec())));
         for read in waits {
@@ -982,7 +976,7 @@ mod tests {
                 "a read waiting on the failed stream ended: {read:?}"
             );
         }
-        assert_eq!(w.held_after_settling((0, 0, 0)), (0, 0, 0));
+        w.assert_drained();
     }
 
     /// Holds the first post the host makes once armed (from a thread of its
@@ -1053,7 +1047,7 @@ mod tests {
     fn a_later_read_is_not_answered_before_an_earlier_one() {
         let gate = Arc::new(Gate::default());
         let w = World::gated(gate.clone());
-        let url = serve_slowly();
+        let url = serve_parts(CHUNKED_HELLO, Duration::from_millis(300), b"0\r\n\r\n");
         let armed = gate.clone();
         let opener = gate.clone();
         std::thread::spawn(move || {
@@ -1061,11 +1055,7 @@ mod tests {
             opener.open();
         });
         let order = w.run(move |rt| async move {
-            let response = std::rc::Rc::new(
-                rt.fetch(Fetcher::Node, &url, Request::default(), None)
-                    .await
-                    .unwrap(),
-            );
+            let response = std::rc::Rc::new(fetch_node(&rt, &url).await);
             armed.armed.store(true, Ordering::SeqCst);
             let order: std::rc::Rc<std::cell::RefCell<Vec<(u8, ReadOutcome)>>> =
                 std::rc::Rc::default();
@@ -1099,25 +1089,6 @@ mod tests {
         );
     }
 
-    /// A chunked body: one chunk at once, its end 300 ms later
-    fn serve_slowly() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                read_http_head(&mut stream);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\
-                      transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
-                );
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = stream.write_all(b"0\r\n\r\n");
-            }
-        });
-        address
-    }
-
     /// Responses the program lets go of unread: the fetch's alone, and a
     /// clone dropped before its original; the host stops each stream (no
     /// cancel: in JavaScript a dropped body is only garbage) and keeps nothing
@@ -1125,11 +1096,7 @@ mod tests {
     fn a_response_dropped_unread_is_stopped_and_freed() {
         let w = World::new();
         // a body that never ends: only a stop frees it
-        let url = serve(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\
-              transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
-            Duration::from_secs(30),
-        );
+        let url = serve_parts(CHUNKED_HELLO, Duration::from_secs(30), b"");
         let statuses = w.run(move |rt| async move {
             let mut statuses = Vec::new();
             let response = fetch_node(&rt, &url).await;

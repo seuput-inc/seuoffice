@@ -5,7 +5,7 @@ use pptx_engine::types::{PPrExplicit, Paragraph, TextRun};
 use shell_contract::IpcValue;
 
 use super::registry::{
-    array_field, bool_field, field, nonempty_str, nonneg_int, nonnull, num, num_field,
+    array_field, bool_field, field, map_str, nonempty_str, nonneg_int, nonnull, num, num_field,
     parse_text_align, present, str_field, string,
 };
 
@@ -32,16 +32,15 @@ fn hex6(s: Option<&str>) -> Option<String> {
 }
 
 fn font_key(s: Option<&str>) -> Option<String> {
-    s.filter(|s| !s.is_empty()).map(|s| match s {
-        "微软雅黑" => "microsoft yahei".into(),
-        "苹方" => "pingfang sc".into(),
-        "宋体" => "simsun".into(),
-        "黑体" => "simhei".into(),
-        "楷体" => "kaiti".into(),
-        "仿宋" => "fangsong".into(),
-        "等线" => "dengxian".into(),
-        _ => s.to_lowercase(),
-    })
+    let s = s.filter(|s| !s.is_empty())?;
+    Some(
+        map_str!(s,
+            "微软雅黑" => "microsoft yahei", "苹方" => "pingfang sc",
+            "宋体" => "simsun", "黑体" => "simhei", "楷体" => "kaiti",
+            "仿宋" => "fangsong", "等线" => "dengxian",
+        )
+        .map_or_else(|| s.to_lowercase(), str::to_owned),
+    )
 }
 
 fn source_run<'a>(
@@ -89,6 +88,15 @@ fn link_value(link: &IpcValue) -> Option<String> {
     }
 }
 
+macro_rules! set_or_del {
+    ($dst:expr, $val:expr) => {
+        match $val {
+            Some(v) => $dst.set(v),
+            None => $dst.delete(),
+        }
+    };
+}
+
 fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
     let mut out = old.cloned().unwrap_or_default();
     let text = str_field(edit, "text").unwrap_or("");
@@ -114,20 +122,13 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
         out.color.set(v.to_owned());
     }
     if present(field(edit, "redact")) {
-        match nonempty_str(edit, "redact") {
-            Some(v) => out.redact.set(v.to_owned()),
-            None => out.redact.delete(),
-        }
+        set_or_del!(out.redact, nonempty_str(edit, "redact").map(str::to_owned));
     }
     if let Some(v) = num_field(edit, "baseline") {
         let previous = old.and_then(|r| r.baseline.as_ref()).map_or(0.0, |n| n.0);
         let sign = |x: f64| if x == 0.0 { 0.0 } else { x.signum() };
         if sign(v) != sign(previous) {
-            if v == 0.0 {
-                out.baseline.delete();
-            } else {
-                out.baseline.set(JsNum(v));
-            }
+            set_or_del!(out.baseline, (v != 0.0).then_some(JsNum(v)));
         }
     }
     if out.strike.as_ref() == Some(&false) {
@@ -167,20 +168,12 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
         && (old.is_none_or(|r| r.underline_implicit.as_ref() != Some(&true)) || keeps_link)
         && v != old.and_then(|r| *r.underline).unwrap_or(false)
     {
-        if v {
-            out.underline_explicit_none.delete();
-        } else {
-            out.underline_explicit_none.set(true);
-        }
+        set_or_del!(out.underline_explicit_none, (!v).then_some(true));
     }
     if let Some(v) = bool_field(edit, "strike")
         && v != old.and_then(|r| *r.strike).unwrap_or(false)
     {
-        if v {
-            out.strike_explicit_none.delete();
-        } else {
-            out.strike_explicit_none.set(true);
-        }
+        set_or_del!(out.strike_explicit_none, (!v).then_some(true));
     }
     if present(link) {
         let new_link = link.and_then(link_value);
@@ -206,24 +199,31 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
     {
         out.font_size_implicit.delete();
     }
-    if let Some(v) = bool_field(edit, "bold")
-        && v != old.and_then(|r| *r.bold).unwrap_or(false)
-    {
-        out.bold_implicit.delete();
-    }
-    if let Some(v) = bool_field(edit, "italic")
-        && v != old.and_then(|r| *r.italic).unwrap_or(false)
-    {
-        out.italic_implicit.delete();
+    for (key, old_val, implicit) in [
+        ("bold", old.and_then(|r| *r.bold), &mut out.bold_implicit),
+        (
+            "italic",
+            old.and_then(|r| *r.italic),
+            &mut out.italic_implicit,
+        ),
+    ] {
+        if let Some(v) = bool_field(edit, key)
+            && v != old_val.unwrap_or(false)
+        {
+            implicit.delete();
+        }
     }
     let highlight = field(edit, "highlight");
     if present(highlight)
         && hex6(highlight.and_then(string)) != hex6(old.and_then(|r| r.highlight.as_deref()))
     {
-        match highlight.and_then(string).filter(|s| !s.is_empty()) {
-            Some(v) => out.highlight.set(v.to_owned()),
-            None => out.highlight.delete(),
-        }
+        set_or_del!(
+            out.highlight,
+            highlight
+                .and_then(string)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        );
         out.highlight_edited.set(true);
     }
     let spacing = field(edit, "letterSpacing");
@@ -233,12 +233,10 @@ fn edit_run(old: Option<&TextRun>, edit: &IpcValue) -> TextRun {
             .and_then(|r| r.letter_spacing.as_ref())
             .map_or(0.0, |n| n.0);
         if (n - previous).abs() >= 0.05 {
-            if n != 0.0 {
-                out.letter_spacing
-                    .set(JsNum(jscompat::math_round(n * 100.0) / 100.0));
-            } else {
-                out.letter_spacing.delete();
-            }
+            set_or_del!(
+                out.letter_spacing,
+                (n != 0.0).then(|| JsNum(jscompat::math_round(n * 100.0) / 100.0))
+            );
             out.letter_spacing_edited.set(true);
         }
     }
@@ -277,11 +275,7 @@ pub(super) fn apply_edit_paragraphs(old: &[Paragraph], edited: &[IpcValue]) -> V
             if let Some(level) = num_field(p, "level") {
                 let old_level = source.and_then(|p| p.level.as_ref()).map_or(0.0, |n| n.0);
                 if level != old_level {
-                    if level == 0.0 {
-                        out.level.delete();
-                    } else {
-                        out.level.set(JsNum(level));
-                    }
+                    set_or_del!(out.level, (level != 0.0).then_some(JsNum(level)));
                     if source
                         .and_then(|p| p.p_pr_explicit.as_ref())
                         .is_some_and(|e| e.mar_l.as_ref() == Some(&true))
@@ -418,7 +412,7 @@ pub(super) fn collect_paragraph_format_patches(
 
 #[cfg(test)]
 mod tests {
-    use super::super::registry::{ipc_obj, text};
+    use super::super::registry::{ipc_obj, num_v, text};
     use super::*;
 
     fn run(label: &str, size: f64, bold: bool) -> TextRun {
@@ -459,10 +453,8 @@ mod tests {
             run("second", 14.0, false),
         ])];
         let edited = vec![ipc_obj! {
-            "srcPara" => IpcValue::Number(0.0),
-            "runs" => IpcValue::Array(vec![ipc_obj! {
-                "text" => text("새"), "srcRun" => IpcValue::Number(1.0), "fontSize" => IpcValue::Number(16.0),
-            }]),
+            "srcPara" => num_v(0.0),
+            "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text("새"), "srcRun" => num_v(1.0), "fontSize" => num_v(16.0) }]),
         }];
         let result = apply_edit_paragraphs(&old, &edited);
         let r = &result[0].runs.as_ref().unwrap()[0];
@@ -480,12 +472,7 @@ mod tests {
     fn format_patches_keep_selection_indices_and_clear_states() {
         let edits = vec![
             edit("a"),
-            ipc_obj! {
-                "runs" => IpcValue::Array(vec![]),
-                "bullet" => text("char"),
-                "bulletChar" => text("•"),
-                "rtl" => IpcValue::Bool(false),
-            },
+            ipc_obj! { "runs" => IpcValue::Array(vec![]), "bullet" => text("char"), "bulletChar" => text("•"), "rtl" => IpcValue::Bool(false) },
         ];
         let patches = collect_paragraph_format_patches(&edits);
         assert_eq!(patches.len(), 1);
@@ -504,10 +491,7 @@ mod tests {
         original.redact.set("secret".into());
         original.underline.set(true);
         original.underline_implicit.set(true);
-        let r = ipc_obj! {
-            "text" => text("linked"), "color" => text("#aabbcc"),
-            "link" => IpcValue::Null, "redact" => IpcValue::Null,
-        };
+        let r = ipc_obj! { "text" => text("linked"), "color" => text("#aabbcc"), "link" => IpcValue::Null, "redact" => IpcValue::Null };
         let result = apply_edit_paragraphs(
             &[paragraph(vec![original])],
             &[ipc_obj! { "runs" => IpcValue::Array(vec![r]) }],
@@ -528,10 +512,7 @@ mod tests {
         let mut explicit = PPrExplicit::default();
         explicit.mar_l.set(true);
         old.p_pr_explicit.set(explicit);
-        let input = ipc_obj! {
-            "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text("item") }]),
-            "level" => IpcValue::Number(2.0),
-        };
+        let input = ipc_obj! { "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text("item") }]), "level" => num_v(2.0) };
         assert!(levels_changed(&[old.clone()], std::slice::from_ref(&input)));
         let result = apply_edit_paragraphs(&[old], &[input]);
         assert_eq!(result[0].level.as_ref().unwrap().0, 2.0);

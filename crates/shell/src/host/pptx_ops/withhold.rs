@@ -5,7 +5,7 @@ use pptx_engine::types::{SlideElement, TextBody};
 use shell_contract::IpcValue;
 
 use super::registry::{
-    OpContext, field, nonempty_str, op_name, resolve_slide, slide_elements, str_field,
+    OpContext, field, nonempty_str, op_in, op_name, resolve_slide, slide_elements, str_field,
 };
 
 fn text_label(body: &TextBody) -> Option<&str> {
@@ -48,20 +48,10 @@ pub(super) fn guard(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String
     };
     let slide = ctx.slide(&target);
     let name = op_name(op);
-    let content = matches!(
+    let content = op_in(
         name,
-        "setText"
-            | "deleteElement"
-            | "setTableCell"
-            | "tableMerge"
-            | "tableStructure"
-            | "ungroupElement"
-            | "replacePicture"
-            | "addMedia"
-            | "insertEquation"
-            | "pasteElements"
-            | "setShapeCustomGeometry"
-            | "setChart"
+        "setText deleteElement setTableCell tableMerge tableStructure ungroupElement \
+         replacePicture addMedia insertEquation pasteElements setShapeCustomGeometry setChart",
     );
     let mut label = None;
     let mut what = String::new();
@@ -97,10 +87,13 @@ pub(super) fn guard(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String
         label = slide_elements(slide).iter().find_map(element_label);
         what = "page delete".to_owned();
     }
-    if let Some(label) = label {
-        return Err(format!(
+    let err = |what: &str, label: &str| {
+        format!(
             "this {what} would overwrite text withheld from AI ({{{{{label}}}}}). Its words stay in the deck; work around the placeholder instead of replacing it."
-        ));
+        )
+    };
+    if let Some(label) = label {
+        return Err(err(&what, label));
     }
     if matches!(name, "deleteSlide" | "setNotes")
         && let Some(path) = notes_path_for_slide(
@@ -110,13 +103,13 @@ pub(super) fn guard(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String
         && let Some(xml) = ctx.opened.archive.read_text(&path)
         && has_redact_ext_in(&xml)?
     {
-        let what = if name == "setNotes" {
-            "notes edit"
-        } else {
-            "page delete"
-        };
-        return Err(format!(
-            "this {what} would overwrite text withheld from AI ({{{{private}}}}). Its words stay in the deck; work around the placeholder instead of replacing it."
+        return Err(err(
+            if name == "setNotes" {
+                "notes edit"
+            } else {
+                "page delete"
+            },
+            "private",
         ));
     }
     Ok(())

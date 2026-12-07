@@ -461,18 +461,18 @@ type MediaDownload = Result<(Vec<u8>, Option<String>, Option<String>), String>;
 /// A bounded download, with SSRF validation and address pinning at every hop.
 pub(super) fn media_download(url: &str, cancel: &CancelToken) -> MediaDownload {
     const LIMIT: usize = 200 * 1024 * 1024;
-    let image = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|mut s| s.next_back())
-                .map(str::to_owned)
-        })
-        .is_some_and(|name| {
-            ["png", "jpg", "jpeg", "gif", "webp"]
-                .iter()
-                .any(|ext| name.to_ascii_lowercase().ends_with(&format!(".{ext}")))
-        });
+    let name = reqwest::Url::parse(url).ok().and_then(|u| {
+        u.path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let image = name.as_deref().is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    });
     let mut hops = Hops(Some(cancel.clone()));
     let signal = GuardCancel(cancel);
     let mut response = if image {
@@ -505,12 +505,6 @@ pub(super) fn media_download(url: &str, cancel: &CancelToken) -> MediaDownload {
         return Err(format!("{url} is too large to analyze"));
     }
     let content_type = response.header("content-type");
-    let name = reqwest::Url::parse(url).ok().and_then(|u| {
-        u.path_segments()
-            .and_then(|mut s| s.next_back())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
     let mut bytes = Vec::new();
     loop {
         if cancel.is_cancelled() {
@@ -537,6 +531,25 @@ pub(crate) fn net_fetch_cancellable(
     net_fetch_inner(url, resources, Some(cancel), None)
 }
 
+fn check_permit(permit: &main_core::docs::byte_handoff::MediaPermit) -> Result<(), String> {
+    if permit.is_active() {
+        Ok(())
+    } else {
+        Err("The document media session is closed.".into())
+    }
+}
+
+fn capped_memory_response(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> Result<Box<dyn Response + Send>, String> {
+    if body.len() > MAX_REMOTE_IMAGE_BYTES as usize {
+        return Err("response body too large".into());
+    }
+    Ok(Box::new(MemoryResponse::new(status, headers, body)))
+}
+
 /// Docs media requests carry the document lease captured by the core handler.
 pub(crate) fn net_fetch_for_docs(
     url: &str,
@@ -544,13 +557,9 @@ pub(crate) fn net_fetch_for_docs(
     permit: &main_core::docs::byte_handoff::MediaPermit,
     cancel: &CancelToken,
 ) -> Result<Box<dyn Response + Send>, String> {
-    if !permit.is_active() {
-        return Err("The document media session is closed.".into());
-    }
+    check_permit(permit)?;
     let result = net_fetch_inner(url, resources, Some(cancel), Some(permit))?;
-    if !permit.is_active() {
-        return Err("The document media session is closed.".into());
-    }
+    check_permit(permit)?;
     Ok(result)
 }
 
@@ -571,9 +580,7 @@ fn net_fetch_inner(
     let parsed = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
     if let Some(original) = crate::host::document_assets::docx_original_uri(url) {
         let permit = permit.ok_or("Document media requires an authenticated document session.")?;
-        if !permit.is_active() {
-            return Err("The document media session is closed.".into());
-        }
+        check_permit(permit)?;
         let cancel = cancel.ok_or("Document media requires request cancellation authority.")?;
         let answer = crate::host::d2::docx_media_response_for_permit(
             permit.clone(),
@@ -581,17 +588,8 @@ fn net_fetch_inner(
             cancel.clone(),
         )?;
         check()?;
-        if !permit.is_active() {
-            return Err("The document media session is closed.".into());
-        }
-        if answer.body.len() > MAX_REMOTE_IMAGE_BYTES as usize {
-            return Err("response body too large".into());
-        }
-        return Ok(Box::new(MemoryResponse::new(
-            answer.status,
-            answer.headers,
-            answer.body,
-        )));
+        check_permit(permit)?;
+        return capped_memory_response(answer.status, answer.headers, answer.body);
     }
     let renderer_url = if parsed.scheme() == "genoffice-app" {
         Some(parsed.clone())
@@ -615,19 +613,11 @@ fn net_fetch_inner(
         let headers = response
             .headers()
             .iter()
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.to_string(), value.to_owned()))
-            })
+            .filter_map(|(n, v)| v.to_str().ok().map(|v| (n.to_string(), v.to_owned())))
             .collect();
         let bytes = response.into_body();
         check()?;
-        if bytes.len() > MAX_REMOTE_IMAGE_BYTES as usize {
-            return Err("response body too large".into());
-        }
-        return Ok(Box::new(MemoryResponse::new(status, headers, bytes)));
+        return capped_memory_response(status, headers, bytes);
     }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("unsupported URL scheme".into());
@@ -660,15 +650,40 @@ fn net_fetch_inner(
 mod editor_tests {
     use super::*;
     use main_core::markdown::image_host::{FetchBody, FetchInit as UploadInit};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn expect_err<T>(result: Result<T, String>, msg: &str) -> String {
+        match result {
+            Err(error) => error,
+            Ok(_) => panic!("{msg}"),
+        }
+    }
+
+    fn capped(body: Vec<u8>, remaining: usize) -> CappedEditorResponse<'static> {
+        CappedEditorResponse {
+            inner: Box::new(MemoryResponse::new(200, Vec::new(), body)),
+            remaining,
+        }
+    }
+
+    fn plain_init<'s>(signal: Option<&'s dyn AbortSignal>) -> FetchInit<'static, 's> {
+        FetchInit {
+            headers: None,
+            signal,
+            pinned: None,
+        }
+    }
 
     #[test]
     fn cancelled_net_fetch_does_not_start_url_or_network_work() {
         let cancel = CancelToken::default();
         cancel.cancel();
-        let error = match net_fetch_cancellable("not a url", None, &cancel) {
-            Ok(_) => panic!("cancelled fetch unexpectedly succeeded"),
-            Err(error) => error,
-        };
+        let error = expect_err(
+            net_fetch_cancellable("not a url", None, &cancel),
+            "cancelled fetch unexpectedly succeeded",
+        );
         assert_eq!(error, "This operation was aborted");
         assert!(
             net_fetch_cancellable("http://127.0.0.1/private", None, &CancelToken::default())
@@ -680,41 +695,33 @@ mod editor_tests {
     fn document_media_fetch_requires_a_live_document_permit() {
         let uri = "seuoffice-docx-media://handoff/forged";
         let cancel = CancelToken::default();
-        let error = match net_fetch_cancellable(uri, None, &cancel) {
-            Err(error) => error,
-            Ok(_) => panic!("unscoped document media was accepted"),
-        };
-        assert_eq!(
-            error,
-            "Document media requires an authenticated document session."
-        );
-        let wire = "http://seuoffice-docx-media.localhost/handoff/forged";
-        let error = match net_fetch_cancellable(wire, None, &cancel) {
-            Err(error) => error,
-            Ok(_) => panic!("unscoped wire media was accepted"),
-        };
-        assert_eq!(
-            error,
-            "Document media requires an authenticated document session."
-        );
+        for addr in [uri, "http://seuoffice-docx-media.localhost/handoff/forged"] {
+            assert_eq!(
+                expect_err(
+                    net_fetch_cancellable(addr, None, &cancel),
+                    "unscoped document media was accepted",
+                ),
+                "Document media requires an authenticated document session."
+            );
+        }
         let permit = main_core::docs::byte_handoff::MediaPermit::mint(9).unwrap();
         permit.revoke();
-        let error = match net_fetch_for_docs(uri, None, &permit, &cancel) {
-            Err(error) => error,
-            Ok(_) => panic!("revoked document media was accepted"),
-        };
-        assert_eq!(error, "The document media session is closed.");
+        assert_eq!(
+            expect_err(
+                net_fetch_for_docs(uri, None, &permit, &cancel),
+                "revoked document media was accepted",
+            ),
+            "The document media session is closed."
+        );
     }
 
     #[test]
     fn editor_fetcher_rejects_private_ip_without_trusting_the_caller() {
-        let mut fetcher = guarded_fetcher();
-        let init = FetchInit {
-            headers: None,
-            signal: None,
-            pinned: None,
-        };
-        assert!(fetcher.fetch("http://127.0.0.1/private", &init).is_err());
+        assert!(
+            guarded_fetcher()
+                .fetch("http://127.0.0.1/private", &plain_init(None))
+                .is_err()
+        );
     }
 
     #[test]
@@ -731,122 +738,95 @@ mod editor_tests {
 
     #[test]
     fn capped_editor_response_fails_instead_of_truncating() {
-        let inner = MemoryResponse::new(200, Vec::new(), b"abc".to_vec());
-        let mut response = CappedEditorResponse {
-            inner: Box::new(inner),
-            remaining: 2,
-        };
-        assert!(response.array_buffer().is_err());
+        assert!(capped(b"abc".to_vec(), 2).array_buffer().is_err());
     }
 
     #[test]
     fn editor_response_obeys_the_selected_ceiling() {
         let image_limit = MAX_REMOTE_IMAGE_BYTES as usize;
         let table_limit = 16 * 1024 * 1024;
-        let mut image = CappedEditorResponse {
-            inner: Box::new(MemoryResponse::new(
-                200,
-                Vec::new(),
-                vec![0; image_limit + 1],
-            )),
-            remaining: image_limit,
-        };
-        assert!(image.array_buffer().is_err());
-        let mut image_above_table = CappedEditorResponse {
-            inner: Box::new(MemoryResponse::new(
-                200,
-                Vec::new(),
-                vec![0; table_limit + 1],
-            )),
-            remaining: image_limit,
-        };
+        assert!(
+            capped(vec![0; image_limit + 1], image_limit)
+                .array_buffer()
+                .is_err()
+        );
         assert_eq!(
-            image_above_table.array_buffer().unwrap().len(),
+            capped(vec![0; table_limit + 1], image_limit)
+                .array_buffer()
+                .unwrap()
+                .len(),
             table_limit + 1
         );
-        let mut table = CappedEditorResponse {
-            inner: Box::new(MemoryResponse::new(200, Vec::new(), vec![0; table_limit])),
-            remaining: table_limit,
-        };
-        assert_eq!(table.array_buffer().unwrap().len(), table_limit);
-        let mut oversized = CappedEditorResponse {
-            inner: Box::new(MemoryResponse::new(
-                200,
-                Vec::new(),
-                vec![0; table_limit + 1],
-            )),
-            remaining: table_limit,
-        };
-        assert!(oversized.array_buffer().is_err());
+        assert_eq!(
+            capped(vec![0; table_limit], table_limit)
+                .array_buffer()
+                .unwrap()
+                .len(),
+            table_limit
+        );
+        assert!(
+            capped(vec![0; table_limit + 1], table_limit)
+                .array_buffer()
+                .is_err()
+        );
     }
 
-    struct TestSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct TestSignal(Arc<AtomicBool>);
     impl AbortSignal for TestSignal {
         fn aborted(&self) -> bool {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
+            self.0.load(Ordering::SeqCst)
         }
     }
 
-    #[test]
-    fn abort_interrupts_a_request_waiting_for_headers() {
-        use std::io::Read;
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn spawn_stalling_server(
+        on_request: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let (ready, started) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut request = [0; 4096];
             assert!(socket.read(&mut request).unwrap() > 0);
-            ready.send(()).unwrap();
+            on_request(&mut socket);
             assert_eq!(socket.read(&mut request).unwrap(), 0);
         });
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        (addr, handle)
+    }
+
+    #[test]
+    fn abort_interrupts_a_request_waiting_for_headers() {
+        let (ready, started) = std::sync::mpsc::channel();
+        let (addr, server) = spawn_stalling_server(move |_| ready.send(()).unwrap());
+        let flag = Arc::new(AtomicBool::new(false));
         let signal = TestSignal(flag.clone());
         let abort = std::thread::spawn(move || {
             started.recv().unwrap();
             flag.store(true, Ordering::SeqCst);
         });
-        let init = FetchInit {
-            headers: None,
-            signal: Some(&signal),
-            pinned: None,
-        };
-        let result = Hops(None).fetch(&format!("http://{addr}/"), &init);
-        assert!(result.is_err());
+        assert!(
+            Hops(None)
+                .fetch(&format!("http://{addr}/"), &plain_init(Some(&signal)))
+                .is_err()
+        );
         abort.join().unwrap();
         server.join().unwrap();
     }
 
     #[test]
     fn abort_interrupts_body_read_and_closes_connection() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut request = [0; 4096];
-            assert!(socket.read(&mut request).unwrap() > 0);
+        let (addr, server) = spawn_stalling_server(|socket| {
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
                 .unwrap();
-            assert_eq!(socket.read(&mut request).unwrap(), 0);
         });
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(AtomicBool::new(false));
         let signal = TestSignal(flag.clone());
-        let init = FetchInit {
-            headers: None,
-            signal: Some(&signal),
-            pinned: None,
-        };
-        let mut response = Hops(None).fetch(&format!("http://{addr}/"), &init).unwrap();
+        let mut response = Hops(None)
+            .fetch(&format!("http://{addr}/"), &plain_init(Some(&signal)))
+            .unwrap();
         let abort = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             flag.store(true, Ordering::SeqCst);

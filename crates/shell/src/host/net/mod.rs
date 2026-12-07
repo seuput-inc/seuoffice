@@ -27,8 +27,36 @@ macro_rules! json_obj {
         $(o.set($k, $v);)*
         jscompat::JsonValue::Object(o)
     }};
+    ($($k:expr => $v:expr),* ; $(? $ok:expr => $ov:expr),* $(,)?) => {{
+        let mut o = jscompat::JsObject::new();
+        $(o.set($k, $v);)*
+        $(if let Some(v) = $ov { o.set($ok, v); })*
+        jscompat::JsonValue::Object(o)
+    }};
 }
 pub(in crate::host::net) use json_obj;
+
+pub(in crate::host::net) fn empty_obj() -> JsonValue {
+    JsonValue::Object(jscompat::JsObject::new())
+}
+
+pub(in crate::host::net) fn obj_prop<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Object(o) => o.get(key),
+        _ => None,
+    }
+}
+
+pub(in crate::host::net) fn str_prop<'a>(value: &'a JsonValue, key: &str) -> Option<&'a str> {
+    match obj_prop(value, key) {
+        Some(JsonValue::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+pub(in crate::host::net) fn bool_prop(value: &JsonValue, key: &str) -> bool {
+    matches!(obj_prop(value, key), Some(JsonValue::Bool(true)))
+}
 
 pub(in crate::host::net) fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())

@@ -5,8 +5,8 @@ use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::super::registry::{
-    OpContext, ensure_op, field, ipc_obj, is_hex_digits, is_true, nonnull, num_field, obj, op_name,
-    record, str_field, string, text, truthy,
+    OpContext, ensure_op, field, ipc_obj, is_hex_digits, is_obj_or_arr, is_true, nonnull,
+    nonnull_field, num_field, num_v, obj, op_name, record, str_field, string, text, truthy,
 };
 use super::resolve;
 
@@ -41,7 +41,7 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
             after.extend([
                 ("borderPreset", text("all")),
                 ("borderColor", text(border.color)),
-                ("borderWidthEmu", IpcValue::Number(border.width_emu.0)),
+                ("borderWidthEmu", num_v(border.width_emu.0)),
             ]);
         }
         if let (Some(id), Some(xml)) = (preset.style_id, preset.style_def_xml.as_ref()) {
@@ -68,10 +68,10 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
         FIELDS.iter().any(|k| nonnull(field(op, k))),
         "op \"setTableStyle\" needs \"styleName\", \"styleId\" (a built-in style name or GUID) or at least one of firstRow, lastRow, firstCol, lastCol, bandRow, bandCol, shadingColor, borderColor, borderWidthPt, borderPreset."
     );
-    if let Some(v) = field(op, "styleId").filter(|v| nonnull(Some(v))) {
-        let s = string(v).filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-            "op \"setTableStyle\": \"styleId\" must be a built-in style name or GUID.".to_owned()
-        })?;
+    if let Some(v) = nonnull_field(op, "styleId") {
+        let s = string(v)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("op \"setTableStyle\": \"styleId\" must be a built-in style name or GUID.")?;
         let id = resolve_builtin_table_style_id(s).ok_or_else(|| {
             format!(
                 "op \"setTableStyle\": unknown styleId \"{s}\". Built-in styles: {}.",
@@ -98,14 +98,14 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
         ("bandRow", &mut edit.band_row),
         ("rtl", &mut edit.rtl),
     ] {
-        if let Some(value) = field(op, key).filter(|v| nonnull(Some(v))) {
+        if let Some(value) = nonnull_field(op, key) {
             let b = truthy(value);
             *slot = Some(b);
             after.push((key, IpcValue::Bool(b)));
         }
     }
     for key in ["shadingColor", "borderColor"] {
-        if let Some(value) = field(op, key).filter(|v| nonnull(Some(v))) {
+        if let Some(value) = nonnull_field(op, key) {
             let s = string(value).unwrap_or("").trim();
             ensure_op!(
                 (s.starts_with('#') && is_hex_digits(s, false))
@@ -125,17 +125,11 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
             after.push((key, text(s)));
         }
     }
-    if let Some(v) = field(op, "borderWidthPt").filter(|v| nonnull(Some(v))) {
+    if let Some(v) = nonnull_field(op, "borderWidthPt") {
         let n = match v {
             IpcValue::Number(n) => *n,
             IpcValue::String(s) => s.trim().parse().unwrap_or(f64::NAN),
-            IpcValue::Bool(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            IpcValue::Bool(b) => f64::from(u8::from(*b)),
             _ => f64::NAN,
         };
         ensure_op!(
@@ -144,18 +138,16 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
         );
         let n = jscompat::math_round(n * 12700.0);
         edit.border_width_emu = Some(JsNum(n));
-        after.push(("borderWidthEmu", IpcValue::Number(n)));
+        after.push(("borderWidthEmu", num_v(n)));
     }
-    if let Some(v) = field(op, "borderPreset").filter(|v| nonnull(Some(v))) {
+    if let Some(v) = nonnull_field(op, "borderPreset") {
         let s = string(v)
             .filter(|s| *s == "all" || *s == "none")
-            .ok_or_else(|| {
-                "op \"setTableStyle\": borderPreset must be \"all\" or \"none\".".to_owned()
-            })?;
+            .ok_or("op \"setTableStyle\": borderPreset must be \"all\" or \"none\".")?;
         edit.border_preset = Some(Some(s.into()));
         after.push(("borderPreset", text(s)));
     }
-    if let Some(v) = field(op, "cells").filter(|v| nonnull(Some(v))) {
+    if let Some(v) = nonnull_field(op, "cells") {
         let IpcValue::Array(cells) = v else {
             return Err("op \"setTableStyle\": cells must be an array of { \"row\": number, \"col\": number } pairs.".into());
         };
@@ -164,17 +156,16 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
             "op \"setTableStyle\": cells takes at most 4096 entries, got {}.",
             cells.len()
         );
-        let mut refs = Vec::new();
-        let mut values = Vec::new();
+        let (mut refs, mut values) = (Vec::new(), Vec::new());
+        let is_int = |n: f64| n.is_finite() && n.fract() == 0.0;
         for (i, cell) in cells.iter().enumerate() {
             ensure_op!(
-                matches!(cell, IpcValue::Object(_) | IpcValue::Array(_)),
+                is_obj_or_arr(Some(cell)),
                 "op \"setTableStyle\": cells[{i}] must be a {{ row, col }} object."
             );
             let (row, col) = (num_field(cell, "row"), num_field(cell, "col"));
             ensure_op!(
-                row.is_some_and(|n| n.is_finite() && n.fract() == 0.0)
-                    && col.is_some_and(|n| n.is_finite() && n.fract() == 0.0),
+                row.is_some_and(is_int) && col.is_some_and(is_int),
                 "op \"setTableStyle\": cells[{i}] row and col must be integers."
             );
             let (row, col) = (row.unwrap_or_default(), col.unwrap_or_default());
@@ -183,8 +174,7 @@ fn style(op: &IpcValue) -> Result<StyleParts, String> {
                 "op \"setTableStyle\": cells[{i}] row and col must be >= 0."
             );
             refs.push(CellRef { row, col });
-            values
-                .push(ipc_obj! { "row" => IpcValue::Number(row), "col" => IpcValue::Number(col) });
+            values.push(ipc_obj! { "row" => num_v(row), "col" => num_v(col) });
         }
         edit.cells = Some(refs);
         after.push(("cells", IpcValue::Array(values)));
@@ -224,9 +214,7 @@ mod tests {
     #[test]
     fn style_cell_validation_reports_bad_coordinate() {
         let input = ipc_obj! {
-            "cells" => IpcValue::Array(vec![ipc_obj! {
-                "row" => IpcValue::Number(1.5), "col" => IpcValue::Number(0.0),
-            }]),
+            "cells" => IpcValue::Array(vec![ipc_obj! { "row" => num_v(1.5), "col" => num_v(0.0) }]),
         };
         assert!(
             style(&input)

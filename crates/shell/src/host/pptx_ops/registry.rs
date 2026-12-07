@@ -53,6 +53,27 @@ impl<'a> OpContext<'a> {
             }
         }
     }
+
+    pub fn element(&self, target: &SlideTarget, index: usize) -> &SlideElement {
+        &slide_elements(self.slide(target))[index]
+    }
+
+    pub fn element_mut(&mut self, target: &SlideTarget, index: usize) -> &mut SlideElement {
+        &mut self
+            .slide_mut(target)
+            .elements
+            .as_mut()
+            .expect("resolved element")[index]
+    }
+}
+
+impl SlideTarget {
+    pub fn index(&self) -> usize {
+        let SlideTarget::Slide(index) = self else {
+            unreachable!()
+        };
+        *index
+    }
 }
 
 macro_rules! ipc_obj {
@@ -61,6 +82,20 @@ macro_rules! ipc_obj {
     };
 }
 pub(in crate::host::pptx_ops) use ipc_obj;
+
+macro_rules! push_opt {
+    ($v:expr, $($k:expr => $opt:expr),* $(,)?) => {
+        $(if let Some(val) = $opt { $v.push(($k, val)); })*
+    };
+}
+pub(in crate::host::pptx_ops) use push_opt;
+
+macro_rules! map_str {
+    ($val:expr, $($k:pat $(if $guard:expr)? => $v:expr),* $(,)?) => {
+        match $val { $($k $(if $guard)? => Option::Some($v),)* _ => Option::None }
+    };
+}
+pub(in crate::host::pptx_ops) use map_str;
 
 macro_rules! ensure_op {
     ($cond:expr, $($arg:tt)*) => {{
@@ -98,6 +133,10 @@ pub(in crate::host::pptx_ops) fn str_field<'a>(value: &'a IpcValue, name: &str) 
     field(value, name).and_then(string)
 }
 
+pub(in crate::host::pptx_ops) fn str_owned(value: &IpcValue, name: &str) -> Option<String> {
+    str_field(value, name).map(str::to_owned)
+}
+
 pub(in crate::host::pptx_ops) fn nonempty_str<'a>(
     value: &'a IpcValue,
     name: &str,
@@ -116,6 +155,10 @@ pub(in crate::host::pptx_ops) fn num_field(value: &IpcValue, name: &str) -> Opti
     num(field(value, name))
 }
 
+pub(in crate::host::pptx_ops) fn is_finite_field(value: &IpcValue, name: &str) -> bool {
+    num_field(value, name).is_some_and(f64::is_finite)
+}
+
 pub(in crate::host::pptx_ops) fn finite_num(
     value: Option<&IpcValue>,
     op: &str,
@@ -126,15 +169,11 @@ pub(in crate::host::pptx_ops) fn finite_num(
         .ok_or_else(|| format!("op \"{op}\": \"{field_name}\" must be a finite number."))
 }
 
-fn bool_val(value: Option<&IpcValue>) -> Option<bool> {
-    match value {
+pub(in crate::host::pptx_ops) fn bool_field(value: &IpcValue, name: &str) -> Option<bool> {
+    match field(value, name) {
         Some(IpcValue::Bool(b)) => Some(*b),
         _ => None,
     }
-}
-
-pub(in crate::host::pptx_ops) fn bool_field(value: &IpcValue, name: &str) -> Option<bool> {
-    bool_val(field(value, name))
 }
 
 pub(in crate::host::pptx_ops) fn is_true(value: &IpcValue, name: &str) -> bool {
@@ -159,6 +198,24 @@ pub(in crate::host::pptx_ops) fn nonnull(value: Option<&IpcValue>) -> bool {
     !matches!(value, None | Some(IpcValue::Undefined | IpcValue::Null))
 }
 
+pub(in crate::host::pptx_ops) fn opt_field<'a>(
+    value: &'a IpcValue,
+    name: &str,
+) -> Option<&'a IpcValue> {
+    field(value, name).filter(|v| present(Some(v)))
+}
+
+pub(in crate::host::pptx_ops) fn nonnull_field<'a>(
+    value: &'a IpcValue,
+    name: &str,
+) -> Option<&'a IpcValue> {
+    field(value, name).filter(|v| nonnull(Some(v)))
+}
+
+pub(in crate::host::pptx_ops) fn is_obj_or_arr(value: Option<&IpcValue>) -> bool {
+    matches!(value, Some(IpcValue::Object(_) | IpcValue::Array(_)))
+}
+
 pub(in crate::host::pptx_ops) fn truthy(value: &IpcValue) -> bool {
     match value {
         IpcValue::Undefined | IpcValue::Null | IpcValue::Bool(false) => false,
@@ -172,9 +229,14 @@ pub(in crate::host::pptx_ops) fn has_group(op: &IpcValue) -> bool {
     field(op, "group").is_some_and(truthy)
 }
 
+pub(in crate::host::pptx_ops) fn is_nonneg_int(n: f64) -> bool {
+    n.is_finite() && n >= 0.0 && n.fract() == 0.0
+}
+
 pub(in crate::host::pptx_ops) fn nonneg_int(value: Option<&IpcValue>) -> Option<usize> {
-    let n = num(value)?;
-    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < usize::MAX as f64).then_some(n as usize)
+    num(value)
+        .filter(|n| is_nonneg_int(*n) && *n < usize::MAX as f64)
+        .map(|n| n as usize)
 }
 
 pub(in crate::host::pptx_ops) fn obj(fields: Vec<(&str, IpcValue)>) -> IpcValue {
@@ -183,6 +245,10 @@ pub(in crate::host::pptx_ops) fn obj(fields: Vec<(&str, IpcValue)>) -> IpcValue 
 
 pub(in crate::host::pptx_ops) fn text(value: impl Into<String>) -> IpcValue {
     IpcValue::String(value.into())
+}
+
+pub(in crate::host::pptx_ops) fn num_v(n: f64) -> IpcValue {
+    IpcValue::Number(n)
 }
 
 pub(in crate::host::pptx_ops) fn now_ms() -> Result<f64, String> {
@@ -196,16 +262,45 @@ pub(in crate::host::pptx_ops) fn op_name(op: &IpcValue) -> &str {
     str_field(op, "op").unwrap_or("(none)")
 }
 
-fn target_el(op: &IpcValue) -> &str {
-    field(op, "target")
-        .and_then(|t| str_field(t, "el"))
-        .unwrap_or("")
+pub(in crate::host::pptx_ops) fn op_in(name: &str, list: &str) -> bool {
+    list.split(' ').any(|s| s == name)
 }
 
 pub(in crate::host::pptx_ops) fn is_hex_digits(raw: &str, allow_alpha: bool) -> bool {
     let hex = raw.strip_prefix('#').unwrap_or(raw);
-    let ok_len = hex.len() == 6 || (allow_alpha && hex.len() == 8);
-    ok_len && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    (hex.len() == 6 || (allow_alpha && hex.len() == 8))
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(in crate::host::pptx_ops) fn check_hex(
+    value: Option<&IpcValue>,
+    op: &str,
+    label: &str,
+    got_style: Option<(&str, &str)>,
+) -> Result<String, String> {
+    if let Some(s) = value
+        .and_then(string)
+        .filter(|s| is_hex_digits(s.trim(), true))
+    {
+        return Ok(s.to_owned());
+    }
+    let Some((obj_str, arr_str)) = got_style else {
+        return Err(format!(
+            "op \"{op}\": \"{label}\" must be a hex color \"#RRGGBB\" (or \"#RRGGBBAA\")."
+        ));
+    };
+    let got = match value {
+        Some(IpcValue::String(s)) => serde_json::to_string(s).unwrap_or_default(),
+        Some(IpcValue::Number(n)) if n.is_finite() => jscompat::number_to_string(*n),
+        Some(IpcValue::Bool(b)) => b.to_string(),
+        Some(IpcValue::Null | IpcValue::Number(_)) => "null".into(),
+        None | Some(IpcValue::Undefined) => "undefined".into(),
+        Some(IpcValue::Array(_)) => arr_str.into(),
+        _ => obj_str.into(),
+    };
+    Err(format!(
+        "op \"{op}\": \"{label}\" must be a hex color \"#RRGGBB\" (or \"#RRGGBBAA\"), got {got}."
+    ))
 }
 
 pub(in crate::host::pptx_ops) fn js_string(value: &IpcValue) -> String {
@@ -234,35 +329,25 @@ pub(in crate::host::pptx_ops) fn js_string(value: &IpcValue) -> String {
 }
 
 pub(in crate::host::pptx_ops) fn element_type_name(ty: Option<ElementType>) -> &'static str {
+    use ElementType as E;
     match ty {
-        Some(ElementType::Text) => "text",
-        Some(ElementType::Shape) => "shape",
-        Some(ElementType::Picture) => "picture",
-        Some(ElementType::Group) => "group",
-        Some(ElementType::Table) => "table",
-        Some(ElementType::Chart) => "chart",
-        Some(ElementType::Passthrough) => "passthrough",
+        Some(E::Text) => "text",
+        Some(E::Shape) => "shape",
+        Some(E::Picture) => "picture",
+        Some(E::Group) => "group",
+        Some(E::Table) => "table",
+        Some(E::Chart) => "chart",
+        Some(E::Passthrough) => "passthrough",
         None => "undefined",
     }
 }
 
 pub(in crate::host::pptx_ops) fn parse_text_align(value: &IpcValue) -> Option<TextAlign> {
-    match str_field(value, "align")? {
-        "left" => Some(TextAlign::Left),
-        "center" => Some(TextAlign::Center),
-        "right" => Some(TextAlign::Right),
-        "justify" => Some(TextAlign::Justify),
-        _ => None,
-    }
+    map_str!(str_field(value, "align")?, "left" => TextAlign::Left, "center" => TextAlign::Center, "right" => TextAlign::Right, "justify" => TextAlign::Justify)
 }
 
 pub(in crate::host::pptx_ops) fn parse_text_anchor(op: &IpcValue) -> Option<TextAnchor> {
-    match str_field(op, "anchor")? {
-        "top" => Some(TextAnchor::Top),
-        "middle" => Some(TextAnchor::Middle),
-        "bottom" => Some(TextAnchor::Bottom),
-        _ => None,
-    }
+    map_str!(str_field(op, "anchor")?, "top" => TextAnchor::Top, "middle" => TextAnchor::Middle, "bottom" => TextAnchor::Bottom)
 }
 
 pub(in crate::host::pptx_ops) fn parse_emu_rect(
@@ -270,29 +355,23 @@ pub(in crate::host::pptx_ops) fn parse_emu_rect(
     key: &str,
     round: bool,
 ) -> Result<EmuRect, String> {
-    let value = field(op, key);
+    let (value, name) = (field(op, key), op_name(op));
     let mut v = [0.0; 4];
     let parts = ["x", "y", "cx", "cy"];
     for (i, part) in parts.iter().enumerate() {
-        let Some(n) = value.and_then(|b| num_field(b, part)) else {
-            return Err(format!(
-                "op \"{}\" needs \"{key}\": an EMU rect {{x, y, cx, cy}}.",
-                op_name(op)
-            ));
-        };
-        v[i] = n;
+        v[i] = value.and_then(|b| num_field(b, part)).ok_or_else(|| {
+            format!("op \"{name}\" needs \"{key}\": an EMU rect {{x, y, cx, cy}}.")
+        })?;
     }
     for (i, part) in parts.iter().enumerate() {
         ensure_op!(
             v[i].is_finite(),
-            "op \"{}\": \"{key}.{part}\" must be a finite number.",
-            op_name(op)
+            "op \"{name}\": \"{key}.{part}\" must be a finite number."
         );
     }
     ensure_op!(
         v[2] >= 0.0 && v[3] >= 0.0,
-        "op \"{}\": \"{key}.cx/cy\" must be >= 0 (EMU).",
-        op_name(op)
+        "op \"{name}\": \"{key}.cx/cy\" must be >= 0 (EMU)."
     );
     if round {
         v = v.map(jscompat::math_round);
@@ -307,28 +386,8 @@ pub(in crate::host::pptx_ops) fn parse_emu_rect(
 
 pub(in crate::host::pptx_ops) fn rect_ipc(rect: EmuRect) -> IpcValue {
     ipc_obj! {
-        "x" => IpcValue::Number(rect.x.0),
-        "y" => IpcValue::Number(rect.y.0),
-        "cx" => IpcValue::Number(rect.cx.0),
-        "cy" => IpcValue::Number(rect.cy.0),
-    }
-}
-
-fn mime_to_ext(mime: &str, allow_av: bool) -> Option<&'static str> {
-    match mime {
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/bmp" => Some("bmp"),
-        "image/webp" => Some("webp"),
-        "image/tiff" => Some("tif"),
-        "video/mp4" if allow_av => Some("mp4"),
-        "video/quicktime" if allow_av => Some("mov"),
-        "video/webm" if allow_av => Some("webm"),
-        "audio/mpeg" if allow_av => Some("mp3"),
-        "audio/wav" if allow_av => Some("wav"),
-        "audio/mp4" if allow_av => Some("m4a"),
-        _ => None,
+        "x" => num_v(rect.x.0), "y" => num_v(rect.y.0),
+        "cx" => num_v(rect.cx.0), "cy" => num_v(rect.cy.0),
     }
 }
 
@@ -336,29 +395,33 @@ pub(in crate::host::pptx_ops) fn infer_data_url_ext(
     raw: &str,
     allow_av: bool,
 ) -> Option<&'static str> {
-    let data = raw.strip_prefix("data:")?;
-    mime_to_ext(data.split([';', ',']).next()?, allow_av)
+    let mime = raw.strip_prefix("data:")?.split([';', ',']).next()?;
+    map_str!(mime,
+        "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif",
+        "image/bmp" => "bmp", "image/webp" => "webp", "image/tiff" => "tif",
+        "video/mp4" if allow_av => "mp4", "video/quicktime" if allow_av => "mov",
+        "video/webm" if allow_av => "webm", "audio/mpeg" if allow_av => "mp3",
+        "audio/wav" if allow_av => "wav", "audio/mp4" if allow_av => "m4a",
+    )
 }
 
 pub(in crate::host::pptx_ops) fn strip_base64_payload(raw: &str) -> Option<(String, usize)> {
-    let encoded = if let Some(rest) = raw.strip_prefix("data:") {
-        rest.split_once(',').map_or(raw, |(_, body)| body)
-    } else {
-        raw
-    };
+    let encoded = raw
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(',').map(|(_, body)| body))
+        .unwrap_or(raw);
     let clean: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
     let unpadded = clean.trim_end_matches('=');
-    let unpadded_len = unpadded.len();
-    let pad = clean.len() - unpadded_len;
+    let len = unpadded.len();
     if unpadded.is_empty()
-        || pad > 2
+        || clean.len() - len > 2
         || !unpadded
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
     {
         return None;
     }
-    Some((clean, unpadded_len))
+    Some((clean, len))
 }
 
 pub(in crate::host::pptx_ops) fn decode_media_bytes(
@@ -374,9 +437,9 @@ pub(in crate::host::pptx_ops) fn decode_media_bytes(
     match value {
         Some(IpcValue::Bytes(BytesKind::Uint8Array, b)) if !b.is_empty() => Ok(b.clone()),
         Some(IpcValue::String(s)) if !s.is_empty() => {
-            let (clean, unpadded_len) = strip_base64_payload(s).ok_or_else(err)?;
+            let (clean, len) = strip_base64_payload(s).ok_or_else(err)?;
             let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(&clean[..unpadded_len])
+                .decode(&clean[..len])
                 .map_err(|_| err())?;
             (!decoded.is_empty()).then_some(decoded).ok_or_else(err)
         }
@@ -413,7 +476,7 @@ pub(in crate::host::pptx_ops) fn parse_link_value(
     if matches!(value, IpcValue::Null) {
         return Ok(None);
     }
-    let tooltip = str_field(value, "tooltip").map(str::to_owned);
+    let tooltip = str_owned(value, "tooltip");
     Ok(Some(match str_field(value, "kind") {
         Some("url") => LinkTarget::Url {
             url: nonempty_str(value, "url").ok_or_else(usage)?.to_owned(),
@@ -421,7 +484,7 @@ pub(in crate::host::pptx_ops) fn parse_link_value(
         },
         Some("slide") => {
             let n = num_field(value, "slideIndex")
-                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+                .filter(|n| is_nonneg_int(*n))
                 .ok_or_else(usage)?;
             LinkTarget::Slide {
                 slide_index: JsNum(n),
@@ -430,15 +493,14 @@ pub(in crate::host::pptx_ops) fn parse_link_value(
         }
         Some("action") => {
             let action = str_field(value, "action");
-            if !action.is_some_and(|s| pptx_engine::named_action::NAMED_ACTIONS.contains(&s)) {
-                let got = action
+            ensure_op!(
+                action.is_some_and(|s| pptx_engine::named_action::NAMED_ACTIONS.contains(&s)),
+                "op \"{op_name_str}\" \"{field_label}.action\" must be one of {} (got {}).",
+                pptx_engine::named_action::NAMED_ACTIONS.join(", "),
+                action
                     .map(|s| serde_json::to_string(s).unwrap_or_default())
-                    .unwrap_or_else(|| "undefined".to_owned());
-                return Err(format!(
-                    "op \"{op_name_str}\" \"{field_label}.action\" must be one of {} (got {got}).",
-                    pptx_engine::named_action::NAMED_ACTIONS.join(", ")
-                ));
-            }
+                    .unwrap_or_else(|| "undefined".to_owned())
+            );
             LinkTarget::Action {
                 action: action.unwrap().to_owned(),
                 tooltip,
@@ -465,12 +527,9 @@ pub(in crate::host::pptx_ops) fn slide_elements(slide: &Slide) -> &[SlideElement
 pub(in crate::host::pptx_ops) fn available_elements(slide: &Slide) -> String {
     slide_elements(slide)
         .iter()
-        .map(|el| {
-            let id = el.id();
-            match element_durable_id(el) {
-                Ok(Some(durable)) => format!("{id} ({durable})"),
-                _ => id.to_owned(),
-            }
+        .map(|el| match element_durable_id(el) {
+            Ok(Some(durable)) => format!("{} ({durable})", el.id()),
+            _ => el.id().to_owned(),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -512,16 +571,14 @@ pub(in crate::host::pptx_ops) fn resolve_slide(
             .position(|s| slide_durable_id(s) == *id)
             .map(SlideTarget::Slide)
             .ok_or_else(|| {
-                let available = slides
+                let avail = slides
                     .iter()
                     .map(slide_durable_id)
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("op \"{name}\": no slide \"{id}\". Available: [{available}].")
+                format!("op \"{name}\": no slide \"{id}\". Available: [{avail}].")
             }),
-        Some(IpcValue::Number(n))
-            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < slides.len() as f64 =>
-        {
+        Some(IpcValue::Number(n)) if is_nonneg_int(*n) && *n < slides.len() as f64 => {
             Ok(SlideTarget::Slide(*n as usize))
         }
         Some(IpcValue::Number(n)) => Err(format!(
@@ -539,10 +596,7 @@ pub(in crate::host::pptx_ops) fn resolve_slide_index(
     ctx: &mut OpContext<'_>,
     op: &IpcValue,
 ) -> Result<usize, String> {
-    match resolve_slide(ctx, op, false)? {
-        SlideTarget::Slide(i) => Ok(i),
-        SlideTarget::Part(_) => unreachable!(),
-    }
+    Ok(resolve_slide(ctx, op, false)?.index())
 }
 
 pub(in crate::host::pptx_ops) fn resolve_element(
@@ -573,7 +627,7 @@ pub(in crate::host::pptx_ops) fn resolve_element_id(
     allow_part: bool,
 ) -> Result<(SlideTarget, usize, String), String> {
     let (target, index) = resolve_element(ctx, op, allow_part)?;
-    let id = slide_elements(ctx.slide(&target))[index].id().to_owned();
+    let id = ctx.element(&target, index).id().to_owned();
     Ok((target, index, id))
 }
 
@@ -597,7 +651,7 @@ pub(in crate::host::pptx_ops) fn resolve_typed_element(
     label: &str,
 ) -> Result<(SlideTarget, String), String> {
     let (target, index) = resolve_element(ctx, op, false)?;
-    let el = &slide_elements(ctx.slide(&target))[index];
+    let el = ctx.element(&target, index);
     ensure_op!(
         el.element_type() == Some(expected),
         "op \"{}\" targets a {} element — it only works on {label} elements.",
@@ -642,21 +696,17 @@ pub(in crate::host::pptx_ops) fn resolve_group_child_id(
     group_id: &str,
     reference: &str,
 ) -> Result<String, String> {
-    for element in slide_elements(slide) {
-        if element.id() != group_id {
-            continue;
-        }
-        if let SlideElement::Group(group) = element {
-            for child in group.children.as_deref().unwrap_or(&[]) {
-                if matches_element_ref(child, reference)?
-                    || pptx_engine::identity::group_child_durable_id(element, child)?.as_deref()
-                        == Some(reference)
-                {
-                    return Ok(child.id().to_owned());
-                }
+    if let Some(el) = slide_elements(slide).iter().find(|e| e.id() == group_id)
+        && let SlideElement::Group(group) = el
+    {
+        for child in group.children.as_deref().unwrap_or(&[]) {
+            if matches_element_ref(child, reference)?
+                || pptx_engine::identity::group_child_durable_id(el, child)?.as_deref()
+                    == Some(reference)
+            {
+                return Ok(child.id().to_owned());
             }
         }
-        break;
     }
     Ok(reference.to_owned())
 }
@@ -668,6 +718,67 @@ pub(in crate::host::pptx_ops) fn resolve_group_child(
     let target = resolve_slide(ctx, op, false)?;
     let slide = ctx.slide(&target);
     let group = resolve_group(op, &target, slide)?;
-    let child = resolve_group_child_id(slide, &group, target_el(op))?;
+    let el = field(op, "target")
+        .and_then(|t| str_field(t, "el"))
+        .unwrap_or("");
+    let child = resolve_group_child_id(slide, &group, el)?;
     Ok((target, group, child))
+}
+
+pub(in crate::host::pptx_ops) fn locate(
+    ctx: &mut OpContext<'_>,
+    op: &IpcValue,
+    allow_part: bool,
+) -> Result<(SlideTarget, Option<String>, String), String> {
+    if has_group(op) {
+        let (target, group, id) = resolve_group_child(ctx, op)?;
+        Ok((target, Some(group), id))
+    } else {
+        let (target, _, id) = resolve_element_id(ctx, op, allow_part)?;
+        Ok((target, None, id))
+    }
+}
+
+#[cfg(test)]
+pub(in crate::host::pptx_ops) mod test_util {
+    use super::*;
+    use shell_ipc_d1::slides::engine::{TxnRequest, TxnResult};
+
+    pub fn deck() -> OpenedPptx {
+        pptx_engine::deck::open_pptx(&pptx_engine::blank::create_blank_pptx(0.0).unwrap()).unwrap()
+    }
+    pub fn run(opened: &mut OpenedPptx, ops: Vec<IpcValue>) -> TxnResult {
+        super::super::run_txn(opened, &mut HashMap::new(), &TxnRequest::atomic(ops))
+    }
+    pub fn slide0() -> IpcValue {
+        ipc_obj! { "slide" => num_v(0.0) }
+    }
+    pub fn target(id: &str) -> IpcValue {
+        ipc_obj! { "slide" => num_v(0.0), "el" => text(id) }
+    }
+    pub fn rect_v(x: f64, y: f64, cx: f64, cy: f64) -> IpcValue {
+        ipc_obj! { "x" => num_v(x), "y" => num_v(y), "cx" => num_v(cx), "cy" => num_v(cy) }
+    }
+    pub fn add_box(x: f64, cx: f64, label: &str) -> IpcValue {
+        ipc_obj! {
+            "op" => text("addElement"), "target" => slide0(), "kind" => text("textbox"),
+            "offset" => rect_v(x, 0.0, cx, 1000000.0),
+            "paragraphs" => IpcValue::Array(vec![ipc_obj! {
+                "runs" => IpcValue::Array(vec![ipc_obj! { "text" => text(label) }])
+            }]),
+        }
+    }
+    pub fn created_id(result: TxnResult) -> String {
+        assert!(result.applied, "{:?}", result.failures);
+        let IpcValue::String(id) = result.records.unwrap()[0].created.as_ref().unwrap()[0].clone()
+        else {
+            panic!("expected element id");
+        };
+        id
+    }
+    pub fn fixture(label: &str) -> (OpenedPptx, String) {
+        let mut opened = deck();
+        let id = created_id(run(&mut opened, vec![add_box(0.0, 2000000.0, label)]));
+        (opened, id)
+    }
 }

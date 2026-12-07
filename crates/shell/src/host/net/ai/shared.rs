@@ -7,7 +7,6 @@ use jscompat::JsonValue;
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
 use main_core::packages::ai_search::search_tools::{SearchAnswer, SearchOptions};
 use main_core::packages::ai_search::tool_capabilities::ai_tool_capabilities;
-use main_core::packages::ai_search::tool_routing::{AiToolCallContext, AiToolCallPath};
 use main_core::packages::i18n::Lang;
 use main_core::slides::ai_ipc::{ImageDecoder, MediaToolOptions};
 use shell_contract::runtime::CancelToken;
@@ -15,39 +14,27 @@ use shell_ipc_a::ai_core::{AiCoreHost, RemoteImage};
 use shell_ipc_a::slides_ai::SlidesAiHost;
 
 use super::native_image::Decoder;
-use super::{UiLang, codec, fetch, read_url, search, subscription_statuses, tool_routing_state};
-
-/// `{ path, statuses?, dataDir? }`
-fn context_of(value: &JsonValue) -> AiToolCallContext {
-    let field = |key: &str| match value {
-        JsonValue::Object(object) => object.get(key),
-        _ => None,
-    };
-    AiToolCallContext {
-        path: match field("path") {
-            Some(JsonValue::String(path)) if path == "headless" => AiToolCallPath::Headless,
-            _ => AiToolCallPath::Screen,
-        },
-        statuses: field("statuses").cloned(),
-        data_dir: match field("dataDir") {
-            Some(JsonValue::String(dir)) => Some(dir.clone()),
-            _ => None,
-        },
-    }
-}
+use super::{
+    UiLang, codec, fetch, read_url, search, subscription_statuses, tool_call_context,
+    tool_routing_state,
+};
+use crate::host::net::empty_obj;
 
 /// `aiToolCapabilities(settings, context)` over the registered native generator
 /// and the subscription service's current availability.
 fn tool_capabilities(settings: &JsonValue, context: &JsonValue) -> JsonValue {
     let state = tool_routing_state();
-    match ai_tool_capabilities(&state, Some(settings), &context_of(context), &|name| {
-        std::env::var(name).ok()
-    }) {
+    match ai_tool_capabilities(
+        &state,
+        Some(settings),
+        &tool_call_context(context),
+        &|name| std::env::var(name).ok(),
+    ) {
         Ok(capabilities) => capabilities,
         Err(message) => {
             // `getProviderAdapter` threw for an id the registry lacks: the host has no way to throw
             eprintln!("shell: aiToolCapabilities: {message}");
-            JsonValue::Object(jscompat::JsObject::new())
+            empty_obj()
         }
     }
 }

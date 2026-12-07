@@ -1,7 +1,9 @@
 //! The generate window host, including its tabs, settings and conversion engines.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,10 +21,11 @@ use main_core::shell::generate::materials::ParsedFile;
 use main_core::shell::generate::open_materials::{OpenDocumentTab, SaveAnswer, SaveNeed};
 use main_core::shell::renderer_disposal::Failure;
 use main_core::shell::title_bar_overlay::TitleBarOverlay;
-use shell_contract::hosts::OwnedEffectsHost;
-use shell_contract::hosts::{DialogsHost, FileDialog, OsShellHost};
-use shell_contract::ipc::EventSink;
-use shell_contract::ipc::NativeRequestOwner;
+use shell_contract::hosts::{DialogsHost, FileDialog, OsShellHost, OwnedEffectsHost};
+use shell_contract::ipc::{
+    EventSink, NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition,
+    NativeClosureReceipt, NativeClosureReservation, NativeRequestOwner,
+};
 use shell_contract::runtime::{CancelToken, RendererGeneration};
 use shell_contract::{Hosts, ViewId, WindowId};
 use shell_ipc_a::Factory;
@@ -32,7 +35,7 @@ use shell_ipc_a::generate::host::{
 };
 use shell_ipc_a::generate::{GenerateWindowEvents, GenerateWindowPort};
 use shell_ipc_a::ports::GenerateWindow as GenerateWindowChannels;
-use std::path::PathBuf;
+use shell_ipc_w::tabs::host::EditorSeedRollback;
 
 #[path = "generate_effects.rs"]
 mod effects;
@@ -55,70 +58,79 @@ pub(crate) fn queue_generate_handoff(
         .queue_generate_handoff(f64::from(view.0), handoff);
     Ok(())
 }
-type ClosureReceiptHook =
-    Box<dyn Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String>>;
-type SupersededHook =
-    Box<dyn Fn(&shell_contract::ipc::NativeBrowserSuperseded) -> Result<(), String>>;
-struct SeedRollback {
-    rollback: Box<dyn Fn() -> Result<(), String>>,
-    retire: ClosureReceiptHook,
-    adopted: ClosureReceiptHook,
-    superseded: SupersededHook,
+
+fn with_slot<T, R>(
+    slot: &RefCell<Option<T>>,
+    msg: &'static str,
+    f: impl FnOnce(&T) -> Result<R, String>,
+) -> Result<R, String> {
+    f(slot.borrow().as_ref().ok_or(msg)?)
 }
-impl shell_ipc_w::tabs::host::EditorSeedRollback for SeedRollback {
+
+struct HandoffReceipt {
+    slot: Rc<RefCell<Option<shell_ipc_a::user_skills::GenerateRollback>>>,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl EditorSeedRollback for HandoffReceipt {
     fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done((self.rollback)())
+        done(match self.slot.borrow().as_ref() {
+            Some(r) => r.rollback(),
+            None => {
+                self.cancelled.set(true);
+                Ok(())
+            }
+        });
     }
     fn retire_closed(
         &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
+        proof: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        done((self.retire)(&proof))
+        done(with_slot(
+            &self.slot,
+            "The generate receipt is not committed",
+            |r| r.retire_closed(&proof),
+        ));
     }
     fn retire_adopted(
         &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
+        proof: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        done((self.adopted)(&proof))
+        done(with_slot(
+            &self.slot,
+            "The generate receipt is not committed",
+            |r| r.retire_adopted(&proof),
+        ));
     }
     fn retire_superseded(
         &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
+        proof: NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        done((self.superseded)(&proof))
+        done(with_slot(
+            &self.slot,
+            "The generate receipt is not committed",
+            |r| r.retire_superseded(&proof),
+        ));
     }
-}
-fn seed_rollback(
-    rollback: impl Fn() -> Result<(), String> + 'static,
-    retire: impl Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String> + 'static,
-    adopted: impl Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String> + 'static,
-    superseded: impl Fn(&shell_contract::ipc::NativeBrowserSuperseded) -> Result<(), String> + 'static,
-) -> std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback> {
-    std::rc::Rc::new(SeedRollback {
-        rollback: Box::new(rollback),
-        retire: Box::new(retire),
-        adopted: Box::new(adopted),
-        superseded: Box::new(superseded),
-    })
 }
 
 pub(crate) struct PreparedGeneratedSeed {
     commit: PreparedConversionActor,
-    receipt: std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback>,
+    receipt: Rc<dyn EditorSeedRollback>,
 }
 
 impl PreparedGeneratedSeed {
-    pub(crate) fn receipt(&self) -> std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback> {
+    pub(crate) fn receipt(&self) -> Rc<dyn EditorSeedRollback> {
         self.receipt.clone()
     }
     pub(crate) fn commit(
         self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         initialize: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback>, String> {
+    ) -> Result<Rc<dyn EditorSeedRollback>, String> {
         (self.commit)(transition, initialize)?;
         Ok(self.receipt)
     }
@@ -131,8 +143,8 @@ pub(crate) fn prepare_generate_handoff_owned(
     value: &serde_json::Value,
     source: &NativeRequestOwner,
     created: &RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
-    browser: &shell_contract::ipc::NativeBrowserOwner,
+    reservation: &NativeClosureReservation,
+    browser: &NativeBrowserOwner,
     effects: OwnedEffectsHost,
 ) -> Result<PreparedGeneratedSeed, String> {
     let handoff: GenerateHandoff =
@@ -147,33 +159,12 @@ pub(crate) fn prepare_generate_handoff_owned(
         browser.clone(),
         effects,
     )?;
-    fn with_committed_slot<T, R>(
-        slot: &RefCell<Option<T>>,
-        msg: &'static str,
-        f: impl FnOnce(&T) -> Result<R, String>,
-    ) -> Result<R, String> {
-        f(slot.borrow().as_ref().ok_or(msg)?)
-    }
-    let slot = std::rc::Rc::new(RefCell::new(
-        None::<shell_ipc_a::user_skills::GenerateRollback>,
-    ));
-    let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-    let (rollback, closing, adopted, superseded) =
-        (slot.clone(), slot.clone(), slot.clone(), slot.clone());
-    let rollback_cancelled = cancelled.clone();
-    let uncommitted = "The generate receipt is not committed";
-    let receipt = seed_rollback(
-        move || match rollback.borrow().as_ref() {
-            Some(receipt) => receipt.rollback(),
-            None => {
-                rollback_cancelled.set(true);
-                Ok(())
-            }
-        },
-        move |proof| with_committed_slot(&closing, uncommitted, |r| r.retire_closed(proof)),
-        move |proof| with_committed_slot(&adopted, uncommitted, |r| r.retire_adopted(proof)),
-        move |proof| with_committed_slot(&superseded, uncommitted, |r| r.retire_superseded(proof)),
-    );
+    let slot = Rc::new(RefCell::new(None));
+    let cancelled = Rc::new(Cell::new(false));
+    let receipt = Rc::new(HandoffReceipt {
+        slot: slot.clone(),
+        cancelled: cancelled.clone(),
+    });
     Ok(PreparedGeneratedSeed {
         receipt,
         commit: Box::new(move |transition, initialize| {
@@ -308,16 +299,83 @@ pub(crate) fn queue_converted_content(
 type ConversionActorReceipt = (
     Box<dyn Fn() -> Result<(), String>>,
     Box<dyn Fn() -> bool>,
-    Box<dyn Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String>>,
-    Box<dyn Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String>>,
-    Box<dyn Fn(&shell_contract::ipc::NativeBrowserSuperseded) -> Result<(), String>>,
+    Box<dyn Fn(&NativeClosureReceipt) -> Result<(), String>>,
+    Box<dyn Fn(&NativeClosureReceipt) -> Result<(), String>>,
+    Box<dyn Fn(&NativeBrowserSuperseded) -> Result<(), String>>,
 );
 type PreparedConversionActor = Box<
     dyn for<'a> FnOnce(
-        &shell_contract::ipc::NativeBrowserTransition<'a>,
+        &NativeBrowserTransition<'a>,
         &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String>,
 >;
+
+struct ConvertedReceipt {
+    actor: ConversionActorReceipt,
+    metadata: Rc<RefCell<Option<shell_ipc_a::user_skills::ConvertedRollback>>>,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl EditorSeedRollback for ConvertedReceipt {
+    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+        done((|| {
+            (self.actor.0)()?;
+            if (self.actor.1)() {
+                return Ok(());
+            }
+            match self.metadata.borrow().as_ref() {
+                Some(r) => r.rollback(),
+                None => {
+                    self.cancelled.set(true);
+                    Ok(())
+                }
+            }
+        })());
+    }
+    fn retire_closed(
+        &self,
+        proof: NativeClosureReceipt,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done((|| {
+            (self.actor.2)(&proof)?;
+            with_slot(
+                &self.metadata,
+                "The converted receipt is not committed",
+                |r| r.retire_closed(&proof),
+            )
+        })());
+    }
+    fn retire_adopted(
+        &self,
+        proof: NativeClosureReceipt,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done((|| {
+            let consumed = (self.actor.1)();
+            (self.actor.3)(&proof)?;
+            with_slot(
+                &self.metadata,
+                "The converted receipt is not committed",
+                |r| r.retire_adopted(&proof, consumed),
+            )
+        })());
+    }
+    fn retire_superseded(
+        &self,
+        proof: NativeBrowserSuperseded,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done((|| {
+            (self.actor.4)(&proof)?;
+            with_slot(
+                &self.metadata,
+                "The converted receipt is not committed",
+                |r| r.retire_superseded(&proof),
+            )
+        })());
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_converted_content_owned(
@@ -327,8 +385,8 @@ pub(crate) fn prepare_converted_content_owned(
     source: &NativeRequestOwner,
     cancel: &CancelToken,
     created: &RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
-    browser: &shell_contract::ipc::NativeBrowserOwner,
+    reservation: &NativeClosureReservation,
+    browser: &NativeBrowserOwner,
     effects: OwnedEffectsHost,
 ) -> Result<PreparedGeneratedSeed, String> {
     let prepared = PreparedConversion::parse(doc)?;
@@ -350,23 +408,16 @@ pub(crate) fn prepare_converted_content_owned(
     )?;
     macro_rules! wrap_conversion_seed {
         ($prepared:ident) => {{
-            let receipt = $prepared.receipt();
-            let (observed, closing, adopted, superseded) = (
-                receipt.clone(),
-                receipt.clone(),
-                receipt.clone(),
-                receipt.clone(),
-            );
+            let r = $prepared.receipt();
+            let (r1, r2, r3, r4) = (r.clone(), r.clone(), r.clone(), r.clone());
             (
-                Box::new(move |transition, initialize| {
-                    $prepared.commit(transition, initialize).map(|_| ())
-                }),
+                Box::new(move |t, init| $prepared.commit(t, init).map(|_| ())),
                 (
-                    Box::new(move || receipt.rollback()),
-                    Box::new(move || observed.was_consumed()),
-                    Box::new(move |proof| closing.retire_closed(proof)),
-                    Box::new(move |proof| adopted.retire_adopted(proof)),
-                    Box::new(move |proof| superseded.retire_superseded(proof)),
+                    Box::new(move || r.rollback()),
+                    Box::new(move || r1.was_consumed()),
+                    Box::new(move |p| r2.retire_closed(p)),
+                    Box::new(move |p| r3.retire_adopted(p)),
+                    Box::new(move |p| r4.retire_superseded(p)),
                 ),
             )
         }};
@@ -415,65 +466,13 @@ pub(crate) fn prepare_converted_content_owned(
             wrap_conversion_seed!(prepared)
         }
     };
-    let actor_receipt = std::rc::Rc::new(actor_receipt);
-    let (closing_actor, adopted_actor, superseded_actor) = (
-        actor_receipt.clone(),
-        actor_receipt.clone(),
-        actor_receipt.clone(),
-    );
-    let metadata_receipt = std::rc::Rc::new(RefCell::new(
-        None::<shell_ipc_a::user_skills::ConvertedRollback>,
-    ));
-    let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-    let rollback_cancelled = cancelled.clone();
-    let (rollback_metadata, closing_metadata, adopted_metadata, superseded_metadata) = (
-        metadata_receipt.clone(),
-        metadata_receipt.clone(),
-        metadata_receipt.clone(),
-        metadata_receipt.clone(),
-    );
-    let uncommitted = "The converted receipt is not committed";
-    let receipt = seed_rollback(
-        move || {
-            (actor_receipt.0)()?;
-            if (actor_receipt.1)() {
-                Ok(())
-            } else {
-                match rollback_metadata.borrow().as_ref() {
-                    Some(receipt) => receipt.rollback(),
-                    None => {
-                        rollback_cancelled.set(true);
-                        Ok(())
-                    }
-                }
-            }
-        },
-        move |proof| {
-            (closing_actor.2)(proof)?;
-            closing_metadata
-                .borrow()
-                .as_ref()
-                .ok_or(uncommitted)?
-                .retire_closed(proof)
-        },
-        move |proof| {
-            let consumed = (adopted_actor.1)();
-            (adopted_actor.3)(proof)?;
-            adopted_metadata
-                .borrow()
-                .as_ref()
-                .ok_or(uncommitted)?
-                .retire_adopted(proof, consumed)
-        },
-        move |proof| {
-            (superseded_actor.4)(proof)?;
-            superseded_metadata
-                .borrow()
-                .as_ref()
-                .ok_or(uncommitted)?
-                .retire_superseded(proof)
-        },
-    );
+    let metadata_receipt = Rc::new(RefCell::new(None));
+    let cancelled = Rc::new(Cell::new(false));
+    let receipt = Rc::new(ConvertedReceipt {
+        actor: actor_receipt,
+        metadata: metadata_receipt.clone(),
+        cancelled: cancelled.clone(),
+    });
     Ok(PreparedGeneratedSeed {
         receipt,
         commit: Box::new(move |transition, initialize| {
@@ -551,20 +550,15 @@ fn take_deck(authority: &GenerateAuthority, id: u64) -> Result<OwnedDeck, String
 fn generate_document_tab(
     tab: main_core::shell::tab_manager::OpenDocumentTab,
 ) -> Option<OpenDocumentTab> {
-    use main_core::shell::tab_manager::TabKind;
-    let kind = match tab.kind {
-        TabKind::Docs => DocumentTabKind::Docs,
-        TabKind::Sheets => DocumentTabKind::Sheets,
-        TabKind::Slides => DocumentTabKind::Slides,
-        TabKind::Pdf => DocumentTabKind::Pdf,
-        TabKind::Markdown => DocumentTabKind::Markdown,
-        TabKind::Html => DocumentTabKind::Html,
-        TabKind::Mindmap => DocumentTabKind::Mindmap,
-        TabKind::Hwp => DocumentTabKind::Hwp,
-        TabKind::Epub => DocumentTabKind::Epub,
-        TabKind::Diagram => DocumentTabKind::Diagram,
-        TabKind::Home | TabKind::Help => return None,
-    };
+    use main_core::shell::tab_manager::TabKind as T;
+    macro_rules! map_tab_kind {
+        ($v:expr, $($k:ident),* $(,)?) => {
+            match $v { $(T::$k => DocumentTabKind::$k,)* T::Home | T::Help => return None }
+        };
+    }
+    let kind = map_tab_kind!(
+        tab.kind, Docs, Sheets, Slides, Pdf, Markdown, Html, Mindmap, Hwp, Epub, Diagram
+    );
     Some(OpenDocumentTab {
         id: tab.id,
         kind,
@@ -706,6 +700,23 @@ impl ShellGenerate {
             Ok((cleanup, editor)) => open_generated_tab(authority, editor, request, cleanup, then),
             Err(error) => then(Err(error)),
         }
+    }
+
+    fn with_owner_tabs<R>(
+        &self,
+        authority: &GenerateAuthority,
+        then: Box<dyn FnOnce(R) + Send>,
+        on_err: impl Fn(String) -> R,
+        consumed_msg: &'static str,
+        work: impl FnOnce(&shell_ipc_w::tabs::TabsState, NativeRequestOwner, Box<dyn FnOnce(R) + Send>),
+    ) {
+        let owner = match self.owner_checked(authority) {
+            Ok(owner) => owner,
+            Err(error) => return then(on_err(error)),
+        };
+        with_tabs_cb(then, on_err, consumed_msg, |tabs, done| {
+            work(tabs, owner, done)
+        });
     }
 
     fn run_ui_effect<T: Send + 'static>(
@@ -921,25 +932,22 @@ impl GenerateShell for ShellGenerate {
         authority: &GenerateAuthority,
         then: Box<dyn FnOnce(Result<Vec<OpenDocumentTab>, String>) + Send>,
     ) {
-        let owner = match self.owner_checked(authority) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
         let authority = authority.clone();
-        with_tabs_cb(
+        self.with_owner_tabs(
+            &authority,
             then,
             Err,
             "document list continuation already consumed",
-            |tabs, done| {
+            |tabs, owner, done| {
+                let auth = authority.clone();
                 tabs.open_documents_owned(
                     owner,
                     authority.cancel.clone(),
                     Box::new(move |result| {
-                        let result = result.and_then(|tabs| {
-                            effects::owner(&authority)?;
+                        done(result.and_then(|tabs| {
+                            effects::owner(&auth)?;
                             Ok(tabs.into_iter().filter_map(generate_document_tab).collect())
-                        });
-                        done(result);
+                        }));
                     }),
                 );
             },
@@ -969,16 +977,13 @@ impl GenerateShell for ShellGenerate {
         tab_id: String,
         then: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
-        let owner = match self.owner_checked(authority) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
         let cancel = authority.cancel.clone();
-        with_tabs_cb(
+        self.with_owner_tabs(
+            authority,
             then,
             Err,
             "tab reveal continuation already consumed",
-            |tabs, done| tabs.reveal_tab_owned(&tab_id, owner, cancel, done),
+            |tabs, owner, done| tabs.reveal_tab_owned(&tab_id, owner, cancel, done),
         );
     }
 
@@ -1001,22 +1006,20 @@ impl GenerateShell for ShellGenerate {
         then: Box<dyn FnOnce(SaveAnswer) + Send>,
     ) {
         let to_path = matches!(&need, SaveNeed::ToPath { .. });
-        let owner = match self.owner_checked(authority) {
-            Ok(owner) => owner,
-            Err(error) => return then(failed_save(to_path, error)),
-        };
         let authority = authority.clone();
-        with_tabs_cb(
+        self.with_owner_tabs(
+            &authority,
             then,
             |error| failed_save(to_path, error),
             "save continuation already consumed",
-            |tabs, done| {
+            |tabs, owner, done| {
+                let auth = authority.clone();
                 tabs.save_material_owned(
                     owner,
                     authority.cancel.clone(),
                     need,
                     Box::new(move |answer| {
-                        done(match effects::owner(&authority) {
+                        done(match effects::owner(&auth) {
                             Ok(_) => answer,
                             Err(error) => failed_save(to_path, error),
                         });
@@ -1217,15 +1220,24 @@ fn apply_outline_deck_op(
 mod tests {
     use super::*;
 
+    fn blank_deck() -> pptx_engine::deck::OpenedPptx {
+        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
+        pptx_engine::deck::open_pptx(&bytes).unwrap()
+    }
+
+    fn conv_doc(source: &str, target: &str, deck: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "conversion", "sources": [source],
+            "content": { "kind": "mindmap-to-slides", "target": target, "deck": deck }
+        })
+    }
+
     #[test]
     fn outline_deck_operations_survive_save_and_reopen() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut deck = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        let mut deck = blank_deck();
         apply_outline_deck_op(
             &mut deck,
-            &serde_json::json!({
-                "op": "addBlankSlide", "target": { "slide": 0 }
-            }),
+            &serde_json::json!({ "op": "addBlankSlide", "target": { "slide": 0 } }),
         )
         .unwrap();
         apply_outline_deck_op(
@@ -1250,53 +1262,58 @@ mod tests {
 
     #[test]
     fn outline_deck_rejects_invalid_slide_before_mutating() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut deck = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        assert!(
-            apply_outline_deck_op(
-                &mut deck,
-                &serde_json::json!({
-                    "op": "addBlankSlide", "target": { "slide": 9 }
-                })
-            )
-            .is_err()
-        );
+        let mut deck = blank_deck();
+        let bad = serde_json::json!({ "op": "addBlankSlide", "target": { "slide": 9 } });
+        assert!(apply_outline_deck_op(&mut deck, &bad).is_err());
         assert_eq!(deck.deck.slides.len(), 1);
     }
 
     #[test]
     fn converted_seed_rejects_mismatched_target_and_invalid_bytes_before_queueing() {
-        let invalid = serde_json::json!({
-            "id": "conversion", "sources": ["/synthetic/input.xmind"],
-            "content": { "kind": "mindmap-to-slides", "target": "markdown", "deck": [80, 75] }
-        });
-        assert!(PreparedConversion::parse(&invalid).is_err());
+        assert!(
+            PreparedConversion::parse(&conv_doc(
+                "/synthetic/input.xmind",
+                "markdown",
+                serde_json::json!([80, 75])
+            ))
+            .is_err()
+        );
         for byte in [
             serde_json::json!(-1),
             serde_json::json!(256),
             serde_json::json!(1.5),
         ] {
-            let invalid = serde_json::json!({
-                "id": "conversion", "sources": ["/synthetic/input.xmind"],
-                "content": { "kind": "mindmap-to-slides", "target": "slides", "deck": [byte] }
-            });
-            assert!(PreparedConversion::parse(&invalid).is_err());
+            assert!(
+                PreparedConversion::parse(&conv_doc(
+                    "/synthetic/input.xmind",
+                    "slides",
+                    serde_json::json!([byte])
+                ))
+                .is_err()
+            );
         }
     }
 
     #[test]
     fn converted_seed_retains_real_deck_bytes_and_original_sources() {
         let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let document = serde_json::json!({
-            "id": "conversion", "sources": ["/synthetic/자료.xmind"],
-            "content": { "kind": "mindmap-to-slides", "target": "slides", "deck": bytes }
-        });
-        let prepared = PreparedConversion::parse(&document).unwrap();
+        let prepared = PreparedConversion::parse(&conv_doc(
+            "/synthetic/자료.xmind",
+            "slides",
+            serde_json::json!(bytes),
+        ))
+        .unwrap();
         assert_eq!(prepared.sources, ["/synthetic/자료.xmind"]);
         let ConversionSeed::MindmapToSlides(bytes) = prepared.seed else {
             panic!("wrong target");
         };
-        let reopened = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        assert_eq!(reopened.deck.slides.len(), 1);
+        assert_eq!(
+            pptx_engine::deck::open_pptx(&bytes)
+                .unwrap()
+                .deck
+                .slides
+                .len(),
+            1
+        );
     }
 }

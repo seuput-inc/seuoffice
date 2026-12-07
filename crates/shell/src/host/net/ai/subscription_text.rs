@@ -123,15 +123,10 @@ pub(super) fn chat_gpt_sign_in_pages(lang: Lang) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::net::{obj_prop, str_prop};
 
-    fn field(value: &JsonValue, key: &str) -> String {
-        match value {
-            JsonValue::Object(object) => match object.get(key) {
-                Some(JsonValue::String(text)) => text.clone(),
-                other => panic!("{key}: {other:?}"),
-            },
-            other => panic!("{other:?}"),
-        }
+    fn field<'a>(value: &'a JsonValue, key: &str) -> &'a str {
+        str_prop(value, key).unwrap_or_else(|| panic!("{key}: {value:?}"))
     }
 
     #[test]
@@ -146,22 +141,19 @@ mod tests {
 
     #[test]
     fn codex_has_two_steps_and_chatgpt_none() {
-        let codex = field(&login_window_text(Lang::Ko, "codex").unwrap(), "guide");
-        assert!(codex.contains("\n2. 브라우저가 열리지 않으면"));
-        assert!(!codex.contains("\n3. "));
-        let chatgpt = field(&login_window_text(Lang::En, "chatgpt").unwrap(), "guide");
-        assert!(chatgpt.ends_with("program.\n"));
+        let codex = login_window_text(Lang::Ko, "codex").unwrap();
+        assert!(field(&codex, "guide").contains("\n2. 브라우저가 열리지 않으면"));
+        assert!(!field(&codex, "guide").contains("\n3. "));
+        let chatgpt = login_window_text(Lang::En, "chatgpt").unwrap();
+        assert!(field(&chatgpt, "guide").ends_with("program.\n"));
         assert!(login_window_text(Lang::En, "other").is_none());
     }
 
     #[test]
     fn pages_carry_the_html_language() {
         let pages = chat_gpt_sign_in_pages(Lang::Ko);
-        let done = match &pages {
-            JsonValue::Object(object) => object.get("done").unwrap().clone(),
-            _ => panic!(),
-        };
-        assert_eq!(field(&done, "lang"), "ko-KR");
-        assert_eq!(field(&done, "title"), "연결됨");
+        let done = obj_prop(&pages, "done").unwrap();
+        assert_eq!(field(done, "lang"), "ko-KR");
+        assert_eq!(field(done, "title"), "연결됨");
     }
 }

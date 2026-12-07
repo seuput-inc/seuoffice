@@ -21,8 +21,8 @@ use super::edit_text::{
 };
 use super::registry::{
     OpContext, SlideTarget, array_field, ensure_op, ensure_text_element, field, has_group, ipc_obj,
-    nonnull, op_name, parse_link_value, present, record, resolve_element, resolve_element_id,
-    resolve_group, resolve_group_child, resolve_slide, slide_elements, str_field, text,
+    locate, nonnull_field, op_name, opt_field, parse_link_value, record, resolve_element,
+    resolve_group, resolve_slide, str_field, text,
 };
 
 fn edit_paragraphs(op: &IpcValue) -> &[IpcValue] {
@@ -32,7 +32,7 @@ fn edit_paragraphs(op: &IpcValue) -> &[IpcValue] {
 fn validate_links(op: &IpcValue) -> Result<(), String> {
     for p in edit_paragraphs(op) {
         for r in array_field(p, "runs").unwrap_or(&[]) {
-            if let Some(link) = field(r, "link").filter(|v| nonnull(Some(v))) {
+            if let Some(link) = nonnull_field(r, "link") {
                 parse_link_value(link, "setText", "runs[].link")?;
             }
         }
@@ -52,7 +52,7 @@ fn resolve_target(
     } else {
         let (target, index) = resolve_element(ctx, op, allow_part)?;
         if only_text {
-            ensure_text_element(op, &slide_elements(ctx.slide(&target))[index])?;
+            ensure_text_element(op, ctx.element(&target, index))?;
         }
     }
     Ok(())
@@ -78,20 +78,6 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
         })(),
         _ => return None,
     })
-}
-
-fn locate(
-    ctx: &mut OpContext<'_>,
-    op: &IpcValue,
-    allow_part: bool,
-) -> Result<(SlideTarget, Option<String>, String), String> {
-    if has_group(op) {
-        let (target, group, id) = resolve_group_child(ctx, op)?;
-        Ok((target, Some(group), id))
-    } else {
-        let (target, _, id) = resolve_element_id(ctx, op, allow_part)?;
-        Ok((target, None, id))
-    }
 }
 
 fn text_element_mut<'a>(
@@ -162,13 +148,14 @@ fn apply_font(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
     let (target, group, id) = locate(ctx, op, false)?;
     let font = field(op, "font").ok_or("missing font")?;
     let patch = format::font_patch(font);
-    let step = field(font, "fontSizeStep").filter(|v| present(Some(v)));
+    let step = opt_field(font, "fontSizeStep");
     let mapper = |size| format::font_step(step.expect("validated step"), size);
     let size_map = step.map(|_| &mapper as &dyn Fn(Option<f64>) -> f64);
-    let ok = if let Some(group) = group {
-        deck::set_group_child_font(ctx.slide_mut(&target), &group, &id, &patch, size_map)?
-    } else {
-        deck::set_element_font(ctx.slide_mut(&target), &id, &patch, size_map)?
+    let ok = match group {
+        Some(group) => {
+            deck::set_group_child_font(ctx.slide_mut(&target), &group, &id, &patch, size_map)?
+        }
+        None => deck::set_element_font(ctx.slide_mut(&target), &id, &patch, size_map)?,
     };
     ensure_op!(
         ok,
@@ -177,6 +164,19 @@ fn apply_font(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
     let mut result = record(op);
     result.after = font.clone();
     Ok(result)
+}
+
+fn set_para_format(
+    slide: &mut Slide,
+    group: Option<&str>,
+    id: &str,
+    patch: &ParagraphFormatPatch,
+    indices: Option<&[f64]>,
+) -> Result<bool, String> {
+    match group {
+        Some(g) => deck::set_group_child_paragraph_format(slide, g, id, patch, indices),
+        None => deck::set_element_paragraph_format(slide, id, patch, indices),
+    }
 }
 
 fn apply_format(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, String> {
@@ -197,11 +197,7 @@ fn apply_format(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Str
         image,
         &mut HashMap::new(),
     )?;
-    let ok = if let Some(group) = group {
-        deck::set_group_child_paragraph_format(ctx.slide_mut(&target), &group, &id, &patch, None)?
-    } else {
-        deck::set_element_paragraph_format(ctx.slide_mut(&target), &id, &patch, None)?
-    };
+    let ok = set_para_format(ctx.slide_mut(&target), group.as_deref(), &id, &patch, None)?;
     ensure_op!(
         ok,
         "op \"setParagraphFormat\": element \"{id}\" has no paragraphs to format."
@@ -369,22 +365,13 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
             &mut landed,
         )?;
         let indices = [index as f64];
-        if let Some(group_id) = &group {
-            deck::set_group_child_paragraph_format(
-                ctx.slide_mut(&target),
-                group_id,
-                &id,
-                &fmt.patch,
-                Some(&indices),
-            )?;
-        } else {
-            deck::set_element_paragraph_format(
-                ctx.slide_mut(&target),
-                &id,
-                &fmt.patch,
-                Some(&indices),
-            )?;
-        }
+        set_para_format(
+            ctx.slide_mut(&target),
+            group.as_deref(),
+            &id,
+            &fmt.patch,
+            Some(&indices),
+        )?;
     }
     let current = deck::patch_slide_xml(ctx.slide_mut(&target));
     let path = ctx.slide(&target).path.as_deref().unwrap_or("").to_owned();

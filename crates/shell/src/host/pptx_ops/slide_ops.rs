@@ -34,19 +34,20 @@ use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::registry::{
     OpContext, array_field, bool_field, decode_media_bytes, ensure_op, field, ipc_obj,
-    is_hex_digits, is_true, nonempty_str, nonneg_int, nonnull, now_ms, num, num_field, obj,
-    op_name, present, record, resolve_media_ext, resolve_slide_index, str_field, string, text,
+    is_finite_field, is_hex_digits, is_nonneg_int, is_obj_or_arr, is_true, map_str, nonempty_str,
+    nonneg_int, nonnull, now_ms, num, num_field, num_v, obj, op_in, op_name, present, record,
+    resolve_media_ext, resolve_slide_index, str_field, str_owned, string, text,
 };
 
 fn idx(i: usize) -> IpcValue {
-    ipc_obj! { "index" => IpcValue::Number(i as f64) }
+    ipc_obj! { "index" => num_v(i as f64) }
 }
 
 fn section_value(s: SectionInfo) -> IpcValue {
     ipc_obj! {
         "id" => text(s.id),
         "name" => text(s.name),
-        "slideIndices" => IpcValue::Array(s.slide_indices.into_iter().map(|i| IpcValue::Number(i as f64)).collect()),
+        "slideIndices" => IpcValue::Array(s.slide_indices.into_iter().map(|i| num_v(i as f64)).collect()),
     }
 }
 
@@ -74,6 +75,10 @@ fn json_value(value: &IpcValue) -> Result<serde_json::Value, String> {
         }
         _ => return Err("unsupported value in slide payload".into()),
     })
+}
+
+fn decode_json<T: jscompat::serde::de::DeserializeOwned>(value: &IpcValue) -> Result<T, String> {
+    serde_json::from_value(json_value(value)?).map_err(|e| e.to_string())
 }
 
 fn check_color(op: &IpcValue, key: &str) -> Result<(), String> {
@@ -112,8 +117,8 @@ fn repaint(ctx: &mut OpContext<'_>, index: usize, fill: Fill) {
             .text
             .as_ref()
             .and_then(|b| b.paragraphs.as_ref())
-            .is_some_and(|p| {
-                p.iter().any(|p| {
+            .is_some_and(|ps| {
+                ps.iter().any(|p| {
                     p.runs.as_ref().is_some_and(|runs| {
                         runs.iter()
                             .any(|r| !r.text.as_deref().unwrap_or("").trim().is_empty())
@@ -137,9 +142,7 @@ fn repaint(ctx: &mut OpContext<'_>, index: usize, fill: Fill) {
 }
 
 fn has_layout(op: &IpcValue) -> bool {
-    ["layout", "layoutPath"]
-        .iter()
-        .any(|key| nonnull(field(op, key)))
+    nonnull(field(op, "layout")) || nonnull(field(op, "layoutPath"))
 }
 
 fn layout(op: &IpcValue, ctx: &OpContext<'_>) -> Result<String, String> {
@@ -157,19 +160,22 @@ fn layout(op: &IpcValue, ctx: &OpContext<'_>) -> Result<String, String> {
         field(op, "layoutPath")
     };
     if let Some(n) = num(reference) {
-        if let Some(found) = nonneg_int(reference).and_then(|i| layouts.get(i)) {
-            return Ok(found.path.clone());
-        }
-        return Err(format!(
-            "op \"{name}\": layout index {n} is out of range (0-{}). Layouts: [{available}].",
-            layouts.len() as isize - 1
-        ));
+        return nonneg_int(reference)
+            .and_then(|i| layouts.get(i))
+            .map(|found| found.path.clone())
+            .ok_or_else(|| {
+                format!(
+                    "op \"{name}\": layout index {n} is out of range (0-{}). Layouts: [{available}].",
+                    layouts.len() as isize - 1
+                )
+            });
     }
-    let Some(reference) = reference.and_then(string).filter(|s| !s.trim().is_empty()) else {
-        return Err(format!(
-            "op \"{name}\" needs \"layout\": a layout name or 0-based index. Layouts: [{available}]."
-        ));
-    };
+    let reference = reference
+        .and_then(string)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            format!("op \"{name}\" needs \"layout\": a layout name or 0-based index. Layouts: [{available}].")
+        })?;
     if let Some(found) = layouts.iter().find(|l| l.path == reference) {
         return Ok(found.path.clone());
     }
@@ -192,80 +198,54 @@ fn layout(op: &IpcValue, ctx: &OpContext<'_>) -> Result<String, String> {
 
 fn transition(op: &IpcValue) -> Option<SlideTransitionKind> {
     use SlideTransitionKind::*;
-    Some(match str_field(op, "kind")? {
-        "none" => None,
-        "morph" => Morph,
-        "fade" => Fade,
-        "push" => Push,
-        "wipe" => Wipe,
-        "split" => Split,
-        "circle" => Circle,
-        "cover" => Cover,
-        "pull" => Pull,
-        "dissolve" => Dissolve,
-        "zoom" => Zoom,
-        "random" => Random,
-        _ => return Option::None,
-    })
+    map_str!(str_field(op, "kind")?,
+        "none" => None, "morph" => Morph, "fade" => Fade, "push" => Push, "wipe" => Wipe,
+        "split" => Split, "circle" => Circle, "cover" => Cover, "pull" => Pull,
+        "dissolve" => Dissolve, "zoom" => Zoom, "random" => Random,
+    )
 }
 
-const NAMES: &[&str] = &[
-    "deleteSlide",
-    "duplicateSlide",
-    "addBlankSlide",
-    "addSlideWithLayout",
-    "pasteSlide",
-    "insertSlidePptx",
-    "moveSlide",
-    "setSlideLayout",
-    "setSlideSize",
-    "setBackground",
-    "setHidden",
-    "setTransition",
-    "setAdvanceTime",
-    "setNotes",
-    "addComment",
-    "deleteComment",
-    "findReplace",
-    "applyHeaderFooter",
-    "applyTheme",
-    "setSections",
-    "addSection",
-    "renameSection",
-    "removeSection",
-    "moveSection",
-];
+fn is_slide_op(name: &str) -> bool {
+    op_in(
+        name,
+        "deleteSlide duplicateSlide addBlankSlide addSlideWithLayout pasteSlide insertSlidePptx \
+         moveSlide setSlideLayout setSlideSize setBackground setHidden setTransition \
+         setAdvanceTime setNotes addComment deleteComment findReplace applyHeaderFooter \
+         applyTheme setSections addSection renameSection removeSection moveSection",
+    )
+}
 
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     let name = op_name(op);
-    NAMES.contains(&name).then(|| {
+    is_slide_op(name).then(|| {
         match name {
-            "applyHeaderFooter" if !matches!(field(op, "settings"), Some(IpcValue::Object(_) | IpcValue::Array(_))) => {
-                return Err("op \"applyHeaderFooter\" needs \"settings\".".into());
-            }
+            "applyHeaderFooter" => ensure_op!(
+                is_obj_or_arr(field(op, "settings")),
+                "op \"applyHeaderFooter\" needs \"settings\"."
+            ),
             "applyTheme" => {
-                if nonempty_str(op, "name").is_none() {
-                    return Err("op \"applyTheme\" needs \"name\": the theme name.".into());
-                }
+                ensure_op!(nonempty_str(op, "name").is_some(), "op \"applyTheme\" needs \"name\": the theme name.");
                 let Some(IpcValue::Object(colors)) = field(op, "colors") else {
                     return Err("op \"applyTheme\" needs \"colors\": a scheme-slot → \"#RRGGBB\" record (dk1/lt1/dk2/lt2/accent1..6/hlink/folHlink).".into());
                 };
                 for (key, value) in colors {
-                    if !string(value).is_some_and(|s| is_hex_digits(s.trim(), false)) {
-                        return Err(format!("op \"applyTheme\": colors.{key} must be a \"#RRGGBB\" string."));
-                    }
+                    ensure_op!(
+                        string(value).is_some_and(|s| is_hex_digits(s.trim(), false)),
+                        "op \"applyTheme\": colors.{key} must be a \"#RRGGBB\" string."
+                    );
                 }
             }
             "addComment" => {
                 resolve_slide_index(ctx, op)?;
-                if nonempty_str(op, "text").is_none() { return Err("op \"addComment\" needs \"text\".".into()); }
-                if nonempty_str(op, "author").is_none() { return Err("op \"addComment\" needs \"author\".".into()); }
+                ensure_op!(nonempty_str(op, "text").is_some(), "op \"addComment\" needs \"text\".");
+                ensure_op!(nonempty_str(op, "author").is_some(), "op \"addComment\" needs \"author\".");
             }
             "deleteComment" => {
                 resolve_slide_index(ctx, op)?;
-                if num_field(op, "authorId").is_none() || num_field(op, "idx").is_none() {
-                    return Err("op \"deleteComment\" needs \"authorId\" and \"idx\".".into());
-                }
+                ensure_op!(
+                    num_field(op, "authorId").is_some() && num_field(op, "idx").is_some(),
+                    "op \"deleteComment\" needs \"authorId\" and \"idx\"."
+                );
             }
             "setBackground" => {
                 resolve_slide_index(ctx, op)?;
@@ -274,20 +254,23 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
                     Some("gradient") => {
                         check_color(op, "from")?;
                         check_color(op, "to")?;
-                        if present(field(op, "angleDeg")) && !num_field(op, "angleDeg").is_some_and(f64::is_finite) {
-                            return Err("op \"setBackground\": \"angleDeg\" must be a finite number.".into());
-                        }
+                        ensure_op!(
+                            !present(field(op, "angleDeg")) || is_finite_field(op, "angleDeg"),
+                            "op \"setBackground\": \"angleDeg\" must be a finite number."
+                        );
                     }
                     Some("image") => {
                         let source = field(op, "source").ok_or("op \"setBackground\" image needs \"source\": {bytes, ext} or {mediaPath}.")?;
-                        if field(source, "bytes").is_none() && nonempty_str(source, "mediaPath").is_none() {
-                            return Err("op \"setBackground\" image needs \"source\": {bytes, ext} or {mediaPath}.".into());
-                        }
+                        ensure_op!(
+                            field(source, "bytes").is_some() || nonempty_str(source, "mediaPath").is_some(),
+                            "op \"setBackground\" image needs \"source\": {{bytes, ext}} or {{mediaPath}}."
+                        );
                         if nonnull(field(source, "bytes")) {
                             decode_media_bytes(field(source, "bytes"), "setBackground", "source.bytes")?;
-                            if resolve_media_ext(field(source, "bytes"), field(source, "ext"), false).is_none() {
-                                return Err("op \"setBackground\" image needs \"source.ext\".".into());
-                            }
+                            ensure_op!(
+                                resolve_media_ext(field(source, "bytes"), field(source, "ext"), false).is_some(),
+                                "op \"setBackground\" image needs \"source.ext\"."
+                            );
                         }
                     }
                     Some("reset" | "graphics") => {}
@@ -295,53 +278,55 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
                 }
             }
             "pasteSlide" => {
-                if num_field(op, "afterIndex").is_none() {
-                    return Err("op \"pasteSlide\" needs \"afterIndex\": the slide index to paste after.".into());
-                }
+                ensure_op!(
+                    num_field(op, "afterIndex").is_some(),
+                    "op \"pasteSlide\" needs \"afterIndex\": the slide index to paste after."
+                );
                 if str_field(op, "mode") == Some("picture") {
-                    if nonempty_str(op, "png").is_none() {
-                        return Err("op \"pasteSlide\" mode \"picture\" needs \"png\": base64 slide bitmap.".into());
-                    }
-                } else if !matches!(field(op, "bundle"), Some(IpcValue::Object(_) | IpcValue::Array(_))) {
-                    return Err("op \"pasteSlide\" needs \"bundle\": a copied slide bundle.".into());
+                    ensure_op!(
+                        nonempty_str(op, "png").is_some(),
+                        "op \"pasteSlide\" mode \"picture\" needs \"png\": base64 slide bitmap."
+                    );
+                } else {
+                    ensure_op!(
+                        is_obj_or_arr(field(op, "bundle")),
+                        "op \"pasteSlide\" needs \"bundle\": a copied slide bundle."
+                    );
                 }
             }
             "insertSlidePptx" => {
                 let source = field(op, "source");
-                if !matches!(source, Some(IpcValue::Object(_))) || source.and_then(|s| str_field(s, "slideXml")).is_none() {
-                    return Err("op \"insertSlidePptx\" needs \"source\": an extracted single-slide pptx (main-process payload).".into());
-                }
+                ensure_op!(
+                    matches!(source, Some(IpcValue::Object(_))) && source.and_then(|s| str_field(s, "slideXml")).is_some(),
+                    "op \"insertSlidePptx\" needs \"source\": an extracted single-slide pptx (main-process payload)."
+                );
                 for f in ["rels", "media", "layoutChain"] {
-                    if source.and_then(|s| array_field(s, f)).is_none() {
-                        return Err(format!("op \"insertSlidePptx\": \"source.{f}\" must be an array (may be empty)."));
-                    }
+                    ensure_op!(
+                        source.and_then(|s| array_field(s, f)).is_some(),
+                        "op \"insertSlidePptx\": \"source.{f}\" must be an array (may be empty)."
+                    );
                 }
                 let total = ctx.opened.deck.slides.len();
                 let at = field(op, "at");
-                if nonnull(at) && !num(at).is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= total as f64) {
-                    return Err(format!("op \"insertSlidePptx\": \"at\" is out of range (0-{total})."));
-                }
-                if is_true(op, "replace") && !num(at).is_some_and(|n| n < total as f64) {
-                    return Err("op \"insertSlidePptx\": \"replace\" needs \"at\" pointing at an existing slide.".into());
-                }
+                ensure_op!(
+                    !nonnull(at) || num(at).is_some_and(|n| is_nonneg_int(n) && n <= total as f64),
+                    "op \"insertSlidePptx\": \"at\" is out of range (0-{total})."
+                );
+                ensure_op!(
+                    !is_true(op, "replace") || num(at).is_some_and(|n| n < total as f64),
+                    "op \"insertSlidePptx\": \"replace\" needs \"at\" pointing at an existing slide."
+                );
             }
-            "setSections" if array_field(op, "sections").is_none() => {
-                return Err("op \"setSections\" needs \"sections\".".into());
-            }
-            "applyHeaderFooter" | "setSections" | "addSection" | "renameSection" | "removeSection" | "moveSection" => {}
+            "setSections" => ensure_op!(array_field(op, "sections").is_some(), "op \"setSections\" needs \"sections\"."),
+            "addSection" | "renameSection" | "removeSection" | "moveSection" => {}
             "findReplace" => {
-                if nonempty_str(op, "find").is_none() {
-                    return Err("op \"findReplace\" needs \"find\": a non-empty search string.".into());
-                }
-                if str_field(op, "replace").is_none() {
-                    return Err("op \"findReplace\" needs \"replace\".".into());
-                }
+                ensure_op!(nonempty_str(op, "find").is_some(), "op \"findReplace\" needs \"find\": a non-empty search string.");
+                ensure_op!(str_field(op, "replace").is_some(), "op \"findReplace\" needs \"replace\".");
             }
-            "setSlideSize" => {
-                if !["cx", "cy"].iter().all(|k| num_field(op, k).is_some_and(|n| n.is_finite() && n > 0.0)) {
-                    return Err("op \"setSlideSize\" needs \"cx\"/\"cy\" (EMU).".into());
-                }
-            }
+            "setSlideSize" => ensure_op!(
+                ["cx", "cy"].iter().all(|k| num_field(op, k).is_some_and(|n| n.is_finite() && n > 0.0)),
+                "op \"setSlideSize\" needs \"cx\"/\"cy\" (EMU)."
+            ),
             "addSlideWithLayout" => {
                 if present(field(op, "target").and_then(|t| field(t, "slide"))) {
                     resolve_slide_index(ctx, op)?;
@@ -351,13 +336,20 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
             _ => {
                 resolve_slide_index(ctx, op)?;
                 match name {
-                    "moveSlide" if num_field(op, "to").is_none() => return Err("op \"moveSlide\" needs \"to\": a slide index.".into()),
-                    "setSlideLayout" if has_layout(op) => { layout(op, ctx)?; }
-                    "setTransition" if transition(op).is_none() => return Err("op \"setTransition\" needs \"kind\": one of [none, morph, fade, push, wipe, split, circle, cover, pull, dissolve, zoom, random].".into()),
-                    "setAdvanceTime" if !matches!(field(op, "ms"), Some(IpcValue::Null)) && !num_field(op, "ms").is_some_and(|n| n.is_finite() && n >= 0.0) => {
-                        return Err("op \"setAdvanceTime\" needs \"ms\": non-negative milliseconds, or null to clear.".into());
+                    "moveSlide" => ensure_op!(num_field(op, "to").is_some(), "op \"moveSlide\" needs \"to\": a slide index."),
+                    "setSlideLayout" if has_layout(op) => {
+                        layout(op, ctx)?;
                     }
-                    "setNotes" if str_field(op, "text").is_none() => return Err("op \"setNotes\" needs \"text\".".into()),
+                    "setTransition" => ensure_op!(
+                        transition(op).is_some(),
+                        "op \"setTransition\" needs \"kind\": one of [none, morph, fade, push, wipe, split, circle, cover, pull, dissolve, zoom, random]."
+                    ),
+                    "setAdvanceTime" => ensure_op!(
+                        matches!(field(op, "ms"), Some(IpcValue::Null))
+                            || num_field(op, "ms").is_some_and(|n| n.is_finite() && n >= 0.0),
+                        "op \"setAdvanceTime\" needs \"ms\": non-negative milliseconds, or null to clear."
+                    ),
+                    "setNotes" => ensure_op!(str_field(op, "text").is_some(), "op \"setNotes\" needs \"text\"."),
                     _ => {}
                 }
             }
@@ -368,20 +360,21 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
 
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
     let name = op_name(op);
-    NAMES.contains(&name).then(|| {
+    is_slide_op(name).then(|| {
         let mut r = record(op);
         match name {
             "applyHeaderFooter" => {
                 let settings = field(op, "settings").unwrap();
-                let opts: HeaderFooterOptions = serde_json::from_value(json_value(settings)?).map_err(|e| e.to_string())?;
-                if !apply_header_footer(ctx.opened, &opts, None, now_ms()?)? {
-                    return Err("op \"applyHeaderFooter\": nothing changed (same settings as before).".into());
-                }
+                let opts: HeaderFooterOptions = decode_json(settings)?;
+                ensure_op!(
+                    apply_header_footer(ctx.opened, &opts, None, now_ms()?)?,
+                    "op \"applyHeaderFooter\": nothing changed (same settings as before)."
+                );
                 r.after = settings.clone();
                 return Ok(r);
             }
             "applyTheme" => {
-                let spec: ThemeSpec = serde_json::from_value(json_value(op)?).map_err(|e| e.to_string())?;
+                let spec: ThemeSpec = decode_json(op)?;
                 commit_saved(ctx.opened);
                 let patched = apply_theme_to_archive(&mut ctx.opened.archive, &spec);
                 let deck = pptx_engine::theme_apply::Deck {
@@ -404,9 +397,9 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     }
                 }
                 r.after = ipc_obj! {
-                    "patched" => IpcValue::Number(patched as f64),
-                    "remapped" => IpcValue::Number(remapped as f64),
-                    "backgrounds" => IpcValue::Number(backgrounds as f64),
+                    "patched" => num_v(patched as f64),
+                    "remapped" => num_v(remapped as f64),
+                    "backgrounds" => num_v(backgrounds as f64),
                 };
                 return Ok(r);
             }
@@ -416,7 +409,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 let mut after = vec![("kind", text(kind))];
                 match kind {
                     "solid" => {
-                        let color = str_field(op, "color").unwrap().to_owned();
+                        let color = str_owned(op, "color").unwrap();
                         background::set_slide_background(ctx.opened, i, &SlideBackgroundFill::Color(color.clone()))?;
                         repaint(ctx, i, Fill::Solid { color });
                     }
@@ -468,9 +461,10 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 let after = num_field(op, "afterIndex").unwrap();
                 if str_field(op, "mode") == Some("picture") {
                     let len = ctx.opened.deck.slides.len();
-                    if len == 0 || !after.is_finite() || after.fract() != 0.0 {
-                        return Err("op \"pasteSlide\": no anchor slide for the bitmap.".into());
-                    }
+                    ensure_op!(
+                        len > 0 && after.is_finite() && after.fract() == 0.0,
+                        "op \"pasteSlide\": no anchor slide for the bitmap."
+                    );
                     let anchor = after.max(0.0).min((len - 1) as f64) as usize;
                     let clean: String = str_field(op, "png")
                         .unwrap()
@@ -492,8 +486,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     r.created = Some(vec![text(picture.id.as_deref().unwrap_or_default())]);
                     r.after = idx(anchor);
                 } else {
-                    let bundle: SlideBundle = serde_json::from_value(json_value(field(op, "bundle").unwrap())?)
-                        .map_err(|e| e.to_string())?;
+                    let bundle: SlideBundle = decode_json(field(op, "bundle").unwrap())?;
                     let opts = PasteSlideOptions { keep_source_formatting: Some(str_field(op, "mode") == Some("source")) };
                     let created = paste_slide(ctx.opened, after, &bundle, Some(&opts))?
                         .ok_or("op \"pasteSlide\": the copied slide could not be pasted.")?;
@@ -502,8 +495,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 return Ok(r);
             }
             "insertSlidePptx" => {
-                let source: MergeSlideSource = serde_json::from_value(json_value(field(op, "source").unwrap())?)
-                    .map_err(|e| e.to_string())?;
+                let source: MergeSlideSource = decode_json(field(op, "source").unwrap())?;
                 let total = ctx.opened.deck.slides.len();
                 let created = merge_slide_from_source(ctx.opened, &source, &MergeSlideOptions::default())?
                     .ok_or("op \"insertSlidePptx\": the source page could not be merged.")?;
@@ -513,14 +505,16 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 autofit_generated_text_boxes(slide);
                 let id = slide_durable_id(slide);
                 let at = num_field(op, "at").map(|n| n as usize);
-                if let Some(at) = at.filter(|at| *at < total)
-                    && !move_slide(ctx.opened, total as f64, at as f64, &mut jscompat::random_uuid)?
-                {
-                    return Err("op \"insertSlidePptx\": positioning the new page failed.".into());
+                if let Some(at) = at.filter(|at| *at < total) {
+                    ensure_op!(
+                        move_slide(ctx.opened, total as f64, at as f64, &mut jscompat::random_uuid)?,
+                        "op \"insertSlidePptx\": positioning the new page failed."
+                    );
                 }
-                if is_true(op, "replace") && !delete_slide(ctx.opened, (at.unwrap() + 1) as f64)? {
-                    return Err("op \"insertSlidePptx\": removing the replaced page failed.".into());
-                }
+                ensure_op!(
+                    !is_true(op, "replace") || delete_slide(ctx.opened, (at.unwrap() + 1) as f64)?,
+                    "op \"insertSlidePptx\": removing the replaced page failed."
+                );
                 r.created = Some(vec![text(id)]);
                 r.after = idx(at.unwrap_or(total));
                 return Ok(r);
@@ -531,36 +525,39 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     match_case: bool_field(op, "matchCase"),
                     first_only: bool_field(op, "firstOnly"),
                     slide_index: num_field(op, "slideIndex"),
-                    element_id: str_field(op, "elementId").map(str::to_owned),
+                    element_id: str_owned(op, "elementId"),
                     skip_withheld: Some(ctx.withhold),
                 };
                 let result = replace_all_in_deck(&mut ctx.opened.deck, find, replace, &opts)?;
-                if result.count == 0 {
-                    return Err(format!("op \"findReplace\": \"{find}\" was not found anywhere in the deck."));
-                }
+                ensure_op!(
+                    result.count > 0,
+                    "op \"findReplace\": \"{find}\" was not found anywhere in the deck."
+                );
                 r.after = ipc_obj! {
-                    "count" => IpcValue::Number(result.count as f64),
-                    "changedSlides" => IpcValue::Array(result.changed_slides.into_iter().map(|i| IpcValue::Number(i as f64)).collect()),
+                    "count" => num_v(result.count as f64),
+                    "changedSlides" => IpcValue::Array(result.changed_slides.into_iter().map(|i| num_v(i as f64)).collect()),
                 };
                 return Ok(r);
             }
             "setSections" | "addSection" | "renameSection" | "removeSection" | "moveSection" => {
                 let (id, label) = (str_field(op, "id").unwrap_or(""), str_field(op, "name").unwrap_or(""));
                 if name == "setSections" {
-                    let items = array_field(op, "sections").unwrap();
-                    let mut sections = Vec::with_capacity(items.len());
-                    for item in items {
-                        let values = array_field(item, "slideIndices").ok_or("invalid section slide indices")?;
-                        let indices = values
-                            .iter()
-                            .map(|v| nonneg_int(Some(v)).ok_or_else(|| "invalid section slide index".to_owned()))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        sections.push(SectionInfo {
-                            id: str_field(item, "id").unwrap_or("").to_owned(),
-                            name: str_field(item, "name").unwrap_or("").to_owned(),
-                            slide_indices: indices,
-                        });
-                    }
+                    let sections = array_field(op, "sections")
+                        .unwrap()
+                        .iter()
+                        .map(|item| {
+                            let values = array_field(item, "slideIndices").ok_or("invalid section slide indices")?;
+                            let slide_indices = values
+                                .iter()
+                                .map(|v| nonneg_int(Some(v)).ok_or("invalid section slide index"))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok::<_, String>(SectionInfo {
+                                id: str_field(item, "id").unwrap_or("").to_owned(),
+                                name: str_field(item, "name").unwrap_or("").to_owned(),
+                                slide_indices,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     set_sections(ctx.opened, &sections, &mut jscompat::random_uuid)?;
                     r.after = IpcValue::Bool(true);
                     return Ok(r);
@@ -576,19 +573,18 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                         &mut jscompat::random_uuid,
                     )?,
                 };
-                let Some(sections) = result else {
-                    return Err(format!("op \"{name}\": the section change was rejected."));
-                };
+                let sections = result.ok_or_else(|| format!("op \"{name}\": the section change was rejected."))?;
                 r.after = IpcValue::Array(sections.into_iter().map(section_value).collect());
                 return Ok(r);
             }
             "setSlideSize" => {
                 let (cx, cy) = (num_field(op, "cx").unwrap(), num_field(op, "cy").unwrap());
-                r.before = ipc_obj! { "cx" => IpcValue::Number(ctx.opened.deck.size.cx.0), "cy" => IpcValue::Number(ctx.opened.deck.size.cy.0) };
-                if !set_slide_size(ctx.opened, cx, cy)? {
-                    return Err("op \"setSlideSize\": the deck size could not be changed.".into());
-                }
-                r.after = ipc_obj! { "cx" => IpcValue::Number(cx), "cy" => IpcValue::Number(cy) };
+                r.before = ipc_obj! { "cx" => num_v(ctx.opened.deck.size.cx.0), "cy" => num_v(ctx.opened.deck.size.cy.0) };
+                ensure_op!(
+                    set_slide_size(ctx.opened, cx, cy)?,
+                    "op \"setSlideSize\": the deck size could not be changed."
+                );
+                r.after = ipc_obj! { "cx" => num_v(cx), "cy" => num_v(cy) };
                 return Ok(r);
             }
             _ => {}
@@ -614,17 +610,16 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
             }
             "addSlideWithLayout" => {
                 let path = layout(op, ctx)?;
-                let Some(created) = insert_slide_with_layout(ctx.opened, i, &path)? else {
-                    return Err(format!("op \"addSlideWithLayout\": layout \"{path}\" could not be applied."));
-                };
+                let created = insert_slide_with_layout(ctx.opened, i, &path)?
+                    .ok_or_else(|| format!("op \"addSlideWithLayout\": layout \"{path}\" could not be applied."))?;
                 r.created = Some(vec![text(slide_durable_id(&ctx.opened.deck.slides[created]))]);
-                r.after = ipc_obj! { "index" => IpcValue::Number(i + 1.0), "layout" => text(path) };
+                r.after = ipc_obj! { "index" => num_v(i + 1.0), "layout" => text(path) };
             }
             "moveSlide" => {
                 let to = num_field(op, "to").unwrap();
                 ensure_op!(move_slide(ctx.opened, i, to, &mut jscompat::random_uuid)?, "op \"moveSlide\": cannot move slide {i} to {to}.");
                 r.before = idx(i as usize);
-                r.after = ipc_obj! { "index" => IpcValue::Number(to) };
+                r.after = ipc_obj! { "index" => num_v(to) };
             }
             "setSlideLayout" => {
                 let path = has_layout(op).then(|| layout(op, ctx)).transpose()?;
@@ -668,9 +663,9 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 let c = add_slide_comment(ctx.opened, i as usize, &opts, &dt)?
                     .ok_or_else(|| format!("op \"addComment\": the comment could not be added to slide {i}."))?;
                 r.after = ipc_obj! {
-                    "authorId" => IpcValue::Number(c.author_id.0), "author" => text(c.author),
+                    "authorId" => num_v(c.author_id.0), "author" => text(c.author),
                     "initials" => text(c.initials), "dt" => text(c.dt),
-                    "idx" => IpcValue::Number(c.idx.0), "text" => text(c.text),
+                    "idx" => num_v(c.idx.0), "text" => text(c.text),
                 };
             }
             "deleteComment" => {
@@ -688,13 +683,9 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
 
 #[cfg(test)]
 mod tests {
+    use super::super::registry::test_util::{deck, run};
     use super::*;
-    use shell_ipc_d1::slides::engine::{TxnRequest, TxnResult};
-    use std::collections::HashMap;
 
-    fn deck() -> pptx_engine::deck::OpenedPptx {
-        pptx_engine::deck::open_pptx(&pptx_engine::blank::create_blank_pptx(0.0).unwrap()).unwrap()
-    }
     fn operation(name: &str, slide: IpcValue, fields: Vec<(&str, IpcValue)>) -> IpcValue {
         let mut entries = vec![
             ("op", text(name)),
@@ -702,9 +693,6 @@ mod tests {
         ];
         entries.extend(fields);
         obj(entries)
-    }
-    fn run(deck: &mut pptx_engine::deck::OpenedPptx, ops: Vec<IpcValue>) -> TxnResult {
-        super::super::run_txn(deck, &mut HashMap::new(), &TxnRequest::atomic(ops))
     }
 
     #[test]
@@ -714,7 +702,7 @@ mod tests {
         assert!(
             run(
                 &mut deck,
-                vec![operation("duplicateSlide", IpcValue::Number(0.0), vec![])]
+                vec![operation("duplicateSlide", num_v(0.0), vec![])]
             )
             .applied
         );
@@ -726,7 +714,7 @@ mod tests {
             vec![operation(
                 "moveSlide",
                 text(&duplicate),
-                vec![("to", IpcValue::Number(0.0))],
+                vec![("to", num_v(0.0))],
             )],
         );
         assert!(result.applied);
@@ -752,8 +740,8 @@ mod tests {
             &mut deck,
             vec![operation(
                 "addSlideWithLayout",
-                IpcValue::Number(0.0),
-                vec![("layout", IpcValue::Number(0.0))],
+                num_v(0.0),
+                vec![("layout", num_v(0.0))],
             )],
         );
         assert!(result.applied);
@@ -766,8 +754,8 @@ mod tests {
                 &mut deck,
                 vec![operation(
                     "setSlideLayout",
-                    IpcValue::Number(1.0),
-                    vec![("layout", IpcValue::Number(0.0))]
+                    num_v(1.0),
+                    vec![("layout", num_v(0.0))]
                 )]
             )
             .applied
@@ -777,11 +765,8 @@ mod tests {
                 &mut deck,
                 vec![operation(
                     "setSlideSize",
-                    IpcValue::Number(0.0),
-                    vec![
-                        ("cx", IpcValue::Number(9000000.0)),
-                        ("cy", IpcValue::Number(6000000.0))
-                    ]
+                    num_v(0.0),
+                    vec![("cx", num_v(9000000.0)), ("cy", num_v(6000000.0))]
                 )]
             )
             .applied
@@ -805,7 +790,7 @@ mod tests {
         let entries = deck.archive.entries().clone();
         let result = run(
             &mut deck,
-            vec![operation("deleteSlide", IpcValue::Number(0.0), vec![])],
+            vec![operation("deleteSlide", num_v(0.0), vec![])],
         );
         assert!(!result.applied);
         assert!(

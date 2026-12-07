@@ -6,18 +6,15 @@
 //! a signature that does not match.
 
 use jscompat::{JsonValue, buffer_from_base64};
-use main_core::packages::ai_provider::jsval::{as_str, prop};
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents, UnparsedPublicKey,
 };
 
-fn member<'a>(jwk: &'a JsonValue, name: &str) -> Option<&'a str> {
-    as_str(prop(jwk, name))
-}
+use crate::host::net::str_prop;
 
 /// A base64url member of the JWK as bytes; `None` when it is missing or empty
 fn bytes_of(jwk: &JsonValue, name: &str) -> Option<Vec<u8>> {
-    let bytes = buffer_from_base64(member(jwk, name)?);
+    let bytes = buffer_from_base64(str_prop(jwk, name)?);
     (!bytes.is_empty()).then_some(bytes)
 }
 
@@ -27,7 +24,7 @@ pub fn signature_valid(
     signature: &[u8],
     jwk: &JsonValue,
 ) -> Result<bool, String> {
-    match member(jwk, "kty") {
+    match str_prop(jwk, "kty") {
         Some("RSA") => {
             let (Some(n), Some(e)) = (bytes_of(jwk, "n"), bytes_of(jwk, "e")) else {
                 return Err("Invalid JWK RSA key".to_owned());
@@ -44,7 +41,7 @@ pub fn signature_valid(
             let (Some(x), Some(y)) = (bytes_of(jwk, "x"), bytes_of(jwk, "y")) else {
                 return Err("Invalid JWK EC key".to_owned());
             };
-            if member(jwk, "crv") != Some("P-256") {
+            if str_prop(jwk, "crv") != Some("P-256") {
                 // a key of another curve is a key; ES256 is P-256 only
                 return Ok(false);
             }
@@ -100,70 +97,46 @@ mod tests {
         buffer_from_base64(text)
     }
 
+    fn check(alg: &str, sig: &[u8], key: &JsonValue) -> Result<bool, String> {
+        signature_valid(alg, DATA.as_bytes(), sig, key)
+    }
+
     #[test]
     fn a_good_rs256_signature_is_valid_and_a_flipped_byte_is_not() {
         let good = sig(RSA_SIG);
-        assert_eq!(
-            signature_valid("RS256", DATA.as_bytes(), &good, &rsa_key()),
-            Ok(true)
-        );
+        let key = rsa_key();
+        assert_eq!(check("RS256", &good, &key), Ok(true));
         let mut flipped = good.clone();
         flipped[10] ^= 1;
-        assert_eq!(
-            signature_valid("RS256", DATA.as_bytes(), &flipped, &rsa_key()),
-            Ok(false)
-        );
+        assert_eq!(check("RS256", &flipped, &key), Ok(false));
         // the signature of other data
-        assert_eq!(
-            signature_valid("RS256", b"other", &good, &rsa_key()),
-            Ok(false)
-        );
+        assert_eq!(signature_valid("RS256", b"other", &good, &key), Ok(false));
     }
 
     #[test]
     fn a_good_es256_signature_is_valid_and_a_flipped_byte_is_not() {
         let good = sig(EC_SIG);
+        let key = ec_key();
         assert_eq!(good.len(), 64);
-        assert_eq!(
-            signature_valid("ES256", DATA.as_bytes(), &good, &ec_key()),
-            Ok(true)
-        );
+        assert_eq!(check("ES256", &good, &key), Ok(true));
         let mut flipped = good.clone();
         flipped[40] ^= 1;
-        assert_eq!(
-            signature_valid("ES256", DATA.as_bytes(), &flipped, &ec_key()),
-            Ok(false)
-        );
+        assert_eq!(check("ES256", &flipped, &key), Ok(false));
         // not `r || s`: a short signature
-        assert_eq!(
-            signature_valid("ES256", DATA.as_bytes(), &good[..63], &ec_key()),
-            Ok(false)
-        );
+        assert_eq!(check("ES256", &good[..63], &key), Ok(false));
     }
 
     #[test]
     fn an_algorithm_the_key_does_not_serve_is_false_once_the_key_was_read() {
-        let rsa = sig(RSA_SIG);
-        let ec = sig(EC_SIG);
+        let (rsa, ec) = (sig(RSA_SIG), sig(EC_SIG));
+        let (rk, ek) = (rsa_key(), ec_key());
         for alg in ["HS256", "none", "PS256", ""] {
-            assert_eq!(
-                signature_valid(alg, DATA.as_bytes(), &rsa, &rsa_key()),
-                Ok(false)
-            );
-            assert_eq!(
-                signature_valid(alg, DATA.as_bytes(), &ec, &ec_key()),
-                Ok(false)
-            );
+            assert_eq!(check(alg, &rsa, &rk), Ok(false));
+            assert_eq!(check(alg, &ec, &ek), Ok(false));
         }
         // the other family's algorithm over a key that is valid
-        assert_eq!(
-            signature_valid("ES256", DATA.as_bytes(), &rsa, &rsa_key()),
-            Ok(false)
-        );
-        assert_eq!(
-            signature_valid("RS256", DATA.as_bytes(), &ec, &ec_key()),
-            Ok(false)
-        );
+        assert_eq!(check("ES256", &rsa, &rk), Ok(false));
+        assert_eq!(check("RS256", &ec, &ek), Ok(false));
     }
 
     #[test]
@@ -177,7 +150,7 @@ mod tests {
             r#"{}"#,
         ] {
             assert!(
-                signature_valid("RS256", DATA.as_bytes(), &good, &jwk(key.to_owned())).is_err(),
+                check("RS256", &good, &jwk(key.to_owned())).is_err(),
                 "{key}"
             );
         }

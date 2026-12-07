@@ -86,22 +86,16 @@ mod tests {
             ("ppt/slides/slide1.xml", "<a>one</a>"),
             ("[Content_Types].xml", "<types/>"),
         ]);
-        let entries = deck.open(&bytes).unwrap();
+        let entry = |name: &str, dir| DeckEntry {
+            name: name.into(),
+            dir,
+        };
         assert_eq!(
-            entries,
+            deck.open(&bytes).unwrap(),
             vec![
-                DeckEntry {
-                    name: "ppt/".into(),
-                    dir: true
-                },
-                DeckEntry {
-                    name: "ppt/slides/slide1.xml".into(),
-                    dir: false
-                },
-                DeckEntry {
-                    name: "[Content_Types].xml".into(),
-                    dir: false
-                },
+                entry("ppt/", true),
+                entry("ppt/slides/slide1.xml", false),
+                entry("[Content_Types].xml", false),
             ]
         );
         assert_eq!(deck.text(1).unwrap(), "<a>one</a>");

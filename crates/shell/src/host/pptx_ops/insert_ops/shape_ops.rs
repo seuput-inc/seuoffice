@@ -7,8 +7,8 @@ use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
 use super::super::registry::{
-    OpContext, ensure_op, field, nonempty_str, now_ms, num, num_field, op_name, parse_emu_rect,
-    present, record, resolve_slide, str_field, string,
+    OpContext, ensure_op, field, map_str, nonempty_str, now_ms, num, num_field, op_name, opt_field,
+    parse_emu_rect, record, resolve_slide, str_field, str_owned, string,
 };
 
 fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> {
@@ -18,7 +18,7 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
         nonempty_str(op, "kind").is_some(),
         "op \"addElement\" needs \"kind\": \"textbox\" or a preset geometry name."
     );
-    if let Some(v) = field(op, "adjustments").filter(|v| present(Some(v))) {
+    if let Some(v) = opt_field(op, "adjustments") {
         let finite = |v| num(Some(v)).is_some_and(f64::is_finite);
         let valid = match v {
             IpcValue::Object(fields) => fields.iter().all(|(_, v)| finite(v)),
@@ -30,10 +30,7 @@ fn validate_inner(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<(), String> 
             "op \"addElement\": \"adjustments\" must map avLst guide names to finite numbers, e.g. {{adj: 25000}} for roundRect corner radius."
         );
     }
-    if let Some(v) = field(op, "bodyPr")
-        .and_then(|v| field(v, "autoFit"))
-        .filter(|v| present(Some(v)))
-    {
+    if let Some(v) = field(op, "bodyPr").and_then(|v| opt_field(v, "autoFit")) {
         ensure_op!(
             matches!(string(v), Some("shrink" | "resize")),
             "op \"addElement\": \"bodyPr.autoFit\" must be \"shrink\" (fit text on overflow) or \"resize\" (grow the shape)."
@@ -61,36 +58,23 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
         let adjustments = match field(op, "adjustments") {
             Some(IpcValue::Object(a)) => {
                 let mut obj = JsObject::new();
-                for (key, value) in a {
-                    if let Some(n) = num(Some(value)) {
-                        obj.set(key, JsNum(n));
-                    }
+                for (k, v) in a {
+                    if let Some(n) = num(Some(v)) { obj.set(k, JsNum(n)); }
                 }
                 Some(obj)
             }
             Some(IpcValue::Array(a)) => {
                 let mut obj = JsObject::new();
-                for (index, value) in a.iter().enumerate() {
-                    if let Some(n) = num(Some(value)) {
-                        obj.set(index.to_string(), JsNum(n));
-                    }
+                for (i, v) in a.iter().enumerate() {
+                    if let Some(n) = num(Some(v)) { obj.set(i.to_string(), JsNum(n)); }
                 }
                 Some(obj)
             }
             _ => None,
         };
         let body_pr = field(op, "bodyPr").map(|v| NewElementBodyPr {
-            wrap: match str_field(v, "wrap") {
-                Some("square") => Some(BodyWrap::Square),
-                Some("none") => Some(BodyWrap::None),
-                _ => None,
-            },
-            anchor: match str_field(v, "anchor") {
-                Some("t") => Some(CellAnchor::T),
-                Some("ctr") => Some(CellAnchor::Ctr),
-                Some("b") => Some(CellAnchor::B),
-                _ => None,
-            },
+            wrap: str_field(v, "wrap").and_then(|s| map_str!(s, "square" => BodyWrap::Square, "none" => BodyWrap::None)),
+            anchor: str_field(v, "anchor").and_then(|s| map_str!(s, "t" => CellAnchor::T, "ctr" => CellAnchor::Ctr, "b" => CellAnchor::B)),
             insets_emu: field(v, "insetsEmu").and_then(|i| {
                 Some(Insets {
                     l: JsNum(num_field(i, "l")?),
@@ -99,11 +83,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     b: JsNum(num_field(i, "b")?),
                 })
             }),
-            auto_fit: match str_field(v, "autoFit") {
-                Some("shrink") => Some(BodyAutoFit::Shrink),
-                Some("resize") => Some(BodyAutoFit::Resize),
-                _ => None,
-            },
+            auto_fit: str_field(v, "autoFit").and_then(|s| map_str!(s, "shrink" => BodyAutoFit::Shrink, "resize" => BodyAutoFit::Resize)),
         });
         let stroke = field(op, "stroke").and_then(|v| {
             Some(NewStroke {
@@ -115,24 +95,16 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
             kind: str_field(op, "kind").unwrap_or("").into(),
             offset: parse_emu_rect(op, "offset", false)?,
             paragraphs,
-            fill_color: str_field(op, "fill").map(str::to_owned),
+            fill_color: str_owned(op, "fill"),
             stroke,
             body_pr,
             adjustments,
             flip_h: None,
             flip_v: None,
         };
-        let el = insert::add_element(
-            ctx.slide_mut(&target),
-            &options,
-            &jscompat::random_uuid(),
-            now_ms()?,
-        )?;
+        let el = insert::add_element(ctx.slide_mut(&target), &options, &jscompat::random_uuid(), now_ms()?)?;
         let mut result = record(op);
-        result.created =
-            Some(vec![el.id.as_ref().map_or(IpcValue::Undefined, |id| {
-                IpcValue::String(id.clone())
-            })]);
+        result.created = Some(vec![el.id.as_ref().map_or(IpcValue::Undefined, |id| IpcValue::String(id.clone()))]);
         Ok(result)
     })
 }

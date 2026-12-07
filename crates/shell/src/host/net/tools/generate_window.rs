@@ -77,6 +77,20 @@ struct Entry {
 }
 
 impl Entry {
+    fn new(watch_theme: bool) -> Self {
+        Self {
+            identity: Arc::new(Identity {
+                created: OnceLock::new(),
+                closed: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                watch_theme: AtomicBool::new(watch_theme),
+                pending: CancelToken::default(),
+            }),
+            binding: Arc::new(Mutex::new(Binding::Waiting)),
+            first_events: Arc::new(OnceLock::new()),
+        }
+    }
+
     fn created(&self) -> Result<&Created, String> {
         self.identity
             .created
@@ -158,16 +172,9 @@ impl GenerateWindows {
         }
     }
 
-    fn closed_proof<'a>(
-        &self,
-        authority: &'a GenerateAuthority,
-    ) -> Result<&'a WindowProof, String> {
-        cleanup_proof(authority)
-    }
-
     pub(super) fn check_authority(&self, authority: &GenerateAuthority) -> Result<(), String> {
         if authority.is_closed_event() {
-            return self.closed_proof(authority).map(|_| ());
+            return cleanup_proof(authority).map(|_| ());
         }
         authority.check_cancelled()?;
         let context = authority
@@ -313,6 +320,26 @@ impl GenerateWindows {
         .ok_or_else(|| LOST.into())
     }
 
+    fn run_source_ui<T: Send + 'static>(
+        &self,
+        authority: &GenerateAuthority,
+        work: impl FnOnce(HostContext) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let source = self.source(authority)?;
+        let cancel = authority.cancel.clone();
+        let cx = self.cx.clone();
+        on_ui(&self.cx.ui, move || {
+            native_owner::run_accepted_ui_pair(
+                cx.ui.as_ref(),
+                &source,
+                &source,
+                &cancel,
+                &cancel,
+                || work(cx.clone()),
+            )?
+        })
+    }
+
     fn discard_failed_window(
         views: Arc<crate::views::ViewTable>,
         lifecycle: Arc<crate::views::NativeWindowLifecycle>,
@@ -337,7 +364,6 @@ impl GenerateWindows {
     ) -> Result<WindowId, String> {
         let source = self.source(authority)?;
         let cancel = authority.cancel.clone();
-        let cx = self.cx.clone();
         let options = options.clone();
         let entries = self.entries.clone();
         let reserve = native_owner::with_owner_effect(&source, &cancel, || {
@@ -349,292 +375,263 @@ impl GenerateWindows {
         })
         .ok_or_else(|| LOST.to_owned())?;
         let reserved = reserve()?;
-        let lifecycle = reserved.window_lifecycle.clone();
-        let failed_window = reserved.window;
-        let failed_view = reserved.view;
-        let failed_generation = reserved.created.clone();
+        let (lifecycle, failed_window, failed_view, failed_generation) = (
+            reserved.window_lifecycle.clone(),
+            reserved.window,
+            reserved.view,
+            reserved.created.clone(),
+        );
+        let discard = || {
+            Self::discard_failed_window(
+                self.cx.views.clone(),
+                lifecycle.clone(),
+                failed_window,
+                failed_view,
+                failed_generation.clone(),
+            );
+        };
         let permit = match lifecycle.admit_native_effect() {
             Ok(permit) => permit,
             Err(error) => {
-                Self::discard_failed_window(
-                    self.cx.views.clone(),
-                    lifecycle,
-                    failed_window,
-                    failed_view,
-                    failed_generation,
-                );
+                discard();
                 drop(reserved);
                 return Err(error);
             }
         };
         let created_lifecycle = lifecycle.clone();
-        let result = on_ui(&self.cx.ui, move || {
-            native_owner::run_accepted_ui_pair(
-                cx.ui.as_ref(),
-                &source,
-                &source,
-                &cancel,
-                &cancel,
-                || {
-                    let entry = Entry {
-                        identity: Arc::new(Identity {
-                            created: OnceLock::new(),
-                            closed: AtomicBool::new(false),
-                            ready: AtomicBool::new(false),
-                            watch_theme: AtomicBool::new(false),
-                            pending: CancelToken::default(),
-                        }),
-                        binding: Arc::new(Mutex::new(Binding::Waiting)),
-                        first_events: Arc::new(OnceLock::new()),
+        let result = self.run_source_ui(authority, move |cx| {
+            let entry = Entry::new(false);
+            let (frame_entry, open_entry, closed_entry) =
+                (entry.clone(), entry.clone(), entry.clone());
+            let (frame_views, frame_events, closed_entries, closed_events) = (
+                cx.views.clone(),
+                events.clone(),
+                entries.clone(),
+                events.clone(),
+            );
+            let extras = WindowOptions {
+                center: options.center,
+                minimizable: options.minimizable,
+                maximizable: options.maximizable,
+                fullscreenable: options.fullscreenable,
+                on_frame: Some(Arc::new(move |view, event| {
+                    let Some(created) = frame_entry
+                        .identity
+                        .created
+                        .get()
+                        .filter(|c| c.view == view)
+                    else {
+                        return;
                     };
-                    let frame_entry = entry.clone();
-                    let frame_views = cx.views.clone();
-                    let frame_events = events.clone();
-                    let focus_entry = entry.clone();
-                    let open_entry = entry.clone();
-                    let closed_entry = entry.clone();
-                    let closed_entries = entries.clone();
-                    let closed_events = events.clone();
-                    let extras = WindowOptions {
-                        center: options.center,
-                        minimizable: options.minimizable,
-                        maximizable: options.maximizable,
-                        fullscreenable: options.fullscreenable,
-                        on_frame: Some(Arc::new(move |view, event| {
-                            let Some(created) = frame_entry.identity.created.get() else {
-                                return;
-                            };
-                            if created.view != view {
-                                return;
-                            }
-                            match &event.kind {
-                                NativeEventKind::DocumentRegistered { context } => {
-                                    let captured =
-                                        frame_views.capture_native_owner(view, &created.generation);
-                                    let Some(captured) =
-                                        captured.filter(|captured| captured.origin == *context)
-                                    else {
-                                        return;
-                                    };
-                                    let mut binding = lock_mutex(&frame_entry.binding);
-                                    match &*binding {
-                                        Binding::Waiting => {
-                                            let proof = WindowProof {
-                                                window: created.window,
-                                                identity: frame_entry.identity.clone(),
-                                            };
-                                            let Some(owner) = native_owner::owner(
-                                                view,
-                                                captured.origin,
-                                                created.generation.clone(),
-                                                proof,
-                                            ) else {
-                                                return;
-                                            };
-                                            match frame_events.bind(
-                                                created.window,
-                                                owner.context.clone(),
-                                                frame_entry.identity.pending.clone(),
-                                            ) {
-                                                Ok(events) => {
-                                                    let _ = frame_entry
-                                                        .first_events
-                                                        .set(events.clone());
-                                                    *binding = Binding::Bound {
-                                                        owner,
-                                                        events: Box::new(events),
-                                                    };
-                                                }
-                                                Err(error) => {
-                                                    drop(binding);
-                                                    frame_entry.revoke();
-                                                    eprintln!(
-                                                        "[generate] cannot bind its renderer: {error}"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Binding::Bound { owner, .. }
-                                            if owner_origin(owner)
-                                                .is_some_and(|proof| proof.origin == *context) => {}
-                                        Binding::Bound { .. } => {
-                                            drop(binding);
-                                            frame_entry.revoke();
-                                        }
-                                        Binding::Revoked => {}
-                                    }
-                                }
-                                NativeEventKind::DocumentRevoked { document, .. } => {
-                                    if frame_entry.bound().ok().is_some_and(|owner| {
-                                        owner_origin(&owner).is_some_and(|proof| {
-                                            proof.origin.identity() == document
-                                        })
-                                    }) {
-                                        frame_entry.revoke();
-                                    }
-                                }
-                                NativeEventKind::WebviewProcessFailed { .. } => {
-                                    frame_entry.revoke()
-                                }
-                                NativeEventKind::DocumentReady { context } => {
-                                    let binding = lock_mutex(&frame_entry.binding).clone();
-                                    if let Binding::Bound { owner, events } = binding
-                                        && owner_origin(&owner)
-                                            .is_some_and(|proof| proof.origin == *context)
-                                        && !frame_entry.identity.pending.is_cancelled()
-                                        && !frame_entry.identity.ready.swap(true, Ordering::AcqRel)
-                                    {
-                                        events.ready_to_show(owner.context);
-                                    }
-                                }
-                                NativeEventKind::View(ViewEvent::Focus) => {
-                                    if let Some(events) = focus_entry.bound_events() {
-                                        events.focus();
-                                    }
-                                }
-                                _ => {}
-                            }
-                        })),
-                        on_open: Some(Arc::new(move |view, origin, url| {
-                            let Some(created) = open_entry.identity.created.get() else {
-                                return;
-                            };
-                            if created.view != view || open_entry.identity.pending.is_cancelled() {
-                                return;
-                            }
-                            let Binding::Bound { owner, events } =
-                                lock_mutex(&open_entry.binding).clone()
+                    match &event.kind {
+                        NativeEventKind::DocumentRegistered { context } => {
+                            let Some(captured) = frame_views
+                                .capture_native_owner(view, &created.generation)
+                                .filter(|c| c.origin == *context)
                             else {
                                 return;
                             };
-                            if !owner_origin(&owner).is_some_and(|proof| proof.origin == *origin) {
-                                return;
-                            }
-                            if let Some(target) = crate::host::window_open::external_target(
-                                crate::host::window_open::OpenPolicy::Web,
-                                url,
-                            ) {
-                                events.open_link(owner.context, target);
-                            }
-                        })),
-                        on_closed: Some(Box::new(move |window| {
-                            if closed_entry.identity.closed.swap(true, Ordering::AcqRel) {
-                                return;
-                            }
-                            let bound = closed_entry.first_events.get().cloned();
-                            closed_entry.revoke();
-                            {
-                                let mut entries = lock_mutex(&closed_entries);
-                                if entries.get(&window).is_some_and(|entry| {
-                                    Arc::ptr_eq(&entry.identity, &closed_entry.identity)
-                                }) {
-                                    entries.remove(&window);
+                            let mut binding = lock_mutex(&frame_entry.binding);
+                            match &*binding {
+                                Binding::Waiting => {
+                                    let proof = WindowProof {
+                                        window: created.window,
+                                        identity: frame_entry.identity.clone(),
+                                    };
+                                    let Some(owner) = native_owner::owner(
+                                        view,
+                                        captured.origin,
+                                        created.generation.clone(),
+                                        proof,
+                                    ) else {
+                                        return;
+                                    };
+                                    match frame_events.bind(
+                                        created.window,
+                                        owner.context.clone(),
+                                        frame_entry.identity.pending.clone(),
+                                    ) {
+                                        Ok(events) => {
+                                            let _ = frame_entry.first_events.set(events.clone());
+                                            *binding = Binding::Bound {
+                                                owner,
+                                                events: Box::new(events),
+                                            };
+                                        }
+                                        Err(error) => {
+                                            drop(binding);
+                                            frame_entry.revoke();
+                                            eprintln!(
+                                                "[generate] cannot bind its renderer: {error}"
+                                            );
+                                        }
+                                    }
                                 }
+                                Binding::Bound { owner, .. }
+                                    if owner_origin(owner)
+                                        .is_some_and(|p| p.origin == *context) => {}
+                                Binding::Bound { .. } => {
+                                    drop(binding);
+                                    frame_entry.revoke();
+                                }
+                                Binding::Revoked => {}
                             }
-                            match bound {
-                                Some(events) => events.closed(),
-                                None => closed_events.closed(
-                                    window,
-                                    NativeContext::new(WindowProof {
-                                        window,
-                                        identity: closed_entry.identity.clone(),
-                                    }),
-                                ),
-                            }
-                        })),
-                        ..WindowOptions::default()
-                    };
-                    let spec = WindowSpec {
-                        title: options.title.clone(),
-                        size: (options.width, options.height),
-                        min_size: Some((options.min_width, options.min_height)),
-                        visible: options.show,
-                        decorations: cfg!(target_os = "macos"),
-                        transparent: false,
-                        resizable: true,
-                        parent: options
-                            .parent
-                            .map(|parent| {
-                                u32::try_from(parent)
-                                    .map(WindowId)
-                                    .map_err(|_| "invalid parent window identity".to_owned())
-                            })
-                            .transpose()?,
-                        focus: false,
-                        main: false,
-                        view: ViewSpec {
-                            url: "about:blank".to_owned(),
-                            bridge: Bridge::Surface(Surface::ShellGenerate),
-                        },
-                    };
-                    let (window, view) = cx
-                        .windows
-                        .open_reserved_deferred_window(spec, extras, reserved)?;
-                    let configured = (|| {
-                        let generation = cx
-                            .views
-                            .renderer_generation(view)
-                            .ok_or("The generate renderer generation is unavailable.")?;
-                        if entry.identity.closed.load(Ordering::Acquire) {
-                            return Err("The generate window closed during creation.".to_owned());
                         }
-                        let native = created_lifecycle.window_handle()?;
-                        let handle = native
-                            .native_window_handle()
-                            .map_err(|error| error.to_string())?;
-                        entry
-                            .identity
-                            .created
-                            .set(Created {
-                                window,
-                                view,
-                                generation,
-                                live: Some(Live {
-                                    lifecycle: created_lifecycle.clone(),
-                                    native: native.clone(),
-                                    handle: handle.clone(),
-                                }),
-                            })
-                            .map_err(|_| "The generate window identity was already assigned.")?;
-                        generate_caption::configure(&native, &handle, &permit, &options)?;
-                        let theme_entry = entry.clone();
-                        native.on_window_event(move |event| {
-                            if matches!(event, tauri::WindowEvent::ThemeChanged(_))
-                                && theme_entry.identity.watch_theme.load(Ordering::Acquire)
-                                && let Some(events) = theme_entry.bound_events()
+                        NativeEventKind::DocumentRevoked { document, .. } => {
+                            if frame_entry.bound().ok().is_some_and(|owner| {
+                                owner_origin(&owner)
+                                    .is_some_and(|p| p.origin.identity() == document)
+                            }) {
+                                frame_entry.revoke();
+                            }
+                        }
+                        NativeEventKind::WebviewProcessFailed { .. } => frame_entry.revoke(),
+                        NativeEventKind::DocumentReady { context } => {
+                            if let Binding::Bound { owner, events } =
+                                lock_mutex(&frame_entry.binding).clone()
+                                && owner_origin(&owner).is_some_and(|p| p.origin == *context)
+                                && !frame_entry.identity.pending.is_cancelled()
+                                && !frame_entry.identity.ready.swap(true, Ordering::AcqRel)
                             {
-                                events.theme_updated();
+                                events.ready_to_show(owner.context);
                             }
-                        });
-                        if entry.identity.closed.load(Ordering::Acquire) {
-                            return Err("The generate window closed during creation.".to_owned());
                         }
-                        entries
-                            .lock()
-                            .map_err(|_| "The generate window registry is unavailable.")?
-                            .insert(window, entry);
-                        Ok(window)
-                    })();
-                    if configured.is_err()
-                        && let Ok(native) = created_lifecycle.window_handle()
-                        && let Err(error) = native.close()
-                    {
-                        eprintln!(
-                            "[generate] cannot close an incompletely configured window: {error}"
-                        );
+                        NativeEventKind::View(ViewEvent::Focus) => {
+                            if let Some(events) = frame_entry.bound_events() {
+                                events.focus();
+                            }
+                        }
+                        _ => {}
                     }
-                    configured
+                })),
+                on_open: Some(Arc::new(move |view, origin, url| {
+                    let Some(created) = open_entry.identity.created.get() else {
+                        return;
+                    };
+                    if created.view != view || open_entry.identity.pending.is_cancelled() {
+                        return;
+                    }
+                    let Binding::Bound { owner, events } = lock_mutex(&open_entry.binding).clone()
+                    else {
+                        return;
+                    };
+                    if !owner_origin(&owner).is_some_and(|p| p.origin == *origin) {
+                        return;
+                    }
+                    if let Some(target) = crate::host::window_open::external_target(
+                        crate::host::window_open::OpenPolicy::Web,
+                        url,
+                    ) {
+                        events.open_link(owner.context, target);
+                    }
+                })),
+                on_closed: Some(Box::new(move |window| {
+                    if closed_entry.identity.closed.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    let bound = closed_entry.first_events.get().cloned();
+                    closed_entry.revoke();
+                    {
+                        let mut entries = lock_mutex(&closed_entries);
+                        if entries
+                            .get(&window)
+                            .is_some_and(|e| Arc::ptr_eq(&e.identity, &closed_entry.identity))
+                        {
+                            entries.remove(&window);
+                        }
+                    }
+                    match bound {
+                        Some(events) => events.closed(),
+                        None => closed_events.closed(
+                            window,
+                            NativeContext::new(WindowProof {
+                                window,
+                                identity: closed_entry.identity.clone(),
+                            }),
+                        ),
+                    }
+                })),
+                ..WindowOptions::default()
+            };
+            let spec = WindowSpec {
+                title: options.title.clone(),
+                size: (options.width, options.height),
+                min_size: Some((options.min_width, options.min_height)),
+                visible: options.show,
+                decorations: cfg!(target_os = "macos"),
+                transparent: false,
+                resizable: true,
+                parent: options
+                    .parent
+                    .map(|p| {
+                        u32::try_from(p)
+                            .map(WindowId)
+                            .map_err(|_| "invalid parent window identity".to_owned())
+                    })
+                    .transpose()?,
+                focus: false,
+                main: false,
+                view: ViewSpec {
+                    url: "about:blank".to_owned(),
+                    bridge: Bridge::Surface(Surface::ShellGenerate),
                 },
-            )?
+            };
+            let (window, view) = cx
+                .windows
+                .open_reserved_deferred_window(spec, extras, reserved)?;
+            let configured = (|| {
+                let generation = cx
+                    .views
+                    .renderer_generation(view)
+                    .ok_or("The generate renderer generation is unavailable.")?;
+                if entry.identity.closed.load(Ordering::Acquire) {
+                    return Err("The generate window closed during creation.".to_owned());
+                }
+                let native = created_lifecycle.window_handle()?;
+                let handle = native.native_window_handle().map_err(|e| e.to_string())?;
+                entry
+                    .identity
+                    .created
+                    .set(Created {
+                        window,
+                        view,
+                        generation,
+                        live: Some(Live {
+                            lifecycle: created_lifecycle.clone(),
+                            native: native.clone(),
+                            handle: handle.clone(),
+                        }),
+                    })
+                    .map_err(|_| "The generate window identity was already assigned.")?;
+                generate_caption::configure(&native, &handle, &permit, &options)?;
+                let theme_entry = entry.clone();
+                native.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::ThemeChanged(_))
+                        && theme_entry.identity.watch_theme.load(Ordering::Acquire)
+                        && let Some(events) = theme_entry.bound_events()
+                    {
+                        events.theme_updated();
+                    }
+                });
+                if entry.identity.closed.load(Ordering::Acquire) {
+                    return Err("The generate window closed during creation.".to_owned());
+                }
+                entries
+                    .lock()
+                    .map_err(|_| "The generate window registry is unavailable.")?
+                    .insert(window, entry);
+                Ok(window)
+            })();
+            if configured.is_err()
+                && let Ok(native) = created_lifecycle.window_handle()
+                && let Err(error) = native.close()
+            {
+                eprintln!("[generate] cannot close an incompletely configured window: {error}");
+            }
+            configured
         });
         if result.is_err() {
-            Self::discard_failed_window(
-                self.cx.views.clone(),
-                lifecycle,
-                failed_window,
-                failed_view,
-                failed_generation,
-            );
+            discard();
         }
         result
     }
@@ -710,7 +707,7 @@ impl GenerateWindows {
         on_gone: impl FnOnce() -> T,
     ) -> Result<T, String> {
         if authority.is_closed_event() {
-            let proof = self.closed_proof(authority)?;
+            let proof = cleanup_proof(authority)?;
             if proof.window != window {
                 return Err("The closed window does not match.".into());
             }
@@ -815,7 +812,7 @@ impl GenerateWindows {
         watch: bool,
     ) -> Result<(), String> {
         if authority.is_closed_event() {
-            let proof = self.closed_proof(authority)?;
+            let proof = cleanup_proof(authority)?;
             if proof.window != window || watch {
                 return Err("Closed-window authority only removes its own theme watch.".into());
             }
@@ -843,32 +840,18 @@ impl GenerateWindows {
         })
     }
     pub(super) fn dark_colors(&self, authority: &GenerateAuthority) -> Result<bool, String> {
-        let source = self.source(authority)?;
-        let cancel = authority.cancel.clone();
-        let cx = self.cx.clone();
-        on_ui(&self.cx.ui, move || {
-            native_owner::run_accepted_ui_pair(
-                cx.ui.as_ref(),
-                &source,
-                &source,
-                &cancel,
-                &cancel,
-                || {
-                    let window = cx
-                        .views
-                        .main()
-                        .and_then(|sender| cx.views.label_of_window(sender.window))
-                        .and_then(|label| cx.app.get_window(&label))
-                        .or_else(|| cx.app.windows().into_values().next())
-                        .ok_or(
-                            "The native theme is unavailable without a live application window.",
-                        )?;
-                    window
-                        .theme()
-                        .map(|theme| theme == tauri::Theme::Dark)
-                        .map_err(|error| error.to_string())
-                },
-            )?
+        self.run_source_ui(authority, |cx| {
+            let window = cx
+                .views
+                .main()
+                .and_then(|sender| cx.views.label_of_window(sender.window))
+                .and_then(|label| cx.app.get_window(&label))
+                .or_else(|| cx.app.windows().into_values().next())
+                .ok_or("The native theme is unavailable without a live application window.")?;
+            window
+                .theme()
+                .map(|theme| theme == tauri::Theme::Dark)
+                .map_err(|error| error.to_string())
         })
     }
 }
@@ -877,34 +860,21 @@ impl GenerateWindows {
 mod tests {
     use super::*;
 
-    fn entry() -> Entry {
-        Entry {
-            identity: Arc::new(Identity {
-                created: OnceLock::new(),
-                closed: AtomicBool::new(false),
-                ready: AtomicBool::new(false),
-                watch_theme: AtomicBool::new(true),
-                pending: CancelToken::default(),
-            }),
-            binding: Arc::new(Mutex::new(Binding::Waiting)),
-            first_events: Arc::new(OnceLock::new()),
-        }
-    }
-
     #[test]
     fn cleanup_proof_is_exact_and_never_grants_renderer_authority() {
-        let entry = entry();
+        let entry = Entry::new(true);
         let window = WindowId(7);
         let native = NativeContext::new(WindowProof {
             window,
             identity: entry.identity.clone(),
         });
+        let make_origin = |w, event| GenerateOrigin::WindowEvent {
+            window: w,
+            identity: native.clone(),
+            event,
+        };
         let mut authority = GenerateAuthority {
-            origin: GenerateOrigin::WindowEvent {
-                window,
-                identity: native.clone(),
-                event: GenerateWindowEvent::Closed,
-            },
+            origin: make_origin(window, GenerateWindowEvent::Closed),
             cancel: CancelToken::default(),
         };
         assert!(cleanup_proof(&authority).is_err());
@@ -912,25 +882,15 @@ mod tests {
         authority.cancel.cancel();
         assert!(cleanup_proof(&authority).is_ok());
         assert!(native_owner::authenticated_owner(&native).is_none());
-        authority.origin = GenerateOrigin::WindowEvent {
-            window: WindowId(8),
-            identity: native.clone(),
-            event: GenerateWindowEvent::Closed,
-        };
+        authority.origin = make_origin(WindowId(8), GenerateWindowEvent::Closed);
         assert!(cleanup_proof(&authority).is_err());
-        authority.origin = GenerateOrigin::WindowEvent {
-            window,
-            identity: native,
-            event: GenerateWindowEvent::Focus,
-        };
+        authority.origin = make_origin(window, GenerateWindowEvent::Focus);
         assert!(cleanup_proof(&authority).is_err());
     }
 
     #[test]
     fn a_reused_window_number_does_not_reuse_its_native_proof() {
-        let old = entry();
-        let next = entry();
-        let window = WindowId(7);
+        let (old, next, window) = (Entry::new(true), Entry::new(true), WindowId(7));
         let proof = NativeContext::new(WindowProof {
             window,
             identity: old.identity.clone(),
@@ -942,33 +902,16 @@ mod tests {
 
     #[test]
     fn revocation_keeps_the_created_generation_and_never_relabels_it() {
-        let entry = entry();
-        let original = RendererGeneration::new();
-        let replacement = RendererGeneration::new();
-        assert!(
-            entry
-                .identity
-                .created
-                .set(Created {
-                    window: WindowId(7),
-                    view: ViewId(9),
-                    generation: original.clone(),
-                    live: None,
-                })
-                .is_ok()
-        );
-        assert!(
-            entry
-                .identity
-                .created
-                .set(Created {
-                    window: WindowId(7),
-                    view: ViewId(9),
-                    generation: replacement.clone(),
-                    live: None,
-                })
-                .is_err()
-        );
+        let entry = Entry::new(true);
+        let (original, replacement) = (RendererGeneration::new(), RendererGeneration::new());
+        let mk = |generation| Created {
+            window: WindowId(7),
+            view: ViewId(9),
+            generation,
+            live: None,
+        };
+        assert!(entry.identity.created.set(mk(original.clone())).is_ok());
+        assert!(entry.identity.created.set(mk(replacement.clone())).is_err());
         entry.revoke();
         assert!(entry.identity.pending.is_cancelled());
         assert!(!original.is_active());
