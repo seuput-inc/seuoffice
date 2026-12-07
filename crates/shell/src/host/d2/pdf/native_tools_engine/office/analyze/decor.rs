@@ -47,10 +47,7 @@ pub(super) fn apply_decor_borders(
         }
         let b = s.bounds;
         let (cx, cy) = (b.center_x(), b.center_y());
-        if exclude
-            .iter()
-            .any(|r| cx >= r.x0 - 2.0 && cx <= r.x1 + 2.0 && cy >= r.y0 - 2.0 && cy <= r.y1 + 2.0)
-        {
+        if exclude.iter().any(|r| r.pad(2.0).contains_pt(cx, cy)) {
             continue;
         }
         let len = if s.orientation == "h" {
@@ -231,13 +228,7 @@ mod tests {
     use super::*;
     #[test]
     fn excluded_and_consumed_rules_do_not_count() {
-        let s = Stroke {
-            bounds: Rect::new(0.0, 0.0, 1.0, 50.0),
-            orientation: "v".into(),
-            width_pt: 1.0,
-            color: "000000".into(),
-            from_form: false,
-        };
+        let s = Stroke::test(Rect::new(0.0, 0.0, 1.0, 50.0), "v", 1.0);
         let result = apply_decor_borders(&mut [], &[s], &[], &HashSet::from([0]));
         assert_eq!(result.ignored_vertical, 0);
         assert_eq!(result.dropped_bars, 0);

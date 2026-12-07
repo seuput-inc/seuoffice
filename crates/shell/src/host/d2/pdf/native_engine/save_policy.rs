@@ -42,21 +42,19 @@ pub(super) fn unchanged_disk_copy(request: &IpcValue) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::job_source::ipc_obj;
     use super::*;
 
     #[test]
     fn static_fills_alone_do_not_rewrite_but_protection_and_annotations_do() {
-        let request = IpcValue::Object(vec![(
-            "staticFormFills".into(),
-            IpcValue::Array(vec![IpcValue::Null]),
-        )]);
-        assert!(unchanged_disk_copy(&request));
-        let protection = IpcValue::Object(vec![("protectionDirty".into(), IpcValue::Bool(true))]);
-        assert!(!unchanged_disk_copy(&protection));
-        let annotations = IpcValue::Object(vec![(
-            "annotations".into(),
-            IpcValue::String("flatten".into()),
-        )]);
-        assert!(!unchanged_disk_copy(&annotations));
+        assert!(unchanged_disk_copy(
+            &ipc_obj!("staticFormFills" => IpcValue::Array(vec![IpcValue::Null]))
+        ));
+        assert!(!unchanged_disk_copy(
+            &ipc_obj!("protectionDirty" => IpcValue::Bool(true))
+        ));
+        assert!(!unchanged_disk_copy(
+            &ipc_obj!("annotations" => IpcValue::String("flatten".into()))
+        ));
     }
 }

@@ -1,8 +1,10 @@
 //! Native orchestration for translated PDF writeback.
-use super::super::super::{job_source::Source, native_callbacks, pdfium_session::PdfiumSession};
-use super::translation;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::json;
+use super::super::super::{
+    job_source::{Source, ipc_obj},
+    native_callbacks,
+    pdfium_session::PdfiumSession,
+};
+use super::{active, object as obj, translation};
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::{
@@ -19,9 +21,6 @@ mod pdfium;
 mod place;
 mod read;
 
-fn obj(fields: Vec<(&str, V)>) -> V {
-    V::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-}
 fn string(s: impl Into<String>) -> V {
     V::String(s.into())
 }
@@ -30,13 +29,6 @@ fn failure(message: impl AsRef<str>, cancel: &CancelToken) -> JobFailure {
         JobFailure::new("cancelled", None)
     } else {
         JobFailure::new("failed", Some(message.as_ref()))
-    }
-}
-fn active(cancel: &CancelToken) -> Result<(), JobFailure> {
-    if cancel.is_cancelled() {
-        Err(JobFailure::new("cancelled", None))
-    } else {
-        Ok(())
     }
 }
 fn info(rec: &model::UnitRec, reason: Option<&str>) -> V {
@@ -92,20 +84,6 @@ fn align(rec: &model::UnitRec, parts: &[read::Part], model: &model::Model) -> la
         layout::Align::Left
     }
 }
-fn subset(font: &[u8], text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String> {
-    let result = crate::engine_host::call_with_progress(
-        "pdf.subsetFont",
-        &json!({"fontBase64":STANDARD.encode(font),"text":text}),
-        cancel,
-        &|_, _| {},
-    )
-    .map_err(|e| e.message)?;
-    let encoded = result
-        .get("fontBase64")
-        .and_then(|v| v.as_str())
-        .ok_or("invalid font subset response")?;
-    STANDARD.decode(encoded).map_err(|e| e.to_string())
-}
 fn unique(text: &str) -> String {
     let mut seen = HashSet::new();
     text.chars().filter(|c| seen.insert(*c)).collect()
@@ -143,30 +121,31 @@ pub(super) fn apply(
     let (translated, translation_report) =
         translation::apply(tree.clone(), &source.doc_hash, Some(&options), user_data)?;
     active(cancel)?;
+    let fail = |e: String| failure(e, cancel);
+    let encrypted_err = || {
+        JobFailure::new(
+            "unsupported",
+            Some("the PDF is encrypted; a translated PDF cannot be written into it"),
+        )
+    };
     let mut session = PdfiumSession::open_with_cancel(&source.bytes, None, cancel.clone())
         .map_err(|e| {
             if cancel.is_cancelled() {
                 JobFailure::new("cancelled", None)
             } else if e.code == Some(4) {
-                JobFailure::new(
-                    "unsupported",
-                    Some("the PDF is encrypted; a translated PDF cannot be written into it"),
-                )
+                encrypted_err()
             } else {
                 JobFailure::new("failed", Some(&e.message))
             }
         })?;
-    if pdfium::encrypted(&mut session).map_err(|e| failure(e, cancel))? {
-        return Err(JobFailure::new(
-            "unsupported",
-            Some("the PDF is encrypted; a translated PDF cannot be written into it"),
-        ));
+    if pdfium::encrypted(&mut session).map_err(fail)? {
+        return Err(encrypted_err());
     }
-    let count = pdfium::page_count(&mut session).map_err(|e| failure(e, cancel))?;
+    let count = pdfium::page_count(&mut session).map_err(fail)?;
     if count == 0 {
         return Err(JobFailure::new("corrupt", None));
     }
-    let model = model::build(tree, &translated, lang).map_err(|e| failure(e, cancel))?;
+    let model = model::build(tree, &translated, lang).map_err(fail)?;
     let mut pages = model
         .pages
         .iter()
@@ -182,8 +161,7 @@ pub(super) fn apply(
         .collect::<Vec<_>>();
     pages.sort_unstable();
     pages.dedup();
-    let readings =
-        read::pages(&mut session, &model, &pages, cancel).map_err(|e| failure(e, cancel))?;
+    let readings = read::pages(&mut session, &model, &pages, cancel).map_err(fail)?;
     let mut untranslated: Vec<(usize, V)> = Vec::new();
     let mut original_pages = Vec::new();
     let mut kept = HashSet::new();
@@ -200,22 +178,24 @@ pub(super) fn apply(
             original_pages.push(obj(fields));
         }
     }
+    let mut skip =
+        |rec: &model::UnitRec, reason| untranslated.push((rec.page, info(rec, Some(reason))));
     let mut writable = Vec::new();
     for rec in &model.units {
         let Some(text) = rec.translation.as_ref() else {
-            untranslated.push((rec.page, info(rec, Some("not-translated"))));
+            skip(rec, "not-translated");
             continue;
         };
         let unit_pages = read::unit_pages(rec);
         if unit_pages.iter().any(|p| kept.contains(p)) {
-            untranslated.push((rec.page, info(rec, Some("page-kept"))));
+            skip(rec, "page-kept");
             continue;
         }
         if complex(text) {
-            untranslated.push((rec.page, info(rec, Some("script-unsupported"))));
+            skip(rec, "script-unsupported");
             continue;
         }
-        let results = unit_pages
+        let results: Vec<_> = unit_pages
             .iter()
             .flat_map(|p| {
                 readings
@@ -224,29 +204,23 @@ pub(super) fn apply(
                     .into_iter()
                     .flatten()
             })
-            .collect::<Vec<_>>();
-        if let Some(reason) = results.iter().find_map(|r| {
-            if let read::PartResult::Skip(reason) = r {
-                Some(*reason)
-            } else {
-                None
-            }
+            .collect();
+        if let Some(reason) = results.iter().find_map(|r| match r {
+            read::PartResult::Skip(reason) => Some(*reason),
+            _ => None,
         }) {
-            untranslated.push((rec.page, info(rec, Some(reason))));
+            skip(rec, reason);
             continue;
         }
-        let parts = results
+        let parts: Vec<_> = results
             .into_iter()
-            .filter_map(|r| {
-                if let read::PartResult::Part(p) = r {
-                    Some(p.clone())
-                } else {
-                    None
-                }
+            .filter_map(|r| match r {
+                read::PartResult::Part(p) => Some(p.clone()),
+                _ => None,
             })
-            .collect::<Vec<_>>();
+            .collect();
         if parts.is_empty() {
-            untranslated.push((rec.page, info(rec, Some("text-not-found"))));
+            skip(rec, "text-not-found");
             continue;
         }
         let source_text = parts
@@ -261,7 +235,7 @@ pub(super) fn apply(
                 &analyze::norm_text(&rec.original),
             ) < 0.5
         {
-            untranslated.push((rec.page, info(rec, Some("text-not-found"))));
+            skip(rec, "text-not-found");
             continue;
         }
         let marker = rec
@@ -312,7 +286,12 @@ pub(super) fn apply(
     let mut embedded = Vec::new();
     for (face, text) in faces.iter().zip(&texts) {
         active(cancel)?;
-        let result = subset(face, &unique(&format!("{text} ")), cancel);
+        let result = native_callbacks::subset_font(
+            face,
+            &unique(&format!("{text} ")),
+            cancel,
+            "invalid font subset response",
+        );
         active(cancel)?;
         embedded.push(result.ok());
     }
@@ -320,12 +299,12 @@ pub(super) fn apply(
         .iter()
         .map(|face| font::FaceMetrics::new(face))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| failure(e, cancel))?;
+        .map_err(fail)?;
     let mut plans = Vec::new();
     let mut plan_meta = Vec::new();
     for (index, w) in writable.iter().enumerate() {
         let Some(face) = w.face.filter(|i| embedded[*i].is_some()) else {
-            untranslated.push((w.rec.page, info(w.rec, Some("font-missing"))));
+            skip(w.rec, "font-missing");
             continue;
         };
         let mut size = analyze::median(
@@ -375,7 +354,7 @@ pub(super) fn apply(
         .into_iter()
         .filter_map(|(p, r)| r.space.map(|s| (p, s)))
         .collect::<HashMap<_, _>>();
-    let placed = place::place_blocks(&plans, &spaces, 0.6).map_err(|e| failure(e, cancel))?;
+    let placed = place::place_blocks(&plans, &spaces, 0.6).map_err(fail)?;
     let mut ops: HashMap<usize, pdfium::PageOps> = HashMap::new();
     let mut overflowed = Vec::new();
     let mut written = 0;
@@ -414,20 +393,17 @@ pub(super) fn apply(
     for op in ops.values() {
         for line in &op.lines {
             if fonts[line.face] == 0 {
-                fonts[line.face] = pdfium::load_font(
-                    &mut session,
-                    embedded[line.face]
-                        .as_deref()
-                        .ok_or_else(|| failure("missing subset font", cancel))?,
-                )
-                .map_err(|e| failure(e, cancel))?
+                let bytes = embedded[line.face]
+                    .as_deref()
+                    .ok_or_else(|| fail("missing subset font".into()))?;
+                fonts[line.face] = pdfium::load_font(&mut session, bytes).map_err(fail)?;
             }
         }
     }
     for (i, page) in pages.iter().enumerate() {
         active(cancel)?;
         if let Some(op) = ops.get(page) {
-            pdfium::write_page(&mut session, *page, op, &fonts).map_err(|e| failure(e, cancel))?
+            pdfium::write_page(&mut session, *page, op, &fonts).map_err(fail)?
         }
         progress((i + 1) as f64, pages.len() as f64);
     }
@@ -437,26 +413,18 @@ pub(super) fn apply(
     } else {
         pdfium::save(&mut session)
     }
-    .map_err(|e| failure(e, cancel))?;
+    .map_err(fail)?;
     active(cancel)?;
     untranslated.sort_by_key(|(page, _)| *page);
-    let writer = obj(vec![
-        ("lang", string(lang)),
-        ("total", V::Number(model.units.len() as f64)),
-        ("translated", V::Number(written as f64)),
-        ("overflowed", V::Array(overflowed)),
-        ("originalPages", V::Array(original_pages)),
-        (
-            "untranslated",
-            V::Array(untranslated.into_iter().map(|(_, v)| v).collect()),
-        ),
-    ]);
+    let writer = ipc_obj!(
+        "lang" => string(lang), "total" => V::Number(model.units.len() as f64),
+        "translated" => V::Number(written as f64), "overflowed" => V::Array(overflowed),
+        "originalPages" => V::Array(original_pages),
+        "untranslated" => V::Array(untranslated.into_iter().map(|(_, v)| v).collect()),
+    );
     Ok((
         bytes,
-        obj(vec![
-            ("writer", writer),
-            ("translation", translation_report.unwrap_or(V::Null)),
-        ]),
+        ipc_obj!("writer" => writer, "translation" => translation_report.unwrap_or(V::Null)),
     ))
 }
 
@@ -480,20 +448,10 @@ mod tests {
     fn line_height_uses_source_baseline_gaps() {
         let part = read::Part {
             page: 1,
-            bounds: layout::Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 30.0,
-                y1: 40.0,
-            },
-            remove: vec![],
-            source: String::new(),
-            paints: vec![],
+            bounds: layout::Rect::new(0.0, 0.0, 30.0, 40.0),
             sizes: vec![10.0],
             lines: vec![30.0, 15.0],
-            area: None,
-            color: [0, 0, 0],
-            scan: false,
+            ..Default::default()
         };
         assert_eq!(line_height(&[part], 10.0), 1.5);
     }

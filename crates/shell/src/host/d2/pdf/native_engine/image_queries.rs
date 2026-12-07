@@ -4,7 +4,7 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use shell_contract::{IpcValue, runtime::CancelToken};
 
 use super::super::job_source::{ipc_array, ipc_field, ipc_num, ipc_obj};
-use super::super::pdfium_session::{PdfiumSession, fpdf, ptr, wire_number};
+use super::super::pdfium_session::{PdfiumSession, finish_with, fpdf, ptr, wire_number};
 use super::{annotation_delete, form_draw_tree, image_edits, text_edits};
 use image_edits::FoundImage;
 
@@ -20,30 +20,18 @@ fn open(bytes: &[u8], cancel: &CancelToken) -> Result<PdfiumSession, String> {
 
 fn js_number(value: Option<&IpcValue>) -> f64 {
     match value {
-        None | Some(IpcValue::Undefined) => f64::NAN,
         Some(IpcValue::Null) => 0.0,
-        Some(IpcValue::Bool(value)) => {
-            if *value {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Some(IpcValue::Number(value) | IpcValue::Date(value)) => *value,
-        Some(IpcValue::String(value)) => jscompat::to_number(value),
+        Some(IpcValue::Bool(v)) => f64::from(u8::from(*v)),
+        Some(IpcValue::Number(v) | IpcValue::Date(v)) => *v,
+        Some(IpcValue::String(v)) => jscompat::to_number(v),
         _ => f64::NAN,
     }
 }
 fn rectangle(value: &IpcValue) -> Option<[f64; 4]> {
-    let IpcValue::Array(values) = value else {
+    let IpcValue::Array(v) = value else {
         return None;
     };
-    Some([
-        js_number(values.first()),
-        js_number(values.get(1)),
-        js_number(values.get(2)),
-        js_number(values.get(3)),
-    ])
+    Some(std::array::from_fn(|i| js_number(v.get(i))))
 }
 fn with_page<T>(
     session: &mut PdfiumSession,
@@ -56,14 +44,11 @@ fn with_page<T>(
         return Ok(None);
     };
     let result = f(session, page);
-    let close = fpdf!(session, "FPDF_ClosePage", ptr(page.into()));
-    match result {
-        Err(error) => Err(error),
-        Ok(value) => {
-            close?;
-            Ok(Some(value))
-        }
-    }
+    finish_with(result, || {
+        fpdf!(session, "FPDF_ClosePage", ptr(page.into()))?;
+        Ok(())
+    })
+    .map(Some)
 }
 fn match_image(images: &[FoundImage], rect: &[f64; 4]) -> Option<usize> {
     let mut best = None;
@@ -170,7 +155,7 @@ fn png_from_bgra(
         if cancel.is_cancelled() {
             return Err("PDF image query cancelled".into());
         }
-        for pixel in row[..row_bytes].chunks_exact(4) {
+        for pixel in row[..row_bytes].as_chunks::<4>().0 {
             let alpha = pixel[3];
             let unpremultiply = |value: u8| -> u8 {
                 if alpha == 0 {
@@ -269,14 +254,10 @@ pub(super) fn render_image_png(
             return Ok(None);
         };
         let result = bitmap_png(session, bitmap, cancel);
-        let destroy = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap));
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
-                destroy?;
-                Ok(value)
-            }
-        }
+        finish_with(result, || {
+            fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap))?;
+            Ok(())
+        })
     })?;
     Ok(rendered
         .flatten()
@@ -385,14 +366,11 @@ fn render_preview(
             let height = u32::try_from(geometry.height).map_err(|_| "invalid bitmap height")?;
             png_from_bgra(&bytes, width, height, stride, cancel)
         })();
-        let destroyed = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap));
-        match result {
-            Err(error) => Err(error),
-            Ok(png) => {
-                destroyed?;
-                Ok(Some(png))
-            }
-        }
+        finish_with(result, || {
+            fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap))?;
+            Ok(())
+        })
+        .map(Some)
     })
 }
 

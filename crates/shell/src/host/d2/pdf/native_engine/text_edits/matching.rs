@@ -1,4 +1,5 @@
 //! Resolve page text edits without discarding untouched engine codepoints.
+use super::super::super::job_source::ipc_as_rect as rect;
 use super::{RADICALS, TextObject, field, number, text};
 use shell_contract::IpcValue as V;
 
@@ -247,15 +248,6 @@ fn splice(engine: &str, old: &str, new: &str) -> String {
         }
     }
 }
-fn rect(value: Option<&V>) -> Option<[f64; 4]> {
-    let V::Array(v) = value? else { return None };
-    Some([
-        number(v.first())?,
-        number(v.get(1))?,
-        number(v.get(2))?,
-        number(v.get(3))?,
-    ])
-}
 fn overlap(a: [f64; 4], b: [f64; 4]) -> f64 {
     (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0)
 }
@@ -350,6 +342,15 @@ pub(super) struct Match {
     pub replacement: String,
     pub whole: bool,
 }
+fn replace_whole(joined: &str, old: &str, new: &str, edit: &V) -> String {
+    if new.is_empty() {
+        String::new()
+    } else if field(edit, "lineLeading").is_some() {
+        merge(joined, old, new)
+    } else {
+        splice(joined, old, new)
+    }
+}
 pub(super) fn locate(objects: &[TextObject], edit: &V) -> Result<Match, String> {
     let r = rect(field(edit, "rect")).ok_or("invalid edited text rectangle")?;
     let old = text(field(edit, "oldText")).ok_or("invalid edited text")?;
@@ -376,16 +377,9 @@ pub(super) fn locate(objects: &[TextObject], edit: &V) -> Result<Match, String> 
         for indices in [set.clone(), x, order(objects, &set)] {
             let joined = join(objects, &indices);
             if fold(&joined, false).units == old_key {
-                let replacement = if new.is_empty() {
-                    String::new()
-                } else if field(edit, "lineLeading").is_some() {
-                    merge(&joined, old, new)
-                } else {
-                    splice(&joined, old, new)
-                };
                 return Ok(Match {
                     indices: set,
-                    replacement,
+                    replacement: replace_whole(&joined, old, new, edit),
                     whole: true,
                 });
             }
@@ -466,16 +460,9 @@ pub(super) fn locate(objects: &[TextObject], edit: &V) -> Result<Match, String> 
         let set_raw = &raw[starts[first_obj]..ends[last_obj]];
         let whole = fold(set_raw, false).units == old_key;
         if whole {
-            let replacement = if new.is_empty() {
-                String::new()
-            } else if field(edit, "lineLeading").is_some() {
-                merge(set_raw, old, new)
-            } else {
-                splice(set_raw, old, new)
-            };
             return Ok(Match {
                 indices,
-                replacement,
+                replacement: replace_whole(set_raw, old, new, edit),
                 whole: true,
             });
         }
@@ -499,68 +486,40 @@ pub(super) fn locate(objects: &[TextObject], edit: &V) -> Result<Match, String> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::super::job_source::ipc_obj;
     use super::*;
-    #[test]
-    fn fragment_preserves_unedited_engine_text() {
-        let object = TextObject {
+    fn obj(text: &str) -> TextObject {
+        TextObject {
             handle: 1,
             index: 0,
             font: None,
-            text: "A B C".into(),
+            text: text.into(),
             bounds: [0.0, 0.0, 50.0, 10.0],
             chain: vec![],
             ordinals: vec![],
-        };
-        let edit = V::Object(vec![
-            (
-                "rect".into(),
-                V::Array(vec![
-                    V::Number(10.0),
-                    V::Number(0.0),
-                    V::Number(20.0),
-                    V::Number(10.0),
-                ]),
-            ),
-            ("oldText".into(), V::String("B".into())),
-            ("newText".into(), V::String("X".into())),
-        ]);
-        let matched = locate(&[object], &edit).expect("match");
+        }
+    }
+    fn edit(rect: [f64; 4], old: &str, new: &str) -> V {
+        ipc_obj!(
+            "rect" => V::Array(rect.into_iter().map(V::Number).collect()),
+            "oldText" => V::String(old.into()),
+            "newText" => V::String(new.into()),
+        )
+    }
+    #[test]
+    fn fragment_preserves_unedited_engine_text() {
+        let matched =
+            locate(&[obj("A B C")], &edit([10.0, 0.0, 20.0, 10.0], "B", "X")).expect("match");
         assert_eq!(matched.replacement, "A X C");
         assert!(!matched.whole);
     }
-}
-
-#[cfg(test)]
-mod splice_tests {
-    use super::*;
     #[test]
     fn unchanged_engine_variants_survive_replacement() {
         assert_eq!(splice("Ａ B", "A B", "A C"), "Ａ C");
     }
     #[test]
     fn whitespace_only_replacement_deletes_the_matched_run() {
-        let object = TextObject {
-            handle: 1,
-            index: 0,
-            font: None,
-            text: "Hello".into(),
-            bounds: [0.0, 0.0, 50.0, 10.0],
-            chain: vec![],
-            ordinals: vec![],
-        };
-        let edit = V::Object(vec![
-            (
-                "rect".into(),
-                V::Array(vec![
-                    V::Number(0.0),
-                    V::Number(0.0),
-                    V::Number(50.0),
-                    V::Number(10.0),
-                ]),
-            ),
-            ("oldText".into(), V::String("Hello".into())),
-            ("newText".into(), V::String(" ".into())),
-        ]);
-        assert_eq!(locate(&[object], &edit).expect("match").replacement, "");
+        let e = edit([0.0, 0.0, 50.0, 10.0], "Hello", " ");
+        assert_eq!(locate(&[obj("Hello")], &e).expect("match").replacement, "");
     }
 }

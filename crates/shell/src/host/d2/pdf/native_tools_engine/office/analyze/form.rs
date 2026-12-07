@@ -1,5 +1,5 @@
 //! Checkbox-led form rows with merged continuation descriptions.
-use super::super::geometry::{Rect, median};
+use super::super::geometry::{Rect, max_f64, median_or, min_f64};
 use super::super::ir::{PageShapes, PdfChar, Stroke, TableBlock, TableCell, TextBlock};
 use super::super::lines::space;
 use super::super::script::script_of;
@@ -108,12 +108,8 @@ fn build_table(
     let spans: Vec<_> = (0..cols)
         .map(|col| {
             (
-                form.iter()
-                    .map(|row| row.squares[col].x0)
-                    .fold(f64::INFINITY, f64::min),
-                form.iter()
-                    .map(|row| row.row.units[col].bounds.x1)
-                    .fold(f64::NEG_INFINITY, f64::max),
+                min_f64(form.iter().map(|row| row.squares[col].x0)),
+                max_f64(form.iter().map(|row| row.row.units[col].bounds.x1)),
             )
         })
         .collect();
@@ -210,17 +206,8 @@ pub(super) fn detect_form_tables(
             form.push(next);
             j += 1;
         }
-        let height = median(
-            &form
-                .iter()
-                .map(|row| row.row.bounds.height())
-                .collect::<Vec<_>>(),
-        );
-        let height = if height == 0.0 { 12.0 } else { height };
-        let left = form
-            .iter()
-            .map(|row| row.bounds.x0)
-            .fold(f64::INFINITY, f64::min);
+        let height = median_or(form.iter().map(|row| row.row.bounds.height()), 12.0);
+        let left = min_f64(form.iter().map(|row| row.bounds.x0));
         let mut continuation: Vec<UnitRow> = Vec::new();
         while j < rows.len() && continuation.len() < 4 {
             let row = &rows[j];
@@ -268,13 +255,7 @@ mod tests {
     use super::*;
     #[test]
     fn drawn_checkbox_square_is_detected_but_not_a_long_rule() {
-        let stroke = |bounds, orientation: &str| Stroke {
-            bounds,
-            orientation: orientation.into(),
-            width_pt: 0.5,
-            color: "000000".into(),
-            from_form: false,
-        };
+        let stroke = |b, o| Stroke::test(b, o, 0.5);
         let strokes = vec![
             stroke(Rect::new(0.0, 0.0, 10.0, 0.0), "h"),
             stroke(Rect::new(0.0, 10.0, 10.0, 10.0), "h"),

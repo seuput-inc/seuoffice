@@ -73,20 +73,17 @@ fn strings(
     transform: &mut impl FnMut(f64, f64, PayloadKind, &[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     match object {
-        Object::String(raw) => {
+        Object::String(_) | Object::HexString(_) => {
+            let plain = match &*object {
+                Object::String(raw) => literal_bytes(raw),
+                Object::HexString(raw) => hex_bytes(raw),
+                _ => unreachable!(),
+            };
             *object = Object::HexString(hex(&transform(
                 number,
                 generation,
                 PayloadKind::String,
-                &literal_bytes(raw),
-            )?));
-        }
-        Object::HexString(raw) => {
-            *object = Object::HexString(hex(&transform(
-                number,
-                generation,
-                PayloadKind::String,
-                &hex_bytes(raw),
+                &plain,
             )?));
         }
         Object::Array(items) => {
@@ -107,6 +104,39 @@ fn metadata(dict: &[(Vec<u8>, Object)]) -> bool {
     matches!(field(dict, b"Type"), Some(Object::Name(name)) if name == b"Metadata")
 }
 
+fn transform_objects(
+    context: &mut super::Context,
+    skip: Option<RefKey>,
+    top_level: Option<&std::collections::HashSet<u64>>,
+    encrypt_metadata: bool,
+    transform_streams: bool,
+    transform: &mut impl FnMut(f64, f64, PayloadKind, &[u8]) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    for key in context.order.clone() {
+        if Some(key) == skip || top_level.is_some_and(|set| !set.contains(&key.0)) {
+            continue;
+        }
+        let Some(object) = context.objects.get_mut(&key) else {
+            continue;
+        };
+        let (number, generation) = (f64::from_bits(key.0), f64::from_bits(key.1));
+        if let Object::Stream(dict, bytes) = object {
+            if !encrypt_metadata && metadata(dict) {
+                continue;
+            }
+            if transform_streams {
+                *bytes = transform(number, generation, PayloadKind::Stream, bytes)?;
+            }
+            for (_, value) in dict {
+                strings(value, number, generation, transform)?;
+            }
+        } else {
+            strings(object, number, generation, transform)?;
+        }
+    }
+    Ok(())
+}
+
 /// Predecrypt raw streams in original physical order, then parse object streams
 /// and decrypt only strings belonging to physical top-level object numbers.
 pub(in crate::host::d2::pdf) fn decrypt(
@@ -123,26 +153,14 @@ pub(in crate::host::d2::pdf) fn decrypt(
         Some(Object::Reference(number, generation)) => Some(RefKey::new(*number, *generation)),
         _ => None,
     };
-    for key in context.order.clone() {
-        if Some(key) == skip || !top_level.contains(&key.0) {
-            continue;
-        }
-        let Some(object) = context.objects.get_mut(&key) else {
-            continue;
-        };
-        let number = f64::from_bits(key.0);
-        let generation = f64::from_bits(key.1);
-        if let Object::Stream(dict, _) = object {
-            if !encrypt_metadata && metadata(dict) {
-                continue;
-            }
-            for (_, value) in dict {
-                strings(value, number, generation, &mut transform)?;
-            }
-        } else {
-            strings(object, number, generation, &mut transform)?;
-        }
-    }
+    transform_objects(
+        &mut context,
+        skip,
+        Some(&top_level),
+        encrypt_metadata,
+        false,
+        &mut transform,
+    )?;
     context.encrypt = None;
     serialize(&context)
 }
@@ -157,12 +175,7 @@ pub(in crate::host::d2::pdf) fn reprotect(
     mut transform: impl FnMut(f64, f64, PayloadKind, &[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let mut context = Parser::new(bytes).document()?;
-    if context
-        .encrypt
-        .as_ref()
-        .and_then(|value| context.lookup(value))
-        .is_some()
-    {
+    if context.is_encrypted() {
         return Err("The edited PDF is already encrypted.".into());
     }
     let Object::Dictionary(dictionary) = Parser::new(dictionary).object()? else {
@@ -182,27 +195,14 @@ pub(in crate::host::d2::pdf) fn reprotect(
         let id = Object::HexString(hex(&id));
         context.id = Some(Object::Array(vec![id.clone(), id]));
     }
-    for key in context.order.clone() {
-        if key == skip {
-            continue;
-        }
-        let Some(object) = context.objects.get_mut(&key) else {
-            continue;
-        };
-        let number = f64::from_bits(key.0);
-        let generation = f64::from_bits(key.1);
-        if let Object::Stream(dict, bytes) = object {
-            if !encrypt_metadata && metadata(dict) {
-                continue;
-            }
-            *bytes = transform(number, generation, PayloadKind::Stream, bytes)?;
-            for (_, value) in dict {
-                strings(value, number, generation, &mut transform)?;
-            }
-        } else {
-            strings(object, number, generation, &mut transform)?;
-        }
-    }
+    transform_objects(
+        &mut context,
+        Some(skip),
+        None,
+        encrypt_metadata,
+        true,
+        &mut transform,
+    )?;
     serialize(&context)
 }
 

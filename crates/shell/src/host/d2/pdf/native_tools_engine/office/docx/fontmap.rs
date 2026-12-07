@@ -4,70 +4,45 @@ use super::super::ir::{FurnitureHf, IrPage, PageBlock, TextBlock};
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
-const TIMES: &[&str] = &[
-    "Times New Roman",
-    "Liberation Serif",
-    "Tinos",
-    "Nimbus Roman",
-    "Nimbus Roman No9 L",
-    "Times",
-    "FreeSerif",
-    "DejaVu Serif",
-];
-const HELVETICA: &[&str] = &[
-    "Helvetica",
-    "Arial",
-    "Liberation Sans",
-    "Arimo",
-    "Nimbus Sans",
-    "Nimbus Sans L",
-    "Helvetica Neue",
-    "FreeSans",
-    "DejaVu Sans",
-];
-const ARIAL: &[&str] = &[
-    "Arial",
-    "Liberation Sans",
-    "Arimo",
-    "Helvetica",
-    "Nimbus Sans",
-    "FreeSans",
-];
-const NEUE: &[&str] = &[
-    "Helvetica Neue",
-    "Helvetica",
-    "Arial",
-    "Liberation Sans",
-    "Arimo",
-];
-const COURIER: &[&str] = &[
-    "Courier New",
-    "Liberation Mono",
-    "Cousine",
-    "Nimbus Mono PS",
-    "Nimbus Mono L",
-    "Courier",
-    "DejaVu Sans Mono",
-];
+macro_rules! font_table {
+    ($($($k:literal)|+ => [$($c:literal),+];)*) => {
+        fn candidates(key: &str) -> Option<&'static [&'static str]> {
+            match key {
+                $($($k)|+ => Some(&[$($c),+]),)*
+                _ => None,
+            }
+        }
+    };
+}
+font_table! {
+    "timesroman" | "times" | "timesnewroman" | "timesnewromanps" | "timesnewromanpsmt"
+        | "nimbusromno9l" | "nimbusromanno9l" | "nimbusroman" | "liberationserif" | "tinos"
+        | "thorndale" | "cgtimes" => [
+        "Times New Roman", "Liberation Serif", "Tinos", "Nimbus Roman", "Nimbus Roman No9 L",
+        "Times", "FreeSerif", "DejaVu Serif"
+    ];
+    "helvetica" | "helveticaworld" | "helveticalt" | "helveticaltstd" | "nimbussansl"
+        | "nimbussans" => [
+        "Helvetica", "Arial", "Liberation Sans", "Arimo", "Nimbus Sans", "Nimbus Sans L",
+        "Helvetica Neue", "FreeSans", "DejaVu Sans"
+    ];
+    "arial" | "arialmt" | "liberationsans" | "arimo" | "albany" => [
+        "Arial", "Liberation Sans", "Arimo", "Helvetica", "Nimbus Sans", "FreeSans"
+    ];
+    "helveticaneue" | "helveticaneuelt" | "helveticaneueltstd" => [
+        "Helvetica Neue", "Helvetica", "Arial", "Liberation Sans", "Arimo"
+    ];
+    "courier" | "couriernew" | "courierstd" | "nimbusmonl" | "nimbusmonol" | "nimbusmono"
+        | "nimbusmonops" | "liberationmono" | "cousine" | "cumberland" => [
+        "Courier New", "Liberation Mono", "Cousine", "Nimbus Mono PS", "Nimbus Mono L",
+        "Courier", "DejaVu Sans Mono"
+    ];
+}
 fn norm(s: &str) -> String {
     s.nfkc()
         .flat_map(char::to_lowercase)
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
         .collect()
-}
-fn candidates(key: &str) -> Option<&'static [&'static str]> {
-    match key {
-        "timesroman" | "times" | "timesnewroman" | "timesnewromanps" | "timesnewromanpsmt"
-        | "nimbusromno9l" | "nimbusromanno9l" | "nimbusroman" | "liberationserif" | "tinos"
-        | "thorndale" | "cgtimes" => Some(TIMES),
-        "helvetica" | "helveticaworld" | "helveticalt" | "helveticaltstd" | "nimbussansl"
-        | "nimbussans" => Some(HELVETICA),
-        "arial" | "arialmt" | "liberationsans" | "arimo" | "albany" => Some(ARIAL),
-        "helveticaneue" | "helveticaneuelt" | "helveticaneueltstd" => Some(NEUE),
-        "courier" | "couriernew" | "courierstd" | "nimbusmonl" | "nimbusmonol" | "nimbusmono"
-        | "nimbusmonops" | "liberationmono" | "cousine" | "cumberland" => Some(COURIER),
-        _ => None,
-    }
 }
 fn resolve(family: &str, installed: &impl Fn(&str) -> bool) -> String {
     if family.is_empty() || installed(family) {

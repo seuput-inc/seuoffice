@@ -1,5 +1,5 @@
 //! Map source page objects and recognized scan lines back to translation units.
-use super::super::super::super::pdfium_session::PdfiumSession;
+use super::super::super::super::pdfium_session::{PdfiumSession, finish_with};
 use super::{
     analyze::{self, CellResult, FormChar, OcrLine, TextObject},
     bitmap::{self, PageBitmap},
@@ -14,7 +14,7 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use shell_contract::runtime::CancelToken;
 use std::collections::HashMap;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Part {
     pub page: usize,
     pub bounds: Rect,
@@ -61,12 +61,12 @@ fn lines(mut ys: Vec<f64>, size: f64) -> Vec<f64> {
     out
 }
 fn clip(r: Rect, to: Rect) -> Rect {
-    Rect {
-        x0: r.x0.max(to.x0),
-        y0: r.y0.max(to.y0),
-        x1: r.x1.min(to.x1),
-        y1: r.y1.min(to.y1),
-    }
+    Rect::new(
+        r.x0.max(to.x0),
+        r.y0.max(to.y0),
+        r.x1.min(to.x1),
+        r.y1.min(to.y1),
+    )
 }
 fn text_part(
     page: usize,
@@ -133,14 +133,12 @@ fn cover_part(page: usize, bounds: Rect, chars: &[FormChar], bitmap: &PageBitmap
     Part {
         page,
         bounds,
-        remove: vec![],
-        source: String::new(),
         paints: vec![(rect, bg)],
         sizes,
         lines: lines(chars.iter().map(|c| c.at.1).collect(), size),
-        area: None,
         color: bitmap::readable_ink(bitmap::sample_ink(bitmap, bounds), bg),
         scan: true,
+        ..Default::default()
     }
 }
 fn scan_part(
@@ -180,8 +178,6 @@ fn scan_part(
     Part {
         page,
         bounds,
-        remove: vec![],
-        source: String::new(),
         paints,
         sizes,
         lines: lines(
@@ -191,9 +187,9 @@ fn scan_part(
                 .collect(),
             0.0,
         ),
-        area: None,
         color,
         scan: true,
+        ..Default::default()
     }
 }
 fn scan(
@@ -251,12 +247,12 @@ fn scan(
             ) {
                 found.push(OcrLine {
                     text: text.into(),
-                    bounds: Rect {
-                        x0: x0 * frame.width,
-                        y0: y0 * frame.height,
-                        x1: x1 * frame.width,
-                        y1: y1 * frame.height,
-                    },
+                    bounds: Rect::new(
+                        x0 * frame.width,
+                        y0 * frame.height,
+                        x1 * frame.width,
+                        y1 * frame.height,
+                    ),
                 })
             }
         }
@@ -319,14 +315,22 @@ fn scan(
     out.space = Some(PageSpace {
         text: vec![],
         shapes: vec![],
-        content: Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 0.0,
-            y1: 0.0,
-        },
+        content: Rect::default(),
     });
     Ok(out)
+}
+fn ensure_bitmap<'a>(
+    session: &mut PdfiumSession,
+    page: u64,
+    frame: PageFrame,
+    bitmap: &'a mut Option<PageBitmap>,
+    rendered: &mut bool,
+) -> Result<Option<&'a PageBitmap>, String> {
+    if !*rendered {
+        *bitmap = pdfium::render_bitmap(session, page, frame, 2.0)?;
+        *rendered = true;
+    }
+    Ok(bitmap.as_ref())
 }
 fn text_page(
     session: &mut PdfiumSession,
@@ -397,9 +401,8 @@ fn text_page(
                         if cell.objects.iter().any(|&i| objects[i].vertical) {
                             result.push(PartResult::Skip("vertical-text"))
                         } else {
-                            if cell.objects.iter().all(|&i| objects[i].invisible) && !rendered {
-                                bitmap = pdfium::render_bitmap(session, page, frame, 2.0)?;
-                                rendered = true
+                            if cell.objects.iter().all(|&i| objects[i].invisible) {
+                                ensure_bitmap(session, page, frame, &mut bitmap, &mut rendered)?;
                             }
                             result.push(PartResult::Part(text_part(
                                 page_no,
@@ -421,14 +424,11 @@ fn text_page(
                 .filter(|c| analyze::contains(analyze::expand(bounds, 1.0), c.at))
                 .collect::<Vec<_>>();
             if upright.is_empty() && !form.is_empty() && rec.role == "label" {
-                if !rendered {
-                    bitmap = pdfium::render_bitmap(session, page, frame, 2.0)?;
-                    rendered = true
-                }
-                result.push(match bitmap.as_ref() {
+                let part = match ensure_bitmap(session, page, frame, &mut bitmap, &mut rendered)? {
                     Some(b) => PartResult::Part(cover_part(page_no, bounds, &form, b)),
                     None => PartResult::Skip("text-in-form"),
-                });
+                };
+                result.push(part);
             } else if upright.is_empty() {
                 result.push(PartResult::Skip("text-not-found"))
             } else if !form.is_empty() {
@@ -439,9 +439,8 @@ fn text_page(
             }) {
                 result.push(PartResult::Skip("shared-text-object"))
             } else {
-                if upright.iter().all(|&i| objects[i].invisible) && !rendered {
-                    bitmap = pdfium::render_bitmap(session, page, frame, 2.0)?;
-                    rendered = true
+                if upright.iter().all(|&i| objects[i].invisible) {
+                    ensure_bitmap(session, page, frame, &mut bitmap, &mut rendered)?;
                 }
                 result.push(PartResult::Part(text_part(
                     page_no,
@@ -456,12 +455,7 @@ fn text_page(
         out.parts.insert(rec.key.clone(), result);
     }
     let text = objects.iter().map(|o| o.bounds).collect::<Vec<_>>();
-    let content = analyze::union(&text).unwrap_or(Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: frame.width,
-        y1: frame.height,
-    });
+    let content = analyze::union(&text).unwrap_or(Rect::new(0.0, 0.0, frame.width, frame.height));
     out.space = Some(PageSpace {
         text,
         shapes: data.shapes,
@@ -526,9 +520,7 @@ pub(super) fn pages(
                 text_page(session, page, page_no, frame, model, &on)
             }
         })();
-        let closed = pdfium::close_page(session, page);
-        let reading = result?;
-        closed?;
+        let reading = finish_with(result, || pdfium::close_page(session, page))?;
         out.insert(page_no, reading);
     }
     Ok(out)
@@ -553,15 +545,10 @@ mod tests {
             block_id: "p".into(),
             page: 3,
             owner_id: "p".into(),
-            is_cell: false,
-            regions: vec![],
-            title_like: false,
             role: "text".into(),
-            marker: None,
             original: "source".into(),
             translation: Some("translation".into()),
-            bold: false,
-            figure: None,
+            ..Default::default()
         };
         assert_eq!(unit_pages(&unit), vec![3]);
     }

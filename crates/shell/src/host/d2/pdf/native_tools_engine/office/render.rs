@@ -37,11 +37,7 @@ pub(super) fn render_rgba(
         )?;
         bitmap::bitmap_to_rgba(s, b)
     })();
-    let close = fpdf!(s, "FPDFBitmap_Destroy", ptr(b));
-    match (rendered, close) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(_)) => Ok(v),
-    }
+    s.finish_close(rendered, "FPDFBitmap_Destroy", b)
 }
 pub(super) fn strip_page_objects(
     s: &mut PdfiumSession,
@@ -142,8 +138,7 @@ pub(super) fn without_text(
     scale: f64,
 ) -> Result<Option<PageRender>, PdfiumError> {
     Ok(s.with_page(doc, index, |s, p| {
-        let forms =
-            s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
+        let forms = s.supports_all(&["FPDFFormObj_CountObjects", "FPDFFormObj_GetObject"])?;
         s.with_buffer(16, |s, scratch| {
             let count = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(p))? as i32;
             for i in (0..count).rev() {

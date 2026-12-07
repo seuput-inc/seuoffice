@@ -1,4 +1,5 @@
 //! Password-aware PDF decryption and preservation of source protection.
+use super::super::job_source::{ipc_field, ipc_obj};
 use super::super::pdf_codec;
 use lopdf::{
     Document, Object, StringFormat,
@@ -72,18 +73,12 @@ pub(super) fn transform_payload(
     }
 }
 fn permissions(bits: i32) -> IpcValue {
-    IpcValue::Object(vec![
-        ("printing".into(), IpcValue::Bool(bits & (0x4 | 0x800) != 0)),
-        (
-            "modifying".into(),
-            IpcValue::Bool(bits & (0x8 | 0x400) != 0),
-        ),
-        (
-            "annotating".into(),
-            IpcValue::Bool(bits & (0x20 | 0x100) != 0),
-        ),
-        ("copying".into(), IpcValue::Bool(bits & 0x10 != 0)),
-    ])
+    ipc_obj!(
+        "printing" => IpcValue::Bool(bits & (0x4 | 0x800) != 0),
+        "modifying" => IpcValue::Bool(bits & (0x8 | 0x400) != 0),
+        "annotating" => IpcValue::Bool(bits & (0x20 | 0x100) != 0),
+        "copying" => IpcValue::Bool(bits & 0x10 != 0),
+    )
 }
 fn password_bytes(password: &str) -> &[u8] {
     let bytes = password.as_bytes();
@@ -223,18 +218,12 @@ pub(super) fn encrypt_fresh(
     permissions: &IpcValue,
 ) -> Result<Vec<u8>, String> {
     fn enabled(permissions: &IpcValue, name: &str) -> bool {
-        let IpcValue::Object(fields) = permissions else {
-            return false;
-        };
-        let Some((_, value)) = fields.iter().find(|(key, _)| key == name) else {
-            return false;
-        };
-        match value {
-            IpcValue::Undefined | IpcValue::Null => false,
-            IpcValue::Bool(value) => *value,
-            IpcValue::Number(value) => *value != 0.0 && !value.is_nan(),
-            IpcValue::String(value) => !value.is_empty(),
-            _ => true,
+        match ipc_field(permissions, name) {
+            None | Some(IpcValue::Undefined | IpcValue::Null) => false,
+            Some(IpcValue::Bool(value)) => *value,
+            Some(IpcValue::Number(value)) => *value != 0.0 && !value.is_nan(),
+            Some(IpcValue::String(value)) => !value.is_empty(),
+            Some(_) => true,
         }
     }
     let mut bits: i32 = -1;
@@ -262,14 +251,13 @@ pub(super) fn encrypt_fresh(
     .map_err(|e| e.to_string())?;
     let mut dictionary = state.encode().map_err(|e| e.to_string())?;
     dictionary.remove(b"EncryptMetadata");
-    let mut filter = lopdf::Dictionary::new();
-    filter.set("CFM", Object::Name(b"AESV3".to_vec()));
-    filter.set("AuthEvent", Object::Name(b"DocOpen".to_vec()));
-    filter.set("Length", Object::Integer(32));
-    let mut filters = lopdf::Dictionary::new();
-    filters.set("StdCF", Object::Dictionary(filter));
-    dictionary.set("CF", Object::Dictionary(filters));
-    dictionary.set("Length", Object::Integer(256));
+    dictionary.set(
+        "CF",
+        lopdf::dictionary! {
+            "StdCF" => lopdf::dictionary! { "CFM" => "AESV3", "AuthEvent" => "DocOpen", "Length" => 32 }
+        },
+    );
+    dictionary.set("Length", 256);
     let protection = Protection {
         state,
         file_id: None,
@@ -299,12 +287,10 @@ mod tests {
     fn permission_bits_allow_high_quality_print_or_assembly() {
         assert_eq!(
             permissions(0x800 | 0x400),
-            IpcValue::Object(vec![
-                ("printing".into(), IpcValue::Bool(true)),
-                ("modifying".into(), IpcValue::Bool(true)),
-                ("annotating".into(), IpcValue::Bool(false)),
-                ("copying".into(), IpcValue::Bool(false))
-            ])
+            ipc_obj!(
+                "printing" => IpcValue::Bool(true), "modifying" => IpcValue::Bool(true),
+                "annotating" => IpcValue::Bool(false), "copying" => IpcValue::Bool(false),
+            )
         );
     }
     fn protected_fixture(user: &str, owner: &str) -> Vec<u8> {
@@ -366,7 +352,7 @@ mod tests {
     fn fresh_r6_protection_accepts_both_passwords_and_permissions() {
         let input =
             b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF";
-        let limits = IpcValue::Object(vec![("printing".into(), IpcValue::Bool(true))]);
+        let limits = ipc_obj!("printing" => IpcValue::Bool(true));
         let sealed = encrypt_fresh(input, "user", Some("owner"), &limits).unwrap();
         let user = decrypt_document(&sealed, "user").unwrap();
         assert_eq!(user.unlocked_as, "user");

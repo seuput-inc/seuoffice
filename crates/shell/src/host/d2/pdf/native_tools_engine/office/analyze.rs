@@ -48,18 +48,13 @@ fn body_bounds(page: &ExtractedPage) -> Rect {
 }
 fn remove_cell_overlays(images: &mut Vec<super::ir::ImageBlock>, tables: &[super::ir::TableBlock]) {
     images.retain(|img| {
-        let (x, y) = (img.bounds.center_x(), img.bounds.center_y());
-        for t in tables.iter().filter(|t| t.confidence.is_none()) {
-            if x < t.bounds.x0 || x > t.bounds.x1 || y < t.bounds.y0 || y > t.bounds.y1 {
-                continue;
-            }
+        for t in tables
+            .iter()
+            .filter(|t| t.confidence.is_none() && t.bounds.contains_center(img.bounds))
+        {
             for cell in t.rows.iter().flatten() {
-                let b = cell.bounds;
                 if cell.v_merge.as_deref() == Some("continue")
-                    || x < b.x0
-                    || x > b.x1
-                    || y < b.y0
-                    || y > b.y1
+                    || !cell.bounds.contains_center(img.bounds)
                 {
                     continue;
                 }
@@ -76,14 +71,9 @@ fn remove_cell_overlays(images: &mut Vec<super::ir::ImageBlock>, tables: &[super
     });
 }
 fn inside_lattice(img: &super::ir::ImageBlock, tables: &[super::ir::TableBlock]) -> bool {
-    let (x, y) = (img.bounds.center_x(), img.bounds.center_y());
-    tables.iter().any(|t| {
-        t.confidence.is_none()
-            && x >= t.bounds.x0
-            && x <= t.bounds.x1
-            && y >= t.bounds.y0
-            && y <= t.bounds.y1
-    })
+    tables
+        .iter()
+        .any(|t| t.confidence.is_none() && t.bounds.contains_center(img.bounds))
 }
 fn one_page(
     extracted: &mut ExtractedPage,
@@ -255,13 +245,7 @@ fn one_page(
                 .remaining_units
                 .iter()
                 .filter(|u| {
-                    kept.contains(&u.id)
-                        || weak.iter().any(|b| {
-                            u.bounds.center_x() >= b.x0
-                                && u.bounds.center_x() <= b.x1
-                                && u.bounds.center_y() >= b.y0
-                                && u.bounds.center_y() <= b.y1
-                        })
+                    kept.contains(&u.id) || weak.iter().any(|b| b.contains_center(u.bounds))
                 })
                 .cloned()
                 .collect();
@@ -323,11 +307,7 @@ fn one_page(
         })
         .collect();
     elements.extend(other.iter().map(|b| columns::SectionElement {
-        bounds: match b {
-            PageBlock::Text(x) => x.bounds,
-            PageBlock::Table(x) => x.bounds,
-            PageBlock::Image(x) => x.bounds,
-        },
+        bounds: b.bounds(),
         unit: None,
         block: Some(b),
     }));

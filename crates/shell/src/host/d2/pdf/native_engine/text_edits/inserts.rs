@@ -1,8 +1,8 @@
 //! Searchable PDF text insertion, grouped by font and page.
 use super::super::super::job_source::ipc_obj;
-use super::super::super::pdfium_session::{fpdf, ptr, wire_number};
+use super::super::super::pdfium_session::{finish_with, fpdf, ptr, wire_number};
 use super::font;
-use super::{PdfiumSession, field, number, page_index, text};
+use super::{PdfiumSession, field, flag, number, page_index, push_group, text};
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 use std::collections::HashMap;
 
@@ -27,9 +27,6 @@ fn color(value: Option<&V>) -> Option<[u8; 3]> {
         (n.is_finite() && (0.0..=255.0).contains(&n) && n.fract() == 0.0).then_some(n as u8)
     };
     Some([channel(0)?, channel(1)?, channel(2)?])
-}
-fn boolean(value: Option<&V>) -> bool {
-    matches!(value, Some(V::Bool(true)))
 }
 fn skip(entry: &Entry<'_>, reason: impl Into<String>) -> V {
     ipc_obj!(
@@ -66,7 +63,7 @@ fn create(
         Some(V::Array(v)) => v.as_slice(),
         _ => &[],
     };
-    let invisible = boolean(field(input, "invisible"));
+    let invisible = flag(input, "invisible");
     let mut created = Vec::new();
     let result = session.with_buffer_str(24, |s, matrix| {
         for (index, line) in input_text.split('\n').enumerate() {
@@ -171,14 +168,10 @@ where
     for (i, e) in entries.iter().enumerate() {
         let key = (
             text(field(e.input, "font")).unwrap_or("").to_owned(),
-            boolean(field(e.input, "bold")),
-            boolean(field(e.input, "italic")),
+            flag(e.input, "bold"),
+            flag(e.input, "italic"),
         );
-        if let Some((_, values)) = groups.iter_mut().find(|(k, _)| *k == key) {
-            values.push(i)
-        } else {
-            groups.push((key, vec![i]))
-        }
+        push_group(&mut groups, key, i);
     }
     let mut face_for = HashMap::new();
     let mut faces = Vec::new();
@@ -202,19 +195,9 @@ where
             cancel,
         )
         .and_then(|font| {
-            let handle = session.with_buffer_str(font.bytes.len(), |s, b| {
-                s.write(b, 0, &font.bytes)?;
-                fpdf!(
-                    handle s,
-                    "FPDFText_LoadFont",
-                    ptr(doc),
-                    ptr(b),
-                    font.bytes.len(),
-                    if font.truetype { 2 } else { 1 },
-                    1
-                )?
-                .ok_or_else(|| "FPDFText_LoadFont failed".into())
-            })?;
+            let handle = session
+                .load_font(doc, &font.bytes, font.truetype)?
+                .ok_or_else(|| "FPDFText_LoadFont failed".to_owned())?;
             Ok(Face {
                 handle,
                 truetype: font.truetype,
@@ -241,11 +224,7 @@ where
     }
     let mut pages: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if let Some((_, group)) = pages.iter_mut().find(|(p, _)| *p == e.page) {
-            group.push(i)
-        } else {
-            pages.push((e.page, vec![i]))
-        }
+        push_group(&mut pages, e.page, i);
     }
     let mut total = 0;
     let mut cff = false;
@@ -288,9 +267,10 @@ where
             total += applied;
             Ok(())
         })();
-        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page));
-        result?;
-        closed?;
+        finish_with(result, || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page))?;
+            Ok(())
+        })?;
     }
     if total == 0 {
         return Ok((bytes.to_vec(), skipped));

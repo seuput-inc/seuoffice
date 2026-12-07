@@ -15,6 +15,7 @@ pub(crate) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
 
 use std::collections::HashSet;
 
+use super::job_source::ipc_obj;
 use main_core::pdf::system_certificates::CertSummary;
 use openssl::asn1::{Asn1Time, Asn1TimeRef};
 use openssl::hash::MessageDigest;
@@ -130,14 +131,17 @@ fn describe(cert: &X509) -> Result<IpcValue, String> {
                 .unwrap_or("");
             format!("EC {curve}").trim_end().to_owned()
         }
-        Id::RSA_PSS => "RSA-PSS".to_owned(),
-        Id::DSA => "DSA".to_owned(),
-        Id::DH => "DH".to_owned(),
-        Id::ED25519 => "ED25519".to_owned(),
-        Id::ED448 => "ED448".to_owned(),
-        Id::X25519 => "X25519".to_owned(),
-        Id::X448 => "X448".to_owned(),
-        _ => "UNKNOWN".to_owned(),
+        id => match id {
+            Id::RSA_PSS => "RSA-PSS",
+            Id::DSA => "DSA",
+            Id::DH => "DH",
+            Id::ED25519 => "ED25519",
+            Id::ED448 => "ED448",
+            Id::X25519 => "X25519",
+            Id::X448 => "X448",
+            _ => "UNKNOWN",
+        }
+        .to_owned(),
     };
     let digest = cert
         .digest(MessageDigest::sha256())
@@ -153,19 +157,19 @@ fn describe(cert: &X509) -> Result<IpcValue, String> {
         .and_then(|n| n.to_hex_str())
         .map_err(|e| e.to_string())?
         .to_string();
-    let text = |value: String| IpcValue::String(value);
-    Ok(IpcValue::Object(vec![
-        ("commonName".into(), text(common_name(&subject))),
-        ("subject".into(), text(subject)),
-        ("issuerCommonName".into(), text(common_name(&issuer))),
-        ("issuer".into(), text(issuer)),
-        ("serialNumber".into(), text(serial)),
-        ("validFrom".into(), text(iso_time(cert.not_before())?)),
-        ("validTo".into(), text(iso_time(cert.not_after())?)),
-        ("fingerprint".into(), text(fingerprint)),
-        ("keyAlgorithm".into(), text(algorithm)),
-        ("selfSigned".into(), IpcValue::Bool(is_self_signed(cert))),
-    ]))
+    let text = IpcValue::String;
+    Ok(ipc_obj!(
+        "commonName" => text(common_name(&subject)),
+        "subject" => text(subject),
+        "issuerCommonName" => text(common_name(&issuer)),
+        "issuer" => text(issuer),
+        "serialNumber" => text(serial),
+        "validFrom" => text(iso_time(cert.not_before())?),
+        "validTo" => text(iso_time(cert.not_after())?),
+        "fingerprint" => text(fingerprint),
+        "keyAlgorithm" => text(algorithm),
+        "selfSigned" => IpcValue::Bool(is_self_signed(cert)),
+    ))
 }
 
 pub(super) fn describe_certificate(input: &[u8]) -> Option<CertSummary> {
@@ -458,7 +462,6 @@ mod tests {
 
     #[test]
     fn signing_revision_binds_ranges_attributes_and_original() {
-        use yasna::models::ObjectIdentifier;
         let original = b"%PDF-1.7\n";
         let tail = b"\nendobj\n%%EOF\n";
         let template = "/ByteRange [0 0000000000 0000000000 0000000000] /Contents ";
@@ -479,29 +482,7 @@ mod tests {
         hasher.update(&revision[second..]);
         let content_digest = hasher.finish();
         let time = b"\x17\x0d250101000000Z";
-        let attrs = yasna::construct_der(|writer| {
-            writer.write_set_of(|set| {
-                set.next().write_sequence(|seq| {
-                    seq.next()
-                        .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 113549, 1, 9, 3]));
-                    seq.next().write_set_of(|set| {
-                        set.next()
-                            .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 113549, 1, 7, 1]))
-                    });
-                });
-                set.next().write_sequence(|seq| {
-                    seq.next()
-                        .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 113549, 1, 9, 4]));
-                    seq.next()
-                        .write_set_of(|set| set.next().write_bytes(content_digest.as_ref()));
-                });
-                set.next().write_sequence(|seq| {
-                    seq.next()
-                        .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 113549, 1, 9, 5]));
-                    seq.next().write_set_of(|set| set.next().write_der(time));
-                });
-            })
-        });
+        let attrs = cms::attributes(content_digest.as_ref(), time);
         let range = [0, first, second, tail.len()];
         assert!(signing_revision_digest(original, &revision, range, &attrs, time, 1).is_ok());
         assert!(signing_revision_digest(original, &revision, range, &attrs, time, 2).is_err());

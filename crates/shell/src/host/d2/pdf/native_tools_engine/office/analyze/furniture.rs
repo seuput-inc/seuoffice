@@ -1,5 +1,6 @@
 //! Document-level repeated header, footer and physical page-number detection.
 use super::super::{
+    geometry::{max_f64, min_f64},
     ir::{ExtractedPage, FurnitureHf, PdfChar},
     lines::{group_into_indexed_lines, space},
 };
@@ -180,14 +181,8 @@ fn shell(
         bold: c.font_weight >= 600.,
         italic: c.italic,
         color: c.color.clone(),
-        x0: visible
-            .iter()
-            .map(|c| c.bounds.x0)
-            .fold(f64::INFINITY, f64::min),
-        x1: visible
-            .iter()
-            .map(|c| c.bounds.x1)
-            .fold(f64::NEG_INFINITY, f64::max),
+        x0: min_f64(visible.iter().map(|c| c.bounds.x0)),
+        x1: max_f64(visible.iter().map(|c| c.bounds.x1)),
         edge_dist_pt: line.edge,
         covers_first_page: first,
     })
@@ -281,13 +276,7 @@ pub(super) fn detect_furniture(pages: &[ExtractedPage], keep_unemitted: bool) ->
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            if norm.is_empty()
-                || visible
-                    .iter()
-                    .map(|c| c.font_size)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    < 2.5
-            {
+            if norm.is_empty() || max_f64(visible.iter().map(|c| c.font_size)) < 2.5 {
                 continue;
             }
             let from_top = page.height_pt - raw.baseline;

@@ -4,39 +4,37 @@ use super::super::super::job_source::{
     ipc_array as array, ipc_field as field, ipc_flag as flag, ipc_num_or as number,
     ipc_str_or as string,
 };
+use super::fail as failure;
 use sha2::{Digest, Sha256};
 use shell_contract::IpcValue;
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::collections::HashMap;
 
-pub(super) struct Asset {
-    pub name: String,
-    pub sha256: String,
-    pub data: Vec<u8>,
+macro_rules! md_structs {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident { $($fvis:vis $f:ident : $ty:ty),* $(,)? })*) => {
+        $($(#[$m])* $vis struct $name { $($fvis $f: $ty),* })*
+    };
 }
-#[derive(Clone)]
-pub(super) struct AssetRecord {
-    pub name: String,
-    pub sha256: String,
+md_structs! {
+    pub(super) struct Asset { pub name: String, pub sha256: String, pub data: Vec<u8> }
+    #[derive(Clone)] pub(super) struct AssetRecord { pub name: String, pub sha256: String }
+    pub(super) struct MarkdownConversion { pub markdown: String, pub warnings: IpcValue, pub assets: Vec<Asset>, pub manifest_entries: Vec<AssetRecord> }
+    #[derive(Default)] struct Lists { cols: Vec<usize>, counters: Vec<usize>, ordered: Vec<bool> }
 }
-pub(super) struct MarkdownConversion {
-    pub markdown: String,
-    pub warnings: IpcValue,
-    pub assets: Vec<Asset>,
-    pub manifest_entries: Vec<AssetRecord>,
-}
-fn failure(s: &str) -> JobFailure {
-    JobFailure::new("failed", Some(s))
-}
-fn warning(kind: &str, page: Option<f64>, id: Option<&str>, message: String) -> IpcValue {
+fn warning(
+    kind: &str,
+    page: Option<f64>,
+    extra: Option<(&str, &str)>,
+    message: impl Into<String>,
+) -> IpcValue {
     let mut f = vec![("kind".into(), IpcValue::String(kind.into()))];
     if let Some(page) = page {
         f.push(("page".into(), IpcValue::Number(page)));
     }
-    if let Some(id) = id {
-        f.push(("footnoteId".into(), IpcValue::String(id.into())));
+    if let Some((k, v)) = extra {
+        f.push((k.into(), IpcValue::String(v.into())));
     }
-    f.push(("message".into(), IpcValue::String(message)));
+    f.push(("message".into(), IpcValue::String(message.into())));
     IpcValue::Object(f)
 }
 fn lines(s: &str) -> String {
@@ -48,12 +46,6 @@ fn lines(s: &str) -> String {
 }
 fn indent(s: &str, n: usize) -> String {
     s.replace('\n', &format!("\n{}", " ".repeat(n)))
-}
-#[derive(Default)]
-struct Lists {
-    cols: Vec<usize>,
-    counters: Vec<usize>,
-    ordered: Vec<bool>,
 }
 struct Writer<'a> {
     tree: &'a IpcValue,
@@ -81,23 +73,34 @@ impl inline::Host for Writer<'_> {
         Some(n)
     }
     fn missing_footnote(&mut self, id: &str) {
-        self.warnings.push(warning(
+        let p = self.page;
+        self.warn(
             "footnoteMissing",
-            Some(self.page),
-            Some(id),
-            format!("a footnote marker on page {} has no note", self.page),
-        ));
+            Some(p),
+            Some(("footnoteId", id)),
+            format!("a footnote marker on page {p} has no note"),
+        );
     }
     fn formula_as_code(&mut self, _: &str) {
-        self.warnings.push(warning(
+        let p = self.page;
+        self.warn(
             "formulaAsCode",
-            Some(self.page),
+            Some(p),
             None,
-            format!("a formula on page {} was written as code", self.page),
-        ));
+            format!("a formula on page {p} was written as code"),
+        );
     }
 }
 impl<'a> Writer<'a> {
+    fn warn(
+        &mut self,
+        kind: &str,
+        page: Option<f64>,
+        extra: Option<(&str, &str)>,
+        msg: impl Into<String>,
+    ) {
+        self.warnings.push(warning(kind, page, extra, msg));
+    }
     fn push(&mut self, s: String) {
         if !s.is_empty() {
             self.list = None;
@@ -286,15 +289,16 @@ impl<'a> Writer<'a> {
                     let empty =
                         matches!(field(b,"data"),Some(IpcValue::Bytes(_,d)) if d.is_empty());
                     if flag(b, "placeholder") || empty {
-                        self.warnings.push(warning(
+                        let p = self.page;
+                        self.warn(
                             "figureWithoutImage",
-                            Some(self.page),
+                            Some(p),
                             None,
-                            format!("a figure on page {} has no image data", self.page),
-                        ));
+                            format!("a figure on page {p} has no image data"),
+                        );
                     } else {
                         let image = self.picture(b)?;
-                        self.push(image)
+                        self.push(image);
                     }
                     self.caption(field(b, "caption"))?;
                     self.caption(field(b, "captionTranslation"))?;
@@ -302,18 +306,13 @@ impl<'a> Writer<'a> {
                 "pageImage" => {
                     let image = self.picture(b)?;
                     self.push(image);
-                    let reason = string(b, "reason");
-                    let mut w = match warning(
+                    let p = self.page;
+                    self.warn(
                         "pageAsImage",
-                        Some(self.page),
-                        None,
-                        format!("page {} was inserted as an image", self.page),
-                    ) {
-                        IpcValue::Object(f) => f,
-                        _ => unreachable!(),
-                    };
-                    w.insert(2, ("reason".into(), IpcValue::String(reason.into())));
-                    self.warnings.push(IpcValue::Object(w));
+                        Some(p),
+                        Some(("reason", string(b, "reason"))),
+                        format!("page {p} was inserted as an image"),
+                    );
                 }
                 "math" => {
                     let latex = string(b, "latex")
@@ -367,16 +366,13 @@ impl<'a> Writer<'a> {
                 .iter()
                 .find(|n| !self.numbers.contains_key(string(n, "id")));
             if let Some(note) = missing {
-                let id = string(note, "id");
-                self.warnings.push(warning(
+                let (id, p) = (string(note, "id"), number(note, "page"));
+                self.warn(
                     "footnoteUnreferenced",
-                    Some(number(note, "page")),
-                    Some(id),
-                    format!(
-                        "a footnote on page {} has no marker in the text",
-                        number(note, "page")
-                    ),
-                ));
+                    Some(p),
+                    Some(("footnoteId", id)),
+                    format!("a footnote on page {p} has no marker in the text"),
+                );
                 self.footnote_number(id);
             } else {
                 break;
@@ -384,12 +380,12 @@ impl<'a> Writer<'a> {
         }
         for p in array(self.tree, "footnoteLinkFailedPages") {
             if let IpcValue::Number(page) = p {
-                self.warnings.push(warning(
+                self.warn(
                     "footnoteLinkFailed",
                     Some(*page),
                     None,
                     format!("footnotes on page {page} could not be linked to their markers"),
-                ));
+                );
             }
         }
         let pages = array(self.tree, "pages")
@@ -401,7 +397,7 @@ impl<'a> Writer<'a> {
                 .iter()
                 .all(|p| matches!(string(p, "status"), "scanned" | "degraded"))
         {
-            self.warnings.push(warning("allPagesAsImages",None,None,"every page was inserted as an image; reading the pages with AI can recover the text".into()));
+            self.warn("allPagesAsImages", None, None, "every page was inserted as an image; reading the pages with AI can recover the text");
         }
         let markdown = if self.parts.is_empty() {
             String::new()
@@ -447,11 +443,9 @@ pub(super) fn convert(tree: &IpcValue) -> Result<MarkdownConversion, JobFailure>
 
 #[cfg(test)]
 mod tests {
+    use super::super::object as obj;
     use super::*;
     use shell_contract::BytesKind;
-    fn obj(fields: Vec<(&str, IpcValue)>) -> IpcValue {
-        IpcValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-    }
     #[test]
     fn pictures_are_deduplicated_and_warning_retains_page() {
         let img = obj(vec![

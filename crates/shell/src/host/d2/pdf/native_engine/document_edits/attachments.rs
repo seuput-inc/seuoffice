@@ -64,25 +64,22 @@ pub(super) fn plan(
 pub(super) fn apply(session: &mut super::session::Session, ops: &IpcValue) -> Result<(), String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
-    let catalog = session.handle(json!({"op":"catalog"}))?;
+    let catalog = session.catalog()?;
     let names = session.read_typed(catalog, "Names", "dict")?;
-    let tree = if let Some(names) = names {
-        session.read_typed(names, "EmbeddedFiles", "dict")?
-    } else {
-        None
+    let tree = match names {
+        Some(names) => session.read_typed(names, "EmbeddedFiles", "dict")?,
+        None => None,
     };
-    let has_kids = if let Some(tree) = tree {
-        session.read(tree, "Kids", false)?.is_some()
-    } else {
-        false
+    let has_kids = match tree {
+        Some(tree) => session.read(tree, "Kids", false)?.is_some(),
+        None => false,
     };
     if has_kids {
         return Err(
             "the embedded-files name tree uses /Kids; refusing to edit it by approximation".into(),
         );
     }
-    let mut originals = Vec::new();
-    let mut labels = Vec::new();
+    let (mut originals, mut labels) = (Vec::new(), Vec::new());
     if let Some(tree) = tree
         && let Some(array) = session.read_typed(tree, "Names", "array")?
     {
@@ -90,18 +87,24 @@ pub(super) fn apply(session: &mut super::session::Session, ops: &IpcValue) -> Re
         if info.get("type").and_then(Value::as_str) == Some("array") {
             let len = info.get("size").and_then(Value::as_u64).unwrap_or(0) as usize;
             for i in (0..len.saturating_sub(1)).step_by(2) {
-                let key = session.handle(json!({"op":"arrayRead","target":array,"index":i}))?;
-                let spec = session.handle(json!({"op":"arrayRead","target":array,"index":i+1}))?;
-                let resolved = session.exchange(json!({"op":"resolve","target":spec}))?;
-                let Some(resolved) = resolved.as_u64() else {
+                let key = session.array_read(array, i)?;
+                let spec = session.array_read(array, i + 1)?;
+                let Some(resolved) = session
+                    .exchange(json!({"op":"resolve","target":spec}))?
+                    .as_u64()
+                else {
                     continue;
                 };
-                let kind = session.inspect(resolved)?;
-                if kind.get("type").and_then(Value::as_str) != Some("dict") {
+                if session
+                    .inspect(resolved)?
+                    .get("type")
+                    .and_then(Value::as_str)
+                    != Some("dict")
+                {
                     continue;
                 }
-                let name = session.inspect(key)?;
-                let text = name
+                let text = session
+                    .inspect(key)?
                     .get("value")
                     .and_then(Value::as_str)
                     .unwrap_or("")
@@ -119,8 +122,7 @@ pub(super) fn apply(session: &mut super::session::Session, ops: &IpcValue) -> Re
         match entry.slot {
             Slot::Existing(index) => {
                 let (name, spec) = originals[index];
-                flat.push(json!({"ref":name}));
-                flat.push(json!({"ref":spec}));
+                flat.extend([json!({"ref":name}), json!({"ref":spec})]);
             }
             Slot::Added(add) => {
                 let data = string(field(&add, "bytesBase64")).ok_or("invalid attachment bytes")?;
@@ -128,33 +130,28 @@ pub(super) fn apply(session: &mut super::session::Session, ops: &IpcValue) -> Re
                     .decode(data)
                     .map_err(|e| format!("invalid attachment bytes: {e}"))?
                     .len();
-                let stream = session.handle(
-                    json!({"op":"stream","register":true,"bytesBase64":data,"dict":{"Type":{"name":"EmbeddedFile"},"Subtype":{"name":"application/octet-stream"},"Params":{"dict":{"Size":len}},"Length":len}}),
+                let stream = session.make_stream(
+                    data,
+                    json!({"Type":{"name":"EmbeddedFile"},"Subtype":{"name":"application/octet-stream"},"Params":{"dict":{"Size":len}},"Length":len}),
                 )?;
                 let mut spec = json!({"Type":{"name":"Filespec"},"F":{"text":entry.name},"UF":{"text":entry.name},"EF":{"dict":{"F":{"ref":stream},"UF":{"ref":stream}}}});
                 if let Some(desc) = string(field(&add, "description")).filter(|s| !s.is_empty()) {
                     spec["Desc"] = json!({"text":desc});
                 }
-                let spec =
-                    session.handle(json!({"op":"make","register":true,"value":{"dict":spec}}))?;
-                flat.push(json!({"text":entry.name}));
-                flat.push(json!({"ref":spec}));
+                let spec = session.make_dict(spec)?;
+                flat.extend([json!({"text":entry.name}), json!({"ref":spec})]);
             }
         }
     }
     if let Some(tree) = tree {
         session.set(tree, "Names", json!({"array":flat}))?;
-        session.exchange(json!({"op":"delete","target":tree,"key":"Limits"}))?;
+        session.delete(tree, "Limits")?;
     } else {
-        let created = session.handle(
-            json!({"op":"make","register":true,"value":{"dict":{"Names":{"array":flat}}}}),
-        )?;
+        let created = session.make_dict(json!({"Names":{"array":flat}}))?;
         if let Some(names) = names {
             session.set(names, "EmbeddedFiles", json!({"ref":created}))?;
         } else {
-            let names = session.handle(
-                json!({"op":"make","register":true,"value":{"dict":{"EmbeddedFiles":{"ref":created}}}}),
-            )?;
+            let names = session.make_dict(json!({"EmbeddedFiles":{"ref":created}}))?;
             session.set(catalog, "Names", json!({"ref":names}))?;
         }
     }

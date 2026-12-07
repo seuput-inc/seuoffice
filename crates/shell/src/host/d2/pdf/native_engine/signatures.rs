@@ -3,6 +3,7 @@ mod cms;
 mod pdf;
 
 use super::super::crypto;
+use super::super::job_source::ipc_flag;
 use chrono::TimeZone;
 use openssl::hash::{Hasher, MessageDigest};
 use openssl::pkey::Id;
@@ -18,74 +19,54 @@ fn optional(value: Option<String>) -> IpcValue {
     value.map(text).unwrap_or(IpcValue::Undefined)
 }
 fn status(problems: &[&str]) -> &'static str {
-    if problems.iter().any(|p| {
-        matches!(
-            *p,
-            "digest-mismatch" | "signature-invalid" | "malformed" | "signer-certificate-missing"
-        )
-    }) {
+    let has = |list: &[&str]| problems.iter().any(|p| list.contains(p));
+    if has(&[
+        "digest-mismatch",
+        "signature-invalid",
+        "malformed",
+        "signer-certificate-missing",
+    ]) {
         "invalid"
-    } else if problems.iter().any(|p| {
-        matches!(
-            *p,
-            "document-changed-after-signing"
-                | "certificate-expired"
-                | "certificate-not-yet-valid"
-                | "unsupported-algorithm"
-        )
-    }) {
+    } else if has(&[
+        "document-changed-after-signing",
+        "certificate-expired",
+        "certificate-not-yet-valid",
+        "unsupported-algorithm",
+    ]) {
         "warning"
-    } else if problems
-        .iter()
-        .any(|p| matches!(*p, "self-signed" | "untrusted-issuer"))
-    {
+    } else if has(&["self-signed", "untrusted-issuer"]) {
         "untrusted"
     } else {
         "valid"
     }
 }
 fn digest(oid: &str) -> Option<(MessageDigest, crypto::DigestAlgorithm, &'static str)> {
-    match oid {
-        "1.3.14.3.2.26" => Some((MessageDigest::sha1(), crypto::DigestAlgorithm::Sha1, "SHA1")),
-        "2.16.840.1.101.3.4.2.4" => Some((
-            MessageDigest::sha224(),
-            crypto::DigestAlgorithm::Sha224,
-            "SHA224",
-        )),
-        "2.16.840.1.101.3.4.2.1" => Some((
-            MessageDigest::sha256(),
-            crypto::DigestAlgorithm::Sha256,
-            "SHA256",
-        )),
-        "2.16.840.1.101.3.4.2.2" => Some((
-            MessageDigest::sha384(),
-            crypto::DigestAlgorithm::Sha384,
-            "SHA384",
-        )),
-        "2.16.840.1.101.3.4.2.3" => Some((
-            MessageDigest::sha512(),
-            crypto::DigestAlgorithm::Sha512,
-            "SHA512",
-        )),
-        _ => None,
-    }
+    use crypto::DigestAlgorithm::*;
+    Some(match oid {
+        "1.3.14.3.2.26" => (MessageDigest::sha1(), Sha1, "SHA1"),
+        "2.16.840.1.101.3.4.2.4" => (MessageDigest::sha224(), Sha224, "SHA224"),
+        "2.16.840.1.101.3.4.2.1" => (MessageDigest::sha256(), Sha256, "SHA256"),
+        "2.16.840.1.101.3.4.2.2" => (MessageDigest::sha384(), Sha384, "SHA384"),
+        "2.16.840.1.101.3.4.2.3" => (MessageDigest::sha512(), Sha512, "SHA512"),
+        _ => return None,
+    })
 }
 fn supported(oid: &str) -> bool {
-    matches!(
-        oid,
-        "1.2.840.113549.1.1.1"
-            | "1.2.840.113549.1.1.5"
-            | "1.2.840.113549.1.1.11"
-            | "1.2.840.113549.1.1.12"
-            | "1.2.840.113549.1.1.13"
-            | "1.2.840.113549.1.1.14"
-            | "1.2.840.10045.2.1"
-            | "1.2.840.10045.4.1"
-            | "1.2.840.10045.4.3.1"
-            | "1.2.840.10045.4.3.2"
-            | "1.2.840.10045.4.3.3"
-            | "1.2.840.10045.4.3.4"
-    )
+    const OIDS: &[&str] = &[
+        "1.2.840.113549.1.1.1",
+        "1.2.840.113549.1.1.5",
+        "1.2.840.113549.1.1.11",
+        "1.2.840.113549.1.1.12",
+        "1.2.840.113549.1.1.13",
+        "1.2.840.113549.1.1.14",
+        "1.2.840.10045.2.1",
+        "1.2.840.10045.4.1",
+        "1.2.840.10045.4.3.1",
+        "1.2.840.10045.4.3.2",
+        "1.2.840.10045.4.3.3",
+        "1.2.840.10045.4.3.4",
+    ];
+    OIDS.contains(&oid)
 }
 fn signed_ranges(bytes: &[u8], range: [usize; 4]) -> Option<(&[u8], &[u8], bool)> {
     let [start, len, next, tail] = range;
@@ -172,15 +153,6 @@ fn pdf_date(raw: &str) -> Option<String> {
             .with_timezone(&chrono::Utc)
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     )
-}
-fn get_bool(value: &IpcValue, key: &str) -> bool {
-    match value {
-        IpcValue::Object(v) => v
-            .iter()
-            .find(|(k, _)| k == key)
-            .is_some_and(|(_, v)| matches!(v, IpcValue::Bool(true))),
-        _ => false,
-    }
 }
 fn verify_detached(
     cert: &X509,
@@ -321,7 +293,7 @@ fn entry(
             if !trusted {
                 problems.push(
                     if chain.len() == 1
-                        && chain_info.last().is_some_and(|v| get_bool(v, "selfSigned"))
+                        && chain_info.last().is_some_and(|v| ipc_flag(v, "selfSigned"))
                     {
                         "self-signed"
                     } else {

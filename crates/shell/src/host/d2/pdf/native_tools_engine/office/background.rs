@@ -57,8 +57,7 @@ pub(super) fn detect(
     content: Option<Rect>,
 ) -> Result<Stack, PdfiumError> {
     s.with_buffer(16, |s, b| {
-        let forms =
-            s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
+        let forms = s.supports_all(&["FPDFFormObj_CountObjects", "FPDFFormObj_GetObject"])?;
         let total = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as usize;
         let (mut count, mut raster, mut sure, mut prefix) = (0, false, false, true);
         let mut texts = HashSet::new();
@@ -195,11 +194,7 @@ pub(super) fn remove_buried(
         *chars = keep;
         Ok(())
     })();
-    let close = fpdf!(s, "FPDFText_ClosePage", ptr(tp));
-    match (result, close) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(_)) => Ok(v),
-    }
+    s.finish_close(result, "FPDFText_ClosePage", tp)
 }
 #[cfg(test)]
 mod tests {

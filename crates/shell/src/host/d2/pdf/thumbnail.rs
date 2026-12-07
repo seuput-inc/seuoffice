@@ -13,7 +13,7 @@ pub(super) fn png_data_url(width: u32, height: u32, bgra: &[u8]) -> Result<Strin
         return Err("invalid thumbnail bitmap".to_owned());
     }
     let mut rgba = Vec::with_capacity(size);
-    for pixel in bgra.chunks_exact(4) {
+    for pixel in bgra.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     let mut png = Vec::new();

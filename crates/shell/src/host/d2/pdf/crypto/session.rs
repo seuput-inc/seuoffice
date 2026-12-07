@@ -66,6 +66,22 @@ pub(super) fn signing_times(time: DateTime<Utc>) -> Result<(String, Vec<u8>), St
     Ok((pdf_time, der_time))
 }
 
+fn revision_attributes(
+    revision: &[u8],
+    range: [usize; 4],
+    der_time: &[u8],
+    range_err: &str,
+) -> Result<Vec<u8>, String> {
+    let [_, first, second, tail] = range;
+    if second.checked_add(tail) != Some(revision.len()) || first > second {
+        return Err(range_err.into());
+    }
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(&revision[..first]);
+    hash.update(&revision[second..]);
+    Ok(cms::attributes(hash.finish().as_ref(), der_time))
+}
+
 /// Parent-side first-attempt verification. Chain, input, options and time must
 /// be captured by native code independently of the worker evidence.
 pub(super) fn verify_first_retry(
@@ -83,14 +99,12 @@ pub(super) fn verify_first_retry(
     if evidence.byte_range != expected.range || evidence.revision != expected.file {
         return Err("first revision differs from native request".into());
     }
-    let [_, first, second, tail] = expected.range;
-    if second.checked_add(tail) != Some(evidence.revision.len()) || first > second {
-        return Err("invalid first byte range".into());
-    }
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    hash.update(&evidence.revision[..first]);
-    hash.update(&evidence.revision[second..]);
-    let attributes = cms::attributes(hash.finish().as_ref(), &der_time);
+    let attributes = revision_attributes(
+        &evidence.revision,
+        expected.range,
+        &der_time,
+        "invalid first byte range",
+    )?;
     if evidence.attributes_der != attributes {
         return Err("first attributes differ from native request".into());
     }
@@ -161,15 +175,13 @@ impl Session {
                 &request.pdf_time,
                 capacity,
             )?;
-            let [_, first, second, tail] = assembled.range;
-            if second.checked_add(tail) != Some(assembled.file.len()) || first > second {
-                return Err("invalid native signing byte range".into());
-            }
-            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-            hash.update(&assembled.file[..first]);
-            hash.update(&assembled.file[second..]);
-            let digest = hash.finish();
-            let attributes = cms::attributes(digest.as_ref(), &request.der_time);
+            let first = assembled.range[1];
+            let attributes = revision_attributes(
+                &assembled.file,
+                assembled.range,
+                &request.der_time,
+                "invalid native signing byte range",
+            )?;
             let digest = ring::digest::digest(&ring::digest::SHA256, &attributes);
             let digest: &[u8; 32] = digest
                 .as_ref()
@@ -220,7 +232,7 @@ impl Session {
                 .get_mut(start..end)
                 .ok_or("invalid signature range")?;
             const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            for (byte, target) in cms.iter().zip(destination.chunks_exact_mut(2)) {
+            for (byte, target) in cms.iter().zip(destination.as_chunks_mut::<2>().0) {
                 target[0] = HEX[usize::from(byte >> 4)];
                 target[1] = HEX[usize::from(byte & 15)];
             }
@@ -256,10 +268,13 @@ mod tests {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
     }
 
-    fn ok_session(
+    fn session(
         original: Vec<u8>,
         options: SignOptions,
         chain: Vec<Vec<u8>>,
+        ttl: Option<Duration>,
+        guard: Box<dyn Fn() -> Result<(), String> + Send>,
+        admit: Admit,
         signer: Signer,
     ) -> Session {
         Session::new(
@@ -267,28 +282,57 @@ mod tests {
             options,
             test_time(),
             chain,
+            ttl,
+            guard,
+            admit,
+            signer,
+        )
+        .unwrap()
+    }
+    fn guard_session(
+        guard: Box<dyn Fn() -> Result<(), String> + Send>,
+        admit: Admit,
+        signer: Signer,
+    ) -> Session {
+        session(
+            pdf_lib::synthetic_classic_pdf(),
+            SignOptions::default(),
+            vec![certificate()],
+            None,
+            guard,
+            admit,
+            signer,
+        )
+    }
+    fn ok_session(
+        original: Vec<u8>,
+        options: SignOptions,
+        chain: Vec<Vec<u8>>,
+        signer: Signer,
+    ) -> Session {
+        session(
+            original,
+            options,
+            chain,
             None,
             Box::new(|| Ok(())),
             Box::new(|_| Ok(())),
             signer,
         )
-        .unwrap()
     }
 
     #[test]
     fn expired_requests_never_reach_signer() {
         let count = Arc::new(AtomicUsize::new(0));
-        let expired = Session::new(
+        let expired = session(
             Vec::new(),
             SignOptions::default(),
-            test_time(),
             vec![certificate()],
             Some(Duration::ZERO),
             Box::new(|| Ok(())),
             Box::new(|_| Ok(())),
             counting_signer(&count),
-        )
-        .unwrap();
+        );
         assert!(expired.sign().is_err());
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
@@ -296,13 +340,16 @@ mod tests {
     #[test]
     fn native_assembly_rejects_invalid_input_before_using_signer() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let session = ok_session(
-            b"%PDF-1.7\nbroken".to_vec(),
-            SignOptions::default(),
-            vec![certificate()],
-            counting_signer(&calls),
+        assert!(
+            ok_session(
+                b"%PDF-1.7\nbroken".to_vec(),
+                SignOptions::default(),
+                vec![certificate()],
+                counting_signer(&calls),
+            )
+            .sign()
+            .is_err()
         );
-        assert!(session.sign().is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let options = SignOptions {
             visible: Some(shell_contract::pdf_sign_options::VisibleSignature {
@@ -314,19 +361,21 @@ mod tests {
             }),
             ..Default::default()
         };
-        let session = ok_session(
-            pdf_lib::synthetic_classic_pdf(),
-            options,
-            vec![certificate()],
-            counting_signer(&calls),
+        assert!(
+            ok_session(
+                pdf_lib::synthetic_classic_pdf(),
+                options,
+                vec![certificate()],
+                counting_signer(&calls),
+            )
+            .sign()
+            .is_err()
         );
-        assert!(session.sign().is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn document_revoke_is_checked_at_provider_boundary_and_after_return() {
-        let time = test_time();
         let checks = Arc::new(AtomicUsize::new(0));
         let observed = checks.clone();
         let guard = Box::new(move || {
@@ -337,33 +386,19 @@ mod tests {
             }
         });
         let calls = Arc::new(AtomicUsize::new(0));
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            guard,
-            Box::new(|_| Ok(())),
-            counting_signer(&calls),
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            guard_session(guard, Box::new(|_| Ok(())), counting_signer(&calls))
+                .sign()
+                .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let admit: Admit = Box::new(|_| Err("admission revoked".into()));
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            Box::new(|| Ok(())),
-            admit,
-            counting_signer(&calls),
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            guard_session(Box::new(|| Ok(())), admit, counting_signer(&calls))
+                .sign()
+                .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -379,18 +414,11 @@ mod tests {
             active.store(false, Ordering::SeqCst);
             Ok(Vec::new())
         });
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            guard,
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            guard_session(guard, Box::new(|_| Ok(())), signer)
+                .sign()
+                .is_err()
+        );
     }
 
     #[test]
@@ -481,18 +509,16 @@ mod tests {
             }
             Ok(())
         });
-        let session = Session::new(
+        let sess = session(
             original,
             SignOptions::default(),
-            time,
             trusted_chain,
             None,
             Box::new(|| Ok(())),
             admit,
             signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_ok());
+        );
+        assert!(sess.sign().is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(admissions.load(Ordering::SeqCst), 2);
     }

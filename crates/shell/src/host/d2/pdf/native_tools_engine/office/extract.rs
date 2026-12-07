@@ -5,7 +5,7 @@ use super::{
     analyze, background, content_box, glyphs, images, inkless, links, page_geometry, paths,
     pattern, quality, render, scan_overlay, shading, widgets,
 };
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, finish_with, fpdf, ptr};
 use std::f64::consts::PI;
 fn on_page(r: Rect, w: f64, h: f64) -> bool {
     r.x1 > -0.01 && r.x0 < w + 0.01 && r.y1 > -0.01 && r.y0 < h + 0.01
@@ -27,54 +27,24 @@ pub(super) fn page(
         let (dx, dy) = page_geometry::origin(s, page)?;
         let (display_width, display_height) = (width, height);
         let mut chars = if let Some(tp) = fpdf!(handle s, "FPDFText_LoadPage", ptr(page))? {
-            let r = glyphs::read_chars(s, tp);
-            let close = fpdf!(s, "FPDFText_ClosePage", ptr(tp));
-            match (r, close) {
-                (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
-                (Ok(v), Ok(_)) => v,
-            }
+            finish_with(glyphs::read_chars(s, tp), || {
+                fpdf!(s, "FPDFText_ClosePage", ptr(tp)).map(|_| ())
+            })?
         } else {
             Vec::new()
         };
         links::tag(s, doc, page, &mut chars)?;
-        page_geometry::normalize(
-            &mut chars,
-            &mut [],
-            &mut [],
-            None,
-            dx,
-            dy,
-            rotation,
-            width,
-            height,
-        );
+        let norm_chars = |c: &mut [super::ir::PdfChar]| {
+            page_geometry::normalize(c, &mut [], &mut [], None, dx, dy, rotation, width, height);
+        };
+        norm_chars(&mut chars);
         let (cover_count, _) = scan_overlay::image_stats(s, page, width, height)?;
         if cover_count == 0 {
             inkless::mark(s, page, &mut chars)?;
         }
         let (mut glyphs, mut text) = widgets::read(s, doc, page)?;
-        page_geometry::normalize(
-            &mut glyphs,
-            &mut [],
-            &mut [],
-            None,
-            dx,
-            dy,
-            rotation,
-            width,
-            height,
-        );
-        page_geometry::normalize(
-            &mut text,
-            &mut [],
-            &mut [],
-            None,
-            dx,
-            dy,
-            rotation,
-            width,
-            height,
-        );
+        norm_chars(&mut glyphs);
+        norm_chars(&mut text);
         for c in glyphs.iter_mut().chain(text.iter_mut()) {
             c.angle = 0.0;
         }
@@ -226,14 +196,7 @@ pub(super) fn page(
                 }
             }
             if !regions.is_empty() {
-                let covered = |r: Rect| {
-                    regions.iter().any(|v| {
-                        r.center_x() >= v.x0
-                            && r.center_x() <= v.x1
-                            && r.center_y() >= v.y0
-                            && r.center_y() <= v.y1
-                    })
-                };
+                let covered = |r: Rect| regions.iter().any(|v| v.contains_center(r));
                 chars.retain(|c| !covered(c.bounds));
                 vectors.retain(|p| {
                     !p.subpaths

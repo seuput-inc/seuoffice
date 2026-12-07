@@ -1,5 +1,5 @@
 //! Native incremental signature assembly over the pdf-lib-compatible context.
-use super::{Context, Object, Parser, field, graph, previous_xref, revision, upng};
+use super::{Context, Object, Parser, field, graph, previous_xref, revision, set, upng};
 use crate::host::d2::pdf::pdf_codec::write_object;
 use flate2::{Compression, write::ZlibEncoder};
 use shell_contract::pdf_sign_options::SignOptions;
@@ -32,13 +32,6 @@ fn dict(values: impl IntoIterator<Item = (&'static [u8], Object)>) -> Object {
             .map(|(name, value)| (name.to_vec(), value))
             .collect(),
     )
-}
-fn set(dict: &mut Dict, key: &[u8], value: Object) {
-    if let Some((_, old)) = dict.iter_mut().find(|(name, _)| name == key) {
-        *old = value;
-    } else {
-        dict.push((key.to_vec(), value));
-    }
 }
 fn edit_dict(
     context: &Context,
@@ -222,12 +215,7 @@ pub(in crate::host::d2::pdf::crypto) fn assemble(
         return Err("PDF exceeds signing size limit".into());
     }
     let mut context = Parser::new(original).document()?;
-    if context
-        .encrypt
-        .as_ref()
-        .and_then(|value| context.lookup(value))
-        .is_some()
-    {
+    if context.is_encrypted() {
         return Err("PDF is encrypted".into());
     }
     let previous = previous_xref(original)?;
@@ -277,35 +265,28 @@ pub(in crate::host::d2::pdf::crypto) fn assemble(
         alpha
             .try_reserve_exact(pixels.len() / 4)
             .map_err(|_| "PNG allocation failed")?;
-        for pixel in pixels.chunks_exact(4) {
+        for pixel in pixels.as_chunks::<4>().0 {
             rgb.extend_from_slice(&pixel[..3]);
             alpha.push(pixel[3]);
         }
+        let mut add = |id: Reference, obj: Object| context.assign(id.0, id.1, obj);
         let mask = if alpha.iter().any(|&a| a < 255) {
             let id = alloc();
-            context.assign(id.0, id.1, image(width, height, &alpha, true, None)?);
+            add(id, image(width, height, &alpha, true, None)?);
             Some(id)
         } else {
             None
         };
-        context.assign(
-            image_ref.0,
-            image_ref.1,
-            image(width, height, &rgb, false, mask)?,
-        );
-        let paint = alloc();
-        let blank = alloc();
-        let layers = alloc();
-        let outer = alloc();
+        add(image_ref, image(width, height, &rgb, false, mask)?);
+        let (paint, blank, layers, outer) = (alloc(), alloc(), alloc(), alloc());
         let paint_body = format!(
             "q {} 0 0 {} 0 0 cm /Sig0 Do Q",
             jscompat::number_to_string(placed.width),
             jscompat::number_to_string(placed.height)
         )
         .into_bytes();
-        context.assign(
-            paint.0,
-            paint.1,
+        add(
+            paint,
             form(
                 paint_body,
                 placed.width,
@@ -314,14 +295,12 @@ pub(in crate::host::d2::pdf::crypto) fn assemble(
                 None,
             ),
         );
-        context.assign(
-            blank.0,
-            blank.1,
+        add(
+            blank,
             form(b"% DSBlank".to_vec(), 100.0, 100.0, dict([]), None),
         );
-        context.assign(
-            layers.0,
-            layers.1,
+        add(
+            layers,
             form(
                 b"q 1 0 0 1 0 0 cm /n0 Do Q q 1 0 0 1 0 0 cm /n2 Do Q".to_vec(),
                 placed.width,
@@ -333,17 +312,14 @@ pub(in crate::host::d2::pdf::crypto) fn assemble(
                 None,
             ),
         );
-        let matrix = if placed.rotation == 0.0 {
-            None
-        } else {
+        let matrix = (placed.rotation != 0.0).then(|| {
             let radians = placed.rotation * std::f64::consts::PI / 180.0;
             let cos = (radians.cos() + 0.5).floor();
             let sin = (radians.sin() + 0.5).floor();
-            Some([cos, sin, -sin, cos, 0.0, 0.0])
-        };
-        context.assign(
-            outer.0,
-            outer.1,
+            [cos, sin, -sin, cos, 0.0, 0.0]
+        });
+        add(
+            outer,
             form(
                 b"/FRM Do".to_vec(),
                 placed.width,
@@ -355,31 +331,48 @@ pub(in crate::host::d2::pdf::crypto) fn assemble(
         appearance = Some(outer);
     }
     let mut modified = Vec::new();
+    let commit = |modified: &mut Vec<Change>,
+                  parent: &mut Dict,
+                  key: &[u8],
+                  id: Option<Reference>,
+                  obj: Object| {
+        if let Some(id) = id {
+            touch(modified, id, obj);
+        } else {
+            set(parent, key, obj);
+        }
+    };
     let (_, mut page_dict) =
         edit_dict(&context, Some(&reference(page)))?.ok_or("missing editable page")?;
     let (annots_ref, mut annots) = edit_array(&context, field(&page_dict, b"Annots"))?;
     annots.push(reference(widget_ref));
-    if let Some(id) = annots_ref {
-        touch(&mut modified, id, Object::Array(annots));
-    } else {
-        set(&mut page_dict, b"Annots", Object::Array(annots));
-    }
+    commit(
+        &mut modified,
+        &mut page_dict,
+        b"Annots",
+        annots_ref,
+        Object::Array(annots),
+    );
     touch(&mut modified, page, Object::Dictionary(page_dict));
     let (acro_ref, mut acro) =
         edit_dict(&context, field(&catalog, b"AcroForm"))?.unwrap_or((None, Vec::new()));
     let (fields_ref, mut fields) = edit_array(&context, field(&acro, b"Fields"))?;
     fields.push(reference(widget_ref));
-    if let Some(id) = fields_ref {
-        touch(&mut modified, id, Object::Array(fields));
-    } else {
-        set(&mut acro, b"Fields", Object::Array(fields));
-    }
+    commit(
+        &mut modified,
+        &mut acro,
+        b"Fields",
+        fields_ref,
+        Object::Array(fields),
+    );
     set(&mut acro, b"SigFlags", Object::Number(3.0));
-    if let Some(id) = acro_ref {
-        touch(&mut modified, id, Object::Dictionary(acro));
-    } else {
-        set(&mut catalog, b"AcroForm", Object::Dictionary(acro));
-    }
+    commit(
+        &mut modified,
+        &mut catalog,
+        b"AcroForm",
+        acro_ref,
+        Object::Dictionary(acro),
+    );
     if options.certify_level.is_some() {
         set(
             &mut catalog,

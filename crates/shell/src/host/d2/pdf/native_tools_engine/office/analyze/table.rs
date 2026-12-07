@@ -1,6 +1,6 @@
 //! Lattice table geometry and reconstruction.
 use super::super::{
-    geometry::Rect,
+    geometry::{Rect, max_f64, min_f64},
     ir::{Fill, PageShapes, PdfChar, SoftEdges, Stroke, TableBlock, TableCell, TextBlock},
 };
 use std::collections::HashMap;
@@ -138,19 +138,14 @@ fn coverage(line: &BoundaryLine, lo: f64, hi: f64) -> f64 {
     total
 }
 fn frame(mut lines: Vec<BoundaryLine>, lo: f64, hi: f64, segment: (f64, f64)) -> Vec<BoundaryLine> {
-    if !lines.iter().any(|line| (line.pos - lo).abs() <= 3.0) {
-        lines.push(BoundaryLine {
-            pos: lo,
-            segments: vec![segment],
-            virtual_line: true,
-        });
-    }
-    if !lines.iter().any(|line| (line.pos - hi).abs() <= 3.0) {
-        lines.push(BoundaryLine {
-            pos: hi,
-            segments: vec![segment],
-            virtual_line: true,
-        });
+    for pos in [lo, hi] {
+        if !lines.iter().any(|line| (line.pos - pos).abs() <= 3.0) {
+            lines.push(BoundaryLine {
+                pos,
+                segments: vec![segment],
+                virtual_line: true,
+            });
+        }
     }
     lines.sort_by(|a, b| a.pos.total_cmp(&b.pos));
     let mut deduped: Vec<BoundaryLine> = Vec::new();
@@ -237,17 +232,7 @@ pub(super) fn solve_grid(group: &[&Stroke], allow_low_rank: bool) -> Option<Tabl
     })
 }
 
-fn white(color: &str) -> bool {
-    let bytes = color.as_bytes();
-    bytes.len() == 6
-        && bytes.iter().enumerate().all(|(i, b)| {
-            if i % 2 == 0 {
-                b.eq_ignore_ascii_case(&b'F')
-            } else {
-                b.eq_ignore_ascii_case(&b'F') || b.eq_ignore_ascii_case(&b'E')
-            }
-        })
-}
+use super::shapes::is_near_white as white;
 
 pub(super) fn solve_lattice_grids(strokes: &[Stroke]) -> Vec<TableGrid> {
     let mut grids = Vec::new();
@@ -301,19 +286,47 @@ pub(super) fn solve_page_grids(shapes: &PageShapes) -> Vec<TableGrid> {
         {
             continue;
         }
-        for y in [fill.bounds.y0, fill.bounds.y1] {
+        for (orientation, bounds) in [
+            (
+                "h",
+                Rect::new(
+                    fill.bounds.x0,
+                    fill.bounds.y0 - 0.25,
+                    fill.bounds.x1,
+                    fill.bounds.y0 + 0.25,
+                ),
+            ),
+            (
+                "h",
+                Rect::new(
+                    fill.bounds.x0,
+                    fill.bounds.y1 - 0.25,
+                    fill.bounds.x1,
+                    fill.bounds.y1 + 0.25,
+                ),
+            ),
+            (
+                "v",
+                Rect::new(
+                    fill.bounds.x0 - 0.25,
+                    fill.bounds.y0,
+                    fill.bounds.x0 + 0.25,
+                    fill.bounds.y1,
+                ),
+            ),
+            (
+                "v",
+                Rect::new(
+                    fill.bounds.x1 - 0.25,
+                    fill.bounds.y0,
+                    fill.bounds.x1 + 0.25,
+                    fill.bounds.y1,
+                ),
+            ),
+        ] {
             edges.push(Stroke {
-                bounds: Rect::new(fill.bounds.x0, y - 0.25, fill.bounds.x1, y + 0.25),
-                orientation: "h".into(),
-                width_pt: 0.5,
-                color: fill.color.clone(),
-                from_form: false,
-            });
-        }
-        for x in [fill.bounds.x0, fill.bounds.x1] {
-            edges.push(Stroke {
-                bounds: Rect::new(x - 0.25, fill.bounds.y0, x + 0.25, fill.bounds.y1),
-                orientation: "v".into(),
+                bounds,
+                orientation: orientation.into(),
                 width_pt: 0.5,
                 color: fill.color.clone(),
                 from_form: false,
@@ -358,13 +371,11 @@ pub(super) fn trim_ghost_edge_columns(
         {
             return false;
         }
-        if chars.iter().any(|c| {
-            c.code > 0x20
-                && c.bounds.center_x() >= x0
-                && c.bounds.center_x() <= x1
-                && c.bounds.center_y() >= grid.bounds.y0
-                && c.bounds.center_y() <= grid.bounds.y1
-        }) {
+        let band = Rect::new(x0, grid.bounds.y0, x1, grid.bounds.y1);
+        if chars
+            .iter()
+            .any(|c| c.code > 0x20 && band.contains_center(c.bounds))
+        {
             return false;
         }
         if fills.iter().any(|fill| {
@@ -455,14 +466,10 @@ fn augment_columns(grid: &mut TableGrid, chars: &[PdfChar], fills: &[Fill]) {
     if grid.xs.len() > 2 {
         return;
     }
+    let padded = grid.bounds.pad(2.0);
     let inside: Vec<_> = fills
         .iter()
-        .filter(|f| {
-            f.bounds.x0 >= grid.bounds.x0 - 2.0
-                && f.bounds.x1 <= grid.bounds.x1 + 2.0
-                && f.bounds.y0 >= grid.bounds.y0 - 2.0
-                && f.bounds.y1 <= grid.bounds.y1 + 2.0
-        })
+        .filter(|f| padded.contains_rect(f.bounds))
         .collect();
     let slivers: Vec<_> = inside
         .iter()
@@ -568,16 +575,18 @@ fn split_run(xs: &[f64], col: usize, span: usize, chars: &[PdfChar]) -> Option<V
     let gap = 0.5 * visible.iter().map(|c| c.bounds.height()).sum::<f64>() / visible.len() as f64;
     for b in 1..span {
         let x = xs[col + b];
-        let left = visible
-            .iter()
-            .filter(|c| c.bounds.center_x() < x)
-            .map(|c| c.bounds.x1)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let right = visible
-            .iter()
-            .filter(|c| c.bounds.center_x() >= x)
-            .map(|c| c.bounds.x0)
-            .fold(f64::INFINITY, f64::min);
+        let left = max_f64(
+            visible
+                .iter()
+                .filter(|c| c.bounds.center_x() < x)
+                .map(|c| c.bounds.x1),
+        );
+        let right = min_f64(
+            visible
+                .iter()
+                .filter(|c| c.bounds.center_x() >= x)
+                .map(|c| c.bounds.x0),
+        );
         if left.is_finite() && right.is_finite() && right - left < gap {
             return None;
         }
@@ -586,16 +595,8 @@ fn split_run(xs: &[f64], col: usize, span: usize, chars: &[PdfChar]) -> Option<V
 }
 
 pub(super) fn detect_cell_v_align(bounds: Rect, chars: &[PdfChar]) -> Option<&'static str> {
-    let min = chars
-        .iter()
-        .filter(|c| c.code > 0x20)
-        .map(|c| c.bounds.y0)
-        .fold(f64::INFINITY, f64::min);
-    let max = chars
-        .iter()
-        .filter(|c| c.code > 0x20)
-        .map(|c| c.bounds.y1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let min = min_f64(chars.iter().filter(|c| c.code > 0x20).map(|c| c.bounds.y0));
+    let max = max_f64(chars.iter().filter(|c| c.code > 0x20).map(|c| c.bounds.y1));
     if max <= min || bounds.height() <= (max - min) * 1.25 {
         return None;
     }
@@ -623,14 +624,10 @@ fn cell_fill(bounds: Rect, fills: &[Fill], table_area: f64) -> Option<String> {
 fn border_color(bounds: Rect, strokes: &[Stroke]) -> Option<String> {
     let mut colors: Vec<(&str, f64)> = Vec::new();
     let mut total = 0.0;
+    let padded = bounds.pad(CONNECT_TOL);
     for stroke in strokes {
         let b = stroke.bounds;
-        if stroke.from_form
-            || b.center_x() < bounds.x0 - CONNECT_TOL
-            || b.center_x() > bounds.x1 + CONNECT_TOL
-            || b.center_y() < bounds.y0 - CONNECT_TOL
-            || b.center_y() > bounds.y1 + CONNECT_TOL
-        {
+        if stroke.from_form || !padded.contains_center(b) {
             continue;
         }
         let length = b.width().max(b.height());
@@ -735,9 +732,6 @@ pub(super) fn detect_tables(
         if grid.low_rank { grid } else { trim_ghost_edge_columns(grid, chars, &shapes.fills) }
     }).filter(|grid| !matches!((page_width,page_height),(Some(w),Some(h)) if grid.bounds.width() >= 0.96*w && grid.bounds.height() >= 0.96*h)).collect();
     let all_bounds: Vec<_> = grids.iter().map(|grid| grid.bounds).collect();
-    let contains = |bounds: Rect, x: f64, y: f64| {
-        x >= bounds.x0 && x <= bounds.x1 && y >= bounds.y0 && y <= bounds.y1
-    };
     let mut position = 0usize;
     grids.retain(|grid| {
         let index = position;
@@ -748,21 +742,16 @@ pub(super) fn detect_tables(
         if matches!((page_width,page_height),(Some(w),Some(h)) if w > h)
             || page_height.is_some_and(|h| grid.bounds.height() > 0.55 * h)
             || grid.bounds.height() < 38.0
-        {
-            return false;
-        }
-        if all_bounds
-            .iter()
-            .enumerate()
-            .any(|(i, b)| i != index && contains(grid.bounds, b.center_x(), b.center_y()))
+            || all_bounds
+                .iter()
+                .enumerate()
+                .any(|(i, b)| i != index && grid.bounds.contains_center(*b))
         {
             return false;
         }
         chars
             .iter()
-            .filter(|c| {
-                c.code > 0x20 && contains(grid.bounds, c.bounds.center_x(), c.bounds.center_y())
-            })
+            .filter(|c| c.code > 0x20 && grid.bounds.contains_center(c.bounds))
             .take(4)
             .count()
             >= 4
@@ -774,7 +763,7 @@ pub(super) fn detect_tables(
     for c in chars {
         if let Some(&index) = order
             .iter()
-            .find(|&&i| contains(grids[i].bounds, c.bounds.center_x(), c.bounds.center_y()))
+            .find(|&&i| grids[i].bounds.contains_center(c.bounds))
         {
             per_grid[index].push(c.clone());
         } else {
@@ -906,13 +895,7 @@ mod tests {
     use super::*;
 
     fn stroke(x0: f64, y0: f64, x1: f64, y1: f64, orientation: &str) -> Stroke {
-        Stroke {
-            bounds: Rect::new(x0, y0, x1, y1),
-            orientation: orientation.into(),
-            width_pt: 0.5,
-            color: "000000".into(),
-            from_form: false,
-        }
+        Stroke::test(Rect::new(x0, y0, x1, y1), orientation, 0.5)
     }
 
     #[test]

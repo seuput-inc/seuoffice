@@ -8,16 +8,13 @@ mod style;
 pub(super) use colors::matched as match_char_colors;
 
 use super::super::super::pdfium_session::{PdfiumError, f32_le, fpdf, ptr};
-use super::{PdfiumSession, TextObject, field, number, text};
+use super::{PdfiumSession, TextObject, field, flag, number, text};
 use font::{Face, OwnFace};
 use keep::Keep;
 use shell_contract::{IpcValue, runtime::CancelToken};
 use std::collections::{HashMap, HashSet};
 use style::RunStyle;
 
-fn flag(v: &IpcValue, key: &str) -> bool {
-    matches!(field(v, key), Some(IpcValue::Bool(true)))
-}
 fn present(v: &IpcValue, key: &str) -> bool {
     field(v, key).is_some_and(|v| !matches!(v, IpcValue::Undefined))
 }
@@ -74,16 +71,6 @@ fn style_edit(edit: &IpcValue, style: &RunStyle) -> IpcValue {
     result.push(("newBold".into(), IpcValue::Bool(bold)));
     result.push(("newItalic".into(), IpcValue::Bool(italic)));
     IpcValue::Object(result)
-}
-fn source_size(s: &mut PdfiumSession, obj: u64) -> Result<Option<f64>, String> {
-    Ok(
-        s.with_buffer(4, |s, b| -> Result<Option<f64>, PdfiumError> {
-            if !fpdf!(bool s, "FPDFTextObj_GetFontSize", ptr(obj), ptr(b))? {
-                return Ok(None);
-            }
-            Ok(Some(f32_le(&s.read(b, 0, 4)?, 0)?))
-        })?,
-    )
 }
 fn fill(s: &mut PdfiumSession, obj: u64, c: [u8; 4]) -> Result<(), String> {
     fpdf!(
@@ -412,7 +399,8 @@ pub(super) fn rebuild(
         .min_by(|a, b| a.bounds[0].total_cmp(&b.bounds[0]))
         .ok_or("no matched text object")?;
     let mut mat = session.obj_matrix(anchor.handle)?;
-    let mut size = source_size(session, anchor.handle)?
+    let mut size = session
+        .obj_font_size(anchor.handle)?
         .unwrap_or_else(|| number(field(edit, "fontSize")).unwrap_or(1.0));
     if let Some(n) = number(field(edit, "newFontSize")).filter(|n| *n > 0.0) {
         size = n
@@ -475,21 +463,20 @@ pub(super) fn rebuild(
     } else {
         new_text.to_owned()
     };
-    let mut cff = false;
-    let base = font::load(
-        session,
-        doc,
-        anchor.font,
-        edit,
-        &redraw_text,
-        cancel,
-        &mut cff,
-    )?;
-    let own = if override_face {
-        None
-    } else {
-        font::partial(session, doc, anchor.font, &redraw_text, &mut cff)?
+    let load_pair = |session: &mut PdfiumSession,
+                     text: &str,
+                     cff: &mut bool|
+     -> Result<(Face, Option<OwnFace>), String> {
+        let base = font::load(session, doc, anchor.font, edit, text, cancel, cff)?;
+        let own = if override_face {
+            None
+        } else {
+            font::partial(session, doc, anchor.font, text, cff)?
+        };
+        Ok((base, own))
     };
+    let mut cff = false;
+    let (base, own) = load_pair(session, &redraw_text, &mut cff)?;
     let inherited = stroke::read(session, anchor.handle)?;
     let base_key = font_key(edit, None);
     let mut grouped: Vec<(String, RunStyle, String)> = Vec::new();
@@ -541,20 +528,9 @@ pub(super) fn rebuild(
         if let Some(plan) = keeps.as_ref() {
             if !b.preserve(new_text, styles.as_deref(), plan, origin, leading, &offsets)? {
                 b.discard();
-                b.base = font::load(
-                    b.session,
-                    doc,
-                    anchor.font,
-                    edit,
-                    new_text,
-                    cancel,
-                    &mut cff,
-                )?;
-                b.own = if override_face {
-                    None
-                } else {
-                    font::partial(b.session, doc, anchor.font, new_text, &mut cff)?
-                };
+                let (base, own) = load_pair(b.session, new_text, &mut cff)?;
+                b.base = base;
+                b.own = own;
                 b.redraw(new_text, styles.as_deref(), origin, leading, &offsets)?
             }
         } else {

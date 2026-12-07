@@ -70,68 +70,31 @@ pub(super) fn read_chars(
     if count <= 0.0 {
         return Ok(Vec::new());
     }
-    let mut allocated = Vec::new();
-    let result = (|| {
-        for size in [32, 16, 16, 16, 24] {
-            allocated.push(s.alloc(size)?);
-        }
-        let (d4, d2, u4, f4, f6) = (
-            allocated[0],
-            allocated[1],
-            allocated[2],
-            allocated[3],
-            allocated[4],
-        );
+    s.with_buffer(104, |s, buf| {
         let mut fonts: HashMap<u64, Option<FontInfo>> = HashMap::new();
         let mut modes: HashMap<u64, f64> = HashMap::new();
         let mut serials: HashMap<u64, usize> = HashMap::new();
         let mut last_font = FontInfo::default();
         let mut chars = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
-            let p = reference(text_page, 0);
-            let idx = json!(i);
+            let req = |name, offs: &[usize]| {
+                let mut args = vec![reference(text_page, 0), json!(i)];
+                args.extend(offs.iter().map(|&o| reference(buf, o)));
+                (name, args)
+            };
             let requests = [
-                ("FPDFText_GetUnicode", vec![p.clone(), idx.clone()]),
-                (
-                    "FPDFText_GetCharBox",
-                    vec![
-                        p.clone(),
-                        idx.clone(),
-                        reference(d4, 0),
-                        reference(d4, 8),
-                        reference(d4, 16),
-                        reference(d4, 24),
-                    ],
-                ),
-                (
-                    "FPDFText_GetLooseCharBox",
-                    vec![p.clone(), idx.clone(), reference(f4, 0)],
-                ),
-                (
-                    "FPDFText_GetCharOrigin",
-                    vec![p.clone(), idx.clone(), reference(d2, 0), reference(d2, 8)],
-                ),
-                ("FPDFText_GetTextObject", vec![p.clone(), idx.clone()]),
-                (
-                    "FPDFText_GetFillColor",
-                    vec![
-                        p.clone(),
-                        idx.clone(),
-                        reference(u4, 0),
-                        reference(u4, 4),
-                        reference(u4, 8),
-                        reference(u4, 12),
-                    ],
-                ),
-                (
-                    "FPDFText_GetMatrix",
-                    vec![p.clone(), idx.clone(), reference(f6, 0)],
-                ),
-                ("FPDFText_GetFontWeight", vec![p.clone(), idx.clone()]),
-                ("FPDFText_GetCharAngle", vec![p.clone(), idx.clone()]),
-                ("FPDFText_GetFontSize", vec![p.clone(), idx.clone()]),
-                ("FPDFText_IsGenerated", vec![p.clone(), idx.clone()]),
-                ("FPDFText_IsHyphen", vec![p, idx]),
+                req("FPDFText_GetUnicode", &[]),
+                req("FPDFText_GetCharBox", &[0, 8, 16, 24]),
+                req("FPDFText_GetLooseCharBox", &[64]),
+                req("FPDFText_GetCharOrigin", &[32, 40]),
+                req("FPDFText_GetTextObject", &[]),
+                req("FPDFText_GetFillColor", &[48, 52, 56, 60]),
+                req("FPDFText_GetMatrix", &[80]),
+                req("FPDFText_GetFontWeight", &[]),
+                req("FPDFText_GetCharAngle", &[]),
+                req("FPDFText_GetFontSize", &[]),
+                req("FPDFText_IsGenerated", &[]),
+                req("FPDFText_IsHyphen", &[]),
             ];
             let values = s.batch(&requests)?;
             if values.len() != requests.len() {
@@ -143,7 +106,7 @@ pub(super) fn read_chars(
             if number(&values[1])? == 0.0 {
                 continue;
             }
-            let b = s.read(d4, 0, 32)?;
+            let b = s.read(buf, 0, 32)?;
             let bounds = Rect::new(
                 f64_le(&b, 0)?,
                 f64_le(&b, 16)?,
@@ -151,13 +114,13 @@ pub(super) fn read_chars(
                 f64_le(&b, 24)?,
             );
             let loose = if number(&values[2])? != 0.0 {
-                let b = s.read(f4, 0, 16)?;
+                let b = s.read(buf, 64, 16)?;
                 Rect::new(f32_at(&b, 0), f32_at(&b, 12), f32_at(&b, 8), f32_at(&b, 4))
             } else {
                 bounds
             };
             let (x, y) = if number(&values[3])? != 0.0 {
-                let b = s.read(d2, 0, 16)?;
+                let b = s.read(buf, 32, 16)?;
                 (f64_le(&b, 0)?, f64_le(&b, 8)?)
             } else {
                 (bounds.x0, bounds.y0)
@@ -167,8 +130,7 @@ pub(super) fn read_chars(
             let next = serials.len();
             let serial = *serials.entry(key).or_insert(next);
             if let std::collections::hash_map::Entry::Vacant(slot) = fonts.entry(key) {
-                let font = font_info(s, text_page, i, object)?;
-                slot.insert(font);
+                slot.insert(font_info(s, text_page, i, object)?);
             }
             if let Some(Some(info)) = fonts.get(&key) {
                 last_font = info.clone();
@@ -177,19 +139,19 @@ pub(super) fn read_chars(
                 .get(&key)
                 .and_then(|v| v.as_ref())
                 .unwrap_or(&last_font);
-            let mode = if let Some(mode) = modes.get(&key) {
-                *mode
-            } else {
-                let value = if let Some(obj) = object {
-                    fpdf!(f64 s, "FPDFTextObj_GetTextRenderMode", ptr(obj))?
-                } else {
-                    -1.0
-                };
-                modes.insert(key, value);
-                value
+            let mode = match modes.get(&key) {
+                Some(&m) => m,
+                None => {
+                    let v = match object {
+                        Some(obj) => fpdf!(f64 s, "FPDFTextObj_GetTextRenderMode", ptr(obj))?,
+                        None => -1.0,
+                    };
+                    modes.insert(key, v);
+                    v
+                }
             };
             let color = if number(&values[5])? != 0.0 {
-                let b = s.read(u4, 0, 16)?;
+                let b = s.read(buf, 48, 16)?;
                 format!(
                     "{:02X}{:02X}{:02X}",
                     u32_at(&b, 0),
@@ -201,7 +163,7 @@ pub(super) fn read_chars(
             };
             let (mut hs, mut vs) = (1.0, 1.0);
             if number(&values[6])? != 0.0 {
-                let b = s.read(f6, 0, 24)?;
+                let b = s.read(buf, 80, 24)?;
                 let sx = f32_at(&b, 0).hypot(f32_at(&b, 4));
                 let sy = f32_at(&b, 8).hypot(f32_at(&b, 12));
                 if sx > 0.0 && sy > 0.0 {
@@ -254,18 +216,5 @@ pub(super) fn read_chars(
             });
         }
         Ok(chars)
-    })();
-    let mut cleanup_error = None;
-    for id in allocated {
-        if let Err(e) = s.free(id)
-            && cleanup_error.is_none()
-        {
-            cleanup_error = Some(e);
-        }
-    }
-    match (result, cleanup_error) {
-        (Err(e), _) => Err(e),
-        (Ok(_), Some(e)) => Err(e),
-        (Ok(v), None) => Ok(v),
-    }
+    })
 }

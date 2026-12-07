@@ -1,6 +1,6 @@
 //! Paragraph grouping, layout inference and authored line breaks.
 use super::super::{
-    geometry::{Rect, median},
+    geometry::{Rect, max_f64, median, median_or, min_f64},
     ir::{Alignment, Direction, Line, TextBlock},
     rtl::first_strong_dir,
     script,
@@ -16,9 +16,7 @@ pub(super) struct BlockOptions {
     pub pin_open_leaded_breaks: bool,
 }
 fn med(v: impl Iterator<Item = f64>) -> f64 {
-    let v: Vec<_> = v.collect();
-    let n = median(&v);
-    if n == 0. { 12. } else { n }
+    median_or(v, 12.)
 }
 fn size(l: &Line) -> f64 {
     med(l.spans.iter().map(|s| s.font_size))
@@ -48,14 +46,8 @@ pub(super) fn body_context_of(lines: &[Line]) -> BodyContext {
         };
     }
     BodyContext {
-        body_left: lines
-            .iter()
-            .map(|l| l.bounds.x0)
-            .fold(f64::INFINITY, f64::min),
-        body_right: lines
-            .iter()
-            .map(|l| l.bounds.x1)
-            .fold(f64::NEG_INFINITY, f64::max),
+        body_left: min_f64(lines.iter().map(|l| l.bounds.x0)),
+        body_right: max_f64(lines.iter().map(|l| l.bounds.x1)),
     }
 }
 fn word(l: &Line) -> f64 {
@@ -158,10 +150,7 @@ fn verse(lines: &[Line]) -> Result<bool, String> {
         return Ok(false);
     }
     let fs = med(lines.iter().map(size));
-    let max = lines
-        .iter()
-        .map(|l| l.bounds.x1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let max = max_f64(lines.iter().map(|l| l.bounds.x1));
     let near = lines.iter().filter(|l| l.bounds.x1 >= max - fs).count() as f64 / lines.len() as f64;
     let evidence = lines
         .windows(2)
@@ -217,10 +206,7 @@ fn split_items(group: Vec<Line>, left: f64, right: f64) -> Vec<Vec<Line>> {
     if x - left >= 4. * fs || group.iter().any(|l| (l.bounds.x0 - x).abs() > tol) {
         return vec![group];
     }
-    let max = group
-        .iter()
-        .map(|l| l.bounds.x1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let max = max_f64(group.iter().map(|l| l.bounds.x1));
     let mut misses = Vec::new();
     for w in group.windows(2) {
         if w[0].ends_with_hyphen || w[0].bounds.width() >= 0.85 * (right - left) {
@@ -245,8 +231,7 @@ fn split_items(group: Vec<Line>, left: f64, right: f64) -> Vec<Vec<Line>> {
         .collect()
 }
 fn spread(v: &[f64]) -> f64 {
-    v.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-        - v.iter().copied().fold(f64::INFINITY, f64::min)
+    max_f64(v.iter().copied()) - min_f64(v.iter().copied())
 }
 fn infer(lines: &[Line], body: BodyContext) -> (Alignment, f64) {
     let fs = med(lines.iter().map(size));
@@ -279,7 +264,7 @@ fn infer(lines: &[Line], body: BodyContext) -> (Alignment, f64) {
     let la = spread(&left[1..]) <= tol;
     let ra = spread(&right) <= tol;
     let ca = spread(&centers) <= tol;
-    let floating = left.iter().copied().fold(f64::INFINITY, f64::min) - body.body_left > tol;
+    let floating = min_f64(left.iter().copied()) - body.body_left > tol;
     if ca && spread(&left) > tol && spread(&right) > tol && floating {
         return (Alignment::Center, 0.);
     }
@@ -290,14 +275,11 @@ fn infer(lines: &[Line], body: BodyContext) -> (Alignment, f64) {
         align = Alignment::Center
     } else if la && !ra && lines.len() >= 4 {
         let non = &right[..right.len() - 1];
-        if spread(non) <= 0.3 * fs
-            && right[right.len() - 1] <= non.iter().copied().fold(f64::NEG_INFINITY, f64::max) + tol
-        {
+        if spread(non) <= 0.3 * fs && right[right.len() - 1] <= max_f64(non.iter().copied()) + tol {
             align = Alignment::Justify
         }
     }
-    let para = left[1..].iter().copied().fold(f64::INFINITY, f64::min);
-    let indent = left[0] - para;
+    let indent = left[0] - min_f64(left[1..].iter().copied());
     (
         align,
         if matches!(align, Alignment::Left | Alignment::Justify)
@@ -315,14 +297,8 @@ fn hard_breaks(group: &mut [Line], align: Alignment, left: f64, right: f64, pin:
     if group.len() < 2 {
         return;
     }
-    let gl = group
-        .iter()
-        .map(|l| l.bounds.x0)
-        .fold(f64::INFINITY, f64::min);
-    let gr = group
-        .iter()
-        .map(|l| l.bounds.x1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let gl = min_f64(group.iter().map(|l| l.bounds.x0));
+    let gr = max_f64(group.iter().map(|l| l.bounds.x1));
     let display = group.len() <= 3 && group.iter().all(|l| size(l) >= 24.);
     for i in 1..group.len() {
         let prev = &group[i - 1];
@@ -360,16 +336,8 @@ pub(super) fn group_into_blocks(
         return Ok(Vec::new());
     }
     let ctx = body.unwrap_or_else(|| body_context_of(raw));
-    let wrap_right = ctx.body_right.min(
-        raw.iter()
-            .map(|l| l.bounds.x1)
-            .fold(f64::NEG_INFINITY, f64::max),
-    );
-    let wrap_left = ctx.body_left.max(
-        raw.iter()
-            .map(|l| l.bounds.x0)
-            .fold(f64::INFINITY, f64::min),
-    );
+    let wrap_right = ctx.body_right.min(max_f64(raw.iter().map(|l| l.bounds.x1)));
+    let wrap_left = ctx.body_left.max(min_f64(raw.iter().map(|l| l.bounds.x0)));
     let mut lines = raw.to_vec();
     hyphenate(&mut lines, wrap_right)?;
     mark_verse(&mut lines)?;

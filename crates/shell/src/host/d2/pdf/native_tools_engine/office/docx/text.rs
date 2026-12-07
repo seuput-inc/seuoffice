@@ -1,7 +1,8 @@
 //! Translate PDF text spans to docx-engine's rich run representation.
-use super::super::ir::{Alignment, Direction, IrPage, Span, TextBlock};
+use super::super::ir::{Alignment, DecorBorder, Direction, IrPage, Span, TextBlock};
 use super::super::script::{Script, east_asian, no_space};
 use super::numbering::Numbering;
+use crate::host::d2::pdf::job_source::json_put;
 use serde_json::{Map, Value, json};
 
 fn highlight(hex: &str) -> Option<&'static str> {
@@ -49,69 +50,33 @@ fn span_run(span: &Span) -> Map<String, Value> {
         run.insert("noteRef".into(), json!({"kind": "footnote", "id": id}));
         return run;
     }
-    for (key, value) in [
-        ("bold", span.bold),
-        ("italic", span.italic),
-        ("underline", span.underline),
-        ("strike", span.strike),
-    ] {
-        if value {
-            run.insert(key.into(), json!(true));
-        }
-    }
-    if let Some(color) = span.highlight.as_deref().and_then(highlight) {
-        run.insert("highlight".into(), json!(color));
-    }
-    if !span.color.is_empty() && span.color != "000000" {
-        run.insert("color".into(), json!(span.color));
-    }
     let half_points = (span.font_size * 2.0).round();
-    if half_points.is_finite() && half_points > 0.0 && half_points <= 3276.0 {
-        run.insert("sizeHalfPoints".into(), json!(half_points));
-    }
-    if !span.font_family.is_empty() {
-        run.insert(
-            if east_asian(span.script) {
-                "font"
-            } else {
-                "fontAscii"
-            }
-            .into(),
-            json!(span.font_family),
-        );
-    }
-    if span.direction == Direction::Rtl {
-        run.insert("rtl".into(), json!(true));
-        let family = if span.font_family.is_empty() {
-            if span.script == Script::Hebrew {
-                "David"
-            } else {
-                "Traditional Arabic"
-            }
+    let family = if span.font_family.is_empty() {
+        if span.script == Script::Hebrew {
+            "David"
         } else {
-            &span.font_family
-        };
-        run.insert("fontCs".into(), json!(family));
-    }
-    if span.invisible {
-        run.insert("vanish".into(), json!(true));
-        run.insert("vanishOwn".into(), json!(true));
-    }
-    if let Some(spacing) = span.char_spacing_pt {
-        run.insert(
-            "charSpacingTwips".into(),
-            json!(jscompat::math_round(spacing * 20.0)),
-        );
-    }
-    if let Some(scale) = span.char_scale {
-        let pct = (scale * 100.0).round();
-        if pct != 100.0 {
-            run.insert("charScalePct".into(), json!(pct));
+            "Traditional Arabic"
         }
-    }
-    if let Some(href) = &span.href {
-        run.insert("link".into(), json!({"href": href}));
-    }
+    } else {
+        &span.font_family
+    };
+    json_put!(run;
+        if span.bold => "bold" => true;
+        if span.italic => "italic" => true;
+        if span.underline => "underline" => true;
+        if span.strike => "strike" => true;
+        some span.highlight.as_deref().and_then(highlight) => "highlight";
+        if !span.color.is_empty() && span.color != "000000" => "color" => span.color;
+        if half_points.is_finite() && half_points > 0.0 && half_points <= 3276.0 => "sizeHalfPoints" => half_points;
+        if !span.font_family.is_empty() => if east_asian(span.script) { "font" } else { "fontAscii" } => span.font_family;
+        if span.direction == Direction::Rtl => "rtl" => true;
+        if span.direction == Direction::Rtl => "fontCs" => family;
+        if span.invisible => "vanish" => true;
+        if span.invisible => "vanishOwn" => true;
+        some span.char_spacing_pt.map(|s| jscompat::math_round(s * 20.0)) => "charSpacingTwips";
+        some span.char_scale.map(|s| (s * 100.0).round()).filter(|&p| p != 100.0) => "charScalePct";
+        some_raw span.href.as_ref().map(|href| json!({"href": href})) => "link";
+    );
     run
 }
 
@@ -150,31 +115,22 @@ pub(super) fn block_format(block: &TextBlock, height_scale: f64) -> Map<String, 
         line
     };
     let mut format = Map::new();
-    format.insert("lineRule".into(), json!("exact"));
-    format.insert("lineRawTwips".into(), json!(line));
-    format.insert("spaceAfter".into(), json!(0));
     let alignment = match block.align {
         Alignment::Left => "left",
         Alignment::Center => "center",
         Alignment::Right => "right",
         Alignment::Justify => "justify",
     };
-    if block.direction == Direction::Rtl {
-        format.insert("bidi".into(), json!(true));
-        if block.align != Alignment::Right {
-            format.insert("align".into(), json!(alignment));
-        }
-    } else {
-        if block.align != Alignment::Left {
-            format.insert("align".into(), json!(alignment));
-        }
-        if block.first_line_indent_pt > 0.0 {
-            format.insert(
-                "indentFirstLine".into(),
-                json!((block.first_line_indent_pt * 20.0).round()),
-            );
-        }
-    }
+    let rtl = block.direction == Direction::Rtl;
+    json_put!(format;
+        "lineRule" => "exact";
+        "lineRawTwips" => line;
+        "spaceAfter" => 0;
+        if rtl => "bidi" => true;
+        if rtl && block.align != Alignment::Right => "align" => alignment;
+        if !rtl && block.align != Alignment::Left => "align" => alignment;
+        if !rtl && block.first_line_indent_pt > 0.0 => "indentFirstLine" => (block.first_line_indent_pt * 20.0).round();
+    );
     format
 }
 
@@ -232,6 +188,19 @@ pub(super) fn paragraph_runs(block: &TextBlock) -> Vec<Value> {
     runs.into_iter().map(Value::Object).collect()
 }
 
+fn set_border(format: &mut Map<String, Value>, border: &DecorBorder, space_pt: f64) {
+    let side = match border.side.as_str() {
+        "top" => "t",
+        "left" => "l",
+        _ => "b",
+    };
+    format.insert("borders".into(), json!(side));
+    format.insert(
+        "borderStyle".into(),
+        json!({"color": border.color, "szEighths": 2.0_f64.max((border.width_pt * 8.0).round()), "spacePt": space_pt}),
+    );
+}
+
 pub(super) fn text_block(
     block: &TextBlock,
     page_break: bool,
@@ -241,36 +210,33 @@ pub(super) fn text_block(
     height_scale: f64,
 ) -> Value {
     let mut format = block_format(block, height_scale);
-    if page_break {
-        format.insert("pageBreakBefore".into(), json!(true));
-    }
+    json_put!(format;
+        if page_break => "pageBreakBefore" => true;
+    );
     let mut spacing = spacing_before;
     if let Some(border) = &block.border {
         if border.side == "left" {
-            format.insert("borders".into(), json!("l"));
-            format.insert("borderStyle".into(), json!({"color": border.color, "szEighths": 2.0_f64.max((border.width_pt * 8.0).round()), "spacePt": border.space_pt}));
+            set_border(&mut format, border, border.space_pt);
         } else {
             let gap = if page_break && border.side == "top" {
                 0.0
             } else {
                 0.0_f64.max(border.space_pt.min(spacing - border.width_pt - 1.0))
             };
-            format.insert(
-                "borders".into(),
-                json!(if border.side == "top" { "t" } else { "b" }),
-            );
-            format.insert("borderStyle".into(), json!({"color": border.color, "szEighths": 2.0_f64.max((border.width_pt * 8.0).round()), "spacePt": gap}));
+            set_border(&mut format, border, gap);
             spacing = 0.0_f64.max(spacing - gap - border.width_pt - 1.0);
             if block.lines.is_empty() {
                 format.insert("lineRawTwips".into(), json!(20));
                 spacing = 0.0_f64
                     .max(spacing - 0.0_f64.max(1.0 + border.width_pt - block.bounds.height()));
             }
-            if let Some(indent) = border.indent_right_pt.filter(|v| *v > 0.0) {
-                format.insert("indentRight".into(), json!((indent * 20.0).round()));
-            }
-            if let Some(indent) = border.indent_left_pt.filter(|v| *v > 0.0) {
-                format.insert("indentLeft".into(), json!((indent * 20.0).round()));
+            for (key, indent) in [
+                ("indentRight", border.indent_right_pt),
+                ("indentLeft", border.indent_left_pt),
+            ] {
+                if let Some(indent) = indent.filter(|v| *v > 0.0) {
+                    format.insert(key.into(), json!((indent * 20.0).round()));
+                }
             }
         }
     }
@@ -278,15 +244,10 @@ pub(super) fn text_block(
         format.insert("spaceBefore".into(), json!((spacing * 20.0).round()));
     }
     let mut generated = Map::new();
-    generated.insert(
-        "type".into(),
-        json!(if block.list.is_some() {
-            "listItem"
-        } else {
-            "paragraph"
-        }),
+    json_put!(generated;
+        "type" => if block.list.is_some() { "listItem" } else { "paragraph" };
+        "runs" => paragraph_runs(block);
     );
-    generated.insert("runs".into(), json!(paragraph_runs(block)));
     if let Some(list) = &block.list {
         generated.insert(
             "list".into(),
@@ -296,6 +257,16 @@ pub(super) fn text_block(
     }
     generated.insert("format".into(), Value::Object(format));
     json!({"kind": "generated", "block": generated})
+}
+
+pub(super) fn runs_with_marker(block: &TextBlock) -> Vec<Value> {
+    let mut runs = paragraph_runs(block);
+    if let (Some(list), Some(first)) = (&block.list, runs.first()) {
+        let mut marker = first.clone();
+        marker["text"] = json!(format!("{} ", list.marker.trim_end()));
+        runs.insert(0, marker);
+    }
+    runs
 }
 
 pub(super) fn canvas_text(block: &TextBlock, page: &IrPage) -> Value {
@@ -310,26 +281,12 @@ pub(super) fn canvas_text(block: &TextBlock, page: &IrPage) -> Value {
         };
     format.insert("frame".into(), json!({"wTwips": ((width + pad) * 20.0).round(), "xTwips": jscompat::math_round(x * 20.0), "yTwips": jscompat::math_round((page.height_pt - block.bounds.y1) * 20.0)}));
     if let Some(border) = &block.border {
-        format.insert(
-            "borders".into(),
-            json!(match border.side.as_str() {
-                "top" => "t",
-                "left" => "l",
-                _ => "b",
-            }),
-        );
-        format.insert("borderStyle".into(), json!({"color": border.color, "szEighths": 2.0_f64.max((border.width_pt * 8.0).round()), "spacePt": border.space_pt}));
+        set_border(&mut format, border, border.space_pt);
         if block.lines.is_empty() {
             format.insert("lineRawTwips".into(), json!(20));
         }
     }
-    let mut runs = paragraph_runs(block);
-    if let (Some(list), Some(first)) = (&block.list, runs.first()) {
-        let mut marker = first.clone();
-        marker["text"] = json!(format!("{} ", list.marker.trim_end()));
-        runs.insert(0, marker);
-    }
-    json!({"kind": "generated", "block": {"type": "paragraph", "runs": runs, "format": format}})
+    json!({"kind": "generated", "block": {"type": "paragraph", "runs": runs_with_marker(block), "format": format}})
 }
 
 #[cfg(test)]

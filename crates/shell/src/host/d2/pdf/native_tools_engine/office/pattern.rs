@@ -37,7 +37,7 @@ fn probe_verdict(pixels: &[u8], channel: u32) -> Verdict {
     let mut sampled = 0;
     let mut covered = 0;
     let mut off = false;
-    for p in pixels.chunks_exact(4) {
+    for p in pixels.as_chunks::<4>().0 {
         sampled += 1;
         if p[3] < 8 {
             continue;

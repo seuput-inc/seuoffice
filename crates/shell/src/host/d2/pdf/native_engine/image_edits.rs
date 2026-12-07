@@ -1,7 +1,7 @@
 //! Request-scoped PDFium image editing and final-byte read-back.
 use super::super::job_source::{ipc_as_rect, ipc_field, ipc_num, ipc_obj, ipc_str};
 use super::super::pdfium_session::{
-    PdfiumSession, concat_matrix as concat, fpdf, ptr, transform_rect, wire_number,
+    PdfiumSession, concat_matrix as concat, finish_with, fpdf, ptr, transform_rect, wire_number,
 };
 use super::form_draw_tree;
 use main_core::pdf::image_edit::{ImageObj, Rect, match_image};
@@ -14,12 +14,12 @@ pub(super) struct FoundImage {
     pub(super) ordinals: Vec<usize>,
 }
 #[allow(clippy::too_many_arguments)]
-fn walk_form(
+fn walk_images(
     session: &mut PdfiumSession,
-    form: u32,
+    container: u32,
     chain: &mut Vec<u32>,
     ordinals: &mut Vec<usize>,
-    top: i32,
+    top: Option<i32>,
     to_page: [f64; 6],
     depth: usize,
     out: &mut Vec<FoundImage>,
@@ -27,22 +27,34 @@ fn walk_form(
     if depth > 8 {
         return Ok(());
     }
-    let count = fpdf!(i64 session, "FPDFFormObj_CountObjects", ptr(form.into()))?;
+    let (count_fn, get_fn) = if depth == 0 {
+        ("FPDFPage_CountObjects", "FPDFPage_GetObject")
+    } else {
+        ("FPDFFormObj_CountObjects", "FPDFFormObj_GetObject")
+    };
+    let count = fpdf!(i64 session, count_fn, ptr(container.into()))?;
     let mut form_ordinal = 0;
     for index in 0..count {
-        let Some(object) = fpdf!(u32 session, "FPDFFormObj_GetObject", ptr(form.into()), index)?
-        else {
+        let Some(object) = fpdf!(u32 session, get_fn, ptr(container.into()), index)? else {
             continue;
         };
         let kind = fpdf!(i64 session, "FPDFPageObj_GetType", ptr(object.into()))?;
+        let top_index = match top {
+            Some(t) => t,
+            None => i32::try_from(index).map_err(|_| "invalid page object index")?,
+        };
         if kind == 3 {
             if let Some(rect) = session.obj_bounds(object.into())? {
                 out.push(FoundImage {
                     image: ImageObj {
                         obj: object,
-                        index: top,
-                        bounds: transform_rect(rect, to_page),
-                        in_form: true,
+                        index: top_index,
+                        bounds: if depth == 0 {
+                            rect
+                        } else {
+                            transform_rect(rect, to_page)
+                        },
+                        in_form: depth > 0,
                     },
                     chain: chain.clone(),
                     ordinals: ordinals.clone(),
@@ -50,15 +62,20 @@ fn walk_form(
             }
         } else if kind == 5 {
             let child_matrix = session.obj_matrix(object.into())?;
+            let next_matrix = if depth == 0 {
+                child_matrix
+            } else {
+                concat(child_matrix, to_page)
+            };
             chain.push(object);
             ordinals.push(form_ordinal);
-            walk_form(
+            walk_images(
                 session,
                 object,
                 chain,
                 ordinals,
-                top,
-                concat(child_matrix, to_page),
+                Some(top_index),
+                next_matrix,
                 depth + 1,
                 out,
             )?;
@@ -73,44 +90,17 @@ pub(super) fn collect_images(
     session: &mut PdfiumSession,
     page: u32,
 ) -> Result<Vec<FoundImage>, String> {
-    let count = fpdf!(i64 session, "FPDFPage_CountObjects", ptr(page.into()))?;
     let mut out = Vec::new();
-    let mut form_ordinal = 0;
-    for index in 0..count {
-        let Some(object) = fpdf!(u32 session, "FPDFPage_GetObject", ptr(page.into()), index)?
-        else {
-            continue;
-        };
-        let kind = fpdf!(i64 session, "FPDFPageObj_GetType", ptr(object.into()))?;
-        let top = i32::try_from(index).map_err(|_| "invalid page object index")?;
-        if kind == 3 {
-            if let Some(rect) = session.obj_bounds(object.into())? {
-                out.push(FoundImage {
-                    image: ImageObj {
-                        obj: object,
-                        index: top,
-                        bounds: rect,
-                        in_form: false,
-                    },
-                    chain: Vec::new(),
-                    ordinals: Vec::new(),
-                });
-            }
-        } else if kind == 5 {
-            let to_page = session.obj_matrix(object.into())?;
-            walk_form(
-                session,
-                object,
-                &mut vec![object],
-                &mut vec![form_ordinal],
-                top,
-                to_page,
-                1,
-                &mut out,
-            )?;
-            form_ordinal += 1;
-        }
-    }
+    walk_images(
+        session,
+        page,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        None,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        0,
+        &mut out,
+    )?;
     Ok(out)
 }
 fn rect(value: Option<&IpcValue>) -> Result<Rect, String> {
@@ -200,23 +190,7 @@ fn allocated(size: usize) -> Result<Vec<u8>, u8> {
     bytes.resize(size, 0);
     Ok(bytes)
 }
-fn decode(input: &[u8]) -> Result<(u32, u32, Vec<u8>), u8> {
-    use image::ImageDecoder;
-    use std::io::Cursor;
-    let mut reader = image::ImageReader::new(Cursor::new(input))
-        .with_guessed_format()
-        .map_err(|_| 1u8)?;
-    // Decoder-internal allocations can abort on OOM; this is safe only in
-    // the isolated child, never in the shell process.
-    reader.no_limits();
-    let decoder = reader.into_decoder().map_err(|error| {
-        if matches!(error, image::ImageError::Limits(_)) {
-            2u8
-        } else {
-            1u8
-        }
-    })?;
-    let (width, height) = decoder.dimensions();
+fn validate_dims(width: u32, height: u32) -> Result<usize, u8> {
     let stride = width
         .checked_mul(4)
         .filter(|n| *n <= i32::MAX as u32)
@@ -225,9 +199,27 @@ fn decode(input: &[u8]) -> Result<(u32, u32, Vec<u8>), u8> {
         return Err(1);
     }
     let length = usize::try_from(u64::from(stride) * u64::from(height)).map_err(|_| 2u8)?;
-    if length > i32::MAX as usize {
-        return Err(2);
-    }
+    (length <= i32::MAX as usize).then_some(length).ok_or(2)
+}
+fn decode(input: &[u8]) -> Result<(u32, u32, Vec<u8>), u8> {
+    use image::ImageDecoder;
+    use std::io::Cursor;
+    let img_err = |e| {
+        if matches!(e, image::ImageError::Limits(_)) {
+            2u8
+        } else {
+            1u8
+        }
+    };
+    let mut reader = image::ImageReader::new(Cursor::new(input))
+        .with_guessed_format()
+        .map_err(|_| 1u8)?;
+    // Decoder-internal allocations can abort on OOM; this is safe only in
+    // the isolated child, never in the shell process.
+    reader.no_limits();
+    let decoder = reader.into_decoder().map_err(img_err)?;
+    let (width, height) = decoder.dimensions();
+    let length = validate_dims(width, height)?;
     let color = decoder.color_type();
     let channels = usize::from(color.channel_count());
     let pixel_bytes = usize::from(color.bytes_per_pixel());
@@ -244,20 +236,14 @@ fn decode(input: &[u8]) -> Result<(u32, u32, Vec<u8>), u8> {
         return Err(1);
     }
     let mut decoded = allocated(input_length)?;
-    decoder.read_image(&mut decoded).map_err(|error| {
-        if matches!(error, image::ImageError::Limits(_)) {
-            2u8
-        } else {
-            1u8
-        }
-    })?;
+    decoder.read_image(&mut decoded).map_err(img_err)?;
     let mut pixels = if color == image::ColorType::Rgba8 {
         decoded
     } else {
         let mut pixels = allocated(length)?;
         for (input, output) in decoded
             .chunks_exact(pixel_bytes)
-            .zip(pixels.chunks_exact_mut(4))
+            .zip(pixels.as_chunks_mut::<4>().0)
         {
             let sample = |index: usize| -> u8 {
                 let offset = index * sample_bytes;
@@ -295,7 +281,7 @@ fn decode(input: &[u8]) -> Result<(u32, u32, Vec<u8>), u8> {
         }
         pixels
     };
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         for color in &mut pixel[..3] {
             let premultiplied = (u32::from(*color) * alpha + 127) / 255;
@@ -355,20 +341,28 @@ fn decode_image(edit: &IpcValue, cancel: &CancelToken) -> Result<(u32, u32, Vec<
         .take()
         .ok_or("image decoder output unavailable")?;
     std::thread::scope(|scope| {
-        let writer = std::thread::Builder::new()
+        let abort = |worker: &mut crate::index_worker_process::GuardedDecodeWorker,
+                     msg: String|
+         -> Result<(u32, u32, Vec<u8>), String> {
+            worker.terminate()?;
+            Err(msg)
+        };
+        if let Err(error) = std::thread::Builder::new()
             .name("pdf-image-input".into())
             .spawn_scoped(scope, move || {
                 let length = u64::try_from(encoded.len())
                     .map_err(|_| std::io::Error::other("image input too large"))?;
                 input.write_all(&length.to_le_bytes())?;
                 input.write_all(encoded.as_bytes())
-            });
-        if let Err(error) = writer {
-            worker.terminate()?;
-            return Err(format!("image decoder resource failure: {error}"));
+            })
+        {
+            return abort(
+                &mut worker,
+                format!("image decoder resource failure: {error}"),
+            );
         }
         let (send, receive) = mpsc::sync_channel(1);
-        let reader = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("pdf-image-output".into())
             .spawn_scoped(scope, move || {
                 let result = (|| -> Result<(u32, u32, Vec<u8>), String> {
@@ -381,15 +375,15 @@ fn decode_image(edit: &IpcValue, cancel: &CancelToken) -> Result<(u32, u32, Vec<
                         0 => {}
                         _ => return Err("image decoder invalid response".into()),
                     }
-                    let mut dimensions = [0; 8];
-                    output.read_exact(&mut dimensions).map_err(lost)?;
+                    let mut dims = [0; 8];
+                    output.read_exact(&mut dims).map_err(lost)?;
                     let width = u32::from_le_bytes(
-                        dimensions[..4]
+                        dims[..4]
                             .try_into()
                             .map_err(|_| "image decoder invalid width")?,
                     );
                     let height = u32::from_le_bytes(
-                        dimensions[4..]
+                        dims[4..]
                             .try_into()
                             .map_err(|_| "image decoder invalid height")?,
                     );
@@ -401,34 +395,30 @@ fn decode_image(edit: &IpcValue, cancel: &CancelToken) -> Result<(u32, u32, Vec<
                         return Err("image decoder invalid dimensions".into());
                     }
                     let length = usize::try_from(u64::from(stride) * u64::from(height))
-                        .map_err(|_| "image decoder invalid size")?;
-                    if length > i32::MAX as usize {
-                        return Err("image decoder invalid size".into());
-                    }
-                    let mut pixels = Vec::new();
-                    pixels
-                        .try_reserve_exact(length)
-                        .map_err(|_| "image decoder resource failure")?;
-                    pixels.resize(length, 0);
+                        .ok()
+                        .filter(|l| *l <= i32::MAX as usize)
+                        .ok_or("image decoder invalid size")?;
+                    let mut pixels =
+                        allocated(length).map_err(|_| "image decoder resource failure")?;
                     output.read_exact(&mut pixels).map_err(lost)?;
                     Ok((width, height, pixels))
                 })();
                 let _ = send.send(result);
-            });
-        if let Err(error) = reader {
-            worker.terminate()?;
-            return Err(format!("image decoder resource failure: {error}"));
+            })
+        {
+            return abort(
+                &mut worker,
+                format!("image decoder resource failure: {error}"),
+            );
         }
         loop {
             if cancel.is_cancelled() {
-                worker.terminate()?;
-                return Err("image decode cancelled".into());
+                return abort(&mut worker, "image decode cancelled".into());
             }
             match receive.recv_timeout(Duration::from_millis(50)) {
                 Ok(result) => loop {
                     if cancel.is_cancelled() {
-                        worker.terminate()?;
-                        return Err("image decode cancelled".into());
+                        return abort(&mut worker, "image decode cancelled".into());
                     }
                     match worker.child.try_wait() {
                         Ok(Some(status)) => {
@@ -441,15 +431,16 @@ fn decode_image(edit: &IpcValue, cancel: &CancelToken) -> Result<(u32, u32, Vec<
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                         Err(error) => {
-                            worker.terminate()?;
-                            return Err(format!("image decoder process failed: {error}"));
+                            return abort(
+                                &mut worker,
+                                format!("image decoder process failed: {error}"),
+                            );
                         }
                     }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    worker.terminate()?;
-                    return Err("image decoder process terminated".into());
+                    return abort(&mut worker, "image decoder process terminated".into());
                 }
             }
         }
@@ -466,24 +457,14 @@ fn with_bitmap<T>(
     session.with_buffer_str(pixels.len(), |session, pixels_buffer| {
         session.write(pixels_buffer, 0, &pixels)?;
         let bitmap = fpdf!(
-            u32 session,
-            "FPDFBitmap_CreateEx",
-            width,
-            height,
-            4,
-            ptr(pixels_buffer),
-            stride
+            u32 session, "FPDFBitmap_CreateEx", width, height, 4, ptr(pixels_buffer), stride
         )?
         .ok_or("FPDFBitmap_CreateEx failed")?;
         let result = f(session, bitmap);
-        let destroyed = fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap.into()));
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
-                destroyed?;
-                Ok(value)
-            }
-        }
+        finish_with(result, || {
+            fpdf!(session, "FPDFBitmap_Destroy", ptr(bitmap.into()))?;
+            Ok(())
+        })
     })
 }
 fn set_bitmap(
@@ -613,6 +594,16 @@ fn edit_image(
     }
     Ok(())
 }
+fn push_page_group<T>(groups: &mut Vec<(f64, Vec<T>)>, page: f64, item: T) {
+    if let Some((_, items)) = groups
+        .iter_mut()
+        .find(|(known, _)| *known == page || (known.is_nan() && page.is_nan()))
+    {
+        items.push(item);
+    } else {
+        groups.push((page, vec![item]));
+    }
+}
 /// Apply actual PDFium object edits. Per-edit failures are returned in the
 /// original indexed skip list; an unreadable page or failed save is an error.
 pub fn apply(
@@ -634,14 +625,7 @@ pub fn apply(
             failures.push(skipped(index, page, "page does not exist".into()));
             continue;
         }
-        if let Some((_, indices)) = groups
-            .iter_mut()
-            .find(|(known, _)| *known == page || (known.is_nan() && page.is_nan()))
-        {
-            indices.push(index);
-        } else {
-            groups.push((page, vec![index]));
-        }
+        push_page_group(&mut groups, page, index);
     }
     let mut changed = false;
     let mut form_tree = None;
@@ -682,9 +666,10 @@ pub fn apply(
             changed |= applied;
             Ok(())
         })();
-        let close = fpdf!(session, "FPDF_ClosePage", ptr(page.into()));
-        result?;
-        close?;
+        finish_with(result, || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page.into()))?;
+            Ok(())
+        })?;
     }
     let output = if changed {
         session.save_as_copy()?
@@ -713,14 +698,7 @@ pub fn verify(
             failures.push(failure(page, "page missing from saved output"));
             continue;
         }
-        if let Some((_, rects)) = groups
-            .iter_mut()
-            .find(|(known, _)| *known == page || (known.is_nan() && page.is_nan()))
-        {
-            rects.push(rect);
-        } else {
-            groups.push((page, vec![rect]));
-        }
+        push_page_group(&mut groups, page, rect);
     }
     for (page_index, rects) in groups {
         let Some(page) = fpdf!(u32 session, "FPDF_LoadPage", ptr(doc), wire_number(page_index))?
@@ -732,10 +710,10 @@ pub fn verify(
             );
             continue;
         };
-        let result = collect_images(&mut session, page);
-        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page.into()));
-        let images = result?;
-        closed?;
+        let images = finish_with(collect_images(&mut session, page), || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page.into()))?;
+            Ok(())
+        })?;
         let plain: Vec<_> = images.iter().map(|image| image.image).collect();
         for rect in rects {
             if match_image(&plain, &rect).is_none() {

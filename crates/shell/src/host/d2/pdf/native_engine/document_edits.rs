@@ -17,6 +17,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use shell_contract::{IpcValue, runtime::CancelToken};
 
+pub(super) fn page_idx(value: Option<&IpcValue>, count: usize) -> Option<usize> {
+    number(value)
+        .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < count as f64)
+        .map(|n| n as usize)
+}
+
 /// Apply the document-level phase in one PDF object graph. The caller owns
 /// pre-stages, redaction, reprotection and the final atomic-write guard.
 pub(super) fn apply_document_edits(

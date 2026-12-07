@@ -1,8 +1,9 @@
 //! Reflow document blocks as EPUB XHTML.
-use super::{array, field, flag, number, string};
+use super::{array, fail, field, flag, number, string};
 use shell_contract::IpcValue;
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 pub(super) fn text(s: &str) -> String {
     s.chars()
@@ -43,31 +44,25 @@ pub(super) fn language(s: &str) -> Result<Option<String>, JobFailure> {
         return Ok(None);
     }
     let result = crate::engine_host::call("pdf.canonicalLocale", &serde_json::json!({"tag":tag}))
-        .map_err(|e| JobFailure::new("failed", Some(&e.message)))?;
+        .map_err(|e| fail(&e.message))?;
     match result {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(s) => Ok(Some(s)),
-        _ => Err(JobFailure::new(
-            "failed",
-            Some("invalid canonical locale response"),
-        )),
+        _ => Err(fail("invalid canonical locale response")),
     }
 }
 fn attrs(b: &IpcValue, classes: &[&str]) -> Result<String, JobFailure> {
     let mut a = String::new();
     if let Some(lang) = language(string(b, "lang"))? {
-        a.push_str(&format!(
-            " lang=\"{}\" xml:lang=\"{}\"",
-            attr(&lang),
-            attr(&lang)
-        ));
+        let escaped = attr(&lang);
+        let _ = write!(a, " lang=\"{escaped}\" xml:lang=\"{escaped}\"");
     }
     let mut cls = classes.to_vec();
     if field(b, "translationOf").is_some() {
         cls.push("translation")
     }
     if !cls.is_empty() {
-        a.push_str(&format!(" class=\"{}\"", cls.join(" ")));
+        let _ = write!(a, " class=\"{}\"", cls.join(" "));
     }
     Ok(a)
 }
@@ -79,7 +74,7 @@ pub(super) fn document(title: &str, lang: &str, body: &str) -> String {
         text(&plain(title))
     )
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Chapter<'a> {
     pub blocks: Vec<&'a IpcValue>,
     pub heading: Option<&'a IpcValue>,
@@ -107,10 +102,7 @@ pub(super) fn chapters<'a>(tree: &'a IpcValue, by_page: bool) -> Vec<Chapter<'a>
         }
     }
     let mut out = Vec::new();
-    let mut cur = Chapter {
-        blocks: Vec::new(),
-        heading: None,
-    };
+    let mut cur = Chapter::default();
     prev = None;
     for b in blocks {
         if level != 0
@@ -128,7 +120,7 @@ pub(super) fn chapters<'a>(tree: &'a IpcValue, by_page: bool) -> Vec<Chapter<'a>
             }
             carry.reverse();
             if cur.heading.is_some() || !cur.blocks.is_empty() {
-                out.push(cur)
+                out.push(cur);
             }
             carry.push(b);
             cur = Chapter {
@@ -136,14 +128,14 @@ pub(super) fn chapters<'a>(tree: &'a IpcValue, by_page: bool) -> Vec<Chapter<'a>
                 heading: Some(b),
             };
         } else {
-            cur.blocks.push(b)
+            cur.blocks.push(b);
         }
         if string(b, "kind") != "pageBreak" {
-            prev = Some(b)
+            prev = Some(b);
         }
     }
     if cur.heading.is_some() || !cur.blocks.is_empty() || out.is_empty() {
-        out.push(cur)
+        out.push(cur);
     }
     if !by_page {
         return out;
@@ -152,7 +144,7 @@ pub(super) fn chapters<'a>(tree: &'a IpcValue, by_page: bool) -> Vec<Chapter<'a>
     for ch in out {
         let mut current = Chapter {
             heading: ch.heading,
-            blocks: Vec::new(),
+            ..Default::default()
         };
         for b in ch.blocks {
             if string(b, "kind") == "pageBreak"
@@ -163,27 +155,26 @@ pub(super) fn chapters<'a>(tree: &'a IpcValue, by_page: bool) -> Vec<Chapter<'a>
             {
                 pages.push(current);
                 current = Chapter {
-                    heading: None,
                     blocks: vec![b],
+                    ..Default::default()
                 };
             } else {
-                current.blocks.push(b)
+                current.blocks.push(b);
             }
         }
-        pages.push(current)
+        pages.push(current);
     }
     pages
 }
-pub(super) struct Heading {
-    pub level: usize,
-    pub id: String,
-    pub text: String,
+macro_rules! epub_structs {
+    ($($vis:vis struct $name:ident { $($fvis:vis $f:ident : $ty:ty),* $(,)? })*) => {
+        $($vis struct $name { $($fvis $f: $ty),* })*
+    };
 }
-pub(super) struct Rendered {
-    pub body: String,
-    pub headings: Vec<Heading>,
-    pub math: bool,
-    pub title: Option<String>,
+epub_structs! {
+    pub(super) struct Heading { pub level: usize, pub id: String, pub text: String }
+    pub(super) struct Rendered { pub body: String, pub headings: Vec<Heading>, pub math: bool, pub title: Option<String> }
+    struct Use { index: usize, ids: Vec<String> }
 }
 pub(super) trait Host {
     fn marker(&self, b: &IpcValue) -> String;
@@ -193,10 +184,6 @@ pub(super) trait Host {
     fn math(&mut self, latex: &str, display: bool) -> Result<Option<String>, JobFailure>;
     fn page_alt(&self, page: usize) -> String;
     fn footnote(&self, id: &str) -> Option<&IpcValue>;
-}
-struct Use {
-    index: usize,
-    ids: Vec<String>,
 }
 struct Writer<'a> {
     host: &'a mut dyn Host,
@@ -232,22 +219,10 @@ impl Writer<'_> {
                             .ok()
                             .filter(|u| matches!(u.scheme(), "http" | "https" | "mailto" | "ftp"))
                             .map(|u| {
-                                u.to_string()
+                                u.as_str()
                                     .chars()
                                     .map(|c| {
-                                        if c.is_whitespace()
-                                            || matches!(
-                                                c,
-                                                '"' | '<'
-                                                    | '>'
-                                                    | '`'
-                                                    | '{'
-                                                    | '}'
-                                                    | '|'
-                                                    | '\\'
-                                                    | '^'
-                                            )
-                                        {
+                                        if c.is_whitespace() || "\"<>`{}|\\^".contains(c) {
                                             format!("%{:02X}", c as u32)
                                         } else {
                                             c.to_string()
@@ -268,29 +243,20 @@ impl Writer<'_> {
                         self.has_math = true;
                         out.push_str(&xml)
                     } else {
-                        out.push_str(&format!("<code class=\"math-tex\">{}</code>", text(latex)))
+                        let _ = write!(out, "<code class=\"math-tex\">{}</code>", text(latex));
                     }
                 }
                 "footnoteRef" => {
                     let id = string(r, "id");
                     let marker = string(r, "marker");
-                    if !link_notes {
+                    let note = link_notes.then(|| self.host.footnote(id)).flatten();
+                    let Some(note) = note else {
                         if !marker.is_empty() {
-                            out.push_str(&format!("<sup>{}</sup>", text(marker)))
-                        }
-                        continue;
-                    }
-                    let Some(note) = self.host.footnote(id) else {
-                        if !marker.is_empty() {
-                            out.push_str(&format!("<sup>{}</sup>", text(marker)))
+                            let _ = write!(out, "<sup>{}</sup>", text(marker));
                         }
                         continue;
                     };
-                    let label = if string(note, "marker").is_empty() {
-                        marker.to_owned()
-                    } else {
-                        string(note, "marker").to_owned()
-                    };
+                    let note_marker = string(note, "marker");
                     let use_ = self.notes.entry(id.into()).or_insert_with(|| {
                         let n = self.note_order.len() + 1;
                         self.note_order.push(id.into());
@@ -305,45 +271,59 @@ impl Writer<'_> {
                         format!("fnref-{}-{}", use_.index, use_.ids.len() + 1)
                     };
                     use_.ids.push(refid.clone());
-                    let label = if label.is_empty() {
-                        use_.index.to_string()
-                    } else {
-                        label
-                    };
-                    out.push_str(&format!("<sup><a id=\"{refid}\" href=\"#fn-{}\" epub:type=\"noteref\" role=\"doc-noteref\">{}</a></sup>",use_.index,text(&label)));
+                    let fallback = use_.index.to_string();
+                    let label = [note_marker, marker, &fallback]
+                        .into_iter()
+                        .find(|s| !s.is_empty())
+                        .unwrap();
+                    let _ = write!(
+                        out,
+                        "<sup><a id=\"{refid}\" href=\"#fn-{}\" epub:type=\"noteref\" role=\"doc-noteref\">{}</a></sup>",
+                        use_.index,
+                        text(label)
+                    );
                 }
-                _ => return Err(JobFailure::new("failed", Some("unknown PDF inline run"))),
+                _ => return Err(fail("unknown PDF inline run")),
             }
         }
         Ok(out)
     }
+    fn pop_list(&mut self, ordered: bool) {
+        self.out.push_str(if ordered {
+            "</li></ol>\n"
+        } else {
+            "</li></ul>\n"
+        });
+    }
     fn close_lists(&mut self) {
         while let Some((_, ordered)) = self.lists.pop() {
-            self.out.push_str(if ordered {
-                "</li></ol>\n"
-            } else {
-                "</li></ul>\n"
-            })
+            self.pop_list(ordered);
+        }
+    }
+    fn flush_pending(&mut self) {
+        if !self.pending.is_empty() {
+            self.out.push_str(&std::mem::take(&mut self.pending));
+            self.out.push('\n');
         }
     }
     fn table(&mut self, b: &IpcValue) -> Result<String, JobFailure> {
-        let table =
-            field(b, "table").ok_or_else(|| JobFailure::new("failed", Some("missing table")))?;
+        let table = field(b, "table").ok_or_else(|| fail("missing table"))?;
         let rows = number(table, "rowCount").max(0.) as usize;
         let cols = number(table, "colCount").max(0.) as usize;
         let caption = field(b, "caption");
-        let cls = if caption.is_some_and(|c| string(c, "position") == "below") {
-            vec!["caption-below"]
+        let cls: &[&str] = if caption.is_some_and(|c| string(c, "position") == "below") {
+            &["caption-below"]
         } else {
-            vec![]
+            &[]
         };
-        let mut s = format!("<table{}>\n", attrs(b, &cls)?);
+        let mut s = format!("<table{}>\n", attrs(b, cls)?);
         if let Some(c) = caption {
-            s.push_str(&format!(
-                "<caption{}>{}</caption>\n",
+            let _ = writeln!(
+                s,
+                "<caption{}>{}</caption>",
                 attrs(c, &[])?,
                 self.inline(array(c, "runs"), true)?
-            ));
+            );
         }
         s.push_str("<tbody>\n");
         for row in 0..rows {
@@ -362,21 +342,15 @@ impl Writer<'_> {
                 let rs = (number(c, "rowSpan").max(1.) as usize).min(rows - row);
                 let col = number(c, "col") as usize;
                 let cs = (number(c, "colSpan").max(1.) as usize).min(cols - col);
-                let span = format!(
-                    "{}{}",
-                    if rs > 1 {
-                        format!(" rowspan=\"{rs}\"")
-                    } else {
-                        String::new()
-                    },
-                    if cs > 1 {
-                        format!(" colspan=\"{cs}\"")
-                    } else {
-                        String::new()
-                    }
-                );
+                let _ = write!(s, "<{tag}");
+                if rs > 1 {
+                    let _ = write!(s, " rowspan=\"{rs}\"");
+                }
+                if cs > 1 {
+                    let _ = write!(s, " colspan=\"{cs}\"");
+                }
+                s.push('>');
                 let paras = array(c, "paragraphs");
-                let mut content = String::new();
                 for p in paras {
                     let runs = match p {
                         IpcValue::Array(a) => a.as_slice(),
@@ -384,12 +358,12 @@ impl Writer<'_> {
                     };
                     let value = self.inline(runs, true)?;
                     if paras.len() == 1 {
-                        content.push_str(&value)
+                        s.push_str(&value);
                     } else {
-                        content.push_str(&format!("<p>{value}</p>"))
+                        let _ = write!(s, "<p>{value}</p>");
                     }
                 }
-                s.push_str(&format!("<{tag}{span}>{content}</{tag}>"));
+                let _ = write!(s, "</{tag}>");
             }
             s.push_str("</tr>\n");
         }
@@ -460,7 +434,12 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
         let kind = string(b, "kind");
         if kind == "pageBreak" {
             let id = w.host.marker(b);
-            w.pending.push_str(&format!("<span id=\"{}\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"{}\"></span>",attr(&id),number(b,"page")));
+            let _ = write!(
+                w.pending,
+                "<span id=\"{}\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"{}\"></span>",
+                attr(&id),
+                number(b, "page")
+            );
             continue;
         }
         if kind == "listItem" {
@@ -470,8 +449,7 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
                 && paired(b, previous)
             {
                 let content = w.inline(array(b, "runs"), true)?;
-                w.out
-                    .push_str(&format!("<p{}>{markers}{content}</p>", attrs(b, &[])?));
+                let _ = write!(w.out, "<p{}>{markers}{content}</p>", attrs(b, &[])?);
                 previous = Some(*b);
                 continue;
             }
@@ -481,12 +459,11 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
                 if l < level || (l == level && o == ordered) {
                     break;
                 }
-                w.out
-                    .push_str(if o { "</li></ol>\n" } else { "</li></ul>\n" });
+                w.pop_list(o);
                 w.lists.pop();
             }
             if w.lists.last().is_some_and(|(l, _)| *l == level) {
-                w.out.push_str("</li>\n")
+                w.out.push_str("</li>\n");
             } else {
                 w.out.push_str(if ordered { "<ol>\n" } else { "<ul>\n" });
                 w.lists.push((level, ordered));
@@ -504,16 +481,12 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
                 String::new()
             };
             let content = w.inline(array(b, "runs"), true)?;
-            w.out
-                .push_str(&format!("<li{value}{}>{markers}{content}", attrs(b, &[])?));
+            let _ = write!(w.out, "<li{value}{}>{markers}{content}", attrs(b, &[])?);
             previous = Some(*b);
             continue;
         }
         w.close_lists();
-        if !w.pending.is_empty() {
-            w.out.push_str(&std::mem::take(&mut w.pending));
-            w.out.push('\n');
-        }
+        w.flush_pending();
         match kind {
             "heading" => {
                 let id = w.host.heading_id();
@@ -530,16 +503,16 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
                     w.title = Some(label);
                 }
                 let content = w.inline(array(b, "runs"), true)?;
-                w.out.push_str(&format!(
-                    "<h{level} id=\"{id}\"{}>{content}</h{level}>\n",
+                let _ = writeln!(
+                    w.out,
+                    "<h{level} id=\"{id}\"{}>{content}</h{level}>",
                     attrs(b, &[])?
-                ));
+                );
             }
             "paragraph" => {
                 if field(b, "figure").is_none() {
                     let content = w.inline(array(b, "runs"), true)?;
-                    w.out
-                        .push_str(&format!("<p{}>{content}</p>\n", attrs(b, &[])?));
+                    let _ = writeln!(w.out, "<p{}>{content}</p>", attrs(b, &[])?);
                 }
             }
             "table" => {
@@ -553,39 +526,32 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
             "pageImage" => {
                 let url = w.host.image(b)?;
                 let alt = w.host.page_alt(number(b, "page") as usize);
-                w.out.push_str(&format!(
-                    "<figure class=\"page-image\"><img src=\"{}\" alt=\"{}\"/></figure>\n",
+                let _ = writeln!(
+                    w.out,
+                    "<figure class=\"page-image\"><img src=\"{}\" alt=\"{}\"/></figure>",
                     attr(&url),
                     attr(&alt)
-                ));
+                );
             }
             "math" => {
                 let latex = string(b, "latex");
                 if let Some(xml) = w.host.math(latex, true)? {
                     w.has_math = true;
-                    w.out
-                        .push_str(&format!("<div class=\"math\">{xml}</div>\n"))
+                    let _ = writeln!(w.out, "<div class=\"math\">{xml}</div>");
                 } else {
-                    w.out.push_str(&format!(
-                        "<pre class=\"math-tex\"><code>{}</code></pre>\n",
+                    let _ = writeln!(
+                        w.out,
+                        "<pre class=\"math-tex\"><code>{}</code></pre>",
                         text(latex)
-                    ))
+                    );
                 }
             }
-            _ => {
-                return Err(JobFailure::new(
-                    "failed",
-                    Some("unknown PDF structure block"),
-                ));
-            }
+            _ => return Err(fail("unknown PDF structure block")),
         }
         previous = Some(*b);
     }
     w.close_lists();
-    if !w.pending.is_empty() {
-        w.out.push_str(&w.pending);
-        w.out.push('\n');
-    }
+    w.flush_pending();
     let mut asides = String::new();
     for id in w.note_order.clone() {
         let Some(note) = w.host.footnote(&id).cloned() else {
@@ -638,10 +604,8 @@ pub(super) fn render(ch: &Chapter<'_>, host: &mut dyn Host) -> Result<Rendered, 
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::object as obj;
     use super::*;
-    fn obj(fields: Vec<(&str, IpcValue)>) -> IpcValue {
-        IpcValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
-    }
     #[test]
     fn translated_heading_stays_in_original_chapter() {
         let a = obj(vec![

@@ -1,8 +1,11 @@
 //! Dry-run matching and ink inspection for pending text edits.
 use super::super::super::job_source::ipc_as_rect;
-use super::super::super::pdfium_session::{fpdf, ptr};
+use super::super::super::pdfium_session::{finish_with, fpdf, ptr};
 use super::super::form_draw_tree::FormDrawTree;
-use super::{ID, PdfiumSession, TextObject, field, norm, ordered, page_index, text, walk};
+use super::{
+    PdfiumSession, TextObject, field, forms_exclusive, norm, ordered, page_index, push_group, text,
+    walk_page,
+};
 use super::{font, matching, rebuild};
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 
@@ -108,11 +111,7 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
             results[i] = reason("page does not exist");
             continue;
         };
-        if let Some((_, indices)) = groups.iter_mut().find(|(p, _)| *p == page) {
-            indices.push(i)
-        } else {
-            groups.push((page, vec![i]))
-        }
+        push_group(&mut groups, page, i);
     }
     let mut tree: Option<FormDrawTree> = None;
     for (index, indices) in groups {
@@ -125,70 +124,42 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
             }
             continue;
         };
-        let result = (|| {
-            let text_page = fpdf!(handle session, "FPDFText_LoadPage", ptr(page))?
-                .ok_or("could not load PDF text page")?;
-            let result: Result<(), String> = (|| {
-                let mut objects = Vec::new();
-                walk(
-                    &mut session,
-                    page,
-                    text_page,
-                    false,
-                    ID,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    0,
-                    &mut objects,
-                )?;
-                for i in indices {
-                    if cancel.is_cancelled() {
-                        return Err("cancelled".into());
-                    }
-                    let edit = &edits[i];
-                    let found = match matching::locate(&objects, edit) {
-                        Ok(found) => found,
-                        Err(error) => {
-                            results[i] = reason(&error);
-                            continue;
-                        }
-                    };
-                    if matches!(field(edit, "translate"), Some(V::Array(_))) && !found.whole {
-                        results[i] = reason("the text block cannot be moved as one unit");
+        let result = session.with_text_page(page, |session, text_page| {
+            let objects = walk_page(session, page, text_page)?;
+            for i in indices {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                let edit = &edits[i];
+                let found = match matching::locate(&objects, edit) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        results[i] = reason(&error);
                         continue;
                     }
-                    let matches = found
-                        .indices
-                        .iter()
-                        .map(|i| objects[*i].clone())
-                        .collect::<Vec<_>>();
-                    if matches.iter().any(|o| !o.chain.is_empty()) {
-                        if tree.is_none() {
-                            tree = Some(FormDrawTree::load(bytes)?)
-                        }
-                        if matches.iter().any(|o| {
-                            !o.chain.is_empty()
-                                && !tree
-                                    .as_ref()
-                                    .is_some_and(|t| t.exclusive(index, &o.ordinals))
-                        }) {
-                            results[i] =
-                                reason("the text lives in a template that is drawn more than once");
-                            continue;
-                        }
-                    }
-                    results[i] = details(&mut session, edit, &matches)?;
+                };
+                if matches!(field(edit, "translate"), Some(V::Array(_))) && !found.whole {
+                    results[i] = reason("the text block cannot be moved as one unit");
+                    continue;
                 }
-                Ok(())
-            })();
-            let closed = fpdf!(session, "FPDFText_ClosePage", ptr(text_page));
-            result?;
-            closed?;
-            Ok::<(), String>(())
-        })();
-        let closed = fpdf!(session, "FPDF_ClosePage", ptr(page));
-        result?;
-        closed?;
+                if !forms_exclusive(&mut tree, bytes, index, &objects, &found.indices)? {
+                    results[i] =
+                        reason("the text lives in a template that is drawn more than once");
+                    continue;
+                }
+                let matches = found
+                    .indices
+                    .iter()
+                    .map(|i| objects[*i].clone())
+                    .collect::<Vec<_>>();
+                results[i] = details(session, edit, &matches)?;
+            }
+            Ok(())
+        });
+        finish_with(result, || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page))?;
+            Ok(())
+        })?;
     }
     Ok(V::Array(results))
 }

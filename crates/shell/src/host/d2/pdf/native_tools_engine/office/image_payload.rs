@@ -3,7 +3,7 @@ use super::bitmap::{self, Rgba};
 use super::geometry::Rect;
 use super::ir::ImageBlock;
 use crate::host::d2::pdf::pdfium_session::{
-    PdfiumError, PdfiumSession, f32_le_at, fpdf, ptr, ptr_at, u32_le_at,
+    PdfiumError, PdfiumSession, f32_le_at, finish_with, fpdf, ptr, ptr_at, u32_le_at,
 };
 
 #[derive(Clone, Copy)]
@@ -55,22 +55,15 @@ pub(super) fn rendered(
                 return Ok(None);
             };
             let decoded = bitmap::bitmap_to_rgba(s, bitmap);
-            let destroyed = fpdf!(s, "FPDFBitmap_Destroy", ptr(bitmap));
-            match (decoded, destroyed) {
-                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-                (Ok(v), Ok(_)) => Ok(v),
-            }
+            s.finish_close(decoded, "FPDFBitmap_Destroy", bitmap)
         })();
-        let restored = if restore {
-            s.write(scratch, 0, original.as_ref().expect("matrix retained"))?;
-            fpdf!(s, "FPDFPageObj_SetMatrix", ptr(obj), ptr(scratch)).map(|_| ())
-        } else {
+        finish_with(image, || {
+            if restore {
+                s.write(scratch, 0, original.as_ref().expect("matrix retained"))?;
+                fpdf!(s, "FPDFPageObj_SetMatrix", ptr(obj), ptr(scratch))?;
+            }
             Ok(())
-        };
-        match (image, restored) {
-            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-            (Ok(v), Ok(())) => Ok(v),
-        }
+        })
     })
 }
 fn filters(s: &mut PdfiumSession, obj: u64) -> Result<Vec<String>, PdfiumError> {

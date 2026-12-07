@@ -1,25 +1,13 @@
 //! Native qpdf and PDF repair job handling.
 
+use super::job_source::ipc_str;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value};
 use shell_contract::{BytesKind, IpcValue, runtime::CancelToken};
 use shell_ipc_d2::pdf::tools::{JobFailure, JobOutcome};
 
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-
-fn optional_string(value: &IpcValue, key: &str) -> Option<String> {
-    match field(value, key) {
-        Some(IpcValue::String(value)) => Some(value.clone()),
-        _ => None,
-    }
+fn fail(msg: &str) -> JobFailure {
+    JobFailure::new("failed", Some(msg))
 }
 
 fn service_failure(value: &Value) -> JobFailure {
@@ -35,31 +23,29 @@ fn service_failure(value: &Value) -> JobFailure {
 
 pub(super) fn run(job: &IpcValue, cancel: &CancelToken) -> JobOutcome {
     let source = super::job_source::load(job, cancel)?;
-    let operation = optional_string(job, "op")
-        .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF job operation")))?;
+    let operation = ipc_str(job, "op").ok_or_else(|| fail("invalid PDF job operation"))?;
     let mut input = Map::new();
     input.insert(
         "bytesBase64".into(),
         Value::String(STANDARD.encode(source.bytes)),
     );
-    let step = match operation.as_str() {
+    let step = match operation {
         "encrypt" => {
-            let password = optional_string(job, "userPassword")
-                .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF password")))?;
-            input.insert("userPassword".into(), Value::String(password));
-            if let Some(owner) = optional_string(job, "ownerPassword") {
-                input.insert("ownerPassword".into(), Value::String(owner));
+            let password =
+                ipc_str(job, "userPassword").ok_or_else(|| fail("invalid PDF password"))?;
+            input.insert("userPassword".into(), Value::String(password.to_owned()));
+            if let Some(owner) = ipc_str(job, "ownerPassword") {
+                input.insert("ownerPassword".into(), Value::String(owner.to_owned()));
             }
             "pdf.qpdfEncrypt"
         }
         "decrypt" => {
-            let password = optional_string(job, "password")
-                .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF password")))?;
-            input.insert("password".into(), Value::String(password));
+            let password = ipc_str(job, "password").ok_or_else(|| fail("invalid PDF password"))?;
+            input.insert("password".into(), Value::String(password.to_owned()));
             "pdf.qpdfDecrypt"
         }
         "repair" => "pdf.repair",
-        _ => return Err(JobFailure::new("failed", Some("invalid binary PDF job"))),
+        _ => return Err(fail("invalid binary PDF job")),
     };
     let result = crate::engine_host::call_cancellable(step, &Value::Object(input), cancel)
         .map_err(|error| {
@@ -78,10 +64,10 @@ pub(super) fn run(job: &IpcValue, cancel: &CancelToken) -> JobOutcome {
     let encoded = result
         .get("bytesBase64")
         .and_then(Value::as_str)
-        .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF engine response")))?;
+        .ok_or_else(|| fail("invalid PDF engine response"))?;
     let bytes = STANDARD
         .decode(encoded)
-        .map_err(|_| JobFailure::new("failed", Some("invalid PDF engine response")))?;
+        .map_err(|_| fail("invalid PDF engine response"))?;
     Ok(IpcValue::Object(vec![(
         "bytes".into(),
         IpcValue::Bytes(BytesKind::Uint8Array, bytes),

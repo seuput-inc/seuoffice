@@ -1,6 +1,7 @@
 //! Worksheet cells, Excel limits, and OOXML serialization.
 use super::xlsx_styles::escape;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 const ROWS: usize = 1_048_576;
 const COLS: usize = 16_384;
 #[derive(Clone, Debug)]
@@ -157,38 +158,29 @@ impl Sheet {
             hf |= t.len() != s.len();
             *s = t;
         }
-        let mut w = Vec::new();
-        if dropped {
-            w.push(
-                "Excel limits: dropped cells outside the 1048576-row by 16384-column worksheet"
-                    .into(),
-            );
-        }
-        if truncated {
-            w.push("Excel limits: truncated cell text to 32767 characters".into());
-        }
-        if lines {
-            w.push("Excel limits: removed cell line feeds beyond 253".into());
-        }
-        if hf {
-            w.push("Excel limits: truncated header/footer text to 255 characters".into());
-        }
-        if widths {
-            w.push("Excel limits: clamped column widths to 255 characters".into());
-        }
-        if dropped_heights {
-            w.push("Excel limits: dropped row heights outside the 1048576-row worksheet".into());
-        }
-        if adjusted_heights {
-            w.push("Excel limits: clamped row heights to 409 points".into());
-        }
-        if merges {
-            w.push(
-                "Excel limits: dropped merges outside the 1048576-row by 16384-column worksheet"
-                    .into(),
-            );
-        }
-        w
+        [
+            (
+                dropped,
+                "dropped cells outside the 1048576-row by 16384-column worksheet",
+            ),
+            (truncated, "truncated cell text to 32767 characters"),
+            (lines, "removed cell line feeds beyond 253"),
+            (hf, "truncated header/footer text to 255 characters"),
+            (widths, "clamped column widths to 255 characters"),
+            (
+                dropped_heights,
+                "dropped row heights outside the 1048576-row worksheet",
+            ),
+            (adjusted_heights, "clamped row heights to 409 points"),
+            (
+                merges,
+                "dropped merges outside the 1048576-row by 16384-column worksheet",
+            ),
+        ]
+        .into_iter()
+        .filter(|&(flag, _)| flag)
+        .map(|(_, msg)| format!("Excel limits: {msg}"))
+        .collect()
     }
     pub fn xml(&self) -> String {
         let mut sheet = self.clone();
@@ -204,12 +196,12 @@ impl Sheet {
         for (i, w) in sheet.widths.iter().enumerate() {
             if let Some(v) = w {
                 max_col = max_col.max(i);
-                columns.push_str(&format!(
-                    "<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>",
-                    i + 1,
+                let _ = write!(
+                    columns,
+                    "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" customWidth=\"1\"/>",
                     i + 1,
                     (v * 100.0).round() / 100.0
-                ));
+                );
             }
         }
         if !columns.is_empty() {
@@ -218,25 +210,35 @@ impl Sheet {
         let mut row_xml = String::new();
         for (row, mut cells) in rows {
             cells.sort_by_key(|c| c.col);
-            let height = sheet.heights.get(&row).map_or(String::new(), |v| {
-                format!(" ht=\"{}\" customHeight=\"1\"", (v * 100.0).round() / 100.0)
-            });
-            row_xml.push_str(&format!("<row r=\"{}\"{height}>", row + 1));
+            let _ = write!(row_xml, "<row r=\"{}\"", row + 1);
+            if let Some(v) = sheet.heights.get(&row) {
+                let _ = write!(
+                    row_xml,
+                    " ht=\"{}\" customHeight=\"1\"",
+                    (v * 100.0).round() / 100.0
+                );
+            }
+            row_xml.push('>');
             for cell in cells {
-                let r = cell_ref(row, cell.col);
-                let style = if cell.style == 0 {
-                    String::new()
-                } else {
-                    format!(" s=\"{}\"", cell.style)
-                };
+                let _ = write!(row_xml, "<c r=\"{}\"", cell_ref(row, cell.col));
+                if cell.style != 0 {
+                    let _ = write!(row_xml, " s=\"{}\"", cell.style);
+                }
                 match &cell.value {
-                    None => row_xml.push_str(&format!("<c r=\"{r}\"{style}/>")),
+                    None => row_xml.push_str("/>"),
                     Some(Value::Number(v)) => {
-                        row_xml.push_str(&format!("<c r=\"{r}\"{style}><v>{v}</v></c>"))
+                        let _ = write!(row_xml, "><v>{v}</v></c>");
                     }
                     Some(Value::Text(v)) => {
-                        let safe:String=v.chars().filter(|c|!matches!(*c,'\u{0}'..='\u{8}'|'\u{b}'|'\u{c}'|'\u{e}'..='\u{1f}')).collect();
-                        row_xml.push_str(&format!("<c r=\"{r}\"{style} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",escape(&safe)));
+                        let safe: String = v
+                            .chars()
+                            .filter(|c| !matches!(*c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}'))
+                            .collect();
+                        let _ = write!(
+                            row_xml,
+                            " t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                            escape(&safe)
+                        );
                     }
                 }
             }
@@ -258,31 +260,28 @@ impl Sheet {
         let setup = sheet.setup.as_ref().map_or(String::new(), |p| {
             let mut a = String::new();
             if let Some(v) = p.paper_size {
-                a.push_str(&format!(" paperSize=\"{v}\""));
+                let _ = write!(a, " paperSize=\"{v}\"");
             }
             if let Some(v) = &p.orientation {
-                a.push_str(&format!(" orientation=\"{}\"", escape(v)));
+                let _ = write!(a, " orientation=\"{}\"", escape(v));
             }
             if let Some(v) = p.first_page_number {
-                a.push_str(&format!(
-                    " firstPageNumber=\"{v}\" useFirstPageNumber=\"1\""
-                ));
+                let _ = write!(a, " firstPageNumber=\"{v}\" useFirstPageNumber=\"1\"");
             }
             format!("<pageSetup{a}/>")
         });
         let hf = if sheet.header.is_none() && sheet.footer.is_none() {
             String::new()
         } else {
+            let tag = |name, val: &Option<String>| {
+                val.as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or(String::new(), |s| format!("<{name}>{}</{name}>", escape(s)))
+            };
             format!(
                 "<headerFooter>{}{}</headerFooter>",
-                sheet.header.as_deref().filter(|s| !s.is_empty()).map_or(
-                    String::new(),
-                    |s| format!("<oddHeader>{}</oddHeader>", escape(s))
-                ),
-                sheet.footer.as_deref().filter(|s| !s.is_empty()).map_or(
-                    String::new(),
-                    |s| format!("<oddFooter>{}</oddFooter>", escape(s))
-                )
+                tag("oddHeader", &sheet.header),
+                tag("oddFooter", &sheet.footer)
             )
         };
         format!(

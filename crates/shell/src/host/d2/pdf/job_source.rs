@@ -83,12 +83,49 @@ pub(crate) fn ipc_page_index(value: Option<&IpcValue>) -> Option<usize> {
         None
     }
 }
+pub(crate) fn value_to_ipc(value: serde_json::Value) -> IpcValue {
+    match value {
+        serde_json::Value::Null => IpcValue::Null,
+        serde_json::Value::Bool(v) => IpcValue::Bool(v),
+        serde_json::Value::Number(v) => IpcValue::Number(v.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(v) => IpcValue::String(v),
+        serde_json::Value::Array(v) => IpcValue::Array(v.into_iter().map(value_to_ipc).collect()),
+        serde_json::Value::Object(v) => {
+            IpcValue::Object(v.into_iter().map(|(k, v)| (k, value_to_ipc(v))).collect())
+        }
+    }
+}
 macro_rules! ipc_obj {
     ($($key:expr => $val:expr),* $(,)?) => {
         shell_contract::IpcValue::Object(vec![$(($key.into(), $val)),*])
     };
 }
 pub(crate) use ipc_obj;
+
+macro_rules! json_put {
+    ($m:expr;) => {};
+    ($m:expr; raw $k:expr => $v:expr; $($rest:tt)*) => {
+        $m.insert(($k).into(), $v);
+        $crate::host::d2::pdf::job_source::json_put!($m; $($rest)*);
+    };
+    ($m:expr; if $c:expr => $k:expr => $v:expr; $($rest:tt)*) => {
+        if $c { $m.insert(($k).into(), serde_json::json!($v)); }
+        $crate::host::d2::pdf::job_source::json_put!($m; $($rest)*);
+    };
+    ($m:expr; some $v:expr => $k:expr; $($rest:tt)*) => {
+        if let Some(val) = $v { $m.insert(($k).into(), serde_json::json!(val)); }
+        $crate::host::d2::pdf::job_source::json_put!($m; $($rest)*);
+    };
+    ($m:expr; some_raw $v:expr => $k:expr; $($rest:tt)*) => {
+        if let Some(val) = $v { $m.insert(($k).into(), val); }
+        $crate::host::d2::pdf::job_source::json_put!($m; $($rest)*);
+    };
+    ($m:expr; $k:expr => $v:expr; $($rest:tt)*) => {
+        $m.insert(($k).into(), serde_json::json!($v));
+        $crate::host::d2::pdf::job_source::json_put!($m; $($rest)*);
+    };
+}
+pub(crate) use json_put;
 
 pub(super) fn load(job: &IpcValue, cancel: &CancelToken) -> Result<Source, JobFailure> {
     if cancel.is_cancelled() {

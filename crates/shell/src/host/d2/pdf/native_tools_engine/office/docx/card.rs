@@ -1,6 +1,6 @@
 //! Filled card regions are editable anchored textboxes, not painted text.
 use super::super::ir::{CardRegion, Direction, IrPage, PageBlock, TextBlock};
-use super::text::{block_format, paragraph_runs};
+use super::text::{block_format, runs_with_marker};
 use docx_engine::generate::drawing_build::{
     AnchoredTextboxOptions, build_anchored_textbox_paragraph_xml,
 };
@@ -74,13 +74,7 @@ pub(super) fn save(
             {
                 format.insert("indentLeft".into(), json!((indent * 20.0).round()));
             }
-            let mut runs = paragraph_runs(block);
-            if let (Some(list), Some(first)) = (&block.list, runs.first()) {
-                let mut marker = first.clone();
-                marker["text"] = json!(format!("{} ", list.marker.trim_end()));
-                runs.insert(0, marker);
-            }
-            json!({"runs": runs, "format": format})
+            json!({"runs": runs_with_marker(block), "format": format})
         })
         .collect();
     let mut options = json!({"anchor":"page", "wrap":"topAndBottom", "xEmu":jscompat::math_round(card.bounds.x0*EMU), "yEmu":jscompat::math_round((page.height_pt-card.bounds.y1)*EMU), "widthEmu":(card.bounds.width()*EMU).round(), "heightEmu":(card.bounds.height()*scale*EMU).round(), "fillHex":card.color, "insetsEmu":{"l":(left*EMU).round(),"t":(top*EMU).round(),"r":(right*EMU).round(),"b":(bottom*EMU).round()}, "zOrder":2000+id, "id":7000+page.index*8+id, "paragraphs":paragraphs, "holderLineTwips":20});

@@ -48,26 +48,7 @@ fn matches(session: &mut PdfiumSession, annot: u64, delete: &IpcValue) -> Result
         Some(IpcValue::String(value)) => value.as_str(),
         _ => return Ok(false),
     };
-    let content = session.with_buffer_str(9, |s, key| {
-        s.write(key, 0, b"Contents\0")?;
-        let len = fpdf!(s, "FPDFAnnot_GetStringValue", ptr(annot), ptr(key), 0, 0)?
-            .as_u64()
-            .ok_or("invalid annotation contents size")? as usize;
-        if len <= 2 {
-            return Ok(String::new());
-        }
-        s.with_buffer_str(len, |s, buf| {
-            fpdf!(
-                s,
-                "FPDFAnnot_GetStringValue",
-                ptr(annot),
-                ptr(key),
-                ptr(buf),
-                len
-            )?;
-            Ok(s.read_utf16le(buf, len)?)
-        })
-    })?;
+    let content = session.annot_string(annot, "Contents")?;
     Ok(content == expected)
 }
 

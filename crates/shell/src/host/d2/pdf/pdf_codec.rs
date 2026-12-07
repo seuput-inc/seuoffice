@@ -2,21 +2,8 @@
 mod predecrypt;
 mod transform;
 
-use super::crypto::pdf_lib::{Context, Object, Parser, RefKey, stream};
+use super::crypto::pdf_lib::{Context, Object, Parser, RefKey, field, set, stream};
 pub(super) use transform::{PayloadKind, decrypt, hex_bytes, literal_bytes, reprotect};
-
-fn field<'a>(dict: &'a [(Vec<u8>, Object)], name: &[u8]) -> Option<&'a Object> {
-    dict.iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value)
-}
-fn set(dict: &mut Vec<(Vec<u8>, Object)>, name: &[u8], value: Object) {
-    if let Some((_, old)) = dict.iter_mut().find(|(key, _)| key == name) {
-        *old = value;
-    } else {
-        dict.push((name.to_vec(), value));
-    }
-}
 
 fn metadata_text(text: &str) -> Object {
     let mut encoded = String::from("FEFF");
@@ -216,12 +203,7 @@ fn serialize(context: &Context) -> Result<Vec<u8>, String> {
 /// relabel only descriptors whose decoded program begins with OTTO.
 pub(super) fn relabel_opentype_font_files(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut context = Parser::new(bytes).document()?;
-    if context
-        .encrypt
-        .as_ref()
-        .and_then(|value| context.lookup(value))
-        .is_some()
-    {
+    if context.is_encrypted() {
         return Err("Input document to `PDFDocument.load` is encrypted".into());
     }
     let now = chrono::Utc::now().format("D:%Y%m%d%H%M%SZ").to_string();
@@ -250,26 +232,30 @@ pub(super) fn relabel_opentype_font_files(bytes: &[u8]) -> Result<Vec<u8>, Strin
         return Ok(bytes.to_vec());
     }
     for (key, font) in descriptors {
-        if let Object::Reference(object, generation) = font {
-            if let Some(Object::Stream(dict, _)) =
-                context.objects.get_mut(&RefKey::new(object, generation))
-            {
-                set(dict, b"Subtype", Object::Name(b"OpenType".to_vec()));
+        let replacement = match font {
+            Object::Reference(object, generation) => {
+                if let Some(Object::Stream(dict, _)) =
+                    context.objects.get_mut(&RefKey::new(object, generation))
+                {
+                    set(dict, b"Subtype", Object::Name(b"OpenType".to_vec()));
+                }
+                Some(Object::Reference(object, generation))
             }
-            if let Some(Object::Dictionary(dict)) = context.objects.get_mut(&key) {
-                dict.retain(|(name, _)| name != b"FontFile");
-                set(dict, b"FontFile3", Object::Reference(object, generation));
+            Object::Stream(mut stream_dict, payload) => {
+                set(
+                    &mut stream_dict,
+                    b"Subtype",
+                    Object::Name(b"OpenType".to_vec()),
+                );
+                Some(Object::Stream(stream_dict, payload))
             }
-        } else if let Object::Stream(mut stream_dict, payload) = font {
-            set(
-                &mut stream_dict,
-                b"Subtype",
-                Object::Name(b"OpenType".to_vec()),
-            );
-            if let Some(Object::Dictionary(dict)) = context.objects.get_mut(&key) {
-                dict.retain(|(name, _)| name != b"FontFile");
-                set(dict, b"FontFile3", Object::Stream(stream_dict, payload));
-            }
+            _ => None,
+        };
+        if let (Some(replacement), Some(Object::Dictionary(dict))) =
+            (replacement, context.objects.get_mut(&key))
+        {
+            dict.retain(|(name, _)| name != b"FontFile");
+            set(dict, b"FontFile3", replacement);
         }
     }
     serialize(&context)

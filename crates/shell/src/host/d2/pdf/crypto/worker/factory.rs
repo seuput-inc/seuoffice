@@ -200,6 +200,69 @@ impl SigningSession for IsolatedSession {
     }
 }
 
+struct VerifyCtx {
+    original: Vec<u8>,
+    options: SignOptions,
+    time: chrono::DateTime<chrono::Utc>,
+    chain: Vec<Vec<u8>>,
+    authority: Arc<dyn Authority>,
+    owner: NativeRequestOwner,
+    opened_owner: NativeRequestOwner,
+    request_cancel: CancelToken,
+    entry_cancel: CancelToken,
+    state: Mutex<State>,
+}
+impl VerifyCtx {
+    fn verify_doc(&self, candidate: &[u8], retry: bool) -> Result<(), String> {
+        let (nonce, frames) = super::verification_frames(
+            &self.original,
+            candidate,
+            &self.options,
+            self.time,
+            &self.chain,
+            retry,
+        )?;
+        process::run(
+            frames,
+            nonce,
+            VERIFY_RESPONSE_BOUND,
+            Operation::VerifySignedDocument,
+            &self.request_cancel,
+            || {
+                if !self.entry_cancel.is_cancelled()
+                    && self.authority.is_current(&self.owner, &self.request_cancel)
+                {
+                    Ok(())
+                } else {
+                    Err("signing request revoked".into())
+                }
+            },
+            |_| Err("unexpected verifier admission".into()),
+        )?;
+        Ok(())
+    }
+    fn with_state(&self, f: impl FnOnce(&mut State) -> Result<(), String>) -> Result<(), String> {
+        let mut f = Some(f);
+        self.authority
+            .with_admission(&self.owner, &self.request_cancel, &mut || {
+                if !self
+                    .authority
+                    .same_document(&self.opened_owner, &self.owner)
+                {
+                    return Err("signing request revoked".into());
+                }
+                let run = f.take().ok_or("signing state unavailable")?;
+                self.entry_cancel
+                    .with_active(|| {
+                        let mut state =
+                            self.state.lock().map_err(|_| "signing state unavailable")?;
+                        run(&mut state)
+                    })
+                    .unwrap_or_else(|| Err("signing request revoked".into()))
+            })
+    }
+}
+
 impl IsolatedSession {
     fn sign_inner(
         &mut self,
@@ -215,107 +278,40 @@ impl IsolatedSession {
         }
         let time = chrono::Utc::now();
         let frames = super::sign_frames(bytes, options, time, &self.chain, self.worker.nonce())?;
-        let state = Arc::new(Mutex::new(State::new()));
-        {
-            let mut state = state.lock().map_err(|_| "signing state unavailable")?;
-            state.opened()?;
-            state.begin()?;
-        }
-        let original = Arc::new(bytes.to_vec());
-        let options = Arc::new(options.clone());
-        let chain = Arc::new(self.chain.clone());
-        let authority = self.authority.clone();
-        let owner = owner.clone();
-        let opened_owner = self.opened_owner.clone();
-        let request_cancel = cancel.clone();
-        let entry_cancel = self.entry_cancel.clone();
-        let admission_state = state.clone();
-        let admission_original = original.clone();
-        let admission_options = options.clone();
-        let admission_chain = chain.clone();
-        let admission_authority = authority.clone();
-        let admission_owner = owner.clone();
-        let admission_opened_owner = opened_owner.clone();
-        let admission_cancel = request_cancel.clone();
-        let admission_entry = entry_cancel.clone();
+        let mut initial = State::new();
+        initial.opened()?;
+        initial.begin()?;
+        let ctx = Arc::new(VerifyCtx {
+            original: bytes.to_vec(),
+            options: options.clone(),
+            time,
+            chain: self.chain.clone(),
+            authority: self.authority.clone(),
+            owner: owner.clone(),
+            opened_owner: self.opened_owner.clone(),
+            request_cancel: cancel.clone(),
+            entry_cancel: self.entry_cancel.clone(),
+            state: Mutex::new(initial),
+        });
+        let admit_ctx = ctx.clone();
         let admit = Box::new(move |evidence: Option<&[u8]>| {
-            if admission_entry.is_cancelled() {
+            if admit_ctx.entry_cancel.is_cancelled() {
                 return Err("signing request revoked".into());
             }
             if let Some(evidence) = evidence {
-                let (nonce, frames) = super::verification_frames(
-                    &admission_original,
-                    evidence,
-                    &admission_options,
-                    time,
-                    &admission_chain,
-                    true,
-                )?;
-                process::run(
-                    frames,
-                    nonce,
-                    VERIFY_RESPONSE_BOUND,
-                    Operation::VerifySignedDocument,
-                    &admission_cancel,
-                    || {
-                        if !admission_entry.is_cancelled()
-                            && admission_authority.is_current(&admission_owner, &admission_cancel)
-                        {
-                            Ok(())
-                        } else {
-                            Err("signing request revoked".into())
-                        }
-                    },
-                    |_| Err("unexpected verifier admission".into()),
-                )?;
+                admit_ctx.verify_doc(evidence, true)?;
             }
-            admission_authority.with_admission(&admission_owner, &admission_cancel, &mut || {
-                if !admission_authority.same_document(&admission_opened_owner, &admission_owner) {
-                    return Err("signing request revoked".into());
-                }
-                admission_entry
-                    .with_active(|| {
-                        admission_state
-                            .lock()
-                            .map_err(|_| "signing state unavailable")?
-                            .admit(evidence.is_some())
-                    })
-                    .unwrap_or_else(|| Err("signing request revoked".into()))
-            })
+            admit_ctx.with_state(|state| state.admit(evidence.is_some()))
         });
         let signed = self.worker.sign(frames, admit, cancel)?;
-        state
+        ctx.state
             .lock()
             .map_err(|_| "signing state unavailable")?
             .signed()?;
-        let (nonce, frames) =
-            super::verification_frames(&original, &signed, &options, time, &chain, false)?;
-        process::run(
-            frames,
-            nonce,
-            VERIFY_RESPONSE_BOUND,
-            Operation::VerifySignedDocument,
-            cancel,
-            || {
-                if !entry_cancel.is_cancelled() && authority.is_current(&owner, &request_cancel) {
-                    Ok(())
-                } else {
-                    Err("signing request revoked".into())
-                }
-            },
-            |_| Err("unexpected verifier admission".into()),
-        )?;
-        authority.with_admission(&owner, &request_cancel, &mut || {
-            if !authority.same_document(&opened_owner, &owner) {
-                return Err("signing request revoked".into());
-            }
-            entry_cancel
-                .with_active(|| {
-                    let mut state = state.lock().map_err(|_| "signing state unavailable")?;
-                    state.verified()?;
-                    state.finish()
-                })
-                .unwrap_or_else(|| Err("signing request revoked".into()))
+        ctx.verify_doc(&signed, false)?;
+        ctx.with_state(|state| {
+            state.verified()?;
+            state.finish()
         })?;
         Ok(signed)
     }

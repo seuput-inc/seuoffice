@@ -1,32 +1,16 @@
 //! Deduplicated workbook styles for extracted spreadsheet cells.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Font {
-    pub bold: bool,
-    pub italic: bool,
-    pub color: Option<String>,
-    pub size_pt: Option<f64>,
-    pub name: Option<String>,
+use std::fmt::Write as _;
+
+macro_rules! style_structs {
+    ($($vis:vis struct $name:ident { $($fvis:vis $f:ident : $ty:ty),* $(,)? })*) => {
+        $(#[derive(Debug, Clone, Default, PartialEq)] $vis struct $name { $($fvis $f: $ty),* })*
+    };
 }
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Edges {
-    pub top: Option<String>,
-    pub right: Option<String>,
-    pub bottom: Option<String>,
-    pub left: Option<String>,
-}
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Alignment {
-    pub vertical: Option<String>,
-    pub horizontal: Option<String>,
-    pub wrap: bool,
-}
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Style {
-    pub number_format: Option<String>,
-    pub font: Option<Font>,
-    pub fill: Option<String>,
-    pub border: Option<Edges>,
-    pub align: Option<Alignment>,
+style_structs! {
+    pub(super) struct Font { pub bold: bool, pub italic: bool, pub color: Option<String>, pub size_pt: Option<f64>, pub name: Option<String> }
+    pub(super) struct Edges { pub top: Option<String>, pub right: Option<String>, pub bottom: Option<String>, pub left: Option<String> }
+    pub(super) struct Alignment { pub vertical: Option<String>, pub horizontal: Option<String>, pub wrap: bool }
+    pub(super) struct Style { pub number_format: Option<String>, pub font: Option<Font>, pub fill: Option<String>, pub border: Option<Edges>, pub align: Option<Alignment> }
 }
 fn intern<T: PartialEq>(items: &mut Vec<T>, value: T) -> usize {
     if let Some(i) = items.iter().position(|v| *v == value) {
@@ -84,10 +68,10 @@ impl StylePool {
         let mut alignment = String::new();
         if let Some(a) = &spec.align {
             if let Some(v) = &a.horizontal {
-                alignment.push_str(&format!(" horizontal=\"{}\"", escape(v)));
+                let _ = write!(alignment, " horizontal=\"{}\"", escape(v));
             }
             if let Some(v) = &a.vertical {
-                alignment.push_str(&format!(" vertical=\"{}\"", escape(v)));
+                let _ = write!(alignment, " vertical=\"{}\"", escape(v));
             }
             if a.wrap {
                 alignment.push_str(" wrapText=\"1\"");
@@ -96,20 +80,16 @@ impl StylePool {
         let mut attrs = format!(
             "numFmtId=\"{format}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\""
         );
-        if format != 0 {
-            attrs.push_str(" applyNumberFormat=\"1\"");
-        }
-        if font != 0 {
-            attrs.push_str(" applyFont=\"1\"");
-        }
-        if fill > 1 {
-            attrs.push_str(" applyFill=\"1\"");
-        }
-        if border != 0 {
-            attrs.push_str(" applyBorder=\"1\"");
-        }
-        if !alignment.is_empty() {
-            attrs.push_str(" applyAlignment=\"1\"");
+        for (flag, name) in [
+            (format != 0, "applyNumberFormat"),
+            (font != 0, "applyFont"),
+            (fill > 1, "applyFill"),
+            (border != 0, "applyBorder"),
+            (!alignment.is_empty(), "applyAlignment"),
+        ] {
+            if flag {
+                let _ = write!(attrs, " {name}=\"1\"");
+            }
         }
         let entry = if alignment.is_empty() {
             format!("<xf {attrs}/>")
@@ -147,19 +127,20 @@ impl StylePool {
                 if f.italic {
                     s.push_str("<i/>");
                 }
-                s.push_str(&format!("<sz val=\"{}\"/>", f.size_pt.unwrap_or(11.0)));
+                let _ = write!(s, "<sz val=\"{}\"/>", f.size_pt.unwrap_or(11.0));
                 if let Some(c) = f
                     .color
                     .as_deref()
                     .map(str::trim)
                     .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit()))
                 {
-                    s.push_str(&format!("<color rgb=\"FF{}\"/>", c.to_ascii_uppercase()));
+                    let _ = write!(s, "<color rgb=\"FF{}\"/>", c.to_ascii_uppercase());
                 }
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     "<name val=\"{}\"/></font>",
                     escape(f.name.as_deref().unwrap_or("Calibri"))
-                ));
+                );
                 s
             })
             .collect::<String>();

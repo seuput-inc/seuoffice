@@ -83,16 +83,7 @@ fn snapshot(root: &Path, artifact: &manifest::Artifact) -> Result<Snapshot, Stri
         ));
     }
     // Keep all source descriptors outside the fixed child descriptor range so dup2 cannot overwrite them.
-    // SAFETY: fcntl duplicates an open descriptor and returns a new owned descriptor.
-    let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 300) };
-    if duplicate < 0 {
-        return Err(format!(
-            "NSS snapshot descriptor: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: successful F_DUPFD_CLOEXEC returns a new owned descriptor.
-    let file = unsafe { File::from_raw_fd(duplicate) };
+    let file = high_duplicate(&file, "NSS snapshot descriptor")?;
     Ok(Snapshot {
         target_fd: artifact.fd,
         file,
@@ -113,14 +104,11 @@ pub(super) fn resolve_nss_bundle() -> Result<VerifiedNssBundle, String> {
     Ok(VerifiedNssBundle { snapshots })
 }
 
-fn high_duplicate(file: &File) -> Result<File, String> {
+fn high_duplicate(file: &File, label: &str) -> Result<File, String> {
     // SAFETY: file is open; fcntl returns a fresh owned descriptor on success.
     let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 300) };
     if fd < 0 {
-        return Err(format!(
-            "NSS pipe descriptor: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("{label}: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: successful fcntl returned a fresh descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -142,7 +130,7 @@ fn fork_exec(
     mappings: &[(i32, i32)],
 ) -> Result<libc::pid_t, String> {
     let (mut error_read, original_error_write) = pipe()?;
-    let error_write = high_duplicate(&original_error_write)?;
+    let error_write = high_duplicate(&original_error_write, "NSS pipe descriptor")?;
     drop(original_error_write);
     let error_fd = error_write.as_raw_fd();
     // An existing descriptor can exceed the current soft limit if the limit was lowered.
@@ -203,6 +191,12 @@ fn fork_exec(
         }
     }
     drop(error_write);
+    let fail_reap = |terminate: bool, diagnostic: String| -> String {
+        match reap_before_owner(pid, terminate) {
+            Ok(()) => diagnostic,
+            Err(cleanup) => format!("{diagnostic}; {cleanup}"),
+        }
+    };
     let mut bytes = [0u8; 4];
     let mut received = 0;
     loop {
@@ -215,13 +209,7 @@ fn fork_exec(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let diagnostic = format!("NSS exec status: {e}");
-                return Err(match reap_before_owner(pid, true) {
-                    Ok(()) => diagnostic,
-                    Err(cleanup) => format!("{diagnostic}; {cleanup}"),
-                });
-            }
+            Err(e) => return Err(fail_reap(true, format!("NSS exec status: {e}"))),
         }
     }
     if received != 0 {
@@ -233,10 +221,7 @@ fn fork_exec(
         } else {
             "NSS exec status truncated".into()
         };
-        return Err(match reap_before_owner(pid, false) {
-            Ok(()) => diagnostic,
-            Err(cleanup) => format!("{diagnostic}; {cleanup}"),
-        });
+        return Err(fail_reap(false, diagnostic));
     }
     Ok(pid)
 }
@@ -296,6 +281,15 @@ pub(super) struct NssChild {
 }
 
 impl NssChild {
+    fn new(pid: libc::pid_t, stdin: Option<File>, stdout: Option<File>) -> Self {
+        Self {
+            pid,
+            stdin,
+            stdout,
+            exit: None,
+            lost: false,
+        }
+    }
     #[cfg(test)]
     pub(super) fn from_test_child(mut child: std::process::Child) -> Self {
         use std::os::fd::OwnedFd;
@@ -308,13 +302,7 @@ impl NssChild {
             .stdout
             .take()
             .map(|pipe| File::from(OwnedFd::from(pipe)));
-        Self {
-            pid,
-            stdin,
-            stdout,
-            exit: None,
-            lost: false,
-        }
+        Self::new(pid, stdin, stdout)
     }
     pub(super) fn take_stdin(&mut self) -> Option<File> {
         self.stdin.take()
@@ -383,9 +371,9 @@ impl VerifiedNssBundle {
             .write(true)
             .open(stderr_path)
             .map_err(|e| format!("NSS stderr: {e}"))?;
-        let child_in = high_duplicate(&child_in)?;
-        let child_out = high_duplicate(&child_out)?;
-        let null = high_duplicate(&null)?;
+        let child_in = high_duplicate(&child_in, "NSS pipe descriptor")?;
+        let child_out = high_duplicate(&child_out, "NSS pipe descriptor")?;
+        let null = high_duplicate(&null, "NSS pipe descriptor")?;
         let mut mappings: Vec<(i32, i32)> = self
             .snapshots
             .iter()
@@ -424,13 +412,7 @@ impl VerifiedNssBundle {
         let mut envp: Vec<*const libc::c_char> = environment.iter().map(|s| s.as_ptr()).collect();
         envp.push(std::ptr::null());
         let pid = fork_exec(c"/proc/self/fd/200", &argv, &envp, &mappings)?;
-        Ok(NssChild {
-            pid,
-            stdin: Some(parent_in),
-            stdout: Some(parent_out),
-            exit: None,
-            lost: false,
-        })
+        Ok(NssChild::new(pid, Some(parent_in), Some(parent_out)))
     }
 }
 
@@ -469,7 +451,7 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let replacement = File::open("/dev/null").unwrap();
-                    let replacement = high_duplicate(&replacement).unwrap();
+                    let replacement = high_duplicate(&replacement, "NSS pipe descriptor").unwrap();
                     let argv = [c"/bin/true".as_ptr(), std::ptr::null()];
                     let envp = [std::ptr::null()];
                     let pid = fork_exec(
@@ -479,13 +461,7 @@ mod tests {
                         &[(replacement.as_raw_fd(), target)],
                     )
                     .unwrap();
-                    let mut child = NssChild {
-                        pid,
-                        stdin: None,
-                        stdout: None,
-                        exit: None,
-                        lost: false,
-                    };
+                    let mut child = NssChild::new(pid, None, None);
                     assert!(child.wait().unwrap());
                     assert!(child.wait().unwrap());
                 });
@@ -513,13 +489,7 @@ mod tests {
         ];
         let envp = [std::ptr::null()];
         let pid = fork_exec(c"/bin/sh", &argv, &envp, &[]).unwrap();
-        let mut child = NssChild {
-            pid,
-            stdin: None,
-            stdout: None,
-            exit: None,
-            lost: false,
-        };
+        let mut child = NssChild::new(pid, None, None);
         assert!(child.wait().unwrap());
     }
 }
