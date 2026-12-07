@@ -1,14 +1,10 @@
 use super::super::{
     package::PackageEditor,
-    pivots::{
-        allocate_part_path, append_relationship, register_content_type_override, relative_target,
-        rels_path_for,
-    },
+    pivots::{append_relationship, register_content_type_override, relative_target, rels_path_for},
     state::PlannerState,
+    xml::{JsonExt, find_cap, find_span, insert_at, regex, regex_flags, splice},
 };
-use super::{first_span, register_default, substitute};
-use base64::Engine;
-use jscompat::TryJsRegex;
+use super::add_media_image;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -23,43 +19,39 @@ const META_TYPE: &str = "<metadataType name=\"XLRICHVALUE\" minSupportedVersion=
 const STRUCTURE_XML: &str = "<s t=\"_localImage\"><k n=\"_rvRel:LocalImageIdentifier\" t=\"i\"/><k n=\"CalcOrigin\" t=\"i\"/></s>";
 
 fn count(xml: &str, pattern: &str) -> Result<usize, String> {
-    let re = TryJsRegex::new(pattern, "g").map_err(|e| e.to_string())?;
     let mut n = 0;
-    for m in re.try_find_iter(xml) {
+    for m in regex_flags(pattern, "g")?.try_find_iter(xml) {
         m.map_err(|e| e.to_string())?;
         n += 1;
     }
     Ok(n)
 }
 fn count_part(pkg: &mut PackageEditor<'_>, path: &str, pattern: &str) -> Result<usize, String> {
-    if pkg.has(path)? {
-        count(&pkg.read_text(path)?, pattern)
-    } else {
-        Ok(0)
+    match pkg.read_optional(path)? {
+        Some(xml) => count(&xml, pattern),
+        None => Ok(0),
     }
 }
 fn bump_tag(tag: &str, delta: usize) -> Result<String, String> {
-    let re = TryJsRegex::new(r#"\bcount="(\d+)""#, "").map_err(|e| e.to_string())?;
-    let hit = re
+    if let Some(hit) = regex(r#"\bcount="(\d+)""#)?
         .try_find_iter(tag)
         .next()
         .transpose()
-        .map_err(|e| e.to_string())?;
-    if let Some(hit) = hit {
+        .map_err(|e| e.to_string())?
+    {
         let n = hit
             .get(1)
             .and_then(|v| v.parse::<usize>().ok())
             .ok_or("Invalid count.")?;
-        Ok(substitute(
+        Ok(splice(
             tag,
             hit.start(),
             hit.end(),
             &format!("count=\"{}\"", n + delta),
         ))
     } else {
-        Ok(substitute(
+        Ok(insert_at(
             tag,
-            tag.len() - 1,
             tag.len() - 1,
             &format!(" count=\"{delta}\""),
         ))
@@ -72,13 +64,11 @@ fn append_counted(
     delta: usize,
     message: &str,
 ) -> Result<String, String> {
-    let pattern = format!(r"<{tag}\b[^>]*>");
-    let (a, b) = first_span(xml, &pattern)?.ok_or(message.to_owned())?;
-    let open = &xml[a..b];
-    let bumped = bump_tag(open, delta)?;
-    let mut out = substitute(xml, a, b, &bumped);
-    let close = format!("</{tag}>");
-    let at = out.find(&close).ok_or(message.to_owned())?;
+    let (a, b) = find_span(xml, &format!(r"<{tag}\b[^>]*>"))?.ok_or_else(|| message.to_owned())?;
+    let mut out = splice(xml, a, b, &bump_tag(&xml[a..b], delta)?);
+    let at = out
+        .find(&format!("</{tag}>"))
+        .ok_or_else(|| message.to_owned())?;
     out.insert_str(at, records);
     Ok(out)
 }
@@ -88,12 +78,10 @@ fn value_bk(index: usize) -> String {
     )
 }
 fn metadata_new(indexes: &[usize]) -> String {
-    let future = indexes.iter().map(|i| value_bk(*i)).collect::<String>();
-    let values = indexes
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format!("<bk><rc t=\"1\" v=\"{i}\"/></bk>"))
-        .collect::<String>();
+    let future: String = indexes.iter().map(|i| value_bk(*i)).collect();
+    let values: String = (0..indexes.len())
+        .map(|i| format!("<bk><rc t=\"1\" v=\"{i}\"/></bk>"))
+        .collect();
     format!(
         "{HEADER}<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:xlrd=\"{RICH}\"><metadataTypes count=\"1\">{META_TYPE}</metadataTypes><futureMetadata name=\"XLRICHVALUE\" count=\"{}\">{future}</futureMetadata><valueMetadata count=\"{}\">{values}</valueMetadata></metadata>",
         indexes.len(),
@@ -101,18 +89,16 @@ fn metadata_new(indexes: &[usize]) -> String {
     )
 }
 fn metadata_append(xml: &str, indexes: &[usize]) -> Result<(String, Vec<usize>), String> {
+    const ERR: &str = "xl/metadata.xml is malformed.";
     let mut xml = xml.to_owned();
-    let (a, b) = first_span(&xml, r"<metadata\b[^>]*>")?.ok_or("xl/metadata.xml is malformed.")?;
+    let (a, b) = find_span(&xml, r"<metadata\b[^>]*>")?.ok_or(ERR)?;
     if !xml[a..b].contains("xmlns:xlrd=") {
-        xml = substitute(&xml, b - 1, b - 1, &format!(" xmlns:xlrd=\"{RICH}\""));
+        xml = insert_at(&xml, b - 1, &format!(" xmlns:xlrd=\"{RICH}\""));
     }
-    let (a, b) = first_span(&xml, r"<metadataTypes\b[^>]*>[\s\S]*?</metadataTypes>")?
-        .ok_or("xl/metadata.xml is malformed.")?;
+    let (a, b) = find_span(&xml, r"<metadataTypes\b[^>]*>[\s\S]*?</metadataTypes>")?.ok_or(ERR)?;
     let block = &xml[a..b];
-    let re = TryJsRegex::new(r#"<metadataType\b[^>]*\bname="([^"]*)""#, "g")
-        .map_err(|e| e.to_string())?;
     let mut names = Vec::new();
-    for m in re.try_find_iter(block) {
+    for m in regex_flags(r#"<metadataType\b[^>]*\bname="([^"]*)""#, "g")?.try_find_iter(block) {
         names.push(
             m.map_err(|e| e.to_string())?
                 .get(1)
@@ -123,76 +109,54 @@ fn metadata_append(xml: &str, indexes: &[usize]) -> Result<(String, Vec<usize>),
     let type_index = if let Some(i) = names.iter().position(|s| s == "XLRICHVALUE") {
         i + 1
     } else {
-        let updated = append_counted(
-            block,
-            "metadataTypes",
-            META_TYPE,
-            1,
-            "xl/metadata.xml is malformed.",
-        )?;
-        xml = substitute(&xml, a, b, &updated);
+        let updated = append_counted(block, "metadataTypes", META_TYPE, 1, ERR)?;
+        xml = splice(&xml, a, b, &updated);
         names.len() + 1
     };
-    let records = indexes.iter().map(|i| value_bk(*i)).collect::<String>();
-    let future = first_span(
+    let records: String = indexes.iter().map(|i| value_bk(*i)).collect();
+    let future_base = if let Some((a, b)) = find_span(
         &xml,
         r#"<futureMetadata\b[^>]*\bname="XLRICHVALUE"[^>]*>[\s\S]*?</futureMetadata>"#,
-    )?;
-    let future_base = if let Some((a, b)) = future {
-        let block = &xml[a..b];
-        let n = count(block, r"<bk\b")?;
-        let updated = append_counted(
-            block,
-            "futureMetadata",
-            &records,
-            indexes.len(),
-            "xl/metadata.xml is malformed.",
-        )?;
-        xml = substitute(&xml, a, b, &updated);
+    )? {
+        let n = count(&xml[a..b], r"<bk\b")?;
+        let updated = append_counted(&xml[a..b], "futureMetadata", &records, indexes.len(), ERR)?;
+        xml = splice(&xml, a, b, &updated);
         n
     } else {
-        let element = format!(
-            "<futureMetadata name=\"XLRICHVALUE\" count=\"{}\">{records}</futureMetadata>",
-            indexes.len()
-        );
         let at = ["<cellMetadata", "<valueMetadata", "</metadata>"]
             .iter()
             .filter_map(|m| xml.find(m))
             .min()
-            .ok_or("xl/metadata.xml is malformed.")?;
-        xml = substitute(&xml, at, at, &element);
+            .ok_or(ERR)?;
+        xml = insert_at(
+            &xml,
+            at,
+            &format!(
+                "<futureMetadata name=\"XLRICHVALUE\" count=\"{}\">{records}</futureMetadata>",
+                indexes.len()
+            ),
+        );
         0
     };
-    let records = indexes
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
+    let records: String = (0..indexes.len())
+        .map(|i| {
             format!(
                 "<bk><rc t=\"{type_index}\" v=\"{}\"/></bk>",
                 future_base + i
             )
         })
-        .collect::<String>();
-    let vals = first_span(&xml, r"<valueMetadata\b[^>]*>[\s\S]*?</valueMetadata>")?;
-    let base = if let Some((a, b)) = vals {
-        let block = &xml[a..b];
-        let n = count(block, r"<bk\b")?;
-        let updated = append_counted(
-            block,
-            "valueMetadata",
-            &records,
-            indexes.len(),
-            "xl/metadata.xml is malformed.",
-        )?;
-        xml = substitute(&xml, a, b, &updated);
+        .collect();
+    let base = if let Some((a, b)) =
+        find_span(&xml, r"<valueMetadata\b[^>]*>[\s\S]*?</valueMetadata>")?
+    {
+        let n = count(&xml[a..b], r"<bk\b")?;
+        let updated = append_counted(&xml[a..b], "valueMetadata", &records, indexes.len(), ERR)?;
+        xml = splice(&xml, a, b, &updated);
         n
     } else {
-        let at = xml
-            .find("</metadata>")
-            .ok_or("xl/metadata.xml is malformed.")?;
-        xml = substitute(
+        let at = xml.find("</metadata>").ok_or(ERR)?;
+        xml = insert_at(
             &xml,
-            at,
             at,
             &format!(
                 "<valueMetadata count=\"{}\">{records}</valueMetadata>",
@@ -224,75 +188,69 @@ fn column(address: &str) -> u64 {
 }
 fn patch_cell(xml: &str, row: u64, col: u64, vm: usize) -> Result<String, String> {
     let address = cell_address(row, col);
-    let pattern = format!(r#"<c\b([^>]*?)\br="{address}"([^>]*?)(?:/>|>([\s\S]*?)</c>)"#);
-    let re = TryJsRegex::new(&pattern, "").map_err(|e| e.to_string())?;
-    let found = re
-        .try_find_iter(xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let style = if let Some(m) = &found {
-        let attrs = format!("{} {}", m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
-        let attr = TryJsRegex::new(r#"\bs="([^"]*)""#, "").map_err(|e| e.to_string())?;
-        attr.try_find_iter(&attrs)
-            .next()
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .and_then(|m| m.get(1).map(str::to_owned))
-    } else {
-        None
+    let found = regex(&format!(
+        r#"<c\b([^>]*?)\br="{address}"([^>]*?)(?:/>|>([\s\S]*?)</c>)"#
+    ))?
+    .try_find_iter(xml)
+    .next()
+    .transpose()
+    .map_err(|e| e.to_string())?;
+    let style = match &found {
+        Some(m) => find_cap(
+            &format!("{} {}", m.get(1).unwrap_or(""), m.get(2).unwrap_or("")),
+            r#"\bs="([^"]*)""#,
+            1,
+        )?
+        .map(|s| format!(" s=\"{s}\""))
+        .unwrap_or_default(),
+        None => String::new(),
     };
-    let style = style.map(|s| format!(" s=\"{s}\"")).unwrap_or_default();
     let cell = format!("<c r=\"{address}\"{style} t=\"e\" vm=\"{vm}\"><v>#VALUE!</v></c>");
     if let Some(m) = found {
-        return Ok(substitute(xml, m.start(), m.end(), &cell));
+        return Ok(splice(xml, m.start(), m.end(), &cell));
     }
     let row_number = row + 1;
-    let row_pattern = format!(r#"<row\b([^>]*?\br="{row_number}"[^>]*?)(/>|>([\s\S]*?)</row>)"#);
-    let re = TryJsRegex::new(&row_pattern, "").map_err(|e| e.to_string())?;
-    if let Some(m) = re
-        .try_find_iter(xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?
+    if let Some(m) = regex(&format!(
+        r#"<row\b([^>]*?\br="{row_number}"[^>]*?)(/>|>([\s\S]*?)</row>)"#
+    ))?
+    .try_find_iter(xml)
+    .next()
+    .transpose()
+    .map_err(|e| e.to_string())?
     {
-        let attrs = m.get(1).unwrap_or("");
-        let body = m.get(3).unwrap_or("");
-        let siblings = TryJsRegex::new(r#"<c\b[^>]*?\br="([A-Z]{1,3})[1-9][0-9]*""#, "g")
-            .map_err(|e| e.to_string())?;
+        let (attrs, body) = (m.get(1).unwrap_or(""), m.get(3).unwrap_or(""));
         let mut at = body.len();
-        for sibling in siblings.try_find_iter(body) {
+        for sibling in
+            regex_flags(r#"<c\b[^>]*?\br="([A-Z]{1,3})[1-9][0-9]*""#, "g")?.try_find_iter(body)
+        {
             let sibling = sibling.map_err(|e| e.to_string())?;
             if column(sibling.get(1).unwrap_or("")) > col {
                 at = sibling.start();
                 break;
             }
         }
-        let body = substitute(body, at, at, &cell);
-        return Ok(substitute(
+        return Ok(splice(
             xml,
             m.start(),
             m.end(),
-            &format!("<row{attrs}>{body}</row>"),
+            &format!("<row{attrs}>{}</row>", insert_at(body, at, &cell)),
         ));
     }
     let new_row = format!("<row r=\"{row_number}\">{cell}</row>");
-    let rows =
-        TryJsRegex::new(r#"<row\b[^>]*?\br="([1-9][0-9]*)""#, "g").map_err(|e| e.to_string())?;
-    for m in rows.try_find_iter(xml) {
+    for m in regex_flags(r#"<row\b[^>]*?\br="([1-9][0-9]*)""#, "g")?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;
         if m.get(1)
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|n| n > row_number)
         {
-            return Ok(substitute(xml, m.start(), m.start(), &new_row));
+            return Ok(insert_at(xml, m.start(), &new_row));
         }
     }
     if let Some(at) = xml.find("</sheetData>") {
-        return Ok(substitute(xml, at, at, &new_row));
+        return Ok(insert_at(xml, at, &new_row));
     }
-    if let Some((a, b)) = first_span(xml, r"<sheetData\s*/>")? {
-        return Ok(substitute(
+    if let Some((a, b)) = find_span(xml, r"<sheetData\s*/>")? {
+        return Ok(splice(
             xml,
             a,
             b,
@@ -311,49 +269,21 @@ pub(super) fn apply(
     if additions.is_empty() {
         return Ok(());
     }
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(additions.len());
     for image in additions {
-        let mime = image
-            .get("mediaType")
-            .and_then(Value::as_str)
-            .ok_or("Cell image has no media type.")?;
-        let ext = match mime {
-            "image/png" => "png",
-            "image/jpeg" => "jpeg",
-            "image/gif" => "gif",
-            _ => return Err(format!("Unsupported image media type {mime}.")),
-        };
-        let path = allocate_part_path(pkg, "xl/media/image", &format!(".{ext}"))?;
-        let encoded = image
-            .get("base64")
-            .and_then(Value::as_str)
-            .ok_or("Cell image has no bytes.")?;
-        let encoded: String = encoded
-            .chars()
-            .filter(|c| {
-                c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '-' || *c == '_'
-            })
-            .map(|c| match c {
-                '-' => '+',
-                '_' => '/',
-                _ => c,
-            })
-            .collect();
-        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(encoded)
-            .map_err(|e| e.to_string())?;
-        pkg.add_binary(&path, bytes)?;
-        touched.insert(path.clone());
-        paths.push(path);
-        register_default(pkg, ext, mime, touched)?;
+        paths.push(add_media_image(
+            pkg,
+            image,
+            touched,
+            "Cell image has no media type.",
+            "Cell image has no bytes.",
+        )?);
     }
     let value_base = count_part(pkg, VALUES, r"<rv\b")?;
     let rel_base = count_part(pkg, RICH_RELS, r"<rel\b")?;
-    let structure_index = if pkg.has(STRUCTURE)? {
-        let xml = pkg.read_text(STRUCTURE)?;
-        let re = TryJsRegex::new(r"<s\b[^>]*>", "g").map_err(|e| e.to_string())?;
+    let structure_index = if let Some(xml) = pkg.read_optional(STRUCTURE)? {
         let mut structures = Vec::new();
-        for m in re.try_find_iter(&xml) {
+        for m in regex_flags(r"<s\b[^>]*>", "g")?.try_find_iter(&xml) {
             structures.push(m.map_err(|e| e.to_string())?.as_str().to_owned());
         }
         if let Some(i) = structures
@@ -369,34 +299,30 @@ pub(super) fn apply(
                 1,
                 "rdrichvaluestructure.xml is malformed.",
             )?;
-            pkg.write(STRUCTURE, next)?;
-            touched.insert(STRUCTURE.into());
+            pkg.write_touched(STRUCTURE, next, touched)?;
             structures.len()
         }
     } else {
-        pkg.add(
+        pkg.add_touched(
             STRUCTURE,
             format!(
                 "{HEADER}<rvStructures xmlns=\"{RICH}\" count=\"1\">{STRUCTURE_XML}</rvStructures>"
             ),
+            touched,
         );
-        touched.insert(STRUCTURE.into());
         0
     };
     let indexes: Vec<_> = (0..additions.len()).map(|i| value_base + i).collect();
-    let values = indexes
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
+    let values: String = (0..indexes.len())
+        .map(|i| {
             format!(
                 "<rv s=\"{structure_index}\"><v>{}</v><v>5</v></rv>",
                 rel_base + i
             )
         })
-        .collect::<String>();
-    if pkg.has(VALUES)? {
-        let xml = pkg.read_text(VALUES)?;
-        pkg.write(
+        .collect();
+    if let Some(xml) = pkg.read_optional(VALUES)? {
+        pkg.write_touched(
             VALUES,
             append_counted(
                 &xml,
@@ -405,17 +331,18 @@ pub(super) fn apply(
                 additions.len(),
                 "rdrichvalue.xml is malformed.",
             )?,
+            touched,
         )?;
     } else {
-        pkg.add(
+        pkg.add_touched(
             VALUES,
             format!(
                 "{HEADER}<rvData xmlns=\"{RICH}\" count=\"{}\">{values}</rvData>",
                 additions.len()
             ),
+            touched,
         );
     }
-    touched.insert(VALUES.into());
     let rels = rels_path_for(RICH_RELS);
     let mut elements = String::new();
     for path in &paths {
@@ -429,29 +356,25 @@ pub(super) fn apply(
         elements.push_str(&format!("<rel r:id=\"{id}\"/>"));
     }
     touched.insert(rels);
-    if pkg.has(RICH_RELS)? {
-        let xml = pkg.read_text(RICH_RELS)?;
+    if let Some(xml) = pkg.read_optional(RICH_RELS)? {
         let at = xml
             .find("</richValueRels>")
             .ok_or("richValueRel.xml is malformed.")?;
-        pkg.write(RICH_RELS, substitute(&xml, at, at, &elements))?;
+        pkg.write_touched(RICH_RELS, insert_at(&xml, at, &elements), touched)?;
     } else {
-        pkg.add(RICH_RELS, format!("{HEADER}<richValueRels xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel\" xmlns:r=\"{OFFICE}\">{elements}</richValueRels>"));
+        pkg.add_touched(RICH_RELS, format!("{HEADER}<richValueRels xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel\" xmlns:r=\"{OFFICE}\">{elements}</richValueRels>"), touched);
     }
-    touched.insert(RICH_RELS.into());
-    let vm = if pkg.has(METADATA)? {
-        let xml = pkg.read_text(METADATA)?;
+    let vm = if let Some(xml) = pkg.read_optional(METADATA)? {
         let (next, vm) = metadata_append(&xml, &indexes)?;
-        pkg.write(METADATA, next)?;
+        pkg.write_touched(METADATA, next, touched)?;
         vm
     } else {
-        pkg.add(METADATA, metadata_new(&indexes));
+        pkg.add_touched(METADATA, metadata_new(&indexes), touched);
         (1..=indexes.len()).collect()
     };
-    touched.insert(METADATA.into());
     let workbook_rels = "xl/_rels/workbook.xml.rels";
     let original_rels = pkg.read_text(workbook_rels)?;
-    let wanted = [
+    for (kind, target, path, content) in [
         (
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata",
             "metadata.xml",
@@ -476,8 +399,7 @@ pub(super) fn apply(
             STRUCTURE,
             "application/vnd.ms-excel.rdrichvaluestructure+xml",
         ),
-    ];
-    for (kind, target, path, content) in wanted {
+    ] {
         if !original_rels.contains(&format!("Type=\"{kind}\"")) {
             append_relationship(pkg, workbook_rels, kind, target, false)?;
             touched.insert(workbook_rels.into());
@@ -485,22 +407,14 @@ pub(super) fn apply(
         register_content_type_override(pkg, path, content, touched)?;
     }
     for (index, image) in additions.iter().enumerate() {
-        let sheet = image
-            .get("sheetName")
-            .and_then(Value::as_str)
-            .ok_or("Cell image has no sheet name.")?;
-        let path = state.path_for(pkg, sheet)?;
-        let row = image
-            .get("row")
-            .and_then(Value::as_u64)
-            .ok_or("Cell image has no row.")?;
-        let col = image
-            .get("column")
-            .and_then(Value::as_u64)
-            .ok_or("Cell image has no column.")?;
+        let path = state.path_for(
+            pkg,
+            image.req_str("sheetName", "Cell image has no sheet name.")?,
+        )?;
+        let row = image.req_u64("row", "Cell image has no row.")?;
+        let col = image.req_u64("column", "Cell image has no column.")?;
         let xml = pkg.read_text(&path)?;
-        pkg.write(&path, patch_cell(&xml, row, col, vm[index])?)?;
-        touched.insert(path);
+        pkg.write_touched(&path, patch_cell(&xml, row, col, vm[index])?, touched)?;
     }
     Ok(())
 }

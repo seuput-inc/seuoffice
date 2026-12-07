@@ -1,4 +1,12 @@
 //! Worksheet naming rules shared by sheet management and formula rewriting.
+use super::cells::{decode_xml, xml_text};
+use super::package::PackageEditor;
+use super::state::{PlannerState, SheetAllocation, resolve_rel_target, resolve_worksheet_path};
+use super::style_entries::{Element, children};
+use super::styles::{attr, esc};
+use super::xml::{JsonExt, apply_patches, regex, regex_flags, span_in, splice};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn validate_sheet_name(name: &str) -> Result<(), String> {
     let length = name.encode_utf16().count();
@@ -38,10 +46,7 @@ pub(super) fn format_sheet_qualifier(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
     let r1c1 = upper
         .strip_prefix('R')
-        .and_then(|s| {
-            let n = s.bytes().take_while(u8::is_ascii_digit).count();
-            s[n..].strip_prefix('C')
-        })
+        .and_then(|s| s[s.bytes().take_while(u8::is_ascii_digit).count()..].strip_prefix('C'))
         .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit()));
     if !identifier || cell || matches!(upper.as_str(), "TRUE" | "FALSE") || r1c1 {
         format!("'{}'", name.replace('\'', "''"))
@@ -51,22 +56,18 @@ pub(super) fn format_sheet_qualifier(name: &str) -> String {
 }
 
 pub(super) fn next_free_relationship_id(xml: &str) -> String {
-    let mut used = std::collections::HashSet::new();
-    if let Some(root) = super::style_entries::children(xml).into_iter().next() {
-        for relationship in super::style_entries::children(root.inner) {
-            if let Some(id) = super::styles::attr(relationship.xml, "Id") {
+    let mut used = HashSet::new();
+    if let Some(root) = children(xml).into_iter().next() {
+        for rel in children(root.inner) {
+            if let Some(id) = attr(rel.xml, "Id") {
                 used.insert(id.to_owned());
             }
         }
     }
-    let mut n = 1usize;
-    loop {
-        let id = format!("rId{n}");
-        if !used.contains(&id) {
-            return id;
-        }
-        n += 1;
-    }
+    (1usize..)
+        .map(|n| format!("rId{n}"))
+        .find(|id| !used.contains(id))
+        .unwrap()
 }
 
 pub(super) const REFERENCE: &str = concat!(
@@ -91,7 +92,7 @@ pub(super) fn rename_sheet_in_formula(
     old_name: &str,
     new_name: &str,
 ) -> Result<String, String> {
-    let regex = jscompat::TryJsRegex::new(REFERENCE, "gu").map_err(|e| e.to_string())?;
+    let re = regex_flags(REFERENCE, "gu")?;
     let mut result = String::new();
     for (index, part) in formula.split('"').enumerate() {
         if index != 0 {
@@ -101,7 +102,7 @@ pub(super) fn rename_sheet_in_formula(
             result.push_str(part);
             continue;
         }
-        let rewritten = regex
+        let rewritten = re
             .try_replace_all(part, |m| {
                 if m.get(2).is_some_and(|q| qualifier_matches(q, old_name)) {
                     format!(
@@ -121,14 +122,17 @@ pub(super) fn rename_sheet_in_formula(
 }
 
 pub(super) fn formula_references_sheet(formula: &str, name: &str) -> Result<bool, String> {
-    let regex = jscompat::TryJsRegex::new(REFERENCE, "gu").map_err(|e| e.to_string())?;
+    let re = regex_flags(REFERENCE, "gu")?;
     for (index, part) in formula.split('"').enumerate() {
         if index % 2 == 1 {
             continue;
         }
-        for hit in regex.try_find_iter(part) {
-            let hit = hit.map_err(|e| e.to_string())?;
-            if hit.get(2).is_some_and(|q| qualifier_matches(q, name)) {
+        for hit in re.try_find_iter(part) {
+            if hit
+                .map_err(|e| e.to_string())?
+                .get(2)
+                .is_some_and(|q| qualifier_matches(q, name))
+            {
                 return Ok(true);
             }
         }
@@ -136,8 +140,8 @@ pub(super) fn formula_references_sheet(formula: &str, name: &str) -> Result<bool
     Ok(false)
 }
 
-pub(super) fn descendants<'a>(xml: &'a str, found: &mut Vec<super::style_entries::Element<'a>>) {
-    for element in super::style_entries::children(xml) {
+pub(super) fn descendants<'a>(xml: &'a str, found: &mut Vec<Element<'a>>) {
+    for element in children(xml) {
         found.push(element);
         if !element.inner.is_empty() {
             descendants(element.inner, found);
@@ -145,12 +149,17 @@ pub(super) fn descendants<'a>(xml: &'a str, found: &mut Vec<super::style_entries
     }
 }
 
+fn all_descendants(xml: &str) -> Vec<Element<'_>> {
+    let mut found = Vec::new();
+    descendants(xml, &mut found);
+    found
+}
+
 pub(super) fn element_text(inner: &str) -> String {
-    let mut result = String::new();
-    let mut cursor = 0;
-    while let Some(relative) = inner[cursor..].find('<') {
-        let at = cursor + relative;
-        result.push_str(&super::cells::decode_xml(&inner[cursor..at]));
+    let (mut result, mut cursor) = (String::new(), 0);
+    while let Some(rel) = inner[cursor..].find('<') {
+        let at = cursor + rel;
+        result.push_str(&decode_xml(&inner[cursor..at]));
         if inner[at..].starts_with("<![CDATA[") {
             let Some(end) = inner[at + 9..].find("]]>") else {
                 return result;
@@ -169,7 +178,7 @@ pub(super) fn element_text(inner: &str) -> String {
             cursor = at + end + 1;
         }
     }
-    result.push_str(&super::cells::decode_xml(&inner[cursor..]));
+    result.push_str(&decode_xml(&inner[cursor..]));
     result
 }
 
@@ -185,10 +194,8 @@ fn split_location(location: &str) -> Option<(&str, &str)> {
                 at += 2;
                 continue;
             }
-            if bytes.get(at + 1) == Some(&b'!') {
-                return Some((&location[..=at], &location[at + 2..]));
-            }
-            return None;
+            return (bytes.get(at + 1) == Some(&b'!'))
+                .then(|| (&location[..=at], &location[at + 2..]));
         }
         at += 1;
     }
@@ -201,10 +208,8 @@ pub(super) fn rename_sheet_references(
     new_name: &str,
     chart: bool,
 ) -> Result<String, String> {
-    let mut elements = Vec::new();
-    descendants(xml, &mut elements);
     let mut replacements = Vec::new();
-    for element in elements {
+    for element in all_descendants(xml) {
         let local = element.name.rsplit(':').next().unwrap_or(element.name);
         let formula = if chart {
             element.name == "c:f"
@@ -218,19 +223,15 @@ pub(super) fn rename_sheet_references(
             let text = element_text(element.inner);
             let renamed = rename_sheet_in_formula(&text, old_name, new_name)?;
             if renamed != text {
-                let start = element.inner.as_ptr() as usize - xml.as_ptr() as usize;
-                replacements.push((
-                    start,
-                    start + element.inner.len(),
-                    super::cells::xml_text(&renamed),
-                ));
+                let (s, e) = span_in(xml, element.inner);
+                replacements.push((s, e, xml_text(&renamed)));
             }
         }
         if !chart
             && local == "hyperlink"
-            && let Some(location) = super::styles::attr(element.xml, "location")
+            && let Some(location) = attr(element.xml, "location")
         {
-            let location = super::cells::decode_xml(location);
+            let location = decode_xml(location);
             if let Some((qualifier, target)) = split_location(&location)
                 && qualifier_matches(qualifier, old_name)
             {
@@ -239,17 +240,12 @@ pub(super) fn rename_sheet_references(
                     "location",
                     Some(&format!("{}!{target}", format_sheet_qualifier(new_name))),
                 );
-                let start = element.xml.as_ptr() as usize - xml.as_ptr() as usize;
-                replacements.push((start, start + element.xml.len(), updated));
+                let (s, e) = span_in(xml, element.xml);
+                replacements.push((s, e, updated));
             }
         }
     }
-    let mut result = xml.to_owned();
-    replacements.sort_unstable_by_key(|(start, _, _)| *start);
-    for (start, end, replacement) in replacements.into_iter().rev() {
-        result.replace_range(start..end, &replacement);
-    }
-    Ok(result)
+    Ok(apply_patches(xml, replacements))
 }
 
 pub(super) fn set_attribute(xml: &str, name: &str, value: Option<&str>) -> String {
@@ -299,22 +295,17 @@ pub(super) fn set_attribute(xml: &str, name: &str, value: Option<&str>) -> Strin
         at += 1;
         if key == name {
             let replacement = value
-                .map(|v| format!("{name}=\"{}\"", super::styles::esc(v)))
+                .map(|v| format!("{name}=\"{}\"", esc(v)))
                 .unwrap_or_default();
             let begin = if value.is_none() { whitespace } else { start };
-            return format!("{}{}{}", &xml[..begin], replacement, &xml[at..]);
+            return splice(xml, begin, at, &replacement);
         }
     }
     if let Some(value) = value {
         let end = xml
             .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
             .unwrap_or(xml.len());
-        format!(
-            "{} {name}=\"{}\"{}",
-            &xml[..end],
-            super::styles::esc(value),
-            &xml[end..]
-        )
+        format!("{} {name}=\"{}\"{}", &xml[..end], esc(value), &xml[end..])
     } else {
         xml.to_owned()
     }
@@ -324,90 +315,89 @@ fn name_is(name: &str, expected: &str) -> bool {
     name.rsplit(':').next() == Some(expected)
 }
 
-pub(super) fn apply_sheet_plan_to_workbook(
-    workbook: &str,
-    plan: &serde_json::Value,
-    additions: &[super::state::SheetAllocation],
-) -> Result<String, String> {
-    use std::collections::{HashMap, HashSet};
-    let root = super::style_entries::children(workbook)
-        .into_iter()
-        .next()
-        .ok_or("The workbook has no sheets element.")?;
-    let sections = super::style_entries::children(root.inner);
-    let sheets = sections
-        .iter()
-        .find(|e| name_is(e.name, "sheets"))
-        .ok_or("The workbook has no sheets element.")?;
-    let existing: Vec<_> = super::style_entries::children(sheets.inner)
-        .into_iter()
-        .filter(|e| name_is(e.name, "sheet"))
-        .filter_map(|e| {
-            let name = super::styles::attr(e.xml, "name")?;
-            let state = super::styles::attr(e.xml, "state");
-            Some((
-                super::cells::decode_xml(name),
-                e.xml.to_owned(),
-                matches!(state, Some("hidden" | "veryHidden")),
-            ))
-        })
-        .collect();
-    let original: Vec<_> = existing.iter().map(|(name, _, _)| name.clone()).collect();
-    let mut renames = HashMap::new();
-    for rename in plan
-        .get("renames")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = rename
-            .get("sheetName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet rename.")?;
-        let next = rename
-            .get("newName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet rename.")?;
+fn parse_sheet_ops<'a>(
+    plan: &'a Value,
+    original: &HashSet<&str>,
+    additions: &[SheetAllocation],
+    require_arrays: bool,
+) -> Result<(HashMap<&'a str, &'a str>, HashSet<&'a str>), String> {
+    let renames = if require_arrays {
+        plan.req_arr("renames", "Invalid sheet renames.")?
+    } else {
+        plan.arr_f("renames").unwrap_or(&[])
+    };
+    let removals = if require_arrays {
+        plan.req_arr("removals", "Invalid sheet removals.")?
+    } else {
+        plan.arr_f("removals").unwrap_or(&[])
+    };
+    let mut rename_map = HashMap::new();
+    for rename in renames {
+        let name = rename.req_str("sheetName", "Invalid sheet rename.")?;
+        let next = rename.req_str("newName", "Invalid sheet rename.")?;
         validate_sheet_name(next)?;
-        if !original.iter().any(|n| n == name) {
+        if !original.contains(name) {
             return Err(format!("Sheet \"{name}\" was not found in the workbook."));
         }
-        renames.insert(name.to_owned(), next.to_owned());
+        rename_map.insert(name, next);
     }
     for addition in additions {
         validate_sheet_name(&addition.name)?;
     }
     let mut removed = HashSet::new();
-    for value in plan
-        .get("removals")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for value in removals {
         let name = value.as_str().ok_or("Invalid sheet removal.")?;
-        if !original.iter().any(|n| n == name) {
+        if !original.contains(name) {
             return Err(format!("Sheet \"{name}\" was not found in the workbook."));
         }
-        if renames.contains_key(name) {
+        if rename_map.contains_key(name) {
             return Err(format!(
                 "Sheet \"{name}\" cannot be renamed and removed in one save."
             ));
         }
-        removed.insert(name.to_owned());
+        removed.insert(name);
     }
+    Ok((rename_map, removed))
+}
+
+pub(super) fn apply_sheet_plan_to_workbook(
+    workbook: &str,
+    plan: &Value,
+    additions: &[SheetAllocation],
+) -> Result<String, String> {
+    let root = children(workbook)
+        .into_iter()
+        .next()
+        .ok_or("The workbook has no sheets element.")?;
+    let sheets = children(root.inner)
+        .into_iter()
+        .find(|e| name_is(e.name, "sheets"))
+        .ok_or("The workbook has no sheets element.")?;
+    let existing: Vec<_> = children(sheets.inner)
+        .into_iter()
+        .filter(|e| name_is(e.name, "sheet"))
+        .filter_map(|e| {
+            let name = attr(e.xml, "name")?;
+            let hidden = matches!(attr(e.xml, "state"), Some("hidden" | "veryHidden"));
+            Some((decode_xml(name), e.xml.to_owned(), hidden))
+        })
+        .collect();
+    let original: Vec<_> = existing.iter().map(|(n, _, _)| n.clone()).collect();
+    let orig_set: HashSet<&str> = original.iter().map(String::as_str).collect();
+    let (renames, removed) = parse_sheet_ops(plan, &orig_set, additions, false)?;
     let mut final_sheets: HashMap<String, (String, bool)> = HashMap::new();
     for (name, xml, hidden) in existing {
-        if removed.contains(&name) {
+        if removed.contains(name.as_str()) {
             continue;
         }
-        let final_name = renames.get(&name).unwrap_or(&name);
-        let xml = if final_name == &name {
+        let final_name = renames.get(name.as_str()).copied().unwrap_or(&name);
+        let xml = if final_name == name {
             xml
         } else {
             set_attribute(&xml, "name", Some(final_name))
         };
         if final_sheets
-            .insert(final_name.clone(), (xml, hidden))
+            .insert(final_name.to_owned(), (xml, hidden))
             .is_some()
         {
             return Err("Two sheets would end up with the same name — aborted.".into());
@@ -416,9 +406,9 @@ pub(super) fn apply_sheet_plan_to_workbook(
     for addition in additions {
         let xml = format!(
             "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"{}\"/>",
-            super::styles::esc(&addition.name),
+            esc(&addition.name),
             addition.sheet_id,
-            super::styles::esc(&addition.relationship_id)
+            esc(&addition.relationship_id)
         );
         if final_sheets
             .insert(addition.name.clone(), (xml, false))
@@ -427,33 +417,22 @@ pub(super) fn apply_sheet_plan_to_workbook(
             return Err("Two sheets would end up with the same name — aborted.".into());
         }
     }
-    for change in plan
-        .get("hiddenChanges")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = change
-            .get("sheetName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet visibility change.")?;
-        let hidden = change
-            .get("hidden")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or("Invalid sheet visibility change.")?;
-        let final_name = renames.get(name).map(String::as_str).unwrap_or(name);
+    for change in plan.arr_f("hiddenChanges").unwrap_or(&[]) {
+        let name = change.req_str("sheetName", "Invalid sheet visibility change.")?;
+        let hidden = change.req_bool("hidden", "Invalid sheet visibility change.")?;
+        let final_name = renames.get(name).copied().unwrap_or(name);
         let (xml, current) = final_sheets
             .get_mut(final_name)
             .ok_or_else(|| format!("Sheet \"{name}\" was not found for a visibility change."))?;
-        if !(hidden && super::styles::attr(xml, "state") == Some("veryHidden")) {
+        if !(hidden && attr(xml, "state") == Some("veryHidden")) {
             *xml = set_attribute(xml, "state", hidden.then_some("hidden"));
         }
         *current = hidden;
     }
-    let order = plan
-        .get("order")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("The sheet order does not match the final sheet set.")?;
+    let order = plan.req_arr(
+        "order",
+        "The sheet order does not match the final sheet set.",
+    )?;
     if order.len() != final_sheets.len()
         || order
             .iter()
@@ -461,53 +440,47 @@ pub(super) fn apply_sheet_plan_to_workbook(
     {
         return Err("The sheet order does not match the final sheet set.".into());
     }
-    if order.iter().all(|name| {
-        name.as_str()
+    if order.iter().all(|n| {
+        n.as_str()
             .and_then(|n| final_sheets.get(n))
-            .is_some_and(|(_, hidden)| *hidden)
+            .is_some_and(|(_, h)| *h)
     }) {
         return Err("A workbook needs at least one visible sheet.".into());
     }
-    let mut inner = String::new();
-    for name in order {
-        if let Some((xml, _)) = name.as_str().and_then(|n| final_sheets.get(n)) {
-            inner.push_str(xml);
-        }
-    }
-    let start = sheets.inner.as_ptr() as usize - workbook.as_ptr() as usize;
-    let mut result = format!(
-        "{}{}{}",
-        &workbook[..start],
-        inner,
-        &workbook[start + sheets.inner.len()..]
-    );
+    let inner: String = order
+        .iter()
+        .filter_map(|n| {
+            n.as_str()
+                .and_then(|n| final_sheets.get(n))
+                .map(|(x, _)| x.as_str())
+        })
+        .collect();
+    let (s, e) = span_in(workbook, sheets.inner);
+    let mut result = splice(workbook, s, e, &inner);
     let map_index = |old: usize| -> Option<usize> {
         let name = original.get(old)?;
-        if removed.contains(name) {
+        if removed.contains(name.as_str()) {
             return None;
         }
-        let final_name = renames.get(name).unwrap_or(name);
-        order
-            .iter()
-            .position(|value| value.as_str() == Some(final_name.as_str()))
+        let final_name = renames.get(name.as_str()).copied().unwrap_or(name);
+        order.iter().position(|v| v.as_str() == Some(final_name))
     };
-    let root = super::style_entries::children(&result)
+    let root = children(&result)
         .into_iter()
         .next()
         .ok_or("The workbook has no sheets element.")?;
-    if let Some(names) = super::style_entries::children(root.inner)
+    if let Some(names) = children(root.inner)
         .into_iter()
         .find(|e| name_is(e.name, "definedNames"))
     {
-        let mut changed = String::new();
-        let mut cursor = 0;
-        for name in super::style_entries::children(names.inner)
+        let (mut changed, mut cursor) = (String::new(), 0);
+        for name in children(names.inner)
             .into_iter()
             .filter(|e| name_is(e.name, "definedName"))
         {
-            let start = name.xml.as_ptr() as usize - names.inner.as_ptr() as usize;
-            changed.push_str(&names.inner[cursor..start]);
-            if let Some(id) = super::styles::attr(name.xml, "localSheetId") {
+            let (ns, ne) = span_in(names.inner, name.xml);
+            changed.push_str(&names.inner[cursor..ns]);
+            if let Some(id) = attr(name.xml, "localSheetId") {
                 if let Some(mapped) = id.parse::<usize>().ok().and_then(&map_index) {
                     changed.push_str(&set_attribute(
                         name.xml,
@@ -518,38 +491,35 @@ pub(super) fn apply_sheet_plan_to_workbook(
             } else {
                 changed.push_str(name.xml);
             }
-            cursor = start + name.xml.len();
+            cursor = ne;
         }
         changed.push_str(&names.inner[cursor..]);
-        let at = names.xml.as_ptr() as usize - result.as_ptr() as usize;
         if changed.trim().is_empty() {
-            let end = at + names.xml.len();
-            result.replace_range(at..end, "");
+            let (s, e) = span_in(&result, names.xml);
+            result.replace_range(s..e, "");
         } else {
-            let start = names.inner.as_ptr() as usize - result.as_ptr() as usize;
-            let end = start + names.inner.len();
-            result.replace_range(start..end, &changed);
+            let (s, e) = span_in(&result, names.inner);
+            result.replace_range(s..e, &changed);
         }
     }
-    let root = super::style_entries::children(&result)
+    let root = children(&result)
         .into_iter()
         .next()
         .ok_or("The workbook has no sheets element.")?;
-    if let Some(views) = super::style_entries::children(root.inner)
+    if let Some(views) = children(root.inner)
         .into_iter()
         .find(|e| name_is(e.name, "bookViews"))
-        && let Some(view) = super::style_entries::children(views.inner)
+        && let Some(view) = children(views.inner)
             .into_iter()
             .find(|e| name_is(e.name, "workbookView"))
-        && let Some(old) =
-            super::styles::attr(view.xml, "activeTab").and_then(|s| s.parse::<usize>().ok())
+        && let Some(old) = attr(view.xml, "activeTab").and_then(|s| s.parse::<usize>().ok())
     {
         let fallback = order
             .iter()
-            .position(|name| {
-                name.as_str()
+            .position(|n| {
+                n.as_str()
                     .and_then(|n| final_sheets.get(n))
-                    .is_some_and(|(_, hidden)| !hidden)
+                    .is_some_and(|(_, h)| !h)
             })
             .unwrap_or(0);
         let updated = set_attribute(
@@ -557,9 +527,8 @@ pub(super) fn apply_sheet_plan_to_workbook(
             "activeTab",
             Some(&map_index(old).unwrap_or(fallback).to_string()),
         );
-        let at = view.xml.as_ptr() as usize - result.as_ptr() as usize;
-        let end = at + view.xml.len();
-        result.replace_range(at..end, &updated);
+        let (s, e) = span_in(&result, view.xml);
+        result.replace_range(s..e, &updated);
     }
     if !additions.is_empty()
         && !result.contains("xmlns:r=")
@@ -581,37 +550,30 @@ struct Relationship {
 }
 
 fn relationships(xml: &str) -> Vec<Relationship> {
-    let mut result = Vec::new();
-    let mut elements = Vec::new();
-    descendants(xml, &mut elements);
-    for element in elements
+    all_descendants(xml)
         .into_iter()
-        .filter(|element| element.name == "Relationship" && element.xml.ends_with("/>"))
-    {
-        let Some(kind) = super::styles::attr(element.xml, "Type") else {
-            continue;
-        };
-        let Some(target) = super::styles::attr(element.xml, "Target") else {
-            continue;
-        };
-        result.push(Relationship {
-            kind: super::cells::decode_xml(kind),
-            target: super::cells::decode_xml(target),
-            external: super::styles::attr(element.xml, "TargetMode") == Some("External"),
-        });
-    }
-    result
+        .filter(|e| e.name == "Relationship" && e.xml.ends_with("/>"))
+        .filter_map(|e| {
+            Some(Relationship {
+                kind: decode_xml(attr(e.xml, "Type")?),
+                target: decode_xml(attr(e.xml, "Target")?),
+                external: attr(e.xml, "TargetMode") == Some("External"),
+            })
+        })
+        .collect()
 }
+
 fn rels_path(part: &str) -> String {
     match part.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{part}.rels"),
     }
 }
+
 fn rels_owner(path: &str) -> Option<String> {
     let (dir, name) = path
         .rsplit_once("/_rels/")
-        .or_else(|| path.strip_prefix("_rels/").map(|name| ("", name)))?;
+        .or_else(|| path.strip_prefix("_rels/").map(|n| ("", n)))?;
     let file = name.strip_suffix(".rels")?;
     Some(if dir.is_empty() {
         file.to_owned()
@@ -619,10 +581,12 @@ fn rels_owner(path: &str) -> Option<String> {
         format!("{dir}/{file}")
     })
 }
+
 fn direct_part(path: &str, prefix: &str) -> bool {
     path.strip_prefix(prefix)
-        .is_some_and(|part| !part.contains('/') && part.ends_with(".xml"))
+        .is_some_and(|p| !p.contains('/') && p.ends_with(".xml"))
 }
+
 fn classify_owned(rels: &str, sheet_name: &str) -> Result<Vec<String>, String> {
     let mut targets = Vec::new();
     for entry in relationships(rels) {
@@ -642,7 +606,7 @@ fn classify_owned(rels: &str, sheet_name: &str) -> Result<Vec<String>, String> {
             "image",
         ]
         .iter()
-        .any(|kind| entry.kind.ends_with(&format!("/{kind}")))
+        .any(|k| entry.kind.ends_with(&format!("/{k}")))
         {
             targets.push(entry.target);
             continue;
@@ -658,15 +622,14 @@ fn classify_owned(rels: &str, sheet_name: &str) -> Result<Vec<String>, String> {
     }
     Ok(targets)
 }
+
 fn references_sheet(
     xml: &str,
     name: &str,
     chart: bool,
-    skip_scopes: Option<&std::collections::HashSet<usize>>,
+    skip_scopes: Option<&HashSet<usize>>,
 ) -> Result<bool, String> {
-    let mut elements = Vec::new();
-    descendants(xml, &mut elements);
-    for element in elements {
+    for element in all_descendants(xml) {
         let matches = if chart {
             element.name == "c:f"
         } else {
@@ -679,7 +642,7 @@ fn references_sheet(
             continue;
         }
         if element.name == "definedName"
-            && super::styles::attr(element.xml, "localSheetId")
+            && attr(element.xml, "localSheetId")
                 .and_then(|s| s.parse::<usize>().ok())
                 .is_some_and(|id| skip_scopes.is_some_and(|set| set.contains(&id)))
         {
@@ -691,152 +654,94 @@ fn references_sheet(
     }
     Ok(false)
 }
+
 fn pivot_sources_sheet(xml: &str, name: &str) -> bool {
-    let mut elements = Vec::new();
-    descendants(xml, &mut elements);
-    elements
+    all_descendants(xml)
         .into_iter()
-        .filter(|element| element.name == "worksheetSource")
-        .filter_map(|element| super::styles::attr(element.xml, "sheet"))
-        .any(|sheet| super::cells::decode_xml(sheet).to_lowercase() == name.to_lowercase())
+        .filter(|e| e.name == "worksheetSource")
+        .filter_map(|e| attr(e.xml, "sheet"))
+        .any(|s| decode_xml(s).to_lowercase() == name.to_lowercase())
 }
+
 fn rename_pivot_source(xml: &str, old: &str, new: &str) -> String {
-    let mut elements = Vec::new();
-    descendants(xml, &mut elements);
-    let mut changes = Vec::new();
-    for element in elements
+    let changes = all_descendants(xml)
         .into_iter()
-        .filter(|element| element.name == "worksheetSource")
-    {
-        if super::styles::attr(element.xml, "sheet").is_some_and(|sheet| {
-            super::cells::decode_xml(sheet).to_lowercase() == old.to_lowercase()
-        }) {
-            let at = element.xml.as_ptr() as usize - xml.as_ptr() as usize;
-            changes.push((
-                at,
-                at + element.xml.len(),
-                set_attribute(element.xml, "sheet", Some(new)),
-            ));
-        }
-    }
-    let mut result = xml.to_owned();
-    for (start, end, replacement) in changes.into_iter().rev() {
-        result.replace_range(start..end, &replacement);
-    }
-    result
+        .filter(|e| e.name == "worksheetSource")
+        .filter(|e| {
+            attr(e.xml, "sheet").is_some_and(|s| decode_xml(s).to_lowercase() == old.to_lowercase())
+        })
+        .map(|e| {
+            let (s, end) = span_in(xml, e.xml);
+            (s, end, set_attribute(e.xml, "sheet", Some(new)))
+        })
+        .collect();
+    apply_patches(xml, changes)
 }
+
 fn remove_element(xml: &str, name: &str, attr_name: &str, value: &str) -> String {
-    let mut elements = Vec::new();
-    descendants(xml, &mut elements);
-    if let Some(element) = elements.into_iter().find(|element| {
-        element.name == name
-            && super::styles::attr(element.xml, attr_name) == Some(value)
-            && element.xml.ends_with("/>")
-    }) {
-        let start = element.xml.as_ptr() as usize - xml.as_ptr() as usize;
-        let mut end = start + element.xml.len();
+    if let Some(el) = all_descendants(xml)
+        .into_iter()
+        .find(|e| e.name == name && attr(e.xml, attr_name) == Some(value) && e.xml.ends_with("/>"))
+    {
+        let (start, mut end) = span_in(xml, el.xml);
         while xml.as_bytes().get(end).is_some_and(u8::is_ascii_whitespace) {
             end += 1;
         }
-        return format!("{}{}", &xml[..start], &xml[end..]);
+        return splice(xml, start, end, "");
     }
     xml.to_owned()
 }
 
 pub(super) fn apply_sheet_plan(
-    pkg: &mut super::package::PackageEditor<'_>,
-    state: &mut super::state::PlannerState,
-    plan: &serde_json::Value,
-    touched: &mut std::collections::HashSet<String>,
+    pkg: &mut PackageEditor<'_>,
+    state: &mut PlannerState,
+    plan: &Value,
+    touched: &mut HashSet<String>,
 ) -> Result<(), String> {
-    use std::collections::{HashMap, HashSet};
     let workbook = state.workbook_xml.as_str();
-    let mut elements = Vec::new();
-    descendants(workbook, &mut elements);
-    let root_name = elements.first().map(|e| e.name).unwrap_or("workbook");
-    let root_prefix = root_name
-        .rsplit_once(':')
-        .map(|(prefix, _)| prefix)
+    let elements = all_descendants(workbook);
+    let root_prefix = elements
+        .first()
+        .and_then(|e| e.name.rsplit_once(':'))
+        .map(|(p, _)| p)
         .unwrap_or("");
-    let id_pattern =
-        jscompat::TryJsRegex::new(r#"([A-Za-z_][\w.-]*:id)\s*=\s*(?:"([^"]*)"|'([^']*)')"#, "")
-            .map_err(|e| e.to_string())?;
+    let id_pattern = regex(r#"([A-Za-z_][\w.-]*:id)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)?;
     let mut sheet_elements = Vec::new();
-    for element in elements.into_iter().filter(|e| {
+    for el in elements.into_iter().filter(|e| {
         name_is(e.name, "sheet")
-            && e.name
-                .rsplit_once(':')
-                .map(|(prefix, _)| prefix)
-                .unwrap_or("")
-                == root_prefix
+            && e.name.rsplit_once(':').map(|(p, _)| p).unwrap_or("") == root_prefix
     }) {
-        let Some(name) = super::styles::attr(element.xml, "name") else {
+        let Some(name) = attr(el.xml, "name") else {
             continue;
         };
-        let mut id = super::styles::attr(element.xml, "r:id").map(super::cells::decode_xml);
+        let mut id = attr(el.xml, "r:id").map(decode_xml);
         if id.is_none()
-            && let Some(found) = id_pattern
-                .try_exec(element.xml)
-                .map_err(|e| e.to_string())?
+            && let Some(found) = id_pattern.try_exec(el.xml).map_err(|e| e.to_string())?
         {
-            id = found
-                .get(2)
-                .or_else(|| found.get(3))
-                .map(super::cells::decode_xml);
+            id = found.get(2).or_else(|| found.get(3)).map(decode_xml);
         }
-        sheet_elements.push((super::cells::decode_xml(name), id));
+        sheet_elements.push((decode_xml(name), id));
     }
-    let original: HashSet<_> = sheet_elements
+    let original: HashSet<&str> = sheet_elements.iter().map(|(n, _)| n.as_str()).collect();
+    let (rename_map, removed_names) = parse_sheet_ops(plan, &original, &state.additions, true)?;
+    let renames = plan.req_arr("renames", "Invalid sheet renames.")?;
+    let removals: Vec<&str> = plan
+        .req_arr("removals", "Invalid sheet removals.")?
         .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let renames = plan
-        .get("renames")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("Invalid sheet renames.")?;
-    let removals = plan
-        .get("removals")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("Invalid sheet removals.")?;
-    let mut rename_map = HashMap::new();
-    for rename in renames {
-        let name = rename
-            .get("sheetName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet rename.")?;
-        let new = rename
-            .get("newName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet rename.")?;
-        validate_sheet_name(new)?;
-        if !original.contains(name) {
-            return Err(format!("Sheet \"{name}\" was not found in the workbook."));
-        }
-        rename_map.insert(name, new);
-    }
-    for addition in &state.additions {
-        validate_sheet_name(&addition.name)?;
-    }
-    let mut removed_names = HashSet::new();
-    for removal in removals {
-        let name = removal.as_str().ok_or("Invalid sheet removal.")?;
-        if !original.contains(name) {
-            return Err(format!("Sheet \"{name}\" was not found in the workbook."));
-        }
-        if rename_map.contains_key(name) {
-            return Err(format!(
-                "Sheet \"{name}\" cannot be renamed and removed in one save."
-            ));
-        }
-        removed_names.insert(name);
-    }
+        .map(|v| v.as_str().ok_or("Invalid sheet removal."))
+        .collect::<Result<_, _>>()?;
     let mut final_names = HashSet::new();
     for (name, _) in &sheet_elements {
         if removed_names.contains(name.as_str()) {
             continue;
         }
-        let final_name = rename_map.get(name.as_str()).copied().unwrap_or(name);
-        if !final_names.insert(final_name.to_owned()) {
+        if !final_names.insert(
+            rename_map
+                .get(name.as_str())
+                .copied()
+                .unwrap_or(name)
+                .to_owned(),
+        ) {
             return Err("Two sheets would end up with the same name — aborted.".into());
         }
     }
@@ -846,62 +751,58 @@ pub(super) fn apply_sheet_plan(
         }
     }
     let mut removal_paths = HashMap::new();
-    for removal in removals {
-        let name = removal.as_str().ok_or("Invalid sheet removal.")?;
-        removal_paths.insert(name, super::state::resolve_worksheet_path(pkg, name)?);
+    for &name in &removals {
+        removal_paths.insert(name, resolve_worksheet_path(pkg, name)?);
     }
     let path_set: HashSet<_> = removal_paths.values().cloned().collect();
     let package_paths = pkg.paths()?;
     let worksheets: Vec<_> = package_paths
         .iter()
-        .filter(|path| direct_part(path, "xl/worksheets/") && !path_set.contains(*path))
+        .filter(|p| direct_part(p, "xl/worksheets/") && !path_set.contains(*p))
         .cloned()
         .collect();
     let charts: Vec<_> = package_paths
         .iter()
-        .filter(|path| path.starts_with("xl/charts/") && path.ends_with(".xml"))
+        .filter(|p| p.starts_with("xl/charts/") && p.ends_with(".xml"))
         .cloned()
         .collect();
     let pivots: Vec<_> = package_paths
         .iter()
-        .filter(|path| {
-            direct_part(path, "xl/pivotCache/")
-                && path
-                    .rsplit('/')
+        .filter(|p| {
+            direct_part(p, "xl/pivotCache/")
+                && p.rsplit('/')
                     .next()
-                    .is_some_and(|p| p.starts_with("pivotCacheDefinition"))
+                    .is_some_and(|n| n.starts_with("pivotCacheDefinition"))
         })
         .cloned()
         .collect();
-    let mut rel_paths = HashMap::new();
-    let mut owned_by = HashMap::new();
-    let mut removed_owned = HashSet::new();
-    for removal in removals {
-        let name = removal.as_str().ok_or("Invalid sheet removal.")?;
+    let (mut rel_paths, mut owned_by, mut removed_owned) =
+        (HashMap::new(), HashMap::new(), HashSet::new());
+    for &name in &removals {
         let sheet_path = removal_paths
             .get(name)
             .ok_or("Removed sheet path is missing.")?;
         let path = rels_path(sheet_path);
         rel_paths.insert(name, path.clone());
         let mut owned = HashSet::new();
-        if pkg.has(&path)? {
-            let mut queue = Vec::new();
-            for target in classify_owned(&pkg.read_text(&path)?, name)? {
-                queue.push(super::state::resolve_rel_target(sheet_path, &target)?);
-            }
+        if let Some(rels_xml) = pkg.read_optional(&path)? {
+            let mut queue: Vec<_> = classify_owned(&rels_xml, name)?
+                .into_iter()
+                .map(|t| resolve_rel_target(sheet_path, &t))
+                .collect::<Result<_, _>>()?;
             while let Some(part) = queue.pop() {
                 if owned.contains(&part) || !pkg.has(&part)? {
                     continue;
                 }
                 owned.insert(part.clone());
                 let child = rels_path(&part);
-                if !pkg.has(&child)? {
-                    continue;
-                }
-                owned.insert(child.clone());
-                for rel in relationships(&pkg.read_text(&child)?) {
-                    if !rel.external {
-                        queue.push(super::state::resolve_rel_target(&part, &rel.target)?);
+                if let Some(child_xml) = pkg.read_optional(&child)? {
+                    owned.insert(child);
+                    for rel in relationships(&child_xml)
+                        .into_iter()
+                        .filter(|r| !r.external)
+                    {
+                        queue.push(resolve_rel_target(&part, &rel.target)?);
                     }
                 }
             }
@@ -911,13 +812,8 @@ pub(super) fn apply_sheet_plan(
     }
     let dying_rels: HashSet<_> = rel_paths
         .values()
+        .chain(removed_owned.iter().filter(|p| p.ends_with(".rels")))
         .cloned()
-        .chain(
-            removed_owned
-                .iter()
-                .filter(|path| path.ends_with(".rels"))
-                .cloned(),
-        )
         .collect();
     let mut keep = Vec::new();
     for path in &package_paths {
@@ -930,12 +826,13 @@ pub(super) fn apply_sheet_plan(
         if path_set.contains(&owner) {
             continue;
         }
-        for rel in relationships(&pkg.read_text(path)?) {
-            if !rel.external {
-                let target = super::state::resolve_rel_target(&owner, &rel.target)?;
-                if removed_owned.contains(&target) {
-                    keep.push(target);
-                }
+        for rel in relationships(&pkg.read_text(path)?)
+            .into_iter()
+            .filter(|r| !r.external)
+        {
+            let target = resolve_rel_target(&owner, &rel.target)?;
+            if removed_owned.contains(&target) {
+                keep.push(target);
             }
         }
     }
@@ -943,22 +840,22 @@ pub(super) fn apply_sheet_plan(
         if !removed_owned.remove(&part) {
             continue;
         }
-        let rel_path = rels_path(&part);
-        if removed_owned.remove(&rel_path) {
-            for rel in relationships(&pkg.read_text(&rel_path)?) {
-                if !rel.external {
-                    keep.push(super::state::resolve_rel_target(&part, &rel.target)?);
-                }
+        let rp = rels_path(&part);
+        if removed_owned.remove(&rp) {
+            for rel in relationships(&pkg.read_text(&rp)?)
+                .into_iter()
+                .filter(|r| !r.external)
+            {
+                keep.push(resolve_rel_target(&part, &rel.target)?);
             }
         }
     }
     let removed_ids: HashSet<_> = sheet_elements
         .iter()
         .enumerate()
-        .filter_map(|(index, (name, _))| removed_names.contains(name.as_str()).then_some(index))
+        .filter_map(|(i, (n, _))| removed_names.contains(n.as_str()).then_some(i))
         .collect();
-    for removal in removals {
-        let name = removal.as_str().ok_or("Invalid sheet removal.")?;
+    for &name in &removals {
         for path in &worksheets {
             let referenced = if pkg.can_patch(path)? {
                 references_sheet(&pkg.read_text(path)?, name, false, None)?
@@ -992,54 +889,51 @@ pub(super) fn apply_sheet_plan(
                 ));
             }
         }
-        if let Some(parts) = owned_by.get(name) {
-            for part in parts {
-                if !removed_owned.contains(part) || !direct_part(part, "xl/tables/") {
-                    continue;
-                }
-                let xml = pkg.read_text(part)?;
-                let root = super::style_entries::children(&xml).into_iter().next();
-                let table_name = root
-                    .and_then(|root| {
-                        super::styles::attr(root.xml, "displayName")
-                            .or_else(|| super::styles::attr(root.xml, "name"))
-                    })
-                    .map(super::cells::decode_xml);
-                let Some(table_name) = table_name else {
-                    continue;
-                };
-                let needle = format!("{table_name}[");
-                for path in &worksheets {
-                    let referenced = if pkg.can_patch(path)? {
-                        pkg.read_text(path)?
-                            .to_lowercase()
-                            .contains(&needle.to_lowercase())
-                    } else {
-                        pkg.contains_text(path, &needle)?
-                    };
-                    if referenced {
-                        return Err(format!(
-                            "Another sheet's formulas use table \"{table_name}\" on \"{name}\" — deleting it is not allowed."
-                        ));
-                    }
-                }
-                let mut nodes = Vec::new();
-                descendants(workbook, &mut nodes);
-                for node in nodes.into_iter().filter(|node| node.name == "definedName") {
-                    if super::styles::attr(node.xml, "localSheetId")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .is_some_and(|id| removed_ids.contains(&id))
-                    {
-                        continue;
-                    }
-                    if element_text(node.inner)
+        for part in owned_by.get(name).into_iter().flatten() {
+            if !removed_owned.contains(part) || !direct_part(part, "xl/tables/") {
+                continue;
+            }
+            let xml = pkg.read_text(part)?;
+            let Some(table_name) = children(&xml)
+                .into_iter()
+                .next()
+                .and_then(|r| attr(r.xml, "displayName").or_else(|| attr(r.xml, "name")))
+                .map(decode_xml)
+            else {
+                continue;
+            };
+            let needle = format!("{table_name}[");
+            for path in &worksheets {
+                let referenced = if pkg.can_patch(path)? {
+                    pkg.read_text(path)?
                         .to_lowercase()
                         .contains(&needle.to_lowercase())
-                    {
-                        return Err(format!(
-                            "A workbook defined name uses table \"{table_name}\" on \"{name}\" — deleting it is not allowed."
-                        ));
-                    }
+                } else {
+                    pkg.contains_text(path, &needle)?
+                };
+                if referenced {
+                    return Err(format!(
+                        "Another sheet's formulas use table \"{table_name}\" on \"{name}\" — deleting it is not allowed."
+                    ));
+                }
+            }
+            for node in all_descendants(workbook)
+                .into_iter()
+                .filter(|n| n.name == "definedName")
+            {
+                if attr(node.xml, "localSheetId")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|id| removed_ids.contains(&id))
+                {
+                    continue;
+                }
+                if element_text(node.inner)
+                    .to_lowercase()
+                    .contains(&needle.to_lowercase())
+                {
+                    return Err(format!(
+                        "A workbook defined name uses table \"{table_name}\" on \"{name}\" — deleting it is not allowed."
+                    ));
                 }
             }
         }
@@ -1057,14 +951,8 @@ pub(super) fn apply_sheet_plan(
     }
     let mut workbook = state.workbook_xml.to_string();
     for rename in renames {
-        let old = rename
-            .get("sheetName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet rename.")?;
-        let new = rename
-            .get("newName")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("Invalid sheet rename.")?;
+        let old = rename.req_str("sheetName", "Invalid sheet rename.")?;
+        let new = rename.req_str("newName", "Invalid sheet rename.")?;
         for path in &worksheets {
             if !pkg.can_patch(path)? {
                 if pkg.contains_text(path, old)? {
@@ -1075,49 +963,41 @@ pub(super) fn apply_sheet_plan(
                 continue;
             }
             let xml = pkg.read_text(path)?;
-            let next = rename_sheet_references(&xml, old, new, false)?;
-            if next != *xml {
-                pkg.write(path, next)?;
-                touched.insert(path.clone());
-            }
+            pkg.write_if_changed(
+                path,
+                &xml,
+                rename_sheet_references(&xml, old, new, false)?,
+                touched,
+            )?;
         }
-        for path in &charts {
-            if removed_owned.contains(path) {
-                continue;
-            }
+        for path in charts.iter().filter(|p| !removed_owned.contains(*p)) {
             let xml = pkg.read_text(path)?;
-            let next = rename_sheet_references(&xml, old, new, true)?;
-            if next != *xml {
-                pkg.write(path, next)?;
-                touched.insert(path.clone());
-            }
+            pkg.write_if_changed(
+                path,
+                &xml,
+                rename_sheet_references(&xml, old, new, true)?,
+                touched,
+            )?;
         }
         for path in &pivots {
             let xml = pkg.read_text(path)?;
-            let next = rename_pivot_source(&xml, old, new);
-            if next != *xml {
-                pkg.write(path, next)?;
-                touched.insert(path.clone());
-            }
+            pkg.write_if_changed(path, &xml, rename_pivot_source(&xml, old, new), touched)?;
         }
         workbook = rename_sheet_references(&workbook, old, new, false)?;
     }
     let rel_path = "xl/_rels/workbook.xml.rels";
     let original_rels = pkg.read_text(rel_path)?;
     let mut rels = original_rels.to_string();
-    for removal in removals {
+    for &removal in &removals {
         if let Some(id) = sheet_elements
             .iter()
-            .find(|(name, _)| Some(name.as_str()) == removal.as_str())
+            .find(|(name, _)| name == removal)
             .and_then(|(_, id)| id.as_deref())
         {
             rels = remove_element(&rels, "Relationship", "Id", id);
         }
     }
-    if rels != *original_rels {
-        pkg.write(rel_path, rels)?;
-        touched.insert(rel_path.into());
-    }
+    pkg.write_if_changed(rel_path, &original_rels, rels, touched)?;
     let types_path = "[Content_Types].xml";
     let original_types = pkg.read_text(types_path)?;
     let mut types = original_types.to_string();
@@ -1134,10 +1014,7 @@ pub(super) fn apply_sheet_plan(
         );
         types = types.replacen("</Types>", &format!("{entry}</Types>"), 1);
     }
-    if types != *original_types {
-        pkg.write(types_path, types)?;
-        touched.insert(types_path.into());
-    }
+    pkg.write_if_changed(types_path, &original_types, types, touched)?;
     state.workbook_xml = std::sync::Arc::new(apply_sheet_plan_to_workbook(
         &workbook,
         plan,

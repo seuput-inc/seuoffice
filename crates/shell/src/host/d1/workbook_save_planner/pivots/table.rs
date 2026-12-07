@@ -103,7 +103,7 @@ fn data_field(
         format!(" subtotal=\"{}\"", value.aggregation)
     };
     let mode = value.show_data_as;
-    let percent = mode.is_some_and(|mode| {
+    let percent = mode.is_some_and(|m| {
         ![
             "difference",
             "runTotal",
@@ -111,14 +111,14 @@ fn data_field(
             "rankDescending",
             "index",
         ]
-        .contains(&mode)
+        .contains(&m)
     });
     let format_id = value
         .number_format
         .filter(|v| !v.is_empty())
         .map(|v| num_format(v, short_date))
         .unwrap_or(if percent { 10 } else { 0 });
-    let needs_base = mode.is_some_and(|mode| {
+    let needs_base = mode.is_some_and(|m| {
         [
             "percentOf",
             "percentOfParent",
@@ -129,10 +129,9 @@ fn data_field(
             "rankAscending",
             "rankDescending",
         ]
-        .contains(&mode)
+        .contains(&m)
     });
-    let needs_item =
-        mode.is_some_and(|mode| ["percentOf", "difference", "percentDiff"].contains(&mode));
+    let needs_item = mode.is_some_and(|m| ["percentOf", "difference", "percentDiff"].contains(&m));
     let base = if needs_base {
         value.base_field.unwrap_or(0)
     } else {
@@ -144,10 +143,10 @@ fn data_field(
         0
     };
     let show = mode
-        .map(|mode| {
+        .map(|m| {
             format!(
                 " showDataAs=\"{}\"",
-                if mode == "percentOf" { "percent" } else { mode }
+                if m == "percentOf" { "percent" } else { m }
             )
         })
         .unwrap_or_default();
@@ -163,8 +162,7 @@ fn data_field(
 }
 
 pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result<String, String> {
-    let levels = model.row_fields.len();
-    let col_levels = model.column_fields.len();
+    let (levels, col_levels) = (model.row_fields.len(), model.column_fields.len());
     let tabular = levels >= 2;
     let shape = if tabular {
         " compact=\"0\" outline=\"0\""
@@ -173,35 +171,31 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
     };
     let mut pivot_fields = String::new();
     for index in 0..model.field_names.len() {
-        if let Some(level) = model.row_fields.iter().rposition(|field| *field == index) {
+        if let Some(level) = model.row_fields.iter().rposition(|f| *f == index) {
             let count = model.row_items.get(level).map_or(0, Vec::len);
             let hidden = model
                 .row_hidden
                 .get(level)
                 .map(|v| v.iter().copied().collect())
-                .unwrap_or_else(HashSet::new);
+                .unwrap_or_default();
             pivot_fields.push_str(&build_axis_pivot_field("axisRow", count, tabular, &hidden));
-        } else if let Some(level) = model
-            .column_fields
-            .iter()
-            .rposition(|field| *field == index)
-        {
+        } else if let Some(level) = model.column_fields.iter().rposition(|f| *f == index) {
             let count = model.column_items.get(level).map_or(0, Vec::len);
             let hidden = model
                 .column_hidden
                 .get(level)
                 .map(|v| v.iter().copied().collect())
-                .unwrap_or_else(HashSet::new);
+                .unwrap_or_default();
             pivot_fields.push_str(&build_axis_pivot_field("axisCol", count, tabular, &hidden));
         } else if model
             .values
             .iter()
-            .any(|value| value.calculated_name.is_none() && value.field_index == index)
+            .any(|v| v.calculated_name.is_none() && v.field_index == index)
         {
             pivot_fields.push_str(&format!(
                 "<pivotField dataField=\"1\" showAll=\"0\"{shape}/>"
             ));
-        } else if let Some(level) = model.page_fields.iter().rposition(|field| *field == index) {
+        } else if let Some(level) = model.page_fields.iter().rposition(|f| *f == index) {
             let count = model.page_items.get(level).map_or(0, Vec::len);
             pivot_fields.push_str(&build_axis_pivot_field(
                 "axisPage",
@@ -216,7 +210,7 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
     let calc_count = model
         .values
         .iter()
-        .filter(|value| value.calculated_name.is_some())
+        .filter(|v| v.calculated_name.is_some())
         .count();
     for _ in 0..calc_count {
         pivot_fields.push_str(&format!(
@@ -230,25 +224,28 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
             .collect::<String>()
     };
     let row_fields = format!(
-        "<rowFields count=\"{}\">{}</rowFields>",
-        model.row_fields.len(),
+        "<rowFields count=\"{levels}\">{}</rowFields>",
         fields(model.row_fields)
     );
     let rows = build_axis_items(model.row_lines, levels, "rowItems");
     let pages = if model.page_fields.is_empty() {
         String::new()
     } else {
-        let mut children = String::new();
-        for (index, field) in model.page_fields.iter().enumerate() {
-            let item = model
-                .page_selected
-                .get(index)
-                .copied()
-                .flatten()
-                .map(|item| format!(" item=\"{item}\""))
-                .unwrap_or_default();
-            children.push_str(&format!("<pageField fld=\"{field}\"{item} hier=\"-1\"/>"));
-        }
+        let children: String = model
+            .page_fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let item = model
+                    .page_selected
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|n| format!(" item=\"{n}\""))
+                    .unwrap_or_default();
+                format!("<pageField fld=\"{field}\"{item} hier=\"-1\"/>")
+            })
+            .collect();
         format!(
             "<pageFields count=\"{}\">{children}</pageFields>",
             model.page_fields.len()
@@ -261,15 +258,15 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
             build_axis_items(model.column_lines, col_levels, "colItems")
         )
     } else if model.values.len() > 1 {
-        let items = (0..model.values.len())
-            .map(|index| {
-                if index == 0 {
+        let items: String = (0..model.values.len())
+            .map(|i| {
+                if i == 0 {
                     "<i><x/></i>".to_owned()
                 } else {
-                    format!("<i i=\"{index}\"><x v=\"{index}\"/></i>")
+                    format!("<i i=\"{i}\"><x v=\"{i}\"/></i>")
                 }
             })
-            .collect::<String>();
+            .collect();
         format!(
             "<colFields count=\"1\"><field x=\"-2\"/></colFields><colItems count=\"{}\">{items}</colItems>",
             model.values.len()
@@ -277,8 +274,7 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
     } else {
         "<colItems count=\"1\"><i/></colItems>".to_owned()
     };
-    let mut data = String::new();
-    let mut calculated = 0;
+    let (mut data, mut calculated) = (String::new(), 0);
     for value in model.values {
         data.push_str(&data_field(
             value,
@@ -286,9 +282,7 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
             calculated,
             model.short_date,
         ));
-        if value.calculated_name.is_some() {
-            calculated += 1;
-        }
+        calculated += usize::from(value.calculated_name.is_some());
     }
     let filters = build_pivot_filters(model.filters);
     let grouping = if model.groupings.is_empty() {
@@ -340,7 +334,7 @@ pub(super) fn build_pivot_table(cache_id: u64, model: &PivotTable<'_>) -> Result
         columns = columns,
         data = data,
         filters = filters,
-        grouping = grouping
+        grouping = grouping,
     ))
 }
 

@@ -1,31 +1,21 @@
 //! Serialization of worksheet cell values and inline rich text.
 use super::formulas::{spills_dynamic_array, with_future_function_markers};
+use super::style_entries::{Element, children};
+use super::styles::{StylesheetEditor, attr};
+pub(super) use super::xml::escape_text as xml_text;
+use super::xml::{JsonExt, escape, insert_at, span_in, splice};
 use serde_json::Value;
-
-pub(super) fn xml_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn xml_attribute(value: &str) -> String {
-    xml_text(value)
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn cell_text(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for (i, c) in value.char_indices() {
-        let remaining = &value[i..];
+        let b = &value.as_bytes()[i..];
         let escaped_literal = c == '_'
-            && remaining.as_bytes().get(1) == Some(&b'x')
-            && remaining
-                .as_bytes()
-                .get(2..6)
-                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-            && remaining.as_bytes().get(6) == Some(&b'_');
+            && b.get(1) == Some(&b'x')
+            && b.get(2..6)
+                .is_some_and(|d| d.iter().all(u8::is_ascii_hexdigit))
+            && b.get(6) == Some(&b'_');
         if escaped_literal {
             encoded.push_str("_x005F_");
         } else if matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\r' | '\u{fffe}' | '\u{ffff}')
@@ -38,6 +28,14 @@ fn cell_text(value: &str) -> String {
     xml_text(&encoded)
 }
 
+fn format_number(n: &serde_json::Number, err: &str) -> Result<String, String> {
+    if n.is_f64() {
+        Ok(jscompat::number_to_string(n.as_f64().ok_or(err)?))
+    } else {
+        Ok(n.to_string())
+    }
+}
+
 fn run_properties(run: &Value) -> String {
     let mut parts = String::new();
     for (name, tag) in [
@@ -46,14 +44,14 @@ fn run_properties(run: &Value) -> String {
         ("strikethrough", "strike"),
         ("underline", "u"),
     ] {
-        if run.get(name).and_then(Value::as_bool) == Some(true) {
+        if run.is_true(name) {
             parts.push_str(&format!("<{tag}/>"));
         }
     }
     if let Some(size) = run.get("size").filter(|v| v.is_number()) {
         parts.push_str(&format!("<sz val=\"{size}\"/>"));
     }
-    if let Some(color) = run.get("color").and_then(Value::as_str) {
+    if let Some(color) = run.str_f("color") {
         let hex = color
             .strip_prefix('#')
             .unwrap_or(color)
@@ -62,11 +60,10 @@ fn run_properties(run: &Value) -> String {
             parts.push_str(&format!("<color rgb=\"FF{hex}\"/>"));
         }
     }
-    if let Some(family) = run.get("family").and_then(Value::as_str) {
-        parts.push_str(&format!("<rFont val=\"{}\"/>", xml_attribute(family)));
-    }
-    if let Some(align) = run.get("vertAlign").and_then(Value::as_str) {
-        parts.push_str(&format!("<vertAlign val=\"{}\"/>", xml_attribute(align)));
+    for (key, tag) in [("family", "rFont"), ("vertAlign", "vertAlign")] {
+        if let Some(v) = run.str_f(key) {
+            parts.push_str(&format!("<{tag} val=\"{}\"/>", escape(v)));
+        }
     }
     if parts.is_empty() {
         parts
@@ -82,42 +79,33 @@ pub(super) fn serialize_styled_cell(
     rich: Option<&[Value]>,
     array_ref: Option<&str>,
 ) -> Result<String, String> {
-    let style_attr = style
-        .map(|s| format!(" s=\"{}\"", xml_attribute(s)))
+    let s = style
+        .map(|v| format!(" s=\"{}\"", escape(v)))
         .unwrap_or_default();
-    if let Some(formula) = cell
-        .get("formula")
-        .and_then(Value::as_str)
-        .filter(|f| !f.is_empty())
-    {
+    if let Some(formula) = cell.str_f("formula").filter(|f| !f.is_empty()) {
         let formula = formula.strip_prefix('=').unwrap_or(formula);
         let text = xml_text(&with_future_function_markers(formula));
-        let extent = array_ref.or_else(|| spills_dynamic_array(formula).then_some(address));
-        let formula_xml = match extent {
-            Some(r) => format!("<f t=\"array\" ref=\"{}\">{text}</f>", xml_attribute(r)),
+        let f_xml = match array_ref.or_else(|| spills_dynamic_array(formula).then_some(address)) {
+            Some(r) => format!("<f t=\"array\" ref=\"{}\">{text}</f>", escape(r)),
             None => format!("<f>{text}</f>"),
         };
-        return Ok(format!("<c r=\"{address}\"{style_attr}>{formula_xml}</c>"));
+        return Ok(format!("<c r=\"{address}\"{s}>{f_xml}</c>"));
     }
-    let value = cell.get("value").unwrap_or(&Value::Null);
-    match value {
+    match cell.get("value").unwrap_or(&Value::Null) {
         Value::Null => Ok(if style.is_some() {
-            format!("<c r=\"{address}\"{style_attr}/>")
+            format!("<c r=\"{address}\"{s}/>")
         } else {
             String::new()
         }),
         Value::String(text) => {
-            let body = if let Some(runs) = rich.filter(|runs| !runs.is_empty()) {
+            let body = if let Some(runs) = rich.filter(|r| !r.is_empty()) {
                 let mut body = String::new();
                 for run in runs {
-                    let text = run
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or("Rich text run has no text.")?;
+                    let t = run.req_str("text", "Rich text run has no text.")?;
                     body.push_str(&format!(
                         "<r>{}<t xml:space=\"preserve\">{}</t></r>",
                         run_properties(run),
-                        cell_text(text)
+                        cell_text(t)
                     ));
                 }
                 body
@@ -125,21 +113,17 @@ pub(super) fn serialize_styled_cell(
                 format!("<t xml:space=\"preserve\">{}</t>", cell_text(text))
             };
             Ok(format!(
-                "<c r=\"{address}\"{style_attr} t=\"inlineStr\"><is>{body}</is></c>"
+                "<c r=\"{address}\"{s} t=\"inlineStr\"><is>{body}</is></c>"
             ))
         }
         Value::Bool(v) => Ok(format!(
-            "<c r=\"{address}\"{style_attr} t=\"b\"><v>{}</v></c>",
-            if *v { 1 } else { 0 }
+            "<c r=\"{address}\"{s} t=\"b\"><v>{}</v></c>",
+            usize::from(*v)
         )),
-        Value::Number(v) => {
-            let text = if v.is_f64() {
-                jscompat::number_to_string(v.as_f64().ok_or("Invalid cell number.")?)
-            } else {
-                v.to_string()
-            };
-            Ok(format!("<c r=\"{address}\"{style_attr}><v>{text}</v></c>"))
-        }
+        Value::Number(v) => Ok(format!(
+            "<c r=\"{address}\"{s}><v>{}</v></c>",
+            format_number(v, "Invalid cell number.")?
+        )),
         _ => Err("Invalid cell value.".into()),
     }
 }
@@ -149,33 +133,26 @@ fn is_grid_address(address: &str) -> bool {
     if !(1..=3).contains(&letters) || letters == address.len() {
         return false;
     }
-    let mut column = 0usize;
-    for b in address[..letters].bytes() {
-        column = column * 26 + usize::from(b - b'A' + 1);
-    }
+    let col = address[..letters]
+        .bytes()
+        .fold(0usize, |acc, b| acc * 26 + usize::from(b - b'A' + 1));
     let digits = &address[letters..];
     !digits.starts_with('0')
         && digits.bytes().all(|b| b.is_ascii_digit())
         && digits
             .parse::<usize>()
-            .is_ok_and(|row| (1..=1_048_576).contains(&row))
-        && column <= 16_384
+            .is_ok_and(|r| (1..=1_048_576).contains(&r))
+        && col <= 16_384
 }
 
 fn existing_array_ref(cell: &str) -> Option<&str> {
-    let root = super::style_entries::children(cell).into_iter().next()?;
-    let formula = super::style_entries::children(root.inner)
+    let root = children(cell).into_iter().next()?;
+    let formula = children(root.inner)
         .into_iter()
-        .find(|e| e.name == "f" && super::styles::attr(e.xml, "t") == Some("array"))?;
-    let reference = super::styles::attr(formula.xml, "ref")?;
+        .find(|e| e.name == "f" && attr(e.xml, "t") == Some("array"))?;
+    let reference = attr(formula.xml, "ref")?;
     let mut parts = reference.split(':');
-    let start = parts.next()?;
-    if !is_grid_address(start) {
-        return None;
-    }
-    if let Some(end) = parts.next()
-        && !is_grid_address(end)
-    {
+    if !is_grid_address(parts.next()?) || parts.next().is_some_and(|end| !is_grid_address(end)) {
         return None;
     }
     Some(reference)
@@ -185,12 +162,11 @@ pub(super) fn apply_edit_to_cell(
     cell_xml: &str,
     address: &str,
     edit: &Value,
-    mut stylesheet: Option<&mut super::styles::StylesheetEditor>,
+    mut stylesheet: Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
-    let existing_style = super::styles::attr(cell_xml, "s");
-    let style = edit.get("style").filter(|value| !value.is_null());
-    let reset = edit.get("styleReset").and_then(Value::as_bool) == Some(true);
-    let override_style = if reset {
+    let existing_style = attr(cell_xml, "s");
+    let style = edit.non_null("style");
+    let override_style = if edit.is_true("styleReset") {
         Some(
             if let (Some(delta), Some(editor)) = (style, stylesheet.as_deref_mut()) {
                 editor.resolve_style(0, delta)?
@@ -206,17 +182,13 @@ pub(super) fn apply_edit_to_cell(
     } else {
         None
     };
-    if edit.get("writeValue").and_then(Value::as_bool) == Some(true) {
-        let override_text = override_style.map(|value| value.to_string());
-        let rich = edit
-            .get("rich")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice);
+    if edit.is_true("writeValue") {
+        let override_text = override_style.map(|v| v.to_string());
         return serialize_styled_cell(
             address,
             edit.get("cell").ok_or("Cell edit has no cell.")?,
             override_text.as_deref().or(existing_style),
-            rich,
+            edit.arr_f("rich"),
             existing_array_ref(cell_xml),
         );
     }
@@ -241,16 +213,14 @@ struct CellMutation<'a> {
     fill: Option<&'a Value>,
     edits: Vec<&'a Value>,
 }
-type Mutations<'a> =
-    std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, CellMutation<'a>>>;
+type Mutations<'a> = BTreeMap<usize, BTreeMap<usize, CellMutation<'a>>>;
 
 pub(super) fn coordinate(value: &Value, name: &str) -> Result<usize, String> {
-    let number = value
-        .get(name)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("Invalid cell {name}."))?;
-    usize::try_from(number).map_err(|_| format!("Invalid cell {name}."))
+    value
+        .usize_f(name)
+        .ok_or_else(|| format!("Invalid cell {name}."))
 }
+
 pub(super) fn address(row: usize, column: usize) -> String {
     let mut n = column + 1;
     let mut letters = Vec::new();
@@ -261,6 +231,7 @@ pub(super) fn address(row: usize, column: usize) -> String {
     letters.reverse();
     format!("{}{row}", letters.into_iter().collect::<String>())
 }
+
 fn parse_address(value: &str) -> Option<(usize, usize)> {
     let n = value.bytes().take_while(u8::is_ascii_uppercase).count();
     if n == 0 || n > 3 || n == value.len() {
@@ -275,34 +246,49 @@ fn parse_address(value: &str) -> Option<(usize, usize)> {
     let row = value[n..].parse::<usize>().ok().filter(|n| *n > 0)?;
     Some((row, column - 1))
 }
+
 fn add_attribute(xml: &str, key: &str, value: &str) -> String {
     let end = xml
         .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
         .unwrap_or(xml.len());
     format!("{} {key}=\"{value}\"{}", &xml[..end], &xml[end..])
 }
+
+fn sheet_data(xml: &str) -> Option<(Element<'_>, Element<'_>)> {
+    let root = children(xml).into_iter().next()?;
+    let data = children(root.inner)
+        .into_iter()
+        .find(|e| e.name == "sheetData")?;
+    Some((root, data))
+}
+
+fn named<'a>(xml: &'a str, tag: &'static str) -> impl Iterator<Item = Element<'a>> {
+    children(xml).into_iter().filter(move |e| e.name == tag)
+}
+
 fn apply_mutation(
     cell: &str,
     row: usize,
     column: usize,
     mutation: &CellMutation<'_>,
-    stylesheet: &mut Option<&mut super::styles::StylesheetEditor>,
+    stylesheet: &mut Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
-    let address = address(row, column);
+    let addr = address(row, column);
     let mut result = cell.to_owned();
     if let Some(value) = mutation.fill {
         let edit = serde_json::json!({"writeValue":true,"cell":{"value":value}});
-        result = apply_edit_to_cell(&result, &address, &edit, stylesheet.as_deref_mut())?;
+        result = apply_edit_to_cell(&result, &addr, &edit, stylesheet.as_deref_mut())?;
     }
     for edit in &mutation.edits {
-        result = apply_edit_to_cell(&result, &address, edit, stylesheet.as_deref_mut())?;
+        result = apply_edit_to_cell(&result, &addr, edit, stylesheet.as_deref_mut())?;
     }
     Ok(result)
 }
+
 fn build_row(
     row: usize,
-    items: &std::collections::BTreeMap<usize, CellMutation<'_>>,
-    stylesheet: &mut Option<&mut super::styles::StylesheetEditor>,
+    items: &BTreeMap<usize, CellMutation<'_>>,
+    stylesheet: &mut Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
     let mut cells = String::new();
     for (column, mutation) in items {
@@ -314,46 +300,40 @@ fn build_row(
         format!("<row r=\"{row}\">{cells}</row>")
     })
 }
+
 fn edit_row(
     row_xml: &str,
     row: usize,
-    items: &std::collections::BTreeMap<usize, CellMutation<'_>>,
-    stylesheet: &mut Option<&mut super::styles::StylesheetEditor>,
+    items: &BTreeMap<usize, CellMutation<'_>>,
+    stylesheet: &mut Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
-    let root = super::style_entries::children(row_xml)
+    let root = children(row_xml)
         .into_iter()
         .next()
         .ok_or("Malformed worksheet row.")?;
     let open_end = row_xml.find('>').ok_or("Malformed worksheet row.")? + 1;
-    let self_closing = row_xml[..open_end].ends_with("/>");
-    let mut open = if self_closing {
+    let mut open = if row_xml[..open_end].ends_with("/>") {
         format!("{}>", &row_xml[..open_end - 2])
     } else {
         row_xml[..open_end].to_owned()
     };
-    if super::styles::attr(&open, "r").is_none() {
+    if attr(&open, "r").is_none() {
         open = add_attribute(&open, "r", &row.to_string());
     }
     let mut result = open;
     let mut pending = items.iter().peekable();
-    let mut cursor = 0;
-    let mut next_col = 0;
-    for cell in super::style_entries::children(root.inner)
-        .into_iter()
-        .filter(|e| e.name == "c")
-    {
-        let start = cell.xml.as_ptr() as usize - root.inner.as_ptr() as usize;
+    let (mut cursor, mut next_col) = (0, 0);
+    for cell in named(root.inner, "c") {
+        let (start, end) = span_in(root.inner, cell.xml);
         result.push_str(&root.inner[cursor..start]);
-        let explicit = super::styles::attr(cell.xml, "r");
+        let explicit = attr(cell.xml, "r");
         let col = explicit
             .and_then(parse_address)
-            .map(|(_, col)| col)
+            .map(|(_, c)| c)
             .unwrap_or(next_col);
         next_col = col + 1;
-        while pending.peek().is_some_and(|(key, _)| **key < col) {
-            if let Some((key, mutation)) = pending.next() {
-                result.push_str(&apply_mutation("", row, *key, mutation, stylesheet)?);
-            }
+        while let Some((key, mutation)) = pending.next_if(|(k, _)| **k < col) {
+            result.push_str(&apply_mutation("", row, *key, mutation, stylesheet)?);
         }
         let normalized;
         let cell_xml = if explicit.is_none() {
@@ -362,14 +342,12 @@ fn edit_row(
         } else {
             cell.xml
         };
-        if pending.peek().is_some_and(|(key, _)| **key == col) {
-            if let Some((_, mutation)) = pending.next() {
-                result.push_str(&apply_mutation(cell_xml, row, col, mutation, stylesheet)?);
-            }
+        if let Some((_, mutation)) = pending.next_if(|(k, _)| **k == col) {
+            result.push_str(&apply_mutation(cell_xml, row, col, mutation, stylesheet)?);
         } else {
             result.push_str(cell_xml);
         }
-        cursor = start + cell.xml.len();
+        cursor = end;
     }
     result.push_str(&root.inner[cursor..]);
     for (col, mutation) in pending {
@@ -398,12 +376,8 @@ pub(super) fn decode_xml(text: &str) -> String {
             "amp" => Some('&'),
             _ => entity
                 .strip_prefix("#x")
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                .or_else(|| {
-                    entity
-                        .strip_prefix('#')
-                        .and_then(|number| number.parse::<u32>().ok())
-                })
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|n| n.parse::<u32>().ok()))
                 .and_then(char::from_u32),
         };
         if let Some(c) = character {
@@ -432,51 +406,41 @@ pub(super) fn shared_formula_fragments(xml: &str) -> Vec<SharedFragment<'_>> {
     if !xml.contains("t=\"shared\"") {
         return Vec::new();
     }
-    let Some(root) = super::style_entries::children(xml).into_iter().next() else {
-        return Vec::new();
-    };
-    let Some(data) = super::style_entries::children(root.inner)
-        .into_iter()
-        .find(|e| e.name == "sheetData")
-    else {
+    let Some((_, data)) = sheet_data(xml) else {
         return Vec::new();
     };
     let mut fragments = Vec::new();
-    for row in super::style_entries::children(data.inner)
-        .into_iter()
-        .filter(|e| e.name == "row")
-    {
-        for cell in super::style_entries::children(row.inner)
-            .into_iter()
-            .filter(|e| e.name == "c")
-        {
-            let Some((row_number, column)) =
-                super::styles::attr(cell.xml, "r").and_then(parse_address)
-            else {
+    for row in named(data.inner, "row") {
+        for cell in named(row.inner, "c") {
+            let Some((row_number, column)) = attr(cell.xml, "r").and_then(parse_address) else {
                 continue;
             };
-            for formula in super::style_entries::children(cell.inner)
-                .into_iter()
-                .filter(|e| e.name == "f" && super::styles::attr(e.xml, "t") == Some("shared"))
-            {
-                let Some(si) = super::styles::attr(formula.xml, "si") else {
+            for formula in named(cell.inner, "f").filter(|e| attr(e.xml, "t") == Some("shared")) {
+                let Some(si) = attr(formula.xml, "si") else {
                     continue;
                 };
-                let start = formula.xml.as_ptr() as usize - xml.as_ptr() as usize;
+                let (start, end) = span_in(xml, formula.xml);
                 fragments.push(SharedFragment {
                     start,
-                    end: start + formula.xml.len(),
+                    end,
                     xml: formula.xml,
                     body: formula.inner,
                     si,
                     row: row_number,
                     column,
-                    anchor: super::styles::attr(formula.xml, "ref").is_some(),
+                    anchor: attr(formula.xml, "ref").is_some(),
                 });
             }
         }
     }
     fragments
+}
+
+fn is_value_write(mutations: &Mutations<'_>, row: usize, col: usize) -> bool {
+    mutations
+        .get(&row)
+        .and_then(|cols| cols.get(&col))
+        .is_some_and(|m| m.fill.is_some() || m.edits.iter().any(|e| e.is_true("writeValue")))
 }
 
 fn materialize_shared_formulas(
@@ -485,21 +449,13 @@ fn materialize_shared_formulas(
     translate: fn(&str, i64, i64) -> Option<String>,
 ) -> Result<String, String> {
     let fragments = shared_formula_fragments(xml);
-    let mut masters = std::collections::HashMap::new();
+    let mut masters = HashMap::new();
     for fragment in &fragments {
-        if fragment.anchor && !fragment.body.is_empty() {
-            let rewritten = mutations
-                .get(&fragment.row)
-                .and_then(|cols| cols.get(&fragment.column))
-                .is_some_and(|mutation| {
-                    mutation.fill.is_some()
-                        || mutation.edits.iter().any(|edit| {
-                            edit.get("writeValue").and_then(Value::as_bool) == Some(true)
-                        })
-                });
-            if rewritten {
-                masters.insert(fragment.si, fragment);
-            }
+        if fragment.anchor
+            && !fragment.body.is_empty()
+            && is_value_write(mutations, fragment.row, fragment.column)
+        {
+            masters.insert(fragment.si, fragment);
         }
     }
     if masters.is_empty() {
@@ -511,17 +467,10 @@ fn materialize_shared_formulas(
         let Some(master) = masters.get(fragment.si) else {
             continue;
         };
-        let rewritten = mutations
-            .get(&fragment.row)
-            .and_then(|cols| cols.get(&fragment.column))
-            .is_some_and(|mutation| {
-                mutation.fill.is_some()
-                    || mutation
-                        .edits
-                        .iter()
-                        .any(|edit| edit.get("writeValue").and_then(Value::as_bool) == Some(true))
-            });
-        if rewritten || fragment.anchor || !fragment.body.is_empty() {
+        if is_value_write(mutations, fragment.row, fragment.column)
+            || fragment.anchor
+            || !fragment.body.is_empty()
+        {
             continue;
         }
         let row = i64::try_from(fragment.row).map_err(|_| "Shared formula row is too large.")?;
@@ -531,17 +480,16 @@ fn materialize_shared_formulas(
             i64::try_from(fragment.column).map_err(|_| "Shared formula column is too large.")?;
         let master_column =
             i64::try_from(master.column).map_err(|_| "Shared formula column is too large.")?;
-        let translated = translate(
+        output.push_str(&xml[cursor..fragment.start]);
+        if let Some(formula) = translate(
             &decode_xml(master.body),
             row - master_row,
             column - master_column,
-        );
-        output.push_str(&xml[cursor..fragment.start]);
-        if let Some(formula) = translated {
+        ) {
             let open_end = fragment.xml.find('>').unwrap_or(fragment.xml.len());
             let mut attributes = fragment.xml[2..open_end].trim_end_matches('/').to_owned();
             for key in ["t", "ref", "si"] {
-                if let Some(value) = super::styles::attr(fragment.xml, key) {
+                if let Some(value) = attr(fragment.xml, key) {
                     attributes = attributes.replacen(&format!(" {key}=\"{value}\""), "", 1);
                 }
             }
@@ -554,26 +502,22 @@ fn materialize_shared_formulas(
 }
 
 pub(super) fn infer_addresses(xml: &str) -> Result<String, String> {
-    let root = super::style_entries::children(xml)
+    let root = children(xml)
         .into_iter()
         .next()
         .ok_or("Worksheet has no sheetData element.")?;
-    let Some(data) = super::style_entries::children(root.inner)
+    let Some(data) = children(root.inner)
         .into_iter()
         .find(|e| e.name == "sheetData")
     else {
         return Ok(xml.to_owned());
     };
     let mut body = String::new();
-    let mut cursor = 0;
-    let mut previous_row = 0;
-    for row in super::style_entries::children(data.inner)
-        .into_iter()
-        .filter(|e| e.name == "row")
-    {
-        let start = row.xml.as_ptr() as usize - data.inner.as_ptr() as usize;
+    let (mut cursor, mut previous_row) = (0, 0);
+    for row in named(data.inner, "row") {
+        let (start, end) = span_in(data.inner, row.xml);
         body.push_str(&data.inner[cursor..start]);
-        let explicit = super::styles::attr(row.xml, "r");
+        let explicit = attr(row.xml, "r");
         let row_number = explicit
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|v| *v > 0)
@@ -586,15 +530,11 @@ pub(super) fn infer_addresses(xml: &str) -> Result<String, String> {
             row.xml[..open_end].to_owned()
         };
         body.push_str(&open);
-        let mut cell_cursor = 0;
-        let mut next_col = 0;
-        for cell in super::style_entries::children(row.inner)
-            .into_iter()
-            .filter(|e| e.name == "c")
-        {
-            let offset = cell.xml.as_ptr() as usize - row.inner.as_ptr() as usize;
+        let (mut cell_cursor, mut next_col) = (0, 0);
+        for cell in named(row.inner, "c") {
+            let (offset, cell_end) = span_in(row.inner, cell.xml);
             body.push_str(&row.inner[cell_cursor..offset]);
-            let existing = super::styles::attr(cell.xml, "r");
+            let existing = attr(cell.xml, "r");
             let col = existing
                 .and_then(parse_address)
                 .map(|(_, c)| c)
@@ -605,37 +545,31 @@ pub(super) fn infer_addresses(xml: &str) -> Result<String, String> {
             } else {
                 body.push_str(cell.xml);
             }
-            cell_cursor = offset + cell.xml.len();
+            cell_cursor = cell_end;
         }
         body.push_str(&row.inner[cell_cursor..]);
         if !open.ends_with("/>") {
             body.push_str("</row>");
         }
-        cursor = start + row.xml.len();
+        cursor = end;
     }
     body.push_str(&data.inner[cursor..]);
     if data.xml.ends_with("/>") {
         return Ok(xml.to_owned());
     }
-    let data_start = data.inner.as_ptr() as usize - xml.as_ptr() as usize;
-    Ok(format!(
-        "{}{}{}",
-        &xml[..data_start],
-        body,
-        &xml[data_start + data.inner.len()..]
-    ))
+    let (data_start, data_end) = span_in(xml, data.inner);
+    Ok(splice(xml, data_start, data_end, &body))
 }
 
 fn expand_dimension(xml: &str, mutations: &Mutations<'_>) -> String {
-    let Some(root) = super::style_entries::children(xml).into_iter().next() else {
+    let Some(root) = children(xml).into_iter().next() else {
         return xml.to_owned();
     };
-    let dimension = super::style_entries::children(root.inner)
+    let dimension = children(root.inner)
         .into_iter()
         .find(|e| e.name == "dimension");
-    let old_ref = dimension.and_then(|d| super::styles::attr(d.xml, "ref"));
-    let mut max_row = 1usize;
-    let mut max_col = 0usize;
+    let old_ref = dimension.and_then(|d| attr(d.xml, "ref"));
+    let (mut max_row, mut max_col) = (1usize, 0usize);
     if let Some(reference) = old_ref {
         for part in reference.split(':') {
             if let Some((row, col)) = parse_address(&part.replace('$', "")) {
@@ -647,7 +581,7 @@ fn expand_dimension(xml: &str, mutations: &Mutations<'_>) -> String {
     let target_row = mutations.keys().next_back().copied().unwrap_or(1);
     let target_col = mutations
         .values()
-        .filter_map(|cols| cols.keys().next_back().copied())
+        .filter_map(|c| c.keys().next_back().copied())
         .max()
         .unwrap_or(0);
     if old_ref.is_some() && max_row >= target_row && max_col >= target_col {
@@ -657,25 +591,18 @@ fn expand_dimension(xml: &str, mutations: &Mutations<'_>) -> String {
         max_row = max_row.max(target_row);
         max_col = max_col.max(target_col);
     }
-    if let Some(data) = super::style_entries::children(root.inner)
+    if let Some(data) = children(root.inner)
         .into_iter()
         .find(|e| e.name == "sheetData")
     {
-        for row in super::style_entries::children(data.inner)
-            .into_iter()
-            .filter(|e| e.name == "row")
-        {
+        for row in named(data.inner, "row") {
             if old_ref.is_some()
-                && let Some(r) =
-                    super::styles::attr(row.xml, "r").and_then(|s| s.parse::<usize>().ok())
+                && let Some(r) = attr(row.xml, "r").and_then(|s| s.parse::<usize>().ok())
             {
                 max_row = max_row.max(r);
             }
-            for cell in super::style_entries::children(row.inner)
-                .into_iter()
-                .filter(|e| e.name == "c")
-            {
-                if let Some((r, c)) = super::styles::attr(cell.xml, "r").and_then(parse_address) {
+            for cell in named(row.inner, "c") {
+                if let Some((r, c)) = attr(cell.xml, "r").and_then(parse_address) {
                     max_row = max_row.max(r);
                     max_col = max_col.max(c);
                 }
@@ -684,19 +611,18 @@ fn expand_dimension(xml: &str, mutations: &Mutations<'_>) -> String {
     }
     let end = address(max_row, max_col);
     if let Some(dim) = dimension {
-        let start = dim.xml.as_ptr() as usize - xml.as_ptr() as usize;
+        let (start, dim_end) = span_in(xml, dim.xml);
         let first = old_ref
             .unwrap_or("A1")
             .split(':')
             .next()
             .unwrap_or("A1")
             .replace('$', "");
-        let replacement = format!("<dimension ref=\"{first}:{end}\"/>");
-        format!(
-            "{}{}{}",
-            &xml[..start],
-            replacement,
-            &xml[start + dim.xml.len()..]
+        splice(
+            xml,
+            start,
+            dim_end,
+            &format!("<dimension ref=\"{first}:{end}\"/>"),
         )
     } else {
         let end = if end == "A1" {
@@ -704,11 +630,10 @@ fn expand_dimension(xml: &str, mutations: &Mutations<'_>) -> String {
         } else {
             format!("A1:{end}")
         };
-        let insertion = root.inner.as_ptr() as usize - xml.as_ptr() as usize;
-        format!(
-            "{}<dimension ref=\"{end}\"/>{}",
-            &xml[..insertion],
-            &xml[insertion..]
+        insert_at(
+            xml,
+            span_in(xml, root.inner).0,
+            &format!("<dimension ref=\"{end}\"/>"),
         )
     }
 }
@@ -717,17 +642,18 @@ pub(super) fn transform_cells<'a>(
     xml: &str,
     edits: impl IntoIterator<Item = &'a Value>,
     fills: impl IntoIterator<Item = &'a Value>,
-    mut stylesheet: Option<&mut super::styles::StylesheetEditor>,
+    mut stylesheet: Option<&mut StylesheetEditor>,
 ) -> Result<String, String> {
-    let mut mutations: Mutations<'_> = std::collections::BTreeMap::new();
+    let mut mutations: Mutations<'_> = BTreeMap::new();
     for fill in fills {
-        let start_row = coordinate(fill, "startRow")?;
-        let end_row = coordinate(fill, "endRow")?;
-        let start_col = coordinate(fill, "startColumn")?;
-        let end_col = coordinate(fill, "endColumn")?;
+        let (sr, er) = (coordinate(fill, "startRow")?, coordinate(fill, "endRow")?);
+        let (sc, ec) = (
+            coordinate(fill, "startColumn")?,
+            coordinate(fill, "endColumn")?,
+        );
         let value = fill.get("value").ok_or("Bulk fill has no value.")?;
-        for row in start_row..=end_row {
-            for col in start_col..=end_col {
+        for row in sr..=er {
+            for col in sc..=ec {
                 mutations
                     .entry(row + 1)
                     .or_default()
@@ -738,8 +664,7 @@ pub(super) fn transform_cells<'a>(
         }
     }
     for edit in edits {
-        let row = coordinate(edit, "row")? + 1;
-        let col = coordinate(edit, "column")?;
+        let (row, col) = (coordinate(edit, "row")? + 1, coordinate(edit, "column")?);
         mutations
             .entry(row)
             .or_default()
@@ -758,65 +683,49 @@ pub(super) fn transform_cells<'a>(
         sheet_native::translate_shared_formula,
     )?;
     let xml = normalized.as_str();
-    let root = super::style_entries::children(xml)
-        .into_iter()
-        .next()
-        .ok_or("Worksheet has no sheetData element.")?;
-    let data = super::style_entries::children(root.inner)
-        .into_iter()
-        .find(|e| e.name == "sheetData")
-        .ok_or("Worksheet has no sheetData element.")?;
-    let start = data.xml.as_ptr() as usize - xml.as_ptr() as usize;
+    let (_, data) = sheet_data(xml).ok_or("Worksheet has no sheetData element.")?;
+    let (start, data_end) = span_in(xml, data.xml);
     let open_end = data
         .xml
         .find('>')
         .ok_or("Worksheet has no sheetData element.")?
         + 1;
-    let self_closing = data.xml[..open_end].ends_with("/>");
     let mut output = String::with_capacity(xml.len());
     output.push_str(&xml[..start]);
-    if self_closing {
+    if data.xml[..open_end].ends_with("/>") {
         output.push_str(&data.xml[..open_end - 2]);
         output.push('>');
     } else {
         output.push_str(&data.xml[..open_end]);
     }
     let mut pending = mutations.iter().peekable();
-    let mut previous_row = 0;
-    let mut cursor = 0;
-    for row_element in super::style_entries::children(data.inner)
-        .into_iter()
-        .filter(|e| e.name == "row")
-    {
-        let offset = row_element.xml.as_ptr() as usize - data.inner.as_ptr() as usize;
+    let (mut previous_row, mut cursor) = (0, 0);
+    for row_el in named(data.inner, "row") {
+        let (offset, row_end) = span_in(data.inner, row_el.xml);
         output.push_str(&data.inner[cursor..offset]);
-        let explicit = super::styles::attr(row_element.xml, "r")
+        let explicit = attr(row_el.xml, "r")
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| *n > 0);
         let row = explicit.unwrap_or(previous_row + 1);
         previous_row = row;
-        while pending.peek().is_some_and(|(key, _)| **key < row) {
-            if let Some((key, items)) = pending.next() {
-                output.push_str(&build_row(*key, items, &mut stylesheet)?);
-            }
+        while let Some((key, items)) = pending.next_if(|(k, _)| **k < row) {
+            output.push_str(&build_row(*key, items, &mut stylesheet)?);
         }
-        if pending.peek().is_some_and(|(key, _)| **key == row) {
-            if let Some((_, items)) = pending.next() {
-                output.push_str(&edit_row(row_element.xml, row, items, &mut stylesheet)?);
-            }
+        if let Some((_, items)) = pending.next_if(|(k, _)| **k == row) {
+            output.push_str(&edit_row(row_el.xml, row, items, &mut stylesheet)?);
         } else if explicit.is_none() {
-            output.push_str(&add_attribute(row_element.xml, "r", &row.to_string()));
+            output.push_str(&add_attribute(row_el.xml, "r", &row.to_string()));
         } else {
-            output.push_str(row_element.xml);
+            output.push_str(row_el.xml);
         }
-        cursor = offset + row_element.xml.len();
+        cursor = row_end;
     }
     output.push_str(&data.inner[cursor..]);
     for (row, items) in pending {
         output.push_str(&build_row(*row, items, &mut stylesheet)?);
     }
     output.push_str("</sheetData>");
-    output.push_str(&xml[start + data.xml.len()..]);
+    output.push_str(&xml[data_end..]);
     Ok(expand_dimension(&output, &mutations))
 }
 
@@ -825,16 +734,13 @@ pub(super) fn mark_spill_anchors<'a>(
     edits: impl IntoIterator<Item = &'a Value>,
     cm: usize,
 ) -> Result<String, String> {
-    let mut addresses = std::collections::HashSet::new();
+    let mut addresses = HashSet::new();
     for edit in edits {
-        if edit.get("writeValue").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        if edit
-            .get("cell")
-            .and_then(|c| c.get("formula"))
-            .and_then(Value::as_str)
-            .is_some_and(spills_dynamic_array)
+        if edit.is_true("writeValue")
+            && edit
+                .get("cell")
+                .and_then(|c| c.str_f("formula"))
+                .is_some_and(spills_dynamic_array)
         {
             addresses.insert(address(
                 coordinate(edit, "row")? + 1,
@@ -842,37 +748,21 @@ pub(super) fn mark_spill_anchors<'a>(
             ));
         }
     }
-    if addresses.is_empty() {
-        return Ok(xml.to_owned());
-    }
-    let Some(root) = super::style_entries::children(xml).into_iter().next() else {
-        return Ok(xml.to_owned());
-    };
-    let Some(data) = super::style_entries::children(root.inner)
-        .into_iter()
-        .find(|e| e.name == "sheetData")
-    else {
+    let Some((_, data)) = (!addresses.is_empty()).then(|| sheet_data(xml)).flatten() else {
         return Ok(xml.to_owned());
     };
     let mut output = String::new();
     let mut cursor = 0;
-    for row in super::style_entries::children(data.inner)
-        .into_iter()
-        .filter(|e| e.name == "row")
-    {
-        for cell in super::style_entries::children(row.inner)
-            .into_iter()
-            .filter(|e| e.name == "c")
-        {
-            if !super::styles::attr(cell.xml, "r").is_some_and(|r| addresses.contains(r))
-                || super::styles::attr(cell.xml, "cm").is_some()
+    for row in named(data.inner, "row") {
+        for cell in named(row.inner, "c") {
+            if !attr(cell.xml, "r").is_some_and(|r| addresses.contains(r))
+                || attr(cell.xml, "cm").is_some()
             {
                 continue;
             }
-            let at = cell.xml.as_ptr() as usize - xml.as_ptr() as usize;
+            let at = span_in(xml, cell.xml).0;
             let open_end = cell.xml.find('>').ok_or("Malformed worksheet cell.")?;
-            let open = &cell.xml[..open_end];
-            let insert = if open.ends_with('/') {
+            let insert = if cell.xml[..open_end].ends_with('/') {
                 open_end - 1
             } else {
                 open_end
@@ -915,12 +805,10 @@ const OOXML_CELL_ERRORS: [&str; 17] = [
 ];
 
 pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<String, String> {
-    let mut values = std::collections::HashMap::new();
+    let mut values = HashMap::new();
     for cell in cells {
-        let row = coordinate(cell, "row")? + 1;
-        let col = coordinate(cell, "column")?;
         values.insert(
-            (row, col),
+            (coordinate(cell, "row")? + 1, coordinate(cell, "column")?),
             cell.get("value").ok_or("Formula cache value is missing.")?,
         );
     }
@@ -928,71 +816,45 @@ pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<
         return Ok(xml.to_owned());
     }
     let normalized = infer_addresses(xml)?;
-    let Some(root) = super::style_entries::children(&normalized)
-        .into_iter()
-        .next()
-    else {
-        return Ok(normalized);
-    };
-    let Some(data) = super::style_entries::children(root.inner)
-        .into_iter()
-        .find(|e| e.name == "sheetData")
-    else {
+    let Some((_, data)) = sheet_data(&normalized) else {
         return Ok(normalized);
     };
     let mut output = String::new();
     let mut cursor = 0;
-    for row in super::style_entries::children(data.inner)
-        .into_iter()
-        .filter(|e| e.name == "row")
-    {
-        for cell in super::style_entries::children(row.inner)
-            .into_iter()
-            .filter(|e| e.name == "c")
-        {
-            let Some(reference) = super::styles::attr(cell.xml, "r") else {
+    for row in named(data.inner, "row") {
+        for cell in named(row.inner, "c") {
+            let Some(reference) = attr(cell.xml, "r") else {
                 continue;
             };
-            let Some(value) = parse_address(reference).and_then(|position| values.get(&position))
-            else {
+            let Some(value) = parse_address(reference).and_then(|pos| values.get(&pos)) else {
                 continue;
             };
-            let child_elements = super::style_entries::children(cell.inner);
+            let child_elements = children(cell.inner);
             if !child_elements.iter().any(|e| e.name == "f") {
                 continue;
             }
-            let mut body = String::new();
-            let mut body_cursor = 0;
+            let (mut body, mut body_cursor) = (String::new(), 0);
             for child in child_elements.iter().filter(|e| e.name == "v") {
-                let at = child.xml.as_ptr() as usize - cell.inner.as_ptr() as usize;
+                let (at, end) = span_in(cell.inner, child.xml);
                 body.push_str(&cell.inner[body_cursor..at]);
-                body_cursor = at + child.xml.len();
+                body_cursor = end;
             }
             body.push_str(&cell.inner[body_cursor..]);
             let (kind, cached) = match value {
                 Value::Null => ("", String::new()),
-                Value::Bool(value) => {
-                    (" t=\"b\"", format!("<v>{}</v>", if *value { 1 } else { 0 }))
-                }
-                Value::Number(value) => {
-                    let formatted = if value.is_f64() {
-                        jscompat::number_to_string(
-                            value.as_f64().ok_or("Invalid formula cache number.")?,
-                        )
-                    } else {
-                        value.to_string()
-                    };
-                    ("", format!("<v>{formatted}</v>"))
-                }
-                Value::String(value) if value.is_empty() => ("", String::new()),
-                Value::String(value) => (" t=\"str\"", format!("<v>{}</v>", cell_text(value))),
+                Value::Bool(v) => (" t=\"b\"", format!("<v>{}</v>", usize::from(*v))),
+                Value::Number(v) => (
+                    "",
+                    format!(
+                        "<v>{}</v>",
+                        format_number(v, "Invalid formula cache number.")?
+                    ),
+                ),
+                Value::String(v) if v.is_empty() => ("", String::new()),
+                Value::String(v) => (" t=\"str\"", format!("<v>{}</v>", cell_text(v))),
                 Value::Object(_) => {
-                    let error = value
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .ok_or("Invalid formula error value.")?;
-                    // An error the file format has no code for keeps the
-                    // formula's own cache
+                    let error = value.req_str("error", "Invalid formula error value.")?;
+                    // An error the file format has no code for keeps the formula's own cache.
                     if !OOXML_CELL_ERRORS.contains(&error) {
                         continue;
                     }
@@ -1007,8 +869,8 @@ pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<
                 .ok_or("Malformed formula cell.")?;
             let mut attrs = format!(" {}", opening.strip_prefix("<c").unwrap_or("").trim());
             for name in ["r", "t"] {
-                if let Some(value) = super::styles::attr(cell.xml, name) {
-                    attrs = attrs.replacen(&format!(" {name}=\"{value}\""), "", 1);
+                if let Some(v) = attr(cell.xml, name) {
+                    attrs = attrs.replacen(&format!(" {name}=\"{v}\""), "", 1);
                 }
             }
             let attrs = attrs.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1017,12 +879,12 @@ pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<
             } else {
                 format!(" {attrs}")
             };
-            let at = cell.xml.as_ptr() as usize - normalized.as_ptr() as usize;
+            let (at, end) = span_in(&normalized, cell.xml);
             output.push_str(&normalized[cursor..at]);
             output.push_str(&format!(
                 "<c r=\"{reference}\"{attrs}{kind}>{body}{cached}</c>"
             ));
-            cursor = at + cell.xml.len();
+            cursor = end;
         }
     }
     if cursor == 0 {
@@ -1035,25 +897,14 @@ pub(super) fn patch_cached_formula_values(xml: &str, cells: &[Value]) -> Result<
 pub(super) fn apply_cell_edits(
     state: &mut super::state::PlannerState,
     request: &Value,
-    mut stylesheet: Option<&mut super::styles::StylesheetEditor>,
+    mut stylesheet: Option<&mut StylesheetEditor>,
     dynamic_cm: Option<usize>,
 ) -> Result<(), String> {
-    let empty = Vec::new();
-    let edits = request
-        .get("edits")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-    let fills = request
-        .get("bulkConstantFills")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
-    let mut names = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let edits = request.arr_f("edits").unwrap_or(&[]);
+    let fills = request.arr_f("bulkConstantFills").unwrap_or(&[]);
+    let (mut names, mut seen) = (Vec::new(), HashSet::new());
     for item in fills.iter().chain(edits.iter()) {
-        let name = item
-            .get("sheetName")
-            .and_then(Value::as_str)
-            .ok_or("Cell mutation has no sheetName.")?;
+        let name = item.req_str("sheetName", "Cell mutation has no sheetName.")?;
         if seen.insert(name) {
             names.push(name);
         }
@@ -1062,12 +913,8 @@ pub(super) fn apply_cell_edits(
         let sheet = state
             .worksheet_mut(name)
             .ok_or_else(|| format!("Sheet \"{name}\" was not loaded."))?;
-        let sheet_edits = edits
-            .iter()
-            .filter(|edit| edit.get("sheetName").and_then(Value::as_str) == Some(name));
-        let sheet_fills = fills
-            .iter()
-            .filter(|fill| fill.get("sheetName").and_then(Value::as_str) == Some(name));
+        let sheet_edits = edits.iter().filter(|e| e.str_f("sheetName") == Some(name));
+        let sheet_fills = fills.iter().filter(|f| f.str_f("sheetName") == Some(name));
         let mut xml = transform_cells(
             &sheet.xml,
             sheet_edits,
@@ -1077,32 +924,22 @@ pub(super) fn apply_cell_edits(
         if let Some(cm) = dynamic_cm {
             xml = mark_spill_anchors(
                 &xml,
-                edits
-                    .iter()
-                    .filter(|edit| edit.get("sheetName").and_then(Value::as_str) == Some(name)),
+                edits.iter().filter(|e| e.str_f("sheetName") == Some(name)),
                 cm,
             )?;
         }
         sheet.xml = std::sync::Arc::new(xml);
     }
-    if let Some(sheets) = request.get("formulaValues").and_then(Value::as_array) {
-        for entry in sheets {
-            let name = entry
-                .get("sheetName")
-                .and_then(Value::as_str)
-                .ok_or("Formula cache has no sheetName.")?;
-            let cells = entry
-                .get("cells")
-                .and_then(Value::as_array)
-                .ok_or("Formula cache has no cells.")?;
-            if cells.is_empty() {
-                continue;
-            }
-            let sheet = state
-                .worksheet_mut(name)
-                .ok_or_else(|| format!("Sheet \"{name}\" was not loaded."))?;
-            sheet.xml = std::sync::Arc::new(patch_cached_formula_values(&sheet.xml, cells)?);
+    for entry in request.arr_f("formulaValues").unwrap_or(&[]) {
+        let name = entry.req_str("sheetName", "Formula cache has no sheetName.")?;
+        let cells = entry.req_arr("cells", "Formula cache has no cells.")?;
+        if cells.is_empty() {
+            continue;
         }
+        let sheet = state
+            .worksheet_mut(name)
+            .ok_or_else(|| format!("Sheet \"{name}\" was not loaded."))?;
+        sheet.xml = std::sync::Arc::new(patch_cached_formula_values(&sheet.xml, cells)?);
     }
     Ok(())
 }
