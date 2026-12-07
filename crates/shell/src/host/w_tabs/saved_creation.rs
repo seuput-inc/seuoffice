@@ -2,12 +2,9 @@
 //! native document readiness and actual browser cleanup.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
-use crate::native::{DocumentContext, DocumentReady, NativeEventKind};
+use crate::native::DocumentReady;
 use main_core::shell::tab_manager::TabError;
 use shell_contract::ipc::{NativeRequestOwner, NativeSavedDocument, NativeSavedTarget};
 use shell_contract::runtime::{CancelSubscription, CancelToken, Thread};
@@ -16,7 +13,7 @@ use shell_ipc_w::tabs::host::{
     ViewCreationResult,
 };
 
-use super::accepted::{self, PreparedEditorView};
+use super::accepted::{self, FrameWatchSpec, PreparedEditorView};
 use crate::ipc::native_owner::{self, NativeOwnerAuthority};
 
 pub(super) struct Loaded {
@@ -56,37 +53,15 @@ struct Pending {
     done: Done,
     _losses: Vec<CancelSubscription>,
 }
-thread_local! { static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new()); }
+accepted::define_creation_lifecycle!("The saved editor failed");
 thread_local! { static FAILED: RefCell<HashMap<u64, Done>> = RefCell::new(HashMap::new()); }
-static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn fail_prepared(prepared: PreparedEditorView, error: String, done: Done) {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    FAILED.with(|entries| {
-        entries.borrow_mut().insert(id, done);
-    });
-    let proof = prepared.proof.clone();
-    let cx = prepared.cx.clone();
-    let core = prepared.core.clone();
-    let view = prepared.view;
-    let created = prepared.generation.clone();
-    drop(prepared);
-    let cleanup = accepted::cleanup_proof(cx, view, created, proof);
-    let retry = cleanup.clone();
-    cleanup(Box::new(move |result| {
-        core.post(Box::new(move || {
-            let cleanup = match result {
-                Ok(receipt) => ViewCreationCleanupState::Acknowledged(receipt),
-                Err(_) => ViewCreationCleanupState::Pending(retry),
-            };
-            if let Some(done) = FAILED.with(|entries| entries.borrow_mut().remove(&id)) {
-                done(Err(ViewCreationFailure {
-                    error: TabError(error),
-                    cleanup,
-                }));
-            }
-        }))
-    }));
+    super::hooks::fail_prepared_view(
+        prepared,
+        TabError(error),
+        Box::new(move |failure| done(Err(failure))),
+    );
 }
 
 fn lifetime_tokens(
@@ -134,17 +109,9 @@ fn lifetime_tokens(
 }
 
 fn subscribe(id: u64, core: &Arc<dyn Thread>, tokens: Vec<CancelToken>) {
-    let losses = tokens
-        .into_iter()
-        .map(|token| {
-            let core = core.clone();
-            token.on_cancel(move || {
-                core.post(Box::new(move || {
-                    fail(id, "The saved-output authority expired".into())
-                }))
-            })
-        })
-        .collect();
+    let losses = accepted::subscribe_losses(core, tokens, move || {
+        fail(id, "The saved-output authority expired".into())
+    });
     PENDING.with(|entries| {
         if let Some(state) = entries.borrow_mut().get_mut(&id) {
             state._losses = losses;
@@ -243,70 +210,28 @@ pub(super) fn start(
     subscribe(id, &core, tokens);
     let views = prepared.cx.views.clone();
     let frame_target = target.clone();
-    let frame_core = core.clone();
-    let first = Arc::new(OnceLock::<DocumentContext>::new());
-    prepared.invocation_on_frame = Some(Arc::new(move |view, event| {
-        if view != frame_target.view() {
-            return;
-        }
-        match &event.kind {
-            NativeEventKind::DocumentRegistered { context: origin }
-                if origin.browser().is_same_browser(&event.browser) =>
-            {
-                if let Some(original) = first.get() {
-                    if original != origin {
-                        frame_core.post(Box::new(move || {
-                            fail(id, "The saved editor document was replaced".into())
-                        }));
-                    }
-                    return;
-                }
-                let result = (|| {
-                    let owner = native_owner::capture_owner(&views, view, frame_target.created())?;
-                    if owner
-                        .context
-                        .authority_ref::<NativeOwnerAuthority>()
-                        .is_none_or(|proof| &proof.origin != origin)
-                    {
-                        return Err(
-                            "The saved editor registration does not match its native browser"
-                                .into(),
-                        );
-                    }
-                    Ok(owner)
-                })();
-                if result.is_ok() {
-                    let _ = first.set(origin.clone());
-                }
-                frame_core.post(Box::new(move || registered(id, result)));
-            }
-            NativeEventKind::DocumentReady { context: origin }
-                if first.get() == Some(origin)
-                    && origin.browser().is_same_browser(&event.browser) =>
-            {
-                let ready = origin
-                    .document_ready()
-                    .ok_or_else(|| "The saved editor ready evidence is unavailable".to_owned());
-                frame_core.post(Box::new(move || loaded(id, ready)));
-            }
-            NativeEventKind::DocumentRevoked { document, .. }
-                if first
-                    .get()
-                    .is_some_and(|origin| origin.identity() == document) =>
-            {
-                frame_core.post(Box::new(move || {
-                    fail(id, "The saved editor document was revoked".into())
-                }))
-            }
-            NativeEventKind::WebviewProcessFailed { .. } => frame_core.post(Box::new(move || {
-                fail(id, "The saved editor renderer terminated".into())
-            })),
-            NativeEventKind::NavigationFailed { .. } => frame_core.post(Box::new(move || {
-                fail(id, "The saved editor navigation failed".into())
-            })),
-            _ => {}
-        }
-    }));
+    prepared.invocation_on_frame = Some(accepted::document_frame_watcher(
+        FrameWatchSpec {
+            view: frame_target.view(),
+            replaced: "The saved editor document was replaced",
+            revoked: "The saved editor document was revoked",
+            nav_failed: "The saved editor navigation failed",
+            process_failed: Some("The saved editor renderer terminated"),
+        },
+        core.clone(),
+        move |origin| {
+            accepted::capture_verified_owner(
+                &views,
+                frame_target.view(),
+                frame_target.created(),
+                origin,
+                "The saved editor registration does not match its native browser",
+            )
+        },
+        move |result| registered(id, result),
+        Some(Arc::new(move |ready| loaded(id, ready))),
+        move |error| fail(id, error),
+    ));
     let cx = prepared.cx.clone();
     let view = prepared.view;
     let created = prepared.generation.clone();
@@ -628,36 +553,8 @@ fn loaded(id: u64, result: Result<DocumentReady, String>) {
     });
     advance(id);
 }
-fn created_result(id: u64, result: ViewCreationResult<shell_contract::ViewId>) {
-    match result {
-        Ok(ready) => PENDING.with(|entries| {
-            if let Some(state) = entries.borrow_mut().get_mut(&id) {
-                state.ready = Some(ready);
-            }
-        }),
-        Err(failure) => {
-            let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
-            if let Some(state) = state {
-                (state.done)(Err(failure));
-            }
-            return;
-        }
-    }
-    advance(id);
-}
-fn fail(id: u64, error: String) {
-    PENDING.with(|entries| {
-        if let Some(state) = entries.borrow_mut().get_mut(&id)
-            && state.failure.is_none()
-        {
-            state.failure = Some(error);
-        }
-    });
-    advance(id);
-}
 fn advance(id: u64) {
-    let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
-    let Some(mut state) = state else {
+    let Some(mut state) = PENDING.with(|entries| entries.borrow_mut().remove(&id)) else {
         return;
     };
     if state.cleaning {
@@ -704,40 +601,5 @@ fn advance(id: u64) {
         }
         state.failure = Some("The saved-output authority expired before delivery".into());
     }
-    if state.failure.is_none() || state.ready.is_none() {
-        PENDING.with(|entries| {
-            entries.borrow_mut().insert(id, state);
-        });
-        return;
-    }
-    let cleanup = state.ready.as_ref().unwrap().cleanup.clone();
-    let core = state.core.clone();
-    state.cleaning = true;
-    PENDING.with(|entries| {
-        entries.borrow_mut().insert(id, state);
-    });
-    cleanup(Box::new(move |result| {
-        core.post(Box::new(move || cleanup_finished(id, result)))
-    }));
-}
-fn cleanup_finished(id: u64, result: Result<shell_contract::ipc::NativeBrowserRetirement, String>) {
-    let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
-    let Some(mut state) = state else {
-        return;
-    };
-    let mut error = state
-        .failure
-        .take()
-        .unwrap_or_else(|| "The saved editor failed".into());
-    let cleanup = match result {
-        Ok(receipt) => ViewCreationCleanupState::Acknowledged(receipt),
-        Err(reason) => {
-            error.push_str(&format!("; native cleanup failed: {reason}"));
-            ViewCreationCleanupState::Pending(state.ready.take().unwrap().cleanup)
-        }
-    };
-    (state.done)(Err(ViewCreationFailure {
-        error: TabError(error),
-        cleanup,
-    }));
+    settle_or_cleanup(id, state);
 }
