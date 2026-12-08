@@ -29,7 +29,6 @@ import { atomicWriteFile } from './atomic-write'
 import { readHwpDefaultFormat } from './default-format'
 import { badJob, printJobToPdf, printJobToPrinter } from './print-document'
 import { tm } from './dialog-strings'
-import { fieldKindsOf } from './field-kinds'
 import type { FieldKinds } from './field-kinds'
 import { lostMemoCountOf } from './memos'
 import {
@@ -45,13 +44,11 @@ import {
   trackHwpRecovery,
 } from './recovery'
 import type { HwpRecoveryHost } from './recovery'
-import { applySaveFixes } from './save-fixes'
+import { applySaveFixes, prepareOpenedHwp } from './save-fixes'
 import { backupPathFor, bytesMatchFormat, needsBackup } from './save-plan'
 import { saveAsDefaultPath, saveAsFilters, saveAsTarget } from './save-as-formats'
-import { sectionTailsOf } from './section-tails'
 import type { SectionTails } from './section-tails'
 import { newTabsOf } from './tab-widths'
-import { trackedChangesOf, withoutTrackedChanges } from './tracked-changes'
 import { HWP_CHANNELS, MAX_HWP_SAVE_BYTES, hwpFormatOfPath } from '../shared/ipc'
 import type {
   BeginSaveResult,
@@ -585,7 +582,7 @@ function registerHwpIpc(): void {
     const restored = await hwpRecoveryOnRead(e.sender, path)
     const info = await stat(path)
     if (info.size > MAX_HWP_SAVE_BYTES) throw new Error('hwp: file is too large to open')
-    let bytes: Uint8Array = await readFile(path)
+    const rawBytes: Uint8Array = await readFile(path)
     // the document the view holds from now on is this file: what is kept follows it (a
     // restored copy included: its saves correct against the file at its path)
     const wcId = e.sender.id
@@ -593,27 +590,20 @@ function registerHwpIpc(): void {
     trackedByWc.delete(wcId)
     trackingDroppedByWc.delete(wcId)
     unverifiedByWc.delete(wcId)
-    const tracking = bytesMatchFormat(bytes, 'hwp') ? trackedChangesOf(bytes) : 'none'
-    if (tracking === 'unreadable') {
+    const prepared = prepareOpenedHwp(rawBytes, true)
+    if (prepared.unverified) {
       // it still goes to the editor, which reads it by its own means; it is not saved over
       unverifiedByWc.set(wcId, path)
-    } else if (tracking === 'tracked') {
-      // the editor gets the document as it reads now; one that cannot be had is not saved
-      const current = withoutTrackedChanges(bytes)
-      if (current) {
-        bytes = current
-        trackingDroppedByWc.add(wcId)
-      } else {
-        trackedByWc.add(wcId)
-      }
+    } else if (prepared.trackingDropped) {
+      trackingDroppedByWc.add(wcId)
+    } else if (prepared.tracked) {
+      trackedByWc.add(wcId)
     }
-    const tails = bytesMatchFormat(bytes, 'hwp') ? sectionTailsOf(bytes) : null
-    if (tails) tailsByWc.set(e.sender.id, tails)
-    else tailsByWc.delete(e.sender.id)
-    const kinds = bytesMatchFormat(bytes, 'hwp') ? fieldKindsOf(bytes) : null
-    if (kinds) fieldKindsByWc.set(e.sender.id, kinds)
-    else fieldKindsByWc.delete(e.sender.id)
-    return restored ?? bytes
+    if (prepared.base.tails) tailsByWc.set(wcId, prepared.base.tails)
+    else tailsByWc.delete(wcId)
+    if (prepared.base.kinds) fieldKindsByWc.set(wcId, prepared.base.kinds)
+    else fieldKindsByWc.delete(wcId)
+    return restored ?? prepared.bytes
   })
 
   ipcMain.handle(HWP_CHANNELS.trackingDropped, (e) => trackingDroppedByWc.has(e.sender.id))
