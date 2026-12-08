@@ -20,7 +20,7 @@ const PANELS: Record<SkillEditorId, { list: string; tools: string }> = {
   },
   sheets: {
     list: 'apps/sheets/src/renderer/ai/AiChatPanel.tsx',
-    tools: 'apps/sheets/src/renderer/App.tsx',
+    tools: 'apps/sheets/src/renderer/ai/agent-runtime.ts',
   },
   slides: {
     list: 'apps/slides/src/renderer/ai/AiPanel.tsx',
