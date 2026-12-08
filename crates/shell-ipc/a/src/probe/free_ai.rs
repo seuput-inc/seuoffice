@@ -32,12 +32,12 @@ use main_core::packages::ai_provider::free_connect::{
     CodeWait, FetchRequest, FetchResponse, FreeConnectNet, OpenRouterHost,
 };
 use main_core::packages::ai_provider::legacy_settings::normalize_ai_settings;
-use main_core::packages::i18n::{Lang, normalize_lang};
+use main_core::packages::i18n::Lang;
 use serde_json::{Map, Value, json};
 use shell_contract::ViewId;
 use shell_contract::runtime::CancelToken;
 
-use super::{Log, push};
+use super::{CaseView, Log, case_lang, push};
 use crate::free_ai::{FreeAiHost, FreeAiHostHandle, OpenBrowser};
 
 type Fetches = Arc<Mutex<VecDeque<Value>>>;
@@ -193,21 +193,15 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>)
             minimized: w["minimized"].as_bool().unwrap_or(false),
         });
     let host: FreeAiHostHandle = Arc::new(FakeHost {
-        lang: normalize_lang(Some(case["lang"].as_str().unwrap_or("ko"))),
+        lang: case_lang(case),
         settings: Mutex::new(if scripted["settings"].is_null() {
             json!({})
         } else {
             scripted["settings"].clone()
         }),
-        refuse_write: AtomicBool::new(scripted["refuseWrite"].as_bool().unwrap_or(false)),
+        refuse_write: AtomicBool::new(CaseView(scripted).get("refuseWrite").bool_or(false)),
         window,
-        fetches: Arc::new(Mutex::new(
-            scripted["fetches"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into(),
-        )),
+        fetches: Arc::new(Mutex::new(CaseView(scripted).get("fetches").queue())),
         log,
     });
     hosts.insert(host);

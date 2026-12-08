@@ -91,15 +91,34 @@ fn slot<T: 'static>() -> (Slot<T>, Then<T>) {
 }
 
 fn owned_origin(t: &T, view: ViewId) -> shell_contract::ipc::NativeRequestOwner {
-    let generation = t.rt.services.views.renderer_generation(view).unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
     t.editors
-        .capture_document_owner(view, effects.capture_owner(view, &generation).unwrap())
+        .capture_document_owner(view, t.rt.capture_owner(view))
         .unwrap()
+}
+
+fn save_request_token(t: &T) -> String {
+    channels(t)
+        .iter()
+        .find(|(channel, _)| *channel == "hwp:save-request")
+        .and_then(|(_, args)| args.get(1))
+        .and_then(as_str)
+        .unwrap()
+        .to_owned()
+}
+
+fn flush_copies(
+    t: &T,
+) -> Rc<RefCell<Option<Result<(), main_core::shell::renderer_disposal::Failure>>>> {
+    let (result, done) = crate::testing::catch_value();
+    t.editors.write_copies_now(done);
+    result
+}
+
+fn dirty_tab(t: &mut T, id: u32, name: &str) -> (String, Sender) {
+    let path = file(&t.rt.dir, name, HWP);
+    let view = tab(t, id, Some(&path));
+    t.rt.send("hwp:dirty-changed", view, vec![true.into_ipc()]);
+    (path, view)
 }
 
 #[test]
@@ -107,35 +126,19 @@ fn native_hwp_recovery_refuses_a_different_selected_file() {
     use main_core::packages::electron_utils::recovery_contract::{
         RecoveryOpenDecision, RecoveryOpenFileRequest,
     };
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
+    use shell_contract::ipc::NativeRecoveryDecision;
     let mut t = t(json!({}));
     let original = file(&t.rt.dir, "original.hwpx", HWPX);
     let selected = file(&t.rt.dir, "selected.hwpx", HWPX);
     let from = tab(&mut t, 1, Some(&original));
-    let generation = t.rt.services.views.renderer_generation(from.view).unwrap();
-    let operation = NativeInvocationIssuer::new(Default::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Hwp,
-            path: PathBuf::from(&selected),
-            decision: NativeRecoveryDecision::Restore,
-        },
-        Default::default(),
-    );
-    let (_issuer, closure, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(from.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
+    let (_issuer, _gen, target) = t.rt.bind_startup_recovery_target(
+        Surface::Hwp,
         from.view,
-        generation,
-        closure,
-        browser,
-    )
-    .unwrap();
-    let result = Rc::new(RefCell::new(None));
-    let answer = result.clone();
+        PathBuf::from(&selected),
+        NativeRecoveryDecision::Restore,
+        false,
+    );
+    let (result, done) = crate::testing::catch_value();
     t.editors.open_file_with_decision(
         &from.view,
         &RecoveryOpenFileRequest {
@@ -143,7 +146,7 @@ fn native_hwp_recovery_refuses_a_different_selected_file() {
             decision: RecoveryOpenDecision::Restore,
         },
         &target,
-        Box::new(move |value| *answer.borrow_mut() = Some(value)),
+        done,
     );
     assert!(matches!(&*result.borrow(), Some(Err(_))));
     assert_eq!(
@@ -154,167 +157,58 @@ fn native_hwp_recovery_refuses_a_different_selected_file() {
 
 #[test]
 fn recovery_receipt_waits_for_the_matching_initialized_document() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryOpenDecision, RecoveryOpenFileRequest,
-    };
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
-
     let mut t = t(json!({}));
-    let path = file(&t.rt.dir, "recovery.hwpx", HWPX);
-    let from = tab(&mut t, 1, Some(&path));
-    let generation = t.rt.services.views.renderer_generation(from.view).unwrap();
-    let owner = t.rt.native_root(from.view);
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Hwp,
-            path: PathBuf::from(&path),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
+    let seed = seeded(&mut t, 1, "recovery.hwpx");
+    assert!(seed.receipt.settlement().is_none());
+    let wrong = acknowledge(
+        &mut t,
+        seed.from,
+        vec![s("old"), applied(true)],
+        seed.owner.context.clone(),
     );
-    let (_issuer, closure, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(from.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
-        from.view,
-        generation,
-        closure,
-        browser,
-    )
-    .unwrap();
-    let result = Rc::new(RefCell::new(None));
-    let answer = result.clone();
-    t.editors.open_file_with_decision(
-        &from.view,
-        &RecoveryOpenFileRequest {
-            file_path: path.clone(),
-            decision: RecoveryOpenDecision::Original,
-        },
-        &target,
-        Box::new(move |value| *answer.borrow_mut() = Some(value)),
-    );
-    assert!(matches!(&*result.borrow(), Some(Ok(()))));
-    let receipt = target.committed_seed().unwrap();
-    assert!(receipt.settlement().is_none());
-    target
-        .invocation_target()
-        .unwrap()
-        .register_from_native_admitted(owner.clone())
-        .unwrap();
-    target.retain_native_registration(owner.clone()).unwrap();
-    let seed =
-        t.rt.invoke_native(
-            "hwp:consume-recovery",
-            from,
-            vec![],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
-    assert_eq!(text(&seed, "path").as_deref(), Some(path.as_str()));
-    let token = text(&seed, "token").unwrap();
-    let wrong =
-        t.rt.invoke_native(
-            "hwp:recovery-initialized",
-            from,
-            vec![s("old"), obj([("ok", true.into_ipc())])],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap();
     assert!(wrong.is_err());
-    assert!(receipt.settlement().is_none());
-    let premature =
-        t.rt.invoke_native(
-            "hwp:recovery-initialized",
-            from,
-            vec![s(&token), obj([("ok", true.into_ipc())])],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap();
+    assert!(seed.receipt.settlement().is_none());
+    let premature = acknowledge(
+        &mut t,
+        seed.from,
+        vec![s(&seed.token), applied(true)],
+        seed.owner.context.clone(),
+    );
     assert!(premature.is_err());
-    assert!(receipt.settlement().is_none());
-    let read =
-        t.rt.invoke_native(
-            "hwp:read-file",
-            from,
-            vec![s(&path)],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
-    assert_eq!(read, bytes(HWPX));
-    assert!(receipt.settlement().is_none());
-    let ack =
-        t.rt.invoke_native(
-            "hwp:recovery-initialized",
-            from,
-            vec![s(&token), obj([("ok", true.into_ipc())])],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap();
+    assert!(seed.receipt.settlement().is_none());
+    read_recovery_input(&mut t, &seed);
+    assert!(seed.receipt.settlement().is_none());
+    let ack = acknowledge(
+        &mut t,
+        seed.from,
+        vec![s(&seed.token), applied(true)],
+        seed.owner.context.clone(),
+    );
     assert!(ack.is_ok());
-    assert!(matches!(receipt.settlement(), Some(Ok(()))));
+    assert!(matches!(seed.receipt.settlement(), Some(Ok(()))));
 }
 
 #[test]
 fn recovery_rename_rejects_revoked_participant_before_state_change() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
+    use shell_contract::ipc::NativeRecoveryDecision;
     use shell_contract::runtime::CancelToken;
     let mut t = t(json!({}));
     let path = file(&t.rt.dir, "recovery-rename.hwpx", HWPX);
     let from = tab(&mut t, 1, Some(&path));
     let other = tab(&mut t, 2, None);
-    let generation = t.rt.services.views.renderer_generation(from.view).unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-    let receiver = effects.capture_owner(from.view, &generation).unwrap();
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Hwp,
-            path: PathBuf::from(&path),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
-    );
-    let (_issuer, closure, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(from.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
+    let receiver = t.rt.capture_owner(from.view);
+    let (_issuer, _gen, target) = t.rt.bind_startup_recovery_target(
+        Surface::Hwp,
         from.view,
-        generation,
-        closure,
-        browser,
-    )
-    .unwrap();
-    let receipt = effects
-        .commit_recovery_seed(&target, &mut || Ok(()))
-        .unwrap();
-    target
-        .invocation_target()
-        .unwrap()
-        .register_from_native_admitted(receiver.clone())
-        .unwrap();
-    target.retain_native_registration(receiver.clone()).unwrap();
+        PathBuf::from(&path),
+        NativeRecoveryDecision::Original,
+        false,
+    );
+    let receipt =
+        t.rt.effects()
+            .commit_recovery_seed(&target, &mut || Ok(()))
+            .unwrap();
+    Rt::retain_recovery_owner(&target, &receiver);
     let destination = owned_origin(&t, from.view);
     let participant = owned_origin(&t, other.view);
     participant.context.document_lease().unwrap().revoke();
@@ -490,54 +384,28 @@ fn owned_hwp_save_rejects_another_reply_and_cancellation_before_file_publication
     let (result, then) = slot();
     t.editors
         .request_save_owned(from.view, SaveMode::Save, origin, cancel.clone(), then);
-    let events = channels(&t);
-    let token = events
-        .iter()
-        .find(|(channel, _)| *channel == "hwp:save-request")
-        .and_then(|(_, args)| args.get(1))
-        .and_then(as_str)
-        .unwrap()
-        .to_owned();
+    let token = save_request_token(&t);
     let native = || shell_contract::ipc::NativeContext::with_renderer((), generation.clone());
-    let wrong =
-        t.rt.invoke_native(
-            "hwp:begin-save",
-            from,
-            vec![s("save"), s("another-request")],
-            native(),
-            Default::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let wrong = t.rt.invoke_native_ok(
+        "hwp:begin-save",
+        from,
+        vec![s("save"), s("another-request")],
+        native(),
+    );
     assert_eq!(field(&wrong, "ok"), &IpcValue::Bool(false));
     assert!(result.borrow().is_none());
     let begun =
-        t.rt.invoke_native(
-            "hwp:begin-save",
-            from,
-            vec![s("save"), s(&token)],
-            native(),
-            Default::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+        t.rt.invoke_native_ok("hwp:begin-save", from, vec![s("save"), s(&token)], native());
     assert_eq!(text(&begun, "path"), Some(path.clone()));
     cancel.cancel();
     t.rt.drain();
     assert!(matches!(&*result.borrow(), Some(Err(_))));
-    let committed =
-        t.rt.invoke_native(
-            "hwp:commit-save",
-            from,
-            vec![bytes(HWPX), IpcValue::Array(vec![]), obj([]), s(&token)],
-            native(),
-            Default::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let committed = t.rt.invoke_native_ok(
+        "hwp:commit-save",
+        from,
+        vec![bytes(HWPX), IpcValue::Array(vec![]), obj([]), s(&token)],
+        native(),
+    );
     assert_eq!(field(&committed, "ok"), &IpcValue::Bool(false));
     assert_eq!(std::fs::read(&path).unwrap(), HWPX);
     assert!(!PathBuf::from(format!("{path}.bak")).exists());
@@ -635,25 +503,13 @@ fn claiming_owned_hwp_pdf_transfers_only_the_renderer_waiter_deadline() {
             Default::default(),
             then,
         );
-        let events = channels(&t);
-        let token = events
-            .iter()
-            .find(|(channel, _)| *channel == "hwp:save-request")
-            .and_then(|(_, args)| args.get(1))
-            .and_then(as_str)
-            .unwrap()
-            .to_owned();
-        let begin =
-            t.rt.invoke_native(
-                "hwp:begin-save",
-                from,
-                vec![s("saveAs"), s(&token)],
-                shell_contract::ipc::NativeContext::with_renderer((), generation.clone()),
-                Default::default(),
-            )
-            .take()
-            .unwrap()
-            .unwrap();
+        let token = save_request_token(&t);
+        let begin = t.rt.invoke_native_ok(
+            "hwp:begin-save",
+            from,
+            vec![s("saveAs"), s(&token)],
+            shell_contract::ipc::NativeContext::with_renderer((), generation.clone()),
+        );
         assert_eq!(text(&begin, "export").as_deref(), Some("pdf"));
         let destination = t.editors.0.pending_save_destination(from.view).unwrap();
         let claim_cancel = shell_contract::runtime::CancelToken::default();
@@ -1317,25 +1173,9 @@ fn native_headless_grant_requires_its_sender_and_is_single_use() {
     let mut t = t(json!({}));
     let sender = t.rt.view(901, Surface::Hwp);
     let foreign = t.rt.view(902, Surface::Hwp);
-    let generation =
-        t.rt.services
-            .views
-            .renderer_generation(sender.view)
-            .unwrap();
-    let effects =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap();
-    let owner = effects.capture_owner(sender.view, &generation).unwrap();
-    let other_generation =
-        t.rt.services
-            .views
-            .renderer_generation(foreign.view)
-            .unwrap();
-    let other = effects
-        .capture_owner(foreign.view, &other_generation)
-        .unwrap();
+    let generation = t.rt.generation(sender.view);
+    let owner = t.rt.capture_owner(sender.view);
+    let other = t.rt.capture_owner(foreign.view);
     let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
         NativeInvocationSelection::HeadlessExport {
             surface: Surface::Hwp,
@@ -1760,14 +1600,10 @@ fn a_protected_document_gets_no_copy_and_one_notice() {
 #[test]
 fn the_os_session_end_asks_every_dirty_tab_for_its_copy() {
     let mut t = t(json!({}));
-    let (pa, pb) = (file(&t.rt.dir, "a.hwp", HWP), file(&t.rt.dir, "b.hwp", HWP));
-    let a = tab(&mut t, 1, Some(&pa));
+    let (_, a) = dirty_tab(&mut t, 1, "a.hwp");
+    let pb = file(&t.rt.dir, "b.hwp", HWP);
     let other = tab(&mut t, 2, Some(&pb));
-    t.rt.send("hwp:dirty-changed", a, vec![true.into_ipc()]);
-    let result = Rc::new(RefCell::new(None));
-    let completed = Rc::clone(&result);
-    t.editors
-        .write_copies_now(Box::new(move |value| *completed.borrow_mut() = Some(value)));
+    let result = flush_copies(&t);
     let events = t.rt.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].target, Target::View(a.view));
@@ -1790,18 +1626,10 @@ fn the_os_session_end_asks_every_dirty_tab_for_its_copy() {
 #[test]
 fn hwp_flush_replacement_rejects_late_reply_and_timeout() {
     let mut t = t(json!({}));
-    let path = file(&t.rt.dir, "a.hwp", HWP);
-    let view = tab(&mut t, 1, Some(&path));
-    t.rt.send("hwp:dirty-changed", view, vec![true.into_ipc()]);
-    let first = Rc::new(RefCell::new(None));
-    let done = Rc::clone(&first);
-    t.editors
-        .write_copies_now(Box::new(move |result| *done.borrow_mut() = Some(result)));
+    let (_, view) = dirty_tab(&mut t, 1, "a.hwp");
+    let first = flush_copies(&t);
     let old = t.rt.events()[0].args[0].clone();
-    let second = Rc::new(RefCell::new(None));
-    let done = Rc::clone(&second);
-    t.editors
-        .write_copies_now(Box::new(move |result| *done.borrow_mut() = Some(result)));
+    let second = flush_copies(&t);
     assert!(matches!(&*first.borrow(), Some(Err(_))));
     let current = t.rt.events()[0].args[0].clone();
     t.rt.send("hwp:recovery-flushed", view, vec![old]);
@@ -1815,13 +1643,8 @@ fn hwp_flush_replacement_rejects_late_reply_and_timeout() {
 #[test]
 fn hwp_flush_fails_when_the_renderer_is_destroyed() {
     let mut t = t(json!({}));
-    let path = file(&t.rt.dir, "a.hwp", HWP);
-    let view = tab(&mut t, 1, Some(&path));
-    t.rt.send("hwp:dirty-changed", view, vec![true.into_ipc()]);
-    let result = Rc::new(RefCell::new(None));
-    let done = Rc::clone(&result);
-    t.editors
-        .write_copies_now(Box::new(move |value| *done.borrow_mut() = Some(value)));
+    let (_, view) = dirty_tab(&mut t, 1, "a.hwp");
+    let result = flush_copies(&t);
     let token = t.rt.events()[0].args[0].clone();
     t.rt.destroy(view.view);
     assert!(matches!(&*result.borrow(), Some(Err(_))));
@@ -1832,13 +1655,8 @@ fn hwp_flush_fails_when_the_renderer_is_destroyed() {
 #[test]
 fn hwp_flush_fails_on_new_document_navigation() {
     let mut t = t(json!({}));
-    let path = file(&t.rt.dir, "a.hwp", HWP);
-    let view = tab(&mut t, 1, Some(&path));
-    t.rt.send("hwp:dirty-changed", view, vec![true.into_ipc()]);
-    let result = Rc::new(RefCell::new(None));
-    let done = Rc::clone(&result);
-    t.editors
-        .write_copies_now(Box::new(move |value| *done.borrow_mut() = Some(value)));
+    let (_, view) = dirty_tab(&mut t, 1, "a.hwp");
+    let result = flush_copies(&t);
     let token = t.rt.events()[0].args[0].clone();
     t.editors.did_start_navigation(view.view, true, true);
     assert!(result.borrow().is_none());
@@ -1853,14 +1671,9 @@ fn hwp_flush_fails_on_new_document_navigation() {
 #[test]
 fn hwp_flush_reports_dispatch_failure() {
     let mut t = t(json!({}));
-    let path = file(&t.rt.dir, "a.hwp", HWP);
-    let view = tab(&mut t, 1, Some(&path));
-    t.rt.send("hwp:dirty-changed", view, vec![true.into_ipc()]);
+    let (_, _) = dirty_tab(&mut t, 1, "a.hwp");
     t.rt.fail_next_checked_event("stream unavailable");
-    let result = Rc::new(RefCell::new(None));
-    let done = Rc::clone(&result);
-    t.editors
-        .write_copies_now(Box::new(move |value| *done.borrow_mut() = Some(value)));
+    let result = flush_copies(&t);
     assert!(matches!(&*result.borrow(), Some(Err(error)) if error.0 == "stream unavailable"));
     assert!(t.rt.events().is_empty());
 }
@@ -1868,21 +1681,13 @@ fn hwp_flush_reports_dispatch_failure() {
 #[test]
 fn hwp_renderer_replacement_fails_only_old_generation() {
     let mut t = t(json!({}));
-    let path = file(&t.rt.dir, "a.hwp", HWP);
-    let view = tab(&mut t, 1, Some(&path));
-    t.rt.send("hwp:dirty-changed", view, vec![true.into_ipc()]);
-    let old = Rc::new(RefCell::new(None));
-    let done = old.clone();
-    t.editors
-        .write_copies_now(Box::new(move |value| *done.borrow_mut() = Some(value)));
+    let (_, view) = dirty_tab(&mut t, 1, "a.hwp");
+    let old = flush_copies(&t);
     let token = t.rt.events()[0].args[0].clone();
-    let previous_generation = t.rt.services.views.renderer_generation(view.view).unwrap();
+    let previous_generation = t.rt.generation(view.view);
     t.rt.replace_renderer(view.view);
     assert!(matches!(&*old.borrow(), Some(Err(_))));
-    let current = Rc::new(RefCell::new(None));
-    let done = current.clone();
-    t.editors
-        .write_copies_now(Box::new(move |value| *done.borrow_mut() = Some(value)));
+    let current = flush_copies(&t);
     let current_token = t.rt.events()[0].args[0].clone();
     t.rt.send_from_generation(
         "hwp:recovery-flushed",
@@ -1937,35 +1742,18 @@ fn seeded(t: &mut T, id: u32, name: &str) -> Seed {
     use main_core::packages::electron_utils::recovery_contract::{
         RecoveryOpenDecision, RecoveryOpenFileRequest,
     };
-    use shell_contract::ipc::{
-        NativeClosureIssuer, NativeInvocationIssuer, NativeInvocationSelection,
-        NativeRecoveryDecision, RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
+    use shell_contract::ipc::NativeRecoveryDecision;
     let path = file(&t.rt.dir, name, HWPX);
     let from = tab(t, id, Some(&path));
-    let generation = t.rt.services.views.renderer_generation(from.view).unwrap();
     let owner = t.rt.native_root(from.view);
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Hwp,
-            path: PathBuf::from(&path),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
-    );
-    let (_issuer, closure, browser) =
-        NativeClosureIssuer::new_with_owner(from.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
+    let (_issuer, _gen, target) = t.rt.bind_startup_recovery_target(
+        Surface::Hwp,
         from.view,
-        generation,
-        closure,
-        browser,
-    )
-    .unwrap();
-    let result = Rc::new(RefCell::new(None));
-    let answer = result.clone();
+        PathBuf::from(&path),
+        NativeRecoveryDecision::Original,
+        false,
+    );
+    let (result, done) = crate::testing::catch_value();
     t.editors.open_file_with_decision(
         &from.view,
         &RecoveryOpenFileRequest {
@@ -1973,27 +1761,13 @@ fn seeded(t: &mut T, id: u32, name: &str) -> Seed {
             decision: RecoveryOpenDecision::Original,
         },
         &target,
-        Box::new(move |value| *answer.borrow_mut() = Some(value)),
+        done,
     );
     assert!(matches!(&*result.borrow(), Some(Ok(()))));
     let receipt = target.committed_seed().unwrap();
-    target
-        .invocation_target()
-        .unwrap()
-        .register_from_native_admitted(owner.clone())
-        .unwrap();
-    target.retain_native_registration(owner.clone()).unwrap();
+    Rt::retain_recovery_owner(&target, &owner);
     let seed =
-        t.rt.invoke_native(
-            "hwp:consume-recovery",
-            from,
-            vec![],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+        t.rt.invoke_native_ok("hwp:consume-recovery", from, vec![], owner.context.clone());
     assert_eq!(text(&seed, "path").as_deref(), Some(path.as_str()));
     let token = text(&seed, "token").unwrap();
     Seed {
@@ -2012,15 +1786,7 @@ fn acknowledge(
     args: Vec<IpcValue>,
     native: shell_contract::ipc::NativeContext,
 ) -> Result<IpcValue, IpcError> {
-    t.rt.invoke_native(
-        "hwp:recovery-initialized",
-        from,
-        args,
-        native,
-        shell_contract::runtime::CancelToken::default(),
-    )
-    .take()
-    .unwrap()
+    t.rt.invoke_native_now("hwp:recovery-initialized", from, args, native)
 }
 
 /// the renderer's `{ ok }` result
@@ -2029,17 +1795,12 @@ fn applied(ok: bool) -> IpcValue {
 }
 
 fn read_recovery_input(t: &mut T, seed: &Seed) {
-    let read =
-        t.rt.invoke_native(
-            "hwp:read-file",
-            seed.from,
-            vec![s(&seed.path)],
-            seed.owner.context.clone(),
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let read = t.rt.invoke_native_ok(
+        "hwp:read-file",
+        seed.from,
+        vec![s(&seed.path)],
+        seed.owner.context.clone(),
+    );
     assert_eq!(read, bytes(HWPX));
 }
 
@@ -2048,14 +1809,7 @@ fn native_evidence_hwp_recovery_ack_settles_only_the_exact_receipt() {
     let mut t = t(json!({}));
     let seed = seeded(&mut t, 11, "ack.hwpx");
     let other = tab(&mut t, 12, None);
-    let other_generation = t.rt.services.views.renderer_generation(other.view).unwrap();
-    let foreign =
-        t.rt.services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .unwrap()
-            .capture_owner(other.view, &other_generation)
-            .unwrap();
+    let foreign = t.rt.capture_owner(other.view);
     let other_root = t.rt.native_root(other.view);
     read_recovery_input(&mut t, &seed);
     let ok = || vec![s(&seed.token), applied(true)];
@@ -2198,31 +1952,16 @@ fn native_evidence_hwp_recovery_ack_is_refused_from_another_surface() {
     let t = t(json!({}));
     let foreign = t.rt.view(5, Surface::Docs);
     let own = t.rt.view(6, Surface::Hwp);
-    let mut table = shell_core::table::Table::default();
-    let provided = shell_contract::ipc::Registry::provided(&table);
-    for entry in crate::hwp::entries(&t.rt.services, &provided).unwrap() {
-        shell_contract::ipc::Registry::register(
-            &mut table,
-            shell_contract::Batch::D2,
-            entry.channel,
-            entry.kind,
-            entry.handler,
-        )
-        .unwrap();
-    }
-    let dispatcher = shell_core::dispatch::Dispatcher::new(table);
+    let dispatcher = t.rt.core_dispatcher(crate::hwp::entries);
     let dispatch = |from: Sender| {
-        let (send, receive) = std::sync::mpsc::channel();
-        dispatcher.dispatch(
+        Rt::dispatch_core_invoke(
+            &dispatcher,
             from,
-            shell_contract::ipc::ChannelKind::Invoke,
-            Some(shell_contract::RequestId(1)),
-            None,
             "hwp:recovery-initialized",
             vec![s("token"), applied(true)],
-            Box::new(move |result| send.send(result).unwrap()),
-        );
-        receive.try_recv().unwrap().unwrap_err().message
+        )
+        .unwrap_err()
+        .message
     };
     let refused = dispatch(foreign);
     assert!(refused.contains("not open to Docs"), "{refused}");

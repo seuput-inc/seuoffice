@@ -1293,291 +1293,117 @@ fn a_foreign_owned_flush_cannot_apply_edits_to_the_current_book() {
 
 #[test]
 fn native_recovery_requires_the_registered_renderer_and_real_book_before_ack() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
+    use shell_contract::ipc::NativeRecoveryDecision;
     let (mut rt, _) = rt(Value::Null);
     let path = rt.dir.join("recovered.epub");
     std::fs::write(&path, b"BOOK").unwrap();
     let sender = rt.view(201, Surface::Epub);
     let other = rt.view(202, Surface::Epub);
-    let generation = rt.services.views.renderer_generation(sender.view).unwrap();
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap();
     let owner = rt.native_root(sender.view);
-    let other_generation = rt.services.views.renderer_generation(other.view).unwrap();
-    let foreign = effects
-        .capture_owner(other.view, &other_generation)
-        .unwrap();
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Epub,
-            path: path.clone(),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
-    );
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
+    let foreign = rt.capture_owner(other.view);
+    let (_issuer, _gen, target) = rt.bind_startup_recovery_target(
+        Surface::Epub,
         sender.view,
-        generation,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    // the host commits the browser's owner before it hands the target to the editor
-    target
-        .closure_reservation()
-        .with_initial_owner(target.browser_owner(), |_| Ok(()))
-        .unwrap();
-    let completion = Rc::new(RefCell::new(None));
-    let answer = completion.clone();
-    editors(&rt).queue_recovery_direct(
-        sender.view,
-        &target,
-        path_str(&path),
-        Box::new(move |result| *answer.borrow_mut() = Some(result)),
+        path.clone(),
+        NativeRecoveryDecision::Original,
+        true,
     );
+    let (completion, answer) = crate::testing::catch_value();
+    editors(&rt).queue_recovery_direct(sender.view, &target, path_str(&path), answer);
     assert!(matches!(&*completion.borrow(), Some(Ok(()))));
     let receipt = target.committed_seed().unwrap();
-    target
-        .invocation_target()
-        .unwrap()
-        .register_from_native_admitted(owner.clone())
-        .unwrap();
-    target.retain_native_registration(owner.clone()).unwrap();
+    Rt::retain_recovery_owner(&target, &owner);
     assert!(
-        rt.invoke_native(
-            "epub:consume-pending",
-            sender,
-            vec![],
-            foreign.context,
-            CancelToken::default()
-        )
-        .take()
-        .unwrap()
-        .is_err()
+        rt.invoke_native_now("epub:consume-pending", sender, vec![], foreign.context)
+            .is_err()
     );
-    let seed = rt
-        .invoke_native(
-            "epub:consume-pending",
-            sender,
-            vec![],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let seed = rt.invoke_native_ok(
+        "epub:consume-pending",
+        sender,
+        vec![],
+        owner.context.clone(),
+    );
     assert_eq!(field(&seed, "path"), &s(&path_str(&path)));
     let token = field(&seed, "receipt").clone();
     assert!(
-        rt.invoke_native(
-            "epub:recovery-initialized",
+        acknowledge(
+            &mut rt,
             sender,
             vec![token.clone(), true.into_ipc()],
             owner.context.clone(),
-            CancelToken::default()
         )
-        .take()
-        .unwrap()
         .is_err()
     );
     assert!(receipt.settlement().is_none());
     assert!(
-        rt.invoke_native(
+        rt.invoke_native_now(
             "epub:open-file",
             sender,
             vec![s("other.epub")],
             owner.context.clone(),
-            CancelToken::default()
         )
-        .take()
-        .unwrap()
         .is_err()
     );
-    let book = rt
-        .invoke_native(
-            "epub:open-file",
-            sender,
-            vec![s(&path_str(&path))],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let book = rt.invoke_native_ok(
+        "epub:open-file",
+        sender,
+        vec![s(&path_str(&path))],
+        owner.context.clone(),
+    );
     assert_eq!(field(&book, "status"), &s("ok"));
     assert!(receipt.settlement().is_none());
     assert!(
-        rt.invoke_native(
-            "epub:recovery-initialized",
+        acknowledge(
+            &mut rt,
             sender,
             vec![token.clone(), true.into_ipc()],
             owner.context.clone(),
-            CancelToken::default()
         )
-        .take()
-        .unwrap()
         .is_ok()
     );
     assert!(matches!(receipt.settlement(), Some(Ok(()))));
-    assert!(
-        rt.invoke_native(
-            "epub:recovery-initialized",
-            sender,
-            vec![token, true.into_ipc()],
-            owner.context,
-            CancelToken::default()
-        )
-        .take()
-        .unwrap()
-        .is_err()
-    );
+    assert!(acknowledge(&mut rt, sender, vec![token, true.into_ipc()], owner.context).is_err());
 }
 
 #[test]
 fn native_recovery_refusal_settles_failure_without_a_book() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
     let (mut rt, _) = rt(json!({ "engine": { "open": [{ "refused": "drm" }] } }));
-    let path = rt.dir.join("protected.epub");
-    std::fs::write(&path, b"BOOK").unwrap();
-    let sender = rt.view(203, Surface::Epub);
-    let generation = rt.services.views.renderer_generation(sender.view).unwrap();
-    let owner = rt.native_root(sender.view);
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Epub,
-            path: path.clone(),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
+    let seed = seeded(&mut rt, 203, "protected.epub");
+    let result = rt.invoke_native_ok(
+        "epub:open-file",
+        seed.sender,
+        vec![s(&seed.path)],
+        seed.owner.context.clone(),
     );
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
-        sender.view,
-        generation,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    // the host commits the browser's owner before it hands the target to the editor
-    target
-        .closure_reservation()
-        .with_initial_owner(target.browser_owner(), |_| Ok(()))
-        .unwrap();
-    editors(&rt).queue_recovery_direct(
-        sender.view,
-        &target,
-        path_str(&path),
-        Box::new(|result| assert!(result.is_ok())),
-    );
-    let receipt = target.committed_seed().unwrap();
-    target
-        .invocation_target()
-        .unwrap()
-        .register_from_native_admitted(owner.clone())
-        .unwrap();
-    target.retain_native_registration(owner.clone()).unwrap();
-    let seed = rt
-        .invoke_native(
-            "epub:consume-pending",
-            sender,
-            vec![],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
-    let token = field(&seed, "receipt").clone();
-    let result = rt
-        .invoke_native(
-            "epub:open-file",
-            sender,
-            vec![s(&path_str(&path))],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
     assert_eq!(field(&result, "reason"), &s("drm"));
     assert!(
-        rt.invoke_native(
-            "epub:recovery-initialized",
-            sender,
-            vec![token, false.into_ipc(), s("drm")],
-            owner.context,
-            CancelToken::default()
+        acknowledge(
+            &mut rt,
+            seed.sender,
+            vec![seed.token, false.into_ipc(), s("drm")],
+            seed.owner.context,
         )
-        .take()
-        .unwrap()
         .is_ok()
     );
-    assert!(matches!(receipt.settlement(), Some(Err(reason)) if reason == "drm"));
+    assert!(matches!(seed.receipt.settlement(), Some(Err(reason)) if reason == "drm"));
 }
 
 #[test]
 fn native_recovery_never_queues_into_another_created_view() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
+    use shell_contract::ipc::NativeRecoveryDecision;
     let (mut rt, _) = rt(Value::Null);
     let path = rt.dir.join("selected.epub");
     let selected = rt.view(204, Surface::Epub);
     let other = rt.view(205, Surface::Epub);
-    let generation = rt
-        .services
-        .views
-        .renderer_generation(selected.view)
-        .unwrap();
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Epub,
-            path: path.clone(),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
-    );
-    let (_issuer, closure, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(selected.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
+    let (_issuer, _gen, target) = rt.bind_startup_recovery_target(
+        Surface::Epub,
         selected.view,
-        generation,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    // the host commits the browser's owner before it hands the target to the editor
-    target
-        .closure_reservation()
-        .with_initial_owner(target.browser_owner(), |_| Ok(()))
-        .unwrap();
-    let answer = Rc::new(RefCell::new(None));
-    let result = answer.clone();
-    editors(&rt).queue_recovery_direct(
-        other.view,
-        &target,
-        path_str(&path),
-        Box::new(move |value| *result.borrow_mut() = Some(value)),
+        path.clone(),
+        NativeRecoveryDecision::Original,
+        true,
     );
+    let (answer, done) = crate::testing::catch_value();
+    editors(&rt).queue_recovery_direct(other.view, &target, path_str(&path), done);
     assert!(matches!(&*answer.borrow(), Some(Err(_))));
     assert!(target.committed_seed().is_none());
     assert_eq!(
@@ -1592,11 +1418,7 @@ fn native_recovery_never_queues_into_another_created_view() {
 /// host committed it, are refused: no seed, and nothing queued for the renderer.
 #[test]
 fn native_recovery_is_queued_only_under_the_browser_owner_the_host_committed() {
-    use shell_contract::ipc::{
-        NativeClosureIssuer, NativeInvocationIssuer, NativeInvocationSelection,
-        NativeRecoveryDecision, RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
+    use shell_contract::ipc::{NativeRecoveryDecision, RecoveryOpenTarget};
     let (mut rt, _) = rt(Value::Null);
     let commit = |target: &RecoveryOpenTarget| {
         target
@@ -1624,34 +1446,16 @@ fn native_recovery_is_queued_only_under_the_browser_owner_the_host_committed() {
         let path = rt.dir.join(format!("owner{id}.epub"));
         std::fs::write(&path, b"BOOK").unwrap();
         let sender = rt.view(id, Surface::Epub);
-        let generation = rt.services.views.renderer_generation(sender.view).unwrap();
-        let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-            NativeInvocationSelection::RecoveryFile {
-                surface: Surface::Epub,
-                path: path.clone(),
-                decision: NativeRecoveryDecision::Original,
-            },
-            CancelToken::default(),
-        );
-        let (_issuer, closure, browser_owner) =
-            NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-        let target = RecoveryOpenTarget::bind(
-            RecoveryOpenContext::NativeStartup(operation),
+        let (_issuer, _gen, target) = rt.bind_startup_recovery_target(
+            Surface::Epub,
             sender.view,
-            generation,
-            closure,
-            browser_owner,
-        )
-        .unwrap();
+            path.clone(),
+            NativeRecoveryDecision::Original,
+            false,
+        );
         owner(&target);
-        let answer = Rc::new(RefCell::new(None));
-        let result = answer.clone();
-        editors(&rt).queue_recovery_direct(
-            sender.view,
-            &target,
-            path_str(&path),
-            Box::new(move |value| *result.borrow_mut() = Some(value)),
-        );
+        let (answer, done) = crate::testing::catch_value();
+        editors(&rt).queue_recovery_direct(sender.view, &target, path_str(&path), done);
         let taken = answer.borrow().as_ref().map(Result::is_ok);
         assert_eq!(taken, Some(accepted), "view {id}");
         assert_eq!(target.committed_seed().is_some(), accepted, "view {id}");
@@ -1677,39 +1481,18 @@ struct Seed {
 }
 
 fn seeded(rt: &mut Rt, id: u32, name: &str) -> Seed {
-    use shell_contract::ipc::{
-        NativeClosureIssuer, NativeInvocationIssuer, NativeInvocationSelection,
-        NativeRecoveryDecision, RecoveryOpenContext, RecoveryOpenTarget,
-    };
-    use shell_contract::runtime::CancelToken;
+    use shell_contract::ipc::NativeRecoveryDecision;
     let path = rt.dir.join(name);
     std::fs::write(&path, b"BOOK").unwrap();
     let sender = rt.view(id, Surface::Epub);
-    let generation = rt.services.views.renderer_generation(sender.view).unwrap();
     let owner = rt.native_root(sender.view);
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::RecoveryFile {
-            surface: Surface::Epub,
-            path: path.clone(),
-            decision: NativeRecoveryDecision::Original,
-        },
-        CancelToken::default(),
-    );
-    let (_issuer, closure, browser_owner) =
-        NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::NativeStartup(operation),
+    let (_issuer, _gen, target) = rt.bind_startup_recovery_target(
+        Surface::Epub,
         sender.view,
-        generation,
-        closure,
-        browser_owner,
-    )
-    .unwrap();
-    // the host commits the browser's owner before it hands the target to the editor
-    target
-        .closure_reservation()
-        .with_initial_owner(target.browser_owner(), |_| Ok(()))
-        .unwrap();
+        path.clone(),
+        NativeRecoveryDecision::Original,
+        true,
+    );
     editors(rt).queue_recovery_direct(
         sender.view,
         &target,
@@ -1717,23 +1500,13 @@ fn seeded(rt: &mut Rt, id: u32, name: &str) -> Seed {
         Box::new(|result| assert!(result.is_ok())),
     );
     let receipt = target.committed_seed().unwrap();
-    target
-        .invocation_target()
-        .unwrap()
-        .register_from_native_admitted(owner.clone())
-        .unwrap();
-    target.retain_native_registration(owner.clone()).unwrap();
-    let answer = rt
-        .invoke_native(
-            "epub:consume-pending",
-            sender,
-            vec![],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    Rt::retain_recovery_owner(&target, &owner);
+    let answer = rt.invoke_native_ok(
+        "epub:consume-pending",
+        sender,
+        vec![],
+        owner.context.clone(),
+    );
     assert_eq!(field(&answer, "path"), &s(&path_str(&path)));
     let token = field(&answer, "receipt").clone();
     Seed {
@@ -1752,15 +1525,7 @@ fn acknowledge(
     args: Vec<IpcValue>,
     native: shell_contract::ipc::NativeContext,
 ) -> Result<IpcValue, IpcError> {
-    rt.invoke_native(
-        "epub:recovery-initialized",
-        sender,
-        args,
-        native,
-        shell_contract::runtime::CancelToken::default(),
-    )
-    .take()
-    .unwrap()
+    rt.invoke_native_now("epub:recovery-initialized", sender, args, native)
 }
 
 #[test]
@@ -1768,26 +1533,14 @@ fn native_evidence_epub_recovery_ack_settles_only_the_exact_receipt() {
     let (mut rt, _) = rt(Value::Null);
     let seed = seeded(&mut rt, 211, "ack.epub");
     let other = rt.view(212, Surface::Epub);
-    let other_generation = rt.services.views.renderer_generation(other.view).unwrap();
-    let foreign = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .capture_owner(other.view, &other_generation)
-        .unwrap();
+    let foreign = rt.capture_owner(other.view);
     let other_root = rt.native_root(other.view);
-    let book = rt
-        .invoke_native(
-            "epub:open-file",
-            seed.sender,
-            vec![s(&seed.path)],
-            seed.owner.context.clone(),
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let book = rt.invoke_native_ok(
+        "epub:open-file",
+        seed.sender,
+        vec![s(&seed.path)],
+        seed.owner.context.clone(),
+    );
     assert_eq!(field(&book, "status"), &s("ok"));
     let ok = || vec![seed.token.clone(), true.into_ipc()];
 
@@ -1883,17 +1636,12 @@ fn native_evidence_epub_recovery_ack_settles_only_the_exact_receipt() {
 fn native_evidence_epub_recovery_failed_apply_settles_failure() {
     let (mut rt, _) = rt(json!({ "engine": { "open": [{ "refused": "drm" }] } }));
     let seed = seeded(&mut rt, 213, "protected.epub");
-    let refused = rt
-        .invoke_native(
-            "epub:open-file",
-            seed.sender,
-            vec![s(&seed.path)],
-            seed.owner.context.clone(),
-            shell_contract::runtime::CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap();
+    let refused = rt.invoke_native_ok(
+        "epub:open-file",
+        seed.sender,
+        vec![s(&seed.path)],
+        seed.owner.context.clone(),
+    );
     assert_eq!(field(&refused, "reason"), &s("drm"));
     assert!(seed.receipt.settlement().is_none());
     let answer = acknowledge(
@@ -1936,31 +1684,16 @@ fn native_evidence_epub_recovery_ack_is_refused_from_another_surface() {
     let (rt, _) = rt(Value::Null);
     let foreign = rt.view(5, Surface::Docs);
     let own = rt.view(6, Surface::Epub);
-    let mut table = shell_core::table::Table::default();
-    let provided = shell_contract::ipc::Registry::provided(&table);
-    for entry in super::entries(&rt.services, &provided).unwrap() {
-        shell_contract::ipc::Registry::register(
-            &mut table,
-            shell_contract::Batch::D2,
-            entry.channel,
-            entry.kind,
-            entry.handler,
-        )
-        .unwrap();
-    }
-    let dispatcher = shell_core::dispatch::Dispatcher::new(table);
+    let dispatcher = rt.core_dispatcher(super::entries);
     let dispatch = |from: Sender| {
-        let (send, receive) = std::sync::mpsc::channel();
-        dispatcher.dispatch(
+        Rt::dispatch_core_invoke(
+            &dispatcher,
             from,
-            shell_contract::ipc::ChannelKind::Invoke,
-            Some(shell_contract::RequestId(1)),
-            None,
             "epub:recovery-initialized",
             vec![s("token"), true.into_ipc()],
-            Box::new(move |result| send.send(result).unwrap()),
-        );
-        receive.try_recv().unwrap().unwrap_err().message
+        )
+        .unwrap_err()
+        .message
     };
     let refused = dispatch(foreign);
     assert!(refused.contains("not open to Docs"), "{refused}");

@@ -5,6 +5,12 @@ use main_core::{
     packages::electron_utils::atomic_write::{WriteAdmission, write_json_atomic_authorized},
     shell::recent_files::metadata,
 };
+use shell_contract::hosts::OwnedEffectsHost;
+use shell_contract::ipc::{
+    NativeEditorCommand, NativeInvocationOperation, NativeRequestOwner, NativeSaveDestination,
+    NativeSavedDocument, RecoverySeedReceipt,
+};
+use shell_contract::runtime::{CancelToken, Thread};
 
 #[derive(Clone)]
 pub(super) enum RecentEdit {
@@ -117,19 +123,35 @@ pub enum Failure {
 enum MetadataAuthority {
     Saved(Box<SavedAuthority>),
     SavedDocument {
-        document: shell_contract::ipc::NativeSavedDocument,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        document: NativeSavedDocument,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
     },
     Native {
-        operation: shell_contract::ipc::NativeInvocationOperation,
-        expected: shell_contract::ipc::NativeEditorCommand,
-        effects: shell_contract::hosts::OwnedEffectsHost,
+        operation: NativeInvocationOperation,
+        expected: NativeEditorCommand,
+        effects: OwnedEffectsHost,
     },
 }
+
+fn admit_once<T>(
+    action: impl FnOnce() -> Result<T, String>,
+    repeated: &str,
+    refused: &str,
+    gate: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<T, String> {
+    let mut action = Some(action);
+    let mut value = None;
+    gate(&mut || {
+        value = Some(action.take().ok_or(repeated)?()?);
+        Ok(())
+    })?;
+    value.ok_or_else(|| refused.to_owned())
+}
+
 impl MetadataAuthority {
     fn with<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         match self {
@@ -143,47 +165,41 @@ impl MetadataAuthority {
                 effects,
             } => {
                 let extra: Vec<_> = additional.iter().collect();
-                let mut action = Some(action);
-                let mut value = None;
-                effects.with_native_saved_document_input(
-                    document,
-                    participants,
-                    cancel,
-                    pending,
-                    &extra,
-                    &mut |_| {
-                        value = Some(action
-                            .take()
-                            .ok_or("saved metadata admission was repeated")?(
-                        )?);
-                        Ok(())
+                admit_once(
+                    action,
+                    "saved metadata admission was repeated",
+                    "saved metadata effect was not admitted",
+                    |run| {
+                        effects.with_native_saved_document_input(
+                            document,
+                            participants,
+                            cancel,
+                            pending,
+                            &extra,
+                            &mut |_| run(),
+                        )
                     },
-                )?;
-                value.ok_or_else(|| "saved metadata effect was not admitted".into())
+                )
             }
             Self::Native {
                 operation,
                 expected,
                 effects,
-            } => {
-                let mut action = Some(action);
-                let mut value = None;
-                effects.with_native_command_preparation_effect(
-                    operation,
-                    expected,
-                    &[],
-                    operation.cancel(),
-                    operation.shutdown(),
-                    &mut || {
-                        value = Some(action
-                            .take()
-                            .ok_or("native metadata admission was repeated")?(
-                        )?);
-                        Ok(())
-                    },
-                )?;
-                value.ok_or_else(|| "native metadata effect was not admitted".into())
-            }
+            } => admit_once(
+                action,
+                "native metadata admission was repeated",
+                "native metadata effect was not admitted",
+                |run| {
+                    effects.with_native_command_preparation_effect(
+                        operation,
+                        expected,
+                        &[],
+                        operation.cancel(),
+                        operation.shutdown(),
+                        run,
+                    )
+                },
+            ),
         }
     }
     fn check(&self) -> Result<(), String> {
@@ -313,213 +329,246 @@ impl PreparedRecent {
     }
 }
 
+macro_rules! impl_prepare_saved_variants {
+    (
+        $build:ident -> $ret:ty;
+        owned = $m_owned:ident,
+        many = $m_many:ident,
+        extra = $m_extra:ident,
+        recovery = $m_recovery:ident,
+        existing = $m_existing:ident $(,)?
+    ) => {
+        pub fn $m_owned(
+            &self,
+            origin: &NativeRequestOwner,
+            destination: &NativeRequestOwner,
+            cancel: &CancelToken,
+            pending: &CancelToken,
+            effects: &OwnedEffectsHost,
+        ) -> Result<$ret, String> {
+            self.$m_extra(origin, destination, &[], cancel, pending, &[], effects)
+        }
+
+        pub fn $m_many(
+            &self,
+            origin: &NativeRequestOwner,
+            destination: &NativeRequestOwner,
+            participants: &[NativeRequestOwner],
+            cancel: &CancelToken,
+            pending: &CancelToken,
+            effects: &OwnedEffectsHost,
+        ) -> Result<$ret, String> {
+            self.$m_extra(
+                origin,
+                destination,
+                participants,
+                cancel,
+                pending,
+                &[],
+                effects,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn $m_extra(
+            &self,
+            origin: &NativeRequestOwner,
+            destination: &NativeRequestOwner,
+            participants: &[NativeRequestOwner],
+            cancel: &CancelToken,
+            pending: &CancelToken,
+            additional: &[CancelToken],
+            effects: &OwnedEffectsHost,
+        ) -> Result<$ret, String> {
+            self.$build(
+                SavedAuthority::new_extra(
+                    origin.clone(),
+                    destination.clone(),
+                    participants.to_vec(),
+                    cancel.clone(),
+                    pending.clone(),
+                    additional.to_vec(),
+                    effects.clone(),
+                ),
+                || {
+                    self.host.prepare_recents_changed_many_owned_extra(
+                        origin,
+                        destination,
+                        participants,
+                        cancel,
+                        pending,
+                        additional,
+                        effects,
+                    )
+                },
+            )
+        }
+
+        pub fn $m_recovery(
+            &self,
+            receipt: &RecoverySeedReceipt,
+            receiver: &NativeRequestOwner,
+            cancel: &CancelToken,
+            pending: &CancelToken,
+            effects: &OwnedEffectsHost,
+        ) -> Result<$ret, String> {
+            self.$build(
+                SavedAuthority::recovery(
+                    receipt.clone(),
+                    receiver.clone(),
+                    cancel.clone(),
+                    pending.clone(),
+                    effects.clone(),
+                ),
+                || {
+                    self.host.prepare_recents_changed_recovery(
+                        receipt, receiver, cancel, pending, effects,
+                    )
+                },
+            )
+        }
+
+        pub fn $m_existing(
+            &self,
+            destination: &NativeSaveDestination,
+            participants: &[NativeRequestOwner],
+            cancel: &CancelToken,
+            pending: &CancelToken,
+            additional: &[CancelToken],
+            effects: &OwnedEffectsHost,
+        ) -> Result<$ret, String> {
+            self.$build(
+                SavedAuthority::existing(
+                    destination.clone(),
+                    participants.to_vec(),
+                    cancel.clone(),
+                    pending.clone(),
+                    additional.to_vec(),
+                    effects.clone(),
+                ),
+                || {
+                    self.host.prepare_recents_changed_existing_document(
+                        destination.binding(),
+                        participants,
+                        cancel,
+                        pending,
+                        additional,
+                        effects,
+                    )
+                },
+            )
+        }
+    };
+}
+
 impl Home {
-    /// Capture the actual menu recipient before any save continuation yields.
-    pub fn prepare_record_recent_file_owned(
+    fn prepare_recent(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        authority: impl Into<MetadataAuthority>,
+        refresh: impl FnOnce() -> Result<Option<OwnedHomeRefresh>, String>,
     ) -> Result<PreparedRecent, String> {
-        self.prepare_record_recent_file_many_owned(
-            origin,
-            destination,
-            &[],
-            cancel,
-            pending,
-            effects,
-        )
-    }
-
-    pub fn prepare_record_recent_file_many_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedRecent, String> {
-        self.prepare_record_recent_file_many_owned_extra(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            &[],
-            effects,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_record_recent_file_many_owned_extra(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedRecent, String> {
-        let authority = SavedAuthority::new_extra(
-            origin.clone(),
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-        );
+        let authority = authority.into();
         authority.check()?;
-        let refresh = self.host.prepare_recents_changed_many_owned_extra(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )?;
         Ok(PreparedRecent {
             path: self.recent_path.clone(),
             core: self.core.clone(),
-            authority: authority.into(),
-            refresh,
+            authority,
+            refresh: refresh()?,
         })
     }
 
-    pub fn prepare_record_recent_file_recovery(
+    fn prepare_moved(
         &self,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedRecent, String> {
-        let authority = SavedAuthority::recovery(
-            receipt.clone(),
-            receiver.clone(),
-            cancel.clone(),
-            pending.clone(),
-            effects.clone(),
-        );
+        authority: SavedAuthority,
+        refresh: impl FnOnce() -> Result<Option<OwnedHomeRefresh>, String>,
+    ) -> Result<PreparedMovedMetadata, String> {
         authority.check()?;
-        let refresh = self
-            .host
-            .prepare_recents_changed_recovery(receipt, receiver, cancel, pending, effects)?;
-        Ok(PreparedRecent {
-            path: self.recent_path.clone(),
+        Ok(PreparedMovedMetadata {
+            recent: self.recent_path.clone(),
+            starred: self.starred_path.clone(),
             core: self.core.clone(),
-            authority: authority.into(),
-            refresh,
+            authority,
+            refresh: refresh()?,
         })
     }
-    pub fn prepare_record_recent_file_existing_document(
-        &self,
-        destination: &shell_contract::ipc::NativeSaveDestination,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedRecent, String> {
-        let authority = SavedAuthority::existing(
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-        );
-        authority.check()?;
-        let refresh = self.host.prepare_recents_changed_existing_document(
-            destination.binding(),
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )?;
-        Ok(PreparedRecent {
-            path: self.recent_path.clone(),
-            core: self.core.clone(),
-            authority: authority.into(),
-            refresh,
-        })
+
+    impl_prepare_saved_variants! {
+        prepare_recent -> PreparedRecent;
+        owned = prepare_record_recent_file_owned,
+        many = prepare_record_recent_file_many_owned,
+        extra = prepare_record_recent_file_many_owned_extra,
+        recovery = prepare_record_recent_file_recovery,
+        existing = prepare_record_recent_file_existing_document,
+    }
+
+    impl_prepare_saved_variants! {
+        prepare_moved -> PreparedMovedMetadata;
+        owned = prepare_moved_metadata_owned,
+        many = prepare_moved_metadata_many_owned,
+        extra = prepare_moved_metadata_many_owned_extra,
+        recovery = prepare_moved_metadata_recovery,
+        existing = prepare_moved_metadata_existing_document,
     }
 
     /// Bind post-open metadata to the actual loaded target and its Drive lineage.
     pub fn prepare_record_recent_file_saved_document(
         &self,
-        document: &shell_contract::ipc::NativeSavedDocument,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        document: &NativeSavedDocument,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        effects: &OwnedEffectsHost,
     ) -> Result<PreparedRecent, String> {
-        let authority = MetadataAuthority::SavedDocument {
-            document: document.clone(),
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-            effects: effects.clone(),
-        };
-        authority.check()?;
-        let refresh = self.host.prepare_recents_changed_saved_document(
-            document,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )?;
-        Ok(PreparedRecent {
-            path: self.recent_path.clone(),
-            core: self.core.clone(),
-            authority,
-            refresh,
-        })
+        self.prepare_recent(
+            MetadataAuthority::SavedDocument {
+                document: document.clone(),
+                participants: participants.to_vec(),
+                cancel: cancel.clone(),
+                pending: pending.clone(),
+                additional: additional.to_vec(),
+                effects: effects.clone(),
+            },
+            || {
+                self.host.prepare_recents_changed_saved_document(
+                    document,
+                    participants,
+                    cancel,
+                    pending,
+                    additional,
+                    effects,
+                )
+            },
+        )
     }
 
     pub fn prepare_record_recent_file_native(
         &self,
-        operation: &shell_contract::ipc::NativeInvocationOperation,
-        expected: &shell_contract::ipc::NativeEditorCommand,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        operation: &NativeInvocationOperation,
+        expected: &NativeEditorCommand,
+        effects: &OwnedEffectsHost,
     ) -> Result<PreparedRecent, String> {
-        if !matches!(
-            expected,
-            shell_contract::ipc::NativeEditorCommand::OpenFile { .. }
-        ) {
+        if !matches!(expected, NativeEditorCommand::OpenFile { .. }) {
             return Err("The native command does not select a file".into());
         }
-        let authority = MetadataAuthority::Native {
-            operation: operation.clone(),
-            expected: expected.clone(),
-            effects: effects.clone(),
-        };
-        authority.check()?;
-        let refresh = self
-            .host
-            .prepare_recents_changed_native(operation, expected, effects)?;
-        Ok(PreparedRecent {
-            path: self.recent_path.clone(),
-            core: self.core.clone(),
-            authority,
-            refresh,
-        })
+        self.prepare_recent(
+            MetadataAuthority::Native {
+                operation: operation.clone(),
+                expected: expected.clone(),
+                effects: effects.clone(),
+            },
+            || {
+                self.host
+                    .prepare_recents_changed_native(operation, expected, effects)
+            },
+        )
     }
 }
 
 pub struct PreparedMovedMetadata {
     recent: String,
     starred: String,
-    core: Arc<dyn shell_contract::runtime::Thread>,
+    core: Arc<dyn Thread>,
     authority: SavedAuthority,
     refresh: Option<OwnedHomeRefresh>,
 }
@@ -544,8 +593,7 @@ impl PreparedMovedMetadata {
             core,
             move |result| {
                 if let Err(error) = result {
-                    done(Err(error));
-                    return;
+                    return done(Err(error));
                 }
                 let checked = next_authority.clone();
                 owned(
@@ -555,12 +603,10 @@ impl PreparedMovedMetadata {
                     next_core,
                     move |result| {
                         if let Err(error) = result {
-                            done(Err(error));
-                            return;
+                            return done(Err(error));
                         }
                         if let Err(error) = checked.check() {
-                            done(Err(Failure::Authority(error)));
-                            return;
+                            return done(Err(Failure::Authority(error)));
                         }
                         match refresh {
                             Some(refresh) => refresh(Box::new(move |result| {
@@ -572,140 +618,6 @@ impl PreparedMovedMetadata {
                 );
             },
         );
-    }
-}
-
-impl Home {
-    pub fn prepare_moved_metadata_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedMovedMetadata, String> {
-        self.prepare_moved_metadata_many_owned(origin, destination, &[], cancel, pending, effects)
-    }
-
-    pub fn prepare_moved_metadata_many_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedMovedMetadata, String> {
-        self.prepare_moved_metadata_many_owned_extra(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            &[],
-            effects,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_moved_metadata_many_owned_extra(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedMovedMetadata, String> {
-        let authority = SavedAuthority::new_extra(
-            origin.clone(),
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-        );
-        authority.check()?;
-        let refresh = self.host.prepare_recents_changed_many_owned_extra(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )?;
-        Ok(PreparedMovedMetadata {
-            recent: self.recent_path.clone(),
-            starred: self.starred_path.clone(),
-            core: self.core.clone(),
-            authority,
-            refresh,
-        })
-    }
-
-    pub fn prepare_moved_metadata_recovery(
-        &self,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedMovedMetadata, String> {
-        let authority = SavedAuthority::recovery(
-            receipt.clone(),
-            receiver.clone(),
-            cancel.clone(),
-            pending.clone(),
-            effects.clone(),
-        );
-        authority.check()?;
-        let refresh = self
-            .host
-            .prepare_recents_changed_recovery(receipt, receiver, cancel, pending, effects)?;
-        Ok(PreparedMovedMetadata {
-            recent: self.recent_path.clone(),
-            starred: self.starred_path.clone(),
-            core: self.core.clone(),
-            authority,
-            refresh,
-        })
-    }
-    pub fn prepare_moved_metadata_existing_document(
-        &self,
-        destination: &shell_contract::ipc::NativeSaveDestination,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<PreparedMovedMetadata, String> {
-        let authority = SavedAuthority::existing(
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-        );
-        authority.check()?;
-        let refresh = self.host.prepare_recents_changed_existing_document(
-            destination.binding(),
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )?;
-        Ok(PreparedMovedMetadata {
-            recent: self.recent_path.clone(),
-            starred: self.starred_path.clone(),
-            core: self.core.clone(),
-            authority,
-            refresh,
-        })
     }
 }
 

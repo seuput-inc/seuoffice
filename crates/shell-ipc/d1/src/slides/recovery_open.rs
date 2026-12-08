@@ -1,5 +1,6 @@
 use super::super::engine::{PreparedOpen, RenderOwner};
-use super::super::state::{App, DeckHandle, PendingRecoverySeed, SlideSession, StagedBinding};
+use super::super::state::{App, DeckHandle, SlideSession, StagedBinding};
+use crate::owned_recovery::{self, RecoveryApplying, RecoveryOpenPolicy};
 use crate::value::{obj, thrown};
 use main_core::packages::electron_utils::atomic_write::owned::{Admission, admitted, write_json};
 use main_core::packages::electron_utils::recovery_contract::{
@@ -7,13 +8,26 @@ use main_core::packages::electron_utils::recovery_contract::{
 };
 use main_core::packages::electron_utils::recovery_store::{
     RecoveryAdoptOptions, RecoveryAdoptPlan, RecoveryCopyState, RecoveryIdentity,
-    RecoveryPinnedRead, RecoveryPinnedSnapshot, RecoveryStore, recovery_copy_path,
+    RecoveryPinnedRead, RecoveryPinnedSnapshot, recovery_copy_path,
 };
 use main_core::packages::electron_utils::save_conflict::{SaveDiskState, record_disk_state};
 use main_core::shell::renderer_disposal::Failure;
 use shell_contract::hosts::OwnedEffectsHost;
 use shell_contract::ipc::{CallContext, RecoveryOpenTarget};
 use shell_contract::{IpcError, IpcValue, Surface, ViewId};
+
+const POLICY: RecoveryOpenPolicy = RecoveryOpenPolicy {
+    view_mismatch: "The recovery target does not match the presentation",
+    with_browser_owner: false,
+    reject_if_active: None,
+    replaced_on_finish: "The recovery request was replaced",
+    consumed_on_finish: "The recovery seed was consumed",
+    seed_released: "The recovery seed was released",
+    target_released: "The presentation recovery target was released",
+    view_closed: "The presentation view was closed",
+    watch_seed_losses: false,
+    remove_seed_on_finish_err: true,
+};
 
 pub(crate) enum PreparedRecovery {
     File {
@@ -32,14 +46,6 @@ pub(crate) enum PreparedRecovery {
     },
 }
 
-pub(crate) struct RecoveryApplying {
-    token: String,
-    receipt: shell_contract::ipc::RecoverySeedReceipt,
-    session: u64,
-    document: shell_contract::runtime::RendererGeneration,
-    _loss: shell_contract::runtime::CancelSubscription,
-}
-
 pub(crate) fn initialized(
     app: &App,
     cx: &CallContext,
@@ -48,22 +54,16 @@ pub(crate) fn initialized(
     if let Some(result) = super::super::saved_load::initialized(app, cx, &args) {
         return result;
     }
-    let token = args
-        .str(0)
-        .ok_or_else(|| thrown("The recovery acknowledgement token is required"))?;
-    let ok = matches!(args.get(1), IpcValue::Bool(true));
-    let error = args
-        .str(2)
-        .unwrap_or("The presentation could not be initialized")
-        .to_owned();
-    let mut owner = super::super::session::render_owner(cx)?;
-    let effects = effects(app).map_err(thrown)?;
-    let receipt = app
-        .state
-        .borrow()
-        .recovery_applying
-        .get(&cx.sender.view)
-        .map(|pending| pending.receipt.clone())
+    let (token, ok, error) = owned_recovery::parse_initialized_args(
+        &args,
+        "The recovery acknowledgement token is required",
+        "The presentation could not be initialized",
+    )?;
+    let owner = super::super::session::render_owner(cx)?;
+    let effects = owned_recovery::effects(&app.services).map_err(thrown)?;
+    let book = app.state.borrow().recovery_open.clone();
+    let receipt = book
+        .with_applying(cx.sender.view, |p| p.receipt.clone())
         .ok_or_else(|| thrown("No presentation recovery is awaiting initialization"))?;
     let authority_snapshot = receipt.target().authority_snapshot().map_err(thrown)?;
     let mut document = None;
@@ -77,81 +77,47 @@ pub(crate) fn initialized(
             &cx.cancel,
             &mut || {
                 let state = app.state.borrow();
-                let current = state
-                    .recovery_applying
-                    .get(&cx.sender.view)
-                    .ok_or("No presentation recovery is awaiting initialization")?;
-                if current.token != token
-                    || !state
-                        .session(cx.sender.view)
-                        .is_some_and(|session| session.id == current.session)
-                    || !state
-                        .save_lifetime(cx.sender.view)
-                        .is_some_and(|document| document.same_generation(&current.document))
-                {
-                    return Err(
-                        "The recovery acknowledgement belongs to another presentation".into(),
-                    );
-                }
-                document = Some(current.document.clone());
+                let doc = book
+                    .with_applying(cx.sender.view, |current| -> Result<_, String> {
+                        if current.token != token
+                            || !state
+                                .session(cx.sender.view)
+                                .is_some_and(|session| session.id == current.meta)
+                            || !state
+                                .save_lifetime(cx.sender.view)
+                                .is_some_and(|doc| doc.same_generation(&current.document))
+                        {
+                            return Err(
+                                "The recovery acknowledgement belongs to another presentation"
+                                    .into(),
+                            );
+                        }
+                        Ok(current.document.clone())
+                    })
+                    .ok_or("No presentation recovery is awaiting initialization")??;
+                document = Some(doc);
                 Ok(())
             },
         )
         .map_err(thrown)?;
     let document = document.ok_or_else(|| thrown("The presentation document was released"))?;
-    if owner
-        .context
-        .document_lease()
-        .is_some_and(|captured| !captured.same_generation(&document))
-    {
-        return Err(thrown(
-            "The recovery acknowledgement belongs to another document",
-        ));
-    }
-    owner.context = owner.context.with_document_lease(document);
-    effects
-        .settle_recovery_seed_snapshot(
-            &receipt,
-            &authority_snapshot,
-            &owner,
-            &cx.cancel,
-            if ok { Ok(()) } else { Err(error) },
-        )
-        .map_err(thrown)?;
-    let mut state = app.state.borrow_mut();
-    if state
-        .recovery_applying
-        .get(&cx.sender.view)
-        .is_some_and(|pending| pending.token == token)
-    {
-        state.recovery_applying.remove(&cx.sender.view);
-    }
+    owned_recovery::settle_recovery_initialized(
+        &app.services,
+        &receipt,
+        Some(&authority_snapshot),
+        owner,
+        document,
+        &cx.cancel,
+        ok,
+        error,
+    )?;
+    book.clear_applying_if(cx.sender.view, token);
     Ok(IpcValue::Null)
 }
 
 pub(crate) fn abandon(app: &App, view: ViewId) {
-    let pending = app.state.borrow_mut().recovery_applying.remove(&view);
-    let receipt = pending.map(|pending| pending.receipt).or_else(|| {
-        app.state
-            .borrow_mut()
-            .recovery_seeds
-            .remove(&view)
-            .and_then(|(_, receipt, _)| receipt)
-    });
-    if let Some(receipt) = receipt
-        && let Ok(notification) =
-            receipt.fail_after_loss("The presentation recovery target was released".into())
-    {
-        notification.notify();
-    }
-}
-
-fn effects(app: &App) -> Result<OwnedEffectsHost, String> {
-    app.services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .cloned()
-        .ok_or_else(|| "The native recovery effect host is unavailable".into())
+    let book = app.state.borrow().recovery_open.clone();
+    book.cancel(view, POLICY);
 }
 
 fn start(
@@ -161,159 +127,46 @@ fn start(
     snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
     done: RecoveryOpenDone,
 ) -> Option<(u64, Admission)> {
-    if view != target.view() {
-        done(Err(Failure(
-            "The recovery target does not match the presentation".into(),
-        )));
-        return None;
-    }
-    let effects = match effects(app) {
-        Ok(effects) => effects,
-        Err(error) => {
-            done(Err(Failure(error)));
-            return None;
-        }
-    };
-    let mut done = Some(done);
-    let mut previous = None;
-    let mut ticket = None;
-    let admitted = effects.with_recovery_seed_snapshot(target, &snapshot, &mut || {
-        let mut state = app.state.borrow_mut();
-        state.next_ticket = state
-            .next_ticket
-            .checked_add(1)
-            .ok_or("The recovery request sequence is exhausted")?;
-        let id = state.next_ticket;
-        previous = state.pending_recovery_seeds.insert(
-            view,
-            PendingRecoverySeed {
-                ticket: id,
-                target: target.clone(),
-                snapshot: snapshot.clone(),
-                done: done.take().ok_or("The recovery completion was consumed")?,
-                subscriptions: Vec::new(),
-            },
-        );
-        state.recovery_seeds.remove(&view);
-        ticket = Some(id);
-        Ok(())
-    });
-    if let Some(previous) = previous {
-        (previous.done)(Err(Failure("The recovery request was replaced".into())));
-    }
-    if let Err(error) = admitted {
-        if let Some(done) = done {
-            done(Err(Failure(error)));
-        }
-        return None;
-    }
-    let ticket = ticket?;
-    let mut subscriptions = Vec::new();
-    for loss in crate::owned_recovery::recovery_losses(target, &snapshot) {
-        let services = app.services.clone();
-        let index = app.registry_index;
-        subscriptions.push(loss.on_cancel(move || {
-            super::super::post_to(&services, index, move |app| {
+    let index = app.registry_index;
+    let book = app.state.borrow().recovery_open.clone();
+    book.begin(
+        &app.services,
+        view,
+        target,
+        snapshot,
+        done,
+        POLICY,
+        || {
+            let mut state = app.state.borrow_mut();
+            state.next_ticket = state
+                .next_ticket
+                .checked_add(1)
+                .ok_or("The recovery request sequence is exhausted")?;
+            Ok(state.next_ticket)
+        },
+        move |ticket| {
+            super::super::with_app(index, |app| {
                 finish(
                     app,
                     view,
                     ticket,
                     Err("The recovery operation was released".into()),
                 );
-            })
-        }));
-    }
-    {
-        let mut state = app.state.borrow_mut();
-        let pending = state
-            .pending_recovery_seeds
-            .get_mut(&view)
-            .filter(|pending| pending.ticket == ticket)?;
-        pending.subscriptions = subscriptions;
-    }
-    Some((
-        ticket,
-        crate::owned_recovery::seed_admission(effects, target.clone(), snapshot),
-    ))
+            });
+        },
+    )
 }
 
 fn current(app: &App, view: ViewId, ticket: u64) -> Option<RecoveryOpenTarget> {
     app.state
         .borrow()
-        .pending_recovery_seeds
-        .get(&view)
-        .filter(|pending| pending.ticket == ticket)
-        .map(|pending| pending.target.clone())
+        .recovery_open
+        .preparing_target(view, ticket)
 }
 
 fn finish(app: &App, view: ViewId, ticket: u64, result: Result<PreparedRecovery, String>) {
-    let (target, snapshot) = {
-        let state = app.state.borrow();
-        let Some(pending) = state
-            .pending_recovery_seeds
-            .get(&view)
-            .filter(|pending| pending.ticket == ticket)
-        else {
-            return;
-        };
-        (pending.target.clone(), pending.snapshot.clone())
-    };
-    let mut pending = None;
-    let result = result.and_then(|prepared| {
-        let effects = effects(app)?;
-        let mut prepared = Some(prepared);
-        let receipt = effects.commit_recovery_seed_snapshot(&target, &snapshot, &mut || {
-            let mut state = app.state.borrow_mut();
-            if !state
-                .pending_recovery_seeds
-                .get(&view)
-                .is_some_and(|pending| {
-                    pending.ticket == ticket && pending.target.same_binding(&target)
-                })
-            {
-                return Err("The recovery request was replaced".into());
-            }
-            pending = state.pending_recovery_seeds.remove(&view);
-            state.recovery_seeds.insert(
-                view,
-                (
-                    target.clone(),
-                    None,
-                    prepared.take().ok_or("The recovery seed was consumed")?,
-                ),
-            );
-            Ok(())
-        })?;
-        let mut state = app.state.borrow_mut();
-        let entry = state
-            .recovery_seeds
-            .get_mut(&view)
-            .filter(|(queued, _, _)| queued.same_binding(&target))
-            .ok_or("The recovery seed was released")?;
-        entry.1 = Some(receipt);
-        Ok(())
-    });
-    if result.is_err() {
-        let mut state = app.state.borrow_mut();
-        if state
-            .pending_recovery_seeds
-            .get(&view)
-            .is_some_and(|pending| pending.ticket == ticket)
-        {
-            pending = state.pending_recovery_seeds.remove(&view);
-        }
-        if state
-            .recovery_seeds
-            .get(&view)
-            .is_some_and(|(queued, _, _)| queued.same_binding(&target))
-        {
-            state.recovery_seeds.remove(&view);
-        }
-    }
-    if let Some(pending) = pending {
-        drop(pending.subscriptions);
-        (pending.done)(result.map_err(Failure));
-    }
+    let book = app.state.borrow().recovery_open.clone();
+    book.finish(&app.services, view, ticket, result, POLICY, |_| Ok(()));
 }
 
 fn copy_state(
@@ -323,12 +176,7 @@ fn copy_state(
     admission: &Admission,
 ) -> Result<(), String> {
     let copy = recovery_copy_path(directory, identity).map_err(|error| error.message)?;
-    if let Some(metadata) = RecoveryStore::prepare_copy_state_from_path(identity, &copy, state) {
-        metadata
-            .write_via(&mut |path, json| write_json(path, json, admission.clone()).map(|()| true))
-            .map_err(|error| error.message)?;
-    }
-    Ok(())
+    owned_recovery::set_copy_state_admitted(identity, &copy, state, admission)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,19 +244,14 @@ fn repair_failed_copy(
                     failure.message
                 ),
             }
-            if effects
-                .settle_recovery_seed_snapshot(
-                    &receipt,
-                    &authority_snapshot,
-                    &owner,
-                    &cancel,
-                    Err(error.message.clone()),
-                )
-                .is_err()
-                && let Ok(notification) = receipt.fail_after_loss(error.message.clone())
-            {
-                notification.notify();
-            }
+            owned_recovery::settle_or_fail_receipt(
+                &effects,
+                &receipt,
+                Some(&authority_snapshot),
+                &owner,
+                &cancel,
+                &error.message,
+            );
             responder.reply(Err(error));
             app.pump();
         });
@@ -638,15 +481,10 @@ impl
         target: &RecoveryOpenTarget,
         done: RecoveryOpenDone,
     ) {
-        let snapshot = match target.authority_snapshot() {
+        let snapshot = match owned_recovery::validate_open_file(target, Surface::Slides, request) {
             Ok(snapshot) => snapshot,
             Err(error) => return done(Err(Failure(error))),
         };
-        if let Err(error) =
-            crate::owned_recovery::check_selected_file(&snapshot, Surface::Slides, request)
-        {
-            return done(Err(Failure(error)));
-        }
         let Some((ticket, admission)) = start(&self.0, *view, target, snapshot.clone(), done)
         else {
             return;
@@ -673,15 +511,10 @@ impl
         target: &RecoveryOpenTarget,
         done: RecoveryOpenDone,
     ) {
-        let snapshot = match target.authority_snapshot() {
+        let snapshot = match owned_recovery::validate_open_copy(target, Surface::Slides, request) {
             Ok(snapshot) => snapshot,
             Err(error) => return done(Err(Failure(error))),
         };
-        if let Err(error) =
-            crate::owned_recovery::check_selected_copy(&snapshot, Surface::Slides, request)
-        {
-            return done(Err(Failure(error)));
-        }
         let Some((ticket, admission)) = start(&self.0, *view, target, snapshot.clone(), done)
         else {
             return;
@@ -765,26 +598,18 @@ pub(crate) fn consume(
 ) -> Result<Option<IpcValue>, IpcError> {
     let view = cx.sender.view;
     let owner = super::super::session::render_owner(cx)?;
-    let queued = app
-        .state
-        .borrow()
-        .recovery_seeds
-        .get(&view)
-        .map(|(target, receipt, _)| (target.clone(), receipt.clone()));
-    let Some((target, receipt)) = queued else {
-        if app
-            .state
-            .borrow()
-            .pending_recovery_seeds
-            .contains_key(&view)
-        {
+    let book = app.state.borrow().recovery_open.clone();
+    let queued = match book.with_seed(view, |s| (s.target.clone(), s.receipt.clone())) {
+        Some(pair) => pair,
+        None if book.is_preparing(view) => {
             return Err(thrown("The recovery input has not finished preparing"));
         }
-        return Ok(None);
+        None => return Ok(None),
     };
+    let (target, receipt) = queued;
     let receipt = receipt.ok_or_else(|| thrown("The recovery queue has not committed"))?;
     let authority_snapshot = target.authority_snapshot().map_err(thrown)?;
-    let effects = effects(app).map_err(thrown)?;
+    let effects = owned_recovery::effects(&app.services).map_err(thrown)?;
     let mut prepared = None;
     effects
         .with_recovery_open_snapshot(
@@ -802,18 +627,13 @@ pub(crate) fn consume(
                 {
                     return Err("The recovery renderer was replaced".into());
                 }
-                let mut state = app.state.borrow_mut();
-                if !state
-                    .recovery_seeds
-                    .get(&view)
-                    .is_some_and(|(queued, _, _)| queued.same_binding(&target))
+                if !book
+                    .with_seed(view, |seed| seed.target.same_binding(&target))
+                    .unwrap_or(false)
                 {
                     return Err("The recovery seed was already consumed".into());
                 }
-                prepared = state
-                    .recovery_seeds
-                    .remove(&view)
-                    .map(|(_, _, prepared)| prepared);
+                prepared = book.take_seed(view).map(|seed| seed.prepared);
                 Ok(())
             },
         )
@@ -898,26 +718,20 @@ pub(crate) fn consume(
             .cloned()
             .ok_or_else(|| thrown("The presentation document was released"))?;
         let token = app.shell.random_uuid();
-        let IpcValue::Object(fields) = &mut result else {
-            return Err(thrown("The presentation open result is invalid"));
-        };
-        fields.push(("recoveryToken".into(), IpcValue::String(token.clone())));
-        let loss_receipt = receipt.clone();
-        let loss = document.loss_token().on_cancel(move || {
-            if let Ok(notification) =
-                loss_receipt.fail_after_loss("The presentation document was replaced".into())
-            {
-                notification.notify();
-            }
-        });
-        app.state.borrow_mut().recovery_applying.insert(
+        owned_recovery::attach_recovery_token(&mut result, &token)?;
+        let loss = owned_recovery::watch_document_loss(
+            &document,
+            &receipt,
+            "The presentation document was replaced",
+        );
+        book.set_applying(
             view,
             RecoveryApplying {
                 token,
                 receipt: receipt.clone(),
-                session: session_id,
                 document,
-                _loss: loss,
+                meta: session_id,
+                _losses: vec![loss],
             },
         );
         Ok(result)
@@ -942,19 +756,14 @@ pub(crate) fn consume(
                 );
                 return Ok(None);
             }
-            if effects
-                .settle_recovery_seed_snapshot(
-                    &receipt,
-                    &authority_snapshot,
-                    &owner,
-                    &cx.cancel,
-                    Err(error.message.clone()),
-                )
-                .is_err()
-                && let Ok(notification) = receipt.fail_after_loss(error.message.clone())
-            {
-                notification.notify();
-            }
+            owned_recovery::settle_or_fail_receipt(
+                &effects,
+                &receipt,
+                Some(&authority_snapshot),
+                &owner,
+                &cx.cancel,
+                &error.message,
+            );
             Err(error)
         }
     }

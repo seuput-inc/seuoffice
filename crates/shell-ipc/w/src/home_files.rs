@@ -15,7 +15,7 @@ pub use saved_metadata::{Failure as SavedMetadataFailure, PreparedMovedMetadata,
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,10 +29,9 @@ use main_core::docs::starred_files::{
 use main_core::node_fs::NodeError;
 use main_core::packages::electron_utils::atomic_write::write_json_atomic;
 use main_core::packages::electron_utils::default_save_dir::{
-    PathProvider, Thrown as SaveDirThrown, configured_default_save_dir, default_save_dir_fallback,
+    configured_default_save_dir, default_save_dir_fallback,
 };
-use main_core::packages::electron_utils::dialog_memory::{Dialog, show_open_dialog_with_memory};
-use main_core::packages::electron_utils::message_box::ParentWindow;
+use main_core::packages::electron_utils::dialog_memory::show_open_dialog_with_memory;
 use main_core::packages::i18n::{Lang, install_lang, normalize_lang};
 use main_core::shell::app_routing::rename_stays_in_app;
 use main_core::shell::app_settings::{read_app_settings, write_app_setting};
@@ -56,15 +55,21 @@ use main_core::shell::recent_files::{
 use main_core::shell::rename_validation::{is_same_file, is_valid_raw_rename_name};
 use main_core::shell::tab_duplicate::{DuplicateFileDeps, duplicate_document_file};
 use shell_contract::error::IpcError;
-use shell_contract::hosts::{FileDialog, FileFilter, MessageBox as MessageBoxOptions};
-use shell_contract::ipc::{CallContext, RegisterError};
-use shell_contract::ipc::{ChannelKind, EventSink, Handler, Registry, Responder, Target};
+use shell_contract::hosts::{MessageBox as MessageBoxOptions, OwnedEffectsHost};
+use shell_contract::ipc::{
+    CallContext, EventSink, NativeEditorCommand, NativeExistingDocumentBinding,
+    NativeInvocationOperation, NativeRequestOwner, NativeSavedDocument, RecoverySeedReceipt,
+    RegisterError, Registry, Responder, Target,
+};
 use shell_contract::provided::Provided;
-use shell_contract::runtime::{AppPaths, PathName, Services};
+use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services};
 use shell_contract::slides::SlidesTemplateSelectionHooks;
 use shell_contract::{Batch, DialogsHost, IpcValue, MainWindowHost, OsShellHost, WindowId};
+use shell_ipc_common::adapters::{HostDialog, Parent, Paths};
+use shell_ipc_common::route::register_routes;
+use shell_ipc_common::value::{named_error, string as text, strings, thrown as error};
 
-use crate::handle;
+use crate::convert::node_error;
 use crate::shared_dialog::with_shared_memory;
 
 // ---- hosts -----------------------------------------------------------------
@@ -81,8 +86,8 @@ pub trait HomeFiles: Send + Sync {
     fn open_document_path_owned(
         &self,
         path: String,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
+        origin: NativeRequestOwner,
+        cancel: CancelToken,
         done: Box<dyn FnOnce(Result<Option<shell_contract::ViewId>, String>) + Send>,
     );
     /// `handleDroppedFiles(paths, droppedFilesDeps())`
@@ -105,63 +110,63 @@ pub trait HomeFiles: Send + Sync {
     fn recents_changed(&self);
     fn prepare_recents_changed_owned(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     fn prepare_recents_changed_many_owned(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     #[allow(clippy::too_many_arguments)]
     fn prepare_recents_changed_many_owned_extra(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     fn prepare_recents_changed_recovery(
         &self,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        receipt: &RecoverySeedReceipt,
+        receiver: &NativeRequestOwner,
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     fn prepare_recents_changed_native(
         &self,
-        operation: &shell_contract::ipc::NativeInvocationOperation,
-        expected: &shell_contract::ipc::NativeEditorCommand,
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        operation: &NativeInvocationOperation,
+        expected: &NativeEditorCommand,
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     fn prepare_recents_changed_existing_document(
         &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        binding: &NativeExistingDocumentBinding,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     fn prepare_recents_changed_saved_document(
         &self,
-        document: &shell_contract::ipc::NativeSavedDocument,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
+        document: &NativeSavedDocument,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        effects: &OwnedEffectsHost,
     ) -> Result<Option<OwnedHomeRefresh>, String>;
     /// `spawn('explorer.exe', ['shell:RecycleBin'])`, Windows only
     fn open_recycle_bin(&self);
@@ -258,63 +263,55 @@ enum Msg {
 }
 
 fn tm(lang: Lang, key: Msg) -> &'static str {
-    let ko = lang == Lang::Ko;
-    match key {
-        Msg::BadArgs if ko => "잘못된 인수입니다",
-        Msg::BadArgs => "Invalid arguments",
-        Msg::BadName if ko => "파일 이름이 잘못되었습니다",
-        Msg::BadName => "Invalid file name",
-        Msg::BadExtension if ko => "지원하지 않는 확장자이며 파일을 열 수 없게 됩니다",
-        Msg::BadExtension => "That extension is not supported, and the file would no longer open",
-        Msg::Missing if ko => "파일을 찾을 수 없습니다",
-        Msg::Missing => "File not found",
-        Msg::Exists if ko => "같은 이름의 파일이 이미 있습니다",
-        Msg::Exists => "A file with that name already exists",
-        Msg::RenameFailed if ko => "이름 바꾸기에 실패했습니다",
-        Msg::RenameFailed => "Rename failed",
-        Msg::DlgOpenTitle if ko => "파일 열기",
-        Msg::DlgOpenTitle => "Open File",
-        Msg::FilterSupported if ko => "지원되는 파일",
-        Msg::FilterSupported => "Supported Files",
-        Msg::FilterWord if ko => "Word 문서",
-        Msg::FilterWord => "Word Documents",
-        Msg::FilterOdt if ko => "OpenDocument 텍스트",
-        Msg::FilterOdt => "OpenDocument Text",
-        Msg::FilterExcel if ko => "Excel 통합 문서",
-        Msg::FilterExcel => "Excel Workbooks",
-        Msg::FilterPpt if ko => "PowerPoint 프레젠테이션",
-        Msg::FilterPpt => "PowerPoint Presentations",
-        Msg::FilterPdf if ko => "PDF 문서",
-        Msg::FilterPdf => "PDF Documents",
-        Msg::FilterMarkdown if ko => "텍스트 파일 (Markdown, TXT, JSON)",
-        Msg::FilterMarkdown => "Text Files (Markdown, TXT, JSON)",
-        Msg::FilterHtml if ko => "HTML 문서",
-        Msg::FilterHtml => "HTML Documents",
-        Msg::FilterMindmap if ko => "마인드맵 (XMind, FreeMind, Freeplane)",
-        Msg::FilterMindmap => "Mind Maps (XMind, FreeMind, Freeplane)",
-        Msg::FilterHwp if ko => "한글 문서 (HWP, HWPX)",
-        Msg::FilterHwp => "HWP Documents (HWP, HWPX)",
-        Msg::FilterEpub if ko => "전자책 (EPUB)",
-        Msg::FilterEpub => "E-books (EPUB)",
-        Msg::FilterDiagram if ko => "다이어그램 (draw.io, VSDX)",
-        Msg::FilterDiagram => "Diagrams (draw.io, VSDX)",
-        Msg::DlgAddFolderRoot if ko => "홈에 폴더 추가",
-        Msg::DlgAddFolderRoot => "Add Folder to Home",
-        Msg::FolderRootUnusable if ko => "선택한 폴더를 읽을 수 없습니다",
-        Msg::FolderRootUnusable => "The selected folder cannot be read",
-        Msg::CopySuffix if ko => "복사본",
-        Msg::CopySuffix => "copy",
-        Msg::DuplicateFailed if ko => "파일을 복제할 수 없습니다",
-        Msg::DuplicateFailed => "Could not duplicate the file",
-        Msg::SaveDirFallbackTitle if ko => "문서 폴더에 저장할 수 없습니다",
-        Msg::SaveDirFallbackTitle => "Can't save to the Documents folder",
-        Msg::SaveDirFallbackDetail if ko => {
-            "{blocked} 폴더를 만들거나 쓰지 못해서, 새 파일은 {using}에 저장합니다. Windows 보안의 \"제어된 폴더 액세스\"가 막은 것이라면 \"제어된 폴더 액세스를 통해 앱 허용\"에 SeuOffice를 추가한 뒤 앱을 다시 시작하세요. 설정 → 일반 → 저장 위치에서 다른 폴더를 고를 수도 있습니다."
-        }
-        Msg::SaveDirFallbackDetail => {
-            "SeuOffice could not create or write {blocked}, so new files are saved in {using}. If Windows Security's \"Controlled folder access\" blocked it, add SeuOffice under \"Allow an app through Controlled folder access\" and restart the app. You can also pick another folder in Settings → General → Save Location."
-        }
-    }
+    let (ko, en) = match key {
+        Msg::BadArgs => ("잘못된 인수입니다", "Invalid arguments"),
+        Msg::BadName => ("파일 이름이 잘못되었습니다", "Invalid file name"),
+        Msg::BadExtension => (
+            "지원하지 않는 확장자이며 파일을 열 수 없게 됩니다",
+            "That extension is not supported, and the file would no longer open",
+        ),
+        Msg::Missing => ("파일을 찾을 수 없습니다", "File not found"),
+        Msg::Exists => (
+            "같은 이름의 파일이 이미 있습니다",
+            "A file with that name already exists",
+        ),
+        Msg::RenameFailed => ("이름 바꾸기에 실패했습니다", "Rename failed"),
+        Msg::DlgOpenTitle => ("파일 열기", "Open File"),
+        Msg::FilterSupported => ("지원되는 파일", "Supported Files"),
+        Msg::FilterWord => ("Word 문서", "Word Documents"),
+        Msg::FilterOdt => ("OpenDocument 텍스트", "OpenDocument Text"),
+        Msg::FilterExcel => ("Excel 통합 문서", "Excel Workbooks"),
+        Msg::FilterPpt => ("PowerPoint 프레젠테이션", "PowerPoint Presentations"),
+        Msg::FilterPdf => ("PDF 문서", "PDF Documents"),
+        Msg::FilterMarkdown => (
+            "텍스트 파일 (Markdown, TXT, JSON)",
+            "Text Files (Markdown, TXT, JSON)",
+        ),
+        Msg::FilterHtml => ("HTML 문서", "HTML Documents"),
+        Msg::FilterMindmap => (
+            "마인드맵 (XMind, FreeMind, Freeplane)",
+            "Mind Maps (XMind, FreeMind, Freeplane)",
+        ),
+        Msg::FilterHwp => ("한글 문서 (HWP, HWPX)", "HWP Documents (HWP, HWPX)"),
+        Msg::FilterEpub => ("전자책 (EPUB)", "E-books (EPUB)"),
+        Msg::FilterDiagram => ("다이어그램 (draw.io, VSDX)", "Diagrams (draw.io, VSDX)"),
+        Msg::DlgAddFolderRoot => ("홈에 폴더 추가", "Add Folder to Home"),
+        Msg::FolderRootUnusable => (
+            "선택한 폴더를 읽을 수 없습니다",
+            "The selected folder cannot be read",
+        ),
+        Msg::CopySuffix => ("복사본", "copy"),
+        Msg::DuplicateFailed => ("파일을 복제할 수 없습니다", "Could not duplicate the file"),
+        Msg::SaveDirFallbackTitle => (
+            "문서 폴더에 저장할 수 없습니다",
+            "Can't save to the Documents folder",
+        ),
+        Msg::SaveDirFallbackDetail => (
+            "{blocked} 폴더를 만들거나 쓰지 못해서, 새 파일은 {using}에 저장합니다. Windows 보안의 \"제어된 폴더 액세스\"가 막은 것이라면 \"제어된 폴더 액세스를 통해 앱 허용\"에 SeuOffice를 추가한 뒤 앱을 다시 시작하세요. 설정 → 일반 → 저장 위치에서 다른 폴더를 고를 수도 있습니다.",
+            "SeuOffice could not create or write {blocked}, so new files are saved in {using}. If Windows Security's \"Controlled folder access\" blocked it, add SeuOffice under \"Allow an app through Controlled folder access\" and restart the app. You can also pick another folder in Settings → General → Save Location.",
+        ),
+    };
+    if lang == Lang::Ko { ko } else { en }
 }
 
 /// `OPEN_DIALOG_EXTENSIONS`
@@ -354,10 +351,6 @@ const OPEN_DIALOG_EXTENSIONS: &[&str] = &[
 
 // ---- values ----------------------------------------------------------------
 
-fn text(s: impl Into<String>) -> IpcValue {
-    IpcValue::String(s.into())
-}
-
 fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
     IpcValue::Object(
         entries
@@ -367,34 +360,13 @@ fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
     )
 }
 
-fn strings(list: &[String]) -> IpcValue {
-    IpcValue::Array(list.iter().map(|s| text(s.clone())).collect())
-}
-
-fn error(message: impl Into<String>) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: message.into(),
-    }
-}
-
-fn node_error(e: NodeError) -> IpcError {
-    error(e.message)
-}
-
 fn type_error(e: JsTypeError) -> IpcError {
-    IpcError {
-        name: Some("TypeError".into()),
-        message: e.0,
-    }
+    named_error("TypeError", e.0)
 }
 
 /// `typeof value === 'string'`
 fn as_str(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(s)) => Some(s),
-        _ => None,
-    }
+    value.and_then(shell_ipc_common::value::as_str)
 }
 
 /// `stringPaths(value)`: the strings of an array, `[]` for anything else
@@ -402,10 +374,7 @@ fn string_paths(value: Option<&IpcValue>) -> Vec<String> {
     match value {
         Some(IpcValue::Array(items)) => items
             .iter()
-            .filter_map(|v| match v {
-                IpcValue::String(s) => Some(s.clone()),
-                _ => None,
-            })
+            .filter_map(|v| shell_ipc_common::value::as_str(v).map(str::to_owned))
             .collect(),
         _ => Vec::new(),
     }
@@ -413,19 +382,11 @@ fn string_paths(value: Option<&IpcValue>) -> Vec<String> {
 
 /// `value && typeof value === 'object'`
 fn is_object(value: Option<&IpcValue>) -> bool {
-    matches!(
-        value,
-        Some(IpcValue::Object(_) | IpcValue::Array(_) | IpcValue::Bytes(..) | IpcValue::Date(_))
-    )
+    value.is_some_and(shell_ipc_common::value::is_object)
 }
 
 fn field<'a>(value: Option<&'a IpcValue>, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        Some(IpcValue::Object(entries)) => {
-            entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
-        }
-        _ => None,
-    }
+    value.and_then(|v| crate::convert::field(v, key))
 }
 
 /// The value as a parsed JSON value, for the `main-core` functions that read
@@ -802,98 +763,6 @@ impl FolderWork {
     }
 }
 
-/// `app.getPath` for `default-save-dir.ts`
-struct Paths<'a>(&'a dyn AppPaths);
-
-impl PathProvider for Paths<'_> {
-    fn get_path(&self, name: &str) -> Result<String, SaveDirThrown> {
-        let name = match name {
-            "home" => PathName::Home,
-            "documents" => PathName::Documents,
-            _ => PathName::UserData,
-        };
-        Ok(self.0.path(name).to_string_lossy().into_owned())
-    }
-}
-
-/// The window an error box sits over
-struct Parent;
-
-impl ParentWindow for Parent {
-    fn is_destroyed(&self) -> bool {
-        false
-    }
-}
-
-/// `dialog` as `showOpenDialogWithMemory` calls it
-struct OpenDialog<'a> {
-    dialogs: &'a DialogsHost,
-}
-
-impl Dialog for OpenDialog<'_> {
-    type Window = WindowId;
-
-    fn show_open_dialog(
-        &mut self,
-        parent: Option<&WindowId>,
-        options: &JsObject<JsonValue>,
-    ) -> JsonValue {
-        let mut dialog = FileDialog::default();
-        if let Some(JsonValue::String(title)) = options.get("title") {
-            dialog.title = Some(title.clone());
-        }
-        if let Some(JsonValue::String(path)) = options.get("defaultPath") {
-            dialog.default_path = Some(PathBuf::from(path));
-        }
-        if let Some(JsonValue::Array(filters)) = options.get("filters") {
-            for filter in filters {
-                let name = match filter.get("name").as_deref() {
-                    Some(JsonValue::String(name)) => name.clone(),
-                    _ => String::new(),
-                };
-                let extensions = match filter.get("extensions").as_deref() {
-                    Some(JsonValue::Array(items)) => items
-                        .iter()
-                        .filter_map(|e| match e {
-                            JsonValue::String(e) => Some(e.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                dialog.filters.push(FileFilter { name, extensions });
-            }
-        }
-        if let Some(JsonValue::Array(props)) = options.get("properties") {
-            for p in props {
-                if let JsonValue::String(p) = p {
-                    dialog.properties.push(p.clone());
-                }
-            }
-        }
-        let answer = self.dialogs.open(parent.copied(), &dialog);
-        let mut result = JsObject::new();
-        result.set("canceled", JsonValue::Bool(answer.is_none()));
-        result.set(
-            "filePaths",
-            JsonValue::Array(
-                answer
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| JsonValue::String(p.to_string_lossy().into_owned()))
-                    .collect(),
-            ),
-        );
-        JsonValue::Object(result)
-    }
-
-    fn show_save_dialog(&mut self, _: Option<&WindowId>, _: &JsObject<JsonValue>) -> JsonValue {
-        let mut result = JsObject::new();
-        result.set("canceled", JsonValue::Bool(true));
-        JsonValue::Object(result)
-    }
-}
-
 /// The sources `isUserVisibleFile` and `isMoveSource` read
 struct Targets<'a> {
     home: &'a Home,
@@ -1190,7 +1059,7 @@ impl Home {
 
     /// `showErrorDialog(shellWindow, message, err)`
     fn show_error_dialog(&self, message: &str, detail: &str) {
-        let parent = self.main_window.window().map(|_| Parent);
+        let parent = self.main_window.window().map(Parent);
         let Some(shown) = self.error_dialog.borrow_mut().show(
             parent.as_ref(),
             message,
@@ -1223,9 +1092,7 @@ impl Home {
         parent: Option<WindowId>,
         options: &JsObject<JsonValue>,
     ) -> (bool, Vec<String>) {
-        let mut dialog = OpenDialog {
-            dialogs: &self.dialogs,
-        };
+        let mut dialog = HostDialog::none_only_cancel(self.dialogs.as_ref());
         let result = with_shared_memory(&self.dialog_memory, &mut dialog, |memory, dialog| {
             show_open_dialog_with_memory(memory, dialog, parent.as_ref(), options, None)
         });
@@ -1338,25 +1205,6 @@ fn search_files(home: &Home, raw: Option<&IpcValue>) -> Result<IpcValue, IpcErro
 
 // ---- registration ------------------------------------------------------------
 
-/// A handler that answers from a worker: it keeps the responder
-struct OnWorker<F>(F);
-
-impl<F> Handler for OnWorker<F>
-where
-    F: Fn(&CallContext, Vec<IpcValue>, Responder),
-{
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        (self.0)(cx, args, reply)
-    }
-}
-
-fn handle_on_worker(
-    registry: &mut dyn Registry,
-    channel: &'static str,
-    f: impl Fn(&CallContext, Vec<IpcValue>, Responder) + 'static,
-) -> Result<(), RegisterError> {
-    registry.register(Batch::W, channel, ChannelKind::Invoke, Rc::new(OnWorker(f)))
-}
 fn open_selected_paths(
     host: HomeFilesHost,
     mut paths: std::vec::IntoIter<String>,
@@ -1379,6 +1227,17 @@ fn open_selected_paths(
             Err(message) => reply.reply(Err(error(message))),
         }),
     );
+}
+
+fn request_origin(cx: &CallContext) -> Result<NativeRequestOwner, IpcError> {
+    let context = cx
+        .native
+        .clone()
+        .ok_or_else(|| error("Authenticated home request owner is unavailable"))?;
+    Ok(NativeRequestOwner {
+        view: cx.sender.view,
+        context,
+    })
 }
 
 pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), RegisterError> {
@@ -1405,505 +1264,372 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
         error_dialog: RefCell::default(),
     });
     registry.provided().add::<Home>(home.clone());
-    let invoke = ChannelKind::Invoke;
-
-    // ---- recents and starred ----
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:recents", move |_, args, reply| {
-        let starred: HashSet<String> = h.starred_files().into_iter().collect();
-        let paths = read_recent(&h.recent_path);
-        let query = to_json(args.first());
-        // the stat of the page may wait on a mount: a worker does it
-        h.workers.spawn(Box::new(move || {
-            let page = page_recent_paths(&paths, query.as_ref(), &starred)
-                .map(|page| {
-                    page_to_ipc(
-                        page.entries.iter().map(|e| entry_to_ipc(e, None)).collect(),
-                        page.total,
-                        page.total_all,
-                    )
-                })
-                .map_err(type_error);
-            reply.reply(page)
-        }));
-    })?;
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:starred", move |_, args, reply| {
-        let query = args.first();
-        let raw = to_json(query);
-        let normal = match normalize_recent_query(raw.as_ref()) {
-            Ok(n) => n,
-            Err(e) => return reply.reply(Err(type_error(e))),
-        };
-        let group = as_str(field(if is_object(query) { query } else { None }, "group"))
-            .filter(|g| !g.is_empty())
-            .map(str::to_owned);
-        let items = read_starred_items(&h.starred_path);
-        let group_of = starred_group_map(&items);
-        let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-        let scoped: Vec<String> = match &group {
-            Some(g) => paths
-                .into_iter()
-                .filter(|p| group_of.get(p).map(String::as_str) == Some(g.as_str()))
-                .collect(),
-            None => paths,
-        };
-        let starred: HashSet<String> = h.starred_files().into_iter().collect();
-        h.workers.spawn(Box::new(move || {
-            let mut all = stat_path_entries_async(&scoped, &starred);
-            all.sort_by(|a, b| {
-                b.mtime_ms
-                    .partial_cmp(&a.mtime_ms)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let all: Vec<(RecentEntry, Option<String>)> = all
-                .into_iter()
-                .map(|e| {
-                    let g = group_of.get(&e.path).cloned();
-                    (e, g)
-                })
-                .collect();
-            let mut filtered = Vec::new();
-            for (entry, g) in &all {
-                match &normal.ext {
-                    Some(ext) => match matches_ext_family(&entry.ext, ext) {
-                        Ok(true) => filtered.push((entry, g)),
-                        Ok(false) => {}
-                        Err(e) => return reply.reply(Err(type_error(e))),
-                    },
-                    None => filtered.push((entry, g)),
-                }
-            }
-            let entries = if normal.limit == 0.0 {
-                Vec::new()
-            } else {
-                let len = filtered.len() as f64;
-                let start = normal.offset.min(len) as usize;
-                let end = (normal.offset + normal.limit).min(len) as usize;
-                filtered[start..end.max(start)]
-                    .iter()
-                    .map(|(e, g)| entry_to_ipc(e, g.as_deref()))
-                    .collect()
-            };
-            reply.reply(Ok(page_to_ipc(entries, filtered.len(), all.len())))
-        }));
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:starred-groups", invoke, move |_, _| {
-        Ok(strings(&starred_group_names(&read_starred_items(
-            &h.starred_path,
-        ))))
-    })?;
-
-    let h = home.clone();
-    handle(
+    register_routes(
         registry,
-        "home:set-starred-group",
-        invoke,
-        move |_, args| {
-            let paths = string_paths(args.first());
-            let group = as_str(args.get(1)).filter(|g| !g.is_empty());
-            saved_metadata::starred_sync(
-                &h.starred_path,
-                saved_metadata::StarredEdit::Assign(paths, group.map(str::to_owned)),
-            )
-            .map_err(node_error)?;
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:stat-paths", move |_, args, reply| {
-        let paths = cap_stat_paths(&string_paths(args.first()));
-        let starred: HashSet<String> = h.starred_files().into_iter().collect();
-        h.workers.spawn(Box::new(move || {
-            let entries = stat_path_entries_async(&paths, &starred);
-            reply.reply(Ok(IpcValue::Array(
-                entries.iter().map(|e| entry_to_ipc(e, None)).collect(),
-            )))
-        }));
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:toggle-star", invoke, move |_, args| {
-        if let Some(path) = as_str(args.first()) {
-            saved_metadata::starred_sync(
-                &h.starred_path,
-                saved_metadata::StarredEdit::Toggle(path.to_owned()),
-            )
-            .map_err(node_error)?;
-        }
-        Ok(IpcValue::Undefined)
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:unstar-paths", invoke, move |_, args| {
-        h.remove_starred_files(&string_paths(args.first()))?;
-        Ok(IpcValue::Undefined)
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:remove-recent", invoke, move |_, args| {
-        let list = string_paths(args.first());
-        h.remove_recent_files(&list)?;
-        // an unavailable entry's star goes with it
-        let gone: Vec<String> = list.into_iter().filter(|p| !exists_sync(p)).collect();
-        h.remove_starred_files(&gone)?;
-        Ok(IpcValue::Undefined)
-    })?;
-
-    // ---- search ----
-
-    let h = home.clone();
-    handle(registry, "home:search-files", invoke, move |_, args| {
-        search_files(&h, args.first())
-    })?;
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:rerank-search", move |_, args, reply| {
-        let settings = read_app_settings(&h.settings_path);
-        let enabled = match settings.get("fileSearch") {
-            Some(JsonValue::Object(o)) => matches!(o.get("rerank"), Some(JsonValue::Bool(true))),
-            _ => false,
-        };
-        if !enabled {
-            return reply.reply(Ok(IpcValue::Null));
-        }
-        let query = if is_object(args.first()) {
-            args.first()
-        } else {
-            None
-        };
-        let q = match as_str(field(query, "q")) {
-            Some(q) => slice_utf16(trim(q), 0.0, Some(200.0)),
-            None => String::new(),
-        };
-        let paths: Vec<String> = match field(query, "paths") {
-            Some(IpcValue::Array(_)) => string_paths(field(query, "paths"))
-                .into_iter()
-                .take(20)
-                .collect(),
-            _ => Vec::new(),
-        };
-        if q.is_empty() || paths.len() < 2 {
-            return reply.reply(Ok(IpcValue::Null));
-        }
-        match h.search.available() {
-            Ok(true) => {}
-            Ok(false) => return reply.reply(Ok(IpcValue::Null)),
-            Err(message) => return reply.reply(Err(error(message))),
-        }
-        let search = h.search.clone();
-        // the excerpts go to a decision model: the network, off the core thread
-        h.workers.spawn(Box::new(move || {
-            reply.reply(
-                search
-                    .rerank(&q, &paths)
-                    .map(|value| value.unwrap_or(IpcValue::Null))
-                    .map_err(error),
-            )
-        }));
-    })?;
-
-    // ---- open, reveal, trash ----
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:open-path", move |cx, args, reply| {
-        let Some(path) =
-            as_str(args.first()).filter(|p| !p.is_empty() && p.encode_utf16().count() <= 4096)
-        else {
-            return reply.reply(Ok(IpcValue::Undefined));
-        };
-        let Some(context) = cx.native.clone() else {
-            return reply.reply(Err(error(
-                "Authenticated home request owner is unavailable",
-            )));
-        };
-        let origin = shell_contract::ipc::NativeRequestOwner {
-            view: cx.sender.view,
-            context,
-        };
-        let search = h.search.clone();
-        h.host.open_document_path_owned(
-            path.to_owned(),
-            origin,
-            cx.cancel.clone(),
-            Box::new(move |result| match result {
-                Ok(_) => {
-                    search.refresh();
-                    reply.reply(Ok(IpcValue::Undefined));
-                }
-                Err(message) => reply.reply(Err(error(message))),
-            }),
-        );
-    })?;
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:browse", move |cx, _, reply| {
-        let lang = h.lang();
-        let filter = |name: Msg, extensions: &[&str]| {
-            let mut f = JsObject::new();
-            f.set("name", JsonValue::String(tm(lang, name).into()));
-            f.set(
-                "extensions",
-                JsonValue::Array(
-                    extensions
-                        .iter()
-                        .map(|e| JsonValue::String((*e).into()))
-                        .collect(),
-                ),
-            );
-            JsonValue::Object(f)
-        };
-        let mut options = JsObject::new();
-        options.set(
-            "title",
-            JsonValue::String(tm(lang, Msg::DlgOpenTitle).into()),
-        );
-        options.set(
-            "filters",
-            JsonValue::Array(vec![
-                filter(Msg::FilterSupported, OPEN_DIALOG_EXTENSIONS),
-                filter(Msg::FilterWord, &["docx", "doc", "dot"]),
-                filter(Msg::FilterOdt, &["odt"]),
-                filter(
-                    Msg::FilterExcel,
-                    &["xlsx", "xlsm", "xls", "csv", "tsv", "ods"],
-                ),
-                filter(Msg::FilterPpt, &["pptx", "ppt", "odp", "otp"]),
-                filter(Msg::FilterPdf, &["pdf"]),
-                filter(Msg::FilterMarkdown, &["md", "markdown", "txt", "json"]),
-                filter(Msg::FilterHtml, &["html", "htm"]),
-                filter(Msg::FilterMindmap, &["xmind", "mm"]),
-                filter(Msg::FilterHwp, &["hwp", "hwpx"]),
-                filter(Msg::FilterEpub, &["epub"]),
-                filter(
-                    Msg::FilterDiagram,
-                    &["drawio", "dio", "drawio.svg", "drawio.png", "vsdx"],
-                ),
-            ]),
-        );
-        options.set(
-            "properties",
-            JsonValue::Array(vec![
-                JsonValue::String("openFile".into()),
-                JsonValue::String("multiSelections".into()),
-            ]),
-        );
-        let (canceled, files) = h.open_dialog(Some(cx.sender.window), &options);
-        if canceled {
-            return reply.reply(Ok(IpcValue::Undefined));
-        }
-        let Some(context) = cx.native.clone() else {
-            return reply.reply(Err(error(
-                "Authenticated home request owner is unavailable",
-            )));
-        };
-        let origin = shell_contract::ipc::NativeRequestOwner {
-            view: cx.sender.view,
-            context,
-        };
-        open_selected_paths(
-            h.host.clone(),
-            files.into_iter(),
-            origin,
-            cx.cancel.clone(),
-            reply,
-        );
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:reveal-path", invoke, move |_, args| {
-        if let Some(path) = as_str(args.first()).filter(|p| exists_sync(p)) {
-            h.os.show_item_in_folder(Path::new(path));
-        }
-        Ok(IpcValue::Undefined)
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:open-trash", invoke, move |_, _| {
-        let home_dir = h.paths.path(PathName::Home).to_string_lossy().into_owned();
-        #[cfg(target_os = "macos")]
-        {
-            h.os.open_path(Path::new(&join(&[&home_dir, ".Trash"])));
-        }
-        #[cfg(windows)]
-        {
-            let _ = &home_dir;
-            h.host.open_recycle_bin();
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            h.os.open_path(Path::new(&join(&[
-                &home_dir, ".local", "share", "Trash", "files",
-            ])));
-        }
-        Ok(IpcValue::Undefined)
-    })?;
-
-    // ---- rename, duplicate, delete ----
-
-    let h = home.clone();
-    handle(registry, "home:rename-file", invoke, move |_, args| {
-        let (Some(path), Some(new_name)) = (as_str(args.first()), as_str(args.get(1))) else {
-            return Ok(failed(h.tm(Msg::BadArgs)));
-        };
-        // the raw name is validated before it is trimmed: "report " is refused, not renamed to "report"
-        if !is_valid_raw_rename_name(new_name) {
-            return Ok(failed(h.tm(Msg::BadName)));
-        }
-        let name = trim(new_name);
-        if !rename_stays_in_app(path, name) {
-            return Ok(failed(h.tm(Msg::BadExtension)));
-        }
-        if !is_user_visible_file(Some(path), &mut h.targets()) {
-            return Ok(failed(h.tm(Msg::BadArgs)));
-        }
-        if !exists_sync(path) {
-            return Ok(failed(h.tm(Msg::Missing)));
-        }
-        let target = join(&[&dirname(path), name]);
-        if target == path {
-            return Ok(rename_result_to_ipc(&RenameResult {
-                ok: true,
-                path: Some(path.to_owned()),
-                error: None,
-            }));
-        }
-        // a case-only rename hits the source itself on a case-insensitive file system
-        if exists_sync(&target) && !is_same_file(path, &target) {
-            return Ok(failed(h.tm(Msg::Exists)));
-        }
-        if let Err(e) = main_core::markdown::fs_util::rename(path, &target) {
-            return Ok(failed(&e.message));
-        }
-        h.after_file_moved(path, &target)?;
-        Ok(rename_result_to_ipc(&RenameResult {
-            ok: true,
-            path: Some(target),
-            error: None,
-        }))
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:duplicate-file", invoke, move |_, args| {
-        let Some(path) = as_str(args.first()).filter(|p| exists_sync(p)) else {
-            return Ok(IpcValue::Undefined);
-        };
-        if !is_user_visible_file(Some(path), &mut h.targets()) {
-            return Ok(IpcValue::Undefined);
-        }
-        let message = h.tm(Msg::DuplicateFailed);
-        duplicate_document_file(
-            path,
-            DuplicateFileDeps {
-                copy_suffix: h.tm(Msg::CopySuffix),
-                record_recent_file: &mut |p| h.record_recent_file(p),
-                on_error: &mut |e| h.show_error_dialog(message, &e.message),
+        Batch::W,
+        shell_ipc_common::ipc_routes!(home, {
+            // ---- recents and starred ----
+            later "home:recents" => |h, _, args, reply| {
+                let starred: HashSet<String> = h.starred_files().into_iter().collect();
+                let paths = read_recent(&h.recent_path);
+                let query = to_json(args.0.first());
+                // the stat of the page may wait on a mount: a worker does it
+                h.workers.spawn(Box::new(move || {
+                    let page = page_recent_paths(&paths, query.as_ref(), &starred)
+                        .map(|page| {
+                            page_to_ipc(
+                                page.entries.iter().map(|e| entry_to_ipc(e, None)).collect(),
+                                page.total,
+                                page.total_all,
+                            )
+                        })
+                        .map_err(type_error);
+                    reply.reply(page)
+                }));
             },
-        );
-        Ok(IpcValue::Undefined)
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:delete-files", invoke, move |_, args| {
-        let mut targets = h.targets();
-        // a missing path still passes so the ghost recent/star entry gets cleaned up
-        let list: Vec<String> = string_paths(args.first())
-            .into_iter()
-            .filter(|p| {
-                is_user_visible_file(Some(p), &mut targets)
-                    && std::fs::metadata(p).map_or(true, |m| m.is_file())
-            })
-            .collect();
-        for path in &list {
-            // already gone or no trash: still dropped from the lists
-            let _ = h.os.trash_item(Path::new(path));
-        }
-        h.remove_recent_files(&list)?;
-        h.remove_starred_files(&list)?;
-        Ok(IpcValue::Undefined)
-    })?;
-
-    // ---- roots ----
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:folder-roots", move |_, _, reply| {
-        let home = h.clone();
-        h.run_folder_work_guarded(
-            |work| -> Result<(Vec<FolderRoot>, Lang), IpcError> {
-                let mut roots = vec![describe_root(&work.default_dir()?)];
-                roots.extend(work.extras()?.iter().map(|p| describe_extra_root(p)));
-                work.watch()?;
-                Ok((roots, work.lang()))
-            },
-            move |result, completion| match result {
-                Ok((roots, lang)) => {
-                    let mut completion = Some(completion);
-                    home.notice_save_dir_fallback(lang, &mut completion);
-                    reply.reply(Ok(IpcValue::Array(roots.iter().map(root_to_ipc).collect())));
-                }
-                Err(error) => {
-                    let _completion = completion;
-                    reply.reply(Err(error));
-                }
-            },
-        );
-    })?;
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:folder-root-add", move |_, _, reply| {
-        let home = h.clone();
-        let folder = h.folder_work();
-        submit_folder_work(
-            &h.settings_path,
-            h.core.clone(),
-            true,
-            move || Ok(folder.lang()),
-            move |result| {
-                let lang = match result {
-                    Ok(lang) => lang,
-                    Err(error) => return reply.reply(Err(error)),
+            later "home:starred" => |h, _, args, reply| {
+                let query = args.0.first();
+                let raw = to_json(query);
+                let normal = match normalize_recent_query(raw.as_ref()) {
+                    Ok(n) => n,
+                    Err(e) => return reply.reply(Err(type_error(e))),
                 };
+                let group = as_str(field(if is_object(query) { query } else { None }, "group"))
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_owned);
+                let items = read_starred_items(&h.starred_path);
+                let group_of = starred_group_map(&items);
+                let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+                let scoped: Vec<String> = match &group {
+                    Some(g) => paths
+                        .into_iter()
+                        .filter(|p| group_of.get(p).map(String::as_str) == Some(g.as_str()))
+                        .collect(),
+                    None => paths,
+                };
+                let starred: HashSet<String> = h.starred_files().into_iter().collect();
+                h.workers.spawn(Box::new(move || {
+                    let mut all = stat_path_entries_async(&scoped, &starred);
+                    all.sort_by(|a, b| {
+                        b.mtime_ms
+                            .partial_cmp(&a.mtime_ms)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let all: Vec<(RecentEntry, Option<String>)> = all
+                        .into_iter()
+                        .map(|e| {
+                            let g = group_of.get(&e.path).cloned();
+                            (e, g)
+                        })
+                        .collect();
+                    let mut filtered = Vec::new();
+                    for (entry, g) in &all {
+                        match &normal.ext {
+                            Some(ext) => match matches_ext_family(&entry.ext, ext) {
+                                Ok(true) => filtered.push((entry, g)),
+                                Ok(false) => {}
+                                Err(e) => return reply.reply(Err(type_error(e))),
+                            },
+                            None => filtered.push((entry, g)),
+                        }
+                    }
+                    let entries = if normal.limit == 0.0 {
+                        Vec::new()
+                    } else {
+                        let len = filtered.len() as f64;
+                        let start = normal.offset.min(len) as usize;
+                        let end = (normal.offset + normal.limit).min(len) as usize;
+                        filtered[start..end.max(start)]
+                            .iter()
+                            .map(|(e, g)| entry_to_ipc(e, g.as_deref()))
+                            .collect()
+                    };
+                    reply.reply(Ok(page_to_ipc(entries, filtered.len(), all.len())))
+                }));
+            },
+            invoke "home:starred-groups" => |h, _, _| {
+                Ok(strings(starred_group_names(&read_starred_items(&h.starred_path))))
+            },
+            invoke "home:set-starred-group" => |h, _, args| {
+                let paths = string_paths(args.0.first());
+                let group = args.str(1).filter(|g| !g.is_empty());
+                saved_metadata::starred_sync(
+                    &h.starred_path,
+                    saved_metadata::StarredEdit::Assign(paths, group.map(str::to_owned)),
+                )
+                .map_err(node_error)?;
+                Ok(IpcValue::Undefined)
+            },
+            later "home:stat-paths" => |h, _, args, reply| {
+                let paths = cap_stat_paths(&string_paths(args.0.first()));
+                let starred: HashSet<String> = h.starred_files().into_iter().collect();
+                h.workers.spawn(Box::new(move || {
+                    let entries = stat_path_entries_async(&paths, &starred);
+                    reply.reply(Ok(IpcValue::Array(
+                        entries.iter().map(|e| entry_to_ipc(e, None)).collect(),
+                    )))
+                }));
+            },
+            invoke "home:toggle-star" => |h, _, args| {
+                if let Some(path) = args.str(0) {
+                    saved_metadata::starred_sync(
+                        &h.starred_path,
+                        saved_metadata::StarredEdit::Toggle(path.to_owned()),
+                    )
+                    .map_err(node_error)?;
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:unstar-paths" => |h, _, args| {
+                h.remove_starred_files(&string_paths(args.0.first()))?;
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:remove-recent" => |h, _, args| {
+                let list = string_paths(args.0.first());
+                h.remove_recent_files(&list)?;
+                // an unavailable entry's star goes with it
+                let gone: Vec<String> = list.into_iter().filter(|p| !exists_sync(p)).collect();
+                h.remove_starred_files(&gone)?;
+                Ok(IpcValue::Undefined)
+            },
+            // ---- search ----
+            invoke "home:search-files" => |h, _, args| search_files(h, args.0.first()),
+            later "home:rerank-search" => |h, _, args, reply| {
+                let settings = read_app_settings(&h.settings_path);
+                let enabled = matches!(
+                    settings.get("fileSearch"),
+                    Some(JsonValue::Object(o)) if matches!(o.get("rerank"), Some(JsonValue::Bool(true)))
+                );
+                if !enabled {
+                    return reply.reply(Ok(IpcValue::Null));
+                }
+                let query = args.0.first().filter(|v| is_object(Some(v)));
+                let q = as_str(field(query, "q"))
+                    .map(|q| slice_utf16(trim(q), 0.0, Some(200.0)))
+                    .unwrap_or_default();
+                let paths: Vec<String> = match field(query, "paths") {
+                    Some(IpcValue::Array(_)) => string_paths(field(query, "paths"))
+                        .into_iter()
+                        .take(20)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if q.is_empty() || paths.len() < 2 {
+                    return reply.reply(Ok(IpcValue::Null));
+                }
+                match h.search.available() {
+                    Ok(true) => {}
+                    Ok(false) => return reply.reply(Ok(IpcValue::Null)),
+                    Err(message) => return reply.reply(Err(error(message))),
+                }
+                let search = h.search.clone();
+                // the excerpts go to a decision model: the network, off the core thread
+                h.workers.spawn(Box::new(move || {
+                    reply.reply(
+                        search
+                            .rerank(&q, &paths)
+                            .map(|value| value.unwrap_or(IpcValue::Null))
+                            .map_err(error),
+                    )
+                }));
+            },
+            // ---- open, reveal, trash ----
+            later "home:open-path" => |h, cx, args, reply| {
+                let Some(path) = args
+                    .str(0)
+                    .filter(|p| !p.is_empty() && p.encode_utf16().count() <= 4096)
+                else {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                };
+                let origin = match request_origin(cx) {
+                    Ok(origin) => origin,
+                    Err(err) => return reply.reply(Err(err)),
+                };
+                let search = h.search.clone();
+                h.host.open_document_path_owned(
+                    path.to_owned(),
+                    origin,
+                    cx.cancel.clone(),
+                    Box::new(move |result| match result {
+                        Ok(_) => {
+                            search.refresh();
+                            reply.reply(Ok(IpcValue::Undefined));
+                        }
+                        Err(message) => reply.reply(Err(error(message))),
+                    }),
+                );
+            },
+            later "home:browse" => |h, cx, _, reply| {
+                let lang = h.lang();
+                const FILTERS: &[(Msg, &[&str])] = &[
+                    (Msg::FilterSupported, OPEN_DIALOG_EXTENSIONS),
+                    (Msg::FilterWord, &["docx", "doc", "dot"]),
+                    (Msg::FilterOdt, &["odt"]),
+                    (Msg::FilterExcel, &["xlsx", "xlsm", "xls", "csv", "tsv", "ods"]),
+                    (Msg::FilterPpt, &["pptx", "ppt", "odp", "otp"]),
+                    (Msg::FilterPdf, &["pdf"]),
+                    (Msg::FilterMarkdown, &["md", "markdown", "txt", "json"]),
+                    (Msg::FilterHtml, &["html", "htm"]),
+                    (Msg::FilterMindmap, &["xmind", "mm"]),
+                    (Msg::FilterHwp, &["hwp", "hwpx"]),
+                    (Msg::FilterEpub, &["epub"]),
+                    (Msg::FilterDiagram, &["drawio", "dio", "drawio.svg", "drawio.png", "vsdx"]),
+                ];
                 let mut options = JsObject::new();
+                options.set("title", JsonValue::String(tm(lang, Msg::DlgOpenTitle).into()));
                 options.set(
-                    "title",
-                    JsonValue::String(tm(lang, Msg::DlgAddFolderRoot).into()),
+                    "filters",
+                    JsonValue::Array(
+                        FILTERS
+                            .iter()
+                            .map(|(name, exts)| {
+                                let mut f = JsObject::new();
+                                f.set("name", JsonValue::String(tm(lang, *name).into()));
+                                f.set(
+                                    "extensions",
+                                    JsonValue::Array(
+                                        exts.iter().map(|e| JsonValue::String((*e).into())).collect(),
+                                    ),
+                                );
+                                JsonValue::Object(f)
+                            })
+                            .collect(),
+                    ),
                 );
                 options.set(
                     "properties",
-                    JsonValue::Array(vec![JsonValue::String("openDirectory".into())]),
+                    JsonValue::Array(vec![
+                        JsonValue::String("openFile".into()),
+                        JsonValue::String("multiSelections".into()),
+                    ]),
                 );
-                let (canceled, files) = home.open_dialog(home.parent_of_main(), &options);
-                let Some(picked) = files
-                    .into_iter()
-                    .next()
-                    .filter(|p| !p.is_empty() && !canceled)
-                else {
-                    return reply.reply(Ok(IpcValue::Null));
+                let (canceled, files) = h.open_dialog(Some(cx.sender.window), &options);
+                if canceled {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                }
+                let origin = match request_origin(cx) {
+                    Ok(origin) => origin,
+                    Err(err) => return reply.reply(Err(err)),
                 };
-                let displayed = picked.clone();
-                let next_home = home.clone();
-                home.run_folder_work_guarded(
-                    move |work| -> Result<Option<Option<FolderRoot>>, IpcError> {
-                        if !describe_extra_root(&picked).readable {
-                            return Ok(None);
-                        }
-                        work.add(&picked).map(Some)
+                open_selected_paths(h.host.clone(), files.into_iter(), origin, cx.cancel.clone(), reply);
+            },
+            invoke "home:reveal-path" => |h, _, args| {
+                if let Some(path) = args.str(0).filter(|p| exists_sync(p)) {
+                    h.os.show_item_in_folder(Path::new(path));
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:open-trash" => |h, _, _| {
+                let home_dir = h.paths.path(PathName::Home).to_string_lossy().into_owned();
+                #[cfg(target_os = "macos")]
+                {
+                    h.os.open_path(Path::new(&join(&[&home_dir, ".Trash"])));
+                }
+                #[cfg(windows)]
+                {
+                    let _ = &home_dir;
+                    h.host.open_recycle_bin();
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    h.os.open_path(Path::new(&join(&[
+                        &home_dir, ".local", "share", "Trash", "files",
+                    ])));
+                }
+                Ok(IpcValue::Undefined)
+            },
+            // ---- rename, duplicate, delete ----
+            invoke "home:rename-file" => |h, _, args| {
+                let (Some(path), Some(new_name)) = (args.str(0), args.str(1)) else {
+                    return Ok(failed(h.tm(Msg::BadArgs)));
+                };
+                // the raw name is validated before it is trimmed: "report " is refused, not renamed to "report"
+                if !is_valid_raw_rename_name(new_name) {
+                    return Ok(failed(h.tm(Msg::BadName)));
+                }
+                let name = trim(new_name);
+                if !rename_stays_in_app(path, name) {
+                    return Ok(failed(h.tm(Msg::BadExtension)));
+                }
+                if !is_user_visible_file(Some(path), &mut h.targets()) {
+                    return Ok(failed(h.tm(Msg::BadArgs)));
+                }
+                if !exists_sync(path) {
+                    return Ok(failed(h.tm(Msg::Missing)));
+                }
+                let target = join(&[&dirname(path), name]);
+                if target == path {
+                    return Ok(rename_result_to_ipc(&RenameResult {
+                        ok: true,
+                        path: Some(path.to_owned()),
+                        error: None,
+                    }));
+                }
+                // a case-only rename hits the source itself on a case-insensitive file system
+                if exists_sync(&target) && !is_same_file(path, &target) {
+                    return Ok(failed(h.tm(Msg::Exists)));
+                }
+                if let Err(e) = main_core::markdown::fs_util::rename(path, &target) {
+                    return Ok(failed(&e.message));
+                }
+                h.after_file_moved(path, &target)?;
+                Ok(rename_result_to_ipc(&RenameResult {
+                    ok: true,
+                    path: Some(target),
+                    error: None,
+                }))
+            },
+            invoke "home:duplicate-file" => |h, _, args| {
+                let Some(path) = args.str(0).filter(|p| exists_sync(p)) else {
+                    return Ok(IpcValue::Undefined);
+                };
+                if !is_user_visible_file(Some(path), &mut h.targets()) {
+                    return Ok(IpcValue::Undefined);
+                }
+                let message = h.tm(Msg::DuplicateFailed);
+                duplicate_document_file(
+                    path,
+                    DuplicateFileDeps {
+                        copy_suffix: h.tm(Msg::CopySuffix),
+                        record_recent_file: &mut |p| h.record_recent_file(p),
+                        on_error: &mut |e| h.show_error_dialog(message, &e.message),
+                    },
+                );
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:delete-files" => |h, _, args| {
+                let mut targets = h.targets();
+                // a missing path still passes so the ghost recent/star entry gets cleaned up
+                let list: Vec<String> = string_paths(args.0.first())
+                    .into_iter()
+                    .filter(|p| {
+                        is_user_visible_file(Some(p), &mut targets)
+                            && std::fs::metadata(p).map_or(true, |m| m.is_file())
+                    })
+                    .collect();
+                for path in &list {
+                    // already gone or no trash: still dropped from the lists
+                    let _ = h.os.trash_item(Path::new(path));
+                }
+                h.remove_recent_files(&list)?;
+                h.remove_starred_files(&list)?;
+                Ok(IpcValue::Undefined)
+            },
+            // ---- roots ----
+            later "home:folder-roots" => |h, _, _, reply| {
+                let home = h.clone();
+                h.run_folder_work_guarded(
+                    |work| -> Result<(Vec<FolderRoot>, Lang), IpcError> {
+                        let mut roots = vec![describe_root(&work.default_dir()?)];
+                        roots.extend(work.extras()?.iter().map(|p| describe_extra_root(p)));
+                        work.watch()?;
+                        Ok((roots, work.lang()))
                     },
                     move |result, completion| match result {
-                        Ok(None) => {
-                            drop(completion);
-                            next_home
-                                .show_error_dialog(tm(lang, Msg::FolderRootUnusable), &displayed);
-                            reply.reply(Ok(IpcValue::Null));
-                        }
-                        Ok(Some(root)) => {
-                            let _completion = completion;
-                            reply.reply(Ok(root.map_or(IpcValue::Null, |r| root_to_ipc(&r))));
+                        Ok((roots, lang)) => {
+                            let mut completion = Some(completion);
+                            home.notice_save_dir_fallback(lang, &mut completion);
+                            reply.reply(Ok(IpcValue::Array(roots.iter().map(root_to_ipc).collect())));
                         }
                         Err(error) => {
                             let _completion = completion;
@@ -1912,186 +1638,227 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
                     },
                 );
             },
-        );
-    })?;
-
-    let h = home.clone();
-    handle_on_worker(registry, "home:folder-root-drop", move |_, args, reply| {
-        let paths = string_paths(args.first());
-        let host = h.host.clone();
-        h.run_folder_work(
-            move |work| -> Result<(Vec<FolderRoot>, Vec<String>), IpcError> {
-                let mut added = Vec::new();
-                let mut files = Vec::new();
-                for path in paths {
-                    if !describe_extra_root(&path).readable {
-                        files.push(path);
-                        continue;
-                    }
-                    if let Some(root) = work.add(&path)? {
-                        added.push(root);
-                    }
-                }
-                Ok((added, files))
+            later "home:folder-root-add" => |h, _, _, reply| {
+                let home = h.clone();
+                let folder = h.folder_work();
+                submit_folder_work(
+                    &h.settings_path,
+                    h.core.clone(),
+                    true,
+                    move || Ok(folder.lang()),
+                    move |result| {
+                        let lang = match result {
+                            Ok(lang) => lang,
+                            Err(error) => return reply.reply(Err(error)),
+                        };
+                        let mut options = JsObject::new();
+                        options.set(
+                            "title",
+                            JsonValue::String(tm(lang, Msg::DlgAddFolderRoot).into()),
+                        );
+                        options.set(
+                            "properties",
+                            JsonValue::Array(vec![JsonValue::String("openDirectory".into())]),
+                        );
+                        let (canceled, files) = home.open_dialog(home.parent_of_main(), &options);
+                        let Some(picked) = files
+                            .into_iter()
+                            .next()
+                            .filter(|p| !p.is_empty() && !canceled)
+                        else {
+                            return reply.reply(Ok(IpcValue::Null));
+                        };
+                        let displayed = picked.clone();
+                        let next_home = home.clone();
+                        home.run_folder_work_guarded(
+                            move |work| -> Result<Option<Option<FolderRoot>>, IpcError> {
+                                if !describe_extra_root(&picked).readable {
+                                    return Ok(None);
+                                }
+                                work.add(&picked).map(Some)
+                            },
+                            move |result, completion| match result {
+                                Ok(None) => {
+                                    drop(completion);
+                                    next_home.show_error_dialog(
+                                        tm(lang, Msg::FolderRootUnusable),
+                                        &displayed,
+                                    );
+                                    reply.reply(Ok(IpcValue::Null));
+                                }
+                                Ok(Some(root)) => {
+                                    let _completion = completion;
+                                    reply.reply(Ok(root.map_or(IpcValue::Null, |r| root_to_ipc(&r))));
+                                }
+                                Err(error) => {
+                                    let _completion = completion;
+                                    reply.reply(Err(error));
+                                }
+                            },
+                        );
+                    },
+                );
             },
-            move |result| match result {
-                Ok((added, files)) => {
-                    if !files.is_empty() {
-                        host.open_dropped_files(files);
-                    }
-                    reply.reply(Ok(IpcValue::Array(added.iter().map(root_to_ipc).collect())));
-                }
-                Err(error) => reply.reply(Err(error)),
+            later "home:folder-root-drop" => |h, _, args, reply| {
+                let paths = string_paths(args.0.first());
+                let host = h.host.clone();
+                h.run_folder_work(
+                    move |work| -> Result<(Vec<FolderRoot>, Vec<String>), IpcError> {
+                        let mut added = Vec::new();
+                        let mut files = Vec::new();
+                        for path in paths {
+                            if !describe_extra_root(&path).readable {
+                                files.push(path);
+                                continue;
+                            }
+                            if let Some(root) = work.add(&path)? {
+                                added.push(root);
+                            }
+                        }
+                        Ok((added, files))
+                    },
+                    move |result| match result {
+                        Ok((added, files)) => {
+                            if !files.is_empty() {
+                                host.open_dropped_files(files);
+                            }
+                            reply.reply(Ok(IpcValue::Array(added.iter().map(root_to_ipc).collect())));
+                        }
+                        Err(error) => reply.reply(Err(error)),
+                    },
+                );
             },
-        );
-    })?;
-
-    let h = home.clone();
-    handle_on_worker(
-        registry,
-        "home:folder-root-remove",
-        move |_, args, reply| {
-            let Some(path) = as_str(args.first()).map(str::to_owned) else {
-                return reply.reply(Ok(IpcValue::Undefined));
-            };
-            h.run_folder_work(
-                move |work| work.remove(&path),
-                move |result| reply.reply(result.map(|()| IpcValue::Undefined)),
-            );
-        },
-    )?;
-
-    // ---- the tree ----
-
-    let h = home.clone();
-    handle(registry, "home:folder-list", invoke, move |_, args| {
-        let dir = args.first();
-        let Some(path) = as_str(dir).filter(|_| h.inside_root(dir).unwrap_or(false)) else {
-            return Ok(object(vec![
-                ("dir", text(js_string(dir))),
-                ("folders", IpcValue::Array(Vec::new())),
-                ("files", IpcValue::Array(Vec::new())),
-            ]));
-        };
-        let starred: HashSet<String> = h.starred_files().into_iter().collect();
-        Ok(listing_to_ipc(&list_folder(path, &starred)))
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:folder-create", invoke, move |_, args| {
-        let (Some(parent), Some(name)) = (as_str(args.first()), as_str(args.get(1))) else {
-            return Ok(failed(h.tm(Msg::BadArgs)));
-        };
-        if !h.inside_any_root(parent)? {
-            return Ok(failed(h.tm(Msg::BadArgs)));
-        }
-        Ok(rename_result_to_ipc(&create_folder(
-            parent,
-            name,
-            &h.folder_errors(),
-        )))
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:folder-rename", invoke, move |_, args| {
-        let (Some(dir), Some(new_name)) = (as_str(args.first()), as_str(args.get(1))) else {
-            return Ok(failed(h.tm(Msg::BadArgs)));
-        };
-        if !h.inside_any_root(dir)? || h.is_any_root(dir)? {
-            return Ok(failed(h.tm(Msg::BadArgs)));
-        }
-        let files_before = h.tracked_files_under(dir);
-        let result = rename_folder(dir, new_name, &h.folder_errors());
-        if let (true, Some(path)) = (result.ok, &result.path)
-            && path != dir
-        {
-            h.after_folder_moved(dir, path, &files_before)?;
-        }
-        Ok(rename_result_to_ipc(&result))
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:folder-delete", invoke, move |_, args| {
-        let Some(dir) = as_str(args.first()) else {
-            return Ok(IpcValue::Undefined);
-        };
-        if !h.inside_any_root(dir)? || h.is_any_root(dir)? {
-            return Ok(IpcValue::Undefined);
-        }
-        let files = h.tracked_files_under(dir);
-        if h.os.trash_item(Path::new(dir)).is_err() {
-            return Ok(IpcValue::Undefined);
-        }
-        h.remove_recent_files(&files)?;
-        h.remove_starred_files(&files)?;
-        Ok(IpcValue::Undefined)
-    })?;
-
-    let h = home.clone();
-    handle(registry, "home:move-paths", invoke, move |_, args| {
-        let list = string_paths(args.first());
-        if !h.inside_root(args.get(1))? {
-            let error = h.tm(Msg::BadArgs);
-            return Ok(move_result_to_ipc(&MoveResult {
-                moved: Vec::new(),
-                conflicts: Vec::new(),
-                failed: list
+            later "home:folder-root-remove" => |h, _, args, reply| {
+                let Some(path) = args.str(0).map(str::to_owned) else {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                };
+                h.run_folder_work(
+                    move |work| work.remove(&path),
+                    move |result| reply.reply(result.map(|()| IpcValue::Undefined)),
+                );
+            },
+            // ---- the tree ----
+            invoke "home:folder-list" => |h, _, args| {
+                let dir = args.0.first();
+                let Some(path) = as_str(dir).filter(|_| h.inside_root(dir).unwrap_or(false)) else {
+                    return Ok(object(vec![
+                        ("dir", text(js_string(dir))),
+                        ("folders", IpcValue::Array(Vec::new())),
+                        ("files", IpcValue::Array(Vec::new())),
+                    ]));
+                };
+                let starred: HashSet<String> = h.starred_files().into_iter().collect();
+                Ok(listing_to_ipc(&list_folder(path, &starred)))
+            },
+            invoke "home:folder-create" => |h, _, args| {
+                let (Some(parent), Some(name)) = (args.str(0), args.str(1)) else {
+                    return Ok(failed(h.tm(Msg::BadArgs)));
+                };
+                if !h.inside_any_root(parent)? {
+                    return Ok(failed(h.tm(Msg::BadArgs)));
+                }
+                Ok(rename_result_to_ipc(&create_folder(
+                    parent,
+                    name,
+                    &h.folder_errors(),
+                )))
+            },
+            invoke "home:folder-rename" => |h, _, args| {
+                let (Some(dir), Some(new_name)) = (args.str(0), args.str(1)) else {
+                    return Ok(failed(h.tm(Msg::BadArgs)));
+                };
+                if !h.inside_any_root(dir)? || h.is_any_root(dir)? {
+                    return Ok(failed(h.tm(Msg::BadArgs)));
+                }
+                let files_before = h.tracked_files_under(dir);
+                let result = rename_folder(dir, new_name, &h.folder_errors());
+                if let (true, Some(path)) = (result.ok, &result.path)
+                    && path != dir
+                {
+                    h.after_folder_moved(dir, path, &files_before)?;
+                }
+                Ok(rename_result_to_ipc(&result))
+            },
+            invoke "home:folder-delete" => |h, _, args| {
+                let Some(dir) = args.str(0) else {
+                    return Ok(IpcValue::Undefined);
+                };
+                if !h.inside_any_root(dir)? || h.is_any_root(dir)? {
+                    return Ok(IpcValue::Undefined);
+                }
+                let files = h.tracked_files_under(dir);
+                if h.os.trash_item(Path::new(dir)).is_err() {
+                    return Ok(IpcValue::Undefined);
+                }
+                h.remove_recent_files(&files)?;
+                h.remove_starred_files(&files)?;
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:move-paths" => |h, _, args| {
+                let list = string_paths(args.0.first());
+                if !h.inside_root(args.0.get(1))? {
+                    let error = h.tm(Msg::BadArgs);
+                    return Ok(move_result_to_ipc(&MoveResult {
+                        moved: Vec::new(),
+                        conflicts: Vec::new(),
+                        failed: list
+                            .into_iter()
+                            .map(|path| MoveFailure {
+                                path,
+                                error: error.to_owned(),
+                            })
+                            .collect(),
+                    }));
+                }
+                let target_dir = args.str(1).unwrap_or_default();
+                let policy = match args.str(2) {
+                    Some("replace") => MoveConflictPolicy::Replace,
+                    Some("keepBoth") => MoveConflictPolicy::KeepBoth,
+                    Some("skip") => MoveConflictPolicy::Skip,
+                    _ => MoveConflictPolicy::Ask,
+                };
+                // files may come from anywhere the UI can show (the Recent list); folders only from inside the tree, never a root itself
+                let mut targets = h.targets();
+                let sources: Vec<String> = list
                     .into_iter()
-                    .map(|path| MoveFailure {
-                        path,
-                        error: error.to_owned(),
-                    })
-                    .collect(),
-            }));
-        }
-        let target_dir = as_str(args.get(1)).unwrap_or_default();
-        let policy = match as_str(args.get(2)) {
-            Some("replace") => MoveConflictPolicy::Replace,
-            Some("keepBoth") => MoveConflictPolicy::KeepBoth,
-            Some("skip") => MoveConflictPolicy::Skip,
-            _ => MoveConflictPolicy::Ask,
-        };
-        // files may come from anywhere the UI can show (the Recent list); folders only from inside the tree, never a root itself
-        let mut targets = h.targets();
-        let sources: Vec<String> = list
-            .into_iter()
-            .filter(|p| is_move_source(Some(p), &mut targets))
-            .collect();
-        let dir_files: Vec<(String, Vec<String>)> = sources
-            .iter()
-            .filter(|p| is_directory(p))
-            .map(|p| (p.clone(), h.tracked_files_under(p)))
-            .collect();
-        // 'replace' must not destroy data: the displaced target goes to the trash,
-        // and everything keyed on its path leaves with it
-        let displaced = Rc::new(RefCell::new(Vec::<String>::new()));
-        let mut options = Replacer {
-            home: h.clone(),
-            displaced: displaced.clone(),
-        };
-        let result = move_paths_into(
-            &sources,
-            target_dir,
-            policy,
-            &h.folder_errors(),
-            &mut options,
-        )
-        .map_err(|thrown| error(thrown.unwrap_or_default()))?;
-        for parked in displaced.borrow().iter() {
-            if h.os.trash_item(Path::new(parked)).is_err() {
-                let _ = std::fs::remove_dir_all(parked).or_else(|_| std::fs::remove_file(parked));
-            }
-        }
-        for Moved { from, to } in &result.moved {
-            match dir_files.iter().rev().find(|(p, _)| p == from) {
-                Some((_, files)) => h.after_folder_moved(from, to, files)?,
-                None => h.after_file_moved(from, to)?,
-            }
-        }
-        Ok(move_result_to_ipc(&result))
-    })?;
-
-    Ok(())
+                    .filter(|p| is_move_source(Some(p), &mut targets))
+                    .collect();
+                let dir_files: Vec<(String, Vec<String>)> = sources
+                    .iter()
+                    .filter(|p| is_directory(p))
+                    .map(|p| (p.clone(), h.tracked_files_under(p)))
+                    .collect();
+                // 'replace' must not destroy data: the displaced target goes to the trash,
+                // and everything keyed on its path leaves with it
+                let displaced = Rc::new(RefCell::new(Vec::<String>::new()));
+                let mut options = Replacer {
+                    home: h.clone(),
+                    displaced: displaced.clone(),
+                };
+                let result = move_paths_into(
+                    &sources,
+                    target_dir,
+                    policy,
+                    &h.folder_errors(),
+                    &mut options,
+                )
+                .map_err(|thrown| error(thrown.unwrap_or_default()))?;
+                for parked in displaced.borrow().iter() {
+                    if h.os.trash_item(Path::new(parked)).is_err() {
+                        let _ = std::fs::remove_dir_all(parked)
+                            .or_else(|_| std::fs::remove_file(parked));
+                    }
+                }
+                for Moved { from, to } in &result.moved {
+                    match dir_files.iter().rev().find(|(p, _)| p == from) {
+                        Some((_, files)) => h.after_folder_moved(from, to, files)?,
+                        None => h.after_file_moved(from, to)?,
+                    }
+                }
+                Ok(move_result_to_ipc(&result))
+            },
+        }),
+    )
 }
 
 /// The 'replace' policy of `home:move-paths`: parks the displaced target
@@ -2171,18 +1938,7 @@ mod fakes {
         log.lock().unwrap().push(line);
     }
 
-    fn ipc_of(value: &Value) -> IpcValue {
-        match value {
-            Value::Null => IpcValue::Null,
-            Value::Bool(b) => IpcValue::Bool(*b),
-            Value::Number(n) => IpcValue::Number(n.as_f64().unwrap_or(f64::NAN)),
-            Value::String(s) => IpcValue::String(s.clone()),
-            Value::Array(items) => IpcValue::Array(items.iter().map(ipc_of).collect()),
-            Value::Object(map) => {
-                IpcValue::Object(map.iter().map(|(k, v)| (k.clone(), ipc_of(v))).collect())
-            }
-        }
-    }
+    use shell_ipc_common::value::from_serde as ipc_of;
 
     fn string_list(value: &Value) -> Vec<String> {
         value
@@ -2203,6 +1959,16 @@ mod fakes {
         case: Value,
     }
 
+    macro_rules! fake_recents_noop {
+        ($($name:ident ($($arg:ident : $ty:ty),*) => $body:expr;)*) => {
+            $(
+                fn $name(&self, $($arg: $ty),*) -> Result<Option<OwnedHomeRefresh>, String> {
+                    ($body).map(|()| None)
+                }
+            )*
+        };
+    }
+
     impl HomeFiles for FakeHomeFiles {
         fn now_ms(&self) -> f64 {
             self.case["nowMs"].as_f64().unwrap_or(1_700_000_000_000.0)
@@ -2213,8 +1979,8 @@ mod fakes {
         fn open_document_path_owned(
             &self,
             _: String,
-            _: shell_contract::ipc::NativeRequestOwner,
-            _: shell_contract::runtime::CancelToken,
+            _: NativeRequestOwner,
+            _: CancelToken,
             done: Box<dyn FnOnce(Result<Option<shell_contract::ViewId>, String>) + Send>,
         ) {
             done(Ok(None));
@@ -2248,129 +2014,31 @@ mod fakes {
         fn file_moved_before_template(&self, _: &str, _: &str) {}
         fn file_moved(&self, _: &str, _: &str) {}
         fn recents_changed(&self) {}
-        fn prepare_recents_changed_owned(
-            &self,
-            origin: &shell_contract::ipc::NativeRequestOwner,
-            destination: &shell_contract::ipc::NativeRequestOwner,
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            effects.with_owned_effect(origin, destination, cancel, pending, &mut || Ok(()))?;
-            // This source probe has no installed shell/Docs menu.
-            Ok(None)
-        }
-        fn prepare_recents_changed_many_owned(
-            &self,
-            origin: &shell_contract::ipc::NativeRequestOwner,
-            destination: &shell_contract::ipc::NativeRequestOwner,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            let mut targets = participants.to_vec();
-            targets.push(destination.clone());
-            effects
-                .with_owned_transition_many(origin, &targets, cancel, pending, &mut |_| Ok(()))?;
-            Ok(None)
-        }
-        fn prepare_recents_changed_many_owned_extra(
-            &self,
-            origin: &shell_contract::ipc::NativeRequestOwner,
-            destination: &shell_contract::ipc::NativeRequestOwner,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            additional: &[shell_contract::runtime::CancelToken],
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            let mut targets = participants.to_vec();
-            targets.push(destination.clone());
-            let extra: Vec<_> = additional.iter().collect();
-            effects.with_owned_effect_many_extra(
-                origin,
-                &targets,
-                cancel,
-                pending,
-                &extra,
-                &mut || Ok(()),
-            )?;
-            Ok(None)
-        }
-        fn prepare_recents_changed_recovery(
-            &self,
-            receipt: &shell_contract::ipc::RecoverySeedReceipt,
-            receiver: &shell_contract::ipc::NativeRequestOwner,
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            effects.with_recovery_open_effect_many(
-                receipt,
-                receiver,
-                &[],
-                cancel,
-                pending,
-                &mut || Ok(()),
-            )?;
-            Ok(None)
-        }
-        fn prepare_recents_changed_native(
-            &self,
-            operation: &shell_contract::ipc::NativeInvocationOperation,
-            expected: &shell_contract::ipc::NativeEditorCommand,
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            effects.with_native_command_preparation_effect(
-                operation,
-                expected,
-                &[],
-                operation.cancel(),
-                operation.shutdown(),
-                &mut || Ok(()),
-            )?;
-            Ok(None)
-        }
-        fn prepare_recents_changed_existing_document(
-            &self,
-            binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            additional: &[shell_contract::runtime::CancelToken],
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            let additional: Vec<_> = additional.iter().collect();
-            effects.with_existing_document_save_effect_extra(
-                binding,
-                participants,
-                cancel,
-                pending,
-                &additional,
-                &mut || Ok(()),
-            )?;
-            Ok(None)
-        }
-        fn prepare_recents_changed_saved_document(
-            &self,
-            document: &shell_contract::ipc::NativeSavedDocument,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            additional: &[shell_contract::runtime::CancelToken],
-            effects: &shell_contract::hosts::OwnedEffectsHost,
-        ) -> Result<Option<OwnedHomeRefresh>, String> {
-            let additional: Vec<_> = additional.iter().collect();
-            effects.with_native_saved_document_input(
-                document,
-                participants,
-                cancel,
-                pending,
-                &additional,
-                &mut |_| Ok(()),
-            )?;
-            Ok(None)
+        // This source probe has no installed shell/Docs menu.
+        fake_recents_noop! {
+            prepare_recents_changed_owned(o: &NativeRequestOwner, d: &NativeRequestOwner, c: &CancelToken, p: &CancelToken, e: &OwnedEffectsHost) =>
+                e.with_owned_effect(o, d, c, p, &mut || Ok(()));
+            prepare_recents_changed_many_owned(o: &NativeRequestOwner, d: &NativeRequestOwner, ps: &[NativeRequestOwner], c: &CancelToken, p: &CancelToken, e: &OwnedEffectsHost) => {
+                let mut t = ps.to_vec(); t.push(d.clone());
+                e.with_owned_transition_many(o, &t, c, p, &mut |_| Ok(()))
+            };
+            prepare_recents_changed_many_owned_extra(o: &NativeRequestOwner, d: &NativeRequestOwner, ps: &[NativeRequestOwner], c: &CancelToken, p: &CancelToken, a: &[CancelToken], e: &OwnedEffectsHost) => {
+                let mut t = ps.to_vec(); t.push(d.clone());
+                let extra: Vec<_> = a.iter().collect();
+                e.with_owned_effect_many_extra(o, &t, c, p, &extra, &mut || Ok(()))
+            };
+            prepare_recents_changed_recovery(r: &RecoverySeedReceipt, rv: &NativeRequestOwner, c: &CancelToken, p: &CancelToken, e: &OwnedEffectsHost) =>
+                e.with_recovery_open_effect_many(r, rv, &[], c, p, &mut || Ok(()));
+            prepare_recents_changed_native(op: &NativeInvocationOperation, ex: &NativeEditorCommand, e: &OwnedEffectsHost) =>
+                e.with_native_command_preparation_effect(op, ex, &[], op.cancel(), op.shutdown(), &mut || Ok(()));
+            prepare_recents_changed_existing_document(b: &NativeExistingDocumentBinding, ps: &[NativeRequestOwner], c: &CancelToken, p: &CancelToken, a: &[CancelToken], e: &OwnedEffectsHost) => {
+                let extra: Vec<_> = a.iter().collect();
+                e.with_existing_document_save_effect_extra(b, ps, c, p, &extra, &mut || Ok(()))
+            };
+            prepare_recents_changed_saved_document(doc: &NativeSavedDocument, ps: &[NativeRequestOwner], c: &CancelToken, p: &CancelToken, a: &[CancelToken], e: &OwnedEffectsHost) => {
+                let extra: Vec<_> = a.iter().collect();
+                e.with_native_saved_document_input(doc, ps, c, p, &extra, &mut |_| Ok(()))
+            };
         }
         fn open_recycle_bin(&self) {}
     }

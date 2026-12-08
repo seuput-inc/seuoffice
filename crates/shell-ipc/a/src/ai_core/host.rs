@@ -132,6 +132,27 @@ impl AiSeedRollback {
     pub fn was_consumed(&self) -> bool {
         self.identity.load(Ordering::Acquire) == 1
     }
+
+    fn lock_contents(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<i64, PendingAiDoc>>, String> {
+        self.contents
+            .lock()
+            .map_err(|_| "The pending document state is poisoned".into())
+    }
+
+    fn lock_displaced(&self) -> Result<std::sync::MutexGuard<'_, Option<PendingAiDoc>>, String> {
+        self.displaced
+            .lock()
+            .map_err(|_| "The AI seed receipt is poisoned".into())
+    }
+
+    fn is_current(&self, contents: &HashMap<i64, PendingAiDoc>) -> bool {
+        contents.get(&self.key).is_some_and(
+            |entry| matches!(entry, PendingAiDoc::Accepted(seed) if Arc::ptr_eq(&seed.identity, &self.identity)),
+        )
+    }
+
     pub fn retire_closed(
         &self,
         proof: &shell_contract::ipc::NativeClosureReceipt,
@@ -140,17 +161,15 @@ impl AiSeedRollback {
             return Err("The AI document close proof does not match".into());
         }
         if self.identity.load(Ordering::Acquire) == 0 {
-            let contents = self
-                .contents
-                .lock()
-                .map_err(|_| "The pending document state is poisoned")?;
-            if self.identity.load(Ordering::Acquire)==0 && !contents.get(&self.key).is_some_and(|entry|matches!(entry,PendingAiDoc::Accepted(seed) if Arc::ptr_eq(&seed.identity,&self.identity))) {
+            let contents = self.lock_contents()?;
+            if self.identity.load(Ordering::Acquire) == 0 && !self.is_current(&contents) {
                 return Err("The AI document seed was replaced before close".into());
             }
         }
         self.closed.store(true, Ordering::Release);
         Ok(())
     }
+
     pub fn retire_adopted(
         &self,
         proof: &shell_contract::ipc::NativeClosureReceipt,
@@ -160,22 +179,22 @@ impl AiSeedRollback {
         {
             return Err("The adopted AI document close proof does not match".into());
         }
-        let mut contents = self
-            .contents
-            .lock()
-            .map_err(|_| "The pending document state is poisoned")?;
+        let mut contents = self.lock_contents()?;
         match self.identity.load(Ordering::Acquire) {
             1 | 3 => return Ok(()),
             2 => return Err("The AI document seed was already rolled back".into()),
             _ => {}
         }
-        if !contents.get(&self.key).is_some_and(|entry|matches!(entry,PendingAiDoc::Accepted(seed) if Arc::ptr_eq(&seed.identity,&self.identity))) { return Err("The adopted AI document seed was replaced".into()); }
+        if !self.is_current(&contents) {
+            return Err("The adopted AI document seed was replaced".into());
+        }
         let removed = contents.remove(&self.key);
         self.identity.store(3, Ordering::Release);
         drop(contents);
         drop(removed);
         Ok(())
     }
+
     pub fn retire_superseded(
         &self,
         proof: &shell_contract::ipc::NativeBrowserSuperseded,
@@ -183,24 +202,18 @@ impl AiSeedRollback {
         if !proof.matches(&self.reservation, &self.browser) {
             return Err("The AI document supersession proof does not match".into());
         }
-        let contents = self
-            .contents
-            .lock()
-            .map_err(|_| "The pending document state is poisoned")?;
-        if self.identity.load(Ordering::Acquire)==0
-            && contents.get(&self.key).is_some_and(|entry|matches!(entry,PendingAiDoc::Accepted(seed) if Arc::ptr_eq(&seed.identity,&self.identity))) {
+        let contents = self.lock_contents()?;
+        if self.identity.load(Ordering::Acquire) == 0 && self.is_current(&contents) {
             return Err("The superseded AI document seed is still pending".into());
         }
-        let mut displaced = self
-            .displaced
-            .lock()
-            .map_err(|_| "The AI seed receipt is poisoned")?;
+        let mut displaced = self.lock_displaced()?;
         if self.identity.load(Ordering::Acquire) == 0 {
             self.identity.store(3, Ordering::Release);
         }
         displaced.take();
         Ok(())
     }
+
     pub fn rollback(&self) -> Result<(), String> {
         if matches!(self.identity.load(Ordering::Acquire), 1..=3) {
             return Ok(());
@@ -208,23 +221,17 @@ impl AiSeedRollback {
         if !self.created.is_active() && !self.closed.load(Ordering::Acquire) {
             return Err("The AI document seed lacks an exact close proof".into());
         }
-        let mut contents = self
-            .contents
-            .lock()
-            .map_err(|_| "The pending document state is poisoned")?;
+        let mut contents = self.lock_contents()?;
         if matches!(self.identity.load(Ordering::Acquire), 1..=3) {
             return Ok(());
         }
-        if !contents.get(&self.key).is_some_and(|entry| matches!(entry, PendingAiDoc::Accepted(seed) if Arc::ptr_eq(&seed.identity, &self.identity))) {
+        if !self.is_current(&contents) {
             return Err("The AI document seed was replaced before rollback".into());
         }
-        let mut displaced = self
-            .displaced
-            .lock()
-            .map_err(|_| "The AI seed receipt is poisoned")?;
+        let mut displaced = self.lock_displaced()?;
         let removed = contents.remove(&self.key);
         if let Some(previous) = displaced.take()
-            && !matches!(&previous, PendingAiDoc::Accepted(seed) if seed.identity.load(Ordering::Acquire)!=0)
+            && !matches!(&previous, PendingAiDoc::Accepted(seed) if seed.identity.load(Ordering::Acquire) != 0)
         {
             contents.insert(self.key, previous);
         }
@@ -355,15 +362,8 @@ impl PendingAiDocs {
         transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
         initialize: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<AiSeedRollback, String> {
-        if !transition.matches(&seed.reservation)
-            || !(transition.matches_owner(&seed.browser)
-                || transition.proposes_owner(&seed.browser))
-        {
-            return Err(
-                "The AI document seed does not match the admitted browser transition".into(),
-            );
-        }
-        self.queue_accepted_fenced(view, seed, initialize)
+        self.prepare_accepted(view, seed)?
+            .commit(transition, initialize)
     }
 
     #[cfg(test)]
@@ -373,44 +373,11 @@ impl PendingAiDocs {
         seed: AcceptedAiDoc,
         initialize: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<AiSeedRollback, String> {
-        if !seed.created.is_active() {
-            return Err("The initialized document was replaced".into());
-        }
-        if !seed.reservation.matches(view, &seed.created) {
-            return Err("The AI document reservation does not match".into());
-        }
-        if !seed
-            .browser
-            .reservation()
-            .same_reservation(&seed.reservation)
-        {
-            return Err("The AI document browser owner does not match".into());
-        }
-        let created = seed.created.clone();
         let reservation = seed.reservation.clone();
         let browser = seed.browser.clone();
-        let identity = seed.identity.clone();
-        let mut contents = self
-            .contents
-            .lock()
-            .map_err(|_| "The pending document state is poisoned")?;
-        if contents.get(&i64::from(view.0)).is_some_and(
-            |entry| matches!(entry, PendingAiDoc::Accepted(entry) if entry.created.is_active()),
-        ) {
-            return Err("The initialized document already has pending AI content".into());
-        }
-        initialize()?;
-        let displaced = contents.insert(i64::from(view.0), PendingAiDoc::Accepted(Box::new(seed)));
-        Ok(AiSeedRollback {
-            contents: self.contents.clone(),
-            key: i64::from(view.0),
-            view,
-            created,
-            reservation,
-            browser,
-            closed: AtomicBool::new(false),
-            identity,
-            displaced: Mutex::new(displaced),
+        let prepared = self.prepare_accepted(view, seed)?;
+        reservation.with_initial_owner(&browser, |transition| {
+            prepared.commit(transition, initialize)
         })
     }
 
@@ -508,16 +475,59 @@ mod accepted_tests {
         )
     }
 
+    fn owner_for(
+        generation: &RendererGeneration,
+    ) -> (
+        shell_contract::ipc::NativeClosureIssuer,
+        shell_contract::ipc::NativeClosureReservation,
+        shell_contract::ipc::NativeBrowserOwner,
+    ) {
+        shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(7), generation.clone())
+    }
+
+    fn seed_with_owner(
+        created: &RendererGeneration,
+        source: &RendererGeneration,
+        cancel: &CancelToken,
+    ) -> (
+        shell_contract::ipc::NativeClosureIssuer,
+        shell_contract::ipc::NativeClosureReservation,
+        shell_contract::ipc::NativeBrowserOwner,
+        AcceptedAiDoc,
+    ) {
+        let (issuer, reservation, browser) = owner_for(created);
+        let mut content = seed(created, source, cancel);
+        content.reservation = reservation.clone();
+        content.browser = browser.clone();
+        (issuer, reservation, browser, content)
+    }
+
+    fn queue_ok(
+        pending: &PendingAiDocs,
+        created: &RendererGeneration,
+        source: &RendererGeneration,
+        cancel: &CancelToken,
+    ) -> AiSeedRollback {
+        pending
+            .queue_accepted_fenced(ViewId(7), seed(created, source, cancel), &mut || Ok(()))
+            .unwrap()
+    }
+
+    fn take_fenced(
+        pending: &PendingAiDocs,
+        generation: &RendererGeneration,
+    ) -> Option<serde_json::Value> {
+        pending.take_accepted_fenced(ViewId(7), generation).unwrap()
+    }
+
     #[test]
     fn prepared_ai_seed_rejects_foreign_browser_and_failed_initializer() {
         let pending = PendingAiDocs::default();
         let created = RendererGeneration::new();
         let source = RendererGeneration::new();
         let cancel = CancelToken::default();
-        let (_, reservation, browser) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(7), created.clone());
-        let (_, foreign, foreign_browser) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(7), created.clone());
+        let (_, reservation, browser) = owner_for(&created);
+        let (_, foreign, foreign_browser) = owner_for(&created);
         let make = || {
             let mut value = seed(&created, &source, &cancel);
             value.reservation = reservation.clone();
@@ -543,24 +553,14 @@ mod accepted_tests {
                     .commit(transition, &mut || Err("rejected".into())))
                 .is_err()
         );
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &created)
-                .unwrap()
-                .is_none()
-        );
+        assert!(take_fenced(&pending, &created).is_none());
         let receipt = reservation
             .with_initial_owner(&browser, |transition| {
                 make().commit(transition, &mut || Ok(()))
             })
             .unwrap();
         receipt.rollback().unwrap();
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &created)
-                .unwrap()
-                .is_none()
-        );
+        assert!(take_fenced(&pending, &created).is_none());
     }
 
     #[test]
@@ -569,9 +569,7 @@ mod accepted_tests {
         let source = RendererGeneration::new();
         let created = RendererGeneration::new();
         let cancel = CancelToken::default();
-        pending
-            .queue_accepted_fenced(ViewId(7), seed(&created, &source, &cancel), &mut || Ok(()))
-            .unwrap();
+        queue_ok(&pending, &created, &source, &cancel);
         source.revoke();
         cancel.cancel();
         let value = created
@@ -580,53 +578,36 @@ mod accepted_tests {
             .unwrap()
             .unwrap();
         assert_eq!(value["html"], "<h1>제목</h1><p>hello</p>");
-        assert_eq!(
-            pending.take_accepted_fenced(ViewId(7), &created).unwrap(),
-            None
-        );
+        assert_eq!(take_fenced(&pending, &created), None);
     }
 
     #[test]
     fn replacement_cannot_steal_payload_from_same_numeric_view() {
         let pending = PendingAiDocs::default();
         let created = RendererGeneration::new();
-        pending
-            .queue_accepted_fenced(
-                ViewId(7),
-                seed(
-                    &created,
-                    &RendererGeneration::new(),
-                    &CancelToken::default(),
-                ),
-                &mut || Ok(()),
-            )
-            .unwrap();
+        queue_ok(
+            &pending,
+            &created,
+            &RendererGeneration::new(),
+            &CancelToken::default(),
+        );
         assert!(
             pending
                 .take_accepted_fenced(ViewId(7), &RendererGeneration::new())
                 .is_err()
         );
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &created)
-                .unwrap()
-                .is_some()
-        );
+        assert!(take_fenced(&pending, &created).is_some());
     }
 
     #[test]
     fn target_loss_requires_exact_close_before_unconsumed_rollback() {
         let pending = PendingAiDocs::default();
         let created = RendererGeneration::new();
-        let (issuer, reservation, browser) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(7), created.clone());
-        let mut content = seed(
+        let (issuer, _, _, content) = seed_with_owner(
             &created,
             &RendererGeneration::new(),
             &CancelToken::default(),
         );
-        content.reservation = reservation;
-        content.browser = browser;
         let receipt = pending
             .queue_accepted_fenced(ViewId(7), content, &mut || Ok(()))
             .unwrap();
@@ -634,12 +615,7 @@ mod accepted_tests {
         assert!(receipt.rollback().is_err());
         receipt.retire_closed(&issuer.closed()).unwrap();
         receipt.rollback().unwrap();
-        assert_eq!(
-            pending
-                .take_accepted_fenced(ViewId(7), &RendererGeneration::new())
-                .unwrap(),
-            None
-        );
+        assert_eq!(take_fenced(&pending, &RendererGeneration::new()), None);
     }
 
     #[test]
@@ -655,20 +631,10 @@ mod accepted_tests {
                 ))
                 .is_err()
         );
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &created)
-                .unwrap()
-                .is_none()
-        );
-        pending
-            .queue_accepted_fenced(ViewId(7), seed(&created, &source, &cancel), &mut || Ok(()))
-            .unwrap();
+        assert!(take_fenced(&pending, &created).is_none());
+        queue_ok(&pending, &created, &source, &cancel);
         assert_eq!(
-            pending
-                .take_accepted_fenced(ViewId(7), &created)
-                .unwrap()
-                .unwrap()["title"],
+            take_fenced(&pending, &created).unwrap()["title"],
             "Real HTML"
         );
     }
@@ -688,26 +654,12 @@ mod accepted_tests {
         let next_generation = RendererGeneration::new();
         let source = RendererGeneration::new();
         let cancel = CancelToken::default();
-        let (old_issuer, old_reservation, old_browser) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-                ViewId(7),
-                old_generation.clone(),
-            );
-        let mut old_seed = seed(&old_generation, &source, &cancel);
-        old_seed.reservation = old_reservation;
-        old_seed.browser = old_browser;
+        let (old_issuer, _, _, old_seed) = seed_with_owner(&old_generation, &source, &cancel);
         let old = pending
             .queue_accepted_fenced(ViewId(7), old_seed, &mut || Ok(()))
             .unwrap();
         old_generation.revoke();
-        let (next_issuer, next_reservation, next_browser) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-                ViewId(7),
-                next_generation.clone(),
-            );
-        let mut next_seed = seed(&next_generation, &source, &cancel);
-        next_seed.reservation = next_reservation;
-        next_seed.browser = next_browser;
+        let (next_issuer, _, _, next_seed) = seed_with_owner(&next_generation, &source, &cancel);
         let next = pending
             .queue_accepted_fenced(ViewId(7), next_seed, &mut || Ok(()))
             .unwrap();
@@ -728,30 +680,12 @@ mod accepted_tests {
         let generation = RendererGeneration::new();
         let source = RendererGeneration::new();
         let cancel = CancelToken::default();
-        let receipt = pending
-            .queue_accepted_fenced(ViewId(7), seed(&generation, &source, &cancel), &mut || {
-                Ok(())
-            })
-            .unwrap();
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &generation)
-                .unwrap()
-                .is_some()
-        );
+        let receipt = queue_ok(&pending, &generation, &source, &cancel);
+        assert!(take_fenced(&pending, &generation).is_some());
         assert!(receipt.was_consumed());
-        let later = pending
-            .queue_accepted_fenced(ViewId(7), seed(&generation, &source, &cancel), &mut || {
-                Ok(())
-            })
-            .unwrap();
+        let later = queue_ok(&pending, &generation, &source, &cancel);
         receipt.rollback().unwrap();
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &generation)
-                .unwrap()
-                .is_some()
-        );
+        assert!(take_fenced(&pending, &generation).is_some());
         later.rollback().unwrap();
     }
     #[test]
@@ -760,11 +694,7 @@ mod accepted_tests {
         let generation = RendererGeneration::new();
         let source = RendererGeneration::new();
         let cancel = CancelToken::default();
-        let (_, reservation, owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(7), generation.clone());
-        let mut original = seed(&generation, &source, &cancel);
-        original.reservation = reservation.clone();
-        original.browser = owner.clone();
+        let (_, reservation, owner, original) = seed_with_owner(&generation, &source, &cancel);
         let receipt = reservation
             .with_initial_owner(&owner, |transition| {
                 pending.queue_accepted_in_transition(
@@ -780,8 +710,7 @@ mod accepted_tests {
             .unwrap()
             .commit(|_, _| Ok(()))
             .unwrap();
-        let (_, foreign_reservation, foreign_owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(ViewId(7), generation.clone());
+        let (_, foreign_reservation, foreign_owner) = owner_for(&generation);
         foreign_reservation
             .with_initial_owner(&foreign_owner, |_| Ok(()))
             .unwrap();
@@ -792,25 +721,11 @@ mod accepted_tests {
             .unwrap();
         assert!(receipt.retire_superseded(&foreign_proof).is_err());
         assert!(receipt.retire_superseded(&proof).is_err());
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &generation)
-                .unwrap()
-                .is_some()
-        );
+        assert!(take_fenced(&pending, &generation).is_some());
         receipt.retire_superseded(&proof).unwrap();
-        let later = pending
-            .queue_accepted_fenced(ViewId(7), seed(&generation, &source, &cancel), &mut || {
-                Ok(())
-            })
-            .unwrap();
+        let later = queue_ok(&pending, &generation, &source, &cancel);
         receipt.retire_superseded(&proof).unwrap();
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &generation)
-                .unwrap()
-                .is_some()
-        );
+        assert!(take_fenced(&pending, &generation).is_some());
         later.rollback().unwrap();
     }
     #[test]
@@ -820,13 +735,8 @@ mod accepted_tests {
         let next_generation = RendererGeneration::new();
         let source = RendererGeneration::new();
         let cancel = CancelToken::default();
-        let (_, reservation, browser) = shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-            ViewId(7),
-            old_generation.clone(),
-        );
-        let mut old_seed = seed(&old_generation, &source, &cancel);
-        old_seed.reservation = reservation.clone();
-        old_seed.browser = browser.clone();
+        let (_, reservation, browser, old_seed) =
+            seed_with_owner(&old_generation, &source, &cancel);
         let old = reservation
             .with_initial_owner(&browser, |transition| {
                 pending
@@ -840,20 +750,9 @@ mod accepted_tests {
             .commit(|_, _| Ok(()))
             .unwrap();
         old_generation.revoke();
-        let next = pending
-            .queue_accepted_fenced(
-                ViewId(7),
-                seed(&next_generation, &source, &cancel),
-                &mut || Ok(()),
-            )
-            .unwrap();
+        let next = queue_ok(&pending, &next_generation, &source, &cancel);
         old.retire_superseded(&proof).unwrap();
         next.rollback().unwrap();
-        assert!(
-            pending
-                .take_accepted_fenced(ViewId(7), &next_generation)
-                .unwrap()
-                .is_none()
-        );
+        assert!(take_fenced(&pending, &next_generation).is_none());
     }
 }

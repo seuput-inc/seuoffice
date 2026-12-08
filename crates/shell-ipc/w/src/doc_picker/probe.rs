@@ -63,19 +63,7 @@ struct Window {
 
 /// An answer as the log writes it
 fn json_of(value: &IpcValue) -> Value {
-    match value {
-        IpcValue::Bool(b) => Value::Bool(*b),
-        IpcValue::String(s) => Value::String(s.clone()),
-        IpcValue::Number(n) => json!(n),
-        IpcValue::Array(items) => Value::Array(items.iter().map(json_of).collect()),
-        IpcValue::Object(entries) => Value::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), json_of(v)))
-                .collect(),
-        ),
-        _ => Value::Null,
-    }
+    shell_ipc_common::value::to_serde_lossy(value).unwrap_or(Value::Null)
 }
 
 impl DocPickerWindow for Window {

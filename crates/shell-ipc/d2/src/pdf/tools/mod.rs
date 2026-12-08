@@ -22,12 +22,10 @@ use std::sync::{Arc, Mutex};
 
 use jscompat::{JsObject, JsonValue};
 use main_core::packages::electron_utils::dialog_memory::{
-    Dialog, DialogMemory, FallbackDir, show_open_dialog_with_memory, show_save_dialog_with_memory,
+    DialogMemory, FallbackDir, show_open_dialog_with_memory, show_save_dialog_with_memory,
 };
 use shell_contract::app_actions::{DocumentConversions, PdfExport};
-use shell_contract::hosts::{
-    ContentsHost, Dialogs, DialogsHost, FileDialog, FileFilter, MainWindowHost, OsShellHost,
-};
+use shell_contract::hosts::{ContentsHost, DialogsHost, MainWindowHost, OsShellHost};
 use shell_contract::ipc::RegisterError;
 use shell_contract::runtime::Services;
 use shell_contract::{Batch, IpcValue, Provided, ViewId, WindowId};
@@ -64,7 +62,7 @@ impl Ctx {
     ) -> Option<Vec<String>> {
         let result = show_open_dialog_with_memory(
             &mut self.memory.lock().unwrap_or_else(|e| e.into_inner()),
-            &mut HostDialog(&*self.dialogs),
+            &mut HostDialog::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             fallback,
@@ -93,7 +91,7 @@ impl Ctx {
     ) -> Option<String> {
         let result = show_save_dialog_with_memory(
             &mut self.memory.lock().unwrap_or_else(|e| e.into_inner()),
-            &mut HostDialog(&*self.dialogs),
+            &mut HostDialog::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             None::<&FallbackDir<'_>>,
@@ -118,87 +116,7 @@ impl Ctx {
     }
 }
 
-/// The shared dialog host as `dialog-memory`'s `Dialog`
-struct HostDialog<'a>(&'a dyn Dialogs);
-
-fn file_dialog(options: &JsObject<JsonValue>) -> FileDialog {
-    let text = |key: &str| match options.get(key) {
-        Some(JsonValue::String(s)) => Some(s.clone()),
-        _ => None,
-    };
-    let strings = |v: Option<&JsonValue>| match v {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .filter_map(|i| match i {
-                JsonValue::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let filters = match options.get("filters") {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .map(|f| FileFilter {
-                name: match f.get("name").as_deref() {
-                    Some(JsonValue::String(s)) => s.clone(),
-                    _ => String::new(),
-                },
-                extensions: strings(f.get("extensions").as_deref()),
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    FileDialog {
-        title: text("title"),
-        default_path: text("defaultPath").map(Into::into),
-        button_label: text("buttonLabel"),
-        filters,
-        properties: strings(options.get("properties")),
-    }
-}
-
-impl Dialog for HostDialog<'_> {
-    type Window = WindowId;
-
-    fn show_open_dialog(
-        &mut self,
-        parent: Option<&WindowId>,
-        options: &JsObject<JsonValue>,
-    ) -> JsonValue {
-        let picked = self.0.open(parent.copied(), &file_dialog(options));
-        let mut out = JsObject::new();
-        out.set("canceled", JsonValue::Bool(picked.is_none()));
-        out.set(
-            "filePaths",
-            JsonValue::Array(
-                picked
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|p| JsonValue::String(p.to_string_lossy().into_owned()))
-                    .collect(),
-            ),
-        );
-        JsonValue::Object(out)
-    }
-
-    fn show_save_dialog(
-        &mut self,
-        parent: Option<&WindowId>,
-        options: &JsObject<JsonValue>,
-    ) -> JsonValue {
-        let picked = self.0.save(parent.copied(), &file_dialog(options));
-        let mut out = JsObject::new();
-        out.set("canceled", JsonValue::Bool(picked.is_none()));
-        if let Some(path) = picked {
-            out.set(
-                "filePath",
-                JsonValue::String(path.to_string_lossy().into_owned()),
-            );
-        }
-        JsonValue::Object(out)
-    }
-}
+use shell_ipc_common::adapters::HostDialog;
 
 /// Dialog options as an object literal
 pub(crate) fn options<const N: usize>(

@@ -399,40 +399,31 @@ impl SubscriptionShared {
             })
         };
         // `setMeteredAccepted` and `setSubscriptionOff`
-        let metered: SettingWriter = {
+        let make_writer = |update: fn(
+            Option<&dyn AiSecretCodec>,
+            Option<&JsonValue>,
+            &str,
+            bool,
+        ) -> JsonValue|
+         -> SettingWriter {
             let (path, codec, events) = (settings_path.clone(), codec.clone(), events.clone());
-            Rc::new(move |provider, accepted| {
+            Rc::new(move |provider, flag| {
                 let (path, codec, events) = (path.clone(), codec.clone(), events.clone());
                 Box::pin(async move {
                     let c = codec.clone();
                     write_settings(&path, &codec, &events, move |stored| {
-                        with_metered_accepted(
+                        update(
                             Some(&*c as &dyn AiSecretCodec),
                             Some(stored),
                             &provider,
-                            accepted,
+                            flag,
                         )
                     })
                 })
             })
         };
-        let off: SettingWriter = {
-            let (path, codec, events) = (settings_path, codec.clone(), events.clone());
-            Rc::new(move |provider, off| {
-                let (path, codec, events) = (path.clone(), codec.clone(), events.clone());
-                Box::pin(async move {
-                    let c = codec.clone();
-                    write_settings(&path, &codec, &events, move |stored| {
-                        with_subscription_off(
-                            Some(&*c as &dyn AiSecretCodec),
-                            Some(stored),
-                            &provider,
-                            off,
-                        )
-                    })
-                })
-            })
-        };
+        let metered = make_writer(with_metered_accepted);
+        let off = make_writer(with_subscription_off);
 
         // the stand-ins of the probe
         let (detect, list_models, locate) = match &stand_ins {
@@ -570,36 +561,28 @@ impl SubscriptionPort {
     }
 }
 
+macro_rules! forward_sub {
+    ($($method:ident => $channel:literal),* $(,)?) => {
+        $(
+            fn $method(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
+                self.ask($channel, args, reply)
+            }
+        )*
+    };
+}
+
 impl Subscription for SubscriptionPort {
-    fn ai_subscription_cancel_login(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-cancel-login", args, reply)
-    }
-    fn ai_subscription_codex_image(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-codex-image", args, reply)
-    }
-    fn ai_subscription_install(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-install", args, reply)
-    }
-    fn ai_subscription_login(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-login", args, reply)
-    }
-    fn ai_subscription_logout(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-logout", args, reply)
-    }
-    fn ai_subscription_metered(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-metered", args, reply)
-    }
-    fn ai_subscription_off(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-off", args, reply)
-    }
-    fn ai_subscription_recheck(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-recheck", args, reply)
-    }
-    fn ai_subscription_statuses(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-statuses", args, reply)
-    }
-    fn ai_subscription_update(&self, _: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        self.ask("ai:subscription-update", args, reply)
+    forward_sub! {
+        ai_subscription_cancel_login => "ai:subscription-cancel-login",
+        ai_subscription_codex_image => "ai:subscription-codex-image",
+        ai_subscription_install => "ai:subscription-install",
+        ai_subscription_login => "ai:subscription-login",
+        ai_subscription_logout => "ai:subscription-logout",
+        ai_subscription_metered => "ai:subscription-metered",
+        ai_subscription_off => "ai:subscription-off",
+        ai_subscription_recheck => "ai:subscription-recheck",
+        ai_subscription_statuses => "ai:subscription-statuses",
+        ai_subscription_update => "ai:subscription-update",
     }
 
     /// `SHELL_SUBSCRIPTION_CHANNELS.openInstallHelp`: the vendor's fixed

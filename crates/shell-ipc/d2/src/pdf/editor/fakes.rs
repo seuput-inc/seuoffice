@@ -14,7 +14,6 @@
 //! after the TypeScript function the method stands for; the group
 //! `tools/ipc-diff/groups/d2/pdf-editor.ts` logs the same lines.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use main_core::pdf::font_locate::Platform;
@@ -27,46 +26,28 @@ use shell_contract::runtime::CancelToken;
 use shell_contract::{IpcValue, ViewId};
 
 use super::hosts::*;
+use crate::fake_support::{CaseAnswers, ProbeLog as Log};
 use crate::kit::from_json;
 
-/// The case's host log (ipc-probe inserts it; absent in unit tests)
-type Log = Arc<Mutex<Vec<Value>>>;
+struct Answers(CaseAnswers);
 
-#[derive(Default)]
-struct Answers {
-    case: Value,
-    used: Mutex<HashMap<String, usize>>,
-    log: Option<Log>,
+impl Default for Answers {
+    fn default() -> Self {
+        Self(CaseAnswers::new(&Value::Null, None))
+    }
 }
 
 impl Answers {
     fn line(&self, line: Value) {
-        if let Some(log) = &self.log {
-            log.lock().unwrap().push(line)
-        }
+        self.0.log(line);
     }
 
     fn take(&self, name: &str) -> Option<Value> {
-        match self.case.get(name)? {
-            Value::Array(items) if !items.is_empty() && name_takes_turns(name) => {
-                let mut used = self.used.lock().unwrap();
-                let n = used.entry(name.to_owned()).or_insert(0);
-                let item = items[(*n).min(items.len() - 1)].clone();
-                *n += 1;
-                Some(item)
-            }
-            v => Some(v.clone()),
-        }
+        self.0.take_turns(name, name_takes_turns(name))
     }
 
-    /// The answer, or the error it asks for
     fn get(&self, name: &str) -> Result<Option<Value>, String> {
-        match self.take(name) {
-            Some(Value::Object(o)) if o.get("error").is_some_and(Value::is_string) => {
-                Err(o["error"].as_str().unwrap_or_default().to_owned())
-            }
-            v => Ok(v),
-        }
+        self.0.get_turns(name, name_takes_turns(name))
     }
 }
 
@@ -503,8 +484,8 @@ impl PdfEngine for FakeEngine {
         }
         let message = match self
             .0
-            .case
-            .get("openCertificateMessage")
+            .0
+            .raw("openCertificateMessage")
             .and_then(Value::as_str)
         {
             Some("worker-unavailable") => Some(CertificateOpenMessage::WorkerUnavailable),
@@ -585,7 +566,7 @@ impl PdfEngine for FakeEngine {
         _c: &CancelToken,
     ) -> Result<IpcValue, String> {
         self.line(json!(["generateImageTool", prompt, aspect, open]));
-        if self.0.case.get("generateImageEchoStatuses") == Some(&Value::Bool(true)) {
+        if self.0.0.raw("generateImageEchoStatuses") == Some(&Value::Bool(true)) {
             return Ok(crate::kit::from_js_json(&statuses));
         }
         self.ipc("generateImage", IpcValue::Null)
@@ -675,7 +656,7 @@ impl FakeShell {
             .unwrap_or(false)
     }
     fn configured(&self, name: &str) -> bool {
-        self.answers.case.get(name).is_some()
+        self.answers.0.has(name)
     }
     fn create_document_fixture(
         answers: &Answers,
@@ -683,7 +664,9 @@ impl FakeShell {
         request: &IpcValue,
         owner: ViewId,
     ) -> Option<Result<IpcValue, String>> {
-        answers.case.get("createDocument")?;
+        if !answers.0.has("createDocument") {
+            return None;
+        }
         calls
             .lock()
             .unwrap()
@@ -913,11 +896,7 @@ impl PdfShell for FakeShell {
 }
 
 fn answers(case: &Value, key: &str, log: Option<Log>) -> Answers {
-    Answers {
-        case: case.get(key).cloned().unwrap_or(Value::Null),
-        used: Mutex::default(),
-        log,
-    }
+    Answers(CaseAnswers::new(case.get(key).unwrap_or(&Value::Null), log))
 }
 
 #[cfg(test)]

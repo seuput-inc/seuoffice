@@ -200,11 +200,6 @@ impl TextRecovery {
             )
             .map_err(|error| error.message)?;
         }
-        let shared = match self.shared.try_lock() {
-            Ok(shared) => shared,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-        };
         let effects = self
             .services
             .hosts
@@ -212,47 +207,45 @@ impl TextRecovery {
             .ok_or("recovery admission is unavailable")?;
         let target = seed.target.clone();
         let now = (self.host.now_ms)();
-        let data_dir = || data.clone();
-        let now_ms = || now;
-        let random_uuid = jscompat::random_uuid;
-        let store = create_recovery_store(
-            RecoveryStoreOptions {
-                user_data_dir: &data_dir,
-                now_ms: &now_ms,
-                random_uuid: &random_uuid,
-            },
-            &shared,
-        );
-        let receipt = Rc::new(RefCell::new(None));
-        let stored = receipt.clone();
-        let accepted = effects.commit_recovery_seed(&target, &mut || {
-            validate()?;
-            grant()?;
-            let seed = spec
-                .take()
-                .expect("the validated recovery seed is consumed once");
-            if let Some(identity) = &seed.identity {
-                store
-                    .clear_discarded(identity)
-                    .expect("the recovery identity path was validated before admission");
-            }
-            commit();
-            let mut views = self.views.borrow_mut();
-            let state = views.entry(target.view()).or_default();
-            state.owns = seed.recovered.is_some();
-            state.untitled = if seed.untitled { seed.identity } else { None };
-            state.title = seed.title;
-            state.save_as_default_path = seed.save_as_default;
-            state.owned_open = Some(OwnedOpenSeed {
-                receipt: stored.clone(),
-                token: format!("recovery:{}", kit::unique()),
-                lease: lease.clone(),
-                loss_subscription: None,
-                recovered: Some(seed.recovered),
-            });
-            Ok(())
-        })?;
-        *receipt.borrow_mut() = Some(accepted);
+        let Some(accepted) =
+            crate::owned_authority::try_with_recovery_store(&self.shared, &data, now, |store| {
+                let receipt = Rc::new(RefCell::new(None));
+                let stored = receipt.clone();
+                let accepted = effects.commit_recovery_seed(&target, &mut || {
+                    validate()?;
+                    grant()?;
+                    let seed = spec
+                        .take()
+                        .expect("the validated recovery seed is consumed once");
+                    if let Some(identity) = &seed.identity {
+                        store
+                            .clear_discarded(identity)
+                            .expect("the recovery identity path was validated before admission");
+                    }
+                    commit();
+                    let mut views = self.views.borrow_mut();
+                    let state = views.entry(target.view()).or_default();
+                    state.owns = seed.recovered.is_some();
+                    state.untitled = if seed.untitled { seed.identity } else { None };
+                    state.title = seed.title;
+                    state.save_as_default_path = seed.save_as_default;
+                    state.owned_open = Some(OwnedOpenSeed {
+                        receipt: stored.clone(),
+                        token: format!("recovery:{}", kit::unique()),
+                        lease: lease.clone(),
+                        loss_subscription: None,
+                        recovered: Some(seed.recovered),
+                    });
+                    Ok(())
+                })?;
+                *receipt.borrow_mut() = Some(accepted);
+                Ok::<_, String>(())
+            })
+            .transpose()?
+        else {
+            return Ok(false);
+        };
+        let () = accepted;
         Ok(true)
     }
 
@@ -277,26 +270,18 @@ impl TextRecovery {
         let mut action = Some(action);
         let mut result = None;
         request.admit(&mut || {
-            let shared = match self.shared.try_lock() {
-                Ok(shared) => shared,
-                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-            };
-            let user_data_dir = || user_data.clone();
-            let now_ms = || now;
-            let random_uuid = jscompat::random_uuid;
-            let store = create_recovery_store(
-                RecoveryStoreOptions {
-                    user_data_dir: &user_data_dir,
-                    now_ms: &now_ms,
-                    random_uuid: &random_uuid,
+            result = crate::owned_authority::try_with_recovery_store(
+                &self.shared,
+                &user_data,
+                now,
+                |store| {
+                    action
+                        .take()
+                        .ok_or("recovery state effect was admitted more than once")
+                        .map(|run| run(store))
                 },
-                &shared,
-            );
-            let action = action
-                .take()
-                .ok_or("recovery state effect was admitted more than once")?;
-            result = Some(action(&store));
+            )
+            .transpose()?;
             Ok(())
         })?;
         Ok(result)

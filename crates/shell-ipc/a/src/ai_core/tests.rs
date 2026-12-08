@@ -5,12 +5,11 @@
 //! run on the host.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, Sender as JobSender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jscompat::{JsonValue, json_value_from_serde, json_value_to_serde};
@@ -21,46 +20,15 @@ use main_core::packages::i18n::Lang;
 use serde_json::{Value, json};
 use shell_contract::Hosts;
 use shell_contract::ipc::{CallContext, EventSink, Reply, Responder, Sender, Target};
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
+use shell_contract::runtime::{Services, Thread};
 use shell_contract::{Surface, ViewId, WindowId};
 
 use super::*;
 use crate::runtime::testing::FakeNet;
 use crate::runtime::{Net, Sink};
-
-type Job = Box<dyn FnOnce() + Send>;
+use crate::testkit::{BackgroundWorkers, ChannelThread, FlatPaths, JobPump, OpenViews, temp_dir};
 
 // ---- the world the port runs in ----
-
-struct Queue {
-    jobs: JobSender<Job>,
-    owner: ThreadId,
-}
-
-impl Thread for Queue {
-    fn post(&self, job: Job) {
-        let _ = self.jobs.send(job);
-    }
-    fn is_current(&self) -> bool {
-        thread::current().id() == self.owner
-    }
-}
-
-struct Threads;
-
-impl Workers for Threads {
-    fn spawn(&self, job: Job) {
-        thread::spawn(job);
-    }
-}
-
-struct Dir(PathBuf);
-
-impl AppPaths for Dir {
-    fn path(&self, _: PathName) -> PathBuf {
-        self.0.clone()
-    }
-}
 
 /// What the view side saw, in order: the events and the replies
 #[derive(Clone, Debug)]
@@ -90,14 +58,7 @@ fn plain(value: &IpcValue) -> Value {
 }
 
 fn ipc(value: Value) -> IpcValue {
-    match value {
-        Value::Null => IpcValue::Null,
-        Value::Bool(b) => IpcValue::Bool(b),
-        Value::Number(n) => IpcValue::Number(n.as_f64().unwrap()),
-        Value::String(s) => IpcValue::String(s),
-        Value::Array(a) => IpcValue::Array(a.into_iter().map(ipc).collect()),
-        Value::Object(o) => IpcValue::Object(o.into_iter().map(|(k, v)| (k, ipc(v))).collect()),
-    }
+    shell_ipc_common::value::from_serde(&value)
 }
 
 struct Recorder(Log);
@@ -109,81 +70,6 @@ impl EventSink for Recorder {
             .lock()
             .unwrap()
             .push(Entry::Event(target, channel, first));
-    }
-}
-
-/// A callback told when a view is destroyed
-type ViewListener = Box<dyn Fn(ViewId) + Send + Sync>;
-
-/// The views of the case: a view alive until [`TestViews::destroy`]
-#[derive(Default)]
-struct TestViews {
-    gone: Mutex<Vec<ViewId>>,
-    cancels: Mutex<HashMap<u32, CancelToken>>,
-    listeners: Mutex<Vec<ViewListener>>,
-    generations: Mutex<HashMap<ViewId, shell_contract::runtime::RendererGeneration>>,
-    #[allow(clippy::type_complexity)]
-    replacements:
-        Mutex<Vec<Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>>>,
-}
-
-impl TestViews {
-    fn cancel_of(&self, view: u32) -> CancelToken {
-        self.cancels
-            .lock()
-            .unwrap()
-            .entry(view)
-            .or_default()
-            .clone()
-    }
-
-    fn destroy(&self, view: u32) {
-        self.gone.lock().unwrap().push(ViewId(view));
-        if let Some(generation) = self.generations.lock().unwrap().remove(&ViewId(view)) {
-            generation.revoke();
-        }
-        self.cancel_of(view).cancel();
-        for listener in self.listeners.lock().unwrap().iter() {
-            listener(ViewId(view));
-        }
-    }
-}
-
-impl Views for TestViews {
-    fn sender_of(&self, view: ViewId) -> Option<Sender> {
-        (!self.gone.lock().unwrap().contains(&view)).then_some(Sender {
-            view,
-            window: WindowId(1),
-            surface: Surface::Docs,
-        })
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, listener: Box<dyn Fn(ViewId) + Send + Sync>) {
-        self.listeners.lock().unwrap().push(listener);
-    }
-    fn renderer_generation(
-        &self,
-        view: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        if self.gone.lock().unwrap().contains(&view) {
-            return None;
-        }
-        Some(
-            self.generations
-                .lock()
-                .unwrap()
-                .entry(view)
-                .or_default()
-                .clone(),
-        )
-    }
-    fn on_renderer_replaced(
-        &self,
-        listener: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-        self.replacements.lock().unwrap().push(listener);
     }
 }
 
@@ -350,10 +236,10 @@ impl AiCoreHost for FakeHost {
 
 struct Rig {
     dir: PathBuf,
-    jobs: Receiver<Job>,
+    jobs: JobPump,
     log: Log,
     host: Arc<FakeHost>,
-    views: Arc<TestViews>,
+    views: Arc<OpenViews>,
     net: Arc<TestNet>,
     /// the fetches the runtime made, as `FakeNet` logs them
     net_log: crate::runtime::testing::Log,
@@ -366,26 +252,21 @@ struct Rig {
 /// A rig over a case folder holding `settings` as `ai-settings.json`, and
 /// the fetches of `net` (the table of [`FakeNet`])
 fn rig(name: &str, settings: Option<Value>, net: Value) -> Rig {
-    let dir = std::env::temp_dir().join(format!("seuoffice-aicore-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("seuoffice-aicore", name);
     if let Some(settings) = settings {
         std::fs::write(dir.join("ai-settings.json"), settings.to_string()).unwrap();
     }
-    let (jobs_tx, jobs) = mpsc::channel();
-    let core: Arc<dyn Thread> = Arc::new(Queue {
-        jobs: jobs_tx,
-        owner: thread::current().id(),
-    });
+    let (core, jobs) = ChannelThread::pair();
+    let core: Arc<dyn Thread> = core;
     let log: Log = Arc::default();
-    let views = Arc::new(TestViews::default());
+    let views = Arc::new(OpenViews::new(WindowId(1), Surface::Docs));
     let services = shell_contract::hosts::synthetic::SyntheticOwnedEffects::install(Services {
         ui: core.clone(),
         core,
-        workers: Arc::new(Threads),
+        workers: Arc::new(BackgroundWorkers),
         events: Arc::new(Recorder(log.clone())),
         views: views.clone(),
-        paths: Arc::new(Dir(dir.clone())),
+        paths: Arc::new(FlatPaths(dir.clone())),
         hosts: Arc::new(Hosts::default()),
     });
     let net_log: crate::runtime::testing::Log = Arc::default();
@@ -403,7 +284,7 @@ fn rig(name: &str, settings: Option<Value>, net: Value) -> Rig {
     let pending = Arc::new(PendingAiDocs::synthetic());
     let app = AppAiPort {
         files: Files::new(
-            &Dir(dir.clone()),
+            &FlatPaths(dir.clone()),
             services.events.clone(),
             codec,
             handle.clone(),
@@ -458,14 +339,8 @@ impl Rig {
         n
     }
 
-    fn run_until(&self, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !done() {
-            assert!(Instant::now() < end, "timed out");
-            if let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
-                job();
-            }
-        }
+    fn run_until(&self, done: impl FnMut() -> bool) {
+        self.jobs.run_until(Duration::from_secs(20), done);
     }
 
     fn reply_of(&self, n: usize) -> Option<Result<Value, String>> {
@@ -770,7 +645,7 @@ fn a_stream_ends_when_its_view_goes_away_and_sends_nothing_to_it() {
     let r = rig("stream-destroyed", None, json!({}));
     let running = stream(&r, 4, hanging_request("r6"));
     wait_for_hung_fetch(&r);
-    r.views.destroy(4);
+    r.views.destroy(ViewId(4));
     assert_eq!(r.wait(running), Ok(json!("<undefined>")));
     assert!(r.chunks().is_empty());
 }
@@ -1108,7 +983,7 @@ fn a_local_test_ends_when_the_window_that_asked_is_closed() {
             .ai_local_test(cx, vec![ipc(local_test_input("t3"))], re)
     });
     wait_for_hung_fetch(&r);
-    r.views.destroy(5);
+    r.views.destroy(ViewId(5));
     let result = r.wait(running).unwrap();
     assert_eq!(result["cancelled"], true);
 }

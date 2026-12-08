@@ -20,7 +20,7 @@ use jscompat::{JsObject, JsonValue, slice_utf16, trim};
 use main_core::node_fs::node_error as io_node_error;
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
 use main_core::packages::electron_utils::default_save_dir::{
-    DEFAULT_SAVE_DIR_KEY, PathProvider, Thrown, configured_default_save_dir, is_usable_save_dir,
+    DEFAULT_SAVE_DIR_KEY, Thrown, configured_default_save_dir, is_usable_save_dir,
 };
 use main_core::packages::electron_utils::github_menu::GITHUB_REPO_URL;
 use main_core::packages::electron_utils::hwp_default_format::{
@@ -45,11 +45,13 @@ use main_core::shell::feedback::{
 use shell_contract::error::IpcError;
 use shell_contract::hosts::{FileDialog, MessageBox};
 use shell_contract::ids::WindowId;
-use shell_contract::ipc::{
-    CallContext, ChannelKind, Handler, RegisterError, Registry, Responder, Target,
-};
-use shell_contract::runtime::{AppPaths, PathName, Services};
+use shell_contract::ipc::{CallContext, RegisterError, Registry, Target};
+use shell_contract::runtime::{PathName, Services};
 use shell_contract::{Batch, ClipboardHost, DialogsHost, IpcValue, MainWindowHost, OsShellHost};
+use shell_ipc_common::adapters::Paths;
+use shell_ipc_common::ipc_routes;
+use shell_ipc_common::route::{register_invoke, register_invoke_later, register_routes};
+use shell_ipc_common::value::{from_json as json_to_ipc, is_object, thrown as error};
 
 use crate::convert::{field, node_error};
 
@@ -137,22 +139,6 @@ pub type HomeAppHost = Arc<dyn HomeApp>;
 
 // ---- JavaScript values ----
 
-fn json_to_ipc(value: &JsonValue) -> IpcValue {
-    match value {
-        JsonValue::Null => IpcValue::Null,
-        JsonValue::Bool(b) => IpcValue::Bool(*b),
-        JsonValue::Number(n) => IpcValue::Number(*n),
-        JsonValue::String(s) => IpcValue::String(s.clone()),
-        JsonValue::Array(items) => IpcValue::Array(items.iter().map(json_to_ipc).collect()),
-        JsonValue::Object(o) => IpcValue::Object(
-            o.entries()
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), json_to_ipc(v)))
-                .collect(),
-        ),
-    }
-}
-
 /// A value the renderer sent, read as the settings code reads `unknown`;
 /// `undefined` is `None`. Bytes and dates are objects without the keys the
 /// settings look for, which reads as an empty object.
@@ -191,14 +177,6 @@ fn without_key(object: &JsObject<JsonValue>, key: &str) -> JsObject<JsonValue> {
         .collect()
 }
 
-/// `typeof x === 'object' && x`: what `x ?? {}` spreads own keys of
-fn is_object(value: &IpcValue) -> bool {
-    matches!(
-        value,
-        IpcValue::Object(_) | IpcValue::Array(_) | IpcValue::Bytes(..) | IpcValue::Date(_)
-    )
-}
-
 fn flag(value: Option<&JsonValue>) -> Option<bool> {
     match value {
         Some(JsonValue::Bool(b)) => Some(*b),
@@ -209,13 +187,6 @@ fn flag(value: Option<&JsonValue>) -> Option<bool> {
 /// `Number.isInteger(n) && n > 0 && n < 65536`
 fn valid_port(n: f64) -> Option<u32> {
     (n.is_finite() && n.fract() == 0.0 && n > 0.0 && n < 65536.0).then_some(n as u32)
-}
-
-fn error(message: impl Into<String>) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: message.into(),
-    }
 }
 
 // ---- the file search settings (`rerank.ts`) ----
@@ -612,20 +583,6 @@ fn node_platform() -> &'static str {
 
 // ---- what every handler shares ----
 
-struct PathsOf(Arc<dyn AppPaths>);
-
-impl PathProvider for PathsOf {
-    fn get_path(&self, name: &str) -> Result<String, Thrown> {
-        let name = match name {
-            "userData" => PathName::UserData,
-            "documents" => PathName::Documents,
-            "home" => PathName::Home,
-            other => return Err(Thrown(format!("Failed to get '{other}' path"))),
-        };
-        Ok(self.0.path(name).to_string_lossy().into_owned())
-    }
-}
-
 struct Ctx {
     services: Services,
     app: HomeAppHost,
@@ -644,16 +601,16 @@ impl Ctx {
         read_app_settings(&self.settings_path)
     }
 
-    fn write_later(
+    fn queue_settings<T: Send + 'static>(
         &self,
-        updates: Vec<(&'static str, Option<JsonValue>)>,
-        done: impl FnOnce(Result<(), IpcError>) + Send + 'static,
+        work: impl FnOnce(&str) -> T + Send + 'static,
+        done: impl FnOnce(T) + Send + 'static,
     ) {
         let path = self.settings_path.clone();
         let queue = main_core::shell::app_settings::queue::for_path(&path);
         let core = self.services.core.clone();
         queue.submit(move |completion| {
-            let result = write_app_settings(&path, &updates).map_err(node_error);
+            let result = work(&path);
             core.post(Box::new(move || {
                 let _completion = completion;
                 done(result);
@@ -661,8 +618,19 @@ impl Ctx {
         });
     }
 
-    fn paths(&self) -> PathsOf {
-        PathsOf(self.services.paths.clone())
+    fn write_later(
+        &self,
+        updates: Vec<(&'static str, Option<JsonValue>)>,
+        done: impl FnOnce(Result<(), IpcError>) + Send + 'static,
+    ) {
+        self.queue_settings(
+            move |path| write_app_settings(path, &updates).map_err(node_error),
+            done,
+        );
+    }
+
+    fn paths(&self) -> Paths<'_> {
+        Paths(self.services.paths.as_ref())
     }
 
     /// `currentLang()`
@@ -767,36 +735,6 @@ impl DefaultAppHost for Commands {
     }
 }
 
-// ---- handlers that answer later ----
-
-/// A handler that keeps its `Responder` and answers from a worker
-struct Later<F>(F);
-
-impl<F> Handler for Later<F>
-where
-    F: Fn(&CallContext, Vec<IpcValue>, Responder),
-{
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        (self.0)(cx, args, reply)
-    }
-}
-
-fn handle_later(
-    registry: &mut dyn Registry,
-    channel: &'static str,
-    f: impl Fn(&CallContext, Vec<IpcValue>, Responder) + 'static,
-) -> Result<(), RegisterError> {
-    registry.register(Batch::W, channel, ChannelKind::Invoke, Rc::new(Later(f)))
-}
-
-fn invoke(
-    registry: &mut dyn Registry,
-    channel: &'static str,
-    f: impl Fn(&CallContext, Vec<IpcValue>) -> Result<IpcValue, IpcError> + 'static,
-) -> Result<(), RegisterError> {
-    crate::handle(registry, channel, ChannelKind::Invoke, f)
-}
-
 // ---- registration ----
 
 pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), RegisterError> {
@@ -816,25 +754,10 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
         save_dir_state: services.hosts.need(Batch::W)?,
         auto_save: RefCell::new(None),
     });
-    flags(registry, &cx)?;
-    auto_save(registry, &cx)?;
-    csv_limit(registry, &cx)?;
-    save_dir(registry, &cx)?;
-    formats(registry, &cx)?;
-    file_search(registry, &cx)?;
-    home_kinds(registry, &cx)?;
-    mcp(registry, &cx)?;
-    default_app(registry, &cx)?;
-    result_store(registry, &cx)?;
-    links(registry, &cx)
-}
-
-/// onboarding, the update check, the app version
-fn flags(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
     for (channel, key, reads) in FLAGS {
-        let cx = cx.clone();
-        invoke(registry, channel, move |_, _| {
-            let saved = cx.settings();
+        let c = cx.clone();
+        register_invoke(registry, Batch::W, channel, move |_, _| {
+            let saved = c.settings();
             let value = match reads {
                 Reads::IsTrue => flag(saved.get(key)) == Some(true),
                 Reads::NotFalse => flag(saved.get(key)) != Some(false),
@@ -842,518 +765,462 @@ fn flags(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError>
             Ok(IpcValue::Bool(value))
         })?;
     }
-    let c = cx.clone();
-    handle_later(registry, "home:set-onboarding-seen", move |_, _, reply| {
-        c.write_later(
-            vec![("onboardingSeen", Some(JsonValue::Bool(true)))],
-            move |result| {
-                reply.reply(Ok(IpcValue::Bool(result.is_ok())));
+    let hwp_format_str = |format: HwpDefaultFormat| match format {
+        HwpDefaultFormat::Hwp => "hwp",
+        HwpDefaultFormat::Hwpx => "hwpx",
+    };
+    register_routes(
+        registry,
+        Batch::W,
+        ipc_routes!(cx, {
+            later "home:set-onboarding-seen" => |c, _, _, reply| {
+                c.write_later(
+                    vec![("onboardingSeen", Some(JsonValue::Bool(true)))],
+                    move |result| reply.reply(Ok(IpcValue::Bool(result.is_ok()))),
+                );
             },
-        );
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:set-auto-update-check",
-        move |_, args, reply| {
-            let Some(IpcValue::Bool(on)) = args.first() else {
-                return reply.reply(Ok(IpcValue::Undefined));
-            };
-            let on = *on;
-            let app = c.app.clone();
-            c.write_later(
-                vec![("autoUpdateCheck", Some(JsonValue::Bool(on)))],
-                move |result| {
-                    reply.reply(result.map(|()| {
-                        app.auto_update_check_changed(on);
-                        IpcValue::Undefined
-                    }));
-                },
-            );
-        },
-    )?;
-    let c = cx.clone();
-    invoke(registry, "home:get-app-version", move |_, _| {
-        Ok(IpcValue::String(c.app.version()))
-    })
-}
-
-fn auto_save(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let c = cx.clone();
-    invoke(registry, "home:get-auto-save-default", move |_, _| {
-        Ok(auto_save_ipc(c.auto_save_default()))
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:set-auto-save-default",
-        move |_, args, reply| {
-            let Some(IpcValue::Bool(on)) = args.first() else {
-                return reply.reply(Ok(IpcValue::Undefined));
-            };
-            if *on == c.auto_save_default().0 {
-                return reply.reply(Ok(IpcValue::Undefined));
-            }
-            let next = (*on, c.app.now_ms());
-            *c.auto_save.borrow_mut() = Some(next);
-            let events = c.services.events.clone();
-            c.write_later(
-                vec![
-                    ("autoSaveDefault", Some(JsonValue::Bool(next.0))),
-                    ("autoSaveDefaultUpdatedAt", Some(JsonValue::Number(next.1))),
-                ],
-                move |result| {
-                    reply.reply(result.map(|()| {
-                        events.emit(
-                            Target::All,
-                            "app:auto-save-default-changed",
-                            vec![auto_save_ipc(next)],
-                        );
-                        IpcValue::Undefined
-                    }));
-                },
-            );
-        },
-    )
-}
-
-fn csv_limit(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let c = cx.clone();
-    invoke(registry, "home:get-csv-import-limit", move |_, _| {
-        Ok(IpcValue::Number(csv_import_limit_mb(&c.settings())))
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:set-csv-import-limit",
-        move |_, args, reply| {
-            let Some(IpcValue::Number(mb)) = args.first() else {
-                return reply.reply(Ok(IpcValue::Undefined));
-            };
-            let mb = *mb;
-            if !(mb.is_finite() && mb.fract() == 0.0) || !CSV_IMPORT_LIMIT_CHOICES_MB.contains(&mb)
-            {
-                return reply.reply(Ok(IpcValue::Undefined));
-            }
-            let path = c.settings_path.clone();
-            let queue = main_core::shell::app_settings::queue::for_path(&path);
-            let app = c.app.clone();
-            let core = c.services.core.clone();
-            queue.submit(move |completion| {
-                let result = if mb == csv_import_limit_mb(&read_app_settings(&path)) {
-                    Ok(false)
-                } else {
-                    write_app_setting(&path, "csvImportLimitMb", Some(JsonValue::Number(mb)))
-                        .map(|()| true)
-                        .map_err(node_error)
+            later "home:set-auto-update-check" => |c, _, args, reply| {
+                let Some(on) = args.bool(0) else {
+                    return reply.reply(Ok(IpcValue::Undefined));
                 };
-                core.post(Box::new(move || {
-                    let _completion = completion;
-                    reply.reply(result.map(|changed| {
-                        if changed {
-                            app.delimited_import_limit_changed(mb * 1024.0 * 1024.0);
+                let app = c.app.clone();
+                c.write_later(
+                    vec![("autoUpdateCheck", Some(JsonValue::Bool(on)))],
+                    move |result| {
+                        reply.reply(result.map(|()| {
+                            app.auto_update_check_changed(on);
+                            IpcValue::Undefined
+                        }));
+                    },
+                );
+            },
+            invoke "home:get-app-version" => |c, _, _| Ok(IpcValue::String(c.app.version())),
+            invoke "home:get-auto-save-default" => |c, _, _| Ok(auto_save_ipc(c.auto_save_default())),
+            later "home:set-auto-save-default" => |c, _, args, reply| {
+                let Some(on) = args.bool(0) else {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                };
+                if on == c.auto_save_default().0 {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                }
+                let next = (on, c.app.now_ms());
+                *c.auto_save.borrow_mut() = Some(next);
+                let events = c.services.events.clone();
+                c.write_later(
+                    vec![
+                        ("autoSaveDefault", Some(JsonValue::Bool(next.0))),
+                        ("autoSaveDefaultUpdatedAt", Some(JsonValue::Number(next.1))),
+                    ],
+                    move |result| {
+                        reply.reply(result.map(|()| {
+                            events.emit(
+                                Target::All,
+                                "app:auto-save-default-changed",
+                                vec![auto_save_ipc(next)],
+                            );
+                            IpcValue::Undefined
+                        }));
+                    },
+                );
+            },
+            invoke "home:get-csv-import-limit" => |c, _, _| {
+                Ok(IpcValue::Number(csv_import_limit_mb(&c.settings())))
+            },
+            later "home:set-csv-import-limit" => |c, _, args, reply| {
+                let Some(mb) = args.num(0) else {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                };
+                if !(mb.is_finite() && mb.fract() == 0.0) || !CSV_IMPORT_LIMIT_CHOICES_MB.contains(&mb) {
+                    return reply.reply(Ok(IpcValue::Undefined));
+                }
+                let app = c.app.clone();
+                c.queue_settings(
+                    move |path| {
+                        if mb == csv_import_limit_mb(&read_app_settings(path)) {
+                            Ok(false)
+                        } else {
+                            write_app_setting(path, "csvImportLimitMb", Some(JsonValue::Number(mb)))
+                                .map(|()| true)
+                                .map_err(node_error)
                         }
-                        IpcValue::Undefined
-                    }));
-                }));
-            });
-        },
-    )
-}
-
-/// the default save folder: where it is, and choosing another
-fn save_dir(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let c = cx.clone();
-    handle_later(registry, "home:get-default-save-dir", move |_, _, reply| {
-        let paths = c.services.paths.clone();
-        let state = c.save_dir_state.clone();
-        let app = c.app.clone();
-        let core = c.services.core.clone();
-        c.services.workers.spawn(Box::new(move || {
-            let result = configured_default_save_dir(
-                &PathsOf(paths),
-                &mut state.lock().unwrap(),
-                app.now_ms(),
-            )
-            .map(IpcValue::String)
-            .map_err(|Thrown(message)| error(message));
-            core.post(Box::new(move || reply.reply(result)));
-        }));
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:pick-default-save-dir",
-        move |_, _, reply| {
-            let paths = c.services.paths.clone();
-            let state = c.save_dir_state.clone();
-            let app = c.app.clone();
-            let dialogs = c.dialogs.clone();
-            let parent = c.main_window.window();
-            let settings_path = c.settings_path.clone();
-            let core = c.services.core.clone();
-            c.services.workers.spawn(Box::new(move || {
-                let result = (|| -> Result<Option<String>, IpcError> {
-                    let lang = match std::env::var("SEUOFFICE_LANG") {
-                        Ok(env) => normalize_lang(Some(&env)),
-                        Err(_) => install_lang(
-                            read_app_settings(&settings_path).get("language"),
-                            Some(&app.locale()),
-                        ),
-                    };
-                    let default_dir = configured_default_save_dir(
-                        &PathsOf(paths),
+                    },
+                    move |result| {
+                        reply.reply(result.map(|changed| {
+                            if changed {
+                                app.delimited_import_limit_changed(mb * 1024.0 * 1024.0);
+                            }
+                            IpcValue::Undefined
+                        }));
+                    },
+                );
+            },
+            later "home:get-default-save-dir" => |c, _, _, reply| {
+                let paths = c.services.paths.clone();
+                let state = c.save_dir_state.clone();
+                let app = c.app.clone();
+                let core = c.services.core.clone();
+                c.services.workers.spawn(Box::new(move || {
+                    let result = configured_default_save_dir(
+                        &Paths(paths.as_ref()),
                         &mut state.lock().unwrap(),
                         app.now_ms(),
                     )
-                    .map_err(|Thrown(message)| error(message))?;
-                    let picked = dialogs.open(
-                        parent,
-                        &FileDialog {
-                            title: Some(pick_dir_title(lang).to_owned()),
-                            default_path: Some(PathBuf::from(default_dir)),
-                            properties: vec!["openDirectory".into(), "createDirectory".into()],
-                            ..FileDialog::default()
-                        },
-                    );
-                    let Some(picked) = picked.and_then(|paths| paths.into_iter().next()) else {
-                        return Ok(None);
-                    };
-                    let picked = picked.to_string_lossy().into_owned();
-                    if picked.is_empty() {
-                        return Ok(None);
-                    }
-                    if !is_usable_save_dir(&picked) {
-                        dialogs.message(
-                            parent,
-                            &MessageBox {
-                                kind: Some("error".into()),
-                                message: save_dir_unusable(lang).to_owned(),
-                                detail: Some(picked),
-                                ..MessageBox::default()
-                            },
-                        );
-                        return Ok(None);
-                    }
-                    Ok(Some(picked))
-                })();
-                match result {
-                    Ok(Some(picked)) => {
-                        let queue = main_core::shell::app_settings::queue::for_path(&settings_path);
-                        queue.submit(move |completion| {
-                            let result = (|| -> Result<(), IpcError> {
-                                app.begin_save_dir_change().map_err(error)?;
-                                let written = write_app_setting(
-                                    &settings_path,
-                                    DEFAULT_SAVE_DIR_KEY,
-                                    Some(JsonValue::String(picked.clone())),
-                                )
-                                .map_err(node_error);
-                                let ended = app.end_save_dir_change().map_err(error);
-                                written?;
-                                ended
-                            })();
-                            core.post(Box::new(move || {
-                                drop(completion);
-                                match result {
-                                    Ok(()) => {
-                                        app.folder_watchers_changed(Box::new(move |result| {
-                                            reply.reply(result.map(|()| IpcValue::String(picked)));
-                                        }))
-                                    }
-                                    Err(error) => reply.reply(Err(error)),
-                                }
-                            }));
-                        });
-                    }
-                    Ok(None) => core.post(Box::new(move || reply.reply(Ok(IpcValue::Null)))),
-                    Err(error) => core.post(Box::new(move || reply.reply(Err(error)))),
-                }
-            }));
-        },
-    )
-}
-
-/// the Hangul save format and the legacy import prompt
-fn formats(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let format_text = |format: HwpDefaultFormat| {
-        IpcValue::String(
-            match format {
-                HwpDefaultFormat::Hwp => "hwp",
-                HwpDefaultFormat::Hwpx => "hwpx",
-            }
-            .into(),
-        )
-    };
-    let c = cx.clone();
-    invoke(registry, "home:get-hwp-default-format", move |_, _| {
-        Ok(format_text(read_hwp_default_format(&c.paths())))
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:set-hwp-default-format",
-        move |_, args, reply| {
-            let value = args.first().and_then(ipc_to_json);
-            let next = normalize_hwp_default_format(value.as_ref());
-            let value = match next {
-                HwpDefaultFormat::Hwp => "hwp",
-                HwpDefaultFormat::Hwpx => "hwpx",
-            };
-            c.write_later(
-                vec![(
-                    HWP_DEFAULT_FORMAT_KEY,
-                    Some(JsonValue::String(value.into())),
-                )],
-                move |result| {
-                    reply.reply(result.map(|()| IpcValue::String(value.into())));
-                },
-            );
-        },
-    )?;
-    let c = cx.clone();
-    invoke(registry, "home:get-legacy-import-prompt", move |_, _| {
-        Ok(IpcValue::Bool(read_legacy_import_prompt(&c.settings_path)))
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:set-legacy-import-prompt",
-        move |_, args, reply| {
-            let prompt = !matches!(args.first(), Some(IpcValue::Bool(false)));
-            let path = c.settings_path.clone();
-            let queue = main_core::shell::app_settings::queue::for_path(&path);
-            let core = c.services.core.clone();
-            queue.submit(move |completion| {
-                let result = write_legacy_import_prompt(&path, prompt)
-                    .map_err(node_error)
-                    .map(|()| IpcValue::Bool(read_legacy_import_prompt(&path)));
-                core.post(Box::new(move || {
-                    let _completion = completion;
-                    reply.reply(result);
-                }));
-            });
-        },
-    )
-}
-
-fn file_search(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let c = cx.clone();
-    invoke(registry, "home:get-file-search-settings", move |_, _| {
-        Ok(json_to_ipc(&c.file_search().to_json()))
-    })?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:set-file-search-settings",
-        move |_, args, reply| {
-            let path = c.settings_path.clone();
-            let app = c.app.clone();
-            let core = c.services.core.clone();
-            main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-                let stored = read_app_settings(&path)
-                    .get("fileSearch")
-                    .cloned()
-                    .unwrap_or(JsonValue::Null);
-                let opened = open_file_search_keys(app.secrets(), &stored);
-                let current = normalize_file_search(Some(&opened));
-                let patch = args.first().filter(|p| is_object(p));
-                let entries = match patch {
-                    Some(IpcValue::Object(entries)) => entries.as_slice(),
-                    _ => &[],
-                };
-                let mut merged = match current.to_json() {
-                    JsonValue::Object(o) => o,
-                    _ => JsObject::new(),
-                };
-                for (key, value) in entries {
-                    merged = match ipc_to_json(value) {
-                        Some(v) => {
-                            merged.set(key.as_str(), v);
-                            merged
-                        }
-                        None => without_key(&merged, key),
-                    };
-                }
-                let mut keys = current.keys_json();
-                if let Some(IpcValue::Object(entries)) = patch.and_then(|p| field(p, "keys")) {
-                    for (id, value) in entries {
-                        keys = match ipc_to_json(value) {
-                            Some(v) => {
-                                keys.set(id.as_str(), v);
-                                keys
-                            }
-                            None => without_key(&keys, id),
-                        };
-                    }
-                }
-                merged.set("keys", JsonValue::Object(keys));
-                let next = normalize_file_search(Some(&JsonValue::Object(merged)));
-                let sealed = seal_file_search_keys(app.secrets(), &next.to_json());
-                let result = write_app_setting(&path, "fileSearch", Some(sealed))
-                    .map_err(node_error)
-                    .map(|()| json_to_ipc(&next.to_json()));
-                core.post(Box::new(move || {
-                    let _completion = completion;
-                    reply.reply(result);
-                }));
-            });
-        },
-    )?;
-    let c = cx.clone();
-    handle_later(
-        registry,
-        "home:test-file-search-rerank",
-        move |_, args, reply| {
-            let input = args.first().and_then(ipc_to_json);
-            let settings = normalize_file_search(input.as_ref());
-            let local = matches!(settings.endpoint, "kev" | "rizzo" | "custom");
-            if !local && trim(settings.key()).is_empty() {
-                return reply.reply(Ok(probe_result(Err("missing-key".to_owned()))));
-            }
-            let app = c.app.clone();
-            c.services.workers.spawn(Box::new(move || {
-                reply.reply(Ok(probe_result(app.probe_decision(&settings))))
-            }));
-        },
-    )
-}
-
-/// `{ ok: true }` or `{ ok: false, error }` for the code the decision client threw
-fn probe_result(outcome: Result<(), String>) -> IpcValue {
-    match outcome {
-        Ok(()) => IpcValue::Object(vec![("ok".into(), IpcValue::Bool(true))]),
-        Err(code) => IpcValue::Object(vec![
-            ("ok".into(), IpcValue::Bool(false)),
-            ("error".into(), IpcValue::String(probe_error_text(&code))),
-        ]),
-    }
-}
-
-fn home_kinds(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let read = |c: &Ctx| normalize_home_kinds(c.settings().get("homeKinds"));
-    let c = cx.clone();
-    invoke(registry, "home:get-home-kinds", move |_, _| {
-        Ok(read(&c).to_ipc())
-    })?;
-    let c = cx.clone();
-    handle_later(registry, "home:set-home-kinds", move |_, args, reply| {
-        let raw = args.first().and_then(ipc_to_json);
-        let normalized = normalize_home_kinds(raw.as_ref());
-        let next = normalized.to_ipc();
-        let app = c.app.clone();
-        let events = c.services.events.clone();
-        c.write_later(
-            vec![("homeKinds", Some(normalized.stored()))],
-            move |result| {
-                reply.reply(result.map(|()| {
-                    app.home_kinds_changed();
-                    events.emit(Target::All, "home:home-kinds-changed", vec![next.clone()]);
-                    next
+                    .map(IpcValue::String)
+                    .map_err(|Thrown(message)| error(message));
+                    core.post(Box::new(move || reply.reply(result)));
                 }));
             },
-        );
-    })
-}
-
-fn mcp(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let c = cx.clone();
-    invoke(registry, "home:get-mcp-status", move |_, _| {
-        Ok(IpcValue::Object(mcp_status_ipc(&c.app.mcp_status())))
-    })?;
-    let c = cx.clone();
-    handle_later(registry, "home:set-mcp-settings", move |_, args, reply| {
-        let status = |c: &Ctx| IpcValue::Object(mcp_status_ipc(&c.app.mcp_status()));
-        let Some(patch) = args.first().filter(|p| is_object(p)) else {
-            return reply.reply(Ok(status(&c)));
-        };
-        let patch = patch.clone();
-        let path = c.settings_path.clone();
-        let app = c.app.clone();
-        let workers = c.services.workers.clone();
-        let core = c.services.core.clone();
-        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let saved = read_app_settings(&path);
-            let current = McpSettings {
-                enabled: flag(saved.get("mcpEnabled")) == Some(true),
-                port: match saved.get("mcpPort") {
-                    Some(JsonValue::Number(n)) => valid_port(*n),
-                    _ => None,
-                }
-                .unwrap_or(DEFAULT_MCP_PORT),
-                background: flag(saved.get("mcpBackground")) == Some(true),
-                logging: flag(saved.get("mcpLogging")) == Some(true),
-            };
-            let flag_of = |key: &str, current: bool| match field(&patch, key) {
-                Some(IpcValue::Bool(b)) => *b,
-                _ => current,
-            };
-            let next = McpSettings {
-                enabled: flag_of("enabled", current.enabled),
-                port: match field(&patch, "port") {
-                    Some(IpcValue::Number(n)) => valid_port(*n),
-                    _ => None,
-                }
-                .unwrap_or(current.port),
-                background: flag_of("background", current.background),
-                logging: flag_of("logging", current.logging),
-            };
-            let result = write_app_settings(
-                &path,
-                &[
-                    ("mcpEnabled", Some(JsonValue::Bool(next.enabled))),
-                    ("mcpPort", Some(JsonValue::Number(f64::from(next.port)))),
-                    ("mcpBackground", Some(JsonValue::Bool(next.background))),
-                    ("mcpLogging", Some(JsonValue::Bool(next.logging))),
-                ],
-            )
-            .map_err(node_error);
-            core.post(Box::new(move || {
-                let _completion = completion;
-                match result {
-                    Err(error) => reply.reply(Err(error)),
-                    Ok(()) => workers.spawn(Box::new(move || {
-                        reply.reply(Ok(match app.mcp_apply(next) {
-                            Ok(applied) => IpcValue::Object(mcp_status_ipc(&applied)),
-                            Err(message) => {
-                                let mut with_error = mcp_status_ipc(&app.mcp_status());
-                                with_error.push(("error".into(), IpcValue::String(message)));
-                                IpcValue::Object(with_error)
+            later "home:pick-default-save-dir" => |c, _, _, reply| {
+                let paths = c.services.paths.clone();
+                let state = c.save_dir_state.clone();
+                let app = c.app.clone();
+                let dialogs = c.dialogs.clone();
+                let parent = c.main_window.window();
+                let settings_path = c.settings_path.clone();
+                let core = c.services.core.clone();
+                c.services.workers.spawn(Box::new(move || {
+                    let result = (|| -> Result<Option<String>, IpcError> {
+                        let lang = match std::env::var("SEUOFFICE_LANG") {
+                            Ok(env) => normalize_lang(Some(&env)),
+                            Err(_) => install_lang(
+                                read_app_settings(&settings_path).get("language"),
+                                Some(&app.locale()),
+                            ),
+                        };
+                        let default_dir = configured_default_save_dir(
+                            &Paths(paths.as_ref()),
+                            &mut state.lock().unwrap(),
+                            app.now_ms(),
+                        )
+                        .map_err(|Thrown(message)| error(message))?;
+                        let picked = dialogs.open(
+                            parent,
+                            &FileDialog {
+                                title: Some(pick_dir_title(lang).to_owned()),
+                                default_path: Some(PathBuf::from(default_dir)),
+                                properties: vec!["openDirectory".into(), "createDirectory".into()],
+                                ..FileDialog::default()
+                            },
+                        );
+                        let Some(picked) = picked.and_then(|paths| paths.into_iter().next()) else {
+                            return Ok(None);
+                        };
+                        let picked = picked.to_string_lossy().into_owned();
+                        if picked.is_empty() {
+                            return Ok(None);
+                        }
+                        if !is_usable_save_dir(&picked) {
+                            dialogs.message(
+                                parent,
+                                &MessageBox {
+                                    kind: Some("error".into()),
+                                    message: save_dir_unusable(lang).to_owned(),
+                                    detail: Some(picked),
+                                    ..MessageBox::default()
+                                },
+                            );
+                            return Ok(None);
+                        }
+                        Ok(Some(picked))
+                    })();
+                    match result {
+                        Ok(Some(picked)) => {
+                            let queue = main_core::shell::app_settings::queue::for_path(&settings_path);
+                            queue.submit(move |completion| {
+                                let result = (|| -> Result<(), IpcError> {
+                                    app.begin_save_dir_change().map_err(error)?;
+                                    let written = write_app_setting(
+                                        &settings_path,
+                                        DEFAULT_SAVE_DIR_KEY,
+                                        Some(JsonValue::String(picked.clone())),
+                                    )
+                                    .map_err(node_error);
+                                    let ended = app.end_save_dir_change().map_err(error);
+                                    written?;
+                                    ended
+                                })();
+                                core.post(Box::new(move || {
+                                    drop(completion);
+                                    match result {
+                                        Ok(()) => {
+                                            app.folder_watchers_changed(Box::new(move |result| {
+                                                reply.reply(result.map(|()| IpcValue::String(picked)));
+                                            }))
+                                        }
+                                        Err(error) => reply.reply(Err(error)),
+                                    }
+                                }));
+                            });
+                        }
+                        Ok(None) => core.post(Box::new(move || reply.reply(Ok(IpcValue::Null)))),
+                        Err(error) => core.post(Box::new(move || reply.reply(Err(error)))),
+                    }
+                }));
+            },
+            invoke "home:get-hwp-default-format" => |c, _, _| {
+                Ok(IpcValue::String(hwp_format_str(read_hwp_default_format(&c.paths())).into()))
+            },
+            later "home:set-hwp-default-format" => |c, _, args, reply| {
+                let value = hwp_format_str(normalize_hwp_default_format(
+                    args.0.first().and_then(ipc_to_json).as_ref(),
+                ));
+                c.write_later(
+                    vec![(HWP_DEFAULT_FORMAT_KEY, Some(JsonValue::String(value.into())))],
+                    move |result| reply.reply(result.map(|()| IpcValue::String(value.into()))),
+                );
+            },
+            invoke "home:get-legacy-import-prompt" => |c, _, _| {
+                Ok(IpcValue::Bool(read_legacy_import_prompt(&c.settings_path)))
+            },
+            later "home:set-legacy-import-prompt" => |c, _, args, reply| {
+                let prompt = !matches!(args.0.first(), Some(IpcValue::Bool(false)));
+                c.queue_settings(
+                    move |path| {
+                        write_legacy_import_prompt(path, prompt)
+                            .map_err(node_error)
+                            .map(|()| IpcValue::Bool(read_legacy_import_prompt(path)))
+                    },
+                    move |result| reply.reply(result),
+                );
+            },
+            invoke "home:get-file-search-settings" => |c, _, _| {
+                Ok(json_to_ipc(&c.file_search().to_json()))
+            },
+            later "home:set-file-search-settings" => |c, _, args, reply| {
+                let app = c.app.clone();
+                c.queue_settings(
+                    move |path| {
+                        let stored = read_app_settings(path)
+                            .get("fileSearch")
+                            .cloned()
+                            .unwrap_or(JsonValue::Null);
+                        let opened = open_file_search_keys(app.secrets(), &stored);
+                        let current = normalize_file_search(Some(&opened));
+                        let patch = args.0.first().filter(|p| is_object(p));
+                        let entries = match patch {
+                            Some(IpcValue::Object(entries)) => entries.as_slice(),
+                            _ => &[],
+                        };
+                        let mut merged = match current.to_json() {
+                            JsonValue::Object(o) => o,
+                            _ => JsObject::new(),
+                        };
+                        for (key, value) in entries {
+                            merged = match ipc_to_json(value) {
+                                Some(v) => {
+                                    merged.set(key.as_str(), v);
+                                    merged
+                                }
+                                None => without_key(&merged, key),
+                            };
+                        }
+                        let mut keys = current.keys_json();
+                        if let Some(IpcValue::Object(entries)) = patch.and_then(|p| field(p, "keys")) {
+                            for (id, value) in entries {
+                                keys = match ipc_to_json(value) {
+                                    Some(v) => {
+                                        keys.set(id.as_str(), v);
+                                        keys
+                                    }
+                                    None => without_key(&keys, id),
+                                };
                             }
-                        }));
-                    })),
+                        }
+                        merged.set("keys", JsonValue::Object(keys));
+                        let next = normalize_file_search(Some(&JsonValue::Object(merged)));
+                        let sealed = seal_file_search_keys(app.secrets(), &next.to_json());
+                        write_app_setting(path, "fileSearch", Some(sealed))
+                            .map_err(node_error)
+                            .map(|()| json_to_ipc(&next.to_json()))
+                    },
+                    move |result| reply.reply(result),
+                );
+            },
+            later "home:test-file-search-rerank" => |c, _, args, reply| {
+                let input = args.0.first().and_then(ipc_to_json);
+                let settings = normalize_file_search(input.as_ref());
+                let local = matches!(settings.endpoint, "kev" | "rizzo" | "custom");
+                if !local && trim(settings.key()).is_empty() {
+                    return reply.reply(Ok(probe_result(Err("missing-key".to_owned()))));
                 }
-            }));
-        });
-    })?;
-    let c = cx.clone();
-    invoke(registry, "home:get-mcp-logs", move |_, _| {
-        Ok(IpcValue::Array(
-            c.app.mcp_logs().into_iter().map(IpcValue::String).collect(),
-        ))
-    })?;
-    let c = cx.clone();
-    invoke(registry, "home:clear-mcp-logs", move |_, _| {
-        c.app.mcp_clear_logs();
-        Ok(IpcValue::Undefined)
-    })?;
-    let c = cx.clone();
-    invoke(registry, "home:open-mcp-log-file", move |_, _| {
-        c.app.mcp_reveal_log_file();
-        if let Some(path) = c.app.mcp_log_file() {
-            c.os_shell.show_item_in_folder(&path);
-        }
-        Ok(IpcValue::Undefined)
-    })
-}
-
-fn default_app(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
+                let app = c.app.clone();
+                c.services.workers.spawn(Box::new(move || {
+                    reply.reply(Ok(probe_result(app.probe_decision(&settings))))
+                }));
+            },
+            invoke "home:get-home-kinds" => |c, _, _| {
+                Ok(normalize_home_kinds(c.settings().get("homeKinds")).to_ipc())
+            },
+            later "home:set-home-kinds" => |c, _, args, reply| {
+                let raw = args.0.first().and_then(ipc_to_json);
+                let normalized = normalize_home_kinds(raw.as_ref());
+                let next = normalized.to_ipc();
+                let app = c.app.clone();
+                let events = c.services.events.clone();
+                c.write_later(
+                    vec![("homeKinds", Some(normalized.stored()))],
+                    move |result| {
+                        reply.reply(result.map(|()| {
+                            app.home_kinds_changed();
+                            events.emit(Target::All, "home:home-kinds-changed", vec![next.clone()]);
+                            next
+                        }));
+                    },
+                );
+            },
+            invoke "home:get-mcp-status" => |c, _, _| {
+                Ok(IpcValue::Object(mcp_status_ipc(&c.app.mcp_status())))
+            },
+            later "home:set-mcp-settings" => |c, _, args, reply| {
+                let Some(patch) = args.0.first().filter(|p| is_object(p)) else {
+                    return reply.reply(Ok(IpcValue::Object(mcp_status_ipc(&c.app.mcp_status()))));
+                };
+                let patch = patch.clone();
+                let app = c.app.clone();
+                let workers = c.services.workers.clone();
+                c.queue_settings(
+                    move |path| {
+                        let saved = read_app_settings(path);
+                        let current = McpSettings {
+                            enabled: flag(saved.get("mcpEnabled")) == Some(true),
+                            port: match saved.get("mcpPort") {
+                                Some(JsonValue::Number(n)) => valid_port(*n),
+                                _ => None,
+                            }
+                            .unwrap_or(DEFAULT_MCP_PORT),
+                            background: flag(saved.get("mcpBackground")) == Some(true),
+                            logging: flag(saved.get("mcpLogging")) == Some(true),
+                        };
+                        let flag_of = |key: &str, current: bool| match field(&patch, key) {
+                            Some(IpcValue::Bool(b)) => *b,
+                            _ => current,
+                        };
+                        let next = McpSettings {
+                            enabled: flag_of("enabled", current.enabled),
+                            port: match field(&patch, "port") {
+                                Some(IpcValue::Number(n)) => valid_port(*n),
+                                _ => None,
+                            }
+                            .unwrap_or(current.port),
+                            background: flag_of("background", current.background),
+                            logging: flag_of("logging", current.logging),
+                        };
+                        write_app_settings(
+                            path,
+                            &[
+                                ("mcpEnabled", Some(JsonValue::Bool(next.enabled))),
+                                ("mcpPort", Some(JsonValue::Number(f64::from(next.port)))),
+                                ("mcpBackground", Some(JsonValue::Bool(next.background))),
+                                ("mcpLogging", Some(JsonValue::Bool(next.logging))),
+                            ],
+                        )
+                        .map(|()| next)
+                        .map_err(node_error)
+                    },
+                    move |result| match result {
+                        Err(error) => reply.reply(Err(error)),
+                        Ok(next) => workers.spawn(Box::new(move || {
+                            reply.reply(Ok(match app.mcp_apply(next) {
+                                Ok(applied) => IpcValue::Object(mcp_status_ipc(&applied)),
+                                Err(message) => {
+                                    let mut with_error = mcp_status_ipc(&app.mcp_status());
+                                    with_error.push(("error".into(), IpcValue::String(message)));
+                                    IpcValue::Object(with_error)
+                                }
+                            }));
+                        })),
+                    },
+                );
+            },
+            invoke "home:get-mcp-logs" => |c, _, _| {
+                Ok(IpcValue::Array(
+                    c.app.mcp_logs().into_iter().map(IpcValue::String).collect(),
+                ))
+            },
+            invoke "home:clear-mcp-logs" => |c, _, _| {
+                c.app.mcp_clear_logs();
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:open-mcp-log-file" => |c, _, _| {
+                c.app.mcp_reveal_log_file();
+                if let Some(path) = c.app.mcp_log_file() {
+                    c.os_shell.show_item_in_folder(&path);
+                }
+                Ok(IpcValue::Undefined)
+            },
+            later "home:open-help" => |c, cx, args, reply| {
+                let topic = args.str(0).map(str::to_owned);
+                let Some(context) = cx.native.clone() else {
+                    return reply.reply(Err(error(
+                        "Authenticated help request owner is unavailable",
+                    )));
+                };
+                let origin = shell_contract::ipc::NativeRequestOwner {
+                    view: cx.sender.view,
+                    context,
+                };
+                c.app.open_help_owned(
+                    topic,
+                    origin,
+                    cx.cancel.clone(),
+                    shell_contract::runtime::CancelToken::default(),
+                    Box::new(move |result| {
+                        reply.reply(result.map(|()| IpcValue::Undefined).map_err(error))
+                    }),
+                );
+            },
+            invoke "home:open-github-repo" => |c, _, _| {
+                // no browser handler available: nothing actionable for the user
+                let _ = c.os_shell.open_external(GITHUB_REPO_URL);
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:open-license-notices" => |c, _, _| {
+                c.os_shell.open_path(&c.app.third_party_notices_path());
+                Ok(IpcValue::Undefined)
+            },
+            invoke "home:open-feedback-survey" => |c, cx, _| {
+                let lang = c.lang();
+                let detail = feedback_details(
+                    lang,
+                    &FeedbackEnvironment {
+                        version: c.app.version(),
+                        os: format!(
+                            "{} {}",
+                            platform_label(node_platform()),
+                            c.app.os_release().map_err(error)?
+                        ),
+                        language: lang.as_str().to_owned(),
+                    },
+                );
+                let text = |key: &str| feedback_text(lang, key, None);
+                let answer = c.dialogs.message(
+                    c.focused_window(cx),
+                    &MessageBox {
+                        kind: Some("info".into()),
+                        title: Some(text("dialogTitle")),
+                        message: text("dialogTitle"),
+                        detail: Some(format!("{}\n\n{detail}", text("dialogBody"))),
+                        buttons: vec![text("btnOpen"), text("btnCancel")],
+                        default_id: Some(0),
+                        cancel_id: Some(1),
+                        checkbox_label: None,
+                    },
+                );
+                if answer.response == 0 {
+                    c.clipboard.write_text(&detail);
+                    // the survey is only offered: a missing browser handler is not reported
+                    let _ = c.os_shell.open_external(FEEDBACK_SURVEY_URL);
+                }
+                Ok(IpcValue::Undefined)
+            },
+        }),
+    )?;
     for (channel, set) in [
         ("home:get-default-app-status", false),
         ("home:set-default-app", true),
     ] {
         let c = cx.clone();
-        handle_later(registry, channel, move |_, _, reply| {
+        register_invoke_later(registry, Batch::W, channel, move |_, _, reply| {
             let deps = DefaultAppDeps {
                 platform: node_platform().to_owned(),
                 packaged: c.app.is_packaged(),
@@ -1379,16 +1246,12 @@ fn default_app(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), Register
             }));
         })?;
     }
-    Ok(())
-}
-
-fn result_store(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
     for (channel, delete) in [
         ("home:result-store-size", false),
         ("home:result-store-delete-all", true),
     ] {
         let c = cx.clone();
-        handle_later(registry, channel, move |_, _, reply| {
+        register_invoke_later(registry, Batch::W, channel, move |_, _, reply| {
             let user_data = c
                 .services
                 .paths
@@ -1411,88 +1274,15 @@ fn result_store(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), Registe
     Ok(())
 }
 
-/// help, the repository, the survey and the notices
-fn links(registry: &mut dyn Registry, cx: &Rc<Ctx>) -> Result<(), RegisterError> {
-    let c = cx.clone();
-    handle_later(registry, "home:open-help", move |cx, args, reply| {
-        let topic = match args.first() {
-            Some(IpcValue::String(topic)) => Some(topic.clone()),
-            _ => None,
-        };
-        let Some(context) = cx.native.clone() else {
-            return reply.reply(Err(IpcError {
-                name: Some("Error".into()),
-                message: "Authenticated help request owner is unavailable".into(),
-            }));
-        };
-        let origin = shell_contract::ipc::NativeRequestOwner {
-            view: cx.sender.view,
-            context,
-        };
-        c.app.open_help_owned(
-            topic,
-            origin,
-            cx.cancel.clone(),
-            shell_contract::runtime::CancelToken::default(),
-            Box::new(move |result| {
-                reply.reply(
-                    result
-                        .map(|()| IpcValue::Undefined)
-                        .map_err(|message| IpcError {
-                            name: Some("Error".into()),
-                            message,
-                        }),
-                )
-            }),
-        );
-    })?;
-    let c = cx.clone();
-    invoke(registry, "home:open-github-repo", move |_, _| {
-        // no browser handler available: nothing actionable for the user
-        let _ = c.os_shell.open_external(GITHUB_REPO_URL);
-        Ok(IpcValue::Undefined)
-    })?;
-    let c = cx.clone();
-    invoke(registry, "home:open-license-notices", move |_, _| {
-        c.os_shell.open_path(&c.app.third_party_notices_path());
-        Ok(IpcValue::Undefined)
-    })?;
-    let c = cx.clone();
-    invoke(registry, "home:open-feedback-survey", move |cx, _| {
-        let lang = c.lang();
-        let detail = feedback_details(
-            lang,
-            &FeedbackEnvironment {
-                version: c.app.version(),
-                os: format!(
-                    "{} {}",
-                    platform_label(node_platform()),
-                    c.app.os_release().map_err(error)?
-                ),
-                language: lang.as_str().to_owned(),
-            },
-        );
-        let text = |key: &str| feedback_text(lang, key, None);
-        let answer = c.dialogs.message(
-            c.focused_window(cx),
-            &MessageBox {
-                kind: Some("info".into()),
-                title: Some(text("dialogTitle")),
-                message: text("dialogTitle"),
-                detail: Some(format!("{}\n\n{detail}", text("dialogBody"))),
-                buttons: vec![text("btnOpen"), text("btnCancel")],
-                default_id: Some(0),
-                cancel_id: Some(1),
-                checkbox_label: None,
-            },
-        );
-        if answer.response == 0 {
-            c.clipboard.write_text(&detail);
-            // the survey is only offered: a missing browser handler is not reported
-            let _ = c.os_shell.open_external(FEEDBACK_SURVEY_URL);
-        }
-        Ok(IpcValue::Undefined)
-    })
+/// `{ ok: true }` or `{ ok: false, error }` for the code the decision client threw
+fn probe_result(outcome: Result<(), String>) -> IpcValue {
+    match outcome {
+        Ok(()) => IpcValue::Object(vec![("ok".into(), IpcValue::Bool(true))]),
+        Err(code) => IpcValue::Object(vec![
+            ("ok".into(), IpcValue::Bool(false)),
+            ("error".into(), IpcValue::String(probe_error_text(&code))),
+        ]),
+    }
 }
 
 // ---- the probe ----

@@ -13,9 +13,7 @@ use main_core::packages::electron_utils::atomic_write::owned::Admission;
 use main_core::packages::electron_utils::dialog_memory::{
     prepare_dialog_options, remember_save_path,
 };
-use main_core::packages::electron_utils::recovery_store::{
-    RecoveryDeleteReason, RecoveryStoreOptions, create_recovery_store,
-};
+use main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason;
 use main_core::packages::electron_utils::save_conflict::{
     SaveDiskState, is_modified_since, record_disk_state,
 };
@@ -150,32 +148,11 @@ impl MindmapApp {
             &request.authority,
             crate::owned_save::SaveAuthority::Renderer(_)
         );
-        let mut losses = vec![request.cancel.clone(), request.document.loss_token()];
-        if let Some(loss) = request.authority.loss_token() {
-            losses.push(loss);
-        }
-        for owner in request.participants(&[]) {
-            if let Some(loss) = owner.loss_token() {
-                losses.push(loss);
-            }
-        }
-        losses
-            .into_iter()
-            .map(|loss| {
-                let pending = request.pending.clone();
-                let core = self.0.services.core.clone();
-                loss.on_cancel(move || {
-                    if owns_pending {
-                        pending.cancel();
-                    }
-                    core.post(Box::new(move || {
-                        super::with_app(|app| {
-                            app.finish_owned_save(id, Err(thrown("The save owner was released")))
-                        })
-                    }));
-                })
+        request.watch_losses(&self.0.services, owns_pending, move || {
+            super::with_app(|app| {
+                app.finish_owned_save(id, Err(thrown("The save owner was released")))
             })
-            .collect()
+        })
     }
 
     fn insert_save(
@@ -240,29 +217,17 @@ impl MindmapApp {
         path: Option<String>,
         done: Then<bool>,
     ) {
-        use shell_contract::ipc::{
-            NativeEditorCommand, NativeInvocationSelection, NativeSaveSelection,
-        };
-        let valid = match (binding.operation().selection(), &path) {
-            (
-                NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                    surface: shell_contract::Surface::Mindmap,
-                    view: selected,
-                    selection: NativeSaveSelection::Mode(selected_mode),
-                }),
-                None,
-            ) => *selected == view && *selected_mode == mode,
-            (
-                NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
-                    surface: shell_contract::Surface::Mindmap,
-                    view: selected,
-                    selection: NativeSaveSelection::ExactPath(selected_path),
-                }),
-                Some(path),
-            ) => *selected == view && selected_path == std::path::Path::new(path),
-            _ => false,
-        };
-        if !valid || binding.owner().view != view {
+        if OwnedSave::check_native_save_selection(
+            &binding,
+            shell_contract::Surface::Mindmap,
+            view,
+            mode,
+            path.as_deref().map(std::path::Path::new),
+            "The native save selection does not match the map",
+        )
+        .is_err()
+            || binding.owner().view != view
+        {
             return done(Err(thrown(
                 "The native save selection does not match the map",
             )));
@@ -1184,28 +1149,18 @@ fn acknowledge_saved_hook(
             ),
             Err(error) => fail(&callback_app, id, responder, error),
         });
-        match &request.authority {
-            crate::owned_save::SaveAuthority::Renderer(origin) => app.rename_path_save_owned(
-                request.destination.view,
-                &previous,
-                &path,
-                &request,
-                origin,
-                done,
-            ),
-            crate::owned_save::SaveAuthority::Native(binding) => app.rename_path_native(
-                request.destination.view,
-                &previous,
-                &path,
-                binding,
-                &request.destination,
-                &request.participants(&[]),
-                &request.cancel,
-                &request.pending,
-                &request.additional,
-                done,
-            ),
-        }
+        app.rename_path(
+            request.destination.view,
+            &previous,
+            &path,
+            crate::owned_rename::RenameAuthority::from_save(&request.authority),
+            request.destination.clone(),
+            &request.participants(&[]),
+            &request.cancel,
+            &request.pending,
+            &request.additional,
+            done,
+        );
     }
 }
 

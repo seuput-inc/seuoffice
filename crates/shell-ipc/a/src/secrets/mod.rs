@@ -175,6 +175,53 @@ impl ShellSecretCodec {
 pub type SafeStorageHost = std::sync::Arc<OsSafeStorage>;
 pub type SecretCodecHost = std::sync::Arc<ShellSecretCodec>;
 
+/// Reversible XOR-0x5a [`SafeStorageLike`] stand-in for unit tests and probe cases.
+#[cfg(any(test, feature = "probe"))]
+pub struct FakeSafeStorage {
+    pub available: bool,
+    pub backend: Option<String>,
+    pub fail_encrypt: bool,
+    pub fail_decrypt: bool,
+}
+
+#[cfg(any(test, feature = "probe"))]
+impl Default for FakeSafeStorage {
+    fn default() -> Self {
+        Self {
+            available: true,
+            backend: Some("gnome_libsecret".into()),
+            fail_encrypt: false,
+            fail_decrypt: false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "probe"))]
+impl SafeStorageLike for FakeSafeStorage {
+    fn is_encryption_available(&self) -> bool {
+        self.available
+    }
+
+    fn encrypt_string(&self, plain: &str) -> Result<Vec<u8>, CodecThrow> {
+        if self.fail_encrypt {
+            return Err(CodecThrow("encrypt failed".into()));
+        }
+        Ok(plain.bytes().map(|b| b ^ 0x5a).collect())
+    }
+
+    fn decrypt_string(&self, sealed: &[u8]) -> Result<String, CodecThrow> {
+        if self.fail_decrypt {
+            return Err(CodecThrow("decrypt failed".into()));
+        }
+        let plain: Vec<u8> = sealed.iter().map(|b| b ^ 0x5a).collect();
+        Ok(String::from_utf8_lossy(&plain).into_owned())
+    }
+
+    fn get_selected_storage_backend(&self) -> Option<String> {
+        self.backend.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -32,47 +32,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use jscompat::{JsonValue, json_value_from_serde, json_value_to_serde};
 use main_core::packages::ai_provider::jsval::{object, text};
 use main_core::packages::ai_provider::settings_secrets::AiSecretCodec;
-use main_core::packages::i18n::{Lang, normalize_lang};
-use main_core::slides::ai_ipc::{ImageDecoder, MediaToolOptions, NativeImage};
+use main_core::packages::i18n::Lang;
+use main_core::slides::ai_ipc::{ImageDecoder, MediaToolOptions};
 use serde_json::{Value, json};
 use shell_contract::ViewId;
 use shell_contract::runtime::CancelToken;
 
-use super::{Log, push};
-use crate::slides_ai::host::{SlidesAiHost, SlidesAiHostHandle};
+use super::{CaseView, Log, case_lang, push, unhex};
+use crate::slides_ai::host::{FakeImageDecoder, SlidesAiHost, SlidesAiHostHandle};
 use crate::slides_ai::sessions::{Overrides, SessionsBuilder, SlidesAiSessions};
 use crate::slides_ai::world::World;
-
-fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len() / 2)
-        .filter_map(|i| u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok())
-        .collect()
-}
-
-/// `nativeImage`: the bytes are the PNG, the size is the first two bytes
-struct Decoder;
-struct Image(Vec<u8>);
-
-impl NativeImage for Image {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    fn to_png(&self) -> Vec<u8> {
-        self.0.clone()
-    }
-    fn size(&self) -> (f64, f64) {
-        (
-            f64::from(self.0.first().copied().unwrap_or(0)),
-            f64::from(self.0.get(1).copied().unwrap_or(0)),
-        )
-    }
-}
-
-impl ImageDecoder for Decoder {
-    fn create_from_buffer(&self, bytes: &[u8]) -> Box<dyn NativeImage> {
-        Box::new(Image(bytes.to_vec()))
-    }
-}
 
 struct FakeHost {
     lang: Lang,
@@ -80,7 +49,7 @@ struct FakeHost {
     log: Option<Log>,
     generated: AtomicUsize,
     analyzed: AtomicUsize,
-    decoder: Decoder,
+    decoder: FakeImageDecoder,
 }
 
 impl FakeHost {
@@ -132,10 +101,7 @@ impl SlidesAiHost for FakeHost {
     }
 
     fn shared_subscription_statuses(&self) -> JsonValue {
-        match &self.case["statuses"] {
-            Value::Null => JsonValue::Object(Default::default()),
-            statuses => json_value_from_serde(statuses),
-        }
+        CaseView(&self.case).get("statuses").json_or_empty_obj()
     }
 
     fn ai_tool_capabilities(&self, settings: &JsonValue, context: &JsonValue) -> JsonValue {
@@ -223,12 +189,12 @@ fn world_of(case_number: usize, sessions: &Value) -> Rc<World> {
 pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>) {
     let scripted = case["slidesAi"].clone();
     let host: SlidesAiHostHandle = Arc::new(FakeHost {
-        lang: normalize_lang(Some(case["lang"].as_str().unwrap_or("ko"))),
+        lang: case_lang(case),
         case: scripted.clone(),
         log,
         generated: AtomicUsize::new(0),
         analyzed: AtomicUsize::new(0),
-        decoder: Decoder,
+        decoder: FakeImageDecoder,
     });
     hosts.insert(host);
     let number = CASES.fetch_add(1, Ordering::SeqCst);

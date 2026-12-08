@@ -527,6 +527,6 @@ impl App {
 #[path = "recovery_open.rs"]
 mod opening;
 pub(super) use opening::{
-    PreparedRecovery, RecoveryApplying, abandon as abandon_recovery, consume as consume_prepared,
+    PreparedRecovery, abandon as abandon_recovery, consume as consume_prepared,
     initialized as recovery_initialized,
 };

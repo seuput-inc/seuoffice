@@ -222,14 +222,23 @@ impl ShellAiPrefsPort {
         (next, true)
     }
 
-    fn get_prefs(&self, reply: Responder) {
+    fn with_pref_cache<F>(&self, reply: Responder, run: F)
+    where
+        F: FnOnce(
+                String,
+                Rc<RefCell<Option<AiPanelPrefs>>>,
+                AiPanelPrefs,
+                Responder,
+                main_core::shell::app_settings::queue::Completion,
+            ) + Send
+            + 'static,
+    {
         let path = self.settings_path();
         let cache_id = self.cache_id;
         let core = self.core.clone();
         main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
             let saved = read_app_settings(&path);
             core.post(Box::new(move || {
-                let _completion = completion;
                 let cache = PREF_CACHES
                     .with(|caches| caches.borrow().get(&cache_id).and_then(Weak::upgrade));
                 let Some(cache) = cache else {
@@ -243,77 +252,64 @@ impl ShellAiPrefsPort {
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| prefs_from_settings(&saved));
-                *cache.borrow_mut() = Some(prefs.clone());
-                reply.reply(Ok(from_json(&prefs.to_json())));
+                run(path, cache, prefs, reply, completion);
             }));
         });
     }
 
+    fn get_prefs(&self, reply: Responder) {
+        self.with_pref_cache(reply, |_, cache, prefs, reply, _completion| {
+            *cache.borrow_mut() = Some(prefs.clone());
+            reply.reply(Ok(from_json(&prefs.to_json())));
+        });
+    }
+
     fn set_prefs(&self, args: Vec<IpcValue>, reply: Responder) {
-        let path = self.settings_path();
-        let cache_id = self.cache_id;
         let events = self.events.clone();
-        let core = self.core.clone();
+        let post = self.core.clone();
         let workers = self.workers.clone();
-        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let saved = read_app_settings(&path);
-            let post = core.clone();
-            core.post(Box::new(move || {
-                let cache = PREF_CACHES
-                    .with(|caches| caches.borrow().get(&cache_id).and_then(Weak::upgrade));
-                let Some(cache) = cache else {
-                    reply.reply(Err(IpcError {
-                        name: Some("Error".into()),
-                        message: "AI preferences service is unavailable".into(),
-                    }));
-                    return;
-                };
-                let previous = cache
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| prefs_from_settings(&saved));
-                let (next, changed) = Self::merge(previous.clone(), args.first());
-                if !changed {
-                    *cache.borrow_mut() = Some(previous);
-                    reply.reply(Ok(from_json(&next.to_json())));
-                    drop(completion);
-                    return;
-                }
-                // `cachedAiPanelPrefs = next` comes before `writeAppSettings`: a write that
-                // fails leaves the cache with the new value, and nothing is broadcast
-                *cache.borrow_mut() = Some(next.clone());
-                workers.spawn(Box::new(move || {
-                    let result = write_app_settings(
-                        &path,
-                        &[
-                            ("aiPanelSide", Some(JsonValue::String(next.side.into()))),
-                            (
-                                "aiPanelFontSize",
-                                Some(JsonValue::String(next.font_size.into())),
-                            ),
-                            (
-                                "aiPanelCustomFontSize",
-                                Some(JsonValue::Number(next.custom_font_size)),
-                            ),
-                            ("aiPanelSpellcheck", Some(JsonValue::Bool(next.spellcheck))),
-                            (
-                                "aiPanelOpenInNewDocs",
-                                Some(JsonValue::Bool(next.open_in_new_docs)),
-                            ),
-                            (
-                                "aiPanelShowSidebar",
-                                Some(JsonValue::Bool(next.show_ai_sidebar)),
-                            ),
-                        ],
-                    )
-                    .map_err(node_error);
-                    post.post(Box::new(move || {
-                        let _completion = completion;
-                        reply.reply(result.map(|()| {
-                            let value = from_json(&next.to_json());
-                            events.emit(Target::All, PREFS_CHANGED, vec![value.clone()]);
-                            value
-                        }));
+        self.with_pref_cache(reply, move |path, cache, previous, reply, completion| {
+            let (next, changed) = Self::merge(previous.clone(), args.first());
+            if !changed {
+                *cache.borrow_mut() = Some(previous);
+                reply.reply(Ok(from_json(&next.to_json())));
+                drop(completion);
+                return;
+            }
+            // `cachedAiPanelPrefs = next` comes before `writeAppSettings`: a write that
+            // fails leaves the cache with the new value, and nothing is broadcast
+            *cache.borrow_mut() = Some(next.clone());
+            workers.spawn(Box::new(move || {
+                let result = write_app_settings(
+                    &path,
+                    &[
+                        ("aiPanelSide", Some(JsonValue::String(next.side.into()))),
+                        (
+                            "aiPanelFontSize",
+                            Some(JsonValue::String(next.font_size.into())),
+                        ),
+                        (
+                            "aiPanelCustomFontSize",
+                            Some(JsonValue::Number(next.custom_font_size)),
+                        ),
+                        ("aiPanelSpellcheck", Some(JsonValue::Bool(next.spellcheck))),
+                        (
+                            "aiPanelOpenInNewDocs",
+                            Some(JsonValue::Bool(next.open_in_new_docs)),
+                        ),
+                        (
+                            "aiPanelShowSidebar",
+                            Some(JsonValue::Bool(next.show_ai_sidebar)),
+                        ),
+                    ],
+                )
+                .map_err(node_error);
+                post.post(Box::new(move || {
+                    let _completion = completion;
+                    reply.reply(result.map(|()| {
+                        let value = from_json(&next.to_json());
+                        events.emit(Target::All, PREFS_CHANGED, vec![value.clone()]);
+                        value
                     }));
                 }));
             }));
@@ -417,102 +413,46 @@ pub fn factory() -> crate::Factory<dyn ShellAiPrefs> {
 mod tests {
     use std::sync::Mutex;
 
-    use shell_contract::ipc::Sender;
-    use shell_contract::runtime::CancelToken;
     use shell_contract::{Surface, ViewId, WindowId};
 
     use super::*;
+    use crate::testkit::{
+        BackgroundWorkers, ChannelThread, FakeEvents, FakeMainWindow, FakeShellUi, FlatPaths,
+        JobPump, call_context, obj, temp_dir,
+    };
 
-    struct Dir(PathBuf);
-    impl AppPaths for Dir {
-        fn path(&self, _: PathName) -> PathBuf {
-            self.0.clone()
-        }
-    }
-
-    #[derive(Default)]
-    struct Log(Mutex<Vec<(Target, &'static str, Vec<IpcValue>)>>);
-    impl EventSink for Log {
-        fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-            self.0.lock().unwrap().push((target, channel, args));
-        }
-    }
-
-    struct Ui(Mutex<u32>);
-    impl ShellUi for Ui {
-        fn document_locale(&self) -> String {
-            "ja".into()
-        }
-        fn show_home_tab(&self) {
-            *self.0.lock().unwrap() += 1;
-        }
-    }
-
-    struct Main(Option<ViewId>);
-    impl shell_contract::hosts::MainWindow for Main {
-        fn view(&self) -> Option<ViewId> {
-            self.0
-        }
-        fn window(&self) -> Option<WindowId> {
-            self.0.map(|_| WindowId(1))
-        }
-    }
-
-    type TestJob = Box<dyn FnOnce() + Send>;
-    thread_local! { static TEST_JOBS: RefCell<Option<std::sync::mpsc::Receiver<TestJob>>> = const { RefCell::new(None) }; }
-    struct TestThread(std::sync::mpsc::Sender<TestJob>);
-    impl Thread for TestThread {
-        fn post(&self, job: TestJob) {
-            self.0.send(job).expect("test core alive");
-        }
-        fn is_current(&self) -> bool {
-            false
-        }
-    }
-    struct TestWorkers;
-    impl Workers for TestWorkers {
-        fn spawn(&self, job: TestJob) {
-            std::thread::spawn(job);
-        }
-    }
+    thread_local! { static TEST_JOBS: RefCell<Option<JobPump>> = const { RefCell::new(None) }; }
 
     struct Rig {
         dir: PathBuf,
-        log: Arc<Log>,
-        ui: Arc<Ui>,
+        log: Arc<FakeEvents>,
+        ui: Arc<FakeShellUi>,
         port: ShellAiPrefsPort,
     }
 
     fn rig(name: &str, main: Option<ViewId>) -> Rig {
-        let dir = std::env::temp_dir().join(format!("shell-a-prefs-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = Arc::new(Log::default());
-        let ui = Arc::new(Ui(Mutex::new(0)));
-        let (jobs, receiver) = std::sync::mpsc::channel();
-        TEST_JOBS.with(|slot| *slot.borrow_mut() = Some(receiver));
+        let dir = temp_dir("shell-a-prefs", name);
+        let log = Arc::new(FakeEvents::untracked());
+        let ui = Arc::new(FakeShellUi::new("ja"));
+        let (thread, pump) = ChannelThread::pair_non_current();
+        TEST_JOBS.with(|slot| *slot.borrow_mut() = Some(pump));
+        let main_window = FakeMainWindow {
+            view: Mutex::new(main),
+            window: Mutex::new(main.map(|_| WindowId(1))),
+        };
         let port = ShellAiPrefsPort::new(
-            Arc::new(Dir(dir.clone())),
+            Arc::new(FlatPaths(dir.clone())),
             log.clone(),
             ui.clone(),
-            Arc::new(Main(main)),
-            Arc::new(TestThread(jobs)),
-            Arc::new(TestWorkers),
+            Arc::new(main_window),
+            thread,
+            Arc::new(BackgroundWorkers),
         );
         Rig { dir, log, ui, port }
     }
 
     fn call(f: impl FnOnce(&CallContext, Responder)) -> Result<IpcValue, IpcError> {
-        let cx = CallContext {
-            sender: Sender {
-                view: ViewId(5),
-                window: WindowId(2),
-                surface: Surface::Docs,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        };
+        let cx = call_context(5, 2, Surface::Docs);
         let (send, receive) = std::sync::mpsc::channel();
         f(
             &cx,
@@ -533,15 +473,6 @@ mod tests {
             });
             job();
         }
-    }
-
-    fn obj(entries: &[(&str, IpcValue)]) -> IpcValue {
-        IpcValue::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.clone()))
-                .collect(),
-        )
     }
 
     fn prefs(side: &str, size: &str, custom: f64, spell: bool) -> IpcValue {
@@ -582,7 +513,7 @@ mod tests {
         assert_eq!(file["aiPanelCustomFontSize"], 32.0);
         assert_eq!(file["aiPanelSpellcheck"], false);
         assert_eq!(
-            r.log.0.lock().unwrap().as_slice(),
+            r.log.events.lock().unwrap().as_slice(),
             &[(Target::All, PREFS_CHANGED, vec![want])]
         );
     }
@@ -637,7 +568,7 @@ mod tests {
             )
         });
         assert!(result.is_err());
-        assert!(r.log.0.lock().unwrap().is_empty());
+        assert!(r.log.events.lock().unwrap().is_empty());
         std::fs::remove_dir(r.dir.join("app-settings.json")).unwrap();
         // `cachedAiPanelPrefs = next` ran before the write that failed
         assert_eq!(
@@ -652,7 +583,7 @@ mod tests {
         let got = call(|cx, re| r.port.app_set_ai_panel_prefs(cx, vec![side], re));
         assert_eq!(got, Ok(prefs("left", "default", 14.0, true)));
         assert!(!r.dir.join("app-settings.json").exists());
-        assert!(r.log.0.lock().unwrap().is_empty());
+        assert!(r.log.events.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -732,12 +663,12 @@ mod tests {
             call(|cx, re| none.port.ai_open_model_settings(cx, vec![], re)),
             Ok(IpcValue::Undefined)
         );
-        assert_eq!(*none.ui.0.lock().unwrap(), 0);
+        assert_eq!(*none.ui.shown.lock().unwrap(), 0);
         let r = rig("open", Some(ViewId(9)));
         call(|cx, re| r.port.ai_open_model_settings(cx, vec![], re)).unwrap();
-        assert_eq!(*r.ui.0.lock().unwrap(), 1);
+        assert_eq!(*r.ui.shown.lock().unwrap(), 1);
         assert_eq!(
-            r.log.0.lock().unwrap().as_slice(),
+            r.log.events.lock().unwrap().as_slice(),
             &[(
                 Target::View(ViewId(9)),
                 HOME_OPEN_SETTINGS,

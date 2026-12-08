@@ -11,9 +11,9 @@ use shell_contract::ipc::CallContext;
 use shell_contract::runtime::PathName;
 use shell_contract::{IpcError, IpcValue};
 
-use super::engine::TxnRequest;
-use super::session::{null, op, prop, slide_index, target};
-use super::state::App;
+use super::engine::{EngineError, TxnRequest};
+use super::session::{null, op, prop, render_owner, slide_index, target};
+use super::state::{App, SlideSession};
 use super::{Route, now};
 use crate::host::path_string;
 use crate::value::{Args, as_str, field, obj, or_null, string, thrown};
@@ -50,41 +50,47 @@ impl App {
     }
 }
 
-/// `session?.opened.deck.slides[slideIndex]`: the session's deck and the slide
-fn with_slide<R>(
+/// `session?.opened.deck.slides[slideIndex]`: run `read` on the slide, or return `fallback`.
+fn read_slide(
     app: &App,
     cx: &CallContext,
     slide: &IpcValue,
-    f: impl FnOnce(&super::state::SlideSession, usize) -> R,
-) -> Result<Option<R>, IpcError> {
+    fallback: impl FnOnce() -> IpcValue,
+    read: impl FnOnce(&SlideSession, usize) -> Result<IpcValue, EngineError>,
+) -> Reply {
     let state = app.state.borrow();
     let Some(s) = state.session(cx.sender.view) else {
-        return Ok(None);
+        return Ok(fallback());
     };
-    let paths = app.engine.slide_paths(s.deck()).map_err(|e| thrown(e.0))?;
-    let Some(index) = slide_index(slide, paths.len()) else {
-        return Ok(None);
-    };
-    Ok(Some(f(s, index)))
+    let len = app
+        .engine
+        .slide_paths(s.deck())
+        .map_err(|e| thrown(e.0))?
+        .len();
+    match slide_index(slide, len) {
+        Some(index) => read(s, index).map_err(|e| thrown(e.0)),
+        None => Ok(fallback()),
+    }
 }
 
 pub fn get_notes(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let notes = with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.slide_notes(s.deck(), i)
-    })?
-    .transpose()
-    .map_err(|error| thrown(error.0))?
-    .unwrap_or_default();
-    Ok(string(notes))
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || string(""),
+        |s, i| app.engine.slide_notes(s.deck(), i).map(string),
+    )
 }
 
 pub fn get_comments(app: &App, cx: &CallContext, args: Args) -> Reply {
-    match with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.slide_comments(s.deck(), i)
-    })? {
-        Some(result) => result.map_err(|error| thrown(error.0)),
-        None => Ok(IpcValue::Array(Vec::new())),
-    }
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || IpcValue::Array(Vec::new()),
+        |s, i| app.engine.slide_comments(s.deck(), i),
+    )
 }
 
 pub fn get_all_comments(app: &App, cx: &CallContext, _args: Args) -> Reply {
@@ -101,7 +107,7 @@ pub fn get_all_comments(app: &App, cx: &CallContext, _args: Args) -> Reply {
         .map(|i| {
             app.engine
                 .slide_comments(s.deck(), i)
-                .map_err(|error| thrown(error.0))
+                .map_err(|e| thrown(e.0))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(IpcValue::Array(comments))
@@ -120,20 +126,19 @@ fn comment_edit(
         return null();
     };
     let slide = prop(op_value, "slideIndex")?;
-    let Some(index) = slide_index(
-        slide,
-        app.engine
-            .slide_paths(s.deck())
-            .map_err(|e| thrown(e.0))?
-            .len(),
-    ) else {
+    let len = app
+        .engine
+        .slide_paths(s.deck())
+        .map_err(|e| thrown(e.0))?
+        .len();
+    let Some(index) = slide_index(slide, len) else {
         return null();
     };
     let o = build(app, slide);
     if app
         .session_txn(
             s,
-            &super::session::render_owner(cx)?,
+            &render_owner(cx)?,
             TxnRequest::atomic(vec![o]),
             OpSource::Edit,
         )?
@@ -144,7 +149,7 @@ fn comment_edit(
     s.core.mark_meta_dirty();
     app.engine
         .slide_comments(s.deck(), index)
-        .map_err(|error| thrown(error.0))
+        .map_err(|e| thrown(e.0))
 }
 
 pub fn add_comment(app: &App, cx: &CallContext, args: Args) -> Reply {
@@ -176,7 +181,7 @@ pub fn get_link(app: &App, cx: &CallContext, args: Args) -> Reply {
     };
     app.engine
         .element_link(s.deck(), args.get(0), args.get(1))
-        .map_err(|error| thrown(error.0))
+        .map_err(|e| thrown(e.0))
 }
 
 /// the schemes a deck link may carry into the package (`DECK_LINK_PROTOCOLS`)
@@ -202,115 +207,106 @@ pub fn set_link(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("target", target(slide, Some(field(op_value, "sourceId"))))
             .set("link", field(op_value, "target").clone())
             .build();
+        let owner = render_owner(cx)?;
         Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
+            match app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
                 None => IpcValue::Null,
             },
         )
     })
 }
 
-pub fn get_slide_links(app: &App, cx: &CallContext, args: Args) -> Reply {
+fn map_links(
+    app: &App,
+    cx: &CallContext,
+    fetch: impl FnOnce(&SlideSession) -> Result<IpcValue, EngineError>,
+    map_item: impl Fn(IpcValue) -> IpcValue,
+) -> Reply {
     let state = app.state.borrow();
     let Some(s) = state.session(cx.sender.view) else {
         return Ok(IpcValue::Array(Vec::new()));
     };
-    let IpcValue::Array(items) = app
-        .engine
-        .slide_links(s.deck(), args.get(0))
-        .map_err(|error| thrown(error.0))?
-    else {
+    let IpcValue::Array(items) = fetch(s).map_err(|e| thrown(e.0))? else {
         return Ok(IpcValue::Array(Vec::new()));
     };
-    Ok(IpcValue::Array(
-        items
-            .iter()
-            .map(|item| {
-                obj([
-                    ("sourceId", field(item, "elementId").clone()),
-                    ("target", field(item, "target").clone()),
-                ])
-            })
-            .collect(),
-    ))
+    Ok(IpcValue::Array(items.into_iter().map(map_item).collect()))
+}
+
+pub fn get_slide_links(app: &App, cx: &CallContext, args: Args) -> Reply {
+    map_links(
+        app,
+        cx,
+        |s| app.engine.slide_links(s.deck(), args.get(0)),
+        |item| {
+            obj([
+                ("sourceId", field(&item, "elementId").clone()),
+                ("target", field(&item, "target").clone()),
+            ])
+        },
+    )
 }
 
 pub fn get_run_links(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let state = app.state.borrow();
-    let Some(s) = state.session(cx.sender.view) else {
-        return Ok(IpcValue::Array(Vec::new()));
-    };
-    let IpcValue::Array(items) = app
-        .engine
-        .run_links(s.deck(), args.get(0))
-        .map_err(|error| thrown(error.0))?
-    else {
-        return Ok(IpcValue::Array(Vec::new()));
-    };
-    Ok(IpcValue::Array(
-        items
-            .into_iter()
-            .map(|item| match item {
-                // `{ elementId, ...rest }` -> `{ sourceId: elementId, ...rest }`
-                IpcValue::Object(entries) => {
-                    let element_id = entries
-                        .iter()
-                        .find(|(k, _)| k == "elementId")
-                        .map_or(IpcValue::Undefined, |(_, v)| v.clone());
-                    let mut out = vec![("sourceId".to_owned(), element_id)];
-                    out.extend(entries.into_iter().filter(|(k, _)| k != "elementId"));
-                    IpcValue::Object(out)
-                }
-                other => other,
-            })
-            .collect(),
-    ))
+    map_links(
+        app,
+        cx,
+        |s| app.engine.run_links(s.deck(), args.get(0)),
+        |item| match item {
+            // `{ elementId, ...rest }` -> `{ sourceId: elementId, ...rest }`
+            IpcValue::Object(entries) => {
+                let element_id = entries
+                    .iter()
+                    .find(|(k, _)| k == "elementId")
+                    .map_or(IpcValue::Undefined, |(_, v)| v.clone());
+                let mut out = vec![("sourceId".to_owned(), element_id)];
+                out.extend(entries.into_iter().filter(|(k, _)| k != "elementId"));
+                IpcValue::Object(out)
+            }
+            other => other,
+        },
+    )
 }
 
 pub fn get_header_footer(app: &App, cx: &CallContext, args: Args) -> Reply {
-    Ok(with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.header_footer(s.deck(), i)
-    })?
-    .transpose()
-    .map_err(|error| thrown(error.0))?
-    .unwrap_or_else(|| {
-        obj([
-            ("footer", IpcValue::Null),
-            ("slideNum", IpcValue::Bool(false)),
-            ("date", IpcValue::Null),
-        ])
-    }))
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || {
+            obj([
+                ("footer", IpcValue::Null),
+                ("slideNum", IpcValue::Bool(false)),
+                ("date", IpcValue::Null),
+            ])
+        },
+        |s, i| app.engine.header_footer(s.deck(), i),
+    )
 }
 
 pub fn get_transition(app: &App, cx: &CallContext, args: Args) -> Reply {
-    Ok(with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.slide_transition(s.deck(), i)
-    })?
-    .transpose()
-    .map_err(|error| thrown(error.0))?
-    .unwrap_or_else(|| string("none")))
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || string("none"),
+        |s, i| app.engine.slide_transition(s.deck(), i),
+    )
 }
 
 pub fn get_show_timing(app: &App, cx: &CallContext, args: Args) -> Reply {
-    Ok(with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.show_timing(s.deck(), i)
-    })?
-    .transpose()
-    .map_err(|error| thrown(error.0))?
-    .unwrap_or_else(|| {
-        obj([
-            ("advanceMs", IpcValue::Null),
-            ("narrationIds", IpcValue::Array(Vec::new())),
-        ])
-    }))
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || {
+            obj([
+                ("advanceMs", IpcValue::Null),
+                ("narrationIds", IpcValue::Array(Vec::new())),
+            ])
+        },
+        |s, i| app.engine.show_timing(s.deck(), i),
+    )
 }
 
 pub fn get_animations(app: &App, cx: &CallContext, args: Args) -> Reply {
@@ -327,19 +323,21 @@ pub fn get_animations(app: &App, cx: &CallContext, args: Args) -> Reply {
     .into_iter()
     .map(|(kind, key)| (kind.to_owned(), app.tm(key, &[])))
     .collect();
-    Ok(with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.animations(s.deck(), i, &labels)
-    })?
-    .transpose()
-    .map_err(|error| thrown(error.0))?
-    .unwrap_or(IpcValue::Array(Vec::new())))
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || IpcValue::Array(Vec::new()),
+        |s, i| app.engine.animations(s.deck(), i, &labels),
+    )
 }
 
 pub fn get_shape_keys(app: &App, cx: &CallContext, args: Args) -> Reply {
-    Ok(with_slide(app, cx, args.get(0), |s, i| {
-        app.engine.shape_keys(s.deck(), i)
-    })?
-    .transpose()
-    .map_err(|error| thrown(error.0))?
-    .unwrap_or(IpcValue::Array(Vec::new())))
+    read_slide(
+        app,
+        cx,
+        args.get(0),
+        || IpcValue::Array(Vec::new()),
+        |s, i| app.engine.shape_keys(s.deck(), i),
+    )
 }

@@ -686,7 +686,7 @@ impl Docs {
         let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         show_open_dialog_with_memory(
             &mut memory,
-            &mut HostDialog(&self.dialogs),
+            &mut HostDialog::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             None,
@@ -705,7 +705,7 @@ impl Docs {
         let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         show_save_dialog_with_memory(
             &mut memory,
-            &mut HostDialog(&self.dialogs),
+            &mut HostDialog::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             Some(&fallback),
@@ -722,7 +722,7 @@ impl Docs {
         let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         show_save_dialog_with_memory(
             &mut memory,
-            &mut HostDialog(&self.dialogs),
+            &mut HostDialog::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             Some(&fallback),

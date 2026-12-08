@@ -151,21 +151,11 @@ pub fn factory() -> crate::Factory<dyn Outbound> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Mutex;
 
-    use shell_contract::hosts::{Dialogs, FileDialog, MessageBoxAnswer};
-    use shell_contract::ipc::Sender;
-    use shell_contract::runtime::CancelToken;
-    use shell_contract::{IpcError, Surface, ViewId, WindowId};
+    use shell_contract::{IpcError, Surface, WindowId};
 
     use super::*;
-
-    struct Dir(PathBuf);
-    impl AppPaths for Dir {
-        fn path(&self, _: PathName) -> PathBuf {
-            self.0.clone()
-        }
-    }
+    use crate::testkit::{FlatPaths, RecordingDialogs, call_sync, temp_dir};
 
     struct Language(Lang);
     impl OutboundShell for Language {
@@ -174,190 +164,20 @@ mod tests {
         }
     }
 
-    /// answers every message box with `response` and remembers what it was asked
-    struct Person {
-        response: usize,
-        asked: Mutex<Vec<(Option<WindowId>, MessageBox)>>,
-    }
-    fn synthetic_owned_dialog_admit(
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<(), String> {
-        let source = origin
-            .context
-            .renderer()
-            .ok_or("synthetic dialog source is unbound")?;
-        let target = destination
-            .context
-            .renderer()
-            .ok_or("synthetic dialog destination is unbound")?;
-        let source_loss = origin.loss_token();
-        let target_loss = destination.loss_token();
-        source
-            .with_active_pair(target, || {
-                shell_contract::runtime::CancelToken::with_active_all(
-                    [
-                        Some(cancel),
-                        Some(pending),
-                        source_loss.as_ref(),
-                        target_loss.as_ref(),
-                    ],
-                    || (),
-                )
-            })
-            .flatten()
-            .ok_or_else(|| "Renderer document is no longer available.".into())
-    }
-
-    impl Dialogs for Person {
-        shell_contract::synthetic_recovery_dialog_methods!();
-        fn message_prepared(
-            &self,
-            parent: Option<shell_contract::WindowId>,
-            options: shell_contract::hosts::MessageBox,
-            target: shell_contract::ipc::RecoveryOpenTarget,
-            snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-            done: Box<dyn FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::recovery_dialog(
-                &target,
-                &snapshot,
-                || self.message(parent, &options),
-            ));
-        }
-        fn save_prepared(
-            &self,
-            parent: Option<shell_contract::WindowId>,
-            options: shell_contract::hosts::FileDialog,
-            target: shell_contract::ipc::RecoveryOpenTarget,
-            snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-            done: Box<
-                dyn FnOnce(Result<Option<shell_contract::ipc::RecoveryPreparedDestination>, String>)
-                    + Send,
-            >,
-        ) {
-            done(shell_contract::hosts::synthetic::recovery_save(
-                &target,
-                &snapshot,
-                || self.save(parent, &options),
-            ));
-        }
-        fn open_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<Vec<std::path::PathBuf>>, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.open(parent, &options)),
-            );
-        }
-        fn save_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.save(parent, &options)),
-            );
-        }
-        fn message_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: MessageBox,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.message(parent, &options)),
-            );
-        }
-        fn save_owned_many(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::admit_many(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                || self.save(parent, &options),
-            ));
-        }
-        fn message_owned_many(
-            &self,
-            parent: Option<WindowId>,
-            options: MessageBox,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::admit_many(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                || self.message(parent, &options),
-            ));
-        }
-        fn open(&self, _: Option<WindowId>, _: &FileDialog) -> Option<Vec<PathBuf>> {
-            None
-        }
-        fn save(&self, _: Option<WindowId>, _: &FileDialog) -> Option<PathBuf> {
-            None
-        }
-        fn message(&self, parent: Option<WindowId>, options: &MessageBox) -> MessageBoxAnswer {
-            self.asked.lock().unwrap().push((parent, options.clone()));
-            MessageBoxAnswer {
-                response: self.response,
-                checkbox_checked: false,
-            }
-        }
-        fn error(&self, _: &str, _: &str) {}
-    }
-
     struct Rig {
         dir: PathBuf,
-        person: Arc<Person>,
+        person: Arc<RecordingDialogs>,
         port: OutboundPort,
     }
 
     fn rig(name: &str, response: usize, lang: Lang) -> Rig {
-        let dir =
-            std::env::temp_dir().join(format!("shell-a-outbound-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let person = Arc::new(Person {
-            response,
-            asked: Mutex::new(Vec::new()),
+        let dir = temp_dir("shell-a-outbound", name);
+        let person = Arc::new(RecordingDialogs {
+            message_response: response,
+            ..Default::default()
         });
         let port = OutboundPort::new(
-            Arc::new(Dir(dir.clone())),
+            Arc::new(FlatPaths(dir.clone())),
             person.clone(),
             Arc::new(Language(lang)),
         );
@@ -365,23 +185,7 @@ mod tests {
     }
 
     fn call(f: impl FnOnce(&CallContext, Responder)) -> Result<IpcValue, IpcError> {
-        let cx = CallContext {
-            sender: Sender {
-                view: ViewId(5),
-                window: WindowId(2),
-                surface: Surface::Docs,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        };
-        let out = Arc::new(Mutex::new(None));
-        let slot = out.clone();
-        f(
-            &cx,
-            Responder::new(move |r| *slot.lock().unwrap() = Some(r)),
-        );
-        out.lock().unwrap().take().expect("answered")
+        call_sync(5, 2, Surface::Docs, f)
     }
 
     fn request(tool: &str, addresses: &[&str]) -> IpcValue {
@@ -408,7 +212,7 @@ mod tests {
     }
 
     fn asked(r: &Rig) -> usize {
-        r.person.asked.lock().unwrap().len()
+        r.person.seen_message.lock().unwrap().len()
     }
 
     #[test]
@@ -443,7 +247,7 @@ mod tests {
         let r = rig("question", 1, Lang::En);
         let long = format!("https://example.com/{}", "x".repeat(400));
         confirm(&r, request("web_fetch", &["  https://a.test/ ", &long])).unwrap();
-        let asked = r.person.asked.lock().unwrap();
+        let asked = r.person.seen_message.lock().unwrap();
         let (parent, options) = &asked[0];
         assert_eq!(*parent, Some(WindowId(2)));
         let detail = options.detail.as_deref().unwrap();
@@ -458,13 +262,13 @@ mod tests {
         let en = rig("en", 0, Lang::En);
         confirm(&en, request("web_fetch", &["https://a.test"])).unwrap();
         assert_eq!(
-            en.person.asked.lock().unwrap()[0].1.buttons,
+            en.person.seen_message.lock().unwrap()[0].1.buttons,
             vec!["Block".to_owned(), "Allow".to_owned()]
         );
         let ko = rig("ko", 0, Lang::Ko);
         confirm(&ko, request("web_fetch", &["https://a.test"])).unwrap();
         assert_eq!(
-            ko.person.asked.lock().unwrap()[0].1.buttons,
+            ko.person.seen_message.lock().unwrap()[0].1.buttons,
             vec!["막기".to_owned(), "허용".to_owned()]
         );
     }

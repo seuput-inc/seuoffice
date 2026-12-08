@@ -26,6 +26,8 @@ pub mod shell_ai_prefs;
 pub mod slides_ai;
 pub mod subscription;
 pub mod template_selection;
+#[cfg(test)]
+pub(crate) mod testkit;
 mod unbuilt;
 pub mod user_skills;
 mod value;
@@ -36,6 +38,22 @@ use shell_contract::ipc::{RegisterBatch, RegisterError, Registry};
 use shell_contract::runtime::Services;
 
 pub use port::{Factory, Port, PortChannel};
+
+/// Declares a thread-local `CORES` table and `with_core` accessor for a port's `Core`.
+macro_rules! core_table {
+    ($core:ty) => {
+        thread_local! {
+            static CORES: std::cell::RefCell<Vec<std::rc::Rc<$core>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        fn with_core<R>(index: usize, f: impl FnOnce(&std::rc::Rc<$core>) -> R) -> Option<R> {
+            let core = CORES.with(|cores| cores.borrow().get(index).cloned())?;
+            Some(f(&core))
+        }
+    };
+}
+pub(crate) use core_table;
 
 /// Calls `$then!` with every port trait of the batch
 macro_rules! all_ports {

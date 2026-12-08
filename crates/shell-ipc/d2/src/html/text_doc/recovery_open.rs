@@ -366,7 +366,6 @@ impl TextDocs {
             &mut validate,
             &mut commit,
         );
-        drop(commit);
         if let Some(revoked) = revoked {
             revoked.cancel();
         }

@@ -7,8 +7,10 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
-use crate::docs::hosts::GeneratedActorWake;
-use crate::kit::{self, CoreReplay};
+use crate::core::{self, CoreReplay};
+
+/// Wake callback handed to the shell's process-owned cleanup registration.
+pub type GeneratedActorWake = Arc<dyn Fn(Box<dyn FnOnce(Result<(), String>) + Send>) + Send + Sync>;
 use shell_contract::hosts::{
     GeneratedObserveFailure, GeneratedPathObserver, GeneratedPathOutcome, GeneratedPathPending,
     GeneratedPathWake, GeneratedTerminalDelivery, PreparedGeneratedPath,
@@ -16,7 +18,7 @@ use shell_contract::hosts::{
 use shell_contract::runtime::Services;
 
 /// What an actor gives the mailbox. The actor lives on the core thread.
-pub(crate) trait Actor: 'static {
+pub trait Actor: 'static {
     fn services(&self) -> &Services;
     fn mailbox(&self) -> &CleanupMailbox;
     /// The shell's process-owned retry of this actor's retained completions.
@@ -27,15 +29,15 @@ pub(crate) trait Actor: 'static {
 }
 
 type Outcome = Result<GeneratedPathOutcome, String>;
-pub(crate) struct Finished {
+pub struct Finished {
     complete: Box<dyn FnOnce()>,
     id: u64,
 }
 impl Finished {
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
-    pub(crate) fn complete(self) {
+    pub fn complete(self) {
         (self.complete)();
     }
 }
@@ -133,26 +135,26 @@ impl<T: Send> Wake for CallbackInbox<T> {
 }
 
 #[derive(Default)]
-pub(crate) struct CleanupMailbox {
+pub struct CleanupMailbox {
     entries: RefCell<HashMap<u64, Entry>>,
     #[allow(clippy::type_complexity)]
     callbacks: RefCell<HashMap<u64, (u64, Arc<dyn Wake>)>>,
 }
 
 /// Preserve an off-core UI completion until its core continuation really runs.
-pub(crate) fn callback<A: Actor, T: Send + 'static>(
+pub fn callback<A: Actor, T: Send + 'static>(
     actor: &Rc<A>,
     owner: u64,
     then: impl FnOnce(T) + 'static,
 ) -> Box<dyn FnOnce(T) + Send> {
-    let id = kit::unique();
+    let id = core::unique();
     let inbox = Arc::new(CallbackInbox {
         value: Mutex::new(None),
         replay: Mutex::new(None),
     });
     let captured = inbox.clone();
     let weak = Rc::downgrade(actor);
-    let replay = kit::replay_on_core(actor.services(), move || {
+    let replay = core::replay_on_core(actor.services(), move || {
         let value = captured
             .value
             .lock()
@@ -185,7 +187,7 @@ pub(crate) fn callback<A: Actor, T: Send + 'static>(
 
 fn arm<A: Actor>(actor: &Rc<A>, id: u64, inbox: &Arc<Inbox>) {
     let weak = Rc::downgrade(actor);
-    let replay = kit::replay_on_core(actor.services(), move || {
+    let replay = core::replay_on_core(actor.services(), move || {
         if let Some(actor) = weak.upgrade() {
             dispatch(&actor, id);
         }
@@ -204,7 +206,7 @@ struct RetryWake {
 fn arm_retry<A: Actor>(actor: &Rc<A>, id: u64, retry: &Arc<RetryWake>) {
     let weak = Rc::downgrade(actor);
     let again = retry.clone();
-    let replay = kit::replay_on_core(actor.services(), move || {
+    let replay = core::replay_on_core(actor.services(), move || {
         let result = match weak.upgrade() {
             Some(actor) => {
                 let result = wake_one(&actor, id);
@@ -227,9 +229,9 @@ fn arm_retry<A: Actor>(actor: &Rc<A>, id: u64, retry: &Arc<RetryWake>) {
 }
 
 /// Install before the host can synchronously or asynchronously complete.
-pub(crate) fn begin<A: Actor>(actor: &Rc<A>, consumer: Consumer) -> Option<Ticket> {
+pub fn begin<A: Actor>(actor: &Rc<A>, consumer: Consumer) -> Option<Ticket> {
     wake(actor);
-    let id = kit::unique();
+    let id = core::unique();
     let inbox = Arc::new(Inbox::default());
     let retry = Arc::new(RetryWake::default());
     arm(actor, id, &inbox);
@@ -298,16 +300,16 @@ pub(crate) fn begin<A: Actor>(actor: &Rc<A>, consumer: Consumer) -> Option<Ticke
     Some(Ticket { id, wake })
 }
 
-pub(crate) struct Ticket {
+pub struct Ticket {
     id: u64,
     wake: GeneratedPathWake,
 }
 impl Ticket {
-    pub(crate) fn wake(&self) -> GeneratedPathWake {
+    pub fn wake(&self) -> GeneratedPathWake {
         self.wake.clone()
     }
     #[cfg(test)]
-    pub(crate) fn deliver<A: Actor>(self, actor: &Rc<A>, delivery: GeneratedTerminalDelivery) {
+    pub fn deliver<A: Actor>(self, actor: &Rc<A>, delivery: GeneratedTerminalDelivery) {
         let inbox = actor
             .mailbox()
             .entries
@@ -318,7 +320,7 @@ impl Ticket {
             inbox.send(Message::Terminal(delivery));
         }
     }
-    pub(crate) fn fail<A: Actor>(self, actor: &Rc<A>, error: String) {
+    pub fn fail<A: Actor>(self, actor: &Rc<A>, error: String) {
         let consumer = actor
             .mailbox()
             .entries
@@ -329,7 +331,7 @@ impl Ticket {
             consumer(Err(error), finished(actor, self.id));
         }
     }
-    pub(crate) fn attach<A: Actor>(self, actor: &Rc<A>, prepared: Box<dyn PreparedGeneratedPath>) {
+    pub fn attach<A: Actor>(self, actor: &Rc<A>, prepared: Box<dyn PreparedGeneratedPath>) {
         let task = prepared.task();
         let inbox = {
             let mut entries = actor.mailbox().entries.borrow_mut();
@@ -487,7 +489,7 @@ fn complete<A: Actor>(weak: &Weak<A>, id: u64) -> Result<(), String> {
 
 /// Retry the same retained observer, wake or terminal acknowledgement; never
 /// installs a second observer after one was accepted.
-pub(crate) fn wake<A: Actor>(actor: &Rc<A>) {
+pub fn wake<A: Actor>(actor: &Rc<A>) {
     let ids: Vec<_> = actor.mailbox().entries.borrow().keys().copied().collect();
     for id in ids {
         let _ = wake_one(actor, id);

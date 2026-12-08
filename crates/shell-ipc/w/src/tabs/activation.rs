@@ -82,6 +82,169 @@ impl TabActivationAuthority {
             | Self::NativeSaveReload { owner, .. } => owner,
         }
     }
+
+    pub(crate) fn with_effect(
+        &self,
+        effects: &shell_contract::hosts::OwnedEffectsHost,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        effect: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let with_owner = |owner: &NativeRequestOwner| {
+            let mut captured = Vec::with_capacity(participants.len() + 1);
+            captured.push(owner.clone());
+            captured.extend_from_slice(participants);
+            captured
+        };
+        match self {
+            Self::Interactive(origin) => {
+                effects.with_owned_effect_many(origin, participants, cancel, pending, effect)
+            }
+            Self::NativeInvocation { document, owner } => effects.with_native_invocation_effect(
+                document,
+                owner,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::NativeOperation { operation, owner } => effects.with_native_operation_effect(
+                operation,
+                owner,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::StartupRecovery {
+                startup,
+                shell,
+                child,
+                owner,
+            } => effects.with_startup_recovery_effect(
+                startup,
+                shell,
+                child,
+                owner,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::NativeCommand {
+                operation,
+                expected,
+                owner,
+            } => effects.with_native_command_preparation_effect(
+                operation,
+                expected,
+                &with_owner(owner),
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::NativeCommandTarget {
+                document,
+                expected,
+                owner,
+            } => effects.with_native_command_target_effect(
+                document.operation(),
+                expected,
+                document,
+                owner,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::StartupCommand {
+                startup,
+                shell,
+                child,
+                expected,
+                owner,
+            } => effects.with_startup_command_preparation_effect(
+                startup,
+                shell,
+                child,
+                expected,
+                &with_owner(owner),
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::StartupCommandTarget {
+                startup,
+                shell,
+                document,
+                expected,
+                owner,
+            } => effects.with_startup_command_target_effect(
+                startup,
+                shell,
+                document.operation(),
+                expected,
+                document,
+                owner,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::CommandRecovery {
+                command,
+                child,
+                owner,
+            } => effects.with_command_recovery_target_effect(
+                command,
+                child,
+                owner,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
+            Self::ExistingDocumentSave {
+                path,
+                owner,
+                additional,
+            } => path.with_effect(
+                effects,
+                &with_owner(owner),
+                cancel,
+                pending,
+                additional,
+                effect,
+            ),
+            Self::SavedDocument {
+                document,
+                owner,
+                additional,
+            } => {
+                let extra: Vec<_> = additional.iter().collect();
+                effects.with_native_saved_document_same_origin(
+                    document,
+                    owner,
+                    cancel,
+                    participants,
+                    cancel,
+                    pending,
+                    &extra,
+                    &mut |_| effect(),
+                )
+            }
+            Self::NativeSaveReload { receipt, owner } => effects
+                .with_native_save_reload_many_effect(
+                    receipt,
+                    owner,
+                    participants,
+                    cancel,
+                    pending,
+                    effect,
+                ),
+        }
+    }
 }
 
 #[derive(Clone)]

@@ -156,12 +156,8 @@ fn escape_attr(text: &str) -> String {
 }
 
 pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:altchunk-html-to-docx",
-        move |cx, args, responder| {
+    shell_ipc_common::ipc_routes!(docs.clone(), {
+        later "docs:altchunk-html-to-docx" => |d, cx, args, responder| {
             let Some(html) = args
                 .str(0)
                 .filter(|h| {
@@ -192,12 +188,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 move |docx| responder.reply(Ok(docx.map_or(IpcValue::Null, kit::u8_array))),
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:analyze-media",
-        move |cx, args, responder| {
+        later "docs:analyze-media" => |d, cx, args, responder| {
             let op = args.get(0);
             if matches!(op, IpcValue::Undefined | IpcValue::Null) {
                 let what = if op == &IpcValue::Null {
@@ -276,12 +267,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:capture-rect",
-        move |cx, args, responder| {
+        later "docs:capture-rect" => |d, cx, args, responder| {
             let view = cx.sender.view;
             if d.is_torn_down(view) || !d.alive(view) {
                 return responder.reply(Ok(IpcValue::Null));
@@ -315,12 +301,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 move |png| responder.reply(Ok(png.map_or(IpcValue::Null, kit::u8_array))),
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:pick-image",
-        move |cx, _args, responder| {
+        later "docs:pick-image" => |d, cx, _args, responder| {
             let result = d.open_dialog(
                 cx.sender.view,
                 js_obj(vec![
@@ -361,12 +342,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:merge-data-source",
-        move |cx, _args, responder| {
+        later "docs:merge-data-source" => |d, cx, _args, responder| {
             let result = d.open_dialog(
                 cx.sender.view,
                 js_obj(vec![
@@ -396,12 +372,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:merge-output",
-        move |cx, args, responder| {
+        later "docs:merge-output" => |d, cx, args, responder| {
             let view = cx.sender.view;
             let request = args.get(0);
             let files: Vec<(String, Option<Vec<u8>>)> = match kit::field(request, "files") {
@@ -496,12 +467,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 move |result| responder.reply(Ok(result.unwrap_or_else(super::failed))),
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:copy-image-to-clipboard",
-        move |cx, args, responder| {
+        later "docs:copy-image-to-clipboard" => |d, cx, args, responder| {
             let url = kit::to_js_json(args.get(0));
             if !valid_copy_image_data_url(url.as_ref()) {
                 return responder.reply(Ok(false.into_ipc()));
@@ -558,12 +524,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 move |result| responder.reply(result.map(|ok| ok.into_ipc()).map_err(kit::error)),
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:create-document",
-        move |cx, args, responder| {
+        later "docs:create-document" => |d, cx, args, responder| {
             #[cfg(any(test, feature = "probe"))]
             if d.shell.permits_synthetic_create() {
                 return d.create_ai_document(
@@ -602,9 +563,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 Box::new(move |result| responder.reply(result.map_err(kit::error))),
             );
         },
-    ));
-
-    all
+    })
 }
 
 impl Docs {

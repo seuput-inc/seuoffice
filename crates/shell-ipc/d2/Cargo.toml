@@ -8,10 +8,11 @@ publish.workspace = true
 
 [features]
 # the fakes of this batch's hosts for crates/ipc-probe (tools/ipc-diff)
-probe = []
+probe = ["shell-ipc-common/test-support"]
 
 [dependencies]
 shell-contract = { path = "../../shell-contract" }
+shell-ipc-common = { path = "../common" }
 shell-ipc-a = { path = "../a" }
 main-core.workspace = true
 file-commit.workspace = true
@@ -20,3 +21,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 shell-core = { path = "../../shell-core" }
+shell-contract = { path = "../../shell-contract", features = ["test-support"] }
+shell-ipc-common = { path = "../common", features = ["test-support"] }

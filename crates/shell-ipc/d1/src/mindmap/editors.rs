@@ -10,9 +10,66 @@ use shell_contract::runtime::CancelToken;
 use shell_contract::{ViewId, WindowId};
 
 use super::app::MindmapApp;
+use crate::owned_rename::{EditorRenameKind, delegate_editor_renames, require_saved, utf8_pair};
 use crate::value::thrown;
 
 pub(super) struct MindmapEditors(pub MindmapApp);
+
+impl MindmapEditors {
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_rename(
+        &self,
+        view: ViewId,
+        old_path: &Path,
+        new_path: &Path,
+        kind: EditorRenameKind<'_>,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        then: Then<()>,
+    ) {
+        let (old, new) = match utf8_pair(old_path, new_path) {
+            Ok(pair) => pair,
+            Err(error) => return then(Err(error)),
+        };
+        let owned_single = matches!(kind, EditorRenameKind::Owned(_));
+        let many_owned = matches!(kind, EditorRenameKind::ManyOwned(_));
+        let authority = match kind.into_authority(false) {
+            Ok(authority) => authority,
+            Err(error) => return then(Err(error)),
+        };
+        let destination = if owned_single {
+            match self.0.capture_save_owner(view, destination.clone()) {
+                Ok(owner) => owner,
+                Err(error) => return then(Err(error)),
+            }
+        } else if many_owned {
+            if destination.view != view || destination.context.document_lease().is_none() {
+                return then(Err(thrown("The captured map document is unavailable")));
+            }
+            destination.clone()
+        } else {
+            if destination.view != view {
+                return then(Err(thrown("The rename belongs to another view")));
+            }
+            destination.clone()
+        };
+        self.0.rename_path(
+            view,
+            old,
+            new,
+            authority,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+            then,
+        );
+    }
+}
 
 impl DocumentEditors for MindmapEditors {
     fn saved_surface(&self) -> shell_contract::Surface {
@@ -123,15 +180,7 @@ impl DocumentEditors for MindmapEditors {
             origin,
             cancel,
             Some(path.to_string_lossy().into_owned()),
-            Box::new(move |saved| {
-                then(saved.and_then(|saved| {
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(thrown("Could not save the map"))
-                    }
-                }));
-            }),
+            require_saved("Could not save the map", then),
         );
     }
 
@@ -154,15 +203,7 @@ impl DocumentEditors for MindmapEditors {
             cancel,
             pending,
             Some(path),
-            Box::new(move |saved| {
-                then(saved.and_then(|saved| {
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(thrown("Could not save the map"))
-                    }
-                }));
-            }),
+            require_saved("Could not save the map", then),
         );
     }
 
@@ -175,131 +216,7 @@ impl DocumentEditors for MindmapEditors {
         );
     }
 
-    fn file_renamed_owned(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        let Some(old) = old_path.to_str() else {
-            return then(Err(thrown("The old path is not valid Unicode")));
-        };
-        let Some(new) = new_path.to_str() else {
-            return then(Err(thrown("The new path is not valid Unicode")));
-        };
-        self.0
-            .rename_path_owned(view, old, new, origin, destination, cancel, pending, then);
-    }
-
-    fn file_renamed_many_owned_extra(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        let Some(old) = old_path.to_str() else {
-            return then(Err(thrown("The old path is not valid Unicode")));
-        };
-        let Some(new) = new_path.to_str() else {
-            return then(Err(thrown("The new path is not valid Unicode")));
-        };
-        self.0.rename_path_many_owned_extra(
-            view,
-            old,
-            new,
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    fn file_renamed_existing_document(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        authority: &shell_contract::ipc::NativeSaveRevisionAuthority,
-        expected_path: &Path,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>,
-    ) {
-        let Some(old) = old_path.to_str() else {
-            return then(Err(thrown("The old path is not valid Unicode")));
-        };
-        let Some(new) = new_path.to_str() else {
-            return then(Err(thrown("The new path is not valid Unicode")));
-        };
-        let snapshot = match authority.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => return then(Err(thrown(error))),
-        };
-        self.0.rename_path_native_revision(
-            view,
-            old,
-            new,
-            &snapshot,
-            expected_path,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            Box::new(move |result| then(result.map(|()| None))),
-        );
-    }
-
-    fn file_renamed_recovery(
-        &self,
-        view: ViewId,
-        old_path: &Path,
-        new_path: &Path,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        let Some(old) = old_path.to_str() else {
-            return then(Err(thrown("The old path is not valid Unicode")));
-        };
-        let Some(new) = new_path.to_str() else {
-            return then(Err(thrown("The new path is not valid Unicode")));
-        };
-        self.0.rename_path_recovery(
-            view,
-            old,
-            new,
-            receipt,
-            receiver,
-            destination,
-            participants,
-            cancel,
-            pending,
-            then,
-        );
-    }
+    delegate_editor_renames!();
 
     /// `sendMindmapExportRequest`; `format` is png, svg, pdf or markdown
     fn export_request(&self, view: ViewId, format: &str) {

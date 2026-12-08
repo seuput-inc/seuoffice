@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use jscompat::node_path::host::join;
-use jscompat::{JsObject, JsonValue};
+use jscompat::{JsObject, JsonValue, json_value_from_serde};
 use serde_json::{Value, json};
 
 use super::{Log, push};
@@ -41,21 +41,6 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &serde_json::Value, log: 
 /// `<skillsDir>/seuoffice/SKILL.md`
 fn skill_file(skills_dir: &str) -> String {
     format!("{skills_dir}/seuoffice/SKILL.md")
-}
-
-fn json_value(value: &Value) -> JsonValue {
-    match value {
-        Value::Null => JsonValue::Null,
-        Value::Bool(b) => JsonValue::Bool(*b),
-        Value::Number(n) => JsonValue::Number(n.as_f64().unwrap_or(f64::NAN)),
-        Value::String(s) => JsonValue::String(s.clone()),
-        Value::Array(a) => JsonValue::Array(a.iter().map(json_value).collect()),
-        Value::Object(o) => JsonValue::Object(
-            o.iter()
-                .map(|(k, v)| (k.clone(), json_value(v)))
-                .collect::<JsObject<JsonValue>>(),
-        ),
-    }
 }
 
 /// The ledger's keys, sorted: what a log line shows of it
@@ -367,8 +352,8 @@ impl AgentSkills for FakeAgentSkills {
     fn inspect_cli_link(&self, launcher: &str) -> JsonValue {
         self.log(json!(["agentSkills.inspectCliLink", launcher]));
         match &self.case["link"] {
-            Value::Object(_) => json_value(&self.case["link"]),
-            _ => json_value(&json!({ "status": "missing" })),
+            Value::Object(_) => json_value_from_serde(&self.case["link"]),
+            _ => json_value_from_serde(&json!({ "status": "missing" })),
         }
     }
 }

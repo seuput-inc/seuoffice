@@ -390,29 +390,11 @@ impl OpenScope {
         self.admit(|| ())
     }
 
-    fn admit<T>(&self, effect: impl FnOnce() -> T) -> Result<T, String> {
-        match self {
-            Self::Service => Ok(effect()),
-            Self::Request {
-                owner,
-                cancel,
-                admission,
-            } => {
-                let mut effect = Some(effect);
-                let mut result = None;
-                admission(owner, cancel, &mut || {
-                    let effect = effect
-                        .take()
-                        .ok_or("Drive effect admission was invoked more than once")?;
-                    result = Some(effect());
-                    Ok(())
-                })?;
-                result.ok_or_else(|| "Drive effect was not admitted".into())
-            }
-        }
-    }
-    /// Preserve an effect's real outcome even if admission subsequently reports loss.
-    fn admit_recorded<T>(&self, effect: impl FnOnce() -> T) -> Result<T, String> {
+    fn admit_inner<T>(
+        &self,
+        ignore_post_loss: bool,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, String> {
         match self {
             Self::Service => Ok(effect()),
             Self::Request {
@@ -429,6 +411,10 @@ impl OpenScope {
                     outcome = Some(work());
                     Ok(())
                 });
+                if !ignore_post_loss {
+                    admitted?;
+                    return outcome.ok_or_else(|| "Drive effect was not admitted".into());
+                }
                 match outcome {
                     Some(value) => Ok(value),
                     None => Err(admitted
@@ -437,6 +423,15 @@ impl OpenScope {
                 }
             }
         }
+    }
+
+    fn admit<T>(&self, effect: impl FnOnce() -> T) -> Result<T, String> {
+        self.admit_inner(false, effect)
+    }
+
+    /// Preserve an effect's real outcome even if admission subsequently reports loss.
+    fn admit_recorded<T>(&self, effect: impl FnOnce() -> T) -> Result<T, String> {
+        self.admit_inner(true, effect)
     }
 
     fn rename(
@@ -450,6 +445,11 @@ impl OpenScope {
             })
     }
 }
+
+type StateGuards<'a> = (
+    std::sync::MutexGuard<'a, Vec<CacheEntry>>,
+    std::sync::MutexGuard<'a, Arc<CacheGeneration>>,
+);
 
 impl DriveFiles {
     pub fn new(
@@ -526,44 +526,28 @@ impl DriveFiles {
         self.put(entry);
     }
 
-    fn put_scoped(&self, entry: CacheEntry, scope: &OpenScope) -> Result<(), OpenFailure> {
-        let mut entries = self.entries.lock().unwrap();
-        let mut old = None;
-        let result = scope
-            .admit_recorded(|| {
-                match entries.iter_mut().find(|e| e.source_id == entry.source_id) {
-                    Some(slot) => *slot = entry,
-                    None => entries.push(entry),
-                }
-                old = Some(std::mem::replace(
-                    &mut *self.generation.lock().unwrap(),
-                    CacheGeneration::new(),
-                ));
-            })
-            .map_err(|_| OpenFailure::Disk);
-        drop(entries);
-        if let Some(old) = old {
-            old.loss.cancel();
-        }
-        result
+    fn lock_state(&self) -> Result<StateGuards<'_>, String> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "The Drive cache is poisoned")?;
+        let generation = self
+            .generation
+            .lock()
+            .map_err(|_| "The Drive generation is poisoned")?;
+        Ok((entries, generation))
     }
 
-    fn update(&self, source_id: &str, change: impl FnOnce(&mut CacheEntry)) {
-        let _ = self.update_scoped(source_id, change, &OpenScope::Service);
-    }
-
-    fn update_scoped(
+    fn mutate_scoped(
         &self,
-        source_id: &str,
-        change: impl FnOnce(&mut CacheEntry),
         scope: &OpenScope,
+        change: impl FnOnce(&mut Vec<CacheEntry>) -> bool,
     ) -> Result<(), OpenFailure> {
         let mut entries = self.entries.lock().unwrap();
         let mut old = None;
         let result = scope
             .admit_recorded(|| {
-                if let Some(entry) = entries.iter_mut().find(|e| e.source_id == source_id) {
-                    change(entry);
+                if change(&mut entries) {
                     old = Some(std::mem::replace(
                         &mut *self.generation.lock().unwrap(),
                         CacheGeneration::new(),
@@ -576,6 +560,36 @@ impl DriveFiles {
             old.loss.cancel();
         }
         result
+    }
+
+    fn put_scoped(&self, entry: CacheEntry, scope: &OpenScope) -> Result<(), OpenFailure> {
+        self.mutate_scoped(scope, |entries| {
+            match entries.iter_mut().find(|e| e.source_id == entry.source_id) {
+                Some(slot) => *slot = entry,
+                None => entries.push(entry),
+            }
+            true
+        })
+    }
+
+    fn update(&self, source_id: &str, change: impl FnOnce(&mut CacheEntry)) {
+        let _ = self.update_scoped(source_id, change, &OpenScope::Service);
+    }
+
+    fn update_scoped(
+        &self,
+        source_id: &str,
+        change: impl FnOnce(&mut CacheEntry),
+        scope: &OpenScope,
+    ) -> Result<(), OpenFailure> {
+        self.mutate_scoped(scope, |entries| {
+            if let Some(entry) = entries.iter_mut().find(|e| e.source_id == source_id) {
+                change(entry);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     fn all(&self) -> Vec<CacheEntry> {
@@ -595,14 +609,7 @@ impl DriveFiles {
         &self,
         path: &str,
     ) -> Result<Option<(CacheEntry, Arc<CacheGeneration>)>, String> {
-        let entries = self
-            .entries
-            .lock()
-            .map_err(|_| "The Drive cache is poisoned")?;
-        let generation = self
-            .generation
-            .lock()
-            .map_err(|_| "The Drive generation is poisoned")?;
+        let (entries, generation) = self.lock_state()?;
         Ok(entries
             .iter()
             .find(|entry| same_path(Path::new(&entry.local_path), Path::new(path)))
@@ -616,14 +623,7 @@ impl DriveFiles {
         expected_generation: &Arc<CacheGeneration>,
         effect: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let entries = self
-            .entries
-            .lock()
-            .map_err(|_| "The Drive cache is poisoned")?;
-        let generation = self
-            .generation
-            .lock()
-            .map_err(|_| "The Drive generation is poisoned")?;
+        let (entries, generation) = self.lock_state()?;
         if !Arc::ptr_eq(&generation, expected_generation)
             || !entries.iter().any(|entry| entry == expected_entry)
         {
@@ -642,14 +642,18 @@ impl DriveFiles {
         self.save_index_scoped(&OpenScope::Service);
     }
 
-    fn save_index_scoped(&self, scope: &OpenScope) {
-        let _writing = self.index_lock.lock().unwrap();
+    fn serialize_index(entries: &[CacheEntry]) -> String {
         let mut index = JsObject::new();
         index.set(
             "entries",
-            JsonValue::Array(self.all().iter().map(CacheEntry::to_json).collect()),
+            JsonValue::Array(entries.iter().map(CacheEntry::to_json).collect()),
         );
-        let body = json_stringify_pretty(&JsonValue::Object(index), 2);
+        json_stringify_pretty(&JsonValue::Object(index), 2)
+    }
+
+    fn save_index_scoped(&self, scope: &OpenScope) {
+        let _writing = self.index_lock.lock().unwrap();
+        let body = Self::serialize_index(&self.all());
         let path = self.cache_dir.join(INDEX_FILE);
         let _ =
             atomic_write_file_authorized(&path.to_string_lossy(), body.as_bytes(), &mut |rename| {
@@ -778,6 +782,68 @@ impl DriveFiles {
         }
     }
 
+    fn fetch_for_plan<'a>(
+        &self,
+        file_id: &str,
+        plan: &'a OpenPlan,
+    ) -> Result<(bool, &'a str, Vec<u8>), OpenFailure> {
+        match plan {
+            OpenPlan::Export { mime, extension } => Ok((
+                true,
+                extension,
+                self.client
+                    .export(file_id, mime, MAX_OPEN_BYTES)
+                    .map_err(OpenFailure::Drive)?,
+            )),
+            OpenPlan::Download { extension } => Ok((
+                false,
+                extension,
+                self.client
+                    .download(file_id, MAX_OPEN_BYTES)
+                    .map_err(OpenFailure::Drive)?,
+            )),
+            OpenPlan::None => Err(OpenFailure::Unsupported),
+        }
+    }
+
+    fn cache_folder_for(&self, file_id: &str) -> PathBuf {
+        let folder_name: String = file_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.cache_dir.join(folder_name)
+    }
+
+    fn build_cache_entry(
+        &self,
+        file: &DriveFile,
+        google: bool,
+        local_path: String,
+        bytes: &[u8],
+    ) -> CacheEntry {
+        CacheEntry {
+            source_id: file.id.clone(),
+            google,
+            name: file.name.clone(),
+            parent_id: file.parents.first().cloned(),
+            local_path,
+            synced_sha: sha256_hex(bytes),
+            // every open of a Google document starts over: its first save makes a new Office file
+            target_id: (!google).then(|| file.id.clone()),
+            target_md5: (!google).then(|| file.md5_checksum.clone()).flatten(),
+            target_modified: (!google).then(|| file.modified_time.clone()),
+            source_modified: file.modified_time.clone(),
+            detached: false,
+            opened_at: self.now(),
+        }
+    }
+
     /// Open a Drive file: fetch it unless the local copy is current or holds
     /// unsent changes. Blocks: call it on a worker.
     pub fn open(&self, file_id: &str) -> Result<(), OpenFailure> {
@@ -832,14 +898,7 @@ impl DriveFiles {
             if self.is_open(&original.local_path) || dirty || current {
                 let mut old = None;
                 let result = authority.with_prepared(&[], &[], &mut |admit| {
-                    let mut entries = self
-                        .entries
-                        .lock()
-                        .map_err(|_| "The Drive cache is poisoned")?;
-                    let mut generation = self
-                        .generation
-                        .lock()
-                        .map_err(|_| "The Drive generation is poisoned")?;
+                    let (mut entries, mut generation) = self.lock_state()?;
                     admit(&mut || {
                         if !Arc::ptr_eq(&generation, selected_generation) {
                             return Err("The selected Drive cache entry changed".into());
@@ -868,33 +927,15 @@ impl DriveFiles {
                 return Ok(NativeRefresh::Unchanged);
             }
         }
-        let (google, extension, bytes) = match &plan {
-            OpenPlan::Export { mime, extension } => (
-                true,
-                extension,
-                self.client.export(&file.id, mime, MAX_OPEN_BYTES),
-            ),
-            OpenPlan::Download { extension } => (
-                false,
-                extension,
-                self.client.download(&file.id, MAX_OPEN_BYTES),
-            ),
-            OpenPlan::None => return Err("The Drive file type is not supported".into()),
-        };
-        let bytes = bytes.map_err(|error| format!("{error:?}"))?;
+        let (google, extension, bytes) =
+            self.fetch_for_plan(&file.id, &plan)
+                .map_err(|error| match error {
+                    OpenFailure::Drive(error) => format!("{error:?}"),
+                    OpenFailure::Unsupported => "The Drive file type is not supported".into(),
+                    OpenFailure::Disk => "Drive disk failure".into(),
+                })?;
         scope.check()?;
-        let folder_name: String = file
-            .id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let folder = self.cache_dir.join(folder_name);
+        let folder = self.cache_folder_for(&file.id);
         match scope.admit(|| fs::create_dir(&folder))? {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {}
@@ -905,40 +946,12 @@ impl DriveFiles {
             .to_str()
             .ok_or("The Drive cache path is not valid Unicode")?
             .to_owned();
-        let updated = CacheEntry {
-            source_id: file.id.clone(),
-            google,
-            name: file.name.clone(),
-            parent_id: file.parents.first().cloned(),
-            local_path: local,
-            synced_sha: sha256_hex(&bytes),
-            target_id: (!google).then(|| file.id.clone()),
-            target_md5: if google {
-                None
-            } else {
-                file.md5_checksum.clone()
-            },
-            target_modified: if google {
-                None
-            } else {
-                Some(file.modified_time.clone())
-            },
-            source_modified: file.modified_time.clone(),
-            detached: false,
-            opened_at: self.now(),
-        };
+        let updated = self.build_cache_entry(&file, google, local, &bytes);
         let _writing = self
             .index_lock
             .lock()
             .map_err(|_| "The Drive index lock is poisoned")?;
-        let entries = self
-            .entries
-            .lock()
-            .map_err(|_| "The Drive cache is poisoned")?;
-        let generation = self
-            .generation
-            .lock()
-            .map_err(|_| "The Drive generation is poisoned")?;
+        let (entries, generation) = self.lock_state()?;
         if !Arc::ptr_eq(&generation, selected_generation)
             || entries.iter().find(|entry| entry.source_id == file.id) != Some(&original)
         {
@@ -953,12 +966,7 @@ impl DriveFiles {
             .find(|entry| entry.source_id == file.id)
             .ok_or("The selected Drive cache entry disappeared")?;
         *slot = updated.clone();
-        let mut index = JsObject::new();
-        index.set(
-            "entries",
-            JsonValue::Array(next.iter().map(CacheEntry::to_json).collect()),
-        );
-        let index_bytes = json_stringify_pretty(&JsonValue::Object(index), 2);
+        let index_bytes = Self::serialize_index(&next);
         let mut transaction = native_reopen::Transaction::prepare(
             old_path,
             old_digest,
@@ -975,14 +983,7 @@ impl DriveFiles {
         let mut rollback = None;
         let admitted = authority.with_prepared(&[], &[], &mut |admit| {
             let result = (|| {
-                let mut entries = self
-                    .entries
-                    .lock()
-                    .map_err(|_| "The Drive cache is poisoned")?;
-                let mut generation = self
-                    .generation
-                    .lock()
-                    .map_err(|_| "The Drive generation is poisoned")?;
+                let (mut entries, mut generation) = self.lock_state()?;
                 admit(&mut || {
                     if !Arc::ptr_eq(&generation, selected_generation) || *entries != snapshot {
                         return Err("The selected Drive cache entry changed".into());
@@ -1075,33 +1076,9 @@ impl DriveFiles {
             }
         }
 
-        let (google, extension, got) = match &plan {
-            OpenPlan::Export { mime, extension } => (
-                true,
-                extension,
-                self.client.export(&file.id, mime, MAX_OPEN_BYTES),
-            ),
-            OpenPlan::Download { extension } => (
-                false,
-                extension,
-                self.client.download(&file.id, MAX_OPEN_BYTES),
-            ),
-            OpenPlan::None => unreachable!("refused above"),
-        };
-        let bytes = got.map_err(OpenFailure::Drive)?;
+        let (google, extension, bytes) = self.fetch_for_plan(&file.id, &plan)?;
         scope.check().map_err(|_| OpenFailure::Disk)?;
-        let folder_name: String = file
-            .id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let folder = self.cache_dir.join(folder_name);
+        let folder = self.cache_folder_for(&file.id);
         let local_path = folder.join(self.client.local_file_name(&file.name, extension));
         let local = local_path.to_string_lossy().into_owned();
         let stored = (|| -> Result<(), ()> {
@@ -1128,32 +1105,8 @@ impl DriveFiles {
                 .map_err(|_| ())
         })();
         stored.map_err(|()| OpenFailure::Disk)?;
-        self.put_scoped(
-            CacheEntry {
-                source_id: file.id.clone(),
-                google,
-                name: file.name.clone(),
-                parent_id: file.parents.first().cloned(),
-                local_path: local.clone(),
-                synced_sha: sha256_hex(&bytes),
-                // every open of a Google document starts over: its first save makes a new Office file
-                target_id: (!google).then(|| file.id.clone()),
-                target_md5: if google {
-                    None
-                } else {
-                    file.md5_checksum.clone()
-                },
-                target_modified: if google {
-                    None
-                } else {
-                    Some(file.modified_time.clone())
-                },
-                source_modified: file.modified_time.clone(),
-                detached: false,
-                opened_at: self.now(),
-            },
-            scope,
-        )?;
+        let entry = self.build_cache_entry(&file, google, local.clone(), &bytes);
+        self.put_scoped(entry, scope)?;
         self.save_index_scoped(scope);
         scope.check().map_err(|_| OpenFailure::Disk)?;
         Ok(local)
@@ -1535,8 +1488,9 @@ mod sync_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::super::client::{ConnectionState, DriveError, UploadTarget};
-    use super::super::testing::{FakeClient, FakeShell, FakeUi, GOOGLE_DOC, Inline};
+    use super::super::testing::{FakeClient, FakeShell, FakeUi, GOOGLE_DOC};
     use super::*;
+    use crate::testkit::{DeferredWorkers, InlineThread, InlineWorkers, temp_dir};
 
     struct Rig {
         dir: PathBuf,
@@ -1549,9 +1503,7 @@ mod sync_tests {
     }
 
     fn rig_with(name: &str, debounce_ms: u64) -> Rig {
-        let dir = std::env::temp_dir().join(format!("shell-a-files-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("shell-a-files", name);
         let client = FakeClient::new();
         client.connect_as("Dana");
         let shell = FakeShell::new();
@@ -1583,8 +1535,8 @@ mod sync_tests {
             client.clone(),
             shell.clone(),
             ui.clone(),
-            Arc::new(Inline),
-            Arc::new(Inline),
+            Arc::new(InlineThread::non_current()),
+            Arc::new(InlineWorkers),
             cache.to_path_buf(),
             FilesConfig {
                 debounce_ms,
@@ -2052,35 +2004,27 @@ mod sync_tests {
 
     #[test]
     fn one_upload_runs_at_a_time_for_a_file() {
-        struct Queue(Mutex<Vec<Job>>);
-        impl Workers for Queue {
-            fn spawn(&self, job: Job) {
-                self.0.lock().unwrap().push(job);
-            }
-        }
         let r = rig("single");
         r.client.add("f1", "Plan.docx", "application/x", T1, b"v1");
         let path = opened(&r, "f1");
         edit(&path, b"v2");
-        let queue = Arc::new(Queue(Mutex::default()));
+        let queue = Arc::new(DeferredWorkers::default());
         let files = DriveFiles::new(
             r.client.clone(),
             r.shell.clone(),
             r.ui.clone(),
-            Arc::new(Inline),
+            Arc::new(InlineThread::non_current()),
             queue.clone(),
             r.cache.clone(),
             FilesConfig::default(),
         );
         files.start().unwrap();
-        let queued = |q: &Queue| q.0.lock().unwrap().len();
         // start queued the unsent save; two more saves join it
-        assert_eq!(queued(&queue), 1);
+        assert_eq!(queue.len(), 1);
         files.sync_if_changed("f1");
         files.sync_if_changed("f1");
-        assert_eq!(queued(&queue), 1);
-        let job = queue.0.lock().unwrap().remove(0);
-        job();
+        assert_eq!(queue.len(), 1);
+        assert!(queue.run_next());
         assert_eq!(r.client.bytes_of("f1"), b"v2");
         assert_eq!(
             uploads(&r).len(),
@@ -2089,7 +2033,7 @@ mod sync_tests {
         );
         // once it ended, a new request starts a new run
         files.sync_if_changed("f1");
-        assert_eq!(queued(&queue), 1);
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]

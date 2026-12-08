@@ -1,5 +1,12 @@
 //! Post-save continuations retain the original request and destination document.
-use shell_contract::{hosts::OwnedEffectsHost, ipc::NativeRequestOwner, runtime::CancelToken};
+use shell_contract::{
+    hosts::OwnedEffectsHost,
+    ipc::{
+        NativeRequestOwner, NativeSaveDestination, NativeSaveRevisionAuthority,
+        NativeSavedDocument, RecoverySeedReceipt,
+    },
+    runtime::CancelToken,
+};
 mod pending;
 pub use pending::{MovedTabs, PendingDirSave};
 #[cfg(test)]
@@ -47,14 +54,37 @@ pub(crate) struct SavedAuthority {
     pub(crate) cancel: CancelToken,
     pub(crate) pending: CancelToken,
     pub(crate) additional: Vec<CancelToken>,
-    pub(crate) recovery: Option<(shell_contract::ipc::RecoverySeedReceipt, NativeRequestOwner)>,
-    pub(crate) existing: Option<shell_contract::ipc::NativeSaveRevisionAuthority>,
-    pub(crate) saved_document: Option<shell_contract::ipc::NativeSavedDocument>,
+    pub(crate) recovery: Option<(RecoverySeedReceipt, NativeRequestOwner)>,
+    pub(crate) existing: Option<NativeSaveRevisionAuthority>,
+    pub(crate) saved_document: Option<NativeSavedDocument>,
     pub(crate) expected_path: Option<std::path::PathBuf>,
     pub(crate) effects: OwnedEffectsHost,
 }
 
 impl SavedAuthority {
+    fn with_owner(
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+    ) -> Self {
+        Self {
+            origin,
+            destination,
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            recovery: None,
+            existing: None,
+            saved_document: None,
+            expected_path: None,
+        }
+    }
     pub(crate) fn new(
         origin: NativeRequestOwner,
         destination: NativeRequestOwner,
@@ -83,7 +113,7 @@ impl SavedAuthority {
         effects: OwnedEffectsHost,
     ) -> Self {
         participants.push(destination.clone());
-        Self {
+        Self::with_owner(
             origin,
             destination,
             participants,
@@ -91,35 +121,29 @@ impl SavedAuthority {
             pending,
             additional,
             effects,
-            recovery: None,
-            existing: None,
-            saved_document: None,
-            expected_path: None,
-        }
+        )
     }
     pub(crate) fn recovery(
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
+        receipt: RecoverySeedReceipt,
         receiver: NativeRequestOwner,
         cancel: CancelToken,
         pending: CancelToken,
         effects: OwnedEffectsHost,
     ) -> Self {
-        Self {
-            origin: receiver.clone(),
-            destination: receiver.clone(),
-            participants: Vec::new(),
+        let mut auth = Self::with_owner(
+            receiver.clone(),
+            receiver.clone(),
+            Vec::new(),
             cancel,
             pending,
-            additional: Vec::new(),
+            Vec::new(),
             effects,
-            recovery: Some((receipt, receiver)),
-            existing: None,
-            saved_document: None,
-            expected_path: None,
-        }
+        );
+        auth.recovery = Some((receipt, receiver));
+        auth
     }
     pub(crate) fn existing(
-        destination: shell_contract::ipc::NativeSaveDestination,
+        destination: NativeSaveDestination,
         participants: Vec<NativeRequestOwner>,
         cancel: CancelToken,
         pending: CancelToken,
@@ -128,24 +152,22 @@ impl SavedAuthority {
     ) -> Self {
         let owner = destination.binding().owner().clone();
         let expected_path = destination.path().to_owned();
-        let revision =
-            shell_contract::ipc::NativeSaveRevisionAuthority::new(destination, vec![owner.clone()]);
-        Self {
-            origin: owner.clone(),
-            destination: owner,
+        let revision = NativeSaveRevisionAuthority::new(destination, vec![owner.clone()]);
+        let mut auth = Self::with_owner(
+            owner.clone(),
+            owner,
             participants,
             cancel,
             pending,
             additional,
             effects,
-            recovery: None,
-            existing: Some(revision),
-            saved_document: None,
-            expected_path: Some(expected_path),
-        }
+        );
+        auth.existing = Some(revision);
+        auth.expected_path = Some(expected_path);
+        auth
     }
     pub(crate) fn existing_revision(
-        revision: shell_contract::ipc::NativeSaveRevisionAuthority,
+        revision: NativeSaveRevisionAuthority,
         expected_path: std::path::PathBuf,
         participants: Vec<NativeRequestOwner>,
         cancel: CancelToken,
@@ -153,21 +175,19 @@ impl SavedAuthority {
         additional: Vec<CancelToken>,
         effects: OwnedEffectsHost,
     ) -> Result<Self, String> {
-        let snapshot = revision.snapshot()?;
-        let owner = snapshot.selection().binding().owner().clone();
-        Ok(Self {
-            origin: owner.clone(),
-            destination: owner,
+        let owner = revision.snapshot()?.selection().binding().owner().clone();
+        let mut auth = Self::with_owner(
+            owner.clone(),
+            owner,
             participants,
             cancel,
             pending,
             additional,
             effects,
-            recovery: None,
-            existing: Some(revision),
-            saved_document: None,
-            expected_path: Some(expected_path),
-        })
+        );
+        auth.existing = Some(revision);
+        auth.expected_path = Some(expected_path);
+        Ok(auth)
     }
     pub(crate) fn with<T>(
         &self,
@@ -182,8 +202,8 @@ impl SavedAuthority {
             value = Some(operation()?);
             Ok(())
         };
+        let additional: Vec<_> = self.additional.iter().collect();
         if let Some(document) = &self.saved_document {
-            let additional: Vec<_> = self.additional.iter().collect();
             self.effects.with_native_saved_document_input(
                 document,
                 &self.participants,
@@ -194,7 +214,6 @@ impl SavedAuthority {
             )?;
         } else if let Some(revision) = &self.existing {
             let snapshot = revision.snapshot()?;
-            let additional: Vec<_> = self.additional.iter().collect();
             self.effects.with_native_save_revision_snapshot_effect(
                 &snapshot,
                 &self.participants,
@@ -218,7 +237,6 @@ impl SavedAuthority {
                 &mut invoke,
             )?;
         } else {
-            let additional: Vec<_> = self.additional.iter().collect();
             self.effects.with_owned_effect_many_extra(
                 &self.origin,
                 &self.participants,
@@ -285,6 +303,44 @@ pub struct SavedContinuation {
     pub pending: PendingDirSave,
 }
 
+macro_rules! owned_saved_wrappers {
+    (saved $($name:ident ($($extra:ident : $ty:ty),*) => $p:expr);* $(;)?) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            pub fn $name(
+                &self,
+                path: String,
+                origin: NativeRequestOwner,
+                destination: NativeRequestOwner,
+                $($extra: $ty,)*
+                cancel: CancelToken,
+                pending: CancelToken,
+                effects: OwnedEffectsHost,
+                done: Box<dyn FnOnce(Result<SavedContinuation, String>)>,
+            ) {
+                self.file_saved_many_owned_extra(path, origin, destination, $p, cancel, pending, Vec::new(), effects, done);
+            }
+        )*
+    };
+    (title $($name:ident => $all:expr);* $(;)?) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            pub fn $name(
+                &self,
+                title: String,
+                origin: NativeRequestOwner,
+                destination: NativeRequestOwner,
+                cancel: CancelToken,
+                pending: CancelToken,
+                effects: OwnedEffectsHost,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.set_document_title_with_policy(title, origin, destination, Vec::new(), cancel, pending, Vec::new(), effects, $all, done);
+            }
+        )*
+    };
+}
+
 impl super::state::TabsState {
     pub fn set_document_file_owned(
         &self,
@@ -301,51 +357,60 @@ impl super::state::TabsState {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn file_saved_owned(
-        &self,
-        path: String,
-        origin: NativeRequestOwner,
-        destination: NativeRequestOwner,
-        cancel: CancelToken,
-        pending: CancelToken,
-        effects: OwnedEffectsHost,
-        done: Box<dyn FnOnce(Result<SavedContinuation, String>)>,
-    ) {
-        self.file_saved_many_owned(
-            path,
-            origin,
-            destination,
-            Vec::new(),
-            cancel,
-            pending,
-            effects,
-            done,
-        );
-    }
+    owned_saved_wrappers!(
+        saved
+        file_saved_owned() => Vec::new();
+        docs_file_saved_owned() => Vec::new();
+        file_saved_many_owned(participants: Vec<NativeRequestOwner>) => participants;
+    );
 
     #[allow(clippy::too_many_arguments)]
-    pub fn file_saved_many_owned(
+    fn finish_saved_continuation(
         &self,
         path: String,
-        origin: NativeRequestOwner,
-        destination: NativeRequestOwner,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        effects: OwnedEffectsHost,
+        authority: SavedAuthority,
+        require_open: bool,
+        make_publication: impl FnOnce(&SavedAuthority) -> Result<SavedPublication, String>,
+        make_recent: impl FnOnce(
+            &crate::home_files::Home,
+            &SavedAuthority,
+        ) -> Result<crate::home_files::PreparedRecent, String>,
         done: Box<dyn FnOnce(Result<SavedContinuation, String>)>,
     ) {
-        self.file_saved_many_owned_extra(
-            path,
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            Vec::new(),
-            effects,
-            done,
+        let prepared = (|| {
+            let ack = self.acknowledge_file(&path, &authority, require_open)?;
+            let publication = make_publication(&authority)?;
+            let pending_move = PendingDirSave::capture(self, authority.clone(), &ack)?;
+            let home = self
+                .provided
+                .all::<crate::home_files::Home>()
+                .into_iter()
+                .next()
+                .ok_or("home services unavailable")?;
+            let recent = make_recent(&home, &authority)?;
+            Ok::<_, String>((
+                SavedContinuation {
+                    ack,
+                    publication,
+                    pending: pending_move,
+                },
+                recent,
+            ))
+        })();
+        let (prepared, recent) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return done(Err(error)),
+        };
+        let publish = prepared.publication.publish.clone();
+        publish(
+            prepared.ack.clone(),
+            Box::new(move |result| match result {
+                Err(error) => done(Err(error)),
+                Ok(()) => recent.record(
+                    path,
+                    Box::new(move |result| done(result.map(|()| prepared))),
+                ),
+            }),
         );
     }
 
@@ -362,70 +427,45 @@ impl super::state::TabsState {
         effects: OwnedEffectsHost,
         done: Box<dyn FnOnce(Result<SavedContinuation, String>)>,
     ) {
-        let prepared = (|| {
-            let authority = SavedAuthority::new_extra(
-                origin.clone(),
-                destination.clone(),
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            );
-            let ack = self.acknowledge_saved_file(&path, &authority)?;
-            let publication = self.hooks.prepare_saved_publication_owned(
-                origin.clone(),
-                destination.clone(),
-                authority.participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            )?;
-            let pending_move = PendingDirSave::capture(self, authority.clone(), &ack)?;
-            let home = self
-                .provided
-                .all::<crate::home_files::Home>()
-                .into_iter()
-                .next()
-                .ok_or("home services unavailable")?;
-            let recent = home.prepare_record_recent_file_many_owned_extra(
-                &origin,
-                &destination,
-                &authority.participants,
-                &cancel,
-                &pending,
-                &additional,
-                &effects,
-            )?;
-            Ok::<_, String>((
-                SavedContinuation {
-                    ack,
-                    publication,
-                    pending: pending_move,
-                },
-                recent,
-            ))
-        })();
-        let (prepared, recent) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let publish = prepared.publication.publish.clone();
-        publish(
-            prepared.ack.clone(),
-            Box::new(move |result| match result {
-                Err(error) => done(Err(error)),
-                Ok(()) => recent.record(
-                    path,
-                    Box::new(move |result| done(result.map(|()| prepared))),
-                ),
-            }),
+        let authority = SavedAuthority::new_extra(
+            origin.clone(),
+            destination.clone(),
+            participants,
+            cancel.clone(),
+            pending.clone(),
+            additional.clone(),
+            effects.clone(),
+        );
+        self.finish_saved_continuation(
+            path,
+            authority,
+            true,
+            |authority| {
+                self.hooks.prepare_saved_publication_owned(
+                    origin.clone(),
+                    destination.clone(),
+                    authority.participants.clone(),
+                    cancel.clone(),
+                    pending.clone(),
+                    additional.clone(),
+                    effects.clone(),
+                )
+            },
+            |home, authority| {
+                home.prepare_record_recent_file_many_owned_extra(
+                    &origin,
+                    &destination,
+                    &authority.participants,
+                    &cancel,
+                    &pending,
+                    &additional,
+                    &effects,
+                )
+            },
+            done,
         );
     }
+
     #[allow(clippy::too_many_arguments)]
     pub fn file_saved_existing_document(
         &self,
@@ -447,78 +487,44 @@ impl super::state::TabsState {
             Some(path) => path.to_owned(),
             None => return done(Err("the saved file path is not Unicode".into())),
         };
-        let prepared = (|| {
-            let authority = SavedAuthority::existing_revision(
-                revision,
-                expected_path,
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            )?;
-            let ack = self.acknowledge_saved_file(&path, &authority)?;
-            let publication = self.hooks.prepare_saved_publication_existing_document(
-                destination.clone(),
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            )?;
-            let pending_move = PendingDirSave::capture(self, authority, &ack)?;
-            let home = self
-                .provided
-                .all::<crate::home_files::Home>()
-                .into_iter()
-                .next()
-                .ok_or("home services unavailable")?;
-            let recent = home.prepare_record_recent_file_existing_document(
-                &destination,
-                &participants,
-                &cancel,
-                &pending,
-                &additional,
-                &effects,
-            )?;
-            Ok::<_, String>((
-                SavedContinuation {
-                    ack,
-                    publication,
-                    pending: pending_move,
-                },
-                recent,
-            ))
-        })();
-        let (prepared, recent) = match prepared {
-            Ok(prepared) => prepared,
+        let authority = match SavedAuthority::existing_revision(
+            revision,
+            expected_path,
+            participants.clone(),
+            cancel.clone(),
+            pending.clone(),
+            additional.clone(),
+            effects.clone(),
+        ) {
+            Ok(authority) => authority,
             Err(error) => return done(Err(error)),
         };
-        let publish = prepared.publication.publish.clone();
-        publish(
-            prepared.ack.clone(),
-            Box::new(move |result| match result {
-                Err(error) => done(Err(error)),
-                Ok(()) => recent.record(
-                    path,
-                    Box::new(move |result| done(result.map(|()| prepared))),
-                ),
-            }),
+        self.finish_saved_continuation(
+            path,
+            authority,
+            true,
+            |_| {
+                self.hooks.prepare_saved_publication_existing_document(
+                    destination.clone(),
+                    participants.clone(),
+                    cancel.clone(),
+                    pending.clone(),
+                    additional.clone(),
+                    effects.clone(),
+                )
+            },
+            |home, _| {
+                home.prepare_record_recent_file_existing_document(
+                    &destination,
+                    &participants,
+                    &cancel,
+                    &pending,
+                    &additional,
+                    &effects,
+                )
+            },
+            done,
         );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn docs_file_saved_owned(
-        &self,
-        path: String,
-        origin: NativeRequestOwner,
-        destination: NativeRequestOwner,
-        cancel: CancelToken,
-        pending: CancelToken,
-        effects: OwnedEffectsHost,
-        done: Box<dyn FnOnce(Result<SavedContinuation, String>)>,
-    ) {
-        self.file_saved_owned(path, origin, destination, cancel, pending, effects, done);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -532,74 +538,63 @@ impl super::state::TabsState {
         effects: OwnedEffectsHost,
         done: Box<dyn FnOnce(Result<SavedContinuation, String>)>,
     ) {
-        let prepared = (|| {
-            let authority = SavedAuthority::recovery(
-                receipt.clone(),
-                receiver.clone(),
-                cancel.clone(),
-                pending.clone(),
-                effects.clone(),
-            );
-            let ack = self.acknowledge_opened_file(&path, &authority)?;
-            let publication = self.hooks.prepare_saved_publication_recovery(
-                receipt.clone(),
-                receiver.clone(),
-                cancel.clone(),
-                pending.clone(),
-                effects.clone(),
-            )?;
-            let pending_move = PendingDirSave::capture(self, authority, &ack)?;
-            let home = self
-                .provided
-                .all::<crate::home_files::Home>()
-                .into_iter()
-                .next()
-                .ok_or("home services unavailable")?;
-            let recent = home.prepare_record_recent_file_recovery(
-                &receipt, &receiver, &cancel, &pending, &effects,
-            )?;
-            Ok::<_, String>((
-                SavedContinuation {
-                    ack,
-                    publication,
-                    pending: pending_move,
-                },
-                recent,
-            ))
-        })();
-        let (prepared, recent) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return done(Err(error)),
-        };
-        let publish = prepared.publication.publish.clone();
-        publish(
-            prepared.ack.clone(),
-            Box::new(move |result| match result {
-                Err(error) => done(Err(error)),
-                Ok(()) => recent.record(
-                    path,
-                    Box::new(move |result| done(result.map(|()| prepared))),
-                ),
-            }),
+        let authority = SavedAuthority::recovery(
+            receipt.clone(),
+            receiver.clone(),
+            cancel.clone(),
+            pending.clone(),
+            effects.clone(),
+        );
+        self.finish_saved_continuation(
+            path,
+            authority,
+            false,
+            |_| {
+                self.hooks.prepare_saved_publication_recovery(
+                    receipt.clone(),
+                    receiver.clone(),
+                    cancel.clone(),
+                    pending.clone(),
+                    effects.clone(),
+                )
+            },
+            |home, _| {
+                home.prepare_record_recent_file_recovery(
+                    &receipt, &receiver, &cancel, &pending, &effects,
+                )
+            },
+            done,
         );
     }
 }
 
 impl super::state::TabsState {
-    pub(super) fn acknowledge_opened_file(
+    fn acknowledge_file(
         &self,
         path: &str,
         authority: &SavedAuthority,
+        require_open: bool,
     ) -> Result<SavedTabAck, String> {
         let view = authority.destination.view;
-        let tab_id = self.details_of(view).and_then(|details| details.tab_id);
+        let tab_id = if require_open {
+            self.details_of(view)
+                .ok_or("the saved document is no longer open")?
+                .tab_id
+        } else {
+            self.details_of(view).and_then(|details| details.tab_id)
+        };
         let epoch = self.manager_epoch.get();
         let (strip_changed, detached_title) = authority.with(|| {
             if self.manager_epoch.get() != epoch {
-                return Err("the tab manager changed during file open".into());
+                return Err(if require_open {
+                    "the tab manager changed during save"
+                } else {
+                    "the tab manager changed during file open"
+                }
+                .into());
             }
             let mut state = self.inner.borrow_mut();
-            let changed = match (state.manager.as_mut(), tab_id.as_deref()) {
+            let strip_changed = match (state.manager.as_mut(), tab_id.as_deref()) {
                 (Some(manager), Some(id)) if manager.web_contents_for_tab(id) == Some(view) => {
                     manager.set_tab_file_by_id(id, path)
                 }
@@ -609,12 +604,17 @@ impl super::state::TabsState {
                 .detached
                 .detached_set_file_record(i64::from(view.0), path)
                 .map(|window| (window, jscompat::node_path::host::basename(path, None)));
-            Ok((changed, detached))
+            if require_open && !strip_changed && detached.is_none() {
+                return Err("the saved document lost its tab".into());
+            }
+            Ok((strip_changed, detached))
         })?;
         let changed = strip_changed || detached_title.is_some();
         let mut ack = self.capture_saved_ack(strip_changed, detached_title, authority, epoch)?;
         ack.saved_path = Some(path.to_owned());
-        if changed && let Some(id) = tab_id {
+        if (require_open || changed)
+            && let Some(id) = tab_id
+        {
             ack.session_updates.push(SavedSessionUpdate {
                 id,
                 view: Some(view),
@@ -630,43 +630,7 @@ impl super::state::TabsState {
         path: &str,
         authority: &SavedAuthority,
     ) -> Result<SavedTabAck, String> {
-        let view = authority.destination.view;
-        let details = self
-            .details_of(view)
-            .ok_or("the saved document is no longer open")?;
-        let epoch = self.manager_epoch.get();
-        let tab_id = details.tab_id;
-        let (strip_changed, detached_title) = authority.with(|| {
-            if self.manager_epoch.get() != epoch {
-                return Err("the tab manager changed during save".into());
-            }
-            let mut state = self.inner.borrow_mut();
-            let strip_changed = match (state.manager.as_mut(), tab_id.as_deref()) {
-                (Some(manager), Some(id)) if manager.web_contents_for_tab(id) == Some(view) => {
-                    manager.set_tab_file_by_id(id, path)
-                }
-                _ => false,
-            };
-            let detached = state
-                .detached
-                .detached_set_file_record(i64::from(view.0), path)
-                .map(|window| (window, jscompat::node_path::host::basename(path, None)));
-            if !strip_changed && detached.is_none() {
-                return Err("the saved document lost its tab".into());
-            }
-            Ok((strip_changed, detached))
-        })?;
-        let mut ack = self.capture_saved_ack(strip_changed, detached_title, authority, epoch)?;
-        ack.saved_path = Some(path.to_owned());
-        if let Some(id) = tab_id {
-            ack.session_updates.push(SavedSessionUpdate {
-                id,
-                view: Some(view),
-                path: Some(path.to_owned()),
-                title: jscompat::node_path::host::basename(path, None),
-            });
-        }
-        Ok(ack)
+        self.acknowledge_file(path, authority, true)
     }
 
     fn capture_saved_ack(
@@ -730,55 +694,12 @@ impl super::state::TabsState {
 }
 
 impl super::state::TabsState {
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_document_title_owned(
-        &self,
-        title: String,
-        origin: NativeRequestOwner,
-        destination: NativeRequestOwner,
-        cancel: CancelToken,
-        pending: CancelToken,
-        effects: OwnedEffectsHost,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.set_document_title_with_policy(
-            title,
-            origin,
-            destination,
-            Vec::new(),
-            cancel,
-            pending,
-            Vec::new(),
-            effects,
-            false,
-            done,
-        );
-    }
+    owned_saved_wrappers!(
+        title
+        set_document_title_owned => false;
+        set_slides_document_title_owned => true;
+    );
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_slides_document_title_owned(
-        &self,
-        title: String,
-        origin: NativeRequestOwner,
-        destination: NativeRequestOwner,
-        cancel: CancelToken,
-        pending: CancelToken,
-        effects: OwnedEffectsHost,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.set_document_title_with_policy(
-            title,
-            origin,
-            destination,
-            Vec::new(),
-            cancel,
-            pending,
-            Vec::new(),
-            effects,
-            true,
-            done,
-        );
-    }
     #[allow(clippy::too_many_arguments)]
     pub fn set_slides_document_title_owned_extra(
         &self,
@@ -806,28 +727,16 @@ impl super::state::TabsState {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_slides_document_title_existing_document(
+    fn set_document_title_core(
         &self,
         title: String,
-        destination: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        additional: Vec<CancelToken>,
-        effects: OwnedEffectsHost,
+        authority: SavedAuthority,
+        all_detached: bool,
+        make_publication: impl FnOnce(&SavedAuthority) -> Result<SavedPublication, String>,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
         let prepared = (|| {
-            let authority = SavedAuthority::existing(
-                destination.clone(),
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            );
-            let view = destination.binding().owner().view;
+            let view = authority.destination.view;
             let details = self
                 .details_of(view)
                 .ok_or("the document tab is unavailable")?;
@@ -844,10 +753,12 @@ impl super::state::TabsState {
                     }
                     _ => false,
                 };
-                let detached = state
-                    .detached
-                    .detached_window_record(i64::from(view.0))
-                    .map(|window| (window, title));
+                let detached = if all_detached {
+                    state.detached.detached_window_record(i64::from(view.0))
+                } else {
+                    state.detached.detached_untitled_window(i64::from(view.0))
+                }
+                .map(|window| (window, title));
                 Ok((changed, detached))
             })?;
             if !changed && detached_title.is_none() {
@@ -862,14 +773,7 @@ impl super::state::TabsState {
                     title: update_title,
                 });
             }
-            let publication = self.hooks.prepare_saved_publication_existing_document(
-                destination,
-                participants,
-                cancel,
-                pending,
-                additional,
-                effects,
-            )?;
+            let publication = make_publication(&authority)?;
             Ok::<_, String>(Some((ack, publication)))
         })();
         match prepared {
@@ -892,6 +796,44 @@ impl super::state::TabsState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn set_slides_document_title_existing_document(
+        &self,
+        title: String,
+        destination: shell_contract::ipc::NativeSaveDestination,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        let authority = SavedAuthority::existing(
+            destination.clone(),
+            participants.clone(),
+            cancel.clone(),
+            pending.clone(),
+            additional.clone(),
+            effects.clone(),
+        );
+        self.set_document_title_core(
+            title,
+            authority,
+            true,
+            |_| {
+                self.hooks.prepare_saved_publication_existing_document(
+                    destination,
+                    participants,
+                    cancel,
+                    pending,
+                    additional,
+                    effects,
+                )
+            },
+            done,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn set_document_title_with_policy(
         &self,
         title: String,
@@ -905,85 +847,31 @@ impl super::state::TabsState {
         all_detached: bool,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let prepared = (|| {
-            let authority = SavedAuthority::new_extra(
-                origin.clone(),
-                destination.clone(),
-                participants,
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            );
-            let details = self
-                .details_of(destination.view)
-                .ok_or("the document tab is unavailable")?;
-            let epoch = self.manager_epoch.get();
-            let update_title = title.clone();
-            let (changed, detached_title) = authority.with(|| {
-                if self.manager_epoch.get() != epoch {
-                    return Err("the tab manager changed during title update".into());
-                }
-                let mut state = self.inner.borrow_mut();
-                let changed = match (state.manager.as_mut(), details.tab_id.as_deref()) {
-                    (Some(manager), Some(id))
-                        if manager.web_contents_for_tab(id) == Some(destination.view) =>
-                    {
-                        manager.set_tab_title_by_id(id, &title)
-                    }
-                    _ => false,
-                };
-                let detached = if all_detached {
-                    state
-                        .detached
-                        .detached_window_record(i64::from(destination.view.0))
-                } else {
-                    state
-                        .detached
-                        .detached_untitled_window(i64::from(destination.view.0))
-                }
-                .map(|window| (window, title));
-                Ok((changed, detached))
-            })?;
-            if !changed && detached_title.is_none() {
-                return Ok(None);
-            }
-            let mut ack = self.capture_saved_ack(changed, detached_title, &authority, epoch)?;
-            if let Some(id) = details.tab_id {
-                ack.session_updates.push(SavedSessionUpdate {
-                    id,
-                    view: Some(destination.view),
-                    path: None,
-                    title: update_title,
-                });
-            }
-            let publication = self.hooks.prepare_saved_publication_owned(
-                origin,
-                destination,
-                authority.participants.clone(),
-                cancel,
-                pending,
-                additional,
-                effects,
-            )?;
-            Ok::<_, String>(Some((ack, publication)))
-        })();
-        match prepared {
-            Err(error) => done(Err(error)),
-            Ok(None) => done(Ok(())),
-            Ok(Some((ack, publication))) => {
-                let publish = publication.publish.clone();
-                publish(
-                    ack.clone(),
-                    Box::new(move |result| match result {
-                        Err(error) => done(Err(error)),
-                        Ok(()) => match (publication.session)(ack) {
-                            Ok(receipt) => receipt.finalize(done),
-                            Err(error) => done(Err(error)),
-                        },
-                    }),
-                );
-            }
-        }
+        let authority = SavedAuthority::new_extra(
+            origin.clone(),
+            destination.clone(),
+            participants,
+            cancel.clone(),
+            pending.clone(),
+            additional.clone(),
+            effects.clone(),
+        );
+        self.set_document_title_core(
+            title,
+            authority,
+            all_detached,
+            |authority| {
+                self.hooks.prepare_saved_publication_owned(
+                    origin,
+                    destination,
+                    authority.participants.clone(),
+                    cancel,
+                    pending,
+                    additional,
+                    effects,
+                )
+            },
+            done,
+        );
     }
 }

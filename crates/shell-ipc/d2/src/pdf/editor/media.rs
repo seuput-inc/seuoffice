@@ -110,12 +110,8 @@ impl Editor {
 }
 
 pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:export-images",
-        move |cx, mut args, reply| {
+    shell_ipc_common::ipc_routes!(ed.clone(), {
+        later "pdf:export-images" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let images = match field(&request, "images") {
@@ -129,7 +125,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             }
             let format = as_str(field(&request, "format"));
             if field(&request, "saveAs") == &IpcValue::Bool(true) {
-                // Save As > PNG page images: only the name the shell's dialog picked, once
                 let target = e.with_view(view, |v| v.image_target.take());
                 let paths = match &target {
                     Some(t) => match build_save_as_image_paths(t, images.len() as f64) {
@@ -173,13 +168,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 Err(err) => reply.reply(Ok(failed(err.0))),
             }
         },
-    ));
-
-    // the open dialog is main-side; the bytes travel base64
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:pick-attachment-file",
-        move |cx, _, reply| {
+        later "pdf:pick-attachment-file" => |e, cx, _, reply| {
             let view = cx.sender.view;
             if !e.registered(view) {
                 return reply.reply(Ok(refused("pdf: sender is not a registered PDF view")));
@@ -207,12 +196,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:export-attachment",
-        move |cx, args, reply| {
+        later "pdf:export-attachment" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Ok(refused(NOT_GRANTED)));
@@ -251,65 +235,29 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:list-page-images",
-        move |cx, args, reply| {
+        later "pdf:list-page-images" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Err(error(NOT_GRANTED)));
             };
             let cancel = cx.cancel.clone();
-            e.engine_read(
-                view,
-                &path,
-                move |engine, bytes| engine.list_page_images(bytes, &cancel),
-                reply,
-            );
+            e.engine_read(view, &path, move |engine, bytes| engine.list_page_images(bytes, &cancel), reply);
         },
-    ));
-
-    // the categories of accepted AI highlights (reading-assist 4.3)
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:annot-subjects",
-        move |cx, args, reply| {
+        later "pdf:annot-subjects" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Err(error(NOT_GRANTED)));
             };
-            e.engine_read(
-                view,
-                &path,
-                |engine, bytes| engine.read_annot_subjects(bytes),
-                reply,
-            );
+            e.engine_read(view, &path, |engine, bytes| engine.read_annot_subjects(bytes), reply);
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:list-static-form-fills",
-        move |cx, args, reply| {
+        later "pdf:list-static-form-fills" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Err(error(NOT_GRANTED)));
             };
-            e.engine_read(
-                view,
-                &path,
-                |engine, bytes| engine.read_static_form_fills(bytes),
-                reply,
-            );
+            e.engine_read(view, &path, |engine, bytes| engine.read_static_form_fills(bytes), reply);
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:page-image-png",
-        move |cx, mut args, reply| {
+        later "pdf:page-image-png" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let page_index = as_num(field(&request, "pageIndex"));
@@ -326,18 +274,11 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             e.engine_read(
                 view,
                 &path,
-                move |engine, bytes| {
-                    engine.render_image_png(bytes, page_index, &rect, scale, &cancel)
-                },
+                move |engine, bytes| engine.render_image_png(bytes, page_index, &rect, scale, &cancel),
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:page-preview-png",
-        move |cx, mut args, reply| {
+        later "pdf:page-preview-png" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let get = |k| field(&request, k).clone();
@@ -371,12 +312,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:validate-text-edits",
-        move |cx, mut args, reply| {
+        later "pdf:validate-text-edits" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let edits = field(&request, "edits").clone();
@@ -392,12 +328,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 reply,
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:can-draw-text",
-        move |_, args, reply| {
+        later "pdf:can-draw-text" => |e, _, args, reply| {
             let Some(text) = args.str(0).map(str::to_owned) else {
                 return reply.reply(Ok(false.into_ipc()));
             };
@@ -410,43 +341,34 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 move |r| reply.reply(r.map(IntoIpc::into_ipc).map_err(error)),
             );
         },
-    ));
-
-    // a bad payload is a failed page ([]), never "no engine" (null)
-    let e = ed.clone();
-    all.push(kit::invoke_later("pdf:ocr-page", move |_, args, reply| {
-        let png = args
-            .str(0)
-            .filter(|p| !p.is_empty() && p.encode_utf16().count() <= MAX_OCR_PNG_CHARS)
-            .map(str::to_owned);
-        let Some(png) = png else {
-            return reply.reply(Ok(IpcValue::Array(Vec::new())));
-        };
-        let ocr = e.ocr.clone();
-        let env = e.shell.ocr_env();
-        kit::on_worker(
-            &e.services,
-            move || {
-                let mut bridge = ocr.lock().unwrap_or_else(|p| p.into_inner());
-                bridge.ocr_page_png(&env, &png)
-            },
-            move |result| {
-                reply.reply(match result {
-                    Ok(None) => Ok(IpcValue::Null),
-                    Ok(Some(lines)) => Ok(IpcValue::Array(
-                        lines.iter().map(kit::from_js_json).collect(),
-                    )),
-                    Err(thrown) => Err(error(thrown.0)),
-                })
-            },
-        );
-    }));
-
-    // pdf-owned: slides' ai:generate-image exists only once a slides view does
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:generate-image",
-        move |cx, args, reply| {
+        later "pdf:ocr-page" => |e, _, args, reply| {
+            let png = args
+                .str(0)
+                .filter(|p| !p.is_empty() && p.encode_utf16().count() <= MAX_OCR_PNG_CHARS)
+                .map(str::to_owned);
+            let Some(png) = png else {
+                return reply.reply(Ok(IpcValue::Array(Vec::new())));
+            };
+            let ocr = e.ocr.clone();
+            let env = e.shell.ocr_env();
+            kit::on_worker(
+                &e.services,
+                move || {
+                    let mut bridge = ocr.lock().unwrap_or_else(|p| p.into_inner());
+                    bridge.ocr_page_png(&env, &png)
+                },
+                move |result| {
+                    reply.reply(match result {
+                        Ok(None) => Ok(IpcValue::Null),
+                        Ok(Some(lines)) => Ok(IpcValue::Array(
+                            lines.iter().map(kit::from_js_json).collect(),
+                        )),
+                        Err(thrown) => Err(error(thrown.0)),
+                    })
+                },
+            );
+        },
+        later "pdf:generate-image" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let op = args.get(0);
             let prompt = match field(op, "prompt") {
@@ -456,7 +378,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             let aspect = field(op, "aspectRatio");
             let aspect = kit::truthy(aspect)
                 .then(|| jscompat::value_to_string(kit::to_json(aspect).as_ref()));
-            let settings = super::user_data_file(&e, "ai-settings.json");
+            let settings = super::user_data_file(e, "ai-settings.json");
             let pasted = join(&[&e.path(PathName::Temp), "seuoffice-pasted"]);
             let open = e.open_path(view);
             let engine = e.engine.clone();
@@ -478,13 +400,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 move |r| reply.reply(r.map_err(error)),
             );
         },
-    ));
-
-    // the bytes and the path stay here, the renderer gets text only
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:compare-read-pdf",
-        move |cx, _, reply| {
+        later "pdf:compare-read-pdf" => |e, cx, _, reply| {
             let view = cx.sender.view;
             if !e.registered(view) {
                 return reply.reply(Ok(refused("pdf: sender is not a registered PDF view")));
@@ -504,19 +420,11 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             };
             e.compare_text(file, None, reply);
         },
-    ));
-
-    // the open document's own text through the same engine as the picked side
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:compare-read-open",
-        move |cx, args, reply| {
+        later "pdf:compare-read-open" => |e, cx, args, reply| {
             let Some(path) = e.granted(cx.sender.view, args.get(0)) else {
                 return reply.reply(Ok(refused(NOT_GRANTED)));
             };
             e.compare_text(path, args.str(1).map(str::to_owned), reply);
         },
-    ));
-
-    all
+    })
 }

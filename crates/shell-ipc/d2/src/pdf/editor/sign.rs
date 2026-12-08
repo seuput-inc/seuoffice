@@ -755,12 +755,8 @@ fn thrown_message(err: &Thrown) -> String {
 }
 
 pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:list-digital-signatures",
-        move |cx, args, reply| {
+    shell_ipc_common::ipc_routes!(ed.clone(), {
+        later "pdf:list-digital-signatures" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Ok(IpcValue::Array(Vec::new())));
@@ -773,41 +769,34 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 move |r| reply.reply(Ok(r.unwrap_or(IpcValue::Array(Vec::new())))),
             );
         },
-    ));
-
-    // the renderer only ever sees an opaque id; the path stays here
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:pick-certificate", move |cx, _| {
-        let view = cx.sender.view;
-        let lang = e.lang();
-        let picked = e.dialogs.open(
-            e.contents.window_of(view),
-            &FileDialog {
-                title: Some(tm(&lang, Dlg::PickCertificate).into()),
-                properties: vec!["openFile".into()],
-                filters: vec![FileFilter {
-                    name: tm(&lang, Dlg::FilterCertificate).into(),
-                    extensions: vec!["p12".into(), "pfx".into()],
-                }],
-                ..Default::default()
-            },
-        );
-        let Some(file) = picked.and_then(|p| p.into_iter().next()) else {
-            return Ok(IpcValue::Null);
-        };
-        let file = file.to_string_lossy().into_owned();
-        let name = jscompat::node_path::host::basename(&file, None);
-        let cert_id = e.remember_cert(view, CertEntry::File(file));
-        Ok(obj([
-            ("certId", cert_id.into_ipc()),
-            ("fileName", name.into_ipc()),
-        ]))
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:list-system-certificates",
-        move |cx, args, reply| {
+        // the renderer only ever sees an opaque id; the path stays here
+        invoke "pdf:pick-certificate" => |e, cx, _| {
+            let view = cx.sender.view;
+            let lang = e.lang();
+            let picked = e.dialogs.open(
+                e.contents.window_of(view),
+                &FileDialog {
+                    title: Some(tm(&lang, Dlg::PickCertificate).into()),
+                    properties: vec!["openFile".into()],
+                    filters: vec![FileFilter {
+                        name: tm(&lang, Dlg::FilterCertificate).into(),
+                        extensions: vec!["p12".into(), "pfx".into()],
+                    }],
+                    ..Default::default()
+                },
+            );
+            let Some(file) = picked.and_then(|p| p.into_iter().next()) else {
+                return Ok(IpcValue::Null);
+            };
+            let file = file.to_string_lossy().into_owned();
+            let name = jscompat::node_path::host::basename(&file, None);
+            let cert_id = e.remember_cert(view, CertEntry::File(file));
+            Ok(obj([
+                ("certId", cert_id.into_ipc()),
+                ("fileName", name.into_ipc()),
+            ]))
+        },
+        later "pdf:list-system-certificates" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let password = store_password(args.get(0));
             let engine = e.engine.clone();
@@ -870,20 +859,13 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::send("pdf:release-certificate", move |cx, args| {
-        if let Some(id) = args.str(0) {
-            e.release_cert(cx.sender.view, id);
-        }
-        Ok(())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:inspect-certificate",
-        move |cx, args, reply| {
+        send "pdf:release-certificate" => |e, cx, args| {
+            if let Some(id) = args.str(0) {
+                e.release_cert(cx.sender.view, id);
+            }
+            Ok(())
+        },
+        later "pdf:inspect-certificate" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(context) = cx.native.clone() else {
                 return reply.reply(Ok(sign_error("cert-invalid")));
@@ -941,12 +923,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:sign-with-certificate",
-        move |cx, mut args, reply| {
+        later "pdf:sign-with-certificate" => |e, cx, mut args, reply| {
             // the Electron handler's first check is the view's grant (pdf-main.ts:2570)
             if e.granted(cx.sender.view, field(args.get(0), "path"))
                 .is_none()
@@ -959,43 +936,35 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             let Some(owner) = e.bind_sign_owner(cx.sender.view, context) else {
                 return reply.reply(Ok(sign_failed("pdf: signing request is not authenticated")));
             };
-            sign(&e, owner, cx.cancel.clone(), args.take(0), reply)
+            sign(e, owner, cx.cancel.clone(), args.take(0), reply)
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:list-signatures", move |_, _| {
-        Ok(signatures_ipc(&load_signatures(&e.signatures_path())))
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:add-signature", move |_, args| {
-        let path = e.signatures_path();
-        let list = load_signatures(&path);
-        let data = kit::to_js_json(args.get(0)).unwrap_or(JsonValue::Null);
-        if !is_signature_data(&data) {
-            return Ok(signatures_ipc(&list));
-        }
-        let next = add_signature(&list, &data, now_ms());
-        save_signatures(&path, &next, std::process::id()).map_err(|e| error(e.message))?;
-        Ok(signatures_ipc(&next))
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:remove-signature", move |_, args| {
-        let path = e.signatures_path();
-        let list = load_signatures(&path);
-        let Some(id) = args.str(0) else {
-            return Ok(signatures_ipc(&list));
-        };
-        let next = remove_signature(&list, id);
-        if next.len() != list.len() {
+        invoke "pdf:list-signatures" => |e, _, _| {
+            Ok(signatures_ipc(&load_signatures(&e.signatures_path())))
+        },
+        invoke "pdf:add-signature" => |e, _, args| {
+            let path = e.signatures_path();
+            let list = load_signatures(&path);
+            let data = kit::to_js_json(args.get(0)).unwrap_or(JsonValue::Null);
+            if !is_signature_data(&data) {
+                return Ok(signatures_ipc(&list));
+            }
+            let next = add_signature(&list, &data, now_ms());
             save_signatures(&path, &next, std::process::id()).map_err(|e| error(e.message))?;
-        }
-        Ok(signatures_ipc(&next))
-    }));
-
-    all
+            Ok(signatures_ipc(&next))
+        },
+        invoke "pdf:remove-signature" => |e, _, args| {
+            let path = e.signatures_path();
+            let list = load_signatures(&path);
+            let Some(id) = args.str(0) else {
+                return Ok(signatures_ipc(&list));
+            };
+            let next = remove_signature(&list, id);
+            if next.len() != list.len() {
+                save_signatures(&path, &next, std::process::id()).map_err(|e| error(e.message))?;
+            }
+            Ok(signatures_ipc(&next))
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1135,16 +1104,8 @@ mod tests {
         use super::super::hosts::{PdfEngineHost, PdfShellHost};
         use crate::testing::Rt;
         use main_core::packages::electron_utils::recovery_store::SharedRecoveryState;
-        use shell_contract::runtime::Workers;
+        use shell_ipc_common::testkit::DeferredWorkers as Deferred;
         use std::sync::{Arc, Mutex};
-
-        #[derive(Default)]
-        struct Deferred(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-        impl Workers for Deferred {
-            fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-                self.0.lock().unwrap().push(job);
-            }
-        }
         let mut rt = Rt::new(|hosts| {
             hosts.insert::<PdfEngineHost>(engine(&Value::Null));
             hosts.insert::<PdfShellHost>(shell(&Value::Null));
@@ -1181,8 +1142,7 @@ mod tests {
             field(&answer, "error"),
             &IpcValue::String("cert-invalid".into())
         );
-        let worker = workers.0.lock().unwrap().remove(0);
-        worker();
+        assert!(workers.run_next());
         rt.drain();
         assert!(first.take().is_some());
         assert!(matches!(cache.borrow().state, CertificateState::Invalid));

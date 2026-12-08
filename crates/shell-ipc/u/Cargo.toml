@@ -12,7 +12,11 @@ probe = []
 
 [dependencies]
 shell-contract = { path = "../../shell-contract" }
+shell-ipc-common = { path = "../common" }
 main-core.workspace = true
 jscompat.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+shell-ipc-common = { path = "../common", features = ["test-support"] }

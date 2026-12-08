@@ -42,7 +42,7 @@ use main_core::docs::zotero_wire::{ZOTERO_INTEGRATION_PORT, encode_zotero_frame}
 use serde_json::Value;
 use shell_contract::runtime::Workers;
 
-use super::{Log, push};
+use super::{Log, push, unhex};
 use crate::zotero::{SocketEvent, SocketSink, TcpConnector, ZoteroConnector, ZoteroSocket};
 
 /// How long a step may wait for the client: a case that stalls ends instead of hanging
@@ -89,15 +89,6 @@ impl Hold {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-}
-
-/// Threads outside the pool the probe drains
-struct ThreadWorkers;
-
-impl Workers for ThreadWorkers {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(job);
     }
 }
 
@@ -346,15 +337,6 @@ fn read_frame(stream: &mut TcpStream, hold: &Hold, stop: &AtomicBool) -> Option<
     Some((transaction_id, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn unhex(text: &str) -> Vec<u8> {
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair).expect("hex"), 16).expect("hex digits")
-        })
-        .collect()
-}
-
 /// Inserts this port's factory and the fakes of its hosts, answering from
 /// the case's `hosts.a` value; `log` is the case's host log
 pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>) {
@@ -370,7 +352,7 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>)
     let held = state.clone();
     hosts.insert(crate::zotero::ProbeConnector(Arc::new(move |pool| {
         Arc::new(HeldConnector {
-            inner: TcpConnector::new(Arc::new(ThreadWorkers)),
+            inner: TcpConnector::new(Arc::new(shell_ipc_common::testkit::BackgroundWorkers)),
             hold: held.clone(),
             pool,
         })

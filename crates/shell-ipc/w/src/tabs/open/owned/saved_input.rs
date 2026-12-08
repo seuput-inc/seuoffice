@@ -418,7 +418,7 @@ impl TabsState {
             *installed.borrow_mut() = Some(barrier);
             Ok(Arc::new(|| {}))
         });
-        let (coordinator, coordinator_cleanup) = match GeneratedCleanupCoordinator::prepare(
+        let prepared_cleanup = GeneratedCleanupCoordinator::prepare(
             self.rc(),
             authority,
             id,
@@ -429,14 +429,20 @@ impl TabsState {
             tab_id.clone(),
             spare.is_some(),
             installer,
-        ) {
-            Ok(prepared) => prepared,
-            Err((_, error)) => {
-                drop(start);
-                drop(adopt);
-                drop(register);
-                let plan = recover();
-                return match plan {
+        )
+        .map_err(|(_, error)| error)
+        .and_then(|(coordinator, coordinator_cleanup)| {
+            let barrier = barrier_slot
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| "The saved close barrier was not installed".to_owned())?;
+            Ok((coordinator, gated_cleanup(barrier, coordinator_cleanup)))
+        });
+        let (coordinator, cleanup) = match prepared_cleanup {
+            Ok(pair) => pair,
+            Err(error) => {
+                drop((start, adopt, register));
+                return match recover() {
                     Some(plan) => self.abandon_saved_open(plan, open, error, finish),
                     None => {
                         self.finish_creation(id);
@@ -445,21 +451,6 @@ impl TabsState {
                 };
             }
         };
-        let Some(barrier) = barrier_slot.borrow_mut().take() else {
-            drop(start);
-            drop(adopt);
-            drop(register);
-            let plan = recover();
-            let error = "The saved close barrier was not installed".to_owned();
-            return match plan {
-                Some(plan) => self.abandon_saved_open(plan, open, error, finish),
-                None => {
-                    self.finish_creation(id);
-                    finish(Err(error))
-                }
-            };
-        };
-        let cleanup = gated_cleanup(barrier, coordinator_cleanup);
         self.pending_owned.borrow_mut().insert(
             id,
             PendingOwnedOpen {
@@ -479,82 +470,41 @@ impl TabsState {
             cleanup.clone(),
             Box::new(move |result| {
                 if let Some(plan) = recover() {
-                    let plan = {
-                        let mut pending = state.pending_owned.borrow_mut();
-                        match pending.get_mut(&id) {
-                            Some(PendingOwnedOpen {
-                                step:
-                                    Step::GeneratedFailed {
-                                        plan: slot @ None, ..
-                                    },
-                                ..
-                            }) => {
-                                *slot = Some(plan);
-                                None
-                            }
-                            _ => Some(plan),
-                        }
-                    };
-                    if let Some(plan) = plan {
-                        state.cancel_owned_step(Step::New(plan));
-                    }
+                    state.restore_recovered_plan(id, plan);
                 }
                 match result {
-                    Ok(ready) => {
-                        let pending = state.pending_owned.borrow_mut().remove(&id);
-                        match pending {
-                            Some(pending) => state.finish_saved_creation(
-                                open,
-                                pending,
-                                ready,
-                                coordinator,
-                                tab_id,
-                                cleanup,
-                            ),
-                            None => {
-                                let completed = state.clone();
-                                state.retain_creation_cleanup_with_rollback(
-                                    Some(cleanup),
-                                    None,
-                                    Some(coordinator.rollback_action()),
-                                    Box::new(|error| {
-                                        eprintln!("[shell] orphaned saved cleanup failed: {error}")
-                                    }),
-                                    Box::new(move || {
-                                        eprintln!("[shell] discarded orphaned saved editor {id}");
-                                        completed.finish_creation(id);
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                    Err(failure) => {
-                        let ViewCreationFailure {
-                            error,
-                            cleanup: failure_cleanup,
-                        } = failure;
+                    Ok(ready) => match state.pending_owned.borrow_mut().remove(&id) {
+                        Some(pending) => state.finish_saved_creation(
+                            open,
+                            pending,
+                            ready,
+                            coordinator,
+                            tab_id,
+                            cleanup,
+                        ),
+                        None => state.retain_orphaned_coordinator_cleanup(
+                            id,
+                            "saved",
+                            cleanup,
+                            &coordinator,
+                        ),
+                    },
+                    Err(ViewCreationFailure {
+                        error,
+                        cleanup: failure_cleanup,
+                    }) => {
                         let (cleanup, proof) = match failure_cleanup {
                             ViewCreationCleanupState::Complete => (None, None),
                             ViewCreationCleanupState::Acknowledged(proof) => (None, Some(proof)),
                             ViewCreationCleanupState::Pending(_) => (Some(cleanup), None),
                         };
-                        let completed = state.clone();
-                        let failed = state.clone();
-                        let original = error.0.clone();
-                        state.retain_creation_cleanup_with_rollback(
+                        state.settle_coordinator_failure(
+                            id,
+                            error,
                             cleanup,
                             proof,
-                            Some(coordinator.rollback_action()),
-                            Box::new(move |failure| {
-                                failed.notify_pending_creation_error(
-                                    id,
-                                    format!("{original}; cleanup failed: {failure}"),
-                                );
-                            }),
-                            Box::new(move || {
-                                completed.settle_saved_open(id, Err(error.0));
-                                completed.finish_creation(id);
-                            }),
+                            &coordinator,
+                            move |s, err| s.settle_saved_open(id, Err(err)),
                         );
                     }
                 }
@@ -571,29 +521,7 @@ impl TabsState {
         error: String,
         finish: SavedOpenDone,
     ) {
-        let id = open.id;
-        let state = self.rc();
-        let reply = Rc::new(RefCell::new(Some(finish)));
-        let failed = reply.clone();
-        let message = error.clone();
-        self.retain_editor_cleanup(
-            None,
-            None,
-            open.rollback,
-            false,
-            Box::new(move |failure| {
-                if let Some(done) = failed.borrow_mut().take() {
-                    done(Err(format!("{message}; cleanup failed: {failure}")));
-                }
-            }),
-            Box::new(move || {
-                state.cancel_owned_step(Step::New(plan));
-                state.finish_creation(id);
-                if let Some(done) = reply.borrow_mut().take() {
-                    done(Err(error));
-                }
-            }),
-        );
+        self.abandon_unadopted_open(open.id, true, Some(plan), open.rollback, error, finish);
     }
 
     fn settle_saved_open(&self, id: u64, result: Result<GeneratedPathOutcome, String>) {
@@ -678,27 +606,27 @@ impl TabsState {
             owner: owner.clone(),
             additional: additional.clone(),
         };
-        let reply = Rc::new(RefCell::new(done));
-        let failed_reply = reply.clone();
-        let on_pending = Rc::new(move |error: &str| {
-            let done = failed_reply.borrow_mut().take();
-            if let Some(done) = done {
-                done(Err(error.to_owned()));
-            }
-        });
-        let state = self.rc();
         let activation_participants = participants.clone();
         let activation_cancel = cancel.clone();
         let activation_pending = request_pending.clone();
-        let settled = Box::new(move |result: Result<(), String>| {
-            let done = reply.borrow_mut().take();
-            let result = result.and_then(|()| {
-                if done.is_none() {
-                    return Err("The saved activation already reported a failure".into());
-                }
-                if epoch != state.manager_epoch.get() || !generation.is_active() {
-                    return Err("The saved editor changed before activation settled".into());
-                }
+        self.settle_adopted_activation(
+            "saved",
+            id,
+            epoch,
+            &tab,
+            view,
+            generation,
+            authority,
+            owner,
+            activation_participants,
+            activation_cancel,
+            activation_pending,
+            ready.reservation,
+            ready.closure,
+            cleanup,
+            coordinator,
+            done,
+            move || {
                 CommittedGeneratedPath::from_saved_document(
                     document,
                     participants,
@@ -708,82 +636,8 @@ impl TabsState {
                     effects,
                 )
                 .map(|receipt| GeneratedPathOutcome::Opened(Arc::new(receipt)))
-            });
-            match result {
-                Err(error) => state.fail_generated_completion_parts(
-                    id,
-                    cleanup,
-                    coordinator,
-                    None,
-                    error,
-                    done,
-                ),
-                Ok(outcome) => {
-                    let store = match coordinator.rollback_store() {
-                        Ok(store) => store,
-                        Err(error) => {
-                            return state.fail_generated_completion_parts(
-                                id,
-                                cleanup,
-                                coordinator,
-                                None,
-                                error,
-                                done,
-                            );
-                        }
-                    };
-                    match state.retain_adopted_editor(
-                        view,
-                        generation,
-                        ready.reservation.reservation,
-                        ready.reservation.owner,
-                        ready.closure,
-                        store,
-                    ) {
-                        Ok(handle) => {
-                            if handle.is_unclosed() != Ok(true) {
-                                let error =
-                                    "The saved editor retired during lifetime handoff".to_owned();
-                                return state.fail_generated_completion_parts(
-                                    id,
-                                    cleanup,
-                                    coordinator,
-                                    Some(handle.into_failure(error.clone())),
-                                    error,
-                                    done,
-                                );
-                            }
-                            coordinator.release();
-                            state.finish_creation(id);
-                            if let Some(done) = done {
-                                done(Ok(outcome));
-                            }
-                        }
-                        Err(failure) => {
-                            let error = failure.message().to_owned();
-                            state.fail_generated_completion_parts(
-                                id,
-                                cleanup,
-                                coordinator,
-                                Some(failure),
-                                error,
-                                done,
-                            );
-                        }
-                    }
-                }
-            }
-        });
-        self.activate_loaded_authorized(
-            &tab,
-            authority,
-            owner,
-            activation_participants,
-            activation_cancel,
-            activation_pending,
-            Box::new(|_| {}),
-            Some(on_pending),
-            Some(settled),
+            },
+            |_| true,
         );
     }
 }

@@ -1,206 +1,58 @@
 use super::*;
-use crate::mindmap::{app, recovery};
+use crate::mindmap::recovery;
+use crate::owned_rename::{RenameAuthority, RenameScope};
 
-#[derive(Clone)]
-enum RenameAuthority {
-    Owned(NativeRequestOwner),
-    Native(shell_contract::ipc::NativeExistingDocumentBinding),
-    NativeRevision(
-        shell_contract::ipc::NativeSaveRevisionSnapshot,
-        std::path::PathBuf,
-    ),
-    Recovery {
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
-        receiver: NativeRequestOwner,
-    },
+fn revision_effect<T>(
+    scope: &RenameScope,
+    document: &RendererGeneration,
+    app: &MindmapApp,
+    revision: &MapRevision,
+    action: impl FnOnce() -> T,
+) -> Result<T, IpcError> {
+    scope.effect(|| {
+        let state = app.0.state.borrow();
+        let view = scope.destination().view;
+        if !state
+            .documents
+            .get(&view)
+            .is_some_and(|current| current.same_generation(document))
+            || state.revisions.get(&view).copied() != Some(revision.revision)
+            || state.save_path.get(&view) != revision.path.as_ref()
+        {
+            return Err(thrown("The map changed while the operation was pending"));
+        }
+        drop(state);
+        Ok(action())
+    })
 }
 
-#[derive(Clone)]
-struct RenameScope {
-    authority: RenameAuthority,
-    destination: NativeRequestOwner,
-    participants: Vec<NativeRequestOwner>,
-    cancel: CancelToken,
-    pending: CancelToken,
-    additional: Vec<CancelToken>,
+fn rename_admission(
+    scope: &RenameScope,
     document: RendererGeneration,
-    effects: OwnedEffectsHost,
-}
-
-impl RenameScope {
-    fn effect<T>(&self, action: impl FnOnce() -> Result<T, IpcError>) -> Result<T, IpcError> {
-        let mut action = Some(action);
-        let mut result = None;
-        let mut effect = || {
-            if let RenameAuthority::NativeRevision(snapshot, expected) = &self.authority
-                && snapshot.selection().path() != expected
-            {
-                return Err("The native save destination changed".into());
-            }
-            let value = action
-                .take()
-                .ok_or("The rename effect was already consumed")?();
-            let error = value.as_ref().err().map(|error| error.message.clone());
-            result = Some(value);
-            error.map_or(Ok(()), Err)
-        };
-        let participants: Vec<_> = std::iter::once(self.destination.clone())
-            .chain(self.participants.iter().cloned())
-            .collect();
-        let admitted = match &self.authority {
-            RenameAuthority::Owned(origin) => self.effects.with_owned_effect_many_extra(
-                origin,
-                &participants,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                &mut effect,
-            ),
-            RenameAuthority::Native(binding) => {
-                self.effects.with_existing_document_save_effect_extra(
-                    binding,
-                    &participants,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    &mut effect,
-                )
-            }
-            RenameAuthority::NativeRevision(snapshot, _) => {
-                self.effects.with_native_save_revision_snapshot_effect(
-                    snapshot,
-                    &participants,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    &mut effect,
-                )
-            }
-            RenameAuthority::Recovery { receipt, receiver } => {
-                self.effects.with_recovery_open_effect_many(
-                    receipt,
-                    receiver,
-                    &participants,
-                    &self.cancel,
-                    &self.pending,
-                    &mut effect,
-                )
-            }
-        };
-        match result {
-            Some(result) => result,
-            None => {
-                admitted.map_err(thrown)?;
-                Err(thrown("The rename effect did not run"))
-            }
-        }
-    }
-
-    fn revision_effect<T>(
-        &self,
-        app: &MindmapApp,
-        revision: &MapRevision,
-        action: impl FnOnce() -> T,
-    ) -> Result<T, IpcError> {
-        self.effect(|| {
-            let state = app.0.state.borrow();
-            let view = self.destination.view;
-            if !state
-                .documents
-                .get(&view)
-                .is_some_and(|document| document.same_generation(&self.document))
-                || state.revisions.get(&view).copied() != Some(revision.revision)
-                || state.save_path.get(&view) != revision.path.as_ref()
-            {
-                return Err(thrown("The map changed while the operation was pending"));
-            }
-            drop(state);
-            Ok(action())
-        })
-    }
-
-    fn admission(&self, app: &MindmapApp, revision: MapRevision) -> Admission {
-        let core = app.0.services.core.clone();
-        let scope = self.clone();
-        Arc::new(move |effect| {
-            let (send, receive) = mpsc::sync_channel(1);
-            let scope = scope.clone();
-            let revision = revision.clone();
-            core.post(Box::new(move || {
-                let result = crate::mindmap::handle()
-                    .ok_or_else(|| thrown("The map application was released"))
-                    .and_then(|app| scope.revision_effect(&app, &revision, effect));
-                let _ = send.send(result.map_err(|error| NodeError {
-                    code: None,
-                    message: error.message,
-                }));
-            }));
-            receive.recv().map_err(|_| NodeError {
+    app: &MindmapApp,
+    revision: MapRevision,
+) -> Admission {
+    let core = app.0.services.core.clone();
+    let scope = scope.clone();
+    Arc::new(move |effect| {
+        let (send, receive) = mpsc::sync_channel(1);
+        let scope = scope.clone();
+        let document = document.clone();
+        let revision = revision.clone();
+        core.post(Box::new(move || {
+            let result = crate::mindmap::handle()
+                .ok_or_else(|| thrown("The map application was released"))
+                .and_then(|app| revision_effect(&scope, &document, &app, &revision, effect));
+            let _ = send.send(result.map_err(|error| NodeError {
                 code: None,
-                message: "The map operation dispatcher was released".into(),
-            })?
-        })
-    }
-
-    fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), IpcError> {
-        let destinations: Vec<_> = std::iter::once(self.destination.clone())
-            .chain(self.participants.iter().cloned())
-            .collect();
-        match &self.authority {
-            RenameAuthority::Owned(origin) => self.effects.emit_owned_many_extra(
-                origin,
-                &destinations,
-                0,
-                &self.cancel,
-                &self.pending,
-                &self.additional.iter().collect::<Vec<_>>(),
-                channel,
-                args,
-            ),
-            RenameAuthority::Native(binding) => {
-                self.effects.emit_existing_document_save_many_extra(
-                    binding,
-                    &destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    channel,
-                    args,
-                )
-            }
-            RenameAuthority::NativeRevision(snapshot, expected)
-                if snapshot.selection().path() == expected =>
-            {
-                self.effects.emit_native_save_revision_snapshot(
-                    snapshot,
-                    &destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    &self.additional.iter().collect::<Vec<_>>(),
-                    channel,
-                    args,
-                )
-            }
-            RenameAuthority::NativeRevision(_, _) => {
-                Err("The native save destination changed".into())
-            }
-            RenameAuthority::Recovery { receipt, receiver } => {
-                self.effects.emit_recovery_open_many(
-                    receipt,
-                    receiver,
-                    &destinations,
-                    0,
-                    &self.cancel,
-                    &self.pending,
-                    channel,
-                    args,
-                )
-            }
-        }
-        .map_err(thrown)
-    }
+                message: error.message,
+            }));
+        }));
+        receive.recv().map_err(|_| NodeError {
+            code: None,
+            message: "The map operation dispatcher was released".into(),
+        })?
+    })
 }
 
 impl MindmapApp {
@@ -233,188 +85,7 @@ impl MindmapApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::mindmap) fn rename_path_owned(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        let destination = match self.capture_save_owner(view, destination.clone()) {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
-        self.rename_path_many_owned_extra(
-            view,
-            old,
-            new,
-            origin,
-            &destination,
-            &[],
-            cancel,
-            pending,
-            &[],
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::mindmap) fn rename_path_many_owned_extra(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        if destination.view != view || destination.context.document_lease().is_none() {
-            return then(Err(thrown("The captured map document is unavailable")));
-        }
-        self.rename_path(
-            view,
-            old,
-            new,
-            RenameAuthority::Owned(origin.clone()),
-            destination.clone(),
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    pub(in crate::mindmap) fn rename_path_save_owned(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        request: &crate::owned_save::OwnedSave,
-        origin: &NativeRequestOwner,
-        then: Then<()>,
-    ) {
-        self.rename_path(
-            view,
-            old,
-            new,
-            RenameAuthority::Owned(origin.clone()),
-            request.destination.clone(),
-            &request.participants(&[]),
-            &request.cancel,
-            &request.pending,
-            &request.additional,
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::mindmap) fn rename_path_native(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        if destination.view != view {
-            return then(Err(thrown("The rename belongs to another view")));
-        }
-        self.rename_path(
-            view,
-            old,
-            new,
-            RenameAuthority::Native(binding.clone()),
-            destination.clone(),
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::mindmap) fn rename_path_native_revision(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        snapshot: &shell_contract::ipc::NativeSaveRevisionSnapshot,
-        expected_path: &std::path::Path,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        then: Then<()>,
-    ) {
-        if destination.view != view {
-            return then(Err(thrown("The rename belongs to another view")));
-        }
-        self.rename_path(
-            view,
-            old,
-            new,
-            RenameAuthority::NativeRevision(snapshot.clone(), expected_path.to_path_buf()),
-            destination.clone(),
-            participants,
-            cancel,
-            pending,
-            additional,
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::mindmap) fn rename_path_recovery(
-        &self,
-        view: ViewId,
-        old: &str,
-        new: &str,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        receiver: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        then: Then<()>,
-    ) {
-        if destination.view != view {
-            return then(Err(thrown("The rename belongs to another view")));
-        }
-        self.rename_path(
-            view,
-            old,
-            new,
-            RenameAuthority::Recovery {
-                receipt: receipt.clone(),
-                receiver: receiver.clone(),
-            },
-            destination.clone(),
-            participants,
-            cancel,
-            pending,
-            &[],
-            then,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn rename_path(
+    pub(in crate::mindmap) fn rename_path(
         &self,
         view: ViewId,
         old: &str,
@@ -431,26 +102,24 @@ impl MindmapApp {
             Some(lease) => lease,
             None => return then(Err(thrown("The map document lease is unavailable"))),
         };
-        let effects = match self.0.services.hosts.get::<OwnedEffectsHost>().cloned() {
-            Some(host) => host,
-            None => return then(Err(thrown("The native save effect host is unavailable"))),
-        };
-        let request = RenameScope {
+        let request = match RenameScope::new(
+            &self.0.services,
             authority,
             destination,
-            participants: participants.to_vec(),
-            cancel: cancel.clone(),
-            pending: pending.clone(),
-            additional: additional.to_vec(),
-            document,
-            effects,
+            participants,
+            cancel,
+            pending,
+            additional,
+        ) {
+            Ok(scope) => scope,
+            Err(error) => return then(Err(error)),
         };
         let changed = request.effect(|| {
             let mut state = self.0.state.borrow_mut();
             if !state
                 .documents
                 .get(&view)
-                .is_some_and(|lease| lease.same_generation(&request.document))
+                .is_some_and(|lease| lease.same_generation(&document))
             {
                 return Err(thrown("The map document was replaced"));
             }
@@ -508,7 +177,7 @@ impl MindmapApp {
         let target_for_reply = target.clone();
         let shared_recovery = self.0.recovery_state.clone();
         let directory = self.user_data_dir();
-        let admission = request.admission(self, revision.clone());
+        let admission = rename_admission(&request, document.clone(), self, revision.clone());
         self.offload(
             move || {
                 migrate_recovery(
@@ -523,7 +192,7 @@ impl MindmapApp {
             move |app, outcome| {
                 let result = outcome
                     .and_then(|migrated| {
-                        request.revision_effect(app, &revision, || {
+                        revision_effect(&request, &document, app, &revision, || {
                             let mut state = app.0.state.borrow_mut();
                             if let Some((old_key, target, deleted)) = migrated
                                 && let Some(recovery) = state.recovery.get_mut(&view)
@@ -572,51 +241,21 @@ fn migrate_recovery(
     directory: &str,
     old: &str,
     new: &str,
-    owned: &[(
-        String,
-        main_core::packages::electron_utils::recovery_store::RecoveryIdentity,
-    )],
+    owned: &crate::view_recovery::OwnedCopies,
     admission: &Admission,
 ) -> Result<Migration, IpcError> {
-    use main_core::packages::electron_utils::atomic_write::owned::{
-        admitted, write_file, write_json,
-    };
-    use main_core::packages::electron_utils::recovery_store::RecoveryWritePlan;
-    use std::sync::TryLockError;
-    enum Prepared {
-        Busy,
-        Unowned,
-        Ready(String, String, RecoveryWritePlan),
-    }
-    let prepared = loop {
-        let shared = shared.clone();
-        let directory = directory.to_owned();
-        let from = recovery::file_identity(old);
-        let to = recovery::file_identity(new);
-        let owned = owned.to_vec();
-        let prepared = admitted(admission, move || {
-            let state = match shared.try_lock() {
-                Ok(state) => state,
-                Err(TryLockError::WouldBlock) => return Ok(Prepared::Busy),
-                Err(TryLockError::Poisoned(_)) => {
-                    return Err(NodeError {
-                        code: None,
-                        message: "The recovery state is unavailable".into(),
-                    });
-                }
-            };
-            let root = || directory.clone();
-            let store = create_recovery_store(
-                RecoveryStoreOptions {
-                    user_data_dir: &root,
-                    now_ms: &app::now_ms,
-                    random_uuid: &jscompat::random_uuid,
-                },
-                &state,
-            );
+    use main_core::packages::electron_utils::atomic_write::owned::{write_file, write_json};
+    let from = recovery::file_identity(old);
+    let to = recovery::file_identity(new);
+    let owned = owned.clone();
+    let prepared = crate::owned_recovery::with_recovery_store_admitted(
+        shared,
+        directory,
+        admission,
+        move |store| {
             let from_key = store.copy_path(&from)?;
-            if !owned.iter().any(|(key, _)| key == &from_key) {
-                return Ok(Prepared::Unowned);
+            if !owned.contains_key(&from_key) {
+                return Ok(None);
             }
             let to_key = store.copy_path(&to)?;
             let plan = store
@@ -625,16 +264,11 @@ fn migrate_recovery(
                     code: None,
                     message: "The recovery migration was superseded".into(),
                 })?;
-            Ok::<_, NodeError>(Prepared::Ready(from_key, to_key, plan))
-        })
-        .map_err(|error| thrown(error.message))?
-        .map_err(|error| thrown(error.message))?;
-        match prepared {
-            Prepared::Busy => std::thread::sleep(std::time::Duration::from_millis(5)),
-            prepared => break prepared,
-        }
-    };
-    let Prepared::Ready(from_key, to_key, plan) = prepared else {
+            Ok(Some((from_key, to_key, plan)))
+        },
+    )
+    .map_err(|error| thrown(error.message))?;
+    let Some((from_key, to_key, plan)) = prepared else {
         return Ok(None);
     };
     let mut migrated = None;
@@ -674,52 +308,22 @@ fn recovery_ticket_admission(
     directory: String,
     ticket: main_core::packages::electron_utils::recovery_store::RecoveryWriteTicket,
 ) -> Admission {
-    use main_core::packages::electron_utils::atomic_write::owned::{
-        EffectValue, ShortEffect, admitted,
-    };
-    use std::sync::TryLockError;
     Arc::new(move |effect| {
-        let mut effect = effect;
-        loop {
-            let shared = shared.clone();
-            let directory = directory.clone();
-            let ticket = ticket.clone();
-            let result: Result<Result<EffectValue, ShortEffect>, NodeError> =
-                admitted(&base, move || {
-                    let state = match shared.try_lock() {
-                        Ok(state) => state,
-                        Err(TryLockError::WouldBlock) => return Ok(Err(effect)),
-                        Err(TryLockError::Poisoned(_)) => {
-                            return Err(NodeError {
-                                code: None,
-                                message: "The recovery state is unavailable".into(),
-                            });
-                        }
-                    };
-                    let root = || directory.clone();
-                    let store = create_recovery_store(
-                        RecoveryStoreOptions {
-                            user_data_dir: &root,
-                            now_ms: &app::now_ms,
-                            random_uuid: &jscompat::random_uuid,
-                        },
-                        &state,
-                    );
-                    if !store.write_ticket_is_current(&ticket) {
-                        return Err(NodeError {
-                            code: None,
-                            message: "The recovery migration was superseded".into(),
-                        });
-                    }
-                    Ok(Ok(effect()))
-                })?;
-            match result? {
-                Ok(result) => return Ok(result),
-                Err(pending) => {
-                    effect = pending;
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut effect = Some(effect);
+        let ticket = ticket.clone();
+        crate::owned_recovery::with_recovery_store_admitted(
+            &shared,
+            &directory,
+            &base,
+            move |store| {
+                if !store.write_ticket_is_current(&ticket) {
+                    return Err(NodeError {
+                        code: None,
+                        message: "The recovery migration was superseded".into(),
+                    });
                 }
-            }
-        }
+                Ok(effect.take().expect("ticket effect")())
+            },
+        )
     })
 }

@@ -828,49 +828,27 @@ fn save(
 }
 
 pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let e = ed.clone();
-    all.push(kit::invoke_later("pdf:save", move |cx, mut args, reply| {
-        let direct = if kit::as_str(field(args.get(0), "ownedSaveId")).is_none() {
-            // the Electron handler's first check is the view's grant (pdf-main.ts:1414)
-            if e.granted(cx.sender.view, field(args.get(0), "path"))
-                .is_none()
-            {
-                return reply.reply(Ok(failed(NOT_GRANTED)));
-            }
-            match e.direct_save_authority(cx.sender.view, cx.native.clone(), cx.cancel.clone()) {
-                Ok(authority) => authority,
-                Err(message) => return reply.reply(Ok(failed(message))),
-            }
-        } else {
-            None
-        };
-        save(
-            &e,
-            cx.sender.view,
-            args.take(0),
-            cx.native.clone(),
-            cx.cancel.clone(),
-            reply,
-            false,
-            direct,
-        )
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:request-redaction-copy",
-        move |cx, args, reply| {
+    shell_ipc_common::ipc_routes!(ed.clone(), {
+        later "pdf:save" => |e, cx, mut args, reply| {
+            let direct = if kit::as_str(field(args.get(0), "ownedSaveId")).is_none() {
+                if e.granted(cx.sender.view, field(args.get(0), "path")).is_none() {
+                    return reply.reply(Ok(failed(NOT_GRANTED)));
+                }
+                match e.direct_save_authority(cx.sender.view, cx.native.clone(), cx.cancel.clone()) {
+                    Ok(authority) => authority,
+                    Err(message) => return reply.reply(Ok(failed(message))),
+                }
+            } else {
+                None
+            };
+            save(e, cx.sender.view, args.take(0), cx.native.clone(), cx.cancel.clone(), reply, false, direct)
+        },
+        later "pdf:request-redaction-copy" => |e, cx, args, reply| {
             let view = cx.sender.view;
             let Some(path) = e.granted(view, args.get(0)) else {
                 return reply.reply(Ok(false.into_ipc()));
             };
-            let busy =
-                e.st.borrow()
-                    .views
-                    .get(&view)
-                    .is_some_and(|v| v.redaction_flow);
+            let busy = e.st.borrow().views.get(&view).is_some_and(|v| v.redaction_flow);
             if busy || e.save_as_waiting(view) {
                 return reply.reply(Ok(false.into_ipc()));
             }
@@ -884,11 +862,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 }
                 reply.reply(Ok(ok.into_ipc()))
             };
-            let own =
-                e.st.borrow()
-                    .views
-                    .get(&view)
-                    .and_then(|v| v.redaction_path.clone());
+            let own = e.st.borrow().views.get(&view).and_then(|v| v.redaction_path.clone());
             if own.as_deref() == Some(path.as_str()) {
                 return e.request_save_as_outcome(
                     view,
@@ -925,13 +899,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 Box::new(move |o| finish(o == SaveAsOutcome::Saved)),
             );
         },
-    ));
-
-    // the document with its pending edits, for a skill's template: nothing is written
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:template-bytes",
-        move |cx, mut args, reply| {
+        later "pdf:template-bytes" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let Some(path) = e.granted(view, field(&request, "path")) else {
@@ -958,13 +926,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    // the first explicit save of an untitled copy, step one: where it goes
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:pick-untitled-copy-target",
-        move |cx, args, reply| {
+        later "pdf:pick-untitled-copy-target" => |e, cx, args, reply| {
             let view = cx.sender.view;
             if args.str(2).is_some() {
                 return e.pick_owned_untitled(
@@ -980,8 +942,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             if let Err(message) = e.owned_save_authority(view, None) {
                 return reply.reply(Ok(failed(message)));
             }
-            // the Electron handler's first checks: the view's grant, then an untitled
-            // copy (pdf-main.ts:1623-1624)
             if e.granted(view, args.get(0))
                 .filter(|path| e.is_untitled_copy(path))
                 .is_none()
@@ -1005,9 +965,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 if let Err(message) = e.owned_save_authority(view, None) {
                     return Err(kit::error(message));
                 }
-                let Some(path) = e
-                    .granted(view, args.get(0))
-                    .filter(|p| e.is_untitled_copy(p))
+                let Some(path) = e.granted(view, args.get(0)).filter(|p| e.is_untitled_copy(p))
                 else {
                     return Ok(false.into_ipc());
                 };
@@ -1050,20 +1008,12 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 } else {
                     format!("{picked}.pdf")
                 };
-                e.with_view(view, |v| {
-                    v.untitled_copy_target = Some((path, target, None))
-                });
+                e.with_view(view, |v| v.untitled_copy_target = Some((path, target, None)));
                 Ok(true.into_ipc())
             })();
             reply.reply(answer);
         },
-    ));
-
-    // step two: copy the saved temp copy to the picked place; it becomes the document
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:adopt-untitled-copy",
-        move |cx, args, reply| {
+        later "pdf:adopt-untitled-copy" => |e, cx, args, reply| {
             let authority = match e.owned_save_authority(cx.sender.view, args.str(1)) {
                 Ok(Some(owned)) => {
                     match owned.with_request_scope(cx.sender.view, cx.native.clone(), &cx.cancel) {
@@ -1072,7 +1022,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                     }
                 }
                 Ok(None) => {
-                    // the Electron handler's first check is the view's grant (pdf-main.ts:1662)
                     if e.granted(cx.sender.view, args.get(0)).is_none() {
                         return reply.reply(Ok(failed(NOT_GRANTED)));
                     }
@@ -1156,12 +1105,7 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:restore-file",
-        move |cx, mut args, reply| {
+        later "pdf:restore-file" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let path = e.granted(view, field(&request, "path"));
@@ -1172,7 +1116,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             let (Some(path), Some(bytes)) = (path, bytes) else {
                 return reply.reply(Ok(failed(NOT_GRANTED)));
             };
-            // another program's change (or a sibling pane's) is not overwritten
             if !e.holds_own_last_write(view, &path) {
                 return reply.reply(Ok(failed("external-modified")));
             }
@@ -1189,45 +1132,40 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    // pdf.js already accepted `password`; a failure means the standard handler refused it
-    let e = ed.clone();
-    all.push(kit::invoke_later("pdf:decrypt", move |_, args, reply| {
-        let (Some(IpcValue::Bytes(BytesKind::Uint8Array, bytes)), Some(password)) =
-            (Some(args.get(0)), args.str(1))
-        else {
-            return reply.reply(Ok(refused("pdf: malformed decrypt request")));
-        };
-        let (bytes, password) = (bytes.clone(), password.to_owned());
-        let engine = e.engine.clone();
-        kit::on_worker(
-            &e.services,
-            move || engine.decrypt_document(&bytes, &password),
-            move |result| {
-                reply.reply(Ok(match result {
-                    Ok(d) => obj([
-                        ("ok", true.into_ipc()),
-                        ("bytes", u8_array(d.bytes)),
-                        ("permissions", d.permissions),
-                        ("neededPassword", d.needed_password.into_ipc()),
-                        ("unlockedAs", d.unlocked_as.into_ipc()),
-                    ]),
-                    Err(DecryptError::WrongPassword) => refused("wrong-password"),
-                    Err(DecryptError::CertificateEncryption) => refused("certificate-encryption"),
-                    Err(DecryptError::Other(m)) => refused(m),
-                }))
-            },
-        );
-    }));
-
-    let e = ed.clone();
-    all.push(kit::send("pdf:close-save-result", move |cx, args| {
-        let already_saved = !e.is_dirty(cx.sender.view)
-            && e.open_path(cx.sender.view)
-                .is_some_and(|path| !e.is_untitled_copy(&path));
-        let matches =
-            e.st.borrow()
+        later "pdf:decrypt" => |e, _, args, reply| {
+            let (Some(IpcValue::Bytes(BytesKind::Uint8Array, bytes)), Some(password)) =
+                (Some(args.get(0)), args.str(1))
+            else {
+                return reply.reply(Ok(refused("pdf: malformed decrypt request")));
+            };
+            let (bytes, password) = (bytes.clone(), password.to_owned());
+            let engine = e.engine.clone();
+            kit::on_worker(
+                &e.services,
+                move || engine.decrypt_document(&bytes, &password),
+                move |result| {
+                    reply.reply(Ok(match result {
+                        Ok(d) => obj([
+                            ("ok", true.into_ipc()),
+                            ("bytes", u8_array(d.bytes)),
+                            ("permissions", d.permissions),
+                            ("neededPassword", d.needed_password.into_ipc()),
+                            ("unlockedAs", d.unlocked_as.into_ipc()),
+                        ]),
+                        Err(DecryptError::WrongPassword) => refused("wrong-password"),
+                        Err(DecryptError::CertificateEncryption) => refused("certificate-encryption"),
+                        Err(DecryptError::Other(m)) => refused(m),
+                    }))
+                },
+            );
+        },
+        send "pdf:close-save-result" => |e, cx, args| {
+            let already_saved = !e.is_dirty(cx.sender.view)
+                && e.open_path(cx.sender.view)
+                    .is_some_and(|path| !e.is_untitled_copy(&path));
+            let matches = e
+                .st
+                .borrow()
                 .views
                 .get(&cx.sender.view)
                 .and_then(|slot| slot.owned_save.as_ref())
@@ -1236,17 +1174,16 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                         && owned.current().is_ok()
                         && (args.bool(0) != Some(true) || owned.did_write() || already_saved)
                 });
-        if !matches {
-            return Ok(());
-        }
-        e.close_save_result(cx.sender.view, args.bool(0) == Some(true));
-        Ok(())
-    }));
-
-    let e = ed.clone();
-    all.push(kit::send("pdf:save-as-result", move |cx, args| {
-        let matches =
-            e.st.borrow()
+            if !matches {
+                return Ok(());
+            }
+            e.close_save_result(cx.sender.view, args.bool(0) == Some(true));
+            Ok(())
+        },
+        send "pdf:save-as-result" => |e, cx, args| {
+            let matches = e
+                .st
+                .borrow()
                 .views
                 .get(&cx.sender.view)
                 .and_then(|slot| slot.owned_save.as_ref())
@@ -1255,34 +1192,26 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                         && owned.current().is_ok()
                         && (args.bool(0) != Some(true) || owned.did_write())
                 });
-        if !matches {
-            return Ok(());
-        }
-        let outcome = match args.get(0) {
-            IpcValue::Bool(true) => SaveAsOutcome::Saved,
-            IpcValue::String(s) if s == "cancelled" => SaveAsOutcome::Cancelled,
-            _ => SaveAsOutcome::Failed,
-        };
-        e.save_as_result(cx.sender.view, outcome);
-        Ok(())
-    }));
-
-    // unsaved with nothing pending in the renderer: from a copy, or an untitled document
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:recovery-state", move |cx, args| {
-        let view = cx.sender.view;
-        let unsaved = e.granted(view, args.get(0)).is_some_and(|p| {
-            e.rec.borrow().unsaved_from_copy(view, &p)
-                || e.st.borrow().unsaved_untitled_copy.contains(&p)
-        });
-        Ok(obj([("unsaved", unsaved.into_ipc())]))
-    }));
-
-    // what a save of these edits would write, into the app data folder only
-    let e = ed.clone();
-    all.push(kit::invoke_later(
-        "pdf:recovery-write-copy",
-        move |cx, mut args, reply| {
+            if !matches {
+                return Ok(());
+            }
+            let outcome = match args.get(0) {
+                IpcValue::Bool(true) => SaveAsOutcome::Saved,
+                IpcValue::String(s) if s == "cancelled" => SaveAsOutcome::Cancelled,
+                _ => SaveAsOutcome::Failed,
+            };
+            e.save_as_result(cx.sender.view, outcome);
+            Ok(())
+        },
+        invoke "pdf:recovery-state" => |e, cx, args| {
+            let view = cx.sender.view;
+            let unsaved = e.granted(view, args.get(0)).is_some_and(|p| {
+                e.rec.borrow().unsaved_from_copy(view, &p)
+                    || e.st.borrow().unsaved_untitled_copy.contains(&p)
+            });
+            Ok(obj([("unsaved", unsaved.into_ipc())]))
+        },
+        later "pdf:recovery-write-copy" => |e, cx, mut args, reply| {
             let view = cx.sender.view;
             let request = args.take(0);
             let answer = |r: CopyResult| r.as_str().into_ipc();
@@ -1306,7 +1235,6 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             kit::on_worker(
                 &e.services,
                 move || -> Result<Option<Vec<u8>>, String> {
-                    // read once; an encrypted PDF gets no copy whatever the renderer reported
                     let source: Arc<Vec<u8>> = match &restored {
                         Some(b) => b.clone(),
                         None => Arc::new(read_file(&path)?),
@@ -1337,19 +1265,11 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    // the user edits again after "Don't Save": that close was cancelled
-    let e = ed.clone();
-    all.push(kit::invoke("pdf:recovery-resume", move |cx, _| {
-        e.rec.borrow_mut().close_cancelled(cx.sender.view);
-        Ok(IpcValue::Undefined)
-    }));
-
-    let e = ed.clone();
-    all.push(kit::invoke(
-        "pdf:recovery-unprotectable",
-        move |cx, args| {
+        invoke "pdf:recovery-resume" => |e, cx, _| {
+            e.rec.borrow_mut().close_cancelled(cx.sender.view);
+            Ok(IpcValue::Undefined)
+        },
+        invoke "pdf:recovery-unprotectable" => |e, cx, args| {
             let lang = e.lang();
             let notice = e.rec.borrow_mut().report_unprotectable(
                 cx.sender.view,
@@ -1358,22 +1278,18 @@ pub(super) fn entries(ed: &Rc<Editor>) -> Vec<Entry> {
             );
             Ok(notice.into_ipc())
         },
-    ));
-
-    let e = ed.clone();
-    all.push(kit::send("pdf:recovery-flush-done", move |cx, args| {
-        if let Some(token) = args.str(0) {
-            let result = args.str(1).map_or(Ok(()), |message| {
-                Err(main_core::shell::renderer_disposal::Failure(
-                    message.to_owned(),
-                ))
-            });
-            e.copy_flush_done(cx.sender.view, token, result);
-        }
-        Ok(())
-    }));
-
-    all
+        send "pdf:recovery-flush-done" => |e, cx, args| {
+            if let Some(token) = args.str(0) {
+                let result = args.str(1).map_or(Ok(()), |message| {
+                    Err(main_core::shell::renderer_disposal::Failure(
+                        message.to_owned(),
+                    ))
+                });
+                e.copy_flush_done(cx.sender.view, token, result);
+            }
+            Ok(())
+        },
+    })
 }
 
 #[cfg(test)]

@@ -3,21 +3,34 @@
 //! line of the shared host log named after the TypeScript function it stands
 //! for, and the files the engine would write are small marker files.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use file_commit::PublicationMode;
 use jscompat::node_path::host::basename;
+use main_core::packages::electron_utils::atomic_write::owned::{Admission, admitted};
 use serde_json::Value;
-use shell_contract::ipc::NativeSavedInput;
-use shell_contract::{Hosts, IpcError, IpcValue, ViewId, WindowId};
+use shell_contract::hosts::{
+    CommittedGeneratedPath, GeneratedPathOutcome, GeneratedPathWake, OsShellHost, OwnedEffectsHost,
+    PdfReloadAccepted, PreparedGeneratedPath, SavedFile, SavedSessionReceipt,
+};
+use shell_contract::ipc::{
+    NativeInvocationDocument, NativeInvocationSelection, NativeRequestOwner,
+    NativeSaveRevisionAuthority, NativeSaveRevisionReceipt, NativeSavedDocument, NativeSavedInput,
+    SavedPublication,
+};
+use shell_contract::runtime::CancelToken;
+use shell_contract::{Hosts, IpcError, IpcValue, Surface, ViewId, WindowId};
 
 use super::conv::serde_to_ipc;
 use super::engine::*;
 use super::schema;
 use crate::slides::fake::synthetic_generated;
-use crate::value::{num, obj, string};
+use crate::value::{num, obj, string, thrown};
 
 type Log = Arc<Mutex<Vec<Value>>>;
 
@@ -43,14 +56,14 @@ pub struct FakeEngine {
     script: Value,
     sessions: AtomicU64,
     exit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    effects: Mutex<Option<shell_contract::hosts::OwnedEffectsHost>>,
+    effects: Mutex<Option<OwnedEffectsHost>>,
 }
 
 impl FakeEngine {
     /// The kit of the unit tests installs the owned effects after the fakes were made, so a
     /// test that opens a saved workbook hands them to its engine here.
     #[cfg(all(test, unix))]
-    pub fn use_effects(&self, effects: shell_contract::hosts::OwnedEffectsHost) {
+    pub fn use_effects(&self, effects: OwnedEffectsHost) {
         *self.effects.lock().unwrap() = Some(effects);
     }
 
@@ -65,6 +78,14 @@ impl FakeEngine {
             Some(value) => serde_to_ipc(value),
             None => obj([("fake", string(name))]),
         }
+    }
+
+    fn xlsx_query(&self, name: &str, rest: &[Value]) -> EngineResult<IpcValue> {
+        let mut line = Vec::with_capacity(rest.len() + 1);
+        line.push(format!("xlsx.{name}").into());
+        line.extend(rest.iter().cloned());
+        self.line(line);
+        Ok(self.answer(name))
     }
 
     fn fails(&self, name: &str) -> Result<(), IpcError> {
@@ -90,13 +111,13 @@ impl FakeEngine {
         }
     }
 }
-struct FakeNativeSnapshot {
+struct FakeSnapshot<D: Send + Sync + 'static> {
     path: String,
-    document: shell_contract::ipc::NativeInvocationDocument,
-    retained: std::sync::atomic::AtomicBool,
+    document: D,
+    retained: AtomicBool,
 }
 
-impl NativeWorkbookSnapshot for FakeNativeSnapshot {
+impl<D: Send + Sync + 'static> NativeWorkbookSnapshot for FakeSnapshot<D> {
     fn path(&self) -> &str {
         &self.path
     }
@@ -111,7 +132,7 @@ impl NativeWorkbookSnapshot for FakeNativeSnapshot {
     }
 }
 
-impl Drop for FakeNativeSnapshot {
+impl<D: Send + Sync + 'static> Drop for FakeSnapshot<D> {
     fn drop(&mut self) {
         if !self.retained.load(Ordering::Acquire) {
             let _ = fs::remove_file(&self.path);
@@ -119,42 +140,46 @@ impl Drop for FakeNativeSnapshot {
     }
 }
 
-struct FakeSavedSnapshot {
-    path: String,
-    document: shell_contract::ipc::NativeSavedDocument,
-    retained: std::sync::atomic::AtomicBool,
-}
+type FakeNativeSnapshot = FakeSnapshot<NativeInvocationDocument>;
+type FakeSavedSnapshot = FakeSnapshot<NativeSavedDocument>;
 
-impl NativeWorkbookSnapshot for FakeSavedSnapshot {
-    fn path(&self) -> &str {
-        &self.path
+fn write_temp_snapshot<D: Send + Sync + 'static>(
+    bytes: &[u8],
+    extension: Option<&OsStr>,
+    document: D,
+) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
+    let mut path = std::env::temp_dir().join(format!("sheets-fake-{}", jscompat::random_uuid()));
+    if let Some(ext) = extension {
+        path.set_extension(ext);
     }
-    fn retain_for_session(&self) -> EngineResult<()> {
-        if self.retained.swap(true, Ordering::AcqRel) {
-            return Err(engine_error("Snapshot already retained"));
-        }
-        Ok(())
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| engine_error(error.to_string()))?;
+    use std::io::Write;
+    if let Err(error) = file.write_all(bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(engine_error(error.to_string()));
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-impl Drop for FakeSavedSnapshot {
-    fn drop(&mut self) {
-        if !self.retained.load(Ordering::Acquire) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
+    let Some(path_text) = path.to_str().map(str::to_owned) else {
+        let _ = fs::remove_file(&path);
+        return Err(engine_error("The workbook snapshot path is not Unicode"));
+    };
+    Ok(Arc::new(FakeSnapshot {
+        path: path_text,
+        document,
+        retained: AtomicBool::new(false),
+    }))
 }
 
 impl FakeEngine {
     fn saved_input(
         &self,
-        document: &shell_contract::ipc::NativeSavedDocument,
-        actual: &shell_contract::ipc::NativeRequestOwner,
-        actual_cancel: &shell_contract::runtime::CancelToken,
-    ) -> EngineResult<shell_contract::ipc::NativeSavedInput> {
+        document: &NativeSavedDocument,
+        actual: &NativeRequestOwner,
+        actual_cancel: &CancelToken,
+    ) -> EngineResult<NativeSavedInput> {
         let effects = self
             .effects
             .lock()
@@ -181,12 +206,32 @@ impl FakeEngine {
             .map_err(engine_error)?;
         input.ok_or_else(|| engine_error("Saved workbook input was not admitted"))
     }
+
+    fn snapshot_saved(
+        &self,
+        bytes: Option<&[u8]>,
+        document: &NativeSavedDocument,
+        actual: &NativeRequestOwner,
+        actual_cancel: &CancelToken,
+    ) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
+        if document.target().surface() != Surface::Sheets {
+            return Err(engine_error("The saved document is not a workbook"));
+        }
+        let input = self.saved_input(document, actual, actual_cancel)?;
+        let (data, ext) = match bytes {
+            Some(bytes) => (bytes, Some(OsStr::new("xlsx"))),
+            None => (input.bytes(), document.target().path().path().extension()),
+        };
+        let snapshot = write_temp_snapshot(data, ext, document.clone())?;
+        self.saved_input(document, actual, actual_cancel)?;
+        Ok(snapshot)
+    }
 }
 
 fn fake_native_valid(
-    document: &shell_contract::ipc::NativeInvocationDocument,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    document: &NativeInvocationDocument,
+    cancel: &CancelToken,
+    pending: &CancelToken,
 ) -> EngineResult<()> {
     shell_contract::hosts::synthetic::with_native_invocation(
         document,
@@ -202,31 +247,12 @@ fn fake_native_valid(
 fn fake_snapshot(
     bytes: &[u8],
     extension: &str,
-    document: &shell_contract::ipc::NativeInvocationDocument,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    document: &NativeInvocationDocument,
+    cancel: &CancelToken,
+    pending: &CancelToken,
 ) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
     fake_native_valid(document, cancel, pending)?;
-    let path = std::env::temp_dir().join(format!(
-        "sheets-fake-{}.{}",
-        jscompat::random_uuid(),
-        extension
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| engine_error(error.to_string()))?;
-    use std::io::Write;
-    file.write_all(bytes).map_err(|error| {
-        let _ = fs::remove_file(&path);
-        engine_error(error.to_string())
-    })?;
-    let snapshot = Arc::new(FakeNativeSnapshot {
-        path: path.to_string_lossy().into_owned(),
-        document: document.clone(),
-        retained: std::sync::atomic::AtomicBool::new(false),
-    });
+    let snapshot = write_temp_snapshot(bytes, Some(OsStr::new(extension)), document.clone())?;
     fake_native_valid(document, cancel, pending)?;
     Ok(snapshot)
 }
@@ -234,81 +260,20 @@ fn fake_snapshot(
 impl WorkbookEngine for FakeEngine {
     fn snapshot_saved_document(
         &self,
-        document: &shell_contract::ipc::NativeSavedDocument,
-        actual: &shell_contract::ipc::NativeRequestOwner,
-        actual_cancel: &shell_contract::runtime::CancelToken,
+        document: &NativeSavedDocument,
+        actual: &NativeRequestOwner,
+        actual_cancel: &CancelToken,
     ) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
-        if document.target().surface() != shell_contract::Surface::Sheets {
-            return Err(engine_error("The saved document is not a workbook"));
-        }
-        let input = self.saved_input(document, actual, actual_cancel)?;
-        let mut path =
-            std::env::temp_dir().join(format!("sheets-fake-{}", jscompat::random_uuid()));
-        if let Some(extension) = document.target().path().path().extension() {
-            path.set_extension(extension);
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| engine_error(error.to_string()))?;
-        use std::io::Write;
-        if let Err(error) = file.write_all(input.bytes()) {
-            let _ = fs::remove_file(&path);
-            return Err(engine_error(error.to_string()));
-        }
-        let path_text = match path.to_str() {
-            Some(path) => path.to_owned(),
-            None => {
-                let _ = fs::remove_file(&path);
-                return Err(engine_error("The workbook snapshot path is not Unicode"));
-            }
-        };
-        let snapshot = Arc::new(FakeSavedSnapshot {
-            path: path_text,
-            document: document.clone(),
-            retained: std::sync::atomic::AtomicBool::new(false),
-        });
-        self.saved_input(document, actual, actual_cancel)?;
-        Ok(snapshot)
+        self.snapshot_saved(None, document, actual, actual_cancel)
     }
     fn snapshot_saved_bytes(
         &self,
         bytes: &[u8],
-        document: &shell_contract::ipc::NativeSavedDocument,
-        actual: &shell_contract::ipc::NativeRequestOwner,
-        actual_cancel: &shell_contract::runtime::CancelToken,
+        document: &NativeSavedDocument,
+        actual: &NativeRequestOwner,
+        actual_cancel: &CancelToken,
     ) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
-        if document.target().surface() != shell_contract::Surface::Sheets {
-            return Err(engine_error("The saved document is not a workbook"));
-        }
-        self.saved_input(document, actual, actual_cancel)?;
-        let path =
-            std::env::temp_dir().join(format!("sheets-fake-{}.xlsx", jscompat::random_uuid()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| engine_error(error.to_string()))?;
-        use std::io::Write;
-        if let Err(error) = file.write_all(bytes) {
-            let _ = fs::remove_file(&path);
-            return Err(engine_error(error.to_string()));
-        }
-        let path_text = match path.to_str() {
-            Some(path) => path.to_owned(),
-            None => {
-                let _ = fs::remove_file(&path);
-                return Err(engine_error("The workbook snapshot path is not Unicode"));
-            }
-        };
-        let snapshot = Arc::new(FakeSavedSnapshot {
-            path: path_text,
-            document: document.clone(),
-            retained: std::sync::atomic::AtomicBool::new(false),
-        });
-        self.saved_input(document, actual, actual_cancel)?;
-        Ok(snapshot)
+        self.snapshot_saved(Some(bytes), document, actual, actual_cancel)
     }
 
     fn open_saved_document(
@@ -317,9 +282,9 @@ impl WorkbookEngine for FakeEngine {
         locale: &str,
         short_date: &str,
         timeout: Option<f64>,
-        document: &shell_contract::ipc::NativeSavedDocument,
-        actual: &shell_contract::ipc::NativeRequestOwner,
-        actual_cancel: &shell_contract::runtime::CancelToken,
+        document: &NativeSavedDocument,
+        actual: &NativeRequestOwner,
+        actual_cancel: &CancelToken,
     ) -> EngineResult<OpenedWorkbook> {
         let snapshot = snapshot
             .as_any()
@@ -341,14 +306,14 @@ impl WorkbookEngine for FakeEngine {
 
     fn snapshot_native_invocation(
         &self,
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        document: &NativeInvocationDocument,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
         fake_native_valid(document, cancel, pending)?;
         let path = match document.operation().selection() {
-            shell_contract::ipc::NativeInvocationSelection::HeadlessExport {
-                surface: shell_contract::Surface::Sheets,
+            NativeInvocationSelection::HeadlessExport {
+                surface: Surface::Sheets,
                 input,
                 ..
             } => input,
@@ -368,9 +333,9 @@ impl WorkbookEngine for FakeEngine {
     fn snapshot_native_bytes(
         &self,
         bytes: &[u8],
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        document: &NativeInvocationDocument,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> EngineResult<Arc<dyn NativeWorkbookSnapshot>> {
         fake_snapshot(bytes, "xlsx", document, cancel, pending)
     }
@@ -380,9 +345,9 @@ impl WorkbookEngine for FakeEngine {
         locale: &str,
         short_date: &str,
         timeout: Option<f64>,
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        document: &NativeInvocationDocument,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> EngineResult<OpenedWorkbook> {
         fake_native_valid(document, cancel, pending)?;
         let snapshot = snapshot
@@ -471,48 +436,26 @@ impl WorkbookEngine for FakeEngine {
         self.fails("readRange")?;
         Ok(self.answer("readRange"))
     }
-
-    fn read_formula_cells(&self, _request: &IpcValue) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.readFormulaCells".into()]);
-        Ok(self.answer("readFormulaCells"))
+    fn read_formula_cells(&self, _: &IpcValue) -> EngineResult<IpcValue> {
+        self.xlsx_query("readFormulaCells", &[])
     }
-
-    fn find_cells(&self, _request: &IpcValue) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.findCells".into()]);
-        Ok(self.answer("findCells"))
+    fn find_cells(&self, _: &IpcValue) -> EngineResult<IpcValue> {
+        self.xlsx_query("findCells", &[])
     }
-
-    fn read_row_outline(&self, _request: &IpcValue) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.readRowOutline".into()]);
-        Ok(self.answer("readRowOutline"))
+    fn read_row_outline(&self, _: &IpcValue) -> EngineResult<IpcValue> {
+        self.xlsx_query("readRowOutline", &[])
     }
-
-    fn read_media(&self, _request: &IpcValue) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.readMedia".into()]);
-        Ok(self.answer("readMedia"))
+    fn read_media(&self, _: &IpcValue) -> EngineResult<IpcValue> {
+        self.xlsx_query("readMedia", &[])
     }
-
     fn list_external_links(&self, path: &str, base_dir: &str) -> EngineResult<IpcValue> {
-        self.line(vec![
-            "xlsx.listExternalLinks".into(),
-            path.into(),
-            base_dir.into(),
-        ]);
-        Ok(self.answer("listExternalLinks"))
+        self.xlsx_query("listExternalLinks", &[path.into(), base_dir.into()])
     }
-
     fn update_external_links(&self, path: &str, base_dir: &str) -> EngineResult<IpcValue> {
-        self.line(vec![
-            "xlsx.updateExternalLinks".into(),
-            path.into(),
-            base_dir.into(),
-        ]);
-        Ok(self.answer("updateExternalLinks"))
+        self.xlsx_query("updateExternalLinks", &[path.into(), base_dir.into()])
     }
-
     fn read_external_link_usage(&self, path: &str) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.readExternalLinkUsage".into(), path.into()]);
-        Ok(self.answer("readExternalLinkUsage"))
+        self.xlsx_query("readExternalLinkUsage", &[path.into()])
     }
 
     fn recalc_cells(
@@ -552,13 +495,10 @@ impl WorkbookEngine for FakeEngine {
         pivot: &str,
         cache: &str,
     ) -> EngineResult<IpcValue> {
-        self.line(vec![
-            "xlsx.readPivotDefinition".into(),
-            snapshot.into(),
-            pivot.into(),
-            cache.into(),
-        ]);
-        Ok(self.answer("readPivotDefinition"))
+        self.xlsx_query(
+            "readPivotDefinition",
+            &[snapshot.into(), pivot.into(), cache.into()],
+        )
     }
 
     fn read_slicer_state(&self, snapshot: &str) -> EngineResult<IpcValue> {
@@ -574,8 +514,7 @@ impl WorkbookEngine for FakeEngine {
     }
 
     fn list_connections(&self, snapshot: &str) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.listConnections".into(), snapshot.into()]);
-        Ok(self.answer("listConnections"))
+        self.xlsx_query("listConnections", &[snapshot.into()])
     }
 
     fn refresh_connection(&self, snapshot: &str, id: &str) -> EngineResult<IpcValue> {
@@ -603,8 +542,7 @@ impl WorkbookEngine for FakeEngine {
     }
 
     fn read_queries(&self, snapshot: &str) -> EngineResult<IpcValue> {
-        self.line(vec!["xlsx.readQueries".into(), snapshot.into()]);
-        Ok(self.answer("readQueries"))
+        self.xlsx_query("readQueries", &[snapshot.into()])
     }
 
     fn read_redactions(&self, snapshot: &str) -> EngineResult<IpcValue> {
@@ -815,17 +753,16 @@ impl WorkbookEngine for FakeEngine {
         &self,
         html: &str,
         request: &IpcValue,
-        authority: super::engine::WorkbookPrintAuthority<'_>,
+        authority: WorkbookPrintAuthority<'_>,
     ) -> EngineResult<Vec<u8>> {
         match authority {
-            super::engine::WorkbookPrintAuthority::Interactive {
+            WorkbookPrintAuthority::Interactive {
                 origin,
                 destination,
                 cancel,
                 pending,
-            } => owned_fake_check(origin, destination, cancel, pending)
-                .map_err(crate::value::thrown)?,
-            super::engine::WorkbookPrintAuthority::NativeInvocation {
+            } => owned_fake_check(origin, destination, cancel, pending).map_err(thrown)?,
+            WorkbookPrintAuthority::NativeInvocation {
                 target,
                 owner,
                 cancel,
@@ -837,18 +774,14 @@ impl WorkbookEngine for FakeEngine {
                         .renderer()
                         .is_some_and(|renderer| renderer.same_generation(target.created()))
                 {
-                    return Err(crate::value::thrown(
-                        "The synthetic headless renderer was replaced",
-                    ));
+                    return Err(thrown("The synthetic headless renderer was replaced"));
                 }
                 target
                     .with_active(|| owned_fake_check(owner, owner, cancel, pending))
-                    .ok_or_else(|| {
-                        crate::value::thrown("The synthetic headless operation expired")
-                    })?
-                    .map_err(crate::value::thrown)?;
+                    .ok_or_else(|| thrown("The synthetic headless operation expired"))?
+                    .map_err(thrown)?;
             }
-            super::engine::WorkbookPrintAuthority::ExistingDocument {
+            WorkbookPrintAuthority::ExistingDocument {
                 binding,
                 participants,
                 cancel,
@@ -867,9 +800,8 @@ impl WorkbookEngine for FakeEngine {
                         Ok(())
                     },
                 )
-                .map_err(crate::value::thrown)?;
-                return result
-                    .ok_or_else(|| crate::value::thrown("The synthetic print was not admitted"))?;
+                .map_err(thrown)?;
+                return result.ok_or_else(|| thrown("The synthetic print was not admitted"))?;
             }
         }
         self.render_pdf(html, request)
@@ -1018,7 +950,7 @@ pub type Timer = (u64, Box<dyn FnOnce() + Send>);
 pub struct FakeShell {
     log: Option<Log>,
     script: Value,
-    os_shell: Option<shell_contract::hosts::OsShellHost>,
+    os_shell: Option<OsShellHost>,
     /// what `after` was asked to run, by delay
     pub timers: Mutex<Vec<Timer>>,
     pub opened: Mutex<Vec<(ViewId, String)>>,
@@ -1043,8 +975,10 @@ impl FakeShell {
     pub fn fire_oldest(&self, ms: u64) {
         let job = {
             let mut timers = self.timers.lock().unwrap();
-            let at = timers.iter().position(|(at, _)| *at == ms);
-            at.map(|at| timers.remove(at).1)
+            timers
+                .iter()
+                .position(|(at, _)| *at == ms)
+                .map(|at| timers.remove(at).1)
         };
         if let Some(job) = job {
             job();
@@ -1063,64 +997,108 @@ impl FakeShell {
             job();
         }
     }
-}
-
-fn log_open_generated(log: &Option<Log>, path: &str) {
-    if let Some(log) = log {
-        log.lock().unwrap().push(Value::Array(vec![
-            "shell.openGeneratedPath".into(),
-            path.into(),
-        ]));
+    fn saved_session_receipt(&self) -> SavedSessionReceipt {
+        match self
+            .script
+            .get("savedPublicationError")
+            .and_then(Value::as_str)
+        {
+            Some(message) => {
+                let message = message.to_owned();
+                SavedSessionReceipt::Pending(Box::new(move |done| done(Err(message))))
+            }
+            None => SavedSessionReceipt::NoPublication,
+        }
     }
-}
-
-fn check_written_input(
-    output: &shell_contract::ipc::SavedPublication,
-    written: Option<&NativeSavedInput>,
-) -> Result<(), String> {
-    if written.is_some_and(|input| !input.output().same_publication(output)) {
-        return Err("The synthetic saved input does not match the publication".into());
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_generated(
+        &self,
+        output: SavedPublication,
+        written: Option<NativeSavedInput>,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        reveal: bool,
+    ) -> Result<Box<dyn PreparedGeneratedPath>, String> {
+        if written.is_some_and(|input| !input.output().same_publication(&output)) {
+            return Err("The synthetic saved input does not match the publication".into());
+        }
+        let path = output
+            .path()
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "The synthetic generated path is not Unicode".to_owned())?;
+        let shell = if reveal {
+            Some(
+                self.os_shell
+                    .clone()
+                    .ok_or("Synthetic reveal host is unavailable")?,
+            )
+        } else {
+            None
+        };
+        let log = self.log.clone();
+        Ok(synthetic_generated(Box::new(move || {
+            let extra: Vec<_> = additional.iter().collect();
+            output.with_effect(
+                effects.as_ref(),
+                &participants,
+                &cancel,
+                &pending,
+                &extra,
+                &mut || {
+                    if let Some(log) = &log {
+                        log.lock().unwrap().push(Value::Array(vec![
+                            "shell.openGeneratedPath".into(),
+                            path.clone().into(),
+                        ]));
+                    }
+                    if let Some(shell) = &shell {
+                        shell.show_item_in_folder(Path::new(&path));
+                    }
+                    Ok(())
+                },
+            )?;
+            if reveal {
+                let receipt =
+                    committed_receipt(&output, participants, cancel, pending, additional, effects)?;
+                Ok(GeneratedPathOutcome::Opened(Arc::new(receipt)))
+            } else {
+                Ok(GeneratedPathOutcome::NotOpened)
+            }
+        })))
     }
-    Ok(())
-}
-
-fn generated_path(output: &shell_contract::ipc::SavedPublication) -> Result<String, String> {
-    output
-        .path()
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "The synthetic generated path is not Unicode".into())
 }
 
 /// What the shell's committed receipt binds for the publication's own authority.
 fn committed_receipt(
-    output: &shell_contract::ipc::SavedPublication,
-    participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    additional: Vec<shell_contract::runtime::CancelToken>,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-) -> Result<shell_contract::hosts::CommittedGeneratedPath, String> {
+    output: &SavedPublication,
+    participants: Vec<NativeRequestOwner>,
+    cancel: CancelToken,
+    pending: CancelToken,
+    additional: Vec<CancelToken>,
+    effects: OwnedEffectsHost,
+) -> Result<CommittedGeneratedPath, String> {
     match output {
-        shell_contract::ipc::SavedPublication::Native(native) => {
-            shell_contract::hosts::CommittedGeneratedPath::from_existing_document_save(
-                native.selection().clone(),
-                native.selection().binding().owner().clone(),
-                participants,
-                cancel,
-                pending,
-                additional,
-                effects,
-            )
-        }
-        shell_contract::ipc::SavedPublication::Renderer(renderer) => {
+        SavedPublication::Native(native) => CommittedGeneratedPath::from_existing_document_save(
+            native.selection().clone(),
+            native.selection().binding().owner().clone(),
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+        ),
+        SavedPublication::Renderer(renderer) => {
             let mut captured = participants;
             captured.extend_from_slice(renderer.participants());
             let mut controls = additional;
             controls.push(renderer.cancel().clone());
             controls.push(renderer.pending().clone());
             controls.extend_from_slice(renderer.additional());
-            shell_contract::hosts::CommittedGeneratedPath::from_loaded_target(
+            CommittedGeneratedPath::from_loaded_target(
                 renderer.origin().clone(),
                 renderer.destination().clone(),
                 renderer.destination().clone(),
@@ -1135,10 +1113,10 @@ fn committed_receipt(
 }
 
 fn owned_fake_check(
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
+    origin: &NativeRequestOwner,
+    destination: &NativeRequestOwner,
+    cancel: &CancelToken,
+    pending: &CancelToken,
 ) -> Result<(), String> {
     if cancel.is_cancelled() || pending.is_cancelled() {
         return Err("Save cancelled".into());
@@ -1169,85 +1147,54 @@ impl SheetsShell for FakeShell {
         &self,
         view: ViewId,
         path: String,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        then: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<String>, String>)>,
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
+        then: Box<dyn FnOnce(Result<SavedFile<String>, String>)>,
     ) {
         then(
             owned_fake_check(&origin, &destination, &cancel, &pending).map(|()| {
                 self.workbook_opened(view, &path);
-                let session = match self
-                    .script
-                    .get("savedPublicationError")
-                    .and_then(Value::as_str)
-                {
-                    Some(message) => {
-                        let message = message.to_owned();
-                        shell_contract::hosts::SavedSessionReceipt::Pending(Box::new(move |done| {
-                            done(Err(message))
-                        }))
-                    }
-                    None => shell_contract::hosts::SavedSessionReceipt::NoPublication,
-                };
-                shell_contract::hosts::SavedFile { path, session }
+                SavedFile {
+                    path,
+                    session: self.saved_session_receipt(),
+                }
             }),
         );
     }
     fn workbook_opened_existing_document(
         &self,
-        revision: shell_contract::ipc::NativeSaveRevisionAuthority,
-        expected_path: std::path::PathBuf,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        _on_revision: std::rc::Rc<
-            dyn Fn(&shell_contract::ipc::NativeSaveRevisionReceipt) -> Result<(), String>,
-        >,
-        done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>)>,
+        revision: NativeSaveRevisionAuthority,
+        expected_path: PathBuf,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        _on_revision: Rc<dyn Fn(&NativeSaveRevisionReceipt) -> Result<(), String>>,
+        done: Box<dyn FnOnce(Result<SavedFile<PathBuf>, String>)>,
     ) {
-        let extra: Vec<_> = additional.iter().collect();
-        let result = revision.snapshot().and_then(|snapshot| {
-            if snapshot.selection().path() != expected_path {
-                return Err("The native workbook save path changed".into());
-            }
-            effects
-                .with_native_save_revision_snapshot_effect(
-                    &snapshot,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &extra,
-                    &mut || {
-                        let recipient = participants
-                            .first()
-                            .ok_or("The saved workbook recipient is missing")?;
-                        self.workbook_opened(recipient.view, &expected_path.to_string_lossy());
-                        Ok(())
-                    },
-                )
-                .map(|()| {
-                    let session = match self
-                        .script
-                        .get("savedPublicationError")
-                        .and_then(Value::as_str)
-                    {
-                        Some(message) => {
-                            let message = message.to_owned();
-                            shell_contract::hosts::SavedSessionReceipt::Pending(Box::new(
-                                move |done| done(Err(message)),
-                            ))
-                        }
-                        None => shell_contract::hosts::SavedSessionReceipt::NoPublication,
-                    };
-                    shell_contract::hosts::SavedFile {
-                        path: expected_path,
-                        session,
-                    }
-                })
+        let result = crate::testkit::admit_save_revision(
+            &effects,
+            &revision,
+            &expected_path,
+            &participants,
+            &cancel,
+            &pending,
+            &additional,
+            "The native workbook save path changed",
+            |_| {
+                let recipient = participants
+                    .first()
+                    .ok_or("The saved workbook recipient is missing")?;
+                self.workbook_opened(recipient.view, &expected_path.to_string_lossy());
+                Ok(())
+            },
+        )
+        .map(|()| SavedFile {
+            path: expected_path,
+            session: self.saved_session_receipt(),
         });
         done(result);
     }
@@ -1260,10 +1207,10 @@ impl SheetsShell for FakeShell {
         &self,
         _parent: Option<WindowId>,
         file_name: &str,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        cancel: &CancelToken,
+        pending: &CancelToken,
     ) -> Result<Option<Box<dyn PasswordPrompt>>, String> {
         owned_fake_check(origin, destination, cancel, pending)?;
         self.line(vec!["shell.passwordPrompt".into(), file_name.into()]);
@@ -1356,22 +1303,21 @@ impl SheetsShell for FakeShell {
 
     fn write_new_document_owned(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        _admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        effects: &OwnedEffectsHost,
+        _admission: Admission,
         file_name: &str,
         bytes: &[u8],
-    ) -> Result<Option<(shell_contract::ipc::SavedPublication, NativeSavedInput)>, String> {
+    ) -> Result<Option<(SavedPublication, NativeSavedInput)>, String> {
         owned_fake_check(origin, destination, cancel, pending)?;
-        let view = destination.view;
         self.line(vec![
             "shell.writeNewDocument".into(),
-            view.0.into(),
+            destination.view.0.into(),
             file_name.into(),
             bytes.len().into(),
         ]);
@@ -1385,19 +1331,18 @@ impl SheetsShell for FakeShell {
         let Some(path) = scripted
             .and_then(|v| v.get("path"))
             .and_then(Value::as_str)
-            .map(std::path::PathBuf::from)
+            .map(PathBuf::from)
         else {
             return Ok(None);
         };
         // the shell writes into the project folder, which it has made; a later
         // document of the case may land on the same scripted path
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         let mut staged =
-            crate::staged::StagedOutput::prepare(&path, bytes.to_vec(), PublicationMode::Replace)
-                .map_err(|error| error.message)?;
-        let commit = staged.take().map_err(|error| error.message)?;
+            crate::staged::StagedOutput::prepare(&path, bytes.to_vec(), PublicationMode::Replace)?;
+        let commit = staged.take()?;
         let result = effects.publish_owned_staged_write(
             origin,
             destination,
@@ -1408,22 +1353,19 @@ impl SheetsShell for FakeShell {
             &path,
             commit,
         );
-        staged
-            .conclude(result)
-            .map(Some)
-            .map_err(|error| error.message)
+        staged.conclude(result).map(Some)
     }
 
     fn create_document_owned(
         &self,
         _request: IpcValue,
         view: ViewId,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        _effects: shell_contract::hosts::OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
+        origin: NativeRequestOwner,
+        destination: NativeRequestOwner,
+        cancel: CancelToken,
+        pending: CancelToken,
+        _effects: OwnedEffectsHost,
+        admission: Admission,
         then: Box<dyn FnOnce(Result<CreateDocumentAnswer, String>) + Send>,
     ) {
         let result = owned_fake_check(&origin, &destination, &cancel, &pending).and_then(|()| {
@@ -1433,11 +1375,7 @@ impl SheetsShell for FakeShell {
                 .map(serde_to_ipc)
                 .ok_or_else(|| "Document creation is unavailable in this host.".to_owned())?;
             self.line(vec!["shell.createDocument".into(), view.0.into()]);
-            main_core::packages::electron_utils::atomic_write::owned::admitted(
-                &admission,
-                move || answer,
-            )
-            .map_err(|error| error.message)
+            admitted(&admission, move || answer).map_err(|error| error.message)
         });
         then(result);
     }
@@ -1448,75 +1386,49 @@ impl SheetsShell for FakeShell {
     }
     fn open_generated_path_owned(
         &self,
-        output: shell_contract::ipc::SavedPublication,
+        output: SavedPublication,
         written: Option<NativeSavedInput>,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        _accepted: shell_contract::hosts::PdfReloadAccepted,
-        _wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-        check_written_input(&output, written.as_ref())?;
-        let path = generated_path(&output)?;
-        let log = self.log.clone();
-        Ok(synthetic_generated(Box::new(move || {
-            let extra: Vec<_> = additional.iter().collect();
-            output.with_effect(
-                effects.as_ref(),
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    log_open_generated(&log, &path);
-                    Ok(())
-                },
-            )?;
-            Ok(shell_contract::hosts::GeneratedPathOutcome::NotOpened)
-        })))
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        _accepted: PdfReloadAccepted,
+        _wake: GeneratedPathWake,
+    ) -> Result<Box<dyn PreparedGeneratedPath>, String> {
+        self.prepare_generated(
+            output,
+            written,
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            false,
+        )
     }
-
     fn export_pdf_written_owned(
         &self,
-        output: shell_contract::ipc::SavedPublication,
+        output: SavedPublication,
         written: Option<NativeSavedInput>,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        _accepted: shell_contract::hosts::PdfReloadAccepted,
-        _wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-        check_written_input(&output, written.as_ref())?;
-        let path = generated_path(&output)?;
-        let log = self.log.clone();
-        let shell = self
-            .os_shell
-            .clone()
-            .ok_or("Synthetic reveal host is unavailable")?;
-        Ok(synthetic_generated(Box::new(move || {
-            let extra: Vec<_> = additional.iter().collect();
-            output.with_effect(
-                effects.as_ref(),
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    log_open_generated(&log, &path);
-                    shell.show_item_in_folder(std::path::Path::new(&path));
-                    Ok(())
-                },
-            )?;
-            let receipt =
-                committed_receipt(&output, participants, cancel, pending, additional, effects)?;
-            Ok(shell_contract::hosts::GeneratedPathOutcome::Opened(
-                Arc::new(receipt),
-            ))
-        })))
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        additional: Vec<CancelToken>,
+        effects: OwnedEffectsHost,
+        _accepted: PdfReloadAccepted,
+        _wake: GeneratedPathWake,
+    ) -> Result<Box<dyn PreparedGeneratedPath>, String> {
+        self.prepare_generated(
+            output,
+            written,
+            participants,
+            cancel,
+            pending,
+            additional,
+            effects,
+            true,
+        )
     }
 
     fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) {
@@ -1539,26 +1451,21 @@ impl SheetsShell for FakeShell {
     fn short_date_pattern(&self) -> Result<String, String> {
         Ok("m/d/yyyy".into())
     }
-
     fn requested_locale(&self) -> String {
         "en".into()
     }
-
     fn delimited_import_limit(&self) -> f64 {
         self.script
             .get("importLimit")
             .and_then(Value::as_f64)
             .unwrap_or(256.0 * 1024.0 * 1024.0)
     }
-
     fn app_version(&self) -> String {
         "0.0.0-test".into()
     }
-
     fn after(&self, ms: u64, job: Box<dyn FnOnce() + Send>) {
         self.timers.lock().unwrap().push((ms, job));
     }
-
     fn template_fonts_dir(&self) -> String {
         "/fonts".into()
     }
@@ -1579,8 +1486,8 @@ pub struct FakeScreen {
 impl ScreenCapture for FakeScreen {
     fn media_access_status(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
+        origin: &NativeRequestOwner,
+        cancel: &CancelToken,
     ) -> Result<String, String> {
         owned_fake_check(origin, origin, cancel, cancel)?;
         let mut statuses = self.statuses.lock().unwrap();
@@ -1593,8 +1500,8 @@ impl ScreenCapture for FakeScreen {
 
     fn list_sources(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
+        origin: &NativeRequestOwner,
+        cancel: &CancelToken,
         exclude: Option<WindowId>,
     ) -> Result<Vec<ScreenSource>, String> {
         owned_fake_check(origin, origin, cancel, cancel)?;
@@ -1612,8 +1519,8 @@ impl ScreenCapture for FakeScreen {
 
     fn capture(
         &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
+        origin: &NativeRequestOwner,
+        cancel: &CancelToken,
         id: &str,
     ) -> Result<Option<ScreenImage>, String> {
         owned_fake_check(origin, origin, cancel, cancel)?;
@@ -1638,11 +1545,7 @@ pub fn insert_fakes(hosts: &mut Hosts, case: &Value) {
         script: script.clone(),
         sessions: AtomicU64::new(0),
         exit: Mutex::new(None),
-        effects: Mutex::new(
-            hosts
-                .get::<shell_contract::hosts::OwnedEffectsHost>()
-                .cloned(),
-        ),
+        effects: Mutex::new(hosts.get::<OwnedEffectsHost>().cloned()),
     });
     let statuses: Vec<String> = script
         .get("screenStatus")
@@ -1656,7 +1559,7 @@ pub fn insert_fakes(hosts: &mut Hosts, case: &Value) {
     let shell = Arc::new(FakeShell {
         log,
         script,
-        os_shell: hosts.get::<shell_contract::hosts::OsShellHost>().cloned(),
+        os_shell: hosts.get::<OsShellHost>().cloned(),
         timers: Mutex::new(Vec::new()),
         opened: Mutex::new(Vec::new()),
         uuids: AtomicU64::new(0),

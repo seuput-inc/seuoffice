@@ -351,22 +351,23 @@ impl DiagramShell for Fake {
         path: &str,
         done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<String>, String>)>,
     ) {
-        let result = effects
-            .with_owned_effect_many_extra(
-                origin,
-                participants,
-                cancel,
-                pending,
-                &additional.iter().collect::<Vec<_>>(),
-                &mut || {
-                    self.file_saved(destination.view, path);
-                    Ok(())
-                },
-            )
-            .map(|()| shell_contract::hosts::SavedFile {
-                path: path.to_owned(),
-                session: shell_contract::hosts::SavedSessionReceipt::NoPublication,
-            });
+        let result = crate::testkit::admit_owned_many(
+            effects,
+            origin,
+            None,
+            participants,
+            cancel,
+            pending,
+            additional,
+            || {
+                self.file_saved(destination.view, path);
+                Ok(())
+            },
+        )
+        .map(|()| shell_contract::hosts::SavedFile {
+            path: path.to_owned(),
+            session: shell_contract::hosts::SavedSessionReceipt::NoPublication,
+        });
         done(result);
     }
 
@@ -385,21 +386,20 @@ impl DiagramShell for Fake {
         done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<String>, String>)>,
     ) {
         let result = (|| {
-            let snapshot = revision.snapshot()?;
             let path = expected_path
                 .to_str()
                 .ok_or("The saved diagram path is not Unicode")?
                 .to_owned();
-            effects.with_native_save_revision_snapshot_effect(
-                &snapshot,
+            crate::testkit::admit_save_revision(
+                &effects,
+                &revision,
+                &expected_path,
                 &participants,
                 &cancel,
                 &pending,
-                &additional.iter().collect::<Vec<_>>(),
-                &mut || {
-                    if snapshot.selection().path() != expected_path {
-                        return Err("The native save destination changed".into());
-                    }
+                &additional,
+                "The native save destination changed",
+                |snapshot| {
                     self.file_saved(snapshot.selection().binding().owner().view, &path);
                     Ok(())
                 },

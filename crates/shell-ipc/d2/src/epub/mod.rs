@@ -41,14 +41,9 @@ use main_core::epub::store_handlers::{
 };
 use main_core::node_fs::NodeError;
 use main_core::packages::electron_utils::atomic_write::atomic_write_file;
-use main_core::packages::electron_utils::default_save_dir::{
-    PathProvider, Thrown, documents_dir_or_fallback,
-};
+use main_core::packages::electron_utils::default_save_dir::documents_dir_or_fallback;
 use main_core::packages::electron_utils::dialog_memory::{
-    Dialog, DialogMemory, show_save_dialog_with_memory,
-};
-use main_core::packages::electron_utils::message_box::{
-    MessageBox as BoxDialog, MessageBoxOptions, ParentWindow,
+    DialogMemory, show_save_dialog_with_memory,
 };
 use main_core::packages::electron_utils::safe_external_url::{
     SafeExternalUrlOptions, safe_external_url,
@@ -60,9 +55,9 @@ use main_core::packages::electron_utils::save_conflict::{
 use main_core::packages::i18n::Lang;
 use main_core::packages::pdf_structure::TranslationMode;
 use serde_json::Value;
-use shell_contract::hosts::{Dialogs, FileDialog, FileFilter, MessageBox};
+use shell_contract::hosts::MessageBox;
 use shell_contract::ipc::{CallContext, RegisterError, Reply, Responder, Target};
-use shell_contract::runtime::{AppPaths, PathName, Services};
+use shell_contract::runtime::{PathName, Services};
 use shell_contract::{
     Batch, ContentsHost, DialogsHost, DocumentEditors, IpcError, IpcValue, OsShellHost, Provided,
     Surface, ViewId, WindowId,
@@ -696,51 +691,10 @@ impl EpubStoreHandlerDeps for StoreDeps<'_> {
     }
 }
 
-/// Electron's `dialog` as `dialog-memory` calls it
-struct DialogAdapter<'a>(&'a dyn Dialogs);
-
-fn js_str<'a>(options: &'a JsObject<JsonValue>, key: &str) -> Option<&'a str> {
-    match options.get(key) {
-        Some(JsonValue::String(s)) => Some(s),
-        _ => None,
-    }
-}
-
-fn js_strings(v: Option<&JsonValue>) -> Vec<String> {
-    match v {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .filter_map(|i| match i {
-                JsonValue::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn file_dialog_of(options: &JsObject<JsonValue>) -> FileDialog {
-    let filters = match options.get("filters") {
-        Some(JsonValue::Array(filters)) => filters
-            .iter()
-            .filter_map(|f| match f {
-                JsonValue::Object(f) => Some(FileFilter {
-                    name: js_str(f, "name").unwrap_or("").to_owned(),
-                    extensions: js_strings(f.get("extensions")),
-                }),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    FileDialog {
-        title: js_str(options, "title").map(str::to_owned),
-        default_path: js_str(options, "defaultPath").map(PathBuf::from),
-        button_label: js_str(options, "buttonLabel").map(str::to_owned),
-        filters,
-        properties: js_strings(options.get("properties")),
-    }
-}
+use shell_ipc_common::adapters::{
+    HostDialog, HostMessageBox as Boxes, Parent, Paths as AppPathProvider,
+    file_dialog as file_dialog_of, picked_path,
+};
 
 fn js_object(entries: Vec<(&str, JsonValue)>) -> JsObject<JsonValue> {
     entries
@@ -749,111 +703,8 @@ fn js_object(entries: Vec<(&str, JsonValue)>) -> JsObject<JsonValue> {
         .collect()
 }
 
-fn js_path(path: &Path) -> JsonValue {
-    JsonValue::String(path.to_string_lossy().into_owned())
-}
-
-impl Dialog for DialogAdapter<'_> {
-    type Window = WindowId;
-    fn show_open_dialog(
-        &mut self,
-        parent: Option<&WindowId>,
-        options: &JsObject<JsonValue>,
-    ) -> JsonValue {
-        let picked = self.0.open(parent.copied(), &file_dialog_of(options));
-        JsonValue::Object(js_object(vec![
-            ("canceled", JsonValue::Bool(picked.is_none())),
-            (
-                "filePaths",
-                JsonValue::Array(
-                    picked
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|p| js_path(p))
-                        .collect(),
-                ),
-            ),
-        ]))
-    }
-    fn show_save_dialog(
-        &mut self,
-        parent: Option<&WindowId>,
-        options: &JsObject<JsonValue>,
-    ) -> JsonValue {
-        let picked = self.0.save(parent.copied(), &file_dialog_of(options));
-        JsonValue::Object(js_object(vec![
-            ("canceled", JsonValue::Bool(picked.is_none())),
-            (
-                "filePath",
-                picked.map_or(JsonValue::String(String::new()), |p| js_path(&p)),
-            ),
-        ]))
-    }
-}
-
-/// a save dialog's answer: the picked path, `None` when cancelled
 fn picked_file(result: &JsonValue) -> Option<String> {
-    let JsonValue::Object(result) = result else {
-        return None;
-    };
-    if result.get("canceled").is_some_and(JsonValue::truthy) {
-        return None;
-    }
-    match result.get("filePath") {
-        Some(JsonValue::String(path)) if !path.is_empty() => Some(path.clone()),
-        _ => None,
-    }
-}
-
-/// The window a save-conflict prompt sits over; a window the shell names is open
-struct Parent(WindowId);
-
-impl ParentWindow for Parent {
-    fn is_destroyed(&self) -> bool {
-        false
-    }
-}
-
-/// `dialog.showMessageBox` as `save-conflict` calls it
-struct Boxes<'a>(&'a dyn Dialogs);
-
-fn message_box_of(options: &MessageBoxOptions) -> MessageBox {
-    MessageBox {
-        kind: Some(options.kind.to_owned()),
-        title: options.title.clone(),
-        message: options.message.clone(),
-        detail: options.detail.clone(),
-        buttons: options.buttons.clone(),
-        default_id: Some(options.default_id as usize),
-        cancel_id: options.cancel_id.map(|id| id as usize),
-        checkbox_label: None,
-    }
-}
-
-impl BoxDialog<Parent> for Boxes<'_> {
-    fn show_message_box_over(&self, parent: &Parent, options: &MessageBoxOptions) -> f64 {
-        self.0
-            .message(Some(parent.0), &message_box_of(options))
-            .response as f64
-    }
-    fn show_message_box(&self, options: &MessageBoxOptions) -> f64 {
-        self.0.message(None, &message_box_of(options)).response as f64
-    }
-}
-
-/// `app.getPath(name)` for `documentsDirOrFallback`
-struct AppPathProvider<'a>(&'a dyn AppPaths);
-
-impl PathProvider for AppPathProvider<'_> {
-    fn get_path(&self, name: &str) -> Result<String, Thrown> {
-        let name = match name {
-            "documents" => PathName::Documents,
-            "home" => PathName::Home,
-            "userData" => PathName::UserData,
-            other => return Err(Thrown(format!("Failed to get '{other}' path"))),
-        };
-        Ok(self.0.path(name).to_string_lossy().into_owned())
-    }
+    picked_path(result, "filePath")
 }
 
 /// What a save's work off the core thread ended with
@@ -1404,7 +1255,7 @@ impl Epub {
         let parent = self.parent(view);
         let result = show_save_dialog_with_memory(
             &mut self.dialog_memory.lock().unwrap_or_else(|e| e.into_inner()),
-            &mut DialogAdapter(&*self.dialogs),
+            &mut HostDialog::none_only_cancel(&*self.dialogs),
             parent.as_ref(),
             &options,
             None,
@@ -2559,17 +2410,12 @@ pub(crate) fn fakes(hosts: &mut shell_contract::Hosts, case: &serde_json::Value)
 
 #[cfg(any(test, feature = "probe"))]
 thread_local! {
-    /// The outcome of the last waiting trigger: `None` while it waits
-    static OUTCOME: RefCell<Option<Reply>> = const { RefCell::new(None) };
+    static OUTCOME: crate::fake_support::trigger::OutcomeSlot =
+        const { crate::fake_support::trigger::OutcomeSlot::new() };
 }
 
 /// A `trigger` step of tools/ipc-diff (`d2/epub:<what>`): what the shell
 /// calls on the editor, by the TypeScript function's name in kebab case.
-/// `args` are that function's arguments after `contents`. A call that waits
-/// for the renderer (`request-save`, `request-close`, `read-text`,
-/// `save-to-path`) answers `undefined` at once; the `outcome` trigger then
-/// answers `null` while it waits, `{value}` or `{error}` once it settled.
-/// False for a name it does not know.
 #[cfg(any(test, feature = "probe"))]
 pub(crate) fn probe_trigger(
     what: &str,
@@ -2579,62 +2425,40 @@ pub(crate) fn probe_trigger(
     provided: &Rc<Provided>,
     then: shell_contract::editors::Then<IpcValue>,
 ) -> bool {
-    use shell_contract::editors::SaveMode;
+    use crate::fake_support::trigger::{OutcomeSlot, parent_window, save_mode, str_arg, text_arg};
     let what = what.strip_prefix("d2/epub:").unwrap_or(what);
     let Some(editors) = provided.all::<EpubEditors>().into_iter().next() else {
         return false;
     };
-    let arg = |i: usize| args.get(i).unwrap_or(&Value::Null);
-    let text = |i: usize| arg(i).as_str().unwrap_or("").to_owned();
-    /// starts a waiting call: its outcome lands in `OUTCOME`
     fn wait<T: 'static>(
         into: impl Fn(T) -> IpcValue + 'static,
     ) -> shell_contract::editors::Then<T> {
-        OUTCOME.with(|o| *o.borrow_mut() = None);
-        Box::new(move |r| OUTCOME.with(|o| *o.borrow_mut() = Some(r.map(into))))
+        OUTCOME.with(OutcomeSlot::clear);
+        Box::new(move |r| OUTCOME.with(|o| o.set(r.map(into))))
     }
     match what {
-        // createEpubView(openPath)
-        "open-view" => editors.open_view(view, arg(0).as_str().map(Path::new)),
-        // requestEpubSave(contents, mode)
-        "request-save" => {
-            let mode = if arg(0).as_str() == Some("saveAs") {
-                SaveMode::SaveAs
-            } else {
-                SaveMode::Save
-            };
-            editors.request_save(view, mode, wait(IpcValue::Bool))
-        }
-        // requestEpubClose(contents, parent)
+        "open-view" => editors.open_view(view, str_arg(args, 0).map(Path::new)),
+        "request-save" => editors.request_save(view, save_mode(args, 0), wait(IpcValue::Bool)),
         "request-close" => {
-            let parent = arg(0).as_u64().map(|w| WindowId(w as u32));
-            editors.request_close(view, parent, wait(IpcValue::Bool))
+            editors.request_close(view, parent_window(args, 0), wait(IpcValue::Bool))
         }
-        // epubReadText(contents)
         "read-text" => editors.read_text(view, wait(IpcValue::String)),
-        // epubSaveToPath(contents, filePath)
-        "save-to-path" => {
-            editors.save_to_path(view, PathBuf::from(text(0)), wait(|()| IpcValue::Undefined))
-        }
-        "outcome" => {
-            let value = match OUTCOME.with(|o| o.borrow().clone()) {
-                None => IpcValue::Null,
-                Some(Ok(value)) => kit::obj([("value", value)]),
-                Some(Err(e)) => kit::obj([("error", e.to_string().into_ipc())]),
-            };
-            return answer(then, value);
-        }
-        // epubFileRenamed(contents, oldPath, newPath)
-        "file-renamed" => editors.file_renamed(view, Path::new(&text(0)), Path::new(&text(1))),
-        // sendEpubMenuCommand(contents, command)
-        "menu-command" => editors.menu_command(view, &text(0)),
-        // epubIsDirty(wcId)
+        "save-to-path" => editors.save_to_path(
+            view,
+            PathBuf::from(text_arg(args, 0)),
+            wait(|()| IpcValue::Undefined),
+        ),
+        "outcome" => return answer(then, OUTCOME.with(OutcomeSlot::value)),
+        "file-renamed" => editors.file_renamed(
+            view,
+            Path::new(&text_arg(args, 0)),
+            Path::new(&text_arg(args, 1)),
+        ),
+        "menu-command" => editors.menu_command(view, &text_arg(args, 0)),
         "is-dirty" => return answer(then, IpcValue::Bool(editors.is_dirty(view))),
-        // epubIsTranslationLocked(wcId)
         "is-translation-locked" => {
             return answer(then, IpcValue::Bool(editors.is_translation_locked(view)));
         }
-        // epubFilePath(wcId)
         "file-path" => {
             let path = editors.document_path(view);
             return answer(

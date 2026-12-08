@@ -15,8 +15,7 @@ use main_core::packages::electron_utils::recovery_contract::{
 };
 use main_core::packages::electron_utils::recovery_store::{
     RecoveryAdoptOptions, RecoveryAdoptPlan, RecoveryCopyState, RecoveryDeleteReason,
-    RecoveryIdentity, RecoveryPinnedRead, RecoveryStore, RecoveryStoreOptions,
-    create_recovery_store, recovery_copy_path,
+    RecoveryIdentity, RecoveryPinnedRead, RecoveryStore, recovery_copy_path,
 };
 use main_core::shell::renderer_disposal::Failure;
 use shell_contract::ViewId;
@@ -866,21 +865,10 @@ pub(super) fn untitled(
                     let shell = shell.clone();
                     let root = root.clone();
                     let plan = owned::admitted(&admit, move || {
-                        let guard = shared
-                            .try_lock()
-                            .map_err(|_| error("the recovery store is busy"))?;
-                        let dir = || root.clone();
-                        let now = || shell.now_ms();
-                        let uuid = || shell.random_uuid();
-                        let store = create_recovery_store(
-                            RecoveryStoreOptions {
-                                user_data_dir: &dir,
-                                now_ms: &now,
-                                random_uuid: &uuid,
-                            },
-                            &guard,
-                        );
-                        store.prepare_delete(&previous, RecoveryDeleteReason::ClosedClean)
+                        super::recovery::try_with_store(&shared, &root, &shell, |store| {
+                            store.prepare_delete(&previous, RecoveryDeleteReason::ClosedClean)
+                        })
+                        .ok_or_else(|| error("the recovery store is busy"))?
                     })
                     .map_err(|error| error.message)?
                     .map_err(|error| error.message)?;
@@ -894,21 +882,13 @@ pub(super) fn untitled(
                 let clear_shell = shell.clone();
                 let clear_root = root.clone();
                 owned::admitted(&admit, move || {
-                    let guard = clear_shared
-                        .try_lock()
-                        .map_err(|_| error("the recovery store is busy"))?;
-                    let dir = || clear_root.clone();
-                    let now = || clear_shell.now_ms();
-                    let uuid = || clear_shell.random_uuid();
-                    let store = create_recovery_store(
-                        RecoveryStoreOptions {
-                            user_data_dir: &dir,
-                            now_ms: &now,
-                            random_uuid: &uuid,
-                        },
-                        &guard,
-                    );
-                    store.clear_discarded(&identity_for_clear)
+                    super::recovery::try_with_store(
+                        &clear_shared,
+                        &clear_root,
+                        &clear_shell,
+                        |store| store.clear_discarded(&identity_for_clear),
+                    )
+                    .ok_or_else(|| error("the recovery store is busy"))?
                 })
                 .map_err(|error| error.message)?
                 .map_err(|error| error.message)?;

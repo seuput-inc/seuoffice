@@ -7,52 +7,30 @@
 //! send the renderer's answer next; the `outcome` trigger then answers `null`
 //! while it waits, `{value}` or `{error}` once it settled.
 
-use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
 use main_core::packages::electron_utils::recovery_contract::{
     RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
 };
-use main_core::packages::electron_utils::recovery_store::RecoveryIdentity;
 use serde_json::Value;
 use shell_contract::editors::Then;
-use shell_contract::ipc::Reply;
 use shell_contract::runtime::Services;
-use shell_contract::{DocumentEditors, IpcValue, Provided, SaveMode, ViewId, WindowId};
+use shell_contract::{DocumentEditors, IpcValue, Provided, ViewId};
 
 use super::{HEADLESS_TIMEOUT_MS, HwpEditors, UntitledOption};
-use crate::kit::{IntoIpc, obj};
-
-/// `{ kind, filePath }` or `{ kind, untitledId, ext }`, as recovery.ts builds them
-fn identity(identity: Option<RecoveryIdentity>) -> IpcValue {
-    match identity {
-        None => IpcValue::Null,
-        Some(RecoveryIdentity::File(f)) => obj([
-            ("kind", f.kind.into_ipc()),
-            ("filePath", f.file_path.into_ipc()),
-        ]),
-        Some(RecoveryIdentity::Untitled(u)) => obj([
-            ("kind", u.kind.into_ipc()),
-            ("untitledId", u.untitled_id.into_ipc()),
-            ("ext", u.ext.into_ipc()),
-        ]),
-    }
-}
+use crate::fake_support::trigger::{
+    OutcomeSlot, parent_window, recovery_identity_ipc, save_mode, str_arg as text,
+};
+use crate::kit::IntoIpc;
 
 thread_local! {
-    /// The outcome of the last waiting trigger: `None` while it waits
-    static OUTCOME: RefCell<Option<Reply>> = const { RefCell::new(None) };
+    static OUTCOME: OutcomeSlot = const { OutcomeSlot::new() };
 }
 
-/// Starts a waiting call: its outcome lands in `OUTCOME`
 fn wait<T: 'static>(into: impl Fn(T) -> IpcValue + 'static) -> Then<T> {
-    OUTCOME.with(|o| *o.borrow_mut() = None);
-    Box::new(move |r| OUTCOME.with(|o| *o.borrow_mut() = Some(r.map(into))))
-}
-
-fn text(args: &Value, i: usize) -> Option<&str> {
-    args.get(i).and_then(Value::as_str)
+    OUTCOME.with(OutcomeSlot::clear);
+    Box::new(move |r| OUTCOME.with(|o| o.set(r.map(into))))
 }
 
 /// Runs `what` on the Hangul editors; false (and `then` dropped) for a name
@@ -87,19 +65,11 @@ pub(crate) fn probe_trigger(
             done(then)
         }
         "request-save" => {
-            let mode = match text(args, 0) {
-                Some("saveAs") => SaveMode::SaveAs,
-                _ => SaveMode::Save,
-            };
-            editors.request_save(view, mode, wait(IntoIpc::into_ipc));
+            editors.request_save(view, save_mode(args, 0), wait(IntoIpc::into_ipc));
             done(then)
         }
         "request-close" => {
-            let parent = args
-                .get(0)
-                .and_then(Value::as_u64)
-                .map(|w| WindowId(w as u32));
-            editors.request_close(view, parent, wait(IntoIpc::into_ipc));
+            editors.request_close(view, parent_window(args, 0), wait(IntoIpc::into_ipc));
             done(then)
         }
         "read-text" => {
@@ -122,7 +92,7 @@ pub(crate) fn probe_trigger(
         }
         "is-dirty" => then(Ok(editors.is_dirty(view).into_ipc())),
         "memo-modal-open" => then(Ok(editors.memo_modal_open(view).into_ipc())),
-        "recovery-identity" => then(Ok(identity(editors.recovery_identity(view)))),
+        "recovery-identity" => then(Ok(recovery_identity_ipc(editors.recovery_identity(view)))),
         "set-recovery-title" => {
             editors.set_recovery_title(view, text(args, 0).unwrap_or(""));
             done(then)
@@ -172,14 +142,7 @@ pub(crate) fn probe_trigger(
             );
             done(then)
         }
-        "outcome" => {
-            let value = match OUTCOME.with(|o| o.borrow().clone()) {
-                None => IpcValue::Null,
-                Some(Ok(value)) => obj([("value", value)]),
-                Some(Err(e)) => obj([("error", e.to_string().into_ipc())]),
-            };
-            then(Ok(value))
-        }
+        "outcome" => then(Ok(OUTCOME.with(OutcomeSlot::value))),
         _ => return false,
     }
     true
@@ -195,6 +158,7 @@ mod tests {
     use shell_contract::{IpcError, Surface};
 
     use super::*;
+    use crate::kit::obj;
     use crate::testing::Rt;
 
     fn rt() -> Rt {

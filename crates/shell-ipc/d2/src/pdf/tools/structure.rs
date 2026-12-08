@@ -1128,11 +1128,29 @@ impl Structure {
     }
 
     pub fn entries(&self) -> Vec<Entry> {
-        let mut out = Vec::new();
-        let me = self.clone();
-        out.push(kit::invoke("pdf:structure-pick-target", move |cx, args| {
-            Ok(me.pick_target(cx.sender.view, args.get(0)))
-        }));
+        let mut out = shell_ipc_common::ipc_routes!(self.clone(), {
+            invoke "pdf:structure-pick-target" => |me, cx, args| {
+                Ok(me.pick_target(cx.sender.view, args.get(0)))
+            },
+            invoke "pdf:structure-cancel" => |me, cx, args| {
+                Ok(args
+                    .str(0)
+                    .is_some_and(|id| is_job_id(id) && me.ctx.runner.cancel(cx.sender.view, id))
+                    .into_ipc())
+            },
+            later "pdf:store-doc-hash" => |me, cx, args, r| {
+                me.store_doc_hash(cx.sender.view, args.get(0), r)
+            },
+            later "pdf:store-write" => |me, cx, args, r| {
+                me.store_write(cx.sender.view, args.get(0), r)
+            },
+            later "pdf:store-migrate" => |me, cx, args, r| {
+                me.store_migrate(cx.sender.view, args.get(0), r)
+            },
+            later "pdf:store-page-fingerprints" => |me, cx, args, r| {
+                me.store_page_fingerprints(cx.sender.view, args.get(0), r)
+            },
+        });
         type Job = fn(&Structure, ViewId, IpcValue, Responder);
         let jobs: [(&'static str, Job); 5] = [
             ("pdf:structure-tree", Structure::tree),
@@ -1147,35 +1165,9 @@ impl Structure {
                 f(&me, cx.sender.view, args.take(0), r)
             }));
         }
-        let me = self.clone();
-        out.push(kit::invoke("pdf:structure-cancel", move |cx, args| {
-            Ok(args
-                .str(0)
-                .is_some_and(|id| is_job_id(id) && me.ctx.runner.cancel(cx.sender.view, id))
-                .into_ipc())
-        }));
-        let me = self.clone();
-        out.push(kit::invoke_later(
-            "pdf:store-doc-hash",
-            move |cx, args, r| me.store_doc_hash(cx.sender.view, args.get(0), r),
-        ));
-        let me = self.clone();
-        out.push(kit::invoke_later("pdf:store-write", move |cx, args, r| {
-            me.store_write(cx.sender.view, args.get(0), r)
-        }));
-        let me = self.clone();
-        out.push(kit::invoke_later(
-            "pdf:store-migrate",
-            move |cx, args, r| me.store_migrate(cx.sender.view, args.get(0), r),
-        ));
-        let me = self.clone();
-        out.push(kit::invoke_later(
-            "pdf:store-page-fingerprints",
-            move |cx, args, r| me.store_page_fingerprints(cx.sender.view, args.get(0), r),
-        ));
         // the reads that take a known document hash and one call's arguments
         type Read = fn(&Args, String) -> Result<Reader, IpcValue>;
-        let reads: [(&'static str, Read); 11] = [
+        let reads: [(&'static str, Read); 12] = [
             ("pdf:store-ai-read-pages", read_ai_read_pages),
             ("pdf:store-translations", read_translations),
             ("pdf:store-translation", read_translation),
@@ -1187,11 +1179,9 @@ impl Structure {
             ("pdf:store-latest-highlight", read_latest_highlight),
             ("pdf:store-insights", read_insights),
             ("pdf:store-delete-counts", read_delete_counts),
+            ("pdf:store-translation-recency", read_translation_recency),
         ];
-        for (channel, f) in reads.into_iter().chain([(
-            "pdf:store-translation-recency",
-            read_translation_recency as Read,
-        )]) {
+        for (channel, f) in reads {
             let me = self.clone();
             out.push(kit::invoke_later(channel, move |cx, args, r| {
                 let Some(doc_hash) = me.knows(cx.sender.view, args.get(0)) else {
