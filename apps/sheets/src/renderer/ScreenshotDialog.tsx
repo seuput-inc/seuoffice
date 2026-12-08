@@ -1,13 +1,8 @@
 import { useEffect, useState } from 'react'
 
 import type { ScreenSourcesResult } from '../shared/desktop-api'
+import { DialogFrame } from './DialogFrame'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
-
-/// Excel's Insert → Screenshot: a picker over the OS's capturable surfaces.
-/// Screens first, then other windows (our own window is excluded by the main
-/// process). Picking one grabs a full-resolution frame and inserts it as a
-/// floating picture at the selection.
 
 type LoadState =
   | { phase: 'loading' }
@@ -95,50 +90,41 @@ export function ScreenshotDialog({
       </>
     )
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog screenshot-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgScreenshotTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgScreenshotTitle')}</header>
-        <section className="dialog-body">
-          {state.phase === 'loading' && <p className="dialog-note">{t('dlgScreenshotLoading')}</p>}
-          {state.phase === 'denied' && <p className="dialog-note">{t('dlgScreenshotDenied')}</p>}
-          {state.phase === 'ready' && (
-            <>
-              {section(
-                t('dlgScreenshotScreens'),
-                state.sources.filter((source) => source.kind === 'screen'),
-              )}
-              {section(
-                t('dlgScreenshotWindows'),
-                state.sources.filter((source) => source.kind === 'window'),
-              )}
-              {state.sources.length === 0 && !failed && (
-                <p className="dialog-note">{t('dlgScreenshotEmpty')}</p>
-              )}
-            </>
+    <DialogFrame
+      title={t('appScreenshot')}
+      className="format-cells-dialog screenshot-dialog"
+      actionVariant="primary-action"
+      onClose={onClose}
+      cancelLabel={t('close')}
+      extraActions={
+        <button
+          className="secondary"
+          disabled={state.phase === 'loading' || capturingId !== null}
+          onClick={() => setRefreshTick((tick) => tick + 1)}
+        >
+          {t('appRefresh')}
+        </button>
+      }
+    >
+      {state.phase === 'loading' && <p className="dialog-note">{t('dlgScreenshotLoading')}</p>}
+      {state.phase === 'denied' && <p className="dialog-note">{t('dlgScreenshotDenied')}</p>}
+      {state.phase === 'ready' && (
+        <>
+          {section(
+            t('dlgScreenshotScreens'),
+            state.sources.filter((source) => source.kind === 'screen'),
           )}
-          {failed && <p className="dialog-note">{t('dlgScreenshotFailed')}</p>}
-        </section>
-        <div className="dialog-actions">
-          <button
-            className="secondary"
-            disabled={state.phase === 'loading' || capturingId !== null}
-            onClick={() => setRefreshTick((tick) => tick + 1)}
-          >
-            {t('dlgScreenshotRefresh')}
-          </button>
-          <button className="secondary" onClick={onClose}>
-            {t('dlgClose')}
-          </button>
-        </div>
-      </div>
-    </div>
+          {section(
+            t('dlgScreenshotWindows'),
+            state.sources.filter((source) => source.kind === 'window'),
+          )}
+          {state.sources.length === 0 && !failed && (
+            <p className="dialog-note">{t('dlgScreenshotEmpty')}</p>
+          )}
+        </>
+      )}
+      {failed && <p className="dialog-note">{t('dlgScreenshotFailed')}</p>}
+    </DialogFrame>
   )
 }

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { AgentToolCall, AgentToolDef } from '@seuoffice/agent-core'
+import { param, type AgentToolCall, type AgentToolDef } from '@seuoffice/agent-core'
 import {
   copyTargetBounds,
   describeOperationErrors,
@@ -292,235 +292,147 @@ const MAX_READ_FORMAT_CELLS = 200
 const MAX_FIND_RESULTS = 200
 const DEFAULT_FIND_RESULTS = 50
 
+const toolDef = (
+  name: string,
+  description: string,
+  properties: Record<string, Record<string, unknown>> = {},
+  required: string[] = [],
+): AgentToolDef => ({
+  name,
+  description,
+  inputSchema: { type: 'object', properties, required },
+})
+const pStr = (description: string) => param.string({ description })
+const SHEET_ID_READ = pStr(
+  'Sheet to read from (id from get_workbook_context); reads the active sheet when omitted',
+)
+const SHEET_ID_TARGET = pStr('Target sheet id; defaults to the active sheet')
+const SHEET_ID_LIVES = pStr('Sheet the cell lives on; defaults to the active sheet')
+
 export const WORKBOOK_TOOLS: AgentToolDef[] = [
-  {
-    name: 'get_workbook_context',
-    description:
-      'Get a workbook overview: all sheets (id/name/data-extent rows-columns), active sheet, current selection, known non-empty cell addresses. ' +
+  toolDef(
+    'get_workbook_context',
+    'Get a workbook overview: all sheets (id/name/data-extent rows-columns), active sheet, current selection, known non-empty cell addresses. ' +
       'For data-size questions (how many rows / how much data), answer from the data extent here instead of reading block by block; use read_range or read_cells when concrete values are needed.',
-    inputSchema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'read_range',
-    description:
-      'Read current values/formulas by rectangular range, returning a grid with row numbers and column letters. ' +
+  ),
+  toolDef(
+    'read_range',
+    'Read current values/formulas by rectangular range, returning a grid with row numbers and column letters. ' +
       'The requested range is not the worksheet data extent: never infer total row or record count from its ending row; use get_workbook_context. ' +
       'This is the preferred way to read data; max 2000 cells — read larger regions in multiple calls.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        range: {
-          type: 'string',
-          description: 'Range like "A1:D20"; a single cell like "B2" is also accepted',
-        },
-        sheetId: {
-          type: 'string',
-          description:
-            'Sheet to read from (id from get_workbook_context); reads the active sheet when omitted',
-        },
-      },
-      required: ['range'],
+    {
+      range: pStr('Range like "A1:D20"; a single cell like "B2" is also accepted'),
+      sheetId: SHEET_ID_READ,
     },
-  },
-  {
-    name: 'aggregate_range',
-    description:
-      'Compute statistics for a range without reading or modifying it cell by cell: non-empty count, distinct-value count, ' +
+    ['range'],
+  ),
+  toolDef(
+    'aggregate_range',
+    'Compute statistics for a range without reading or modifying it cell by cell: non-empty count, distinct-value count, ' +
       'numeric sum/average/min/max, and the most frequent values. Handles very large ranges (up to 1,000,000 cells) efficiently. ' +
       'ALWAYS use this for questions like "how many distinct suppliers/customers", value distributions, or column totals on large sheets — ' +
       'never loop read_range over big data and never write COUNTIF/SUMPRODUCT distinct-count formulas (they are rejected as too expensive). ' +
       'Aggregate one column at a time for meaningful distinct counts.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        range: {
-          type: 'string',
-          description: 'Range like "D2:D88588" (typically one column, excluding the header)',
-        },
-        sheetId: {
-          type: 'string',
-          description: 'Target sheet id; the active sheet when omitted',
-        },
-        topValues: {
-          type: 'number',
-          description: 'How many most-frequent values to return (0-50, default 10)',
-        },
-      },
-      required: ['range'],
+    {
+      range: pStr('Range like "D2:D88588" (typically one column, excluding the header)'),
+      sheetId: pStr('Target sheet id; the active sheet when omitted'),
+      topValues: param.number({
+        description: 'How many most-frequent values to return (0-50, default 10)',
+      }),
     },
-  },
-  {
-    name: 'load_guide',
-    description:
-      'Load operation guide documents into context (field definitions, conventions, common mistakes). Except for the most basic single-cell reads/writes, load the relevant guides before generating propose_operations; several can be loaded at once. ' +
+    ['range'],
+  ),
+  toolDef(
+    'load_guide',
+    'Load operation guide documents into context (field definitions, conventions, common mistakes). Except for the most basic single-cell reads/writes, load the relevant guides before generating propose_operations; several can be loaded at once. ' +
       `Available guides: ${guideCatalogSummary()}`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        guides: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Guide names to load, e.g. ["writing","formatting"]',
-        },
-      },
-      required: ['guides'],
+    {
+      guides: param.array(param.string(), {
+        description: 'Guide names to load, e.g. ["writing","formatting"]',
+      }),
     },
-  },
-  {
-    name: 'read_formats',
-    description:
-      'Read explicit cell formats in a range (bold/italic/underline/colors/number format/alignment/borders); only formatted cells are returned. ' +
+    ['guides'],
+  ),
+  toolDef(
+    'read_formats',
+    'Read explicit cell formats in a range (bold/italic/underline/colors/number format/alignment/borders); only formatted cells are returned. ' +
       'Use when you need to "reuse the format from somewhere" or inspect current formatting; max 200 cells.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        range: { type: 'string', description: 'Range like "A1:D20"' },
-        sheetId: {
-          type: 'string',
-          description:
-            'Sheet to read from (id from get_workbook_context); reads the active sheet when omitted',
-        },
-      },
-      required: ['range'],
-    },
-  },
-  {
-    name: 'read_sheet_features',
-    description:
-      "Read a worksheet's feature state: AutoFilter (range and column criteria), conditional formatting rules, data validation rules, defined names, " +
+    { range: pStr('Range like "A1:D20"'), sheetId: SHEET_ID_READ },
+    ['range'],
+  ),
+  toolDef(
+    'read_sheet_features',
+    "Read a worksheet's feature state: AutoFilter (range and column criteria), conditional formatting rules, data validation rules, defined names, " +
       'freeze panes, hidden/protected status, shapes and images, and page setup pending save this session. ' +
       'Read the current state before modifying or clearing any of these existing settings — never change them blindly.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        sheetId: {
-          type: 'string',
-          description: 'Target sheet id; reads the active sheet when omitted',
-        },
-      },
-      required: [],
+    { sheetId: pStr('Target sheet id; reads the active sheet when omitted') },
+  ),
+  toolDef(
+    'read_cells',
+    'Read current values/formulas of specific scattered cells (use read_range for contiguous regions). Always read the affected cells before writing — never assume their contents.',
+    {
+      addresses: param.array(param.string(), {
+        description: 'List of cell addresses, e.g. ["A1","B2"], max 100',
+      }),
+      sheetId: SHEET_ID_READ,
     },
-  },
-  {
-    name: 'read_cells',
-    description:
-      'Read current values/formulas of specific scattered cells (use read_range for contiguous regions). Always read the affected cells before writing — never assume their contents.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        addresses: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of cell addresses, e.g. ["A1","B2"], max 100',
-        },
-        sheetId: {
-          type: 'string',
-          description:
-            'Sheet to read from (id from get_workbook_context); reads the active sheet when omitted',
-        },
-      },
-      required: ['addresses'],
-    },
-  },
-  {
-    name: 'find_cells',
-    description:
-      'Search the whole workbook (or one sheet) for cells whose value or formula matches a query; returns Sheet!Address with the cell content. ' +
+    ['addresses'],
+  ),
+  toolDef(
+    'find_cells',
+    'Search the whole workbook (or one sheet) for cells whose value or formula matches a query; returns Sheet!Address with the cell content. ' +
       'Plain text matches as a case-insensitive substring; regex=true treats the query as a case-insensitive JavaScript regex; ' +
       'errors_only=true finds formula error cells (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!) and query may then be omitted. ' +
       'For formula cells the matched value is the last calculated value. Prefer this over paging read_range when locating data or auditing errors.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'Text or regex to find; may be omitted only when errors_only=true',
-        },
-        regex: {
-          type: 'boolean',
-          description: 'Treat query as a JavaScript regex (default false)',
-        },
-        look_in: {
-          type: 'string',
-          enum: ['values', 'formulas', 'both'],
-          default: 'both',
+    {
+      query: pStr('Text or regex to find; may be omitted only when errors_only=true'),
+      regex: param.boolean({ description: 'Treat query as a JavaScript regex (default false)' }),
+      look_in: {
+        ...param.enum(['values', 'formulas', 'both'], {
           description: 'What to match against (default both)',
-        },
-        sheetId: {
-          type: 'string',
-          description: 'Restrict the search to one sheet; searches every sheet when omitted',
-        },
-        errors_only: {
-          type: 'boolean',
-          description: 'Find cells whose calculated value is a formula error (default false)',
-        },
-        max_results: {
-          type: 'integer',
-          description: `Maximum matches returned, default ${DEFAULT_FIND_RESULTS}, max ${MAX_FIND_RESULTS}`,
-        },
+        }),
+        default: 'both',
       },
-      required: [],
+      sheetId: pStr('Restrict the search to one sheet; searches every sheet when omitted'),
+      errors_only: param.boolean({
+        description: 'Find cells whose calculated value is a formula error (default false)',
+      }),
+      max_results: param.integer({
+        description: `Maximum matches returned, default ${DEFAULT_FIND_RESULTS}, max ${MAX_FIND_RESULTS}`,
+      }),
     },
-  },
-  {
-    name: 'select_range',
-    description:
-      "Select a range in the grid and scroll the user's view to it, activating its sheet. " +
+  ),
+  toolDef(
+    'select_range',
+    "Select a range in the grid and scroll the user's view to it, activating its sheet. " +
       'Pure view navigation — changes no data, but it does replace whatever the user had selected. ' +
       'Use it only when they asked to be moved ("take me there", "select those rows"); to merely point at a ' +
       'location, cite it as [C42](sheetnav://C42) in your reply and let them click.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        range: {
-          type: 'string',
-          description: 'Range like "A1:D20"; a single cell is also accepted',
-        },
-        sheetId: { type: 'string', description: 'Target sheet id; defaults to the active sheet' },
-      },
-      required: ['range'],
+    {
+      range: pStr('Range like "A1:D20"; a single cell is also accepted'),
+      sheetId: SHEET_ID_TARGET,
     },
-  },
-  {
-    name: 'trace_precedents',
-    description:
-      'List the cells/ranges a formula reads (its precedents) with their current values, flagging any precedent that itself holds an error value — ' +
+    ['range'],
+  ),
+  toolDef(
+    'trace_precedents',
+    'List the cells/ranges a formula reads (its precedents) with their current values, flagging any precedent that itself holds an error value — ' +
       'the first step when diagnosing a broken formula ("why is C10 #DIV/0!?"). Depth 1; call again on a suspect precedent to walk further up the chain. ' +
       'Defined names are not expanded — resolve them via read_sheet_features and trace their ranges directly.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        address: { type: 'string', description: 'Formula cell to audit, e.g. "C10"' },
-        sheetId: {
-          type: 'string',
-          description: 'Sheet the cell lives on; defaults to the active sheet',
-        },
-      },
-      required: ['address'],
-    },
-  },
-  {
-    name: 'trace_dependents',
-    description:
-      'Find every formula in the workbook (all sheets) that reads a given cell — its dependents. ' +
+    { address: pStr('Formula cell to audit, e.g. "C10"'), sheetId: SHEET_ID_LIVES },
+    ['address'],
+  ),
+  toolDef(
+    'trace_dependents',
+    'Find every formula in the workbook (all sheets) that reads a given cell — its dependents. ' +
       'Use before changing or deleting a cell to see what would break, or to follow how an error value propagates downstream. ' +
       'Dependents that reach the cell only through a defined name are not detected.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        address: { type: 'string', description: 'Target cell, e.g. "B2"' },
-        sheetId: {
-          type: 'string',
-          description: 'Sheet the cell lives on; defaults to the active sheet',
-        },
-      },
-      required: ['address'],
-    },
-  },
-  {
-    name: 'propose_operations',
-    description:
-      'Submit a batch of change operations, applied to the workbook immediately (the user can roll back with the [Undo] button or ⌘Z). Basic operations: ' +
+    { address: pStr('Target cell, e.g. "B2"'), sheetId: SHEET_ID_LIVES },
+    ['address'],
+  ),
+  toolDef(
+    'propose_operations',
+    'Submit a batch of change operations, applied to the workbook immediately (the user can roll back with the [Undo] button or ⌘Z). Basic operations: ' +
       '{op:"set_cell",sheetId,address,value} | {op:"set_formula",sheetId,address,formula(starts with =)} | ' +
       '{op:"clear_cell",sheetId,address} | {op:"rename_sheet",sheetId,name}. ' +
       'Field definitions for the remaining operations live in the guides — load_guide before using them: ' +
@@ -538,54 +450,38 @@ export const WORKBOOK_TOOLS: AgentToolDef[] = [
       '(use fill_range to fill a formula or pattern down a whole column instead of huge set_range batches, ' +
       'copy_range to duplicate a large block once, move_range to move/cut a block — also to another sheet — instead of re-typing it cell by cell, convert_to_values to freeze formulas into their computed values); ' +
       'sheetId must be an id returned by get_workbook_context.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        operations: {
-          type: 'array',
-          items: { type: 'object' },
-          description: 'Array of operations in the workbook DSL discriminated-union format',
-        },
-        summary: { type: 'string', description: 'One-sentence summary of this batch of changes' },
+    {
+      operations: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'Array of operations in the workbook DSL discriminated-union format',
       },
-      required: ['operations', 'summary'],
+      summary: pStr('One-sentence summary of this batch of changes'),
     },
-  },
-  {
-    name: 'create_document',
-    description:
-      'Create a NEW standalone file in the default save folder and open it in a new tab; the current workbook is not modified. ' +
+    ['operations', 'summary'],
+  ),
+  toolDef(
+    'create_document',
+    'Create a NEW standalone file in the default save folder and open it in a new tab; the current workbook is not modified. ' +
       "Types 'xlsx' (default) and 'csv' export ONE worksheet of THIS workbook: pass sheetId (defaults to the active sheet); the file gets the sheet's current displayed values (formula results; formulas and formatting are not carried over) and content must be omitted. " +
       'To split a workbook into separate files, call once per sheet. To export data that is not in a sheet yet, write it into a new sheet first (add_sheet + set_range), then export that sheet. ' +
       "Types 'docx' and 'pdf' take simple HTML in content (<h1>-<h6>, <p>, <ul>/<ol>/<li>, <table>, <pre>, <blockquote>; inline <strong>/<em>/<u>/<s>); type 'md' takes Markdown source; type 'html' takes a complete standalone HTML page (opens in the HTML editor) — use these when the user wants a report/summary as its own document. " +
       'title becomes the file name; xlsx/csv default it to the worksheet name.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        type: {
-          type: 'string',
-          enum: ['xlsx', 'csv', 'docx', 'pdf', 'md', 'html'],
-          description: "target file type (default 'xlsx')",
-        },
-        sheetId: {
-          type: 'string',
-          description:
-            'xlsx/csv only: the worksheet to export (id from get_workbook_context); defaults to the active sheet',
-        },
-        title: {
-          type: 'string',
-          description:
-            'file name without extension (required for docx/pdf/md; xlsx/csv default to the sheet name)',
-        },
-        content: {
-          type: 'string',
-          description:
-            'docx/pdf: simple HTML; md: Markdown source. Forbidden for xlsx/csv — their data comes from the worksheet',
-        },
-      },
-      required: [],
+    {
+      type: param.enum(['xlsx', 'csv', 'docx', 'pdf', 'md', 'html'], {
+        description: "target file type (default 'xlsx')",
+      }),
+      sheetId: pStr(
+        'xlsx/csv only: the worksheet to export (id from get_workbook_context); defaults to the active sheet',
+      ),
+      title: pStr(
+        'file name without extension (required for docx/pdf/md; xlsx/csv default to the sheet name)',
+      ),
+      content: pStr(
+        'docx/pdf: simple HTML; md: Markdown source. Forbidden for xlsx/csv — their data comes from the worksheet',
+      ),
     },
-  },
+  ),
 ]
 
 export interface ToolExecution {
@@ -638,6 +534,54 @@ function clampToExtent(bounds: RangeBounds, sheet: SheetRef | undefined): RangeB
 
 const RANGE_NOT_LOADED =
   'The requested cells could not be fully loaded; retry after workbook indexing completes.'
+
+function parseRangeInput(
+  raw: unknown,
+  summary: string,
+  stripDollar = false,
+): { rangeLabel: string; bounds: RangeBounds } | { fail: ToolExecution } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { fail: fail(summary, 'range must be a non-empty string') }
+  }
+  const rangeLabel = stripDollar
+    ? raw.trim().toUpperCase().replace(/\$/g, '')
+    : raw.trim().toUpperCase()
+  try {
+    return { rangeLabel, bounds: parseRange(rangeLabel) }
+  } catch {
+    return { fail: fail(summary, `Cannot parse range: ${raw}`) }
+  }
+}
+
+function collectRangeAddresses(bounds: RangeBounds): string[] {
+  const addresses: string[] = []
+  for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
+    for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
+      addresses.push(formatAddress(row, column))
+    }
+  }
+  return addresses
+}
+
+function withLoaded(
+  loading: boolean | Promise<boolean> | undefined,
+  summary: string,
+  errorMessage: string,
+  onLoaded: () => ToolExecution,
+): ToolExecution | Promise<ToolExecution> {
+  if (loading instanceof Promise) {
+    return loading.then((loaded) => (loaded ? onLoaded() : fail(summary, errorMessage)))
+  }
+  if (loading === false) return fail(summary, errorMessage)
+  return onLoaded()
+}
+
+function resolveMaybeAsync<T>(
+  outcome: T | Promise<T>,
+  finish: (value: T) => ToolExecution,
+): ToolExecution | Promise<ToolExecution> {
+  return outcome instanceof Promise ? outcome.then(finish) : finish(outcome)
+}
 
 /** mirror of the docs/pdf tool-echo guard: reject tool-protocol output pasted
  * as document content (create_document docx/pdf) */
@@ -914,15 +858,9 @@ export function executeWorkbookTool(
       }
 
     case 'read_range': {
-      const raw = call.input.range
-      if (typeof raw !== 'string' || !raw.trim())
-        return fail(t('aiToolReadRange'), 'range must be a non-empty string')
-      let bounds
-      try {
-        bounds = parseRange(raw.trim().toUpperCase())
-      } catch {
-        return fail(t('aiToolReadRange'), `Cannot parse range: ${raw}`)
-      }
+      const parsed = parseRangeInput(call.input.range, t('aiToolReadRange'))
+      if ('fail' in parsed) return parsed.fail
+      const { rangeLabel, bounds } = parsed
       if (rangeCellCount(bounds) > MAX_READ_RANGE_CELLS) {
         return fail(
           t('aiToolReadRange'),
@@ -945,77 +883,51 @@ export function executeWorkbookTool(
           )
         }
       }
-      const executeRead = (): ToolExecution => {
-        const normalizedRange = `${formatAddress(bounds.startRow, bounds.startColumn)}:${formatAddress(bounds.endRow, bounds.endColumn)}`
-        const metadata =
-          target?.rows && target.columns
-            ? `Read metadata: requested range ${normalizedRange}; authoritative worksheet data extent A1:${columnLabel(target.columns - 1)}${target.rows} (${target.rows} worksheet rows including any header). Do not infer total rows or records from the requested range.`
-            : `Read metadata: requested range ${normalizedRange}; worksheet data extent is unknown. Do not infer total rows or records from the requested range.`
-        const addresses: string[] = []
-        for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
-          for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
-            addresses.push(formatAddress(row, column))
+      return withLoaded(
+        deps.ensureRangeLoaded?.(bounds, sheetId),
+        t('aiToolReadRange'),
+        'The requested range could not be fully loaded; retry after workbook indexing completes.',
+        () => {
+          const normalizedRange = `${formatAddress(bounds.startRow, bounds.startColumn)}:${formatAddress(bounds.endRow, bounds.endColumn)}`
+          const metadata =
+            target?.rows && target.columns
+              ? `Read metadata: requested range ${normalizedRange}; authoritative worksheet data extent A1:${columnLabel(target.columns - 1)}${target.rows} (${target.rows} worksheet rows including any header). Do not infer total rows or records from the requested range.`
+              : `Read metadata: requested range ${normalizedRange}; worksheet data extent is unknown. Do not infer total rows or records from the requested range.`
+          const cells = deps.readCells(collectRangeAddresses(bounds), sheetId)
+          const header = [
+            '',
+            ...Array.from({ length: bounds.endColumn - bounds.startColumn + 1 }, (_, offset) =>
+              columnLabel(bounds.startColumn + offset),
+            ),
+          ].join('\t')
+          const rows: string[] = [metadata, header]
+          for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
+            const columns: string[] = [String(row + 1)]
+            for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
+              const cell = cells[formatAddress(row, column)]
+              columns.push(
+                cell
+                  ? cell.value === null
+                    ? escapeCellText(cell.formula ?? '')
+                    : formatCellScalar(cell)
+                  : '',
+              )
+            }
+            rows.push(columns.join('\t'))
           }
-        }
-        const cells = deps.readCells(addresses, sheetId)
-        const header = [
-          '',
-          ...Array.from({ length: bounds.endColumn - bounds.startColumn + 1 }, (_, offset) =>
-            columnLabel(bounds.startColumn + offset),
-          ),
-        ].join('\t')
-        const rows: string[] = [metadata, header]
-        for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
-          const columns: string[] = [String(row + 1)]
-          for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
-            const cell = cells[formatAddress(row, column)]
-            columns.push(
-              cell
-                ? cell.value === null
-                  ? escapeCellText(cell.formula ?? '')
-                  : formatCellScalar(cell)
-                : '',
-            )
+          return {
+            output: rows.join('\n'),
+            mutated: false,
+            summary: t('aiToolReadRangeOf', { range: rangeLabel }),
           }
-          rows.push(columns.join('\t'))
-        }
-        return {
-          output: rows.join('\n'),
-          mutated: false,
-          summary: t('aiToolReadRangeOf', { range: raw.trim().toUpperCase() }),
-        }
-      }
-      const loading = deps.ensureRangeLoaded?.(bounds, sheetId)
-      if (loading instanceof Promise) {
-        return loading.then((loaded) =>
-          loaded
-            ? executeRead()
-            : fail(
-                t('aiToolReadRange'),
-                'The requested range could not be fully loaded; retry after workbook indexing completes.',
-              ),
-        )
-      }
-      if (loading === false) {
-        return fail(
-          t('aiToolReadRange'),
-          'The requested range could not be fully loaded; retry after workbook indexing completes.',
-        )
-      }
-      return executeRead()
+        },
+      )
     }
 
     case 'aggregate_range': {
-      const raw = call.input.range
-      if (typeof raw !== 'string' || !raw.trim())
-        return fail(t('aiToolAggregate'), 'range must be a non-empty string')
-      const rangeLabel = raw.trim().toUpperCase()
-      let bounds
-      try {
-        bounds = parseRange(rangeLabel)
-      } catch {
-        return fail(t('aiToolAggregate'), `Cannot parse range: ${raw}`)
-      }
+      const parsed = parseRangeInput(call.input.range, t('aiToolAggregate'))
+      if ('fail' in parsed) return parsed.fail
+      const { rangeLabel, bounds } = parsed
       if (rangeCellCount(bounds) > MAX_AGGREGATE_CELLS) {
         return fail(
           t('aiToolAggregate'),
@@ -1031,13 +943,12 @@ export function executeWorkbookTool(
         t('aiToolAggregate'),
       )
       if ('fail' in parsedSheet) return parsedSheet.fail
-      const sheetId = parsedSheet.sheetId
       const topRaw = call.input.topValues
       const topValues =
         typeof topRaw === 'number' && Number.isFinite(topRaw)
           ? Math.min(Math.max(Math.floor(topRaw), 0), MAX_AGGREGATE_TOP_VALUES)
           : DEFAULT_AGGREGATE_TOP_VALUES
-      return deps.aggregateRange(sheetId, bounds).then((outcome) =>
+      return deps.aggregateRange(parsedSheet.sheetId, bounds).then((outcome) =>
         outcome.ok
           ? {
               output: formatRangeAggregate(rangeLabel, outcome.aggregate, topValues),
@@ -1062,15 +973,9 @@ export function executeWorkbookTool(
     }
 
     case 'read_formats': {
-      const raw = call.input.range
-      if (typeof raw !== 'string' || !raw.trim())
-        return fail(t('aiToolReadFormats'), 'range must be a non-empty string')
-      let bounds
-      try {
-        bounds = parseRange(raw.trim().toUpperCase())
-      } catch {
-        return fail(t('aiToolReadFormats'), `Cannot parse range: ${raw}`)
-      }
+      const parsed = parseRangeInput(call.input.range, t('aiToolReadFormats'))
+      if ('fail' in parsed) return parsed.fail
+      const { rangeLabel, bounds } = parsed
       if (rangeCellCount(bounds) > MAX_READ_FORMAT_CELLS) {
         return fail(
           t('aiToolReadFormats'),
@@ -1081,33 +986,24 @@ export function executeWorkbookTool(
       const parsedSheet = parseReadSheetId(call.input, info, t('aiToolReadFormats'))
       if ('fail' in parsedSheet) return parsedSheet.fail
       const sheetId = parsedSheet.sheetId
-      const executeRead = (): ToolExecution => {
-        const addresses: string[] = []
-        for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
-          for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
-            addresses.push(formatAddress(row, column))
-          }
-        }
-        const formats = deps.readFormats(addresses, sheetId)
-        const lines = Object.entries(formats).map(
-          ([address, format]) => `${address}: ${describeFormatState(format)}`,
-        )
-        return {
-          output: lines.length > 0 ? lines.join('\n') : 'No explicit formats in this range.',
-          mutated: false,
-          summary: t('aiToolReadFormatsOf', { range: raw.trim().toUpperCase() }),
-        }
-      }
       const target = info.sheets.find((sheet) => sheet.id === (sheetId ?? info.sheetId))
       const ensureBounds = clampToExtent(bounds, target)
-      const loading = ensureBounds ? deps.ensureRangeLoaded?.(ensureBounds, sheetId) : true
-      if (loading instanceof Promise) {
-        return loading.then((loaded) =>
-          loaded ? executeRead() : fail(t('aiToolReadFormats'), RANGE_NOT_LOADED),
-        )
-      }
-      if (loading === false) return fail(t('aiToolReadFormats'), RANGE_NOT_LOADED)
-      return executeRead()
+      return withLoaded(
+        ensureBounds ? deps.ensureRangeLoaded?.(ensureBounds, sheetId) : true,
+        t('aiToolReadFormats'),
+        RANGE_NOT_LOADED,
+        () => {
+          const formats = deps.readFormats(collectRangeAddresses(bounds), sheetId)
+          const lines = Object.entries(formats).map(
+            ([address, format]) => `${address}: ${describeFormatState(format)}`,
+          )
+          return {
+            output: lines.length > 0 ? lines.join('\n') : 'No explicit formats in this range.',
+            mutated: false,
+            summary: t('aiToolReadFormatsOf', { range: rangeLabel }),
+          }
+        },
+      )
     }
 
     case 'read_sheet_features': {
@@ -1115,24 +1011,18 @@ export function executeWorkbookTool(
       const parsedSheet = parseReadSheetId(call.input, info, t('aiToolSheetFeatures'))
       if ('fail' in parsedSheet) return parsedSheet.fail
       const sheetId = parsedSheet.sheetId
-      const executeRead = (): ToolExecution => ({
-        output: deps.readSheetFeatures(sheetId),
-        mutated: false,
-        summary: t('aiToolSheetFeatures'),
-      })
       // Filter/CF/validation/freeze models install on a sheet's first
       // stream-in; reading a never-loaded sheet would report false "none"s.
-      const loading = deps.ensureRangeLoaded?.(
-        { startRow: 0, endRow: 0, startColumn: 0, endColumn: 0 },
-        sheetId,
+      return withLoaded(
+        deps.ensureRangeLoaded?.({ startRow: 0, endRow: 0, startColumn: 0, endColumn: 0 }, sheetId),
+        t('aiToolSheetFeatures'),
+        RANGE_NOT_LOADED,
+        () => ({
+          output: deps.readSheetFeatures(sheetId),
+          mutated: false,
+          summary: t('aiToolSheetFeatures'),
+        }),
       )
-      if (loading instanceof Promise) {
-        return loading.then((loaded) =>
-          loaded ? executeRead() : fail(t('aiToolSheetFeatures'), RANGE_NOT_LOADED),
-        )
-      }
-      if (loading === false) return fail(t('aiToolSheetFeatures'), RANGE_NOT_LOADED)
-      return executeRead()
     }
 
     case 'read_cells': {
@@ -1250,20 +1140,13 @@ export function executeWorkbookTool(
             : t('aiToolFindCellsOf', { query, count: result.matches.length }),
         }
       }
-      const outcome = deps.findCells(options)
-      return outcome instanceof Promise ? outcome.then(finish) : finish(outcome)
+      return resolveMaybeAsync(deps.findCells(options), finish)
     }
 
     case 'select_range': {
-      const raw = call.input.range
-      if (typeof raw !== 'string' || !raw.trim())
-        return fail(t('aiToolSelectRange'), 'range must be a non-empty string')
-      let bounds: RangeBounds
-      try {
-        bounds = parseRange(raw.trim().toUpperCase().replace(/\$/g, ''))
-      } catch {
-        return fail(t('aiToolSelectRange'), `Cannot parse range: ${raw}`)
-      }
+      const parsed = parseRangeInput(call.input.range, t('aiToolSelectRange'), true)
+      if ('fail' in parsed) return parsed.fail
+      const { bounds } = parsed
       const sheetIdRaw = call.input.sheetId
       const sheetId =
         typeof sheetIdRaw === 'string' && sheetIdRaw.trim() ? sheetIdRaw.trim() : undefined
@@ -1271,7 +1154,7 @@ export function executeWorkbookTool(
         bounds.startRow === bounds.endRow && bounds.startColumn === bounds.endColumn
           ? formatAddress(bounds.startRow, bounds.startColumn)
           : `${formatAddress(bounds.startRow, bounds.startColumn)}:${formatAddress(bounds.endRow, bounds.endColumn)}`
-      const finish = (result: SelectRangeOutcome): ToolExecution => {
+      return resolveMaybeAsync(deps.selectRange(sheetId, bounds), (result: SelectRangeOutcome) => {
         if (!result.ok) return fail(t('aiToolSelectRange'), result.error ?? 'Selection failed')
         const label = `${result.sheetName ?? ''}!${normalized}`
         return {
@@ -1279,9 +1162,7 @@ export function executeWorkbookTool(
           mutated: false,
           summary: t('aiToolSelectRangeOf', { range: label }),
         }
-      }
-      const outcome = deps.selectRange(sheetId, bounds)
-      return outcome instanceof Promise ? outcome.then(finish) : finish(outcome)
+      })
     }
 
     case 'trace_precedents': {

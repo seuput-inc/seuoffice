@@ -145,6 +145,20 @@ export function applySessionTableTheme(
   void Promise.resolve(api.addTableTheme(tableId, theme)).catch(() => undefined)
 }
 
+function resolveSessionTable(
+  runtime: UniverRuntime,
+  state: LazyWorkbookState,
+  op: { readonly sheetId: string; readonly tableName: string },
+) {
+  const tableEntry = state.editJournal.tableAdds.find(
+    (t) => t.sheetId === op.sheetId && t.name.toLowerCase() === op.tableName.toLowerCase(),
+  )
+  if (!tableEntry) throw new Error(`Table "${op.tableName}" not found in session journal.`)
+  const worksheet = runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(op.sheetId)
+  if (!worksheet) throw new Error(`Unknown sheet: ${op.sheetId}`)
+  return { tableEntry, worksheet }
+}
+
 /// AI add_table_row: inserts one or more rows into a session-added table.
 /// The row index is 1-based within the data region (header = row 0).
 export function applyAiTableRowAdd(
@@ -152,12 +166,7 @@ export function applyAiTableRowAdd(
   state: LazyWorkbookState,
   op: AddTableRowOperation,
 ): void {
-  const tableEntry = state.editJournal.tableAdds.find(
-    (t) => t.sheetId === op.sheetId && t.name.toLowerCase() === op.tableName.toLowerCase(),
-  )
-  if (!tableEntry) throw new Error(`Table "${op.tableName}" not found in session journal.`)
-  const worksheet = runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(op.sheetId)
-  if (!worksheet) throw new Error(`Unknown sheet: ${op.sheetId}`)
+  const { tableEntry, worksheet } = resolveSessionTable(runtime, state, op)
   const count = op.count ?? 1
   const dataRows = tableEntry.area.endRow - tableEntry.area.startRow
   // row is 1-based within data region; default = append at end
@@ -178,12 +187,7 @@ export function applyAiTableRowDelete(
   state: LazyWorkbookState,
   op: DeleteTableRowOperation,
 ): void {
-  const tableEntry = state.editJournal.tableAdds.find(
-    (t) => t.sheetId === op.sheetId && t.name.toLowerCase() === op.tableName.toLowerCase(),
-  )
-  if (!tableEntry) throw new Error(`Table "${op.tableName}" not found in session journal.`)
-  const worksheet = runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(op.sheetId)
-  if (!worksheet) throw new Error(`Unknown sheet: ${op.sheetId}`)
+  const { tableEntry, worksheet } = resolveSessionTable(runtime, state, op)
   const count = op.count ?? 1
   const sheetRow = tableEntry.area.startRow + op.row // 1-based data row → absolute
   worksheet.deleteRows(sheetRow, count)
@@ -198,12 +202,7 @@ export function applyAiTableColumnDelete(
   state: LazyWorkbookState,
   op: DeleteTableColumnOperation,
 ): void {
-  const tableEntry = state.editJournal.tableAdds.find(
-    (t) => t.sheetId === op.sheetId && t.name.toLowerCase() === op.tableName.toLowerCase(),
-  )
-  if (!tableEntry) throw new Error(`Table "${op.tableName}" not found in session journal.`)
-  const worksheet = runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(op.sheetId)
-  if (!worksheet) throw new Error(`Unknown sheet: ${op.sheetId}`)
+  const { tableEntry, worksheet } = resolveSessionTable(runtime, state, op)
   const count = op.count ?? 1
   const sheetCol = tableEntry.area.startColumn + op.column - 1
   worksheet.deleteColumns(sheetCol, count)
@@ -220,12 +219,7 @@ export function applyAiTableColumnAdd(
   state: LazyWorkbookState,
   op: AddTableColumnOperation,
 ): void {
-  const tableEntry = state.editJournal.tableAdds.find(
-    (t) => t.sheetId === op.sheetId && t.name.toLowerCase() === op.tableName.toLowerCase(),
-  )
-  if (!tableEntry) throw new Error(`Table "${op.tableName}" not found in session journal.`)
-  const worksheet = runtime.univerAPI.getActiveWorkbook()?.getSheetBySheetId(op.sheetId)
-  if (!worksheet) throw new Error(`Unknown sheet: ${op.sheetId}`)
+  const { tableEntry, worksheet } = resolveSessionTable(runtime, state, op)
   const count = op.count ?? 1
   const tableCols = tableEntry.area.endColumn - tableEntry.area.startColumn + 1
   const insertTableCol = op.column ?? tableCols + 1
@@ -383,7 +377,7 @@ export function applyAiPivotAdd(
   let layout: PivotLayout
   try {
     layout = buildPivotLayout(grid, op, {
-      subtotal: t('appPivotSubtotal'),
+      subtotal: t('appSubtotal'),
       grandTotal: 'Grand Total',
     })
   } catch (err) {
@@ -751,7 +745,7 @@ export function pivotColLineLabel(
         : pivotMemberCaption(definition, field, member),
     )
   }
-  if (line.t === 'default') parts.push(t('appPivotSubtotal'))
+  if (line.t === 'default') parts.push(t('appSubtotal'))
   // Without column dimensions, the single data column's caption is the
   // data-field name.
   if (parts.length === 0) return definition.dataFields[line.dataField]?.name ?? ''
@@ -826,7 +820,7 @@ export function applyGrownPivotOutput(
             ? (grown.dataFields[member]?.name ?? '')
             : pivotMemberCaption(grown, field, member)
       }
-      if (line.depth < labelCols) labels[line.depth] = t('appPivotSubtotal')
+      if (line.depth < labelCols) labels[line.depth] = t('appSubtotal')
     } else if (line.t === 'data') {
       for (let level = 0; level < labelCols; level += 1) {
         const field = grown.rowFields[level]

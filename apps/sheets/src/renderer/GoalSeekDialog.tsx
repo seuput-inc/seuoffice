@@ -1,19 +1,15 @@
 import { useState } from 'react'
 
+import { DialogFrame } from './DialogFrame'
 import type { GoalSeekResult } from './goal-seek'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
-/// Excel's Goal Seek: three fields, then an async solve whose guesses are
-/// journaled edits (undo restores everything). The dialog stays open to show
-/// the outcome; Cancel mid-solve is not offered (runs are a few seconds).
 export function GoalSeekDialog({
   initialSetCell,
   onSolve,
   onClose,
 }: {
   readonly initialSetCell: string
-  /// Rejects with an Error whose message is user-facing.
   readonly onSolve: (setCell: string, toValue: number, byCell: string) => Promise<GoalSeekResult>
   readonly onClose: () => void
 }): React.JSX.Element {
@@ -40,7 +36,6 @@ export function GoalSeekDialog({
     setOutcome(null)
     try {
       const result = await onSolve(setCell.trim(), target, byCell.trim())
-      // A failed run can end on a guess whose formula errored (NaN reached).
       const round = (value: number): string =>
         Number.isFinite(value) ? String(Number(value.toFixed(6))) : '—'
       setOutcome(
@@ -56,67 +51,51 @@ export function GoalSeekDialog({
     }
   }
 
-  const modal = useModalDialog(() => {
-    if (!busy) onClose()
-  })
   return (
-    <div className="dialog-backdrop" onClick={busy ? undefined : onClose}>
-      <div
-        className="format-cells-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgGoalSeekTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgGoalSeekTitle')}</header>
-        <section className="dialog-body">
-          <div className="dialog-grid">
-            <label>
-              {t('dlgGoalSeekSetCell')}
-              <input
-                autoFocus
-                value={setCell}
-                placeholder="B5"
-                disabled={busy}
-                onChange={(event) => setSetCell(event.target.value)}
-              />
-            </label>
-            <label>
-              {t('dlgGoalSeekToValue')}
-              <input
-                value={toValue}
-                placeholder="0"
-                disabled={busy}
-                onChange={(event) => setToValue(event.target.value)}
-              />
-            </label>
-            <label>
-              {t('dlgGoalSeekByCell')}
-              <input
-                value={byCell}
-                placeholder="B2"
-                disabled={busy}
-                onChange={(event) => setByCell(event.target.value)}
-              />
-            </label>
-          </div>
-          <p className="dialog-note">{t('dlgGoalSeekNote')}</p>
-          {outcome && <p className="dialog-note">{outcome}</p>}
-          {error && (
-            <p className="dialog-note dialog-error" role="alert">
-              {error}
-            </p>
-          )}
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" disabled={busy} onClick={onClose}>
-            {t('dlgClose')}
-          </button>
-          <button className="primary-action" disabled={!valid || busy} onClick={() => void solve()}>
-            {busy ? t('dlgGoalSeekSolving') : t('dlgGoalSeekSolve')}
-          </button>
-        </div>
+    <DialogFrame
+      title={t('appGoalSeek')}
+      actionVariant="primary-action"
+      onClose={onClose}
+      closeDisabled={busy}
+      cancelLabel={t('close')}
+      cancelDisabled={busy}
+      confirmLabel={busy ? t('dlgGoalSeekSolving') : t('dlgGoalSeekSolve')}
+      confirmDisabled={!valid || busy}
+      onConfirm={() => void solve()}
+      error={error}
+    >
+      <div className="dialog-grid">
+        <label>
+          {t('dlgGoalSeekSetCell')}
+          <input
+            autoFocus
+            value={setCell}
+            placeholder="B5"
+            disabled={busy}
+            onChange={(event) => setSetCell(event.target.value)}
+          />
+        </label>
+        <label>
+          {t('dlgGoalSeekToValue')}
+          <input
+            value={toValue}
+            placeholder="0"
+            disabled={busy}
+            onChange={(event) => setToValue(event.target.value)}
+          />
+        </label>
+        <label>
+          {t('dlgGoalSeekByCell')}
+          <input
+            value={byCell}
+            placeholder="B2"
+            disabled={busy}
+            onChange={(event) => setByCell(event.target.value)}
+          />
+        </label>
       </div>
-    </div>
+      <p className="dialog-note">{t('dlgGoalSeekNote')}</p>
+      {outcome && <p className="dialog-note">{outcome}</p>}
+    </DialogFrame>
   )
 }

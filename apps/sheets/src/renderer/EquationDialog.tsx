@@ -1,8 +1,8 @@
 import { useMemo, useRef, useState } from 'react'
 
 import { latexToOmml, ommlToMathML } from '@seuoffice/docx-engine/math'
+import { DialogFrame } from './DialogFrame'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
 /// Excel's Insert → Equation: LaTeX input with a live MathML preview (docs'
 /// LaTeX→OMML pipeline, rendered natively by Chromium). Inserting rasterizes
@@ -106,71 +106,55 @@ export function EquationDialog({
       .catch(() => setBusy(false))
   }
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog equation-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgEquationTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgEquationTitle')}</header>
-        <section className="dialog-body">
-          <div className="equation-presets">
-            {PRESETS.map((preset) => {
-              const rendered = mathmlOf(preset)
-              return (
-                <button
-                  key={preset}
-                  type="button"
-                  data-tip={preset}
-                  aria-label={preset}
-                  onClick={() => setLatex(preset)}
-                >
-                  {rendered !== null && 'mathml' in rendered && (
-                    <span dangerouslySetInnerHTML={{ __html: rendered.mathml }} />
-                  )}
-                </button>
-              )
-            })}
-          </div>
-          <input
-            className="equation-latex"
-            value={latex}
-            placeholder={t('dlgEquationPlaceholder')}
-            autoFocus
-            onChange={(event) => setLatex(event.target.value)}
-            onKeyDown={(event) => event.key === 'Enter' && insert()}
-          />
-          <div className="equation-preview">
-            {preview === null && <span className="dialog-note">{t('dlgEquationHint')}</span>}
-            {preview !== null && 'error' in preview && (
-              <span className="equation-error">{preview.error}</span>
-            )}
-            {preview !== null && 'mathml' in preview && (
-              <span
-                ref={previewRef}
-                style={{
-                  fontFamily: MATH_FONT,
-                  fontSize: FONT_PX,
-                  display: 'inline-block',
-                }}
-                dangerouslySetInnerHTML={{ __html: preview.mathml }}
-              />
-            )}
-          </div>
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          <button className="primary" disabled={!canInsert || busy} onClick={insert}>
-            {t('dlgOk')}
-          </button>
-        </div>
+    <DialogFrame
+      title={t('dlgEquationTitle')}
+      className="format-cells-dialog equation-dialog"
+      onClose={onClose}
+      onConfirm={insert}
+      confirmDisabled={!canInsert || busy}
+      cancelLabel={t('cancel')}
+      confirmLabel={t('ok')}
+    >
+      <div className="equation-presets">
+        {PRESETS.map((preset) => {
+          const rendered = mathmlOf(preset)
+          return (
+            <button
+              key={preset}
+              type="button"
+              data-tip={preset}
+              aria-label={preset}
+              onClick={() => setLatex(preset)}
+            >
+              {rendered !== null && 'mathml' in rendered && (
+                <span dangerouslySetInnerHTML={{ __html: rendered.mathml }} />
+              )}
+            </button>
+          )
+        })}
       </div>
-    </div>
+      <input
+        className="equation-latex"
+        value={latex}
+        placeholder={t('dlgEquationPlaceholder')}
+        autoFocus
+        onChange={(event) => setLatex(event.target.value)}
+        onKeyDown={(event) => event.key === 'Enter' && insert()}
+      />
+      <div className="equation-preview">
+        {preview === null && <span className="dialog-note">{t('dlgEquationHint')}</span>}
+        {preview !== null && 'error' in preview && (
+          <span className="equation-error">{preview.error}</span>
+        )}
+        {preview !== null && 'mathml' in preview && (
+          <span
+            ref={previewRef}
+            style={{ fontFamily: MATH_FONT, fontSize: FONT_PX, display: 'inline-block' }}
+            dangerouslySetInnerHTML={{ __html: preview.mathml }}
+          />
+        )}
+      </div>
+    </DialogFrame>
   )
 }

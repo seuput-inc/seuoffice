@@ -43,7 +43,7 @@ export function ExternalLinksPanel({
         <button className="watch-add" disabled={busy} onClick={onUpdate}>
           {t('appLinksUpdate')}
         </button>
-        <button className="watch-close" data-tip={t('appClose')} onClick={onClose}>
+        <button className="watch-close" data-tip={t('close')} onClick={onClose}>
           ✕
         </button>
       </header>

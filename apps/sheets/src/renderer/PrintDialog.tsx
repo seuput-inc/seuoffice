@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PrinterInfo } from '../shared/desktop-api'
 import type { PageSetupJournalState } from './edit-journal'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
+import { DialogFrame } from './DialogFrame'
 import { type PrintJob, type PrintPreviewHost, type PrintRange } from './page-layout-actions'
 import { assemblePrintHtml, type PaperGeometry } from './print-html'
 
@@ -124,7 +124,6 @@ export function PrintDialog({
   const [paneSize, setPaneSize] = useState({ width: 0, height: 0 })
   const paneRef = useRef<HTMLDivElement | null>(null)
   const frameRef = useRef<HTMLIFrameElement | null>(null)
-  const modal = useModalDialog(onClose)
 
   useEffect(() => {
     let alive = true
@@ -254,275 +253,20 @@ export function PrintDialog({
   }
 
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog print-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgPrintTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgPrintTitle')}</header>
-        <div className="print-dialog-body">
-          <div className="print-settings dialog-grid">
-            <label className="dialog-span">
-              {t('dlgPrintPrinter')}
-              <select value={deviceName} onChange={(event) => setDeviceName(event.target.value)}>
-                <option value={DEFAULT_PRINTER}>{t('dlgPrintDefaultPrinter')}</option>
-                {printers.map((printer) => (
-                  <option key={printer.name} value={printer.name}>
-                    {printer.displayName}
-                  </option>
-                ))}
-                <option value={SYSTEM_DIALOG}>{t('dlgPrintSystemDialog')}</option>
-              </select>
-            </label>
-            <label>
-              {t('dlgPrintCopies')}
-              <input
-                type="number"
-                min={1}
-                max={999}
-                value={copies}
-                onChange={(event) =>
-                  setCopies(Math.min(999, Math.max(1, Number(event.target.value) || 1)))
-                }
-              />
-            </label>
-            <label className="dialog-check">
-              <input
-                type="checkbox"
-                checked={collate}
-                onChange={(event) => setCollate(event.target.checked)}
-              />
-              {t('dlgPrintCollate')}
-            </label>
-            <label className="dialog-span">
-              {t('dlgPrintRange')}
-              <select
-                value={range}
-                onChange={(event) => setRange(event.target.value as PrintRange)}
-              >
-                <option value="active">{t('dlgPrintActiveSheets')}</option>
-                <option value="workbook">{t('dlgPrintEntireWorkbook')}</option>
-                <option value="selection" disabled={!host.hasSelection}>
-                  {t('dlgPrintSelection')}
-                </option>
-              </select>
-            </label>
-            <label className="dialog-span">
-              {t('dlgPrintPages')}
-              <span className="print-pages-row">
-                <select
-                  value={pagesMode}
-                  onChange={(event) => setPagesMode(event.target.value as 'all' | 'range')}
-                >
-                  <option value="all">{t('dlgPrintAllPages')}</option>
-                  <option value="range">{t('dlgPrintPageRange')}</option>
-                </select>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(pageCount, 1)}
-                  value={from}
-                  disabled={pagesMode === 'all'}
-                  aria-label={t('dlgPrintPagesFrom')}
-                  onChange={(event) => setFrom(Number(event.target.value) || 1)}
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(pageCount, 1)}
-                  value={to}
-                  disabled={pagesMode === 'all'}
-                  aria-label={t('dlgPrintPagesTo')}
-                  onChange={(event) => setTo(Number(event.target.value) || 1)}
-                />
-              </span>
-            </label>
-            <label>
-              {t('dlgPrintOrientation')}
-              <select
-                value={settings.orientation}
-                onChange={(event) => {
-                  const orientation = event.target.value as Settings['orientation']
-                  update({ orientation }, `orientation:${orientation}`)
-                }}
-              >
-                <option value="portrait">{t('dlgPrintPortrait')}</option>
-                <option value="landscape">{t('dlgPrintLandscape')}</option>
-              </select>
-            </label>
-            <label>
-              {t('dlgPrintPaper')}
-              <select
-                value={settings.paperSize}
-                onChange={(event) => {
-                  const paperSize = Number(event.target.value)
-                  update({ paperSize }, `paper:${paperSize}`)
-                }}
-              >
-                {PAPERS.map((entry) => (
-                  <option key={entry.code} value={entry.code}>
-                    {entry.label}
-                  </option>
-                ))}
-                {PAPERS.some((entry) => entry.code === settings.paperSize) ? null : (
-                  <option value={settings.paperSize}>{t('dlgPrintPaperFromFile')}</option>
-                )}
-              </select>
-            </label>
-            <label>
-              {t('dlgPrintMargins')}
-              <select
-                value={settings.margins}
-                onChange={(event) => {
-                  const margins = event.target.value as MarginsPreset
-                  update({ margins }, margins === 'custom' ? null : `margins:${margins}`)
-                }}
-              >
-                <option value="normal">{t('dlgPrintMarginsNormal')}</option>
-                <option value="wide">{t('dlgPrintMarginsWide')}</option>
-                <option value="narrow">{t('dlgPrintMarginsNarrow')}</option>
-                {host.marginsPreset === 'custom' && (
-                  <option value="custom">{t('dlgPrintMarginsCustom')}</option>
-                )}
-              </select>
-            </label>
-            <label>
-              {t('dlgPrintScaling')}
-              <select
-                value={settings.scaling}
-                onChange={(event) => setScaling(event.target.value as Scaling)}
-              >
-                <option value="none">{t('dlgPrintNoScaling')}</option>
-                <option value="sheet">{t('dlgPrintFitSheet')}</option>
-                <option value="columns">{t('dlgPrintFitColumns')}</option>
-                <option value="rows">{t('dlgPrintFitRows')}</option>
-                {host.setup.fitToPage && (
-                  <option value="fit-file">
-                    {t('dlgPrintFitFile', {
-                      width: host.setup.fitToWidth || '*',
-                      height: host.setup.fitToHeight || '*',
-                    })}
-                  </option>
-                )}
-                <option value="custom">{t('dlgPrintCustomScale')}</option>
-              </select>
-            </label>
-            {settings.scaling === 'custom' && (
-              <label className="dialog-span">
-                {t('dlgPrintCustomScalePercent')}
-                <input
-                  type="number"
-                  min={10}
-                  max={400}
-                  value={settings.scale}
-                  onChange={(event) => {
-                    const scale = Math.min(400, Math.max(10, Number(event.target.value) || 100))
-                    setScaling('custom', scale)
-                  }}
-                />
-              </label>
-            )}
-            <label className="dialog-check">
-              <input
-                type="checkbox"
-                checked={settings.printGridlines}
-                onChange={(event) =>
-                  update(
-                    { printGridlines: event.target.checked },
-                    `print-gridlines:${event.target.checked ? '1' : '0'}`,
-                  )
-                }
-              />
-              {t('dlgPrintGridlines')}
-            </label>
-            <label className="dialog-check">
-              <input
-                type="checkbox"
-                checked={settings.printHeadings}
-                onChange={(event) =>
-                  update(
-                    { printHeadings: event.target.checked },
-                    `print-headings:${event.target.checked ? '1' : '0'}`,
-                  )
-                }
-              />
-              {t('dlgPrintHeadings')}
-            </label>
-          </div>
-          <div className="print-preview">
-            <div className="print-preview-bar">
-              <button
-                className="secondary"
-                disabled={current <= 1}
-                aria-label={t('dlgPrintPrevPage')}
-                onClick={() => setPage(current - 1)}
-              >
-                ‹
-              </button>
-              <span>
-                {pageCount > 0
-                  ? t('dlgPrintPageOf', { page: current, total: pageCount })
-                  : error
-                    ? t('dlgPrintNoPages')
-                    : t('dlgPrintRendering')}
-              </span>
-              <button
-                className="secondary"
-                disabled={current >= pageCount}
-                aria-label={t('dlgPrintNextPage')}
-                onClick={() => setPage(current + 1)}
-              >
-                ›
-              </button>
-              <span className="print-preview-spacer" />
-              <button
-                className="secondary"
-                aria-pressed={fit}
-                onClick={() => setFit((value) => !value)}
-              >
-                {fit ? t('dlgPrintZoomActual') : t('dlgPrintZoomFit')}
-              </button>
-            </div>
-            <div className="print-preview-pane" ref={paneRef}>
-              {assembled && (
-                <div
-                  className="print-preview-page"
-                  style={{
-                    width: pageWidthPx * zoom,
-                    height: pageHeightPx * zoom,
-                  }}
-                >
-                  <iframe
-                    ref={frameRef}
-                    title={t('dlgPrintTitle')}
-                    sandbox="allow-same-origin"
-                    srcDoc={assembled.html}
-                    style={{
-                      width: pageWidthPx,
-                      height: pageHeightPx,
-                      transform: `scale(${zoom})`,
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-        {error && (
-          <p className="dialog-note" role="alert">
-            {error}
-          </p>
-        )}
+    <DialogFrame
+      title={t('print')}
+      className="format-cells-dialog print-dialog"
+      rawBody
+      onClose={onClose}
+      error={error}
+      footer={
         <div className="dialog-actions">
           <button className="secondary" onClick={onPageSetup}>
             {t('dlgPrintPageSetup')}
           </button>
           <span className="print-preview-spacer" />
           <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
+            {t('cancel')}
           </button>
           <button
             className="secondary"
@@ -545,10 +289,256 @@ export function PrintDialog({
               )
             }
           >
-            {t('dlgPrintButton')}
+            {t('print')}
           </button>
         </div>
+      }
+    >
+      <div className="print-dialog-body">
+        <div className="print-settings dialog-grid">
+          <label className="dialog-span">
+            {t('dlgPrintPrinter')}
+            <select value={deviceName} onChange={(event) => setDeviceName(event.target.value)}>
+              <option value={DEFAULT_PRINTER}>{t('dlgPrintDefaultPrinter')}</option>
+              {printers.map((printer) => (
+                <option key={printer.name} value={printer.name}>
+                  {printer.displayName}
+                </option>
+              ))}
+              <option value={SYSTEM_DIALOG}>{t('dlgPrintSystemDialog')}</option>
+            </select>
+          </label>
+          <label>
+            {t('dlgPrintCopies')}
+            <input
+              type="number"
+              min={1}
+              max={999}
+              value={copies}
+              onChange={(event) =>
+                setCopies(Math.min(999, Math.max(1, Number(event.target.value) || 1)))
+              }
+            />
+          </label>
+          <label className="dialog-check">
+            <input
+              type="checkbox"
+              checked={collate}
+              onChange={(event) => setCollate(event.target.checked)}
+            />
+            {t('dlgPrintCollate')}
+          </label>
+          <label className="dialog-span">
+            {t('dlgPrintRange')}
+            <select value={range} onChange={(event) => setRange(event.target.value as PrintRange)}>
+              <option value="active">{t('dlgPrintActiveSheets')}</option>
+              <option value="workbook">{t('dlgPrintEntireWorkbook')}</option>
+              <option value="selection" disabled={!host.hasSelection}>
+                {t('dlgPrintSelection')}
+              </option>
+            </select>
+          </label>
+          <label className="dialog-span">
+            {t('dlgPrintPages')}
+            <span className="print-pages-row">
+              <select
+                value={pagesMode}
+                onChange={(event) => setPagesMode(event.target.value as 'all' | 'range')}
+              >
+                <option value="all">{t('dlgPrintAllPages')}</option>
+                <option value="range">{t('dlgPrintPageRange')}</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={Math.max(pageCount, 1)}
+                value={from}
+                disabled={pagesMode === 'all'}
+                aria-label={t('dlgPrintPagesFrom')}
+                onChange={(event) => setFrom(Number(event.target.value) || 1)}
+              />
+              <input
+                type="number"
+                min={1}
+                max={Math.max(pageCount, 1)}
+                value={to}
+                disabled={pagesMode === 'all'}
+                aria-label={t('dlgPrintPagesTo')}
+                onChange={(event) => setTo(Number(event.target.value) || 1)}
+              />
+            </span>
+          </label>
+          <label>
+            {t('appOrientationLabel')}
+            <select
+              value={settings.orientation}
+              onChange={(event) => {
+                const orientation = event.target.value as Settings['orientation']
+                update({ orientation }, `orientation:${orientation}`)
+              }}
+            >
+              <option value="portrait">{t('appPortrait')}</option>
+              <option value="landscape">{t('appLandscape')}</option>
+            </select>
+          </label>
+          <label>
+            {t('dlgPrintPaper')}
+            <select
+              value={settings.paperSize}
+              onChange={(event) => {
+                const paperSize = Number(event.target.value)
+                update({ paperSize }, `paper:${paperSize}`)
+              }}
+            >
+              {PAPERS.map((entry) => (
+                <option key={entry.code} value={entry.code}>
+                  {entry.label}
+                </option>
+              ))}
+              {PAPERS.some((entry) => entry.code === settings.paperSize) ? null : (
+                <option value={settings.paperSize}>{t('dlgPrintPaperFromFile')}</option>
+              )}
+            </select>
+          </label>
+          <label>
+            {t('appMargins')}
+            <select
+              value={settings.margins}
+              onChange={(event) => {
+                const margins = event.target.value as MarginsPreset
+                update({ margins }, margins === 'custom' ? null : `margins:${margins}`)
+              }}
+            >
+              <option value="normal">{t('appMarginNormal')}</option>
+              <option value="wide">{t('appMarginWide')}</option>
+              <option value="narrow">{t('appMarginNarrow')}</option>
+              {host.marginsPreset === 'custom' && (
+                <option value="custom">{t('dlgPrintMarginsCustom')}</option>
+              )}
+            </select>
+          </label>
+          <label>
+            {t('dlgPrintScaling')}
+            <select
+              value={settings.scaling}
+              onChange={(event) => setScaling(event.target.value as Scaling)}
+            >
+              <option value="none">{t('dlgPrintNoScaling')}</option>
+              <option value="sheet">{t('dlgPrintFitSheet')}</option>
+              <option value="columns">{t('dlgPrintFitColumns')}</option>
+              <option value="rows">{t('dlgPrintFitRows')}</option>
+              {host.setup.fitToPage && (
+                <option value="fit-file">
+                  {t('dlgPrintFitFile', {
+                    width: host.setup.fitToWidth || '*',
+                    height: host.setup.fitToHeight || '*',
+                  })}
+                </option>
+              )}
+              <option value="custom">{t('dlgPrintCustomScale')}</option>
+            </select>
+          </label>
+          {settings.scaling === 'custom' && (
+            <label className="dialog-span">
+              {t('dlgPrintCustomScalePercent')}
+              <input
+                type="number"
+                min={10}
+                max={400}
+                value={settings.scale}
+                onChange={(event) => {
+                  const scale = Math.min(400, Math.max(10, Number(event.target.value) || 100))
+                  setScaling('custom', scale)
+                }}
+              />
+            </label>
+          )}
+          <label className="dialog-check">
+            <input
+              type="checkbox"
+              checked={settings.printGridlines}
+              onChange={(event) =>
+                update(
+                  { printGridlines: event.target.checked },
+                  `print-gridlines:${event.target.checked ? '1' : '0'}`,
+                )
+              }
+            />
+            {t('dlgPrintGridlines')}
+          </label>
+          <label className="dialog-check">
+            <input
+              type="checkbox"
+              checked={settings.printHeadings}
+              onChange={(event) =>
+                update(
+                  { printHeadings: event.target.checked },
+                  `print-headings:${event.target.checked ? '1' : '0'}`,
+                )
+              }
+            />
+            {t('dlgPrintHeadings')}
+          </label>
+        </div>
+        <div className="print-preview">
+          <div className="print-preview-bar">
+            <button
+              className="secondary"
+              disabled={current <= 1}
+              aria-label={t('dlgPrintPrevPage')}
+              onClick={() => setPage(current - 1)}
+            >
+              ‹
+            </button>
+            <span>
+              {pageCount > 0
+                ? t('dlgPrintPageOf', { page: current, total: pageCount })
+                : error
+                  ? t('dlgPrintNoPages')
+                  : t('dlgPrintRendering')}
+            </span>
+            <button
+              className="secondary"
+              disabled={current >= pageCount}
+              aria-label={t('dlgPrintNextPage')}
+              onClick={() => setPage(current + 1)}
+            >
+              ›
+            </button>
+            <span className="print-preview-spacer" />
+            <button
+              className="secondary"
+              aria-pressed={fit}
+              onClick={() => setFit((value) => !value)}
+            >
+              {fit ? t('dlgPrintZoomActual') : t('fitPage')}
+            </button>
+          </div>
+          <div className="print-preview-pane" ref={paneRef}>
+            {assembled && (
+              <div
+                className="print-preview-page"
+                style={{
+                  width: pageWidthPx * zoom,
+                  height: pageHeightPx * zoom,
+                }}
+              >
+                <iframe
+                  ref={frameRef}
+                  title={t('print')}
+                  sandbox="allow-same-origin"
+                  srcDoc={assembled.html}
+                  style={{
+                    width: pageWidthPx,
+                    height: pageHeightPx,
+                    transform: `scale(${zoom})`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
       </div>
-    </div>
+    </DialogFrame>
   )
 }

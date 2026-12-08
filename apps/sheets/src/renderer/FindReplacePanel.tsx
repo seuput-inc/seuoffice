@@ -309,7 +309,7 @@ export function FindReplacePanel({
     >
       <header onPointerDown={onHeaderPointerDown}>
         {t('dlgFrTitle')}
-        <button type="button" className="fr-close" aria-label={t('dlgClose')} onClick={onClose}>
+        <button type="button" className="fr-close" aria-label={t('close')} onClick={onClose}>
           ×
         </button>
       </header>
@@ -321,7 +321,7 @@ export function FindReplacePanel({
           className={replaceTab ? '' : 'active'}
           onClick={showFindTab}
         >
-          {t('dlgFrTabFind')}
+          {t('find')}
         </button>
         <button
           type="button"
@@ -330,7 +330,7 @@ export function FindReplacePanel({
           className={replaceTab ? 'active' : ''}
           onClick={showReplaceTab}
         >
-          {t('dlgFrTabReplace')}
+          {t('replace')}
         </button>
       </div>
       <div className="fr-grid">
@@ -390,8 +390,8 @@ export function FindReplacePanel({
               value={state.findScope}
               onChange={(event) => service.changeFindScope(event.target.value as FindScope)}
             >
-              <option value={FindScope.SUBUNIT}>{t('dlgFrScopeSheet')}</option>
-              <option value={FindScope.UNIT}>{t('dlgFrScopeWorkbook')}</option>
+              <option value={FindScope.SUBUNIT}>{t('appWatchSheet')}</option>
+              <option value={FindScope.UNIT}>{t('dlgNmWorkbook')}</option>
             </select>
           </label>
           <label>
@@ -411,7 +411,7 @@ export function FindReplacePanel({
               onChange={(event) => service.changeFindBy(event.target.value as FindBy)}
             >
               <option value={FindBy.VALUE}>{t('dlgFrLookInValue')}</option>
-              <option value={FindBy.FORMULA}>{t('dlgFrLookInFormula')}</option>
+              <option value={FindBy.FORMULA}>{t('appTabFormulas')}</option>
             </select>
           </label>
         </div>
@@ -422,7 +422,7 @@ export function FindReplacePanel({
               checked={state.caseSensitive}
               onChange={(event) => service.changeCaseSensitive(event.target.checked)}
             />
-            {t('dlgFrMatchCase')}
+            {t('matchCase')}
           </label>
           <label className="dialog-check">
             <input
@@ -457,15 +457,15 @@ export function FindReplacePanel({
         {replaceTab && (
           <>
             <button type="button" disabled={replaceDisabled} onClick={onReplace}>
-              {t('dlgFrReplace')}
+              {t('replace')}
             </button>
             <button type="button" disabled={replaceAllDisabled} onClick={onReplaceAll}>
-              {t('dlgFrReplaceAll')}
+              {t('replaceAll')}
             </button>
           </>
         )}
         <button type="button" onClick={onClose}>
-          {t('dlgClose')}
+          {t('close')}
         </button>
       </div>
       {showResults && results && (
@@ -473,8 +473,8 @@ export function FindReplacePanel({
           <table>
             <thead>
               <tr>
-                <th>{t('dlgFrResultSheet')}</th>
-                <th>{t('dlgFrResultCell')}</th>
+                <th>{t('appWatchSheet')}</th>
+                <th>{t('appWatchCell')}</th>
                 <th>{t('dlgFrResultValue')}</th>
               </tr>
             </thead>

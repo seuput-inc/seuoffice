@@ -140,17 +140,6 @@ function undoRedoService(runtime: UniverRuntime): UndoRedoServiceInternals {
   return runtime.univer.__getInjector().get<UndoRedoServiceInternals>(IUndoRedoService)
 }
 
-export function undoStackDepth(runtime: UniverRuntime | null): number {
-  if (!runtime) return 0
-  try {
-    const unitId = runtime.univerAPI.getActiveWorkbook()?.getId()
-    if (!unitId) return 0
-    return undoRedoService(runtime)._undoStacks?.get(unitId)?.length ?? 0
-  } catch {
-    return 0
-  }
-}
-
 /// Univer's undo stack keeps this many items per unit (STACK_CAPACITY in
 /// @univerjs/core, which does not export it): older items are dropped.
 export const UNIVER_UNDO_CAPACITY = 20

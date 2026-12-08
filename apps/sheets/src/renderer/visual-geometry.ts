@@ -4,7 +4,13 @@
  */
 import type { WorkbookVisualObject } from '../shared/desktop-api'
 import type { ArrangeBox } from './visual-arrange'
-import { EMU_PER_PIXEL, markerFrom, walkMarker, type InstalledVisualFrame } from './WorkbookVisuals'
+import {
+  EMU_PER_PIXEL,
+  markerFrom,
+  walkMarker,
+  type AnchorMarker,
+  type InstalledVisualFrame,
+} from './WorkbookVisuals'
 
 export interface SheetMetrics {
   readonly columnWidth: (index: number) => number
@@ -68,6 +74,25 @@ export function cellOrigin(
   return { x: originOf(column, metrics.columnWidth), y: originOf(row, metrics.rowHeight) }
 }
 
+/** Marker pair → xlsx twoCellAnchor fields. */
+export function anchorFromMarkers(
+  fromX: AnchorMarker,
+  fromY: AnchorMarker,
+  toX: AnchorMarker,
+  toY: AnchorMarker,
+): WorkbookVisualObject['anchor'] {
+  return {
+    fromRow: fromY.index,
+    fromColumn: fromX.index,
+    fromRowOffset: Math.round(fromY.offset * EMU_PER_PIXEL),
+    fromColumnOffset: Math.round(fromX.offset * EMU_PER_PIXEL),
+    toRow: toY.index,
+    toColumn: toX.index,
+    toRowOffset: Math.round(toY.offset * EMU_PER_PIXEL),
+    toColumnOffset: Math.round(toX.offset * EMU_PER_PIXEL),
+  }
+}
+
 /// twoCellAnchor markers for a sheet-pixel box (both markers walked from
 /// cell A1, so the result is fully normalized).
 export function anchorForBox(
@@ -83,14 +108,5 @@ export function anchorForBox(
   const fromY = walkMarker(markerFrom(0, 0), Math.max(0, box.y), metrics.rowHeight, metrics.maxRow)
   const toX = walkMarker(fromX, Math.max(1, box.width), metrics.columnWidth, metrics.maxColumn)
   const toY = walkMarker(fromY, Math.max(1, box.height), metrics.rowHeight, metrics.maxRow)
-  return {
-    fromRow: fromY.index,
-    fromColumn: fromX.index,
-    fromRowOffset: Math.round(fromY.offset * EMU_PER_PIXEL),
-    fromColumnOffset: Math.round(fromX.offset * EMU_PER_PIXEL),
-    toRow: toY.index,
-    toColumn: toX.index,
-    toRowOffset: Math.round(toY.offset * EMU_PER_PIXEL),
-    toColumnOffset: Math.round(toX.offset * EMU_PER_PIXEL),
-  }
+  return anchorFromMarkers(fromX, fromY, toX, toY)
 }

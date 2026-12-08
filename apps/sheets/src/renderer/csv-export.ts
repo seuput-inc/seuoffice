@@ -309,7 +309,7 @@ export async function handleExportCsv(
     const exported =
       sheetCount > 1
         ? t('appCsvExportedActiveOnly', { name: sheet.getSheetName(), path: result.path })
-        : t('appCsvExported', { path: result.path })
+        : t('appPdfExported', { path: result.path })
     ctx.setMessage(exported)
     showToast(exported)
   } catch (error: unknown) {

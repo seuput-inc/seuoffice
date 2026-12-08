@@ -384,6 +384,25 @@ type PrintLayoutSource = Pick<PageLayoutContext, 'lazyWorkbookRef' | 'requestVis
 /// One sheet laid out as print pages with its Page Layout settings, the
 /// dialog's unsaved overrides on top; `selection` prints that range instead
 /// of the print area.
+function resolveSheetPageSetup(
+  state: LazyWorkbookState | null,
+  sheetId: string,
+  journal: PageSetupJournalState,
+) {
+  const fileSetup = state?.sheetFilePageSetups.get(sheetId) ?? null
+  const fileSheet = state?.file.sheets.find((sheet) => sheet.id === sheetId)
+  const setup = resolveEffectivePageSetup(
+    journal,
+    fileSetup,
+    {
+      ...(fileSheet?.printArea === undefined ? {} : { printArea: fileSheet.printArea }),
+      ...(fileSheet?.printTitles === undefined ? {} : { printTitles: fileSheet.printTitles }),
+    },
+    state?.editJournal.structuralOps.get(sheetId) ?? [],
+  )
+  return { fileSetup, setup }
+}
+
 async function sheetPrintDocument(
   ctx: PrintLayoutSource,
   state: LazyWorkbookState | null,
@@ -401,17 +420,7 @@ async function sheetPrintDocument(
   // defaults print as before.
   if (state) await ensureSheetFileState(state, sheetId, ctx.lazyWorkbookRef)
   const journal = { ...(state?.editJournal.pageSetup.get(sheetId) ?? {}), ...overrides }
-  const fileSetup = state?.sheetFilePageSetups.get(sheetId) ?? null
-  const fileSheet = state?.file.sheets.find((sheet) => sheet.id === sheetId)
-  const setup = resolveEffectivePageSetup(
-    journal,
-    fileSetup,
-    {
-      ...(fileSheet?.printArea === undefined ? {} : { printArea: fileSheet.printArea }),
-      ...(fileSheet?.printTitles === undefined ? {} : { printTitles: fileSheet.printTitles }),
-    },
-    state?.editJournal.structuralOps.get(sheetId) ?? [],
-  )
+  const { setup } = resolveSheetPageSetup(state, sheetId, journal)
   const baseName = (state?.file.name ?? 'Book1').replace(/\.[^.]+$/, '')
   const pictures = state
     ? await loadHeaderFooterPictures(state.file.sessionId, setup.headerFooterPictures)
@@ -510,17 +519,7 @@ export function createPrintPreviewHost(ctx: PageLayoutContext): PrintPreviewHost
   }
   const sheetId = worksheet.getSheetId()
   const journal = state?.editJournal.pageSetup.get(sheetId) ?? {}
-  const fileSetup = state?.sheetFilePageSetups.get(sheetId) ?? null
-  const fileSheet = state?.file.sheets.find((sheet) => sheet.id === sheetId)
-  const setup = resolveEffectivePageSetup(
-    journal,
-    fileSetup,
-    {
-      ...(fileSheet?.printArea === undefined ? {} : { printArea: fileSheet.printArea }),
-      ...(fileSheet?.printTitles === undefined ? {} : { printTitles: fileSheet.printTitles }),
-    },
-    state?.editJournal.structuralOps.get(sheetId) ?? [],
-  )
+  const { fileSetup, setup } = resolveSheetPageSetup(state, sheetId, journal)
   const activeRange = workbook.getActiveRange()
   const hasSelection =
     activeRange !== null && (activeRange.getWidth() > 1 || activeRange.getHeight() > 1)
