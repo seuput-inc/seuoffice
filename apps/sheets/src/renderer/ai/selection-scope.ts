@@ -14,6 +14,7 @@
  */
 
 import { columnLabel, type RangeBounds } from '@seuoffice/xlsx-gateway/domain/cell-address'
+import type { TFunc } from '../i18n/locale'
 import type { FrozenSelection } from './tools'
 
 export interface ScopeChip {
@@ -125,4 +126,14 @@ export function columnScopeHeaders(
     )
   }
   return headers
+}
+
+/** Name the scope the way the user thinks of it: by column header when the
+ *  selection covers whole columns, by range only when it cannot be named. */
+export function scopeLabel(range: string, columns: readonly string[] | null, t: TFunc): string {
+  if (columns?.length === 1) return t('aiScopeColumn', { name: columns[0] ?? '' })
+  if (columns && columns.length > 1) {
+    return t('aiScopeColumns', { names: columns.join(', '), count: columns.length })
+  }
+  return t('aiScopeRange', { range })
 }

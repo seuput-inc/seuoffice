@@ -102,7 +102,16 @@ import {
 import { isNumericIdentifierText } from './cell-warning'
 import { consumePendingUndoCarry, undoMark, undoStepsSince } from './undo-carry'
 import { aiRunAutoSave, createSaveGate, guardedSave, shouldRunSaveTick } from './save-scheduler'
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import {
   useAutoSavePref,
   addTokenUsage,
@@ -110,8 +119,6 @@ import {
   useSplitPaneFocusPing,
   NO_SKILL_USE,
   skillChipRefsOf,
-  panelUserSkills,
-  panelProjectSkill,
   useSkillProposals,
   useSkillTemplates,
   templateDocumentOf,
@@ -196,22 +203,12 @@ import {
   type TableDesignContext,
 } from './table-design-actions'
 
-import {
-  AgentLoop,
-  COMPLETED_VIA_TOOLS_TEXT,
-  type AgentImage,
-  type IpcStreamError,
-  composeWithDrive,
-  windowMcpState,
-  windowMcpUsableServers,
-  toolStepLabel,
-} from '@seuoffice/agent-core'
+import type { AgentImage, AgentLoop, IpcStreamError } from '@seuoffice/agent-core'
 import type {
   AiSettings,
   AiSubscriptionProviderId,
   AiSubscriptionUsage,
 } from '@seuoffice/ai-provider/browser'
-import { localModelCapabilities } from '@seuoffice/ai-provider/browser'
 import { type WorkbookOperation } from '@seuoffice/xlsx-gateway/domain/workbook-dsl'
 import {
   columnLabel,
@@ -246,8 +243,12 @@ import { installLazyFindBridge } from './lazy-find'
 import { startFullLoad } from './full-load'
 import { opensInFormulaMode, workbookCellCounts } from './load-budget'
 import { installReplaceAutoSearch } from './replace-autosearch'
-import { FindReplacePanel } from './FindReplacePanel'
-import { SpellingDialog } from './SpellingDialog'
+const FindReplacePanel = lazy(() =>
+  import('./FindReplacePanel').then((m) => ({ default: m.FindReplacePanel })),
+)
+const SpellingDialog = lazy(() =>
+  import('./SpellingDialog').then((m) => ({ default: m.SpellingDialog })),
+)
 import { spellcheckEnabled, storeSpellcheckEnabled } from './spellcheck-pref'
 import {
   installCrossHighlight,
@@ -274,20 +275,18 @@ import type {
   ChangePlan,
   CommitReceipt,
 } from '@seuoffice/xlsx-gateway/domain/workbook.types'
-import { createElectronTransport } from './ai/transport'
 import { useSubscriptionConnection } from './ai/subscription-client'
 import {
   aiBlockedRunOf,
   blockedRunSourceIndex,
   imageGenerationOffered,
 } from './ai/subscription-state'
-import {
-  MAX_READ_RANGE_CELLS,
-  type ActiveSheetInfo,
-  type FrozenSelection,
-  type SheetsSkillDeps,
-} from './ai/tools'
-import { scopeLabel, type AiChatMessage } from './ai/AiChatPanel'
+import type { ActiveSheetInfo, FrozenSelection, SheetsSkillDeps } from './ai/tools'
+import type { SheetsAgentRuntime } from './ai/agent-runtime'
+import type { AiChatMessage } from './ai/AiChatPanel'
+
+const MAX_READ_RANGE_CELLS = 2000
+const COMPLETED_VIA_TOOLS_FALLBACK = 'Completed via tools.'
 
 /** A stored message (per-document or project chat) as the AI panel keeps it */
 interface StoredChatEntry {
@@ -345,10 +344,9 @@ import {
   clampBoundsToExtent,
   columnScopeHeaders,
   resolveScopeChip,
+  scopeLabel,
   type DataExtent,
 } from './ai/selection-scope'
-import { createAiDocument } from './ai/create-document'
-import { createWorkbookSkill } from './ai/workbook-skill'
 import { findWorkbookCells, selectWorkbookRange } from './ai/workbook-search'
 import { ImportProgressCard } from './ImportProgressCard'
 import { useImportProgress } from './import-progress'
@@ -356,10 +354,6 @@ import {
   a1RangeToTarget,
   planTableRefresh,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-connection-refresh'
-import { traceWorkbookDependents, traceWorkbookPrecedents } from './ai/formula-audit'
-import { createFilesSkill } from './ai/files-skill'
-import { createSearchSkill } from './ai/search-skill'
-import { createImageSkill } from './ai/image-skill'
 import { ATTACHMENT_IMAGE_EXTS } from '../shared/desktop-api'
 import type {
   AttachmentAddResult,
@@ -438,7 +432,9 @@ import {
   REDACTIONS_NONE,
   type RedactionLoad,
 } from './ai/redact-load'
-import { RedactDialog } from './components/RedactDialog'
+const RedactDialog = lazy(() =>
+  import('./components/RedactDialog').then((m) => ({ default: m.RedactDialog })),
+)
 import { installRedactMenu, type SelectionRequest } from './redact-menu'
 import { buildMark, restoreCellFill } from './redact-tint'
 import {
@@ -576,13 +572,14 @@ import { installDisjointLineRemoval } from './remove-disjoint-lines'
 import { registerExcelJumpNav } from './excel-jump-nav'
 import { registerEditorWordJump } from './editor-word-jump'
 import { registerExcelShortcuts } from './excel-shortcuts'
-import { InsertDeleteCellsDialog } from './InsertDeleteCellsDialog'
+const InsertDeleteCellsDialog = lazy(() =>
+  import('./InsertDeleteCellsDialog').then((m) => ({ default: m.InsertDeleteCellsDialog })),
+)
 import { runCellsChoice } from './insert-delete-cells'
 import type { CellsMode } from './insert-delete-cells'
 import { installFormatPainter } from './format-painter'
 import { installCopyMaterialize } from './copy-materialize'
 import { installCopyPicture } from './copy-picture'
-import { drawFirstPage } from './sheet-page-image'
 import {
   applyPasteSpecial,
   pasteSpecialCarriesWithheld,
@@ -666,7 +663,10 @@ import {
   type VisualArrangeContext,
   type VisualDialogKind,
 } from './visual-arrange-actions'
-import { VisualDialog, type SizeDialogResult } from './VisualDialogs'
+import type { SizeDialogResult } from './VisualDialogs'
+const VisualDialog = lazy(() =>
+  import('./VisualDialogs').then((m) => ({ default: m.VisualDialog })),
+)
 
 import {
   cellImageAddAt,
@@ -695,25 +695,38 @@ import {
   shiftVisualForStructuralOp,
 } from './edit-journal'
 import { shiftPinnedCells } from './formula-closure'
-import { getLang, t, aiLangDirective } from './i18n/locale'
+import { getLang, t } from './i18n/locale'
 import { planStillMatches } from './lazy-plan'
 import { lastSurvivingScreenLine, netAxisDelta, screenToFile } from './view-transform'
 import { selectionFormatEquals, toSelectionFormat, type SelectionFormat } from './selection-format'
 import { ExcelShell, type SelectedShapeRibbon } from './ExcelShell'
-import { ChangeWorkbookPasswordDialog } from './ChangeWorkbookPasswordDialog'
+const ChangeWorkbookPasswordDialog = lazy(() =>
+  import('./ChangeWorkbookPasswordDialog').then((m) => ({
+    default: m.ChangeWorkbookPasswordDialog,
+  })),
+)
 import { odsConversionNoticeOf, type OdsConversionNotice } from './ods-import'
 import { ToastHost } from './toast'
 import { setNoticeEmitter, showNotice, showToast, type NoticeData } from './toast-bus'
-import { AdvancedFilterDialog, type AdvancedFilterColumn } from './AdvancedFilterDialog'
-import { EquationDialog } from './EquationDialog'
-import { IconsDialog } from './IconsDialog'
-import { RecommendedChartsDialog } from './RecommendedChartsDialog'
+import type { AdvancedFilterColumn } from './AdvancedFilterDialog'
+const AdvancedFilterDialog = lazy(() =>
+  import('./AdvancedFilterDialog').then((m) => ({ default: m.AdvancedFilterDialog })),
+)
+const EquationDialog = lazy(() =>
+  import('./EquationDialog').then((m) => ({ default: m.EquationDialog })),
+)
+const IconsDialog = lazy(() => import('./IconsDialog').then((m) => ({ default: m.IconsDialog })))
+const RecommendedChartsDialog = lazy(() =>
+  import('./RecommendedChartsDialog').then((m) => ({ default: m.RecommendedChartsDialog })),
+)
 import { installPictureTransfer } from './picture-paste'
 import { installCellImagePreview } from './cell-image-preview'
 import { workbookMediaDataUrl } from './workbook-media'
 import { installWheelZoomSteps } from './wheel-zoom'
-import { ScreenshotDialog } from './ScreenshotDialog'
-import { SymbolDialog } from './SymbolDialog'
+const ScreenshotDialog = lazy(() =>
+  import('./ScreenshotDialog').then((m) => ({ default: m.ScreenshotDialog })),
+)
+const SymbolDialog = lazy(() => import('./SymbolDialog').then((m) => ({ default: m.SymbolDialog })))
 import {
   calculateNow,
   calculateSheet,
@@ -726,9 +739,18 @@ import { solveGoalSeek } from './goal-seek'
 import { applyDataTable } from './data-table'
 import { clearVerifiedFormulaValues, hasUncomputedFormulaCells } from './formula-values'
 import { applyOpsForMcp, readCellsForMcp } from './mcp-sheet-handlers'
-import { SlicerFieldPicker, SlicerPanels, type SlicerUiState } from './SlicerPanel'
-import { WatchWindowPanel, watchKey, type WatchCell, type WatchRowValue } from './WatchWindowPanel'
-import { ExternalLinksPanel } from './ExternalLinksPanel'
+import type { SlicerUiState } from './SlicerPanel'
+const SlicerFieldPicker = lazy(() =>
+  import('./SlicerPanel').then((m) => ({ default: m.SlicerFieldPicker })),
+)
+const SlicerPanels = lazy(() => import('./SlicerPanel').then((m) => ({ default: m.SlicerPanels })))
+import type { WatchCell, WatchRowValue } from './WatchWindowPanel'
+const WatchWindowPanel = lazy(() =>
+  import('./WatchWindowPanel').then((m) => ({ default: m.WatchWindowPanel })),
+)
+const ExternalLinksPanel = lazy(() =>
+  import('./ExternalLinksPanel').then((m) => ({ default: m.ExternalLinksPanel })),
+)
 import {
   breakExternalLinkFlow,
   checkExternalLinksUpdate,
@@ -736,7 +758,14 @@ import {
 } from './external-links-flow'
 import { externalFileTarget } from './external-link-target'
 import { applyExternalLinkValues, journalExternalLinkLiterals } from './univer-sync'
-import { TimelineFieldPicker, TimelinePanels, type TimelineUiState } from './TimelinePanel'
+import type { TimelineUiState } from './TimelinePanel'
+const TimelineFieldPicker = lazy(() =>
+  import('./TimelinePanel').then((m) => ({ default: m.TimelineFieldPicker })),
+)
+const TimelinePanels = lazy(() =>
+  import('./TimelinePanel').then((m) => ({ default: m.TimelinePanels })),
+)
+const watchKey = (cell: WatchCell): string => `${cell.sheetId}:${cell.row}:${cell.column}`
 import type { DefinedNameAction, DefinedNameRow } from './NameManagerDialog'
 import {
   clearVisualSelection,
@@ -897,6 +926,7 @@ export function App({
         }, request.signal)
         const sheet = await sheetPictureDocument({ univerRef, lazyWorkbookRef })
         if (!sheet) throw new Error('no sheet is open')
+        const { drawFirstPage } = await import('./sheet-page-image')
         return drawFirstPage(sheet, request)
       }),
     [],
@@ -1977,10 +2007,16 @@ export function App({
     const msgs = skillCardsRef.current.restore(stored)
     setHistoricChat(msgs.map(storedChatMessageOf))
     // a reopened conversation starts with no MCP choices of another chat (user MCP spec 7.6)
-    windowMcpState()?.newConversation()
+    agentRuntimeRef.current?.resetMcpConversation()
     // Restore model context: follow-ups after reopening the file continue the
     // previous conversation (only when the loop is idle and has no history)
-    agentLoopRef.current?.restore(msgs.map((m) => ({ role: m.role, text: m.text })))
+    const restored = msgs.map((m) => ({ role: m.role, text: m.text }))
+    if (agentLoopRef.current) {
+      agentLoopRef.current.restore(restored)
+      pendingRestoreRef.current = null
+    } else {
+      pendingRestoreRef.current = restored
+    }
   }
 
   const persistChatMessage = (
@@ -2075,16 +2111,11 @@ export function App({
   }
   const [proposalSettling, setProposalSettling] = useState(false)
 
-  const agentTransportRef = useRef<ReturnType<typeof createElectronTransport> | null>(null)
-  if (!agentTransportRef.current) {
-    agentTransportRef.current = createElectronTransport(() => aiSettingsRef.current!, {
-      onStreamError: (error) => {
-        streamErrorRef.current = error
-      },
-      onSubscriptionUsage: setSubscriptionUsage,
-      onInputTruncated: () => setInputTruncated(true),
-    })
-  }
+  const agentRuntimeRef = useRef<SheetsAgentRuntime | null>(null)
+  const agentRuntimePromiseRef = useRef<Promise<SheetsAgentRuntime> | null>(null)
+  const agentTransportRef = useRef<SheetsAgentRuntime['transport'] | null>(null)
+  const agentLoopRef = useRef<AgentLoop | null>(null)
+  const pendingRestoreRef = useRef<Array<{ role: 'user' | 'assistant'; text: string }> | null>(null)
 
   /**
    * The project folder (spec 5): the chip under the input, the chat menu, the
@@ -2110,196 +2141,198 @@ export function App({
   const sendGateRef = useRef(sendGate)
   sendGateRef.current = sendGate
 
-  const agentLoopRef = useRef<AgentLoop | null>(null)
-  if (!agentLoopRef.current) {
-    agentLoopRef.current = new AgentLoop({
-      transport: agentTransportRef.current,
-      systemSuffix: aiLangDirective,
-      // a local model that reported no tool support answers in text only
-      toolsAllowed: () =>
-        aiSettingsRef.current
-          ? localModelCapabilities(aiSettingsRef.current).tools !== false
-          : true,
-      skill: composeWithDrive('sheets+files', '', () => agentLoopRef.current?.messages ?? [], [
-        createWorkbookSkill(sheetsSkillDeps()),
-        createFilesSkill(availableAttachments),
-        // merge_attached_workbooks (ai/merge-skill.ts) is not offered: it lands sheets in the
-        // open workbook with no undo step, so its run could not be held for review
-        createSearchSkill(),
-        createImageSkill(
-          () => imageGenRef.current,
-          () => availableAttachments(),
-        ),
-        // the person's skills: use_skill, read_skill_file, propose_skill (app-run tools)
-        ...panelUserSkills({
-          editor: 'sheets',
-          lang: getLang,
-          messages: () => agentLoopRef.current?.messages ?? [],
-          // a template skill the model used offers its new document (spec 5.7)
-          onUsed: (skill) => skillTemplatesRef.current.onUsed(skill),
-          // use_skill names the MCP servers it expects that are not usable now (spec 8)
-          mcpServerUsable: (name) => windowMcpUsableServers().has(name),
-          onProposal: (proposal) => {
+  function ensureAgentRuntime(): Promise<SheetsAgentRuntime> {
+    if (agentRuntimeRef.current) return Promise.resolve(agentRuntimeRef.current)
+    agentRuntimePromiseRef.current ??= import('./ai/agent-runtime')
+      .then(({ createSheetsAgentRuntime, COMPLETED_VIA_TOOLS_TEXT }) => {
+        if (agentRuntimeRef.current) return agentRuntimeRef.current
+        const runtime = createSheetsAgentRuntime({
+          getAiSettings: () => aiSettingsRef.current,
+          onStreamError: (error) => {
+            streamErrorRef.current = error
+          },
+          onSubscriptionUsage: setSubscriptionUsage,
+          onInputTruncated: () => setInputTruncated(true),
+          getAvailableAttachments: availableAttachments,
+          getImageGenOffered: () => imageGenRef.current,
+          onSkillTemplateUsed: (skill) => skillTemplatesRef.current.onUsed(skill),
+          onSkillProposal: (proposal) => {
             skillCardsRef.current.add(proposal)
             patchLastAssistant((entry) => ({
               ...entry,
               skillProposals: [...(entry.skillProposals ?? []), proposal.key],
             }))
           },
-        }),
-        // the chosen project folder: its context and its four app-run tools (spec 5.4, 5.5)
-        ...panelProjectSkill({ run: project.chat.run, lang: getLang }),
-      ]),
-      events: {
-        onText: (text) => {
-          if (text) runLastTextRef.current = text
-          // Status bar (and the ribbon-row status span) show a short state only;
-          // the full streamed prose lives in the chat panel.
-          setMessage(t('appAiThinking'))
-          // When the model retries successfully and keeps streaming after a
-          // mid-run failure (e.g. one apply error), clear the error flag —
-          // otherwise the whole successful message stays rendered in red.
-          patchLastAssistant((entry) => ({ ...entry, text, isError: false }))
-        },
-        onToolStart: (call) => {
-          // Live "running" chip: replaced in place by onToolExecuted
-          patchLastAssistant((entry) => ({
-            ...entry,
-            tools: [
-              ...entry.tools,
-              {
-                summary: toolStepLabel(call.name),
-                isError: false,
+          projectRun: project.chat.run,
+          readContext,
+          univerRef,
+          lazyWorkbookRef,
+          setMessage,
+          baseSkillDeps: sheetsBaseSkillDeps,
+          events: {
+            onText: (text) => {
+              if (text) runLastTextRef.current = text
+              // Status bar (and the ribbon-row status span) show a short state only;
+              // the full streamed prose lives in the chat panel.
+              setMessage(t('appAiThinking'))
+              // When the model retries successfully and keeps streaming after a
+              // mid-run failure (e.g. one apply error), clear the error flag —
+              // otherwise the whole successful message stays rendered in red.
+              patchLastAssistant((entry) => ({ ...entry, text, isError: false }))
+            },
+            onToolStart: (call, label) => {
+              // Live "running" chip: replaced in place by onToolExecuted
+              patchLastAssistant((entry) => ({
+                ...entry,
+                tools: [
+                  ...entry.tools,
+                  {
+                    summary: label,
+                    isError: false,
+                    name: call.name,
+                    running: true,
+                  },
+                ],
+              }))
+            },
+            onToolExecuted: ({ call, execution }) => {
+              if (execution.mutated) runMutatedRef.current = true
+              const input = safeJsonInput(call.input)
+              const output = execution.output
+                ? execution.output.slice(0, PERSIST_TOOL_FIELD_MAX)
+                : undefined
+              runToolsRef.current.push({
                 name: call.name,
-                running: true,
-              },
-            ],
-          }))
-        },
-        onToolExecuted: ({ call, execution }) => {
-          if (execution.mutated) runMutatedRef.current = true
-          const input = safeJsonInput(call.input)
-          const output = execution.output
-            ? execution.output.slice(0, PERSIST_TOOL_FIELD_MAX)
-            : undefined
-          runToolsRef.current.push({
-            name: call.name,
-            summary: execution.summary,
-            isError: !!execution.isError,
-            ...(input !== undefined ? { input } : {}),
-            ...(output !== undefined ? { output } : {}),
-          })
-          patchLastAssistant((entry) => {
-            // Swap out the running placeholder pushed by onToolStart (parse-fail calls have none)
-            const tools = [...entry.tools]
-            if (tools.at(-1)?.running) tools.pop()
-            return {
-              ...entry,
-              tools: [
-                ...tools,
-                {
-                  summary: execution.summary,
-                  isError: !!execution.isError,
-                  name: call.name,
-                  ...(execution.output ? { output: execution.output.slice(0, 2000) } : {}),
-                },
-              ],
-            }
-          })
-        },
-        onUsage: (usage) => {
-          runUsageRef.current = addTokenUsage(runUsageRef.current, usage)
-          setSessionUsage((prev) => addTokenUsage(prev, usage))
-          patchLastAssistant((entry) => ({ ...entry, usage: runUsageRef.current }))
-        },
-        onDone: ({ text, cancelled, turnLimit, truncated }) => {
-          // Prefer tool summaries when the model finished via tools with no prose
-          // (agent-core fills history with COMPLETED_VIA_TOOLS_TEXT so follow-ups
-          // stay provider-safe; the UI can show the real work that ran).
-          const toolSummaries = (() => {
-            const lines: string[] = []
-            const seen = new Set<string>()
-            for (const tool of runToolsRef.current) {
-              if (!tool.summary || tool.isError || seen.has(tool.summary)) continue
-              seen.add(tool.summary)
-              lines.push(tool.summary)
-              if (lines.length >= 8) break
-            }
-            return lines.join('\n')
-          })()
-          // A cancelled run must keep the "stopped" notice: earlier narration or
-          // tool summaries would make an aborted run read as completed.
-          const prose =
-            text && text !== COMPLETED_VIA_TOOLS_TEXT
-              ? text
-              : cancelled
-                ? ''
-                : runLastTextRef.current || toolSummaries || text
-          // A final empty turn must not claim completion: reuse the model's last
-          // streamed text; with none, only a mutating run gets the "done" phrasing.
-          const fallback = cancelled
-            ? t('appAiStopped')
-            : runLastTextRef.current ||
-              toolSummaries ||
-              (runMutatedRef.current ? t('appAiNoSummary') : t('appAiNoAction'))
-          const baseText = turnLimit
-            ? [prose, t('appAiTurnLimit')].filter(Boolean).join('\n\n')
-            : prose || fallback
-          const finalText = truncated
-            ? [baseText, t('appAiTruncatedNote')].filter(Boolean).join('\n\n')
-            : baseText
-          setMessage(cancelled ? t('appAiStopped') : t('appAiDone'))
-          patchLastAssistant((entry) => ({
-            ...entry,
-            text: finalText,
-            streaming: false,
-            isError: false,
-            // A stop mid-tool can leave a running placeholder behind — drop it
-            tools: entry.tools.filter((tl) => !tl.running),
-          }))
-          // Persist the assistant message (side effect outside the updater;
-          // tools stores the run's complete activity)
-          if (!cancelled && finalText) {
-            persistChatMessage('assistant', finalText, runToolsRef.current)
-          }
-          setAiRunScope(undefined)
-          projectRef.current?.finishSend()
-          void finishAiRun().finally(() => setAiBusy(false))
-        },
-        onError: (error) => {
-          // a run its connection cannot carry on gets the blocked notice instead of the error line
-          const blocked = aiBlockedRunOf(streamErrorRef.current, error)
-          streamErrorRef.current = null
-          setMessage(error)
-          setChat((previous) => {
-            const next = [...previous]
-            // the loop rolled this run's user message out of the model context — surface that
-            for (let i = next.length - 1; i >= 0; i--) {
-              const entry = next[i]!
-              if (entry.role === 'user') {
-                next[i] = { ...entry, undelivered: true }
-                break
-              }
-            }
-            const last = next.at(-1)
-            if (last?.role === 'assistant') {
-              next[next.length - 1] = {
-                ...last,
-                text: error,
-                isError: true,
+                summary: execution.summary,
+                isError: !!execution.isError,
+                ...(input !== undefined ? { input } : {}),
+                ...(output !== undefined ? { output } : {}),
+              })
+              patchLastAssistant((entry) => {
+                // Swap out the running placeholder pushed by onToolStart (parse-fail calls have none)
+                const tools = [...entry.tools]
+                if (tools.at(-1)?.running) tools.pop()
+                return {
+                  ...entry,
+                  tools: [
+                    ...tools,
+                    {
+                      summary: execution.summary,
+                      isError: !!execution.isError,
+                      name: call.name,
+                      ...(execution.output ? { output: execution.output.slice(0, 2000) } : {}),
+                    },
+                  ],
+                }
+              })
+            },
+            onUsage: (usage) => {
+              runUsageRef.current = addTokenUsage(runUsageRef.current, usage)
+              setSessionUsage((prev) => addTokenUsage(prev, usage))
+              patchLastAssistant((entry) => ({ ...entry, usage: runUsageRef.current }))
+            },
+            onDone: ({ text, cancelled, turnLimit, truncated }) => {
+              // Prefer tool summaries when the model finished via tools with no prose
+              // (agent-core fills history with COMPLETED_VIA_TOOLS_TEXT so follow-ups
+              // stay provider-safe; the UI can show the real work that ran).
+              const toolSummaries = (() => {
+                const lines: string[] = []
+                const seen = new Set<string>()
+                for (const tool of runToolsRef.current) {
+                  if (!tool.summary || tool.isError || seen.has(tool.summary)) continue
+                  seen.add(tool.summary)
+                  lines.push(tool.summary)
+                  if (lines.length >= 8) break
+                }
+                return lines.join('\n')
+              })()
+              // A cancelled run must keep the "stopped" notice: earlier narration or
+              // tool summaries would make an aborted run read as completed.
+              const prose =
+                text && text !== COMPLETED_VIA_TOOLS_TEXT && text !== COMPLETED_VIA_TOOLS_FALLBACK
+                  ? text
+                  : cancelled
+                    ? ''
+                    : runLastTextRef.current || toolSummaries || text
+              // A final empty turn must not claim completion: reuse the model's last
+              // streamed text; with none, only a mutating run gets the "done" phrasing.
+              const fallback = cancelled
+                ? t('appAiStopped')
+                : runLastTextRef.current ||
+                  toolSummaries ||
+                  (runMutatedRef.current ? t('appAiNoSummary') : t('appAiNoAction'))
+              const baseText = turnLimit
+                ? [prose, t('appAiTurnLimit')].filter(Boolean).join('\n\n')
+                : prose || fallback
+              const finalText = truncated
+                ? [baseText, t('appAiTruncatedNote')].filter(Boolean).join('\n\n')
+                : baseText
+              setMessage(cancelled ? t('appAiStopped') : t('appAiDone'))
+              patchLastAssistant((entry) => ({
+                ...entry,
+                text: finalText,
                 streaming: false,
-                tools: last.tools.filter((tl) => !tl.running),
-                ...(blocked ? { blocked } : {}),
+                isError: false,
+                // A stop mid-tool can leave a running placeholder behind — drop it
+                tools: entry.tools.filter((tl) => !tl.running),
+              }))
+              // Persist the assistant message (side effect outside the updater;
+              // tools stores the run's complete activity)
+              if (!cancelled && finalText) {
+                persistChatMessage('assistant', finalText, runToolsRef.current)
               }
-            }
-            return next
-          })
-          setAiRunScope(undefined)
-          projectRef.current?.finishSend()
-          void finishAiRun().finally(() => setAiBusy(false))
-        },
-      },
-    })
+              setAiRunScope(undefined)
+              projectRef.current?.finishSend()
+              void finishAiRun().finally(() => setAiBusy(false))
+            },
+            onError: (error) => {
+              // a run its connection cannot carry on gets the blocked notice instead of the error line
+              const blocked = aiBlockedRunOf(streamErrorRef.current, error)
+              streamErrorRef.current = null
+              setMessage(error)
+              setChat((previous) => {
+                const next = [...previous]
+                // the loop rolled this run's user message out of the model context — surface that
+                for (let i = next.length - 1; i >= 0; i--) {
+                  const entry = next[i]!
+                  if (entry.role === 'user') {
+                    next[i] = { ...entry, undelivered: true }
+                    break
+                  }
+                }
+                const last = next.at(-1)
+                if (last?.role === 'assistant') {
+                  next[next.length - 1] = {
+                    ...last,
+                    text: error,
+                    isError: true,
+                    streaming: false,
+                    tools: last.tools.filter((tl) => !tl.running),
+                    ...(blocked ? { blocked } : {}),
+                  }
+                }
+                return next
+              })
+              setAiRunScope(undefined)
+              projectRef.current?.finishSend()
+              void finishAiRun().finally(() => setAiBusy(false))
+            },
+          },
+        })
+        agentRuntimeRef.current = runtime
+        agentTransportRef.current = runtime.transport
+        agentLoopRef.current = runtime.loop
+        if (pendingRestoreRef.current) {
+          runtime.loop.restore(pendingRestoreRef.current)
+          pendingRestoreRef.current = null
+        }
+        return runtime
+      })
+      .catch((error: unknown) => {
+        agentRuntimePromiseRef.current = null
+        throw error
+      })
+    return agentRuntimePromiseRef.current
   }
 
   function isAgentConfigured(): boolean {
@@ -2343,8 +2376,7 @@ export function App({
   }
 
   function runAgent(instruction: string, sentAttachments: readonly AttachmentMeta[]): void {
-    const loop = agentLoopRef.current
-    if (!instruction.trim() || !loop || loop.busy || runStartingRef.current) return
+    if (!instruction.trim() || agentLoopRef.current?.busy || runStartingRef.current) return
     runStartingRef.current = true
     // Freeze the selection scope for the whole run: users go on clicking around
     // while the AI works, so a live read would retarget "this column" mid-run.
@@ -2360,12 +2392,20 @@ export function App({
     setAiBusy(true)
     setMessage(t('appAiThinking'))
     appendChat({ role: 'assistant', text: '', tools: [], streaming: true })
-    void collectImageAttachments(sentAttachments)
-      .then(
+    void Promise.all([
+      ensureAgentRuntime(),
+      collectImageAttachments(sentAttachments).then(
         (images): AgentImage[] | null => images,
         () => null,
-      )
-      .then(async (images) => {
+      ),
+    ])
+      .then(async ([runtime, images]) => {
+        const { loop } = runtime
+        if (loop.busy) {
+          runStartingRef.current = false
+          setAiBusy(false)
+          return
+        }
         // the chosen project's context, read now and fixed for this request (spec 5.4)
         await projectRef.current?.prepareSend()
         await commitActiveEditor()
@@ -2385,6 +2425,12 @@ export function App({
         if (runSession.run !== run) return
         if (images) loop.run(instruction, images)
         else loop.run(instruction)
+      })
+      .catch((error: unknown) => {
+        runStartingRef.current = false
+        setAiRunScope(undefined)
+        setAiBusy(false)
+        setMessage(error instanceof Error ? error.message : String(error))
       })
   }
 
@@ -2455,9 +2501,10 @@ export function App({
   /** Today's "new chat": the screen, the loop and everything the conversation carried start over. */
   function resetConversation(): void {
     sendGate.reset()
+    pendingRestoreRef.current = null
     agentLoopRef.current?.reset()
     // servers off in this chat and "always allow in this chat" go too (user MCP spec 7.6)
-    windowMcpState()?.newConversation()
+    agentRuntimeRef.current?.resetMcpConversation()
     // A run abandoned mid-way never reaches onDone: take its edits back out as a rejected proposal would.
     runSession
       .end()
@@ -2732,10 +2779,12 @@ export function App({
     )
   }
 
-  function sheetsSkillDeps(): SheetsSkillDeps {
+  function sheetsBaseSkillDeps(): Omit<
+    SheetsSkillDeps,
+    'aggregateRange' | 'tracePrecedents' | 'traceDependents' | 'createDocument'
+  > {
     return {
       getActiveSheetInfo,
-      aggregateRange: (sheetId, bounds) => aggregateWorkbookRange(readContext(), sheetId, bounds),
       ensureRangeLoaded: async (range, sheetId) => {
         const state = lazyWorkbookRef.current
         if (!state) return true
@@ -2760,15 +2809,10 @@ export function App({
       findCells: (options) => findWorkbookCells(readContext(), options),
       selectRange: (sheetId, bounds) =>
         selectWorkbookRange(readContext(), sheetId, bounds, setMessage),
-      tracePrecedents: (sheetId, address) =>
-        traceWorkbookPrecedents(readContext(), sheetId, address),
-      traceDependents: (sheetId, address) =>
-        traceWorkbookDependents(readContext(), sheetId, address),
       redactions: currentRedactions,
       tablesOf: sessionTablesOf,
       proposeOperations,
       attachmentPathOf: imageAttachmentPath,
-      createDocument: (request) => createAiDocument({ univerRef, lazyWorkbookRef }, request),
     }
   }
 
@@ -5949,8 +5993,14 @@ export function App({
       ;(window as unknown as Record<string, unknown>).__univerAPI = univerRef.current?.univerAPI
       // Drivers exercise the AI tool layer (get_workbook_context /
       // aggregate_range / propose_operations) without an LLM in the loop.
-      ;(window as unknown as Record<string, unknown>).__workbookSkill =
-        createWorkbookSkill(sheetsSkillDeps())
+      void import('./ai/agent-runtime').then(({ createDevWorkbookSkill }) => {
+        ;(window as unknown as Record<string, unknown>).__workbookSkill = createDevWorkbookSkill(
+          sheetsBaseSkillDeps(),
+          readContext,
+          univerRef,
+          lazyWorkbookRef,
+        )
+      })
       // Ribbon commands by wire name, so UI-path drivers need no DOM clicks.
       ;(window as unknown as Record<string, unknown>).__ribbonCommand = handleRibbonCommand
     }
@@ -6748,34 +6798,36 @@ export function App({
         </div>
       )}
       {visualDialog && visualDialogTarget && (
-        <VisualDialog
-          kind={visualDialog.kind}
-          visual={visualDialogTarget}
-          frame={
-            lazyWorkbookRef.current
-              ? visualFrameInfo(lazyWorkbookRef.current, visualDialogTarget.id)
-              : null
-          }
-          onApply={(changes) => {
-            const state = lazyWorkbookRef.current
-            const runtime = univerRef.current
-            if (visualDialog.kind === 'size') {
-              const { size, editAs } = changes as SizeDialogResult
-              const edit =
-                size && state && runtime
-                  ? frameChangeEdit(state, runtime, visualDialogTarget, size)
-                  : null
-              if (!edit && !editAs) return
-              shapeEditRef.current(visualDialogTarget.id, {
-                ...edit,
-                ...(editAs ? { editAs } : {}),
-              })
-              return
+        <Suspense fallback={null}>
+          <VisualDialog
+            kind={visualDialog.kind}
+            visual={visualDialogTarget}
+            frame={
+              lazyWorkbookRef.current
+                ? visualFrameInfo(lazyWorkbookRef.current, visualDialogTarget.id)
+                : null
             }
-            shapeEditRef.current(visualDialogTarget.id, changes as ShapeEditChanges)
-          }}
-          onClose={() => setVisualDialog(null)}
-        />
+            onApply={(changes) => {
+              const state = lazyWorkbookRef.current
+              const runtime = univerRef.current
+              if (visualDialog.kind === 'size') {
+                const { size, editAs } = changes as SizeDialogResult
+                const edit =
+                  size && state && runtime
+                    ? frameChangeEdit(state, runtime, visualDialogTarget, size)
+                    : null
+                if (!edit && !editAs) return
+                shapeEditRef.current(visualDialogTarget.id, {
+                  ...edit,
+                  ...(editAs ? { editAs } : {}),
+                })
+                return
+              }
+              shapeEditRef.current(visualDialogTarget.id, changes as ShapeEditChanges)
+            }}
+            onClose={() => setVisualDialog(null)}
+          />
+        </Suspense>
       )}
       {viewImage && (
         <ImageViewer
@@ -6996,12 +7048,14 @@ export function App({
           />
         </div>
       )}
-      {changeWorkbookPasswordOpen && (
-        <ChangeWorkbookPasswordDialog
-          onSubmit={updateWorkbookPassword}
-          onClose={() => setChangeWorkbookPasswordOpen(false)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {changeWorkbookPasswordOpen && (
+          <ChangeWorkbookPasswordDialog
+            onSubmit={updateWorkbookPassword}
+            onClose={() => setChangeWorkbookPasswordOpen(false)}
+          />
+        )}
+      </Suspense>
       <ThreadedCommentsPane getRuntime={getRuntime} />
       <NotePicturesPane
         file={workbookFile}
@@ -7020,272 +7074,280 @@ export function App({
           setNotePopupCard(null)
         }}
       />
-      {redactDialog && (
-        <RedactDialog
-          seed={redactDialog.seed}
-          rangeLabel={redactDialog.rangeLabel}
-          onSubmit={onRedactConfirm}
-          onCancel={() => setRedactDialog(null)}
-        />
-      )}
-      {findReplaceService && (
-        <FindReplacePanel
-          service={findReplaceService}
-          getWorkbook={() =>
-            univerRef.current?.univer
-              .__getInjector()
-              .get(IUniverInstanceService)
-              .getCurrentUnitOfType<Workbook>(UniverInstanceType.UNIVER_SHEET) ?? null
-          }
-          onJumpTo={(sheetId, bounds) =>
-            void selectWorkbookRange(readContext(), sheetId, bounds, setMessage)
-          }
-          onClose={() =>
-            univerRef.current?.univer.__getInjector().get(FindReplaceController).closePanel()
-          }
-          registerContainer={(element) => {
-            const disposable = univerRef.current?.univer
-              .__getInjector()
-              .get(ILayoutService)
-              .registerContainerElement(element)
-            return () => disposable?.dispose()
-          }}
-        />
-      )}
-      {spellDialogOpen && (
-        <SpellingDialog
-          onClose={() => setSpellDialogOpen(false)}
-          getWorkbook={() => univerRef.current?.univerAPI.getActiveWorkbook() ?? null}
-          isWithheld={(sheetId, row, column) =>
-            currentRedactions().labelAt(sheetId, row, column) !== null
-          }
-          onJumpTo={(sheetId, row, column) => {
-            void selectWorkbookRange(
-              readContext(),
-              sheetId,
-              { startRow: row, endRow: row, startColumn: column, endColumn: column },
-              setMessage,
-            )
-          }}
-          lazyNote={
-            lazyWorkbookRef.current && !lazyWorkbookRef.current.flags.preloadComplete
-              ? t('appLoadedRegionOnly')
-              : ''
-          }
-          sessionIgnoredRef={spellSessionIgnoredRef}
-          setMessage={setMessage}
-        />
-      )}
-      {cellsDialog !== null && univerRef.current && (
-        <InsertDeleteCellsDialog
-          mode={cellsDialog}
-          onApply={(choice) => {
-            const runtime = univerRef.current
-            if (runtime) runCellsChoice(runtime, cellsDialog, choice)
-          }}
-          onClose={() => setCellsDialog(null)}
-        />
-      )}
-      {advancedFilterColumns !== null && (
-        <AdvancedFilterDialog
-          columns={advancedFilterColumns}
-          onApply={(criteria) => handleApplyAdvancedFilterImpl(dataToolsContext(), criteria)}
-          onClose={() => setAdvancedFilterColumns(null)}
-        />
-      )}
-      {symbolDialogOpen && (
-        <SymbolDialog
-          onInsert={(char) => handleInsertSymbolImpl(dataToolsContext(), char)}
-          onClose={() => setSymbolDialogOpen(false)}
-        />
-      )}
-      {screenshotDialogOpen && (
-        <ScreenshotDialog
-          onInsert={(dataUrl, width, height) =>
-            handleInsertScreenshot(visualContext(), dataUrl, width, height)
-          }
-          onClose={() => setScreenshotDialogOpen(false)}
-        />
-      )}
-      {iconsDialogOpen && (
-        <IconsDialog
-          onInsert={(dataUrl, size, name) =>
-            handleInsertIconImpl(visualContext(), dataUrl, size, name)
-          }
-          onClose={() => setIconsDialogOpen(false)}
-        />
-      )}
-      {equationDialogOpen && (
-        <EquationDialog
-          onInsert={(dataUrl, width, height) =>
-            handleInsertEquationImpl(visualContext(), dataUrl, width, height)
-          }
-          onClose={() => setEquationDialogOpen(false)}
-        />
-      )}
-      {recommendedCharts !== null && (
-        <RecommendedChartsDialog
-          recommendations={recommendedCharts}
-          onPick={(kind) => void handleInsertChartImpl(visualContext(), kind)}
-          onClose={() => setRecommendedCharts(null)}
-        />
-      )}
-      {slicerPicker !== null && (
-        <SlicerFieldPicker
-          fields={slicerPicker.fields}
-          onPick={(field) => handleCreateSlicerImpl(pivotContext(), field)}
-          onClose={() => setSlicerPicker(null)}
-        />
-      )}
-      <SlicerPanels
-        slicers={slicers}
-        onToggle={(slicerId, member) => handleSlicerToggleImpl(pivotContext(), slicerId, member)}
-        onSelectAll={(slicerId) => handleSlicerSelectAllImpl(pivotContext(), slicerId)}
-        onRemove={(slicerId) => handleRemoveSlicerImpl(pivotContext(), slicerId)}
-      />
-      {timelinePicker !== null && (
-        <TimelineFieldPicker
-          fields={timelinePicker.fields}
-          onPick={(field) => handleCreateTimelineImpl(pivotContext(), field)}
-          onClose={() => setTimelinePicker(null)}
-        />
-      )}
-      <TimelinePanels
-        timelines={timelines}
-        onRange={(timelineId, start, end) =>
-          handleTimelineRangeImpl(pivotContext(), timelineId, { start, end })
-        }
-        onClear={(timelineId) => handleTimelineRangeImpl(pivotContext(), timelineId, null)}
-        onRemove={(timelineId) => handleRemoveTimelineImpl(pivotContext(), timelineId)}
-      />
-      {watchOpen && (
-        <WatchWindowPanel
-          watches={watchCells}
-          onResolve={resolveWatch}
-          onAddSelection={addWatchSelection}
-          onRemove={(key) => setWatchCells(watchCells.filter((cell) => watchKey(cell) !== key))}
-          onClose={() => setWatchOpen(false)}
-        />
-      )}
-      {linksOpen && (
-        <ExternalLinksPanel
-          links={linkStatuses}
-          busy={linksBusy}
-          notice={linksNotice}
-          onUpdate={() => {
-            void (async () => {
-              const file = lazyWorkbookRef.current?.file
-              if (!file || file.needsSaveAs || linksBusy) return
-              if (linkEditRefused('external-links-update')) return
-              setLinksBusy(true)
-              try {
-                await updateExternalLinksFlow({
-                  check: () => checkExternalLinksUpdate(window.desktopApi, file.sessionId),
-                  onError: (error) => {
-                    const reason = t('appQueryRefreshFailed', { name: t('appLinksPanel') })
-                    setMessage(reason)
-                    showToast(reason, 'error')
-                    console.error('External link update failed', error)
-                  },
-                  // quiet: a no-op first save is expected here, not a toast.
-                  // Real failures still land in the message bar.
-                  save: () => handleSave('save', true),
-                  update: () => {
-                    // the first save swaps the workbook session, so the id is
-                    // read here rather than captured before the flow ran
-                    const current = lazyWorkbookRef.current?.file
-                    if (!current) return Promise.reject(new Error('Workbook is not open.'))
-                    return window.desktopApi.updateExternalLinks({
-                      sessionId: current.sessionId,
-                    })
-                  },
-                  apply: (report) => {
-                    const linkRuntime = univerRef.current
-                    const linkState = lazyWorkbookRef.current
-                    if (linkRuntime && linkState) {
-                      applyExternalLinkValues(linkState, linkRuntime, report)
-                    }
-                  },
-                  onStatuses: (report) => {
-                    setLinksNotice(null)
-                    setLinkStatuses(report.links)
-                  },
-                })
-              } finally {
-                setLinksBusy(false)
-              }
-            })()
-          }}
-          onBreak={(index) => {
-            void (async () => {
-              const file = lazyWorkbookRef.current?.file
-              const sessionId = file && !file.needsSaveAs ? file.sessionId : null
-              if (sessionId === null || linksBusy) return
-              if (linkEditRefused('external-links-break')) return
-              setLinksBusy(true)
-              try {
-                await breakExternalLinkFlow({
-                  index,
-                  readUsage: () => window.desktopApi.readExternalLinkUsage({ sessionId }),
-                  journal: async (cells) => {
-                    const runtime = univerRef.current
-                    if (!runtime) return async () => {}
-                    const restore = (await journalExternalLinkLiterals(runtime, cells)).restore
-                    const stateAtJournal = lazyWorkbookRef.current
-                    return async () => {
-                      // a split save can land phase one (which carried the ops)
-                      // and then fail phase two after reopening the workbook:
-                      // the file has the break, so putting the formulas back
-                      // would now contradict it
-                      if (lazyWorkbookRef.current !== stateAtJournal) return
-                      await restore()
-                    }
-                  },
-                  queue: (ops) => {
-                    pendingExternalLinkOpsRef.current = ops
-                  },
-                  clear: () => {
-                    pendingExternalLinkOpsRef.current = null
-                  },
-                  save: () => handleSave('save'),
-                })
-              } finally {
-                setLinksBusy(false)
-                refreshLinkStatuses()
-              }
-            })()
-          }}
-          onChangeSource={(index) => {
-            void (async () => {
-              const file = lazyWorkbookRef.current?.file
-              const sessionId = file && !file.needsSaveAs ? file.sessionId : null
-              if (sessionId === null || linksBusy) return
-              if (linkEditRefused('external-links-change-source')) return
-              // a web source has no local file to point at
-              if (linkStatuses.find((link) => link.index === index)?.source === null) return
-              const picked = await window.desktopApi.selectExternalLinkSource()
-              if (!picked) return
-              setLinksBusy(true)
-              try {
-                pendingExternalLinkOpsRef.current = {
-                  broken: [],
-                  retargets: [{ index, target: externalFileTarget(picked) }],
+      <Suspense fallback={null}>
+        {redactDialog && (
+          <RedactDialog
+            seed={redactDialog.seed}
+            rangeLabel={redactDialog.rangeLabel}
+            onSubmit={onRedactConfirm}
+            onCancel={() => setRedactDialog(null)}
+          />
+        )}
+        {findReplaceService && (
+          <FindReplacePanel
+            service={findReplaceService}
+            getWorkbook={() =>
+              univerRef.current?.univer
+                .__getInjector()
+                .get(IUniverInstanceService)
+                .getCurrentUnitOfType<Workbook>(UniverInstanceType.UNIVER_SHEET) ?? null
+            }
+            onJumpTo={(sheetId, bounds) =>
+              void selectWorkbookRange(readContext(), sheetId, bounds, setMessage)
+            }
+            onClose={() =>
+              univerRef.current?.univer.__getInjector().get(FindReplaceController).closePanel()
+            }
+            registerContainer={(element) => {
+              const disposable = univerRef.current?.univer
+                .__getInjector()
+                .get(ILayoutService)
+                .registerContainerElement(element)
+              return () => disposable?.dispose()
+            }}
+          />
+        )}
+        {spellDialogOpen && (
+          <SpellingDialog
+            onClose={() => setSpellDialogOpen(false)}
+            getWorkbook={() => univerRef.current?.univerAPI.getActiveWorkbook() ?? null}
+            isWithheld={(sheetId, row, column) =>
+              currentRedactions().labelAt(sheetId, row, column) !== null
+            }
+            onJumpTo={(sheetId, row, column) => {
+              void selectWorkbookRange(
+                readContext(),
+                sheetId,
+                { startRow: row, endRow: row, startColumn: column, endColumn: column },
+                setMessage,
+              )
+            }}
+            lazyNote={
+              lazyWorkbookRef.current && !lazyWorkbookRef.current.flags.preloadComplete
+                ? t('appLoadedRegionOnly')
+                : ''
+            }
+            sessionIgnoredRef={spellSessionIgnoredRef}
+            setMessage={setMessage}
+          />
+        )}
+        {cellsDialog !== null && univerRef.current && (
+          <InsertDeleteCellsDialog
+            mode={cellsDialog}
+            onApply={(choice) => {
+              const runtime = univerRef.current
+              if (runtime) runCellsChoice(runtime, cellsDialog, choice)
+            }}
+            onClose={() => setCellsDialog(null)}
+          />
+        )}
+        {advancedFilterColumns !== null && (
+          <AdvancedFilterDialog
+            columns={advancedFilterColumns}
+            onApply={(criteria) => handleApplyAdvancedFilterImpl(dataToolsContext(), criteria)}
+            onClose={() => setAdvancedFilterColumns(null)}
+          />
+        )}
+        {symbolDialogOpen && (
+          <SymbolDialog
+            onInsert={(char) => handleInsertSymbolImpl(dataToolsContext(), char)}
+            onClose={() => setSymbolDialogOpen(false)}
+          />
+        )}
+        {screenshotDialogOpen && (
+          <ScreenshotDialog
+            onInsert={(dataUrl, width, height) =>
+              handleInsertScreenshot(visualContext(), dataUrl, width, height)
+            }
+            onClose={() => setScreenshotDialogOpen(false)}
+          />
+        )}
+        {iconsDialogOpen && (
+          <IconsDialog
+            onInsert={(dataUrl, size, name) =>
+              handleInsertIconImpl(visualContext(), dataUrl, size, name)
+            }
+            onClose={() => setIconsDialogOpen(false)}
+          />
+        )}
+        {equationDialogOpen && (
+          <EquationDialog
+            onInsert={(dataUrl, width, height) =>
+              handleInsertEquationImpl(visualContext(), dataUrl, width, height)
+            }
+            onClose={() => setEquationDialogOpen(false)}
+          />
+        )}
+        {recommendedCharts !== null && (
+          <RecommendedChartsDialog
+            recommendations={recommendedCharts}
+            onPick={(kind) => void handleInsertChartImpl(visualContext(), kind)}
+            onClose={() => setRecommendedCharts(null)}
+          />
+        )}
+        {slicerPicker !== null && (
+          <SlicerFieldPicker
+            fields={slicerPicker.fields}
+            onPick={(field) => handleCreateSlicerImpl(pivotContext(), field)}
+            onClose={() => setSlicerPicker(null)}
+          />
+        )}
+        {slicers.length > 0 && (
+          <SlicerPanels
+            slicers={slicers}
+            onToggle={(slicerId, member) =>
+              handleSlicerToggleImpl(pivotContext(), slicerId, member)
+            }
+            onSelectAll={(slicerId) => handleSlicerSelectAllImpl(pivotContext(), slicerId)}
+            onRemove={(slicerId) => handleRemoveSlicerImpl(pivotContext(), slicerId)}
+          />
+        )}
+        {timelinePicker !== null && (
+          <TimelineFieldPicker
+            fields={timelinePicker.fields}
+            onPick={(field) => handleCreateTimelineImpl(pivotContext(), field)}
+            onClose={() => setTimelinePicker(null)}
+          />
+        )}
+        {timelines.length > 0 && (
+          <TimelinePanels
+            timelines={timelines}
+            onRange={(timelineId, start, end) =>
+              handleTimelineRangeImpl(pivotContext(), timelineId, { start, end })
+            }
+            onClear={(timelineId) => handleTimelineRangeImpl(pivotContext(), timelineId, null)}
+            onRemove={(timelineId) => handleRemoveTimelineImpl(pivotContext(), timelineId)}
+          />
+        )}
+        {watchOpen && (
+          <WatchWindowPanel
+            watches={watchCells}
+            onResolve={resolveWatch}
+            onAddSelection={addWatchSelection}
+            onRemove={(key) => setWatchCells(watchCells.filter((cell) => watchKey(cell) !== key))}
+            onClose={() => setWatchOpen(false)}
+          />
+        )}
+        {linksOpen && (
+          <ExternalLinksPanel
+            links={linkStatuses}
+            busy={linksBusy}
+            notice={linksNotice}
+            onUpdate={() => {
+              void (async () => {
+                const file = lazyWorkbookRef.current?.file
+                if (!file || file.needsSaveAs || linksBusy) return
+                if (linkEditRefused('external-links-update')) return
+                setLinksBusy(true)
+                try {
+                  await updateExternalLinksFlow({
+                    check: () => checkExternalLinksUpdate(window.desktopApi, file.sessionId),
+                    onError: (error) => {
+                      const reason = t('appQueryRefreshFailed', { name: t('appLinksPanel') })
+                      setMessage(reason)
+                      showToast(reason, 'error')
+                      console.error('External link update failed', error)
+                    },
+                    // quiet: a no-op first save is expected here, not a toast.
+                    // Real failures still land in the message bar.
+                    save: () => handleSave('save', true),
+                    update: () => {
+                      // the first save swaps the workbook session, so the id is
+                      // read here rather than captured before the flow ran
+                      const current = lazyWorkbookRef.current?.file
+                      if (!current) return Promise.reject(new Error('Workbook is not open.'))
+                      return window.desktopApi.updateExternalLinks({
+                        sessionId: current.sessionId,
+                      })
+                    },
+                    apply: (report) => {
+                      const linkRuntime = univerRef.current
+                      const linkState = lazyWorkbookRef.current
+                      if (linkRuntime && linkState) {
+                        applyExternalLinkValues(linkState, linkRuntime, report)
+                      }
+                    },
+                    onStatuses: (report) => {
+                      setLinksNotice(null)
+                      setLinkStatuses(report.links)
+                    },
+                  })
+                } finally {
+                  setLinksBusy(false)
                 }
-                await handleSave('save')
-              } finally {
-                pendingExternalLinkOpsRef.current = null
-                setLinksBusy(false)
-                refreshLinkStatuses()
-              }
-            })()
-          }}
-          onReveal={(index) => {
-            const file = lazyWorkbookRef.current?.file
-            if (file) window.desktopApi.revealLinkSource({ sessionId: file.sessionId, index })
-          }}
-          onClose={() => setLinksOpen(false)}
-        />
-      )}
+              })()
+            }}
+            onBreak={(index) => {
+              void (async () => {
+                const file = lazyWorkbookRef.current?.file
+                const sessionId = file && !file.needsSaveAs ? file.sessionId : null
+                if (sessionId === null || linksBusy) return
+                if (linkEditRefused('external-links-break')) return
+                setLinksBusy(true)
+                try {
+                  await breakExternalLinkFlow({
+                    index,
+                    readUsage: () => window.desktopApi.readExternalLinkUsage({ sessionId }),
+                    journal: async (cells) => {
+                      const runtime = univerRef.current
+                      if (!runtime) return async () => {}
+                      const restore = (await journalExternalLinkLiterals(runtime, cells)).restore
+                      const stateAtJournal = lazyWorkbookRef.current
+                      return async () => {
+                        // a split save can land phase one (which carried the ops)
+                        // and then fail phase two after reopening the workbook:
+                        // the file has the break, so putting the formulas back
+                        // would now contradict it
+                        if (lazyWorkbookRef.current !== stateAtJournal) return
+                        await restore()
+                      }
+                    },
+                    queue: (ops) => {
+                      pendingExternalLinkOpsRef.current = ops
+                    },
+                    clear: () => {
+                      pendingExternalLinkOpsRef.current = null
+                    },
+                    save: () => handleSave('save'),
+                  })
+                } finally {
+                  setLinksBusy(false)
+                  refreshLinkStatuses()
+                }
+              })()
+            }}
+            onChangeSource={(index) => {
+              void (async () => {
+                const file = lazyWorkbookRef.current?.file
+                const sessionId = file && !file.needsSaveAs ? file.sessionId : null
+                if (sessionId === null || linksBusy) return
+                if (linkEditRefused('external-links-change-source')) return
+                // a web source has no local file to point at
+                if (linkStatuses.find((link) => link.index === index)?.source === null) return
+                const picked = await window.desktopApi.selectExternalLinkSource()
+                if (!picked) return
+                setLinksBusy(true)
+                try {
+                  pendingExternalLinkOpsRef.current = {
+                    broken: [],
+                    retargets: [{ index, target: externalFileTarget(picked) }],
+                  }
+                  await handleSave('save')
+                } finally {
+                  pendingExternalLinkOpsRef.current = null
+                  setLinksBusy(false)
+                  refreshLinkStatuses()
+                }
+              })()
+            }}
+            onReveal={(index) => {
+              const file = lazyWorkbookRef.current?.file
+              if (file) window.desktopApi.revealLinkSource({ sessionId: file.sessionId, index })
+            }}
+            onClose={() => setLinksOpen(false)}
+          />
+        )}
+      </Suspense>
     </>
   )
 

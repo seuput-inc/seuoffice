@@ -5,8 +5,19 @@
  */
 import { useEffect, useState } from 'react'
 
-import { isMetafileMime, metafileToDataUrl } from '@seuoffice/docx-engine/metafile'
-import { startDocxEngine } from './engine-init'
+// Mirrors isMetafileMime in @seuoffice/docx-engine/metafile so the heavy
+// EMF/WMF converter and docx wasm engine only load when a workbook actually
+// contains a metafile image.
+const METAFILE_MIMES = new Set([
+  'image/emf',
+  'image/x-emf',
+  'image/wmf',
+  'image/x-wmf',
+  'image/emz',
+  'image/x-emz',
+  'image/wmz',
+  'image/x-wmz',
+])
 
 function base64ToBytes(base64: string): Uint8Array {
   const binary = atob(base64)
@@ -21,7 +32,11 @@ export async function workbookMediaDataUrl(media: {
   readonly mediaType: string
   readonly base64: string
 }): Promise<string | null> {
-  if (isMetafileMime(media.mediaType)) {
+  if (METAFILE_MIMES.has(media.mediaType)) {
+    const [{ startDocxEngine }, { metafileToDataUrl }] = await Promise.all([
+      import('./engine-init'),
+      import('@seuoffice/docx-engine/metafile'),
+    ])
     await startDocxEngine()
     return metafileToDataUrl(base64ToBytes(media.base64), media.mediaType)
   }
