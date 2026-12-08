@@ -196,6 +196,9 @@ pub fn external_txbx_parts(
 ) -> Result<JsMap<String>, Thrown> {
     let source_path = source_path.unwrap_or("word/document.xml");
     let mut out = JsMap::new();
+    if !document_xml.contains("<wps:txbx") {
+        return Ok(out);
+    }
     for found in js_regex!(r#"<wps:txbx\b[^>]*\br:txbx="([^"]+)""#).find_iter(document_xml) {
         let r_id = found.get(1).unwrap_or("");
         if out.has(r_id) {

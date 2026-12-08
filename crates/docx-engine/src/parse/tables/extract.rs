@@ -1,7 +1,6 @@
 //! The display model of a `w:tbl`: its grid, widths, borders, rows and cells
 //! (`extractTable`, `extractTableModel`, `extractCell` and what they lean on).
 
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use jscompat::{JsNum, js_regex, math_max, math_round, parse_float, to_number, try_js_regex};
@@ -1395,14 +1394,16 @@ pub fn extract_cell(
             eff0.clone()
         };
         let direct = resolved_para_format(&eff0, p_pr, theme)?;
-        shadow_para_format(
-            ctx,
-            "cell",
-            p_pr,
-            style_bidi_of(&style_ctx, cell_style_id, cell_ref.as_ref())?,
-            direct.as_ref(),
-            &runs,
-        )?;
+        if ctx.resolve_diff.is_some() {
+            shadow_para_format(
+                ctx,
+                "cell",
+                p_pr,
+                style_bidi_of(&style_ctx, cell_style_id, cell_ref.as_ref())?,
+                direct.as_ref(),
+                &runs,
+            )?;
+        }
         let eff_model = eff_to_model(&eff)?;
         let mut format = fold_effective_format(direct.as_ref(), p_pr, &eff_model);
         let texts: Vec<&str> = runs
@@ -1478,9 +1479,10 @@ pub fn extract_cell(
     }
     // cell.align only when every text paragraph declares the same jc; a first-wins
     // td-level text-align would leak onto the cell's jc-less paragraphs
-    let distinct_jcs: HashSet<&String> = text_para_jcs.iter().collect();
-    if distinct_jcs.len() == 1 {
-        match text_para_jcs[0].as_str() {
+    if let Some(first_jc) = text_para_jcs.first()
+        && text_para_jcs.iter().all(|jc| jc == first_jc)
+    {
+        match first_jc.as_str() {
             "center" => cell.align.set(ParaAlign::Center),
             "right" => cell.align.set(ParaAlign::Right),
             "left" => cell.align.set(ParaAlign::Left),
@@ -1503,9 +1505,11 @@ pub fn extract_cell(
         cell.bold.set(true);
     }
     // cell.color only when every text run agrees (mixed colors stay run-level)
-    let distinct_colors: HashSet<&String> = run_colors.iter().collect();
-    if distinct_colors.len() == 1 && run_colors[0] != "none" {
-        cell.color.set(run_colors[0].clone());
+    if let Some(first_color) = run_colors.first()
+        && first_color != "none"
+        && run_colors.iter().all(|c| c == first_color)
+    {
+        cell.color.set(first_color.clone());
     }
     Ok(cell)
 }

@@ -1,8 +1,8 @@
 import type { Editor } from '@tiptap/react'
 import { BLANK_BULLET_NUM_ID, BLANK_ORDERED_NUM_ID } from '@seuoffice/docx-engine'
 import type { McpCommandMessage, McpEditorCommand } from '../shared/ipc'
-import { executeTool, markDocSeen } from './ai/tools'
-import { findNumId, type NumIds } from './ai/protocol'
+import { markDocSeen } from './ai/doc-seen'
+import type { NumIds } from './ai/protocol'
 import { save, type FileActionContext } from './file-actions'
 
 /**
@@ -23,7 +23,10 @@ export interface McpBridgeDeps {
   getCtx: () => FileActionContext
 }
 
-function numIdsFor(ctx: FileActionContext): NumIds {
+function numIdsFor(
+  ctx: FileActionContext,
+  findNumId: typeof import('./ai/protocol').findNumId,
+): NumIds {
   const blocks = ctx.doc?.parsed.blocks ?? []
   const isBlank = ctx.doc?.isBlank === true
   return {
@@ -91,6 +94,14 @@ async function runCommand(
   const editor = ctx.editor
   if (!editor || !ctx.doc) throw new Error('the document is not ready')
 
+  const loadToolDeps = async () => {
+    const [{ executeTool }, { findNumId }] = await Promise.all([
+      import('./ai/tools'),
+      import('./ai/protocol'),
+    ])
+    return { executeTool, numIds: numIdsFor(ctx, findNumId) }
+  }
+
   switch (command) {
     case 'insert_content': {
       const input = (payload ?? {}) as InsertContentInput
@@ -111,10 +122,11 @@ async function runCommand(
           )
         }
       }
+      const { executeTool, numIds } = await loadToolDeps()
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'insert_content', input: { ...input } },
-        numIdsFor(ctx),
+        numIds,
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
@@ -124,10 +136,11 @@ async function runCommand(
     case 'replace_blocks': {
       const input = (payload ?? {}) as ReplaceBlocksInput
       if (typeof input.html !== 'string') throw new Error('replace_blocks requires "html"')
+      const { executeTool, numIds } = await loadToolDeps()
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'replace_blocks', input: { ...input } },
-        numIdsFor(ctx),
+        numIds,
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
@@ -140,6 +153,7 @@ async function runCommand(
       // refuses a block-indexed batch after the user edited the document (the
       // stale-index guard) and supplies numbering ids, so an external batch
       // behaves exactly like the built-in agent's.
+      const { executeTool, numIds } = await loadToolDeps()
       const outcome = await executeTool(
         editor,
         {
@@ -147,7 +161,7 @@ async function runCommand(
           name: 'apply_ops',
           input: { ops: input.ops, ...(input.dryRun === true ? { dryRun: true } : {}) },
         },
-        numIdsFor(ctx),
+        numIds,
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       if (input.dryRun !== true) clearAiChangedFlags(editor)
@@ -159,10 +173,11 @@ async function runCommand(
       // The shared executor validates the url scheme, the block-index range, the
       // size fields and the float spec, and fetches the image exactly like the
       // built-in agent's insert_picture (its stale-index guard applies too).
+      const { executeTool, numIds } = await loadToolDeps()
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'insert_picture', input: { ...input } },
-        numIdsFor(ctx),
+        numIds,
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       clearAiChangedFlags(editor)
@@ -170,10 +185,11 @@ async function runCommand(
     }
 
     case 'read_document': {
+      const { executeTool, numIds } = await loadToolDeps()
       const outcome = await executeTool(
         editor,
         { id: 'mcp', name: 'get_document_context', input: {} },
-        numIdsFor(ctx),
+        numIds,
       )
       if (outcome.isError) throw new Error(mcpErrorText(outcome.output))
       return { text: outcome.output }

@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use super::build_run::{build_run, find_in};
 use super::context::BuildContext;
-use super::convert::{PictureUrls, json, model_of, num, put_picture_urls, take_picture_urls};
+use super::convert::{json, model_of, num};
 use super::paragraph::{ParaResolve, inherited_cs_font, run_resolve_of};
 use super::runs::RunResolve;
 use super::{ZoteroFieldParagraph, break_char_of};
@@ -23,7 +23,7 @@ use crate::inline_opaque::{
 use crate::model::{InlineWrap, RevisionInfo, Run, RunLink};
 use crate::package::Thrown;
 use crate::props::{
-    checkbox_state_of, convertible_hyperlink, merge_runs, mergefield_instr, ruby_part_text,
+    checkbox_state_of, convertible_hyperlink, mergefield_instr, ruby_part_text,
     simple_inline_field, split_image_run, zotero_inline_field,
 };
 use crate::withheld::withheld_label_of;
@@ -1186,39 +1186,130 @@ pub fn extract_runs<'a>(
             }
         }
     }
-    let merged = merge_runs_model(&walker.runs)?;
-    Ok(merged)
+    Ok(merge_runs_model(walker.runs))
 }
 
-/// `mergeRuns` over model runs. A run with a picture never merges with another,
-/// so the pictures come out in the order they went in: their data URLs stay
-/// out of the JSON, which would copy each, and are put back.
-fn merge_runs_model(runs: &[Run]) -> Result<Vec<Run>, Thrown> {
-    let mut urls: Vec<PictureUrls> = Vec::new();
-    let maps: Vec<Map<String, Value>> = runs
-        .iter()
-        .map(|run| {
-            let map = if run.image.is_some() {
-                let mut bare = run.clone();
-                urls.extend(take_picture_urls(&mut bare));
-                json(&bare)
-            } else {
-                json(run)
-            };
-            super::convert::into_map(map)
-        })
-        .collect();
-    let mut merged = merge_runs(&maps)
-        .into_iter()
-        .map(run_of)
-        .collect::<Result<Vec<Run>, Thrown>>()?;
-    let mut urls = urls.into_iter();
-    for run in merged.iter_mut().filter(|run| run.image.is_some()) {
-        if let Some(urls) = urls.next() {
-            put_picture_urls(run, urls);
+fn same_revision_info(a: Option<&RevisionInfo>, b: Option<&RevisionInfo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.author == b.author && a.date == b.date && a.date_utc == b.date_utc && a.id == b.id
+        }
+        _ => false,
+    }
+}
+
+fn same_inline_wrap_model(a: Option<&[InlineWrap]>, b: Option<&[InlineWrap]>) -> bool {
+    let a = a.unwrap_or(&[]);
+    let b = b.unwrap_or(&[]);
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.seq.0 == y.seq.0 && x.open == y.open && x.close == y.close)
+}
+
+fn same_comment_ids(a: Option<&[String]>, b: Option<&[String]>) -> bool {
+    let a = a.unwrap_or(&[]);
+    let b = b.unwrap_or(&[]);
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    a.join(",") == b.join(",")
+}
+
+/// Direct `model::Run` equivalent of `props::merge_runs`'s `same_style`,
+/// avoiding `serde_json::Value` round-trips for every run in the document.
+fn same_run_style(a: &Run, b: &Run) -> bool {
+    if a.note_ref.is_some()
+        || b.note_ref.is_some()
+        || a.xe_term.is_some()
+        || b.xe_term.is_some()
+        || a.ref_field.is_some()
+        || b.ref_field.is_some()
+        || a.instr_field.is_some()
+        || b.instr_field.is_some()
+        || a.sdt_checkbox_xml.is_some()
+        || b.sdt_checkbox_xml.is_some()
+    {
+        return false;
+    }
+    if !same_inline_wrap_model(a.wrap.as_deref(), b.wrap.as_deref()) {
+        return false;
+    }
+    if a.math.is_some()
+        || b.math.is_some()
+        || a.sym.is_some()
+        || b.sym.is_some()
+        || a.ruby.is_some()
+        || b.ruby.is_some()
+        || a.image.is_some()
+        || b.image.is_some()
+    {
+        return false;
+    }
+    a.raw_r_pr.as_deref().unwrap_or("") == b.raw_r_pr.as_deref().unwrap_or("")
+        && a.cs.as_ref().copied().unwrap_or(false) == b.cs.as_ref().copied().unwrap_or(false)
+        && a.bold.as_ref().copied().unwrap_or(false) == b.bold.as_ref().copied().unwrap_or(false)
+        && a.italic.as_ref().copied().unwrap_or(false)
+            == b.italic.as_ref().copied().unwrap_or(false)
+        && a.underline.as_ref().copied().unwrap_or(false)
+            == b.underline.as_ref().copied().unwrap_or(false)
+        && a.strike.as_ref().copied().unwrap_or(false)
+            == b.strike.as_ref().copied().unwrap_or(false)
+        && a.style_id.as_deref() == b.style_id.as_deref()
+        && a.color.as_deref() == b.color.as_deref()
+        && a.size_half_points.as_ref().map(|v| v.0) == b.size_half_points.as_ref().map(|v| v.0)
+        && a.font.as_deref() == b.font.as_deref()
+        && a.font_ascii.as_deref() == b.font_ascii.as_deref()
+        && a.cs_font.as_deref() == b.cs_font.as_deref()
+        && a.highlight.as_deref() == b.highlight.as_deref()
+        && a.vert_align.as_ref() == b.vert_align.as_ref()
+        && a.link.as_ref().map_or("", |l| l.href.as_str())
+            == b.link.as_ref().map_or("", |l| l.href.as_str())
+        && a.link
+            .as_ref()
+            .and_then(|l| l.r_id.as_deref())
+            .unwrap_or("")
+            == b.link
+                .as_ref()
+                .and_then(|l| l.r_id.as_deref())
+                .unwrap_or("")
+        && a.link.as_ref().and_then(|l| l.plain).unwrap_or(false)
+            == b.link.as_ref().and_then(|l| l.plain).unwrap_or(false)
+        && same_comment_ids(a.comment_ids.as_deref(), b.comment_ids.as_deref())
+        && same_revision_info(a.ins.as_ref(), b.ins.as_ref())
+        && same_revision_info(a.del.as_ref(), b.del.as_ref())
+}
+
+/// `mergeRuns` directly over model runs without JSON serialization.
+fn merge_runs_model(runs: Vec<Run>) -> Vec<Run> {
+    if runs.len() <= 1 {
+        return runs;
+    }
+    let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|previous| same_run_style(previous, &run))
+        {
+            let suffix = run.text.as_deref().unwrap_or("");
+            if !suffix.is_empty() {
+                match previous.text.as_mut() {
+                    Some(text) => text.push_str(suffix),
+                    None => previous.text.set(suffix.to_owned()),
+                }
+            }
+        } else {
+            merged.push(run);
         }
     }
-    Ok(merged)
+    merged
 }
 
 /// `extractRuns(p, ctx, [], [], withImages)`

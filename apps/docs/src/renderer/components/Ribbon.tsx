@@ -98,7 +98,7 @@ import {
   type CellVAlign,
   type TableSelectKind,
 } from '../editor/table-ops'
-import { TABLE_AUTO_FIT_OPTIONS, type TablePropertiesTab } from './TablePropertiesDialog'
+import { TABLE_AUTO_FIT_OPTIONS, type TablePropertiesTab } from './table-auto-fit-options'
 import type { TableDialogKind } from './TableDialogs'
 import {
   IconCellAlign,

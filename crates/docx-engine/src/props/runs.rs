@@ -1,6 +1,5 @@
 //! Run splitting and merging.
 
-use jscompat::js_regex;
 use ooxml_xml::XNode;
 use serde_json::{Map, Value};
 
@@ -9,15 +8,23 @@ use crate::xml_text::decode_numeric_char_refs;
 /// Space-only runs never size a line, so such a paragraph takes the
 /// empty-paragraph mark rules.
 pub fn space_only_runs(texts: &[&str]) -> bool {
-    let space_only = js_regex!(r"^[ \u00a0\u3000]+$");
-    !texts.is_empty() && texts.iter().all(|text| space_only.test(text))
+    !texts.is_empty()
+        && texts.iter().all(|text| {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\u{00a0}' | '\u{3000}'))
+        })
 }
 
 /// Every run is page or column breaks (`\f`, `\v`) or spaces, with at least one break.
 pub fn break_only_runs(texts: &[&str]) -> bool {
-    let break_only = js_regex!(r"^[\f\v \u00a0\u3000]*$");
-    texts.iter().all(|text| break_only.test(text))
-        && texts.iter().any(|text| js_regex!(r"[\f\v]").test(text))
+    texts.iter().all(|text| {
+        text.chars()
+            .all(|c| matches!(c, '\u{000c}' | '\u{000b}' | ' ' | '\u{00a0}' | '\u{3000}'))
+    }) && texts
+        .iter()
+        .any(|text| text.chars().any(|c| matches!(c, '\u{000c}' | '\u{000b}')))
 }
 
 const IMAGE_RUN_CHILDREN: [&str; 4] = ["w:drawing", "w:pict", "w:object", "mc:AlternateContent"];

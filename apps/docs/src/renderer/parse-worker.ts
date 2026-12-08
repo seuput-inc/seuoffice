@@ -1,7 +1,6 @@
 import { parseDocx } from '@seuoffice/docx-engine'
 import engineUrl from '@seuoffice/docx-engine/engine-url'
 import { initDocxEngine } from '@seuoffice/docx-engine/init'
-import { odtToDocx } from '@seuoffice/odt-engine'
 import type { ParseWorkerInit, ParseWorkerRequest, ParseWorkerResponse } from './parse-off-thread'
 
 /** Worker entry: parse a .docx (or convert an .odt and parse its bridge docx) off the UI thread and hand the model back. */
@@ -35,7 +34,10 @@ self.onmessage = async (e: MessageEvent<ParseWorkerInit | ParseWorkerRequest>) =
   try {
     await startEngine()
     // an ODT converts to its bridge docx first; the caller kept its own copy
-    const odt = format === 'odt' ? await odtToDocx(new Uint8Array(bytes)) : null
+    const odt =
+      format === 'odt'
+        ? await (await import('@seuoffice/odt-engine')).odtToDocx(new Uint8Array(bytes))
+        : null
     const parsed = await parseDocx(odt ? odt.docxBytes : new Uint8Array(bytes))
     // HTML altChunks convert through the host's hidden window, reachable only
     // from the UI thread: hand the bytes back for the inline parse

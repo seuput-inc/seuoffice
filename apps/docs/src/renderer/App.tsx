@@ -1,9 +1,11 @@
 import { scriptFontHtml } from './editor/script-fonts'
-import { carryDocSeen } from './ai/tools'
+import { carryDocSeen } from './ai/doc-seen'
 import { DOC_CSS_COMMITTED_EVENT, WRAP_WIDTHS_COMMITTED_EVENT } from './editor/cjk-punct-shrink'
 import { justifyShrinkPluginKey } from './editor/justify-shrink'
 import { tabReflowMeta } from './editor/decoration-extensions'
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -39,7 +41,6 @@ import {
 import { commentAnchors, commentIdsAt, wordRangeAtCaret } from './editor/comments'
 import { setFieldInstr, toggleAllFieldCodes, type FieldRange } from './editor/field-codes'
 import { linkTarget } from './editor/link-actions'
-import { FieldDialog } from './components/FieldDialog'
 import { markdownPasteHtml } from './editor/markdown-paste'
 import { pasteTextSlice, singleCellPasteText } from './editor/paste-text'
 import {
@@ -116,13 +117,8 @@ import type {
   OpenFileResult,
 } from '../shared/ipc'
 import { AI_PROVIDERS } from '../shared/ipc'
-import {
-  buildMailMergeFiles,
-  type MailMergeRequest,
-  type MailMergeResponse,
-} from './mail-merge/output'
-import { ZoteroDocumentController } from './zotero/controller'
-import { AiPanel } from './ai/AiPanel'
+import type { MailMergeRequest, MailMergeResponse } from './mail-merge/output'
+import type { ZoteroDocumentController } from './zotero/controller'
 import { AI_REVISION_AUTHOR } from './ai/revision-author'
 import { useAiDock } from './ai/use-ai-dock'
 import type { AiCommentsAccess, AiDocExtras, AiHeaderFooterAccess } from './ai/tools'
@@ -164,12 +160,10 @@ import {
   nonAsianWordCount,
   selectedWordCount,
 } from './word-count'
-import { CommentsPanel } from './components/CommentsPanel'
 import { EquationModal } from './components/EquationModal'
 import { HeaderFooterArea } from './components/HeaderFooterArea'
 import { PageFootnotes, PageEndnotes } from './components/PageNoteAreas'
 import type { NoteKind } from './note-format'
-import { PaginationPreview } from './components/PaginationPreview'
 import { imageParaPaginationMeta, paraPaginationMeta, tableWidowOff } from './editor/para-flags'
 import {
   comparePlanToBlocks,
@@ -179,7 +173,6 @@ import {
   type PlanOf,
   type PlanDiff,
 } from './pagination-plan'
-import { PrintDialog } from './components/PrintDialog'
 import {
   hfVariantOf,
   hfVariantReservedPx,
@@ -335,9 +328,6 @@ import { SPELLCHECK_KEY, spellcheckEnabled } from './spellcheck-pref'
 import { cachedByDoc } from './doc-cache'
 import { useShallowStable, useStableCallbacks } from './use-stable'
 import { useCanvasExtents } from './use-canvas-extents'
-import { FindPanel } from './components/FindPanel'
-import { ZoomDialog } from './components/ZoomDialog'
-import { TrackChangesOptionsDialog } from './components/TrackChangesOptionsDialog'
 import {
   loadTrackChangesOptions,
   movesByAuthor,
@@ -348,14 +338,7 @@ import {
 } from './editor/track-changes-options'
 import type { PageLayout } from './editor/goto'
 import { Ribbon } from './components/Ribbon'
-import {
-  AdjustListIndentsDialog,
-  DefineBulletDialog,
-  DefineMultilevelDialog,
-  DefineNumberFormatDialog,
-  SetNumberingValueDialog,
-  type ListDialogKind,
-} from './components/ListDialogs'
+import type { ListDialogKind } from './components/ListDialogs'
 import {
   documentListPresets,
   numberPresetLevels,
@@ -388,23 +371,9 @@ import {
   type RevisionDisplayMode,
   type ViewMode,
 } from './components/ribbon-tabs'
-import { ComparePanel } from './components/ComparePanel'
-import {
-  EditorContextMenu,
-  FontDialog,
-  ParagraphDialog,
-  type ContextMenuState,
-} from './components/ContextMenu'
-import { RedactDialog } from './editor/RedactDialog'
+import { EditorContextMenu, type ContextMenuState } from './components/ContextMenu'
 import type { FontDialogTab } from './components/FontDialog'
-import {
-  CellMarginsDialog,
-  DeleteCellsDialog,
-  InsertCellsDialog,
-  SplitCellsDialog,
-  type TableDialogKind,
-} from './components/TableDialogs'
-import { TablePropertiesDialog } from './components/TablePropertiesDialog'
+import type { TableDialogKind } from './components/TableDialogs'
 import { showToast } from './components/toast-bus'
 import { setTableAutoFit, toggleRepeatHeaderRows } from './editor/table-properties'
 import { distributeSelectedColumns } from './editor/table-sizing'
@@ -419,14 +388,11 @@ import {
 } from './editor/table-ops'
 import { deleteRow, deleteTable, mergeCells } from '@tiptap/pm/tables'
 import { PromptModal } from './components/PromptModal'
-import { ShortcutsDialog } from './components/ShortcutsDialog'
-import { WordCountDialog, type DocStats } from './components/WordCountDialog'
-import { AutoCorrectDialog } from './components/AutoCorrectDialog'
-import { PreferencesDialog } from './components/PreferencesDialog'
+import type { DocStats } from './components/WordCountDialog'
 import { applyCase, nextCaseMode, selectionText } from './editor/case-transform'
 import { stepHangingIndent, stepParagraphIndent } from './editor/indent'
 import { PasswordDialog } from './components/PasswordDialog'
-import { ProtectDialog, type ProtectDialogResult } from './components/ProtectDialog'
+import type { ProtectDialogResult } from './components/ProtectDialog'
 import { PRODUCT_NAME } from '@seuoffice/i18n'
 import { getLang, t, useI18n } from './i18n/locale'
 import { getDocumentLocale } from './document-locale'
@@ -474,7 +440,6 @@ import {
   type RevisionFilter,
   type RevisionScope,
 } from './editor/revision-filters'
-import { ReviewingPane } from './components/ReviewingPane'
 import {
   collectHfRevisions,
   collectNoteRevisions,
@@ -506,7 +471,6 @@ import {
   saveCommentsMode,
   type CommentsMode,
 } from './components/comments-mode'
-import { StylesPane } from './components/StylesPane'
 import { Ruler } from './components/Ruler'
 import { docBodyFont, docHasCjk, docLineFactor, docStyleCss, docThemeCss } from './doc-style-css'
 import { docFontsCoveredBy } from './font-check'
@@ -627,6 +591,95 @@ import {
 import { authorName, onAuthorNameChanged } from './author-name'
 
 const IS_MAC = navigator.platform.toLowerCase().includes('mac')
+// Deferred non-critical panels and dialogs keep initial web/desktop boot light.
+const AiPanel = lazy(() => import('./ai/AiPanel').then((m) => ({ default: m.AiPanel })))
+const FindPanel = lazy(() =>
+  import('./components/FindPanel').then((m) => ({ default: m.FindPanel })),
+)
+const CommentsPanel = lazy(() =>
+  import('./components/CommentsPanel').then((m) => ({ default: m.CommentsPanel })),
+)
+const StylesPane = lazy(() =>
+  import('./components/StylesPane').then((m) => ({ default: m.StylesPane })),
+)
+const ComparePanel = lazy(() =>
+  import('./components/ComparePanel').then((m) => ({ default: m.ComparePanel })),
+)
+const ReviewingPane = lazy(() =>
+  import('./components/ReviewingPane').then((m) => ({ default: m.ReviewingPane })),
+)
+const PaginationPreview = lazy(() =>
+  import('./components/PaginationPreview').then((m) => ({ default: m.PaginationPreview })),
+)
+const PrintDialog = lazy(() =>
+  import('./components/PrintDialog').then((m) => ({ default: m.PrintDialog })),
+)
+const FontDialog = lazy(() =>
+  import('./components/FontDialog').then((m) => ({ default: m.FontDialog })),
+)
+const ParagraphDialog = lazy(() =>
+  import('./components/ParagraphDialog').then((m) => ({ default: m.ParagraphDialog })),
+)
+const FieldDialog = lazy(() =>
+  import('./components/FieldDialog').then((m) => ({ default: m.FieldDialog })),
+)
+const ZoomDialog = lazy(() =>
+  import('./components/ZoomDialog').then((m) => ({ default: m.ZoomDialog })),
+)
+const TrackChangesOptionsDialog = lazy(() =>
+  import('./components/TrackChangesOptionsDialog').then((m) => ({
+    default: m.TrackChangesOptionsDialog,
+  })),
+)
+const RedactDialog = lazy(() =>
+  import('./editor/RedactDialog').then((m) => ({ default: m.RedactDialog })),
+)
+const TablePropertiesDialog = lazy(() =>
+  import('./components/TablePropertiesDialog').then((m) => ({ default: m.TablePropertiesDialog })),
+)
+const ShortcutsDialog = lazy(() =>
+  import('./components/ShortcutsDialog').then((m) => ({ default: m.ShortcutsDialog })),
+)
+const WordCountDialog = lazy(() =>
+  import('./components/WordCountDialog').then((m) => ({ default: m.WordCountDialog })),
+)
+const AutoCorrectDialog = lazy(() =>
+  import('./components/AutoCorrectDialog').then((m) => ({ default: m.AutoCorrectDialog })),
+)
+const PreferencesDialog = lazy(() =>
+  import('./components/PreferencesDialog').then((m) => ({ default: m.PreferencesDialog })),
+)
+const ProtectDialog = lazy(() =>
+  import('./components/ProtectDialog').then((m) => ({ default: m.ProtectDialog })),
+)
+const CellMarginsDialog = lazy(() =>
+  import('./components/TableDialogs').then((m) => ({ default: m.CellMarginsDialog })),
+)
+const DeleteCellsDialog = lazy(() =>
+  import('./components/TableDialogs').then((m) => ({ default: m.DeleteCellsDialog })),
+)
+const InsertCellsDialog = lazy(() =>
+  import('./components/TableDialogs').then((m) => ({ default: m.InsertCellsDialog })),
+)
+const SplitCellsDialog = lazy(() =>
+  import('./components/TableDialogs').then((m) => ({ default: m.SplitCellsDialog })),
+)
+const AdjustListIndentsDialog = lazy(() =>
+  import('./components/ListDialogs').then((m) => ({ default: m.AdjustListIndentsDialog })),
+)
+const DefineBulletDialog = lazy(() =>
+  import('./components/ListDialogs').then((m) => ({ default: m.DefineBulletDialog })),
+)
+const DefineMultilevelDialog = lazy(() =>
+  import('./components/ListDialogs').then((m) => ({ default: m.DefineMultilevelDialog })),
+)
+const DefineNumberFormatDialog = lazy(() =>
+  import('./components/ListDialogs').then((m) => ({ default: m.DefineNumberFormatDialog })),
+)
+const SetNumberingValueDialog = lazy(() =>
+  import('./components/ListDialogs').then((m) => ({ default: m.SetNumberingValueDialog })),
+)
+
 // a document the web host opened for viewing never leaves Read Mode
 const WEB_VIEW_LOCKED = webViewMode()
 // the web embed's host offers no AI: no panel and no AI button
@@ -2793,6 +2846,7 @@ export function App() {
   const mergeMailings = useCallback(
     async (request: MailMergeRequest): Promise<MailMergeResponse> => {
       try {
+        const { buildMailMergeFiles } = await import('./mail-merge/output')
         const files = await buildMailMergeFiles(fileCtxRef.current, request)
         if (files.length === 0) return { ok: false, error: t('appMergeNothingToWrite') }
         const written = await window.desktop.writeMergeOutput({
@@ -3170,15 +3224,17 @@ export function App() {
         try {
           const activeEditor = editorRef.current
           if (!activeEditor) throw new Error(`No active ${PRODUCT_NAME} document`)
-          const controller =
-            zoteroControllerRef.current ??
-            new ZoteroDocumentController(activeEditor, {
+          let controller = zoteroControllerRef.current
+          if (!controller) {
+            const { ZoteroDocumentController } = await import('./zotero/controller')
+            controller = new ZoteroDocumentController(activeEditor, {
               get: () => zoteroDocumentDataRef.current,
               set: (value) => {
                 setZoteroDocumentData(value)
                 setZoteroDocumentDataDirty(true)
               },
             })
+          }
           zoteroControllerRef.current = controller
           const result = await controller.handle(request)
           window.desktop.respondToZotero({ requestId: request.requestId, ok: true, result })
@@ -8742,71 +8798,77 @@ export function App() {
             }`}
           >
             {/* always mounted: collapse must not drop state or in-flight runs */}
-            <AiPanel
-              key={aiPanelKey}
-              editor={editor}
-              blocks={doc.parsed.blocks}
-              settings={settings}
-              docEmpty={wordCount === 0}
-              numIdFallback={
-                doc.isBlank ? { bullet: BLANK_BULLET_NUM_ID, ordered: BLANK_ORDERED_NUM_ID } : null
-              }
-              preset={aiPreset}
-              open={aiDock.open}
-              hideRail={!aiSidebarEnabled}
-              onExpand={aiDock.onExpand}
-              onCollapse={() => setShowAi(false)}
-              filePath={doc?.filePath ?? null}
-              editQueue={editQueue}
-              onQueueEditInstruction={queueUpdate}
-              onQueueRemove={queueRemove}
-              onQueueClear={queueClear}
-              onQueueFocus={queueFocus}
-              onQueueConsume={queueConsume}
-              commentsAccess={aiCommentsAccess}
-              hfAccess={aiHfAccess}
-              pageSetupAccess={aiPageSetupAccess}
-              docExtras={aiDocExtras}
-              notesAccess={aiNotesAccess}
-              templateDocument={templateDocument}
-              // a template copy whose run ended well goes into the panel's project (spec 6)
-              onHandedRunDone={() => {
-                const ctx = fileCtxRef.current
-                if (ctx.doc && !ctx.doc.filePath) {
-                  void saveIntoProjectImpl(ctx, ctx.doc.fileName)
+            <Suspense fallback={null}>
+              <AiPanel
+                key={aiPanelKey}
+                editor={editor}
+                blocks={doc.parsed.blocks}
+                settings={settings}
+                docEmpty={wordCount === 0}
+                numIdFallback={
+                  doc.isBlank
+                    ? { bullet: BLANK_BULLET_NUM_ID, ordered: BLANK_ORDERED_NUM_ID }
+                    : null
                 }
-              }}
-              trackChangesLocked={isProtected || trackChangesForced}
-              revisionCount={revisionCount}
-              onRevisions={(action) => {
-                if (!isProtected && !trackChangesForced) handleRevision(action, 'all')
-              }}
-              reviewEntries={allReviewEntries}
-              activeReviewIndex={activeAllReviewIndex}
-              onRevisionSelect={showRevision}
-              onRevisionRange={(action, rev) => {
-                if (!isProtected && !trackChangesForced) handleRevisionRange(action, rev)
-              }}
-            />
+                preset={aiPreset}
+                open={aiDock.open}
+                hideRail={!aiSidebarEnabled}
+                onExpand={aiDock.onExpand}
+                onCollapse={() => setShowAi(false)}
+                filePath={doc?.filePath ?? null}
+                editQueue={editQueue}
+                onQueueEditInstruction={queueUpdate}
+                onQueueRemove={queueRemove}
+                onQueueClear={queueClear}
+                onQueueFocus={queueFocus}
+                onQueueConsume={queueConsume}
+                commentsAccess={aiCommentsAccess}
+                hfAccess={aiHfAccess}
+                pageSetupAccess={aiPageSetupAccess}
+                docExtras={aiDocExtras}
+                notesAccess={aiNotesAccess}
+                templateDocument={templateDocument}
+                // a template copy whose run ended well goes into the panel's project (spec 6)
+                onHandedRunDone={() => {
+                  const ctx = fileCtxRef.current
+                  if (ctx.doc && !ctx.doc.filePath) {
+                    void saveIntoProjectImpl(ctx, ctx.doc.fileName)
+                  }
+                }}
+                trackChangesLocked={isProtected || trackChangesForced}
+                revisionCount={revisionCount}
+                onRevisions={(action) => {
+                  if (!isProtected && !trackChangesForced) handleRevision(action, 'all')
+                }}
+                reviewEntries={allReviewEntries}
+                activeReviewIndex={activeAllReviewIndex}
+                onRevisionSelect={showRevision}
+                onRevisionRange={(action, rev) => {
+                  if (!isProtected && !trackChangesForced) handleRevisionRange(action, rev)
+                }}
+              />
+            </Suspense>
           </div>
         )}
         <div className="app-content">
           <div className={workspaceClass}>
             {doc && showFind && (
-              <FindPanel
-                editor={editor}
-                onClose={() => {
-                  setShowFind(false)
-                  // else the next plain ⌘F remount would still see a truthy nonce
-                  // and land focus on the replace / go-to field
-                  setFindFocusReplace(0)
-                  setFindFocusGoTo(0)
-                }}
-                focusFindNonce={findFocusInput}
-                focusReplaceNonce={findFocusReplace}
-                focusGoToNonce={findFocusGoTo}
-                layout={() => pageLayoutRef.current}
-              />
+              <Suspense fallback={null}>
+                <FindPanel
+                  editor={editor}
+                  onClose={() => {
+                    setShowFind(false)
+                    // else the next plain ⌘F remount would still see a truthy nonce
+                    // and land focus on the replace / go-to field
+                    setFindFocusReplace(0)
+                    setFindFocusGoTo(0)
+                  }}
+                  focusFindNonce={findFocusInput}
+                  focusReplaceNonce={findFocusReplace}
+                  focusGoToNonce={findFocusGoTo}
+                  layout={() => pageLayoutRef.current}
+                />
+              </Suspense>
             )}
             {doc && showNav && (
               <NavPane
@@ -9106,59 +9168,61 @@ export function App() {
                 {t('appExitReadMode')}
               </button>
             )}
-            {doc && commentsUi.panel && (
-              <CommentsPanel
-                comments={comments}
-                docNode={editor.state.doc}
-                composing={commentComposing}
-                onSubmitNew={submitNewComment}
-                onReply={replyToComment}
-                onEdit={editComment}
-                onResolve={resolveComment}
-                onCancelNew={cancelNewComment}
-                onDelete={deleteComment}
-                onClose={closeCommentsPanel}
-                focus={commentFocus}
-                odtLocked={odtDoc}
-              />
-            )}
-            {doc && showStylesPane && (
-              <StylesPane
-                editor={editor}
-                styles={ribbonStyles}
-                docDefaults={doc.parsed.docDefaults}
-                fs={formatState}
-                canEdit={formatState.editable}
-                pending={styleUpserts}
-                onUpsert={upsertStyleDef}
-                onNotice={setStatus}
-                onClose={() => setShowStylesPane(false)}
-              />
-            )}
-            {doc && compareResult && (
-              <ComparePanel
-                otherName={compareResult.otherName}
-                entries={compareResult.entries}
-                onClose={() => setCompareResult(null)}
-              />
-            )}
-            {doc && showReviewPane && (
-              <ReviewingPane
-                entries={reviewEntries}
-                hiddenCount={allRevisions.length - shownRevisions.length}
-                authors={reviewAuthors.map((name) => ({
-                  name,
-                  inkIndex: authorInkIndex(reviewAuthors, name),
-                }))}
-                openComments={comments.filter((c) => !c.parentId && !c.done).length}
-                activeIndex={activeReviewIndex}
-                canEdit={!isProtected && !trackChangesForced}
-                onSelect={showRevision}
-                onAccept={(rev) => handleRevisionRange('accept', rev)}
-                onReject={(rev) => handleRevisionRange('reject', rev)}
-                onClose={() => setShowReviewPane(false)}
-              />
-            )}
+            <Suspense fallback={null}>
+              {doc && commentsUi.panel && (
+                <CommentsPanel
+                  comments={comments}
+                  docNode={editor.state.doc}
+                  composing={commentComposing}
+                  onSubmitNew={submitNewComment}
+                  onReply={replyToComment}
+                  onEdit={editComment}
+                  onResolve={resolveComment}
+                  onCancelNew={cancelNewComment}
+                  onDelete={deleteComment}
+                  onClose={closeCommentsPanel}
+                  focus={commentFocus}
+                  odtLocked={odtDoc}
+                />
+              )}
+              {doc && showStylesPane && (
+                <StylesPane
+                  editor={editor}
+                  styles={ribbonStyles}
+                  docDefaults={doc.parsed.docDefaults}
+                  fs={formatState}
+                  canEdit={formatState.editable}
+                  pending={styleUpserts}
+                  onUpsert={upsertStyleDef}
+                  onNotice={setStatus}
+                  onClose={() => setShowStylesPane(false)}
+                />
+              )}
+              {doc && compareResult && (
+                <ComparePanel
+                  otherName={compareResult.otherName}
+                  entries={compareResult.entries}
+                  onClose={() => setCompareResult(null)}
+                />
+              )}
+              {doc && showReviewPane && (
+                <ReviewingPane
+                  entries={reviewEntries}
+                  hiddenCount={allRevisions.length - shownRevisions.length}
+                  authors={reviewAuthors.map((name) => ({
+                    name,
+                    inkIndex: authorInkIndex(reviewAuthors, name),
+                  }))}
+                  openComments={comments.filter((c) => !c.parentId && !c.done).length}
+                  activeIndex={activeReviewIndex}
+                  canEdit={!isProtected && !trackChangesForced}
+                  onSelect={showRevision}
+                  onAccept={(rev) => handleRevisionRange('accept', rev)}
+                  onReject={(rev) => handleRevisionRange('reject', rev)}
+                  onClose={() => setShowReviewPane(false)}
+                />
+              )}
+            </Suspense>
           </div>
 
           <footer className="status-bar">
@@ -9270,389 +9334,395 @@ export function App() {
         </div>
       </div>
 
-      {showShortcuts && <ShortcutsDialog onClose={() => setShowShortcuts(false)} />}
-      {showLinkModal && <LinkInsertModal editor={editor} onClose={() => setShowLinkModal(false)} />}
-      {fieldEdit && (
-        <FieldDialog
-          instr={fieldEdit.instr}
-          onClose={() => setFieldEdit(null)}
-          onSubmit={(instr) => setFieldInstr(editor, fieldEdit, instr, fieldValue(instr))}
-        />
-      )}
-      {showTableModal && (
-        <TableInsertModal
-          editor={editor}
-          onClose={() => setShowTableModal(false)}
-          onInserted={() => setRibbonTabRequest({ tab: 'tableDesign', nonce: Date.now() })}
-        />
-      )}
-      {showZoomDialog && (
-        <ZoomDialog
-          zoom={zoom}
-          fitValue={fitZoomFor}
-          onApply={(target) => (typeof target === 'number' ? setZoom(target) : zoomFit(target))}
-          onClose={() => setShowZoomDialog(false)}
-        />
-      )}
-      {showTcOptions && (
-        <TrackChangesOptionsDialog
-          options={tcOptions}
-          onApply={setTcOptions}
-          onClose={() => setShowTcOptions(false)}
-        />
-      )}
-      {showEquationModal && editor && (
-        <EquationModal editor={editor} onClose={() => setShowEquationModal(false)} />
-      )}
-      {eqEditTarget && editor && (
-        <EquationModal
-          editor={editor}
-          editTarget={eqEditTarget}
-          onClose={() => setEqEditTarget(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {showShortcuts && <ShortcutsDialog onClose={() => setShowShortcuts(false)} />}
+        {showLinkModal && (
+          <LinkInsertModal editor={editor} onClose={() => setShowLinkModal(false)} />
+        )}
+        {fieldEdit && (
+          <FieldDialog
+            instr={fieldEdit.instr}
+            onClose={() => setFieldEdit(null)}
+            onSubmit={(instr) => setFieldInstr(editor, fieldEdit, instr, fieldValue(instr))}
+          />
+        )}
+        {showTableModal && (
+          <TableInsertModal
+            editor={editor}
+            onClose={() => setShowTableModal(false)}
+            onInserted={() => setRibbonTabRequest({ tab: 'tableDesign', nonce: Date.now() })}
+          />
+        )}
+        {showZoomDialog && (
+          <ZoomDialog
+            zoom={zoom}
+            fitValue={fitZoomFor}
+            onApply={(target) => (typeof target === 'number' ? setZoom(target) : zoomFit(target))}
+            onClose={() => setShowZoomDialog(false)}
+          />
+        )}
+        {showTcOptions && (
+          <TrackChangesOptionsDialog
+            options={tcOptions}
+            onApply={setTcOptions}
+            onClose={() => setShowTcOptions(false)}
+          />
+        )}
+        {showEquationModal && editor && (
+          <EquationModal editor={editor} onClose={() => setShowEquationModal(false)} />
+        )}
+        {eqEditTarget && editor && (
+          <EquationModal
+            editor={editor}
+            editTarget={eqEditTarget}
+            onClose={() => setEqEditTarget(null)}
+          />
+        )}
 
-      {doc && ctxMenu && (
-        <EditorContextMenu
-          editor={editor}
-          menu={ctxMenu}
-          onClose={() => setCtxMenu(null)}
-          onFontDialog={() => openFontDialog('font')}
-          onParagraphDialog={() => setShowParaDialog(true)}
-          onLink={() => setShowLinkModal(true)}
-          onNewComment={startNewComment}
-          onRedact={startRedaction}
-          onUnredact={clearRedaction}
-          onViewImage={setViewImage}
-          onSaveImageAs={saveImageAs}
-          onAiPreset={(text) => {
-            setShowAi(true)
-            setAiPreset({ text, nonce: Date.now(), autoRun: true })
-          }}
-          onRestartNumbering={restartNumbering}
-          onContinueNumbering={continueNumbering}
-          onSetNumberingValue={() => setListDialog('value')}
-          onAdjustListIndents={() => setListDialog('indents')}
-          onChangeListLevel={changeListLevel}
-          onUpdateFields={updateFields}
-          onUpdateToc={() => updateTocField(editor, doc.parsed.blocks, headingPages)}
-          onEditField={setFieldEdit}
-          onOpenLink={(href) => openLink(href, ctxMenu.link?.tocTitle)}
-          onRespell={() => requestAnimationFrame(() => setRespellNonce((n) => n + 1))}
-          onTableDialog={ribbonActions.onTableDialog}
-          sectionContentWidthPx={tableSectionWidthPx}
-          revisions={
-            isProtected || trackChangesForced
-              ? null
-              : {
-                  at: revisionsAtCtx(
-                    liveRevisions,
-                    ctxMenu.pos ?? editor.state.selection.from,
-                    !!ctxMenu.balloon,
-                  ),
-                  any: liveRevisions.length > 0,
-                  onRange: handleRevisionRange,
-                  onAll: (action) => handleRevision(action, 'all'),
-                }
-          }
-          comment={{
-            id: ctxCommentId,
-            onReply: (id) => {
-              setShowComments(true)
-              setCommentFocus({ id, nonce: Date.now(), reply: true })
-            },
-            onDelete: deleteComment,
-            onResolve: (id) => resolveComment(id, true),
-          }}
-          trackChanges={
-            isProtected || trackChangesForced || viewLocked
-              ? null
-              : { on: trackChanges, onToggle: toggleTrackChangesByUser }
-          }
-        />
-      )}
-      {viewImage && (
-        <ImageViewer
-          src={viewImage}
-          lang={lang}
-          labels={{
-            zoomIn: t('ribbonZoomIn'),
-            zoomOut: t('ribbonZoomOut'),
-            actualSize: t('appImgActualSize'),
-            fitToWindow: t('appImgFitWindow'),
-            save: t('appSaveImageAs'),
-            close: t('appCloseEsc'),
-          }}
-          onClose={() => setViewImage(null)}
-          onSave={() => saveImageAs(viewImage)}
-        />
-      )}
-      {doc && showFontDialog && (
-        <FontDialog
-          editor={editor}
-          initialTab={fontDialogTab}
-          onClose={() => setShowFontDialog(false)}
-        />
-      )}
-      {doc && showParaDialog && (
-        <ParagraphDialog
-          editor={editor}
-          styles={ribbonStyles}
-          pageWidth={section?.pageWidth}
-          onClose={() => setShowParaDialog(false)}
-        />
-      )}
-      {doc && redactTarget && (
-        <RedactDialog
-          seed={redactTarget.seed}
-          onCancel={() => setRedactTarget(null)}
-          onSubmit={(label) => {
-            // re-assert the captured range: the command marks the selection,
-            // and the reader may have clicked somewhere while deciding
-            if (editor)
-              editor
-                .chain()
-                .setTextSelection({ from: redactTarget.from, to: redactTarget.to })
-                .setRedaction(label)
-                .run()
-            setRedactTarget(null)
-          }}
-        />
-      )}
-      {doc && tableDialog === 'properties' && (
-        <TablePropertiesDialog
-          editor={editor}
-          sectionContentWidthPx={tableSectionWidthPx}
-          onClose={() => setTableDialog(null)}
-        />
-      )}
-      {doc && tableDialog === 'splitCells' && (
-        <SplitCellsDialog editor={editor} onClose={() => setTableDialog(null)} />
-      )}
-      {doc && tableDialog === 'insertCells' && (
-        <InsertCellsDialog
-          editor={editor}
-          sectionContentWidthPx={tableSectionWidthPx}
-          onClose={() => setTableDialog(null)}
-        />
-      )}
-      {doc && tableDialog === 'deleteCells' && (
-        <DeleteCellsDialog editor={editor} onClose={() => setTableDialog(null)} />
-      )}
-      {doc && tableDialog === 'cellMargins' && (
-        <CellMarginsDialog
-          editor={editor}
-          sectionContentWidthPx={tableSectionWidthPx}
-          onClose={() => setTableDialog(null)}
-        />
-      )}
-      {doc && listDialog === 'bullet' && (
-        <DefineBulletDialog
-          ilvl={listTarget?.ilvl ?? 0}
-          onApply={(levels, picture) => {
-            if (picture) {
-              const id = addPictureBullet(numberingCtxRef.current, picture)
-              const at = listTarget?.ilvl ?? 0
-              levels = levels.map((l, i) => (i === at ? { ...l, picBulletId: id } : l))
+        {doc && ctxMenu && (
+          <EditorContextMenu
+            editor={editor}
+            menu={ctxMenu}
+            onClose={() => setCtxMenu(null)}
+            onFontDialog={() => openFontDialog('font')}
+            onParagraphDialog={() => setShowParaDialog(true)}
+            onLink={() => setShowLinkModal(true)}
+            onNewComment={startNewComment}
+            onRedact={startRedaction}
+            onUnredact={clearRedaction}
+            onViewImage={setViewImage}
+            onSaveImageAs={saveImageAs}
+            onAiPreset={(text) => {
+              setShowAi(true)
+              setAiPreset({ text, nonce: Date.now(), autoRun: true })
+            }}
+            onRestartNumbering={restartNumbering}
+            onContinueNumbering={continueNumbering}
+            onSetNumberingValue={() => setListDialog('value')}
+            onAdjustListIndents={() => setListDialog('indents')}
+            onChangeListLevel={changeListLevel}
+            onUpdateFields={updateFields}
+            onUpdateToc={() => updateTocField(editor, doc.parsed.blocks, headingPages)}
+            onEditField={setFieldEdit}
+            onOpenLink={(href) => openLink(href, ctxMenu.link?.tocTitle)}
+            onRespell={() => requestAnimationFrame(() => setRespellNonce((n) => n + 1))}
+            onTableDialog={ribbonActions.onTableDialog}
+            sectionContentWidthPx={tableSectionWidthPx}
+            revisions={
+              isProtected || trackChangesForced
+                ? null
+                : {
+                    at: revisionsAtCtx(
+                      liveRevisions,
+                      ctxMenu.pos ?? editor.state.selection.from,
+                      !!ctxMenu.balloon,
+                    ),
+                    any: liveRevisions.length > 0,
+                    onRange: handleRevisionRange,
+                    onAll: (action) => handleRevision(action, 'all'),
+                  }
             }
-            applyDefinedList(levels, 'bullets')
-          }}
-          onClose={() => setListDialog(null)}
-        />
-      )}
-      {doc && listDialog === 'number' && (
-        <DefineNumberFormatDialog
-          ilvl={listTarget?.ilvl ?? 0}
-          onApply={(levels) => applyDefinedList(levels, 'numbers')}
-          onClose={() => setListDialog(null)}
-        />
-      )}
-      {doc && listDialog === 'multi' && (
-        <DefineMultilevelDialog
-          styles={[...doc.parsed.styles.values()]}
-          onApply={(levels) => applyDefinedList(levels, 'multi')}
-          onClose={() => setListDialog(null)}
-        />
-      )}
-      {doc && listDialog === 'value' && listTarget && (
-        <SetNumberingValueDialog
-          numFmt={listTarget.level?.numFmt ?? 'decimal'}
-          lvlText={listTarget.level?.lvlText ?? '%1.'}
-          currentValue={currentListValue(editor, listTarget.numId, listTarget.ilvl)}
-          canContinue={hasPreviousList(editor, listTarget.numId)}
-          onApply={(mode, value) => {
-            setNumberingValueImpl(numberingCtxRef.current, { mode, value })
-            setListDialog(null)
-            editor?.commands.focus()
-          }}
-          onClose={() => setListDialog(null)}
-        />
-      )}
-      {doc && listDialog === 'indents' && listTarget && (
-        <AdjustListIndentsDialog
-          level={
-            listTarget.level
-              ? customLevelFromNumberingLevel(listTarget.level)
-              : { numFmt: 'decimal', lvlText: '%1.', indentLeft: 720, hanging: 360 }
-          }
-          onApply={(patch) => {
-            editListLevelImpl(numberingCtxRef.current, patch)
-            setListDialog(null)
-            editor?.commands.focus()
-          }}
-          onClose={() => setListDialog(null)}
-        />
-      )}
-
-      {doc && notePrompt && (
-        <PromptModal
-          title={
-            notePrompt.id !== undefined
-              ? notePrompt.kind === 'footnote'
-                ? t('appEditFootnote')
-                : t('appEditEndnote')
-              : notePrompt.kind === 'footnote'
-                ? t('appInsertFootnote')
-                : t('appInsertEndnote')
-          }
-          placeholder={
-            notePrompt.kind === 'footnote'
-              ? t('appFootnotePlaceholder')
-              : t('appEndnotePlaceholder')
-          }
-          initial={
-            notePrompt.id !== undefined
-              ? ((notePrompt.kind === 'footnote' ? footnotes : endnotes).find(
-                  (n) => n.id === notePrompt.id,
-                )?.text ?? '')
-              : ''
-          }
-          multiline
-          onSubmit={submitNote}
-          onClose={() => setNotePrompt(null)}
-        />
-      )}
-
-      {doc && showPagePreview && section && (
-        <PaginationPreview
-          section={section}
-          canvasTop={canvasTop}
-          layout={layoutNow}
-          blockPlans={blockPlans}
-          sections={sections}
-          mirrorMargins={mirrorMargins}
-          delSectBreaks={delSectBreaks}
-          hfParts={doc.parsed.hfParts ?? {}}
-          legacyBands={legacyBands}
-          colFlow={viewMode === 'print' ? colFlow : null}
-          colMode={viewMode === 'print' ? colMode : 'none'}
-          hf={{
-            header: hfPhantom ? hfWithPhantom(header, hfPhantom, doc.parsed.headerImages) : header,
-            footer: hfPhantom ? hfFooterLine(footer, hfPhantom) : footer,
-            ...hfVariants,
-            ...(hfPhantom
-              ? {
-                  footerFirst: hfFooterLine(hfVariants.footerFirst, hfPhantom),
-                  footerEven: hfFooterLine(hfVariants.footerEven, hfPhantom),
-                  headerFirst: hfWithPhantom(
-                    hfVariants.headerFirst,
-                    hfPhantom,
-                    doc.parsed.headerFirst?.images,
-                  ),
-                  headerEven: hfWithPhantom(
-                    hfVariants.headerEven,
-                    hfPhantom,
-                    doc.parsed.headerEven?.images,
-                  ),
-                }
-              : {}),
-            titlePg,
-            evenOddHf,
-            images: {
-              header: doc.parsed.headerImages ?? undefined,
-              footer: doc.parsed.footerImages ?? undefined,
-              headerFirst: doc.parsed.headerFirst?.images,
-              footerFirst: doc.parsed.footerFirst?.images,
-              headerEven: doc.parsed.headerEven?.images,
-              footerEven: doc.parsed.footerEven?.images,
-            },
-          }}
-          watermarkDirty={watermarkDirty}
-          pendingWatermark={pendingWatermarkImage}
-          blockMetaOf={blockMetaOf}
-          pageFootnotesOf={pageFootnotesOf}
-          footnotesBeneathText={doc.parsed.footnoteProps?.pos === 'beneathText'}
-          endnoteItems={endnoteItems}
-          resolveHf={(secs, si, kind, variant) =>
-            hfLayoutResolved(
-              kind,
-              resolveHf({ ...hfState, sections: secs }, si, kind, variant),
-              hfPhantom,
-            )
-          }
-          comments={commentsUi.cards ? comments : []}
-          anchorBlocks={doc.parsed.blocks}
-          revisionView={balloonsActive && balloonMode !== 'inline' ? editor?.view : null}
-          balloonKinds={balloonRevKinds(balloonMode)}
-          clearPageGaps={() => {
-            // column-layout decorations stay: the preview measures with the block widths
-            // (line boxes must keep column wrapping); transforms are neutralized by its
-            // measuring-columns state. Row-fill heights stay too: a split declared-height
-            // row keeps its stretched height as real layout for the preview measure.
-            if (editor) setPageGaps(editor.view, [])
-            const wrap = document.querySelector('.editor-scroll .page-wrap')
-            if (wrap) {
-              syncCutOverlays(wrap as HTMLElement, [], 1)
-              syncPageBorders(wrap as HTMLElement, null, 1)
-              syncLineNumbers(wrap as HTMLElement, wrap as HTMLElement, [], [], 1)
-              syncPageSheets(wrap as HTMLElement, 1, null)
-              clearMarginAnnotations(wrap as HTMLElement)
-              clearFloatShifts(wrap as HTMLElement)
+            comment={{
+              id: ctxCommentId,
+              onReply: (id) => {
+                setShowComments(true)
+                setCommentFocus({ id, nonce: Date.now(), reply: true })
+              },
+              onDelete: deleteComment,
+              onResolve: (id) => resolveComment(id, true),
+            }}
+            trackChanges={
+              isProtected || trackChangesForced || viewLocked
+                ? null
+                : { on: trackChanges, onToggle: toggleTrackChangesByUser }
             }
-          }}
-          onExportPdf={() => void exportPdf()}
-          onClose={() => {
-            if (!exportLocksPreview) setShowPagePreview(false)
-          }}
-          suppressEscape={showPrintDialog || exportLocksPreview}
-        />
-      )}
+          />
+        )}
+        {viewImage && (
+          <ImageViewer
+            src={viewImage}
+            lang={lang}
+            labels={{
+              zoomIn: t('ribbonZoomIn'),
+              zoomOut: t('ribbonZoomOut'),
+              actualSize: t('appImgActualSize'),
+              fitToWindow: t('appImgFitWindow'),
+              save: t('appSaveImageAs'),
+              close: t('appCloseEsc'),
+            }}
+            onClose={() => setViewImage(null)}
+            onSave={() => saveImageAs(viewImage)}
+          />
+        )}
+        {doc && showFontDialog && (
+          <FontDialog
+            editor={editor}
+            initialTab={fontDialogTab}
+            onClose={() => setShowFontDialog(false)}
+          />
+        )}
+        {doc && showParaDialog && (
+          <ParagraphDialog
+            editor={editor}
+            styles={ribbonStyles}
+            pageWidth={section?.pageWidth}
+            onClose={() => setShowParaDialog(false)}
+          />
+        )}
+        {doc && redactTarget && (
+          <RedactDialog
+            seed={redactTarget.seed}
+            onCancel={() => setRedactTarget(null)}
+            onSubmit={(label) => {
+              // re-assert the captured range: the command marks the selection,
+              // and the reader may have clicked somewhere while deciding
+              if (editor)
+                editor
+                  .chain()
+                  .setTextSelection({ from: redactTarget.from, to: redactTarget.to })
+                  .setRedaction(label)
+                  .run()
+              setRedactTarget(null)
+            }}
+          />
+        )}
+        {doc && tableDialog === 'properties' && (
+          <TablePropertiesDialog
+            editor={editor}
+            sectionContentWidthPx={tableSectionWidthPx}
+            onClose={() => setTableDialog(null)}
+          />
+        )}
+        {doc && tableDialog === 'splitCells' && (
+          <SplitCellsDialog editor={editor} onClose={() => setTableDialog(null)} />
+        )}
+        {doc && tableDialog === 'insertCells' && (
+          <InsertCellsDialog
+            editor={editor}
+            sectionContentWidthPx={tableSectionWidthPx}
+            onClose={() => setTableDialog(null)}
+          />
+        )}
+        {doc && tableDialog === 'deleteCells' && (
+          <DeleteCellsDialog editor={editor} onClose={() => setTableDialog(null)} />
+        )}
+        {doc && tableDialog === 'cellMargins' && (
+          <CellMarginsDialog
+            editor={editor}
+            sectionContentWidthPx={tableSectionWidthPx}
+            onClose={() => setTableDialog(null)}
+          />
+        )}
+        {doc && listDialog === 'bullet' && (
+          <DefineBulletDialog
+            ilvl={listTarget?.ilvl ?? 0}
+            onApply={(levels, picture) => {
+              if (picture) {
+                const id = addPictureBullet(numberingCtxRef.current, picture)
+                const at = listTarget?.ilvl ?? 0
+                levels = levels.map((l, i) => (i === at ? { ...l, picBulletId: id } : l))
+              }
+              applyDefinedList(levels, 'bullets')
+            }}
+            onClose={() => setListDialog(null)}
+          />
+        )}
+        {doc && listDialog === 'number' && (
+          <DefineNumberFormatDialog
+            ilvl={listTarget?.ilvl ?? 0}
+            onApply={(levels) => applyDefinedList(levels, 'numbers')}
+            onClose={() => setListDialog(null)}
+          />
+        )}
+        {doc && listDialog === 'multi' && (
+          <DefineMultilevelDialog
+            styles={[...doc.parsed.styles.values()]}
+            onApply={(levels) => applyDefinedList(levels, 'multi')}
+            onClose={() => setListDialog(null)}
+          />
+        )}
+        {doc && listDialog === 'value' && listTarget && (
+          <SetNumberingValueDialog
+            numFmt={listTarget.level?.numFmt ?? 'decimal'}
+            lvlText={listTarget.level?.lvlText ?? '%1.'}
+            currentValue={currentListValue(editor, listTarget.numId, listTarget.ilvl)}
+            canContinue={hasPreviousList(editor, listTarget.numId)}
+            onApply={(mode, value) => {
+              setNumberingValueImpl(numberingCtxRef.current, { mode, value })
+              setListDialog(null)
+              editor?.commands.focus()
+            }}
+            onClose={() => setListDialog(null)}
+          />
+        )}
+        {doc && listDialog === 'indents' && listTarget && (
+          <AdjustListIndentsDialog
+            level={
+              listTarget.level
+                ? customLevelFromNumberingLevel(listTarget.level)
+                : { numFmt: 'decimal', lvlText: '%1.', indentLeft: 720, hanging: 360 }
+            }
+            onApply={(patch) => {
+              editListLevelImpl(numberingCtxRef.current, patch)
+              setListDialog(null)
+              editor?.commands.focus()
+            }}
+            onClose={() => setListDialog(null)}
+          />
+        )}
 
-      {doc && showPrintDialog && <PrintDialog onClose={closePrintDialog} setStatus={setStatus} />}
+        {doc && notePrompt && (
+          <PromptModal
+            title={
+              notePrompt.id !== undefined
+                ? notePrompt.kind === 'footnote'
+                  ? t('appEditFootnote')
+                  : t('appEditEndnote')
+                : notePrompt.kind === 'footnote'
+                  ? t('appInsertFootnote')
+                  : t('appInsertEndnote')
+            }
+            placeholder={
+              notePrompt.kind === 'footnote'
+                ? t('appFootnotePlaceholder')
+                : t('appEndnotePlaceholder')
+            }
+            initial={
+              notePrompt.id !== undefined
+                ? ((notePrompt.kind === 'footnote' ? footnotes : endnotes).find(
+                    (n) => n.id === notePrompt.id,
+                  )?.text ?? '')
+                : ''
+            }
+            multiline
+            onSubmit={submitNote}
+            onClose={() => setNotePrompt(null)}
+          />
+        )}
 
-      {stats && <WordCountDialog stats={stats} onClose={() => setStats(null)} />}
+        {doc && showPagePreview && section && (
+          <PaginationPreview
+            section={section}
+            canvasTop={canvasTop}
+            layout={layoutNow}
+            blockPlans={blockPlans}
+            sections={sections}
+            mirrorMargins={mirrorMargins}
+            delSectBreaks={delSectBreaks}
+            hfParts={doc.parsed.hfParts ?? {}}
+            legacyBands={legacyBands}
+            colFlow={viewMode === 'print' ? colFlow : null}
+            colMode={viewMode === 'print' ? colMode : 'none'}
+            hf={{
+              header: hfPhantom
+                ? hfWithPhantom(header, hfPhantom, doc.parsed.headerImages)
+                : header,
+              footer: hfPhantom ? hfFooterLine(footer, hfPhantom) : footer,
+              ...hfVariants,
+              ...(hfPhantom
+                ? {
+                    footerFirst: hfFooterLine(hfVariants.footerFirst, hfPhantom),
+                    footerEven: hfFooterLine(hfVariants.footerEven, hfPhantom),
+                    headerFirst: hfWithPhantom(
+                      hfVariants.headerFirst,
+                      hfPhantom,
+                      doc.parsed.headerFirst?.images,
+                    ),
+                    headerEven: hfWithPhantom(
+                      hfVariants.headerEven,
+                      hfPhantom,
+                      doc.parsed.headerEven?.images,
+                    ),
+                  }
+                : {}),
+              titlePg,
+              evenOddHf,
+              images: {
+                header: doc.parsed.headerImages ?? undefined,
+                footer: doc.parsed.footerImages ?? undefined,
+                headerFirst: doc.parsed.headerFirst?.images,
+                footerFirst: doc.parsed.footerFirst?.images,
+                headerEven: doc.parsed.headerEven?.images,
+                footerEven: doc.parsed.footerEven?.images,
+              },
+            }}
+            watermarkDirty={watermarkDirty}
+            pendingWatermark={pendingWatermarkImage}
+            blockMetaOf={blockMetaOf}
+            pageFootnotesOf={pageFootnotesOf}
+            footnotesBeneathText={doc.parsed.footnoteProps?.pos === 'beneathText'}
+            endnoteItems={endnoteItems}
+            resolveHf={(secs, si, kind, variant) =>
+              hfLayoutResolved(
+                kind,
+                resolveHf({ ...hfState, sections: secs }, si, kind, variant),
+                hfPhantom,
+              )
+            }
+            comments={commentsUi.cards ? comments : []}
+            anchorBlocks={doc.parsed.blocks}
+            revisionView={balloonsActive && balloonMode !== 'inline' ? editor?.view : null}
+            balloonKinds={balloonRevKinds(balloonMode)}
+            clearPageGaps={() => {
+              // column-layout decorations stay: the preview measures with the block widths
+              // (line boxes must keep column wrapping); transforms are neutralized by its
+              // measuring-columns state. Row-fill heights stay too: a split declared-height
+              // row keeps its stretched height as real layout for the preview measure.
+              if (editor) setPageGaps(editor.view, [])
+              const wrap = document.querySelector('.editor-scroll .page-wrap')
+              if (wrap) {
+                syncCutOverlays(wrap as HTMLElement, [], 1)
+                syncPageBorders(wrap as HTMLElement, null, 1)
+                syncLineNumbers(wrap as HTMLElement, wrap as HTMLElement, [], [], 1)
+                syncPageSheets(wrap as HTMLElement, 1, null)
+                clearMarginAnnotations(wrap as HTMLElement)
+                clearFloatShifts(wrap as HTMLElement)
+              }
+            }}
+            onExportPdf={() => void exportPdf()}
+            onClose={() => {
+              if (!exportLocksPreview) setShowPagePreview(false)
+            }}
+            suppressEscape={showPrintDialog || exportLocksPreview}
+          />
+        )}
 
-      {showAutoCorrect && <AutoCorrectDialog onClose={() => setShowAutoCorrect(false)} />}
-      {showPreferences && <PreferencesDialog onClose={() => setShowPreferences(false)} />}
+        {doc && showPrintDialog && <PrintDialog onClose={closePrintDialog} setStatus={setStatus} />}
 
-      {docPwdPrompt && (
-        <PasswordDialog
-          title={t('appDocPwdTitle')}
-          body={t('appDocPwdBody', { name: docPwdPrompt.name })}
-          label={t('appDocPwdLabel')}
-          placeholder={t('appDocPwdPlaceholder')}
-          value={docPwdPrompt.value}
-          error={docPwdPrompt.errorKey ? t(docPwdPrompt.errorKey) : ''}
-          busy={docPwdPrompt.busy}
-          submitLabel={docPwdPrompt.busy ? t('appStartOpening') : t('appOk')}
-          cancelLabel={t('appCancel')}
-          onChange={(value) => setDocPwdPrompt({ ...docPwdPrompt, value, errorKey: '' })}
-          onSubmit={() => void submitDocPwd()}
-          onCancel={cancelDocPwd}
-        />
-      )}
+        {stats && <WordCountDialog stats={stats} onClose={() => setStats(null)} />}
 
-      {showProtectDialog && (
-        <ProtectDialog
-          encrypted={doc?.encrypted ?? false}
-          writeProtection={writeProtection}
-          protection={protection}
-          removePersonalInfo={removePersonalInfo}
-          odtLocked={odtDoc}
-          onCancel={() => setShowProtectDialog(false)}
-          onApply={(result) => void applyProtectDialog(result)}
-        />
-      )}
+        {showAutoCorrect && <AutoCorrectDialog onClose={() => setShowAutoCorrect(false)} />}
+        {showPreferences && <PreferencesDialog onClose={() => setShowPreferences(false)} />}
+
+        {docPwdPrompt && (
+          <PasswordDialog
+            title={t('appDocPwdTitle')}
+            body={t('appDocPwdBody', { name: docPwdPrompt.name })}
+            label={t('appDocPwdLabel')}
+            placeholder={t('appDocPwdPlaceholder')}
+            value={docPwdPrompt.value}
+            error={docPwdPrompt.errorKey ? t(docPwdPrompt.errorKey) : ''}
+            busy={docPwdPrompt.busy}
+            submitLabel={docPwdPrompt.busy ? t('appStartOpening') : t('appOk')}
+            cancelLabel={t('appCancel')}
+            onChange={(value) => setDocPwdPrompt({ ...docPwdPrompt, value, errorKey: '' })}
+            onSubmit={() => void submitDocPwd()}
+            onCancel={cancelDocPwd}
+          />
+        )}
+
+        {showProtectDialog && (
+          <ProtectDialog
+            encrypted={doc?.encrypted ?? false}
+            writeProtection={writeProtection}
+            protection={protection}
+            removePersonalInfo={removePersonalInfo}
+            odtLocked={odtDoc}
+            onCancel={() => setShowProtectDialog(false)}
+            onApply={(result) => void applyProtectDialog(result)}
+          />
+        )}
+      </Suspense>
 
       {modifyPwdPrompt && doc && (
         <PasswordDialog
