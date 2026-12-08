@@ -1,0 +1,332 @@
+/* Shared Office ribbon shell, tab strip, File menu, quick-access buttons,
+ * ribbon body, groups, big/small buttons, and compact density rules.
+ * All colors go through design tokens from ./tokens.css + per-app --accent.
+ * Complements ./ribbon-collapse.css and ./ribbon-tab-strip.css. */
+
+.ribbon {
+  flex-shrink: 0;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border-strong);
+  user-select: none;
+  color: var(--text-primary);
+}
+
+.ribbon-tabs {
+  display: flex;
+  align-items: center;
+  padding: 5px 10px 0;
+  gap: 2px;
+  -webkit-app-region: drag;
+}
+
+html.seuoffice-popover-open .ribbon-tabs {
+  -webkit-app-region: no-drag;
+}
+
+.ribbon-tabs button,
+.ribbon-tabs .file-tab-wrap,
+.ribbon-tabs .autosave-toggle,
+.ribbon-tabs .qa-btn {
+  -webkit-app-region: no-drag;
+}
+
+.ribbon-tabs-mac {
+  padding-left: 84px;
+}
+
+.ribbon-tabs-win {
+  padding-right: 150px;
+}
+
+.ribbon-tabs-spacer {
+  flex: 1;
+}
+
+.ribbon-tab {
+  position: relative;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 11px 7px;
+  border-radius: var(--radius-6) var(--radius-6) 0 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.ribbon-tab:hover {
+  color: var(--accent, var(--color-brand-secondary));
+  background: var(--hover);
+}
+
+.ribbon-tab.active {
+  color: var(--accent, var(--color-brand-secondary));
+}
+
+.ribbon-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent, var(--color-brand-secondary));
+}
+
+.ribbon-tab-file,
+.ribbon-file {
+  background: var(--accent, var(--color-brand-secondary));
+  color: var(--on-accent);
+  border-radius: var(--radius-6);
+  margin-bottom: 4px;
+  margin-inline-end: 4px;
+  padding: 4px 12px;
+}
+
+.ribbon-tab-file:hover,
+.ribbon-tab-file.open,
+.ribbon-file:hover,
+.ribbon-file.open {
+  background: var(--accent-dark, var(--accent, var(--color-brand-secondary)));
+  color: var(--on-accent);
+}
+
+/* ---- File Menu Dropdown ---- */
+
+.file-tab-wrap {
+  position: relative;
+}
+
+.file-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  inset-inline-start: 0;
+  min-width: 210px;
+  padding: 5px;
+  border-radius: var(--radius-8);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-menu);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.file-menu button {
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.file-menu button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.file-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.file-menu-key {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+/* ---- Quick-Access Toolbar Buttons ---- */
+
+.qa-btn {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.qa-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text-primary);
+}
+
+.qa-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.qa-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+/* ---- Ribbon Body & Groups ---- */
+
+.ribbon-body {
+  display: flex;
+  align-items: stretch;
+  height: var(--ribbon-body-height, 80px);
+  padding: 4px 10px;
+  gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ribbon-body::-webkit-scrollbar {
+  height: 5px;
+}
+
+.ribbon-body::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 3px;
+}
+
+.ribbon-group {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 0 8px;
+  flex-shrink: 0;
+}
+
+.ribbon-group-items {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+}
+
+.ribbon-group-label {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  text-align: center;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.ribbon-sep,
+.rb-sep {
+  width: 1px;
+  align-self: stretch;
+  margin: 6px 4px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+/* ---- Ribbon Controls ---- */
+
+.rb-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rb-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.rb-btn.active {
+  background: var(--active-bg);
+}
+
+.rb-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.rb-big {
+  height: 56px;
+  min-width: 44px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rb-big:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.rb-big.active {
+  background: var(--active-bg);
+}
+
+.rb-big:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.rb-big-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rb-big.ai-entry {
+  color: var(--accent, var(--color-ai-action));
+}
+
+/* ---- Compact Ribbon Density ---- */
+
+.ribbon-compact .ribbon-body {
+  height: var(--ribbon-compact-height, 40px);
+}
+
+.ribbon-compact .ribbon-group {
+  padding: 0 6px;
+  justify-content: center;
+}
+
+.ribbon-compact .ribbon-group-label {
+  display: none;
+}
+
+.ribbon-compact .rb-big {
+  height: 28px;
+  min-width: 28px;
+  flex-direction: row;
+  padding: 0 6px;
+  gap: 4px;
+}

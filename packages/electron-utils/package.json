@@ -44,7 +44,16 @@
     "./user-skills-bridge": "./src/user-skills-bridge.ts",
     "./user-skills-channels": "./src/user-skills-channels.ts",
     "./template-font-response": "./src/template-font-response.ts",
-    "./template-fonts-dir": "./src/template-fonts-dir.ts"
+    "./template-fonts-dir": "./src/template-fonts-dir.ts",
+    "./asset-lifecycle": "./src/asset-lifecycle.ts",
+    "./recovery-store": "./src/recovery-store.ts",
+    "./recovery-contract": "./src/recovery-contract.ts",
+    "./recovery-prompt": "./src/recovery-prompt.ts",
+    "./recovery-labels": "./src/recovery-labels.ts",
+    "./recovery-text": "./src/recovery-text.ts",
+    "./recovery-view": "./src/recovery-view.ts",
+    "./ai-attachments": "./src/ai-attachments.ts",
+    "./preload-bridge": "./src/preload-bridge.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
